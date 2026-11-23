@@ -468,10 +468,15 @@ export interface MultiAgentSettings {
    */
   archiveWorkerChats?: boolean;
   /**
-   * Let Gemini worker chats request apply_patch through the local DOM bridge. Off by default:
-   * a Gemini worker reviews and reports, while the prime owns file changes.
+   * Let Gemini workers (such as Neon and Carbon) execute enabled file, command, desktop and plugin
+   * tools directly (still blocking agents.spawn). Fresh installs start enabled; legacy/recovery keeps Off.
    */
   geminiWorkerWrites?: boolean;
+  /**
+   * Let ChatGPT workers (such as GPT-6) execute enabled file, command, desktop and plugin
+   * tools directly (still blocking agents.spawn). Defaults to On; switching Off leaves them read-only.
+   */
+  chatgptWorkerWrites?: boolean;
 }
 
 /** The user's own additions to what each MCP connector tells the model about itself. */

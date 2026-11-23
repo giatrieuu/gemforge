@@ -4037,5 +4037,9 @@
   "Gemini quota reached": "已达 Gemini 配额上限",
   "This Gemini account reached its usage limit. Switch to another paired Gemini account to continue from local history.": "此 Gemini 账号已达使用上限。切换到另一个已配对的 Gemini 账号以从本地历史继续。",
   "Switch Account & Resume from Local History": "切换账号并从本地历史继续",
-  "Click Connect to start the local Gemini bridge and the GemForge Core tunnel for ChatGPT sub-agents.": "点击连接以启动本地 Gemini 桥接及用于 ChatGPT 子代理的 GemForge Core 隧道。"
+  "Click Connect to start the local Gemini bridge and the GemForge Core tunnel for ChatGPT sub-agents.": "点击连接以启动本地 Gemini 桥接及用于 ChatGPT 子代理的 GemForge Core 隧道。",
+  "Allow Gemini workers to edit files and run commands": "允许 Gemini 工作线程编辑文件和运行命令",
+  "Let Gemini sub-agents (such as Neon and Carbon) use your enabled file, command, desktop and plugin tools directly. When off, Gemini workers stay read-only and report back to the main chat.": "允许 Gemini 子代理（如 Neon 和 Carbon）直接使用已启用的文件、命令、桌面和插件工具。关闭时，Gemini 工作线程保持只读并向主对话汇报。",
+  "Allow ChatGPT workers to edit files and run commands": "允许 ChatGPT 工作线程编辑文件和运行命令",
+  "Let ChatGPT sub-agents (such as GPT-6) use your enabled file, command, desktop and plugin tools directly. When off, ChatGPT workers stay read-only and report back to the main chat.": "允许 ChatGPT 子代理（如 GPT-6）直接使用已启用的文件、命令、桌面和插件工具。关闭时，ChatGPT 工作线程保持只读并向主对话汇报。"
 }

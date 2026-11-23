@@ -1147,12 +1147,12 @@ it('shows actionable localized hints only for exact known GNOME consent errors',
   expect(button.disabled).toBe(false);
 
   const cases = [
-    ['Activate the Chat On Steroids window before requesting screenshot permission.', 'Activate the Chat On Steroids window, then try again.'],
-    ['The Chat On Steroids window lost focus; no screenshot was requested.', 'Activate the Chat On Steroids window, then try again.'],
+    ['Activate the GemForge window before requesting screenshot permission.', 'Activate the GemForge window, then try again.'],
+    ['The GemForge window lost focus; no screenshot was requested.', 'Activate the GemForge window, then try again.'],
     ['Enable native Linux Desktop and Screen access first.', 'Enable native Linux Desktop access and Screen permission, then try again.'],
     ['Screen access was disabled before the screenshot request.', 'Enable native Linux Desktop access and Screen permission, then try again.'],
     ['Native Linux Desktop or Screen access was disabled during the screenshot request.', 'Enable native Linux Desktop access and Screen permission, then try again.'],
-    ['Screenshot permission can be requested only from the Chat On Steroids main window.', 'Screenshot permission can be requested only from the Chat On Steroids main window.'],
+    ['Screenshot permission can be requested only from the GemForge main window.', 'Screenshot permission can be requested only from the GemForge main window.'],
     ['A screenshot permission request is already running.', 'A screenshot permission request is already running.']
   ] as const;
   for (const [error, expected] of cases) {
@@ -1164,7 +1164,7 @@ it('shows actionable localized hints only for exact known GNOME consent errors',
 
   // A near-miss and an arbitrary backend detail must never reach the UI.
   for (const error of [
-    'Activate the Chat On Steroids window before requesting screenshot permission. PRIVATE_TITLE',
+    'Activate the GemForge window before requesting screenshot permission. PRIVATE_TITLE',
     'Native Linux Desktop or Screen access was disabled during the request.',
     'SECRET_SCREEN_CONTENT'
   ]) {
@@ -1338,6 +1338,37 @@ it('offers archiving retired worker chats, off by default, and saves it', async 
   archive.dispatchEvent(new w.Event('change', { bubbles: true }));
   await settle();
   expect(mounted.calls.at(-1)?.multiAgent.archiveWorkerChats).toBe(true);
+});
+
+it('renders and saves full-execution ON/OFF toggles for Gemini and ChatGPT workers', async () => {
+  const mounted = await mountChat({});
+  const w = mounted.window;
+  const geminiWrites = w.document.getElementById('geminiWorkerWrites') as HTMLInputElement;
+  const chatgptWrites = w.document.getElementById('chatgptWorkerWrites') as HTMLInputElement;
+  expect(geminiWrites.checked).toBe(false);
+  expect(chatgptWrites.checked).toBe(true);
+
+  const fresh = structuredClone(mounted.state);
+  fresh.config.multiAgent = {
+    ...fresh.config.multiAgent,
+    geminiWorkerWrites: true,
+    chatgptWorkerWrites: true
+  };
+  mounted.push(fresh);
+  await settle();
+  expect(geminiWrites.checked).toBe(true);
+  expect(chatgptWrites.checked).toBe(true);
+
+  geminiWrites.checked = false;
+  geminiWrites.dispatchEvent(new w.Event('change', { bubbles: true }));
+  await settle();
+  expect(mounted.calls.at(-1)?.multiAgent.geminiWorkerWrites).toBe(false);
+  expect(mounted.calls.at(-1)?.multiAgent.chatgptWorkerWrites).toBe(true);
+
+  chatgptWrites.checked = false;
+  chatgptWrites.dispatchEvent(new w.Event('change', { bubbles: true }));
+  await settle();
+  expect(mounted.calls.at(-1)?.multiAgent.chatgptWorkerWrites).toBe(false);
 });
 
 describe('settings backup dialogs', () => {

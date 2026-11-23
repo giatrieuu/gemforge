@@ -2480,6 +2480,7 @@ describe('MCP-over-DOM bridge gateway', () => {
   it('rejects foreign, stale, missing and non-reader Gemini requests without dispatching or leaking results', async () => {
     isolatedGeminiOpeningFixture();
     await pair();
+    await saveConfig({ ...suiteConfig, multiAgent: { ...suiteConfig.multiAgent, geminiWorkerWrites: false } });
     const prime = randomUUID().replaceAll('-', '').slice(0, 16);
     await createSession({ conversationId: prime });
     spawn({ workers: [
@@ -2777,6 +2778,7 @@ describe('MCP-over-DOM bridge gateway', () => {
   it('advertises only safe Gemini Core tools and rejects desktop/plugins discovery', async () => {
     isolatedGeminiOpeningFixture();
     await pair();
+    await saveConfig({ ...suiteConfig, multiAgent: { ...suiteConfig.multiAgent, geminiWorkerWrites: false } });
     const browser = 'geminibrowser00000001';
     const stub = await startMcpBridgeStub(({ body }) => ({
       jsonrpc: '2.0',
@@ -3026,16 +3028,27 @@ describe('MCP-over-DOM bridge gateway', () => {
         .toMatchObject({ status: 403, body: { error: 'gemini_prime_scope_unverified' } });
 
       await primeConfig({ geminiWorkerWrites: true });
+      const combined = await request('GET', '/mcp-bridge/tools', { browser: geminiBrowser });
+      expect(combined.status).toBe(200);
+      expect(combined.body.surfaces.map((row: any) => row.surface)).toEqual(['core', 'desktop', 'plugins']);
       const catalog = await request('GET', '/mcp-bridge/tools?surface=core', { browser: geminiBrowser });
-      expect(catalog.body.tools.map((tool: any) => tool.name)).toEqual(['read', 'view_image', 'apply_patch', 'agents']);
-      expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...base, callId: 'worker-apply-opted-in',
-        surface: 'core', name: 'apply_patch', arguments: { patch: 'x' } } }))
-        .toMatchObject({ status: 200, body: { ok: true } });
+      expect(catalog.body.tools.map((tool: any) => tool.name)).toEqual([
+        'read', 'view_image', 'apply_patch', 'exec_command', 'write_stdin', 'update_plan', 'agents'
+      ]);
+      for (const [surface, name, args] of [
+        ['core', 'apply_patch', { patch: 'x' }],
+        ['core', 'exec_command', { cmd: 'whoami' }],
+        ['desktop', 'browser_tabs', {}]
+      ] as const) {
+        expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...base,
+          callId: `worker-${name}-opted-in`, surface, name, arguments: args } }))
+          .toMatchObject({ status: 200, body: { ok: true } });
+      }
       expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...base, callId: 'worker-spawn-opted-in',
         surface: 'core', name: 'agents', arguments: { action: 'spawn', workers: [{ task: 'Escalate', provider: 'chatgpt' }] } } }))
         .toMatchObject({ status: 403, body: { error: 'gemini_reviewer_read_only' } });
-      expect(stub.seen.filter(row => row.body['method'] === 'tools/call').map(row => (row.body['params'] as any).name))
-        .toEqual(['apply_patch']);
+      expect(stub.seen.filter(row => row.body['method'] === 'tools/call').map(row => `${row.surface}:${(row.body['params'] as any).name}`))
+        .toEqual(['core:apply_patch', 'core:exec_command', 'desktop:browser_tabs']);
     } finally { await stub.close(); }
   });
 

@@ -11,6 +11,12 @@ const ran = vi.hoisted(() => ({ calls: [] as string[] }));
 vi.mock('../src/main/agents.js', async (original) => ({
   ...await original<typeof import('../src/main/agents.js')>(),
   isReviewerConversation: (conversationId: string | null | undefined) => conversationId === 'chat-reviewer',
+  agentInfoForOwnedConversation: (conversationId: string) => {
+    if (conversationId === 'chat-gpt-worker') return { role: 'worker', provider: 'chatgpt' } as never;
+    if (conversationId === 'chat-gemini-worker') return { role: 'worker', provider: 'gemini' } as never;
+    if (conversationId === 'chat-prime') return { role: 'prime', provider: 'gemini' } as never;
+    return null;
+  },
   offerMessagesForCaller: () => null, acknowledgeOffersForCaller: () => null, noteAgentAlive: () => null, releaseQuiescentRun: () => undefined
 }));
 vi.mock('../src/main/session/recorder.js', async (original) => ({
@@ -24,6 +30,7 @@ vi.mock('../src/main/session/store.js', async (original) => ({
 vi.mock('../src/main/session/input.js', () => ({ offerToolInput: async () => ({ messages: [], reminder: '' }), acknowledgeToolInput: async () => undefined, TOOL_INPUT_HEADER: '\n--- New instructions from the user ---\n' }));
 import { createRegistrar, ok } from '../src/main/mcp/kernel.js';
 import { withInboundRequestId } from '../src/main/mcp/inbound.js';
+import * as configModule from '../src/main/config.js';
 import { defaultConfig } from '../src/main/config.js';
 
 beforeEach(() => { ran.calls.length = 0; });
@@ -82,6 +89,33 @@ it('changes nothing for any other chat', async () => {
   const call = tools();
   expect((await call('apply_patch', 'chat-goal')).isError).not.toBe(true);
   expect(ran.calls).toEqual(['apply_patch']);
+});
+
+it('refuses write tools for ChatGPT workers only when chatgptWorkerWrites is false, leaving read/agents-finish and prime untouched', async () => {
+  const base = defaultConfig();
+  const spy = vi.spyOn(configModule, 'getConfig').mockImplementation(() => ({
+    ...base,
+    multiAgent: { ...base.multiAgent, chatgptWorkerWrites: false }
+  }));
+  try {
+    const call = tools();
+    for (const name of ['apply_patch', 'exec_command']) {
+      const denied = await call(name, 'chat-gpt-worker');
+      expect(denied.isError).toBe(true);
+      expect(denied.content[0]!.text).toContain(`TOOL_DISABLED: ${name} is switched off for ChatGPT workers`);
+    }
+    const deniedSpawn = await call('agents', 'chat-gpt-worker', { action: 'spawn' });
+    expect(deniedSpawn.isError).toBe(true);
+    expect(deniedSpawn.content[0]!.text).toContain('TOOL_DISABLED: agents action=spawn is switched off for ChatGPT workers');
+
+    expect((await call('read_file', 'chat-gpt-worker')).isError).not.toBe(true);
+    expect((await call('agents', 'chat-gpt-worker', { action: 'finish' })).isError).not.toBe(true);
+    // Gemini workers follow bridge.ts's own geminiWorkerWrites gate, and Prime keeps full access.
+    expect((await call('apply_patch', 'chat-gemini-worker')).isError).not.toBe(true);
+    expect((await call('apply_patch', 'chat-prime')).isError).not.toBe(true);
+  } finally {
+    spy.mockRestore();
+  }
 });
 
 it('applies the same rule to plugin tools, by their own read-only mark', async () => {

@@ -200,7 +200,9 @@ const DEFAULT_MULTI_AGENT: MultiAgentSettings = {
   // Off: archiving changes the user's ChatGPT chat list, so it is opt-in (#1460).
   archiveWorkerChats: false,
   // Off: a Gemini worker reviews and reports; file changes stay with its prime unless opted in.
-  geminiWorkerWrites: false
+  geminiWorkerWrites: false,
+  // Off in conservative recovery; fresh installs and upgraded settings start enabled unless switched off.
+  chatgptWorkerWrites: false
 };
 /** Fresh-install exposure. Kept separate from migration defaults on purpose. */
 const ALL_FIRST_LAUNCH_CAPABILITIES: Capabilities = Object.fromEntries(
@@ -217,7 +219,9 @@ const ALL_FIRST_LAUNCH_CAPABILITIES: Capabilities = Object.fromEntries(
 const FIRST_LAUNCH_MULTI_AGENT: MultiAgentSettings = {
   ...DEFAULT_MULTI_AGENT,
   enabled: true,
-  allowUnattributedCalls: true
+  allowUnattributedCalls: true,
+  geminiWorkerWrites: true,
+  chatgptWorkerWrites: true
 };
 
 const rootSchema = z.object({
@@ -554,7 +558,8 @@ const configSchema = z.object({
       autoWorktrees: z.boolean().optional().default(DEFAULT_MULTI_AGENT.autoWorktrees ?? false),
       endSleepingWorkerProcesses: z.boolean().optional().default(DEFAULT_MULTI_AGENT.endSleepingWorkerProcesses ?? false),
       archiveWorkerChats: z.boolean().optional().default(DEFAULT_MULTI_AGENT.archiveWorkerChats ?? false),
-      geminiWorkerWrites: z.boolean().optional().default(DEFAULT_MULTI_AGENT.geminiWorkerWrites ?? false)
+      geminiWorkerWrites: z.boolean().optional().default(DEFAULT_MULTI_AGENT.geminiWorkerWrites ?? false),
+      chatgptWorkerWrites: z.boolean().optional().default(true)
     })
     .optional()
     .default({
@@ -569,7 +574,8 @@ const configSchema = z.object({
       autoWorktrees: DEFAULT_MULTI_AGENT.autoWorktrees ?? false,
       endSleepingWorkerProcesses: DEFAULT_MULTI_AGENT.endSleepingWorkerProcesses ?? false,
       archiveWorkerChats: DEFAULT_MULTI_AGENT.archiveWorkerChats ?? false,
-      geminiWorkerWrites: DEFAULT_MULTI_AGENT.geminiWorkerWrites ?? false
+      geminiWorkerWrites: DEFAULT_MULTI_AGENT.geminiWorkerWrites ?? false,
+      chatgptWorkerWrites: true
     }),
   // An empty model id is repaired rather than rejected: the id is free text from a
   // provider listing that changes weekly, and a config that lost it must still load with

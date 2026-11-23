@@ -5120,7 +5120,7 @@
         } catch { /* Keep the discoverable tool name without an unsafe/broken schema. */ }
       }
       const size = JSON.stringify(descriptor).length;
-      if (tools.length >= 100 || serializedSize + size > 22_000) break;
+      if (tools.length >= 100 || serializedSize + size > 48_000) break;
       tools.push(descriptor);
       serializedSize += size;
     }

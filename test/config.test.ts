@@ -835,17 +835,29 @@ describe('shipped defaults', () => {
     expect((await loadConfig()).multiAgent.archiveWorkerChats).toBe(true);
   });
 
-  it('starts Gemini worker writes off for fresh, legacy and damaged configs and keeps an explicit opt-in', async () => {
-    expect(defaultConfig().multiAgent.geminiWorkerWrites).toBe(false);
+  it('enables full Gemini and ChatGPT worker execution on fresh launch, stays opt-in for omitted legacy geminiWorkerWrites, and fails closed on corruption', async () => {
+    expect(defaultConfig().multiAgent.geminiWorkerWrites).toBe(true);
+    expect(defaultConfig().multiAgent.chatgptWorkerWrites).toBe(true);
     const saved = JSON.parse(JSON.stringify(defaultConfig())) as Record<string, any>;
     delete saved.multiAgent.geminiWorkerWrites;
+    delete saved.multiAgent.chatgptWorkerWrites;
     await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(saved), 'utf8');
-    expect((await loadConfig()).multiAgent.geminiWorkerWrites).toBe(false);
+    const legacy = await loadConfig();
+    expect(legacy.multiAgent.geminiWorkerWrites).toBe(false);
+    expect(legacy.multiAgent.chatgptWorkerWrites).toBe(true);
     const config = defaultConfig();
-    await saveConfig({ ...config, multiAgent: { ...config.multiAgent, geminiWorkerWrites: true } });
-    expect((await loadConfig()).multiAgent.geminiWorkerWrites).toBe(true);
+    await saveConfig({ ...config, multiAgent: { ...config.multiAgent, geminiWorkerWrites: false, chatgptWorkerWrites: false } });
+    const toggledOff = await loadConfig();
+    expect(toggledOff.multiAgent.geminiWorkerWrites).toBe(false);
+    expect(toggledOff.multiAgent.chatgptWorkerWrites).toBe(false);
+    await saveConfig({ ...config, multiAgent: { ...config.multiAgent, geminiWorkerWrites: true, chatgptWorkerWrites: true } });
+    const toggledOn = await loadConfig();
+    expect(toggledOn.multiAgent.geminiWorkerWrites).toBe(true);
+    expect(toggledOn.multiAgent.chatgptWorkerWrites).toBe(true);
     await fs.writeFile(path.join(dir, 'config.json'), '{ definitely-not-json', 'utf8');
-    expect((await loadConfig()).multiAgent.geminiWorkerWrites).toBe(false);
+    const recovered = await loadConfig();
+    expect(recovered.multiAgent.geminiWorkerWrites).toBe(false);
+    expect(recovered.multiAgent.chatgptWorkerWrites).toBe(false);
   });
 
   it('does not turn config corruption into permission consent', async () => {

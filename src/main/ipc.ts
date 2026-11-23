@@ -364,7 +364,9 @@ const settingsPatch = z.object({
     waitForSubAgents: z.boolean().optional(),
     autoWorktrees: z.boolean().optional(),
     endSleepingWorkerProcesses: z.boolean().optional(),
-    archiveWorkerChats: z.boolean().optional()
+    archiveWorkerChats: z.boolean().optional(),
+    geminiWorkerWrites: z.boolean().optional(),
+    chatgptWorkerWrites: z.boolean().optional()
   }),
   mcp: z.object({ instructions: z.string().trim().max(MAX_MCP_INSTRUCTIONS_CHARS), persistentUrls: z.boolean().optional() }).strict().optional(),
   controlApi: z.object({ enabled: z.boolean(), allowActions: z.boolean().optional() }).strict().optional(),
@@ -654,6 +656,16 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
         current.multiAgent.archiveWorkerChats ?? false,
         base.multiAgent.archiveWorkerChats ?? false,
         wanted.multiAgent.archiveWorkerChats ?? false
+      ),
+      geminiWorkerWrites: pick(
+        current.multiAgent.geminiWorkerWrites ?? false,
+        base.multiAgent.geminiWorkerWrites ?? false,
+        wanted.multiAgent.geminiWorkerWrites ?? (current.multiAgent.geminiWorkerWrites ?? false)
+      ),
+      chatgptWorkerWrites: pick(
+        current.multiAgent.chatgptWorkerWrites ?? true,
+        base.multiAgent.chatgptWorkerWrites ?? true,
+        wanted.multiAgent.chatgptWorkerWrites ?? (current.multiAgent.chatgptWorkerWrites ?? true)
       )
     },
     goal: {

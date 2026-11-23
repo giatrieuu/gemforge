@@ -4037,5 +4037,9 @@
   "Gemini quota reached": "Đã chạm giới hạn hạn mức Gemini",
   "This Gemini account reached its usage limit. Switch to another paired Gemini account to continue from local history.": "Tài khoản Gemini này đã đạt giới hạn sử dụng. Hãy chuyển sang tài khoản Gemini đã ghép nối khác để tiếp tục từ lịch sử cục bộ.",
   "Switch Account & Resume from Local History": "Chuyển tài khoản & tiếp tục từ lịch sử cục bộ",
-  "Click Connect to start the local Gemini bridge and the GemForge Core tunnel for ChatGPT sub-agents.": "Nhấp Kết nối để khởi động cầu nối Gemini cục bộ và đường hầm GemForge Core cho tác nhân phụ ChatGPT."
+  "Click Connect to start the local Gemini bridge and the GemForge Core tunnel for ChatGPT sub-agents.": "Nhấp Kết nối để khởi động cầu nối Gemini cục bộ và đường hầm GemForge Core cho tác nhân phụ ChatGPT.",
+  "Allow Gemini workers to edit files and run commands": "Cho phép worker Gemini chỉnh sửa tệp và chạy lệnh",
+  "Let Gemini sub-agents (such as Neon and Carbon) use your enabled file, command, desktop and plugin tools directly. When off, Gemini workers stay read-only and report back to the main chat.": "Cho phép các worker Gemini (như Neon và Carbon) dùng trực tiếp toàn bộ công cụ tệp, lệnh, màn hình và plugin đang bật. Khi tắt, worker Gemini chỉ đọc và báo cáo lại cho cuộc trò chuyện chính.",
+  "Allow ChatGPT workers to edit files and run commands": "Cho phép worker ChatGPT chỉnh sửa tệp và chạy lệnh",
+  "Let ChatGPT sub-agents (such as GPT-6) use your enabled file, command, desktop and plugin tools directly. When off, ChatGPT workers stay read-only and report back to the main chat.": "Cho phép các worker ChatGPT (như GPT-6) dùng trực tiếp toàn bộ công cụ tệp, lệnh, màn hình và plugin đang bật. Khi tắt, worker ChatGPT chỉ đọc và báo cáo lại cho cuộc trò chuyện chính."
 }

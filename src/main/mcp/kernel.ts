@@ -86,7 +86,8 @@ import {
   retiredWorkerForConversation,
   stageQueuedWorkerRevivals,
   swarmRunning,
-  isReviewerConversation
+  isReviewerConversation,
+  agentInfoForOwnedConversation
 } from '../agents.js';
 import type { SurfaceId } from './surfaces.js';
 import { noteServedRequest } from '../connector-identity.js';
@@ -1604,7 +1605,8 @@ export function createRegistrar(server: McpServer | null, ctx: ToolContext, surf
     register(name, config, unchecked) {
       names.push(name);
       const readOnly = config.annotations?.readOnlyHint === true;
-      const handler: typeof unchecked = async args => reviewerRefusal(name, readOnly, args) ?? unchecked(args);
+      const handler: typeof unchecked = async args =>
+        reviewerRefusal(name, readOnly, args) ?? workerExecutionRefusal(name, readOnly, args) ?? unchecked(args);
       handlers.set(name, { description: config.description, run: async args => {
         const parsed = await config.inputSchema.safeParseAsync(args);
         if (parsed.success) return handler(parsed.data);
@@ -1678,6 +1680,28 @@ export function reviewerRefusal(name: string, readOnly: boolean, args?: unknown)
   logInfo(`goal review: ${what} refused in the reviewer's chat, which reviews and does not change files or start workers`);
   return fail(`TOOL_DISABLED: ${what} is not available to the Goal step reviewer: it reviews the step and may run commands such as tests, ` +
     'but it does not change files or start or message workers. Report what should change instead; the Goal chat makes the changes.');
+}
+
+const WORKER_READ_ONLY_AGENT_ACTIONS = new Set(['status', 'message', 'finish']);
+
+/**
+ * Enforce the optional read-only switch (`multiAgent.chatgptWorkerWrites === false`) on ChatGPT
+ * sub-agent workers without affecting the owning Prime conversation.
+ */
+export function workerExecutionRefusal(name: string, readOnly: boolean, args?: unknown): ToolResult | null {
+  if (readOnly || getConfig().multiAgent.chatgptWorkerWrites !== false) return null;
+  const conversationId = currentCall()?.caller.conversationId;
+  if (!conversationId) return null;
+  const info = agentInfoForOwnedConversation(conversationId);
+  if (!info || info.role !== 'worker' || info.provider === 'gemini') return null;
+  const action = name === 'agents' && args && typeof args === 'object' ? (args as { action?: unknown }).action : undefined;
+  if (name === 'agents' && typeof action === 'string' && WORKER_READ_ONLY_AGENT_ACTIONS.has(action)) return null;
+  const what = name === 'agents' ? `agents${typeof action === 'string' ? ` action=${action}` : ''}` : name;
+  logInfo(`worker read-only gate: ${what} refused for ChatGPT worker chat`);
+  return fail(
+    `TOOL_DISABLED: ${what} is switched off for ChatGPT workers in Settings → Agents → Workers. ` +
+    'Inspect with read-only tools and report back to prime.'
+  );
 }
 
 // ------------------------------------------------------------------ formatters

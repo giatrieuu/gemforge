@@ -1366,6 +1366,22 @@
 
                   <label class="setting">
                     <span class="setting-text">
+                      <b>Allow Gemini workers to edit files and run commands</b>
+                      <em>Let Gemini sub-agents (such as Neon and Carbon) use your enabled file, command, desktop and plugin tools directly. When off, Gemini workers stay read-only and report back to the main chat.</em>
+                    </span>
+                    <input id="geminiWorkerWrites" type="checkbox" />
+                  </label>
+
+                  <label class="setting">
+                    <span class="setting-text">
+                      <b>Allow ChatGPT workers to edit files and run commands</b>
+                      <em>Let ChatGPT sub-agents (such as GPT-6) use your enabled file, command, desktop and plugin tools directly. When off, ChatGPT workers stay read-only and report back to the main chat.</em>
+                    </span>
+                    <input id="chatgptWorkerWrites" type="checkbox" />
+                  </label>
+
+                  <label class="setting">
+                    <span class="setting-text">
                       <b>Recover other chats’ tabs</b>
                       <em>Restore missing or unresponsive work chats. Goal and Loop chats recover automatically.</em>
                     </span>

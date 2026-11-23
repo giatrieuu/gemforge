@@ -4205,5 +4205,9 @@
   "Gemini quota reached": "Gemini quota reached",
   "This Gemini account reached its usage limit. Switch to another paired Gemini account to continue from local history.": "This Gemini account reached its usage limit. Switch to another paired Gemini account to continue from local history.",
   "Switch Account & Resume from Local History": "Switch Account & Resume from Local History",
-  "Click Connect to start the local Gemini bridge and the GemForge Core tunnel for ChatGPT sub-agents.": "Click Connect to start the local Gemini bridge and the GemForge Core tunnel for ChatGPT sub-agents."
+  "Click Connect to start the local Gemini bridge and the GemForge Core tunnel for ChatGPT sub-agents.": "Click Connect to start the local Gemini bridge and the GemForge Core tunnel for ChatGPT sub-agents.",
+  "Allow Gemini workers to edit files and run commands": "Autoriser les workers Gemini à modifier les fichiers et exécuter des commandes",
+  "Let Gemini sub-agents (such as Neon and Carbon) use your enabled file, command, desktop and plugin tools directly. When off, Gemini workers stay read-only and report back to the main chat.": "Permet aux sous-agents Gemini (tels que Neon et Carbon) d’utiliser directement vos outils activés pour les fichiers, commandes, bureau et plugins. Une fois désactivé, les workers Gemini restent en lecture seule et rendent compte au chat principal.",
+  "Allow ChatGPT workers to edit files and run commands": "Autoriser les workers ChatGPT à modifier les fichiers et exécuter des commandes",
+  "Let ChatGPT sub-agents (such as GPT-6) use your enabled file, command, desktop and plugin tools directly. When off, ChatGPT workers stay read-only and report back to the main chat.": "Permet aux sous-agents ChatGPT (tels que GPT-6) d’utiliser directement vos outils activés pour les fichiers, commandes, bureau et plugins. Une fois désactivé, les workers ChatGPT restent en lecture seule et rendent compte au chat principal."
 }

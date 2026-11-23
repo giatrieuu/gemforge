@@ -30,7 +30,9 @@ describe('portable browser-backed feature parity', () => {
         waitForSubAgents: false,
         autoWorktrees: false,
         endSleepingWorkerProcesses: false,
-        archiveWorkerChats: false
+        archiveWorkerChats: false,
+        geminiWorkerWrites: true,
+        chatgptWorkerWrites: true
       });
       expect(browserExtensionRequired(config)).toBe(true);
     }
@@ -92,11 +94,11 @@ describe('portable browser-backed feature parity', () => {
     expect(manifest.host_permissions).toEqual(
       expect.arrayContaining([
         'https://chatgpt.com/*',
-        'http://127.0.0.1:8765/*',
-        'http://127.0.0.1:8766/*',
-        'http://127.0.0.1:8767/*',
-        'http://127.0.0.1:8768/*',
-        'http://127.0.0.1:8769/*'
+        'http://127.0.0.1:28765/*',
+        'http://127.0.0.1:28766/*',
+        'http://127.0.0.1:28767/*',
+        'http://127.0.0.1:28768/*',
+        'http://127.0.0.1:28769/*'
       ])
     );
   });

@@ -8610,7 +8610,9 @@ export function chatSettingsPatch(current: Config): {
       waitForSubAgents: $<HTMLInputElement>('waitForSubAgents').checked,
       autoWorktrees: $<HTMLInputElement>('autoWorktrees').checked,
       endSleepingWorkerProcesses: $<HTMLInputElement>('endSleepingWorkerProcesses').checked,
-      archiveWorkerChats: $<HTMLInputElement>('archiveWorkerChats').checked
+      archiveWorkerChats: $<HTMLInputElement>('archiveWorkerChats').checked,
+      geminiWorkerWrites: $<HTMLInputElement>('geminiWorkerWrites').checked,
+      chatgptWorkerWrites: $<HTMLInputElement>('chatgptWorkerWrites').checked
     },
     goal: {
       enabled: current.goal.enabled, mode: current.goal.mode,
@@ -9062,6 +9064,8 @@ const CHAT_INPUTS = [
   'autoWorktrees',
   'endSleepingWorkerProcesses',
   'archiveWorkerChats',
+  'geminiWorkerWrites',
+  'chatgptWorkerWrites',
   'autoContinue',
   'customContinue',
   'goalProvider',
@@ -9224,6 +9228,16 @@ export function chatApply(state: AppState, previous?: Config): void {
     $<HTMLInputElement>('archiveWorkerChats'),
     config.multiAgent.archiveWorkerChats === true,
     previous?.multiAgent.archiveWorkerChats
+  );
+  applyChatChecked(
+    $<HTMLInputElement>('geminiWorkerWrites'),
+    config.multiAgent.geminiWorkerWrites === true,
+    previous?.multiAgent.geminiWorkerWrites
+  );
+  applyChatChecked(
+    $<HTMLInputElement>('chatgptWorkerWrites'),
+    config.multiAgent.chatgptWorkerWrites !== false,
+    previous?.multiAgent.chatgptWorkerWrites
   );
 
   // The model and reasoning selects are painted by applyChatModels above, which resolves a saved

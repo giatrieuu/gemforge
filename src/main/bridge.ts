@@ -975,15 +975,22 @@ function geminiPrimeToolAllowed(input: { surface: SurfaceId; name: string }): bo
   return geminiPrimeSurfaces().includes(input.surface);
 }
 
-/** Branch A: the reviewer table, plus apply_patch only when the user opted Gemini workers into writes. */
+/** Branch A: the reviewer table by default, or full enabled execution tools (except ask_user_to_run / spawn) when geminiWorkerWrites is enabled. */
+function geminiWorkerSurfaces(): SurfaceId[] {
+  return getConfig().multiAgent.geminiWorkerWrites === true ? geminiPrimeSurfaces() : ['core'];
+}
+
 function geminiWorkerCoreToolNames(): Set<string> {
-  return getConfig().multiAgent.geminiWorkerWrites === true
-    ? new Set([...GEMINI_BRIDGE_CORE_TOOLS, 'apply_patch']) : GEMINI_BRIDGE_CORE_TOOLS;
+  if (getConfig().multiAgent.geminiWorkerWrites !== true) return GEMINI_BRIDGE_CORE_TOOLS;
+  const names = new Set([...GEMINI_BRIDGE_CORE_TOOLS, ...geminiPrimeCoreToolNames()]);
+  names.delete('ask_user_to_run');
+  return names;
 }
 
 function geminiMcpToolAllowed(input: { surface: SurfaceId; name: string; args?: Record<string, unknown> }): boolean {
-  if (input.surface !== 'core' || !geminiWorkerCoreToolNames().has(input.name)) return false;
-  if (input.name !== 'agents') return true;
+  if (!geminiWorkerSurfaces().includes(input.surface)) return false;
+  if (input.surface === 'core' && !geminiWorkerCoreToolNames().has(input.name)) return false;
+  if (input.surface !== 'core' || input.name !== 'agents') return true;
   const args = input.args;
   if (args?.['action'] === 'finish' || args?.['action'] === 'status') return true;
   if (args?.['action'] !== 'message' || args['target_run_id'] !== undefined) return false;
@@ -4546,7 +4553,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const prime = scopeBody['scope'] === 'prime';
     if (prime && !(await geminiPrimeCatalogPermitted(req, scopeBody)))
       return json(res, 403, { error: 'gemini_prime_scope_unverified' }, origin);
-    const allowedSurfaces: SurfaceId[] = prime ? geminiPrimeSurfaces() : ['core'];
+    const allowedSurfaces: SurfaceId[] = prime ? geminiPrimeSurfaces() : geminiWorkerSurfaces();
     const requested = url.searchParams.get('surface');
     if (requested !== null && requested !== 'all' && !allowedSurfaces.includes(requested as SurfaceId)) {
       return json(res, 400, { error: 'bad_surface' }, origin);

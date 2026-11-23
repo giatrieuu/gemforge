@@ -281,6 +281,8 @@ app.whenReady().then(async () => {
       // Every Setup step's check mark, done and ready; the green marks once sat low and right.
       await showPage('setup');
       await js(`document.querySelectorAll('.setup-rail li').forEach(li => { li.classList.add('is-done'); li.classList.remove('is-current'); })`);
+      // Compare resting glyph ink, not a frame of the rail's 160ms color transition.
+      await js(`for (const animation of document.getAnimations()) if (Number.isFinite(animation.effect.getComputedTiming().endTime)) animation.finish()`);
       const marks = await js(`document.querySelectorAll('.setup-rail-mark').length`);
       assert.ok(marks >= 7, 'All Setup steps are on the rail');
       for (let index = 0; index < marks; index++) {

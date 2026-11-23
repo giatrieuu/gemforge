@@ -4,6 +4,7 @@ import type { WorkspaceTerminalEvent, WorkspaceTerminalInfo } from '../shared/wo
 import type { ApprovalCardView } from '../shared/approval-wait.js';
 import type { DictationEvent } from '../shared/dictation.js';
 import type { ChatModelCatalog } from '../shared/chat-models.js';
+import type { GeminiModelCatalog } from '../shared/gemini-models.js';
 import type { GoalModel } from '../shared/goal-reasoning.js';
 import type { TaskProgress } from '../shared/task-progress.js';
 import type { BrowserPreferences } from '../shared/browser-preferences.js';
@@ -436,6 +437,17 @@ const api = {
     ipcRenderer.on('chatModels:changed', wrapped);
     return () => ipcRenderer.removeListener('chatModels:changed', wrapped);
   },
+  /** Gemini Web's dynamic native-mode catalog (state/gemini-models.json), per paired account slot. */
+  getGeminiModels: () => call<GeminiModelCatalog>('geminiModels:get'),
+  requestGeminiModels: (slotId: string | null = null) => call<GeminiModelCatalog>('geminiModels:request', { slotId }),
+  onGeminiModelsChanged: (listener: (catalog: GeminiModelCatalog) => void): (() => void) => {
+    const wrapped = (_event: unknown, catalog: GeminiModelCatalog): void => listener(catalog);
+    ipcRenderer.on('geminiModels:changed', wrapped);
+    return () => ipcRenderer.removeListener('geminiModels:changed', wrapped);
+  },
+  /** Quota failover: continue this session on another paired Gemini account from local history. */
+  switchGeminiAndResume: (id: string, targetSlotId: string) =>
+    call<SessionControlsView>('session:switchGeminiAndResume', { id, targetSlotId }),
   getSessionControls: (id: string) => call<SessionControlsView>('sessions:controls', { id }),
   resumeAutomaticSends: () => call<boolean>('automation:resumeNow'),
   answerUserRequest: (id: string, requestId: string, answer: 'done' | 'skipped') =>

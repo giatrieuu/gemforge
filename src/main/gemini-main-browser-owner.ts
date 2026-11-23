@@ -1,6 +1,7 @@
 /** Native-approved, profile-bound Gemini accounts. A shared bridge token never enrolls a profile. */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { geminiWorkerModel, requiredGeminiAccount, type GeminiAccountTier } from '../shared/gemini-account-routing.js';
+import type { GeminiModelCatalog } from '../shared/gemini-models.js';
 import { sawGeminiProfileChallenge } from './gemini-profile-challenge.js';
 import { verifiedGeminiProfile, type VerifiedGeminiProfile } from './gemini-chrome-profiles.js';
 
@@ -88,6 +89,13 @@ export class GeminiMainBrowserOwner {
     return this.grantForBrowser(evidence)?.tier ?? null;
   }
 
+  slotIdForBrowserId(browserId: string | null): GeminiSlotId | null {
+    if (!browserId) return null;
+    for (const grant of this.grants.values())
+      if (grant.browserId === browserId) return grant.slotId;
+    return null;
+  }
+
   listSlots(now = Date.now()): GeminiSlotInfo[] {
     return [...this.grants.values()].map(grant => ({
       id: grant.slotId, label: grant.label, tier: grant.tier,
@@ -171,8 +179,8 @@ export class GeminiMainBrowserOwner {
   }
 
   /** Never redirect Carbon to Pro or Neon/Hydrogen/legacy Argon to another Google login. */
-  canServeModel(model: unknown, now = Date.now()): boolean {
-    return geminiWorkerModel(model) && this.isEnrolled(now, requiredGeminiAccount(model));
+  canServeModel(model: unknown, now = Date.now(), catalog?: GeminiModelCatalog | null): boolean {
+    return geminiWorkerModel(model, catalog) && this.isEnrolled(now, requiredGeminiAccount(model, catalog));
   }
 
   /**
@@ -351,6 +359,17 @@ export class GeminiMainBrowserOwner {
     return this.verifyForTier(evidence, 'ultra', now) ? 'ultra' : null;
   }
 
+  /**
+   * The paired account slot this exact browser proves, whether or not it is the selected one
+   * for its tier. Model discovery and a cross-account resume address a specific slot; work that
+   * follows the selected account keeps using `authenticatedTier`.
+   */
+  authenticatedSlot(evidence: MainGeminiBrowserEvidence, now = Date.now()): { slotId: GeminiSlotId; tier: GeminiAccountTier } | null {
+    for (const grant of this.grants.values())
+      if (this.verifySlot(evidence, grant.slotId, now)) return { slotId: grant.slotId, tier: grant.tier };
+    return null;
+  }
+
   /** Used only for rollback after OS-encrypted persistence refuses a newly enrolled grant. */
   snapshotForBrowser(evidence: BrowserIdentity): string | null {
     const grant = this.grantForBrowser(evidence);
@@ -429,9 +448,9 @@ export class GeminiMainBrowserOwner {
     return timingSafeEqual(createHash('sha256').update(evidence.proof, 'utf8').digest(), grant.secretDigest);
   }
 
-  verifyForModel(evidence: MainGeminiBrowserEvidence, model: unknown, now = Date.now()): boolean {
-    return geminiWorkerModel(model) &&
-      this.verifyForTier(evidence, requiredGeminiAccount(model), now);
+  verifyForModel(evidence: MainGeminiBrowserEvidence, model: unknown, now = Date.now(), catalog?: GeminiModelCatalog | null): boolean {
+    return geminiWorkerModel(model, catalog) &&
+      this.verifyForTier(evidence, requiredGeminiAccount(model, catalog), now);
   }
 
   revoke(slotId?: GeminiSlotId): void {

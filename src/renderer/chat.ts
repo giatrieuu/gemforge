@@ -18,6 +18,8 @@ import { currentLanguage, ui, t, tn } from './i18n.js';
 import { APP_COMMANDS, initSkills } from './skills.js';
 import { imageStorageButton } from './image-storage.js';
 import { applyChatModels, applyComposerSessionModel, initChatModels, confirmedComposerModel, composerSendModel, ensureComposerModel, chatModelName } from './chat-models.js';
+import { applyGeminiModels, applyGeminiComposerSessionModel, initGeminiModels, geminiComposerSendModel } from './gemini-models.js';
+import { normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
 import { marked, Marked, type TokenizerAndRendererExtension } from 'marked';
 import { safeExternalLink } from '../shared/external-link.js';
 import { AGENT_STATE_WORDS, createAgentPanel, workerName, workerSlotLimit } from './agent-panel.js';
@@ -1547,7 +1549,7 @@ function runSlashCommand(name: string): void {
   // open popups after it has passed.
   const afterClick = (open: () => void): void => { window.setTimeout(open, 0); };
   if (name === 'model' || name === 'reasoning') afterClick(() => {
-    const menu = $<HTMLDetailsElement>('modelMenu');
+    const menu = $<HTMLDetailsElement>(activeComposerProvider() === 'gemini' ? 'geminiModelMenu' : 'modelMenu');
     menu.open = true;
     menu.querySelector<HTMLElement>('summary')?.focus();
   });
@@ -3751,6 +3753,107 @@ function applyUserRequests(sessionId: string | null, requests: UserRequestView[]
  * stopped reporting, an activity window that ran out. Read once, the caption counted on for six
  * hours. While it counts, it asks again now and then; any other refresh resets the interval.
  */
+function activeComposerProvider(): ChatProvider {
+  if (selectedId === null) {
+    if (newChatBranch) return 'chatgpt';
+    return normalizeChatProvider(deps.state()?.config.ui.newChatProvider);
+  }
+  const summary = sessions.find(row => row.id === selectedId);
+  const opening = pendingComposerInputs.find(row => row.opening && row.sessionId === selectedId && ['queued', 'browser'].includes(row.state));
+  return normalizeChatProvider(summary?.provider ?? opening?.provider);
+}
+
+function isTopLevelGeminiComposer(): boolean {
+  if (selectedId !== null) {
+    const summary = sessions.find(row => row.id === selectedId);
+    if (summary?.origin?.kind === 'worker' || summary?.origin?.kind === 'helper') return false;
+  }
+  return activeComposerProvider() === 'gemini';
+}
+
+function currentGeminiChatMode(): 'chat' | 'task' {
+  const select = document.getElementById('geminiChatMode') as HTMLSelectElement | null;
+  return select?.value === 'task' ? 'task' : 'chat';
+}
+
+function paintGeminiComposerControls(): void {
+  const isGemini = activeComposerProvider() === 'gemini';
+  const isTopLevelGemini = isTopLevelGeminiComposer();
+  const gptMenu = document.getElementById('modelMenu') as HTMLDetailsElement | null;
+  const geminiMenu = document.getElementById('geminiModelMenu') as HTMLDetailsElement | null;
+  if (gptMenu) {
+    gptMenu.hidden = isGemini;
+    if (isGemini) gptMenu.open = false;
+  }
+  if (geminiMenu) {
+    geminiMenu.hidden = !isGemini;
+    if (!isGemini) geminiMenu.open = false;
+  }
+  const modeSwitch = document.getElementById('geminiChatModeSwitch');
+  if (modeSwitch) {
+    modeSwitch.hidden = !isTopLevelGemini;
+    const mode = currentGeminiChatMode();
+    for (const button of modeSwitch.querySelectorAll<HTMLButtonElement>('[data-gemini-chat-mode]')) {
+      button.setAttribute('aria-checked', String(button.dataset.geminiChatMode === mode));
+    }
+  }
+}
+
+type GeminiFailoverTarget = { slotId: string; label: string; tier: 'pro' | 'ultra'; active: boolean };
+type GeminiControlsProjection = {
+  geminiQuotaExhausted?: boolean;
+  geminiFailoverTargets?: GeminiFailoverTarget[];
+};
+let geminiFailoverBusy = false;
+
+function paintGeminiFailover(sessionId: string | null, controls: GeminiControlsProjection | null): void {
+  const host = document.getElementById('geminiFailover');
+  if (!host) return;
+  const targets = sessionId && controls?.geminiQuotaExhausted === true ? (controls.geminiFailoverTargets ?? []) : [];
+  if (!sessionId || !targets.length) {
+    host.hidden = true;
+    delete host.dataset.signature;
+    host.replaceChildren();
+    return;
+  }
+  const signature = JSON.stringify([sessionId, targets, geminiFailoverBusy]);
+  if (host.dataset.signature === signature) return;
+  host.dataset.signature = signature;
+  host.hidden = false;
+  const label = el('span', 'gemini-failover-label', () => t('Gemini quota reached'));
+  const buttons = targets.map(target => {
+    const button = el(
+      'button',
+      'btn',
+      () => `${t('Switch Account & Resume from Local History')} · ${target.label} (${target.tier.toUpperCase()})`
+    ) as HTMLButtonElement;
+    button.type = 'button';
+    button.dataset.geminiFailoverSlot = target.slotId;
+    button.disabled = geminiFailoverBusy;
+    button.addEventListener('click', async () => {
+      if (geminiFailoverBusy || selectedId !== sessionId) return;
+      const switchFn = (api as typeof api & {
+        switchGeminiAndResume?: (id: string, targetSlotId: string) => ReturnType<typeof api.getSessionControls>;
+      }).switchGeminiAndResume;
+      if (!switchFn) return;
+      geminiFailoverBusy = true;
+      paintGeminiFailover(sessionId, controls);
+      try {
+        const updated = await run(switchFn(sessionId, target.slotId));
+        if (updated && selectedId === sessionId) {
+          await refreshSessionControls();
+        }
+        void loadSessions();
+      } finally {
+        geminiFailoverBusy = false;
+        if (selectedId === sessionId) void refreshSessionControls();
+      }
+    });
+    return button;
+  });
+  host.replaceChildren(label, ...buttons);
+}
+
 let controlsAskedAt = 0;
 const RUNNING_CONTROLS_RECHECK_MS = 20_000;
 async function refreshSessionControls(): Promise<void> {
@@ -3768,12 +3871,14 @@ async function refreshSessionControls(): Promise<void> {
     for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary']) $(action).hidden = true;
     // The previous chat's offer must not stay on the next one (CodeRabbit on #2019).
     clearSummaryOffer();
+    paintGeminiFailover(null, null);
   }
   paintAutomationSwitch();
   if (!id) { controlledSessionId = null; controlledTurnId = null; controlledHeldTurnId = null; controlledPageless = false; paintDeliveryControls(); menu.hidden = false;
     $<HTMLTextAreaElement>('sessionObjective').disabled = false;
     paintTaskActions();
     for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary']) $(action).hidden = true;
+    paintGeminiFailover(null, null);
     return; }
   const opening = pendingComposerInputs.find(row => row.opening && row.sessionId === id && ['queued', 'browser'].includes(row.state));
   if (!sessions.find(row => row.id === id)?.conversationId) {
@@ -3789,6 +3894,7 @@ async function refreshSessionControls(): Promise<void> {
     objective.value = opening?.objective ?? ''; objective.disabled = true;
     objective.dataset.sessionId = id;
     for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary']) $(action).hidden = true;
+    paintGeminiFailover(null, null);
     paintAutomationSwitch(); paintDeliveryControls(); repaintHeld();
     return;
   }
@@ -3796,6 +3902,7 @@ async function refreshSessionControls(): Promise<void> {
   if (generation !== controlsGeneration || id !== selectedId) return;
   if (!controls) controlsRefreshNeeded = true;
   renderAgentPlan(planHost, id, controls?.plan ?? null);
+  paintGeminiFailover(id, (controls as GeminiControlsProjection | null) ?? null);
   // A failed read is not an empty list: keep the last view instead of calling steps gone (CodeRabbit on #2049).
   if (controls) applyUserRequests(id, controls.userRequests ?? [], askedAt);
   controlledSessionId = id;
@@ -6974,9 +7081,12 @@ function paintDetail(followBottom = historyBefore === null): void {
   paintStateLine();
   paintBackgroundProcesses();
   const summary = sessions.find((s) => s.id === selectedId) ?? null;
-  applyComposerSessionModel(selectedId ? `${selectedId}:${selectionGeneration}` : null, composerSessionSelection(summary) ?? null);
+  const sessionSelection = composerSessionSelection(summary) ?? null;
+  applyComposerSessionModel(selectedId ? `${selectedId}:${selectionGeneration}` : null, sessionSelection);
+  applyGeminiComposerSessionModel(selectedId ? `${selectedId}:${selectionGeneration}` : null, sessionSelection);
+  paintGeminiComposerControls();
   const config = deps.state()?.config;
-  if (config) paintContextMeter(summary, config, confirmedComposerModel());
+  if (config) paintContextMeter(summary, config, activeComposerProvider() === 'gemini' ? geminiComposerSendModel() : confirmedComposerModel());
   const project = selectedLocalProject();
   $('chatProjectContext').hidden = !project;
   $('chatProjectName').textContent = project?.name ?? '';
@@ -9031,9 +9141,21 @@ export function chatApply(state: AppState, previous?: Config): void {
   if (sendCheckConfigured !== !!config.ui.sendCheckUrl) { sendCheckConfigured = !!config.ui.sendCheckUrl; paintPendingInputs(); }
   if (visible && selectedId) void refreshSessionControls();
   applyChatModels(config, previous);
+  applyGeminiModels(config);
+  const uiCfg = config.ui as Config['ui'] & { geminiChatMode?: 'chat' | 'task' };
+  const priorUiCfg = previous?.ui as (Config['ui'] & { geminiChatMode?: 'chat' | 'task' }) | undefined;
+  const geminiModeSelect = document.getElementById('geminiChatMode') as HTMLSelectElement | null;
+  if (geminiModeSelect) {
+    const configuredMode = uiCfg.geminiChatMode === 'task' ? 'task' : 'chat';
+    if (priorUiCfg?.geminiChatMode !== uiCfg.geminiChatMode || geminiModeSelect.dataset.edited !== 'true') {
+      geminiModeSelect.value = configuredMode;
+      delete geminiModeSelect.dataset.edited;
+    }
+  }
+  paintGeminiComposerControls();
   // After the picker took this state: the meter's Pro rule reads the picker, and before it could
   // still describe the previous model and fill a Pro chat toward a compaction point it never uses.
-  paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, confirmedComposerModel());
+  paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, activeComposerProvider() === 'gemini' ? geminiComposerSendModel() : confirmedComposerModel());
 
   applyChatChecked($<HTMLInputElement>('autoCompact'), config.compaction.auto, previous?.compaction.auto);
   applyChatValue(
@@ -9758,9 +9880,9 @@ async function retryPlannedInput(entry: InputEntry): Promise<void> {
   if (dismissedInputNotices.has(entry.id) || entry.stagesApplied || !['failed', 'cancelled'].includes(entry.state)) return;
   // The outbox retains the authored workflow after failure. Retry that payload, not
   // its stage-one display text, and never revive the old browser claim/receipt.
-  const { sessionId, projectId, text, objective, stages, images, attachments, attachmentDelivery, automation, loopAfterTurn, model, reasoningEffort, afterTurn } = entry;
+  const { sessionId, projectId, text, objective, stages, images, attachments, attachmentDelivery, automation, loopAfterTurn, model, reasoningEffort, afterTurn, provider, geminiChatMode } = entry;
   const args: InputArgs = { id: crypto.randomUUID(), sessionId, projectId, text, objective, stages, images, attachments, attachmentDelivery,
-    automation, loopAfterTurn, model, reasoningEffort, afterTurn, mode: entry.requestedMode ?? entry.mode, dueAt: Date.now() };
+    automation, loopAfterTurn, model, reasoningEffort, afterTurn, ...(provider ? { provider } : {}), ...(geminiChatMode ? { geminiChatMode } : {}), mode: entry.requestedMode ?? entry.mode, dueAt: Date.now() };
   const generation = selectionGeneration;
   // Hide during the attempt, but persist dismissal only after its replacement is durable.
   dismissedInputNotices.add(entry.id); void refreshInputQueue();
@@ -9867,9 +9989,11 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
     }
     return;
   }
+  const sendingGemini = activeComposerProvider() === 'gemini';
+  const geminiChatMode = isTopLevelGeminiComposer() ? currentGeminiChatMode() : undefined;
   const discoveryGeneration = ++composerDiscoveryGeneration;
   const discoverySelection = selectionGeneration, discoverySession = selectedId, discoveryDraft = authoredComposerText();
-  const modelSettings = composerSendModel() ?? await ensureComposerModel();
+  const modelSettings = sendingGemini ? geminiComposerSendModel() : (composerSendModel() ?? await ensureComposerModel());
   // Discovery can outlive navigation or draft edits. Only the latest unchanged
   // authored send may continue; a second click must never send the same text twice.
   if (discoveryGeneration !== composerDiscoveryGeneration || discoverySelection !== selectionGeneration || discoverySession !== selectedId ||
@@ -9900,8 +10024,12 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
     ? { sessionId: newChatBranch.sessionId, conversationId: newChatBranch.conversationId, messageId: newChatBranch.messageId }
     : reserved?.origin?.branchOf && reserved.origin.fromSessionId && !reserved.conversationId
       ? { sessionId: reserved.origin.fromSessionId, ...reserved.origin.branchOf } : undefined;
+  const geminiFields = {
+    ...(sendingGemini ? { provider: 'gemini' as const } : {}),
+    ...(geminiChatMode ? { geminiChatMode } : {})
+  };
   setStartingInput(id, { id, sessionId, projectId, text, ...attachmentPayload, ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn',
-    dueAt, ...modelSettings, state: 'queued', owner: null, createdAt: dueAt, conversationId: null });
+    dueAt, ...modelSettings, ...geminiFields, state: 'queued', owner: null, createdAt: dueAt, conversationId: null });
   replaceComposerDraft();
   input.value = ''; inputDrafts.delete(key);
   // The edit is on its way; the composer gets back the draft it held before the edit began.
@@ -9920,7 +10048,7 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
   void refreshInputQueue();
   paintDeliveryControls();
   try {
-    const result = await run(api.sendInput({ id, sessionId, projectId, text, ...attachmentPayload, ...(picture ? { imageRequest: true as const } : {}), ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, automation: mode === 'finish' ? undefined : $<HTMLSelectElement>('chatAutomation').value as InputAutomation, loopAfterTurn: openingLoopDelivery(), mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn', dueAt, ...modelSettings }));
+    const result = await run(api.sendInput({ id, sessionId, projectId, text, ...attachmentPayload, ...(picture ? { imageRequest: true as const } : {}), ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, automation: mode === 'finish' ? undefined : $<HTMLSelectElement>('chatAutomation').value as InputAutomation, loopAfterTurn: openingLoopDelivery(), mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn', dueAt, ...modelSettings, ...geminiFields }));
     if (cancelledStarts.has(id)) return;
     if (!result) {
       // A disk failure after outbox commit still owns this input. Keep its exact
@@ -10023,7 +10151,10 @@ function selectSession(id: string): void {
   selectedId = id;
   refreshBackgroundProcesses();
   const selected = sessions.find(row => row.id === id);
-  applyComposerSessionModel(`${id}:${selectionGeneration}`, composerSessionSelection(selected) ?? null);
+  const selectedModel = composerSessionSelection(selected) ?? null;
+  applyComposerSessionModel(`${id}:${selectionGeneration}`, selectedModel);
+  applyGeminiComposerSessionModel(`${id}:${selectionGeneration}`, selectedModel);
+  paintGeminiComposerControls();
   const parent = selected?.origin?.kind === 'worker' ? selected.origin.fromSessionId : null;
   if (parent) expandedWorkers.add(parent);
   selectedProjectId = projectGroup(parent ? sessions.find(row => row.id === parent)?.projectId : selected?.projectId);
@@ -10094,6 +10225,8 @@ function selectNewChat(projectId: string | null = null, branch: typeof newChatBr
   sendAnchor = null; readingAfterSend = false; readerAtEnd = true;
   if (projectId) expandedProjects.add(projectId);
   applyComposerSessionModel(null, null);
+  applyGeminiComposerSessionModel(null, null);
+  paintGeminiComposerControls();
   // New Chat selects its existing draft, just like a session. Navigation is not
   // permission to discard authored text, attachments or a prepared workflow.
   $('inputQueue').replaceChildren();
@@ -10183,7 +10316,22 @@ export function initChat(next: Deps): void {
   initChatModels(() => {
     paintLoopDelivery();
     const config = deps.state()?.config;
-    if (config) paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, confirmedComposerModel());
+    if (config && activeComposerProvider() !== 'gemini') paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, confirmedComposerModel());
+  });
+  initGeminiModels(() => {
+    const config = deps.state()?.config;
+    if (config && activeComposerProvider() === 'gemini') paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, geminiComposerSendModel());
+  });
+  document.getElementById('geminiChatModeSwitch')?.addEventListener('click', event => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-gemini-chat-mode]');
+    const select = document.getElementById('geminiChatMode') as HTMLSelectElement | null;
+    if (!button || !select) return;
+    const nextMode = button.dataset.geminiChatMode === 'task' ? 'task' : 'chat';
+    if (select.value === nextMode && select.dataset.edited === 'true') return;
+    select.value = nextMode;
+    select.dataset.edited = 'true';
+    paintGeminiComposerControls();
+    void deps.save();
   });
   $('queueAtFinish').addEventListener('click', () => {
     if ($('queueAtFinish').hidden) return;
@@ -10277,7 +10425,9 @@ export function initChat(next: Deps): void {
       if (!id) {
         const draft = objective.value, mode = $<HTMLSelectElement>('sessionObjectiveMode').value as 'goal' | 'loop';
         if (!draft.trim()) return;
-        const settings = confirmedComposerModel();
+        const openingGemini = activeComposerProvider() === 'gemini';
+        const openingGeminiMode = isTopLevelGeminiComposer() ? currentGeminiChatMode() : undefined;
+        const settings = openingGemini ? geminiComposerSendModel() : confirmedComposerModel();
         if (!settings) { toast(t('Reload model choices and select an available model and thinking effort before sending.')); return; }
         closeObjectiveEditor();
         const selection = selectionGeneration, intent = goalIntentGeneration, requestId = crypto.randomUUID();
@@ -10298,6 +10448,8 @@ export function initChat(next: Deps): void {
           const dueAt = Date.now(), inputId = crypto.randomUUID();
           const entry: InputEntry = { id: inputId, sessionId: null, projectId, text: opening.reply, objective: draft.trim(), authoredSource: 'objective', automation: mode,
             loopAfterTurn: openingLoopDelivery(),
+            ...(openingGemini ? { provider: 'gemini' as const } : {}),
+            ...(openingGeminiMode ? { geminiChatMode: openingGeminiMode } : {}),
             mode: 'auto', dueAt, model, reasoningEffort, state: 'queued', owner: null, createdAt: dueAt, conversationId: null };
           setStartingInput(inputId, entry); pendingNewInput = { id: inputId, generation: selection };
           goalProgress = { requestId, selection, inputId, phase: 'queued', text: '' }; paintDeliveryControls();

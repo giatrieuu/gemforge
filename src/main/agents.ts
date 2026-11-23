@@ -17,6 +17,9 @@ import { randomUUID } from 'node:crypto';
 import type { AgentInfo, AgentMessage, AgentState, ReasoningEffort, SwarmState } from '../shared/session.js';
 import { normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
 import { geminiWorkerModel } from '../shared/gemini-account-routing.js';
+import { normalizeGeminiSuccessorMap, resolveGeminiModel } from '../shared/gemini-models.js';
+import { getGeminiModels } from './gemini-models.js';
+import { mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
 import { REASONING_EFFORTS, isReasoningEffort } from '../shared/session.js';
 import { getConfig } from './config.js';
 import { setWorkerSlotSource, workerSlotsRefusal } from './chats-at-once.js';
@@ -2234,16 +2237,32 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
         normalizeModel(index, worker.model === undefined ? getConfig().multiAgent.defaultModel : worker.model),
         normalizeReasoningEffort(index, worker.reasoning_effort === undefined ? getConfig().multiAgent.defaultReasoning : worker.reasoning_effort),
         worker.model === undefined, worker.reasoning_effort === undefined, observedModels, defaultNotes);
-    const model = requested.model, reasoningEffort = requested.effort;
+    let model = requested.model;
+    const reasoningEffort = requested.effort;
     if (provider === 'gemini') {
-      // Registry approval is a prerequisite, not a claim of provider availability.
-      // Unknown native labels are only candidates: never auto-promote or alias.
-      if (!geminiWorkerModel(model))
-        throw new AgentError(`Worker ${index + 1}: Gemini needs an explicit native model id (neon, hydrogen, carbon, or legacy argon)`);
-      if (!reasoningEffort || !['low', 'medium', 'high'].includes(reasoningEffort))
+      const geminiCatalog = getGeminiModels();
+      const successorMap = normalizeGeminiSuccessorMap(getConfig().ui.geminiSuccessorMap);
+      const enrolledTiers = process.env.COS_GEMINI_STAGING === '1'
+        ? []
+        : (['pro', 'ultra'] as const).filter(tier => mainGeminiBrowserOwner.isEnrolled(Date.now(), tier));
+      const resolved = resolveGeminiModel(model, geminiCatalog, {
+        successorMap,
+        ...(enrolledTiers.length > 0 ? { availableTiers: enrolledTiers } : {})
+      });
+      if (resolved) {
+        model = resolved.id;
+        if (!reasoningEffort || !resolved.efforts.includes(reasoningEffort))
+          throw new AgentError(`Worker ${index + 1}: Gemini thinking must be ${resolved.efforts.join(', ')}`);
+      } else if (model === 'argon' && !successorMap['argon']) {
+        if (!reasoningEffort || !['low', 'medium', 'high'].includes(reasoningEffort))
+          throw new AgentError(`Worker ${index + 1}: Gemini thinking must be low, medium, or high`);
+      } else if (!geminiWorkerModel(model, geminiCatalog)) {
+        throw new AgentError(`Worker ${index + 1}: Gemini needs an explicit native model id or alias (gemini-flagship, gemini-fast, neon, hydrogen, carbon, or legacy argon)`);
+      } else if (!reasoningEffort || !['low', 'medium', 'high'].includes(reasoningEffort)) {
         throw new AgentError(`Worker ${index + 1}: Gemini thinking must be low, medium, or high`);
+      }
       if (process.env.COS_GEMINI_STAGING !== '1' && getConfig().ui.geminiWorkersPaused === true)
-        throw new AgentError(`Worker ${index + 1}: Gemini Web workers are currently paused in Chat On Steroids. Resume Gemini workers in Settings or the Gemini extension popup, or spawn a ChatGPT worker instead.`);
+        throw new AgentError(`Worker ${index + 1}: Gemini Web workers are currently paused in GemForge. Resume Gemini workers in Settings or the Gemini extension popup, or spawn a ChatGPT worker instead.`);
     } else validateWorkerModel(index, model, reasoningEffort, observedModels);
     // Composed once, here, and stored as *the* task. Everything downstream — the bootstrap
     // the browser types, the repeated-spawn match, the status table, the snapshot — then

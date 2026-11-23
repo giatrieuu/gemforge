@@ -530,3 +530,250 @@ it('6.9 avoids minimized Chrome windows in groupTargetWindow when a normal/maxim
     active: false
   });
 });
+
+type GeminiTab = { id: number; windowId: number; url?: string; pendingUrl?: string; pinned?: boolean; incognito?: boolean; active?: boolean };
+function geminiWindowHarness(options: {
+  tabs?: GeminiTab[];
+  windows?: Win[];
+  tier?: 'pro' | 'ultra';
+  slotId?: string;
+  ownedWindowId?: number | null;
+  ownedTabIds?: number[];
+} = {}) {
+  const tabs = new Map((options.tabs ?? []).map(tab => [tab.id, { ...tab }]));
+  const windows = new Map((options.windows ?? []).map(win => [win.id, { type: 'normal', state: 'normal', incognito: false, ...win }]));
+  const session: Record<string, unknown> = {
+    ...(options.ownedWindowId !== undefined && options.ownedWindowId !== null ? { geminiOwnedWindowId: options.ownedWindowId } : {}),
+    ...(options.ownedTabIds ? { geminiOwnedTabIds: [...options.ownedTabIds] } : {})
+  };
+  const onCreatedListeners: Array<(tab: GeminiTab) => void> = [];
+  const onRemovedListeners: Array<(tabId: number, info: { windowId: number; isWindowClosing: boolean }) => void> = [];
+  let nextId = 500;
+  const createTab = vi.fn(async (o: { windowId: number; url: string; active?: boolean }) => {
+    const created: GeminiTab = { id: nextId++, windowId: o.windowId, url: 'about:blank', pendingUrl: o.url, active: o.active === true };
+    tabs.set(created.id, created);
+    for (const fn of onCreatedListeners) fn({ ...created });
+    return { ...created };
+  });
+  const removeTab = vi.fn(async (id: number) => {
+    const existing = tabs.get(id);
+    tabs.delete(id);
+    if (existing) {
+      const remaining = [...tabs.values()].filter(t => t.windowId === existing.windowId);
+      for (const fn of onRemovedListeners) fn(id, { windowId: existing.windowId, isWindowClosing: remaining.length === 0 });
+    }
+  });
+  const protectCreatedTab = vi.fn(async () => undefined);
+  const grant = {
+    proof: 'a'.repeat(64),
+    tier: options.tier ?? 'pro',
+    browserId: 'browser-slot-1',
+    port: 28765,
+    ...(options.slotId ? { slotId: options.slotId } : {})
+  };
+  const ctx: Record<string, any> = {
+    URL,
+    URLSearchParams,
+    Promise,
+    Date,
+    encodeURIComponent,
+    PORTS: [28765],
+    port: 28765,
+    browserId: 'browser-slot-1',
+    token: 'paired-token',
+    disconnected: false,
+    discardProtectedTabs: {},
+    tabDocuments: {},
+    persistLive: async () => undefined,
+    isChatGptUrl: (v: string) => /^https:\/\/(chatgpt\.com|chat\.openai\.com)\//.test(v),
+    isGeminiUrl: (v: string) => /^https:\/\/gemini\.google\.com\/app(?:\/[0-9a-f]{16})?\/?(?:[?#]|$)/i.test(String(v || '')),
+    cleanConversationId: (v: unknown) => typeof v === 'string' ? v : null,
+    conversationForTab: () => null,
+    commandModelSlug: (v: unknown) => typeof v === 'string' && /^[A-Za-z0-9._:-]{1,80}$/.test(v.trim()) ? v.trim() : null,
+    commandReasoningEffort: (v: unknown) => typeof v === 'string' ? v.trim().toLowerCase() : null,
+    protectCreatedTab,
+    chrome: {
+      storage: {
+        session: {
+          get: async () => ({ ...session }),
+          set: async (v: object) => { Object.assign(session, v); },
+          remove: async (keys: string | string[]) => {
+            for (const k of Array.isArray(keys) ? keys : [keys]) delete session[k];
+          }
+        },
+        local: { get: async () => ({}), set: async () => {}, remove: async () => {} }
+      },
+      tabs: {
+        query: async () => [...tabs.values()].map(t => ({ ...t })),
+        create: createTab,
+        remove: removeTab,
+        update: vi.fn(async (id: number, patch: object) => {
+          if (tabs.has(id)) Object.assign(tabs.get(id)!, patch);
+          return tabs.get(id);
+        }),
+        get: async (id: number) => {
+          if (!tabs.has(id)) throw new Error('No tab');
+          return { ...tabs.get(id)! };
+        },
+        onCreated: { addListener: (fn: (tab: GeminiTab) => void) => { onCreatedListeners.push(fn); } },
+        onRemoved: { addListener: (fn: (tabId: number, info: { windowId: number; isWindowClosing: boolean }) => void) => { onRemovedListeners.push(fn); } }
+      },
+      windows: {
+        getAll: async (o?: { populate?: boolean }) => [...windows.values()].map(w => ({
+          ...w,
+          ...(o?.populate ? { tabs: [...tabs.values()].filter(t => t.windowId === w.id).map(t => ({ ...t })) } : {})
+        })),
+        get: async (id: number, o?: { populate?: boolean }) => {
+          if (!windows.has(id)) throw new Error('Window closed');
+          return {
+            ...windows.get(id)!,
+            ...(o?.populate ? { tabs: [...tabs.values()].filter(t => t.windowId === id).map(t => ({ ...t })) } : {})
+          };
+        },
+        create: vi.fn(),
+        update: vi.fn(async (id: number, patch: object) => {
+          if (windows.has(id)) Object.assign(windows.get(id)!, patch);
+          return windows.get(id);
+        })
+      }
+    }
+  };
+  const api = vm.runInNewContext(
+    `${code}
+    geminiMainGrant = __grant;
+    geminiOwnedWindowId = __ownedWindowId;
+    geminiOwnedTabIds = __ownedTabIds;
+    ({
+      isCleanGeminiWindowTab,
+      verifiedGeminiOwnedWindow,
+      autoAdoptCleanMainGeminiWindow,
+      placeMainGeminiWorker,
+      createDesktopInputTab,
+      flushTabSync: () => geminiOwnedTabSync,
+      state: () => ({ ownedWindowId: geminiOwnedWindowId, ownedTabIds: [...geminiOwnedTabIds] })
+    })`,
+    Object.assign(ctx, {
+      __grant: grant,
+      __ownedWindowId: options.ownedWindowId ?? null,
+      __ownedTabIds: options.ownedTabIds ? [...options.ownedTabIds] : []
+    })
+  );
+  return {
+    ...api,
+    tabs,
+    windows,
+    session,
+    createTab,
+    removeTab,
+    protectCreatedTab,
+    emitCreated: (tab: GeminiTab) => {
+      tabs.set(tab.id, tab);
+      for (const fn of onCreatedListeners) fn({ ...tab });
+    }
+  };
+}
+
+it('adopts a clean Gemini window whose tab has pendingUrl on gemini.google.com while rejecting foreign pendingUrl', async () => {
+  const cleanPending = geminiWindowHarness({
+    windows: [{ id: 21, state: 'normal' }],
+    tabs: [{ id: 101, windowId: 21, url: 'about:blank', pendingUrl: 'https://gemini.google.com/app' }]
+  });
+  const adopted = await cleanPending.autoAdoptCleanMainGeminiWindow();
+  expect(adopted).toMatchObject({ id: 21 });
+  expect(cleanPending.state()).toEqual({ ownedWindowId: 21, ownedTabIds: [101] });
+  expect(cleanPending.session).toMatchObject({ geminiOwnedWindowId: 21, geminiOwnedTabIds: [101] });
+
+  const foreignPending = geminiWindowHarness({
+    windows: [{ id: 22, state: 'normal' }],
+    tabs: [{ id: 102, windowId: 22, url: 'https://gemini.google.com/app', pendingUrl: 'https://example.com/' }]
+  });
+  expect(await foreignPending.autoAdoptCleanMainGeminiWindow()).toBeNull();
+  expect(foreignPending.state().ownedWindowId).toBeNull();
+});
+
+it('syncs geminiOwnedTabIds on tabs.onCreated and tabs.onRemoved and routes Gemini desktop inputs into geminiOwnedWindowId', async () => {
+  const h = geminiWindowHarness({
+    windows: [{ id: 30, state: 'normal' }, { id: 31, state: 'normal' }],
+    tabs: [{ id: 201, windowId: 30, url: 'https://gemini.google.com/app/4f8a9b2c1d3e5f60' }],
+    ownedWindowId: 30,
+    ownedTabIds: [201]
+  });
+
+  // Clean Gemini tab created in owned window is added; foreign/other-window tabs are ignored.
+  h.emitCreated({ id: 202, windowId: 30, url: '', pendingUrl: 'https://gemini.google.com/app' });
+  h.emitCreated({ id: 203, windowId: 31, url: 'https://gemini.google.com/app' });
+  h.emitCreated({ id: 204, windowId: 30, url: 'https://example.com/' });
+  await h.flushTabSync();
+  expect(h.state().ownedTabIds).toEqual([201, 202]);
+  expect(h.session.geminiOwnedTabIds).toEqual([201, 202]);
+
+  // Removing the clean Gemini tab removes it from geminiOwnedTabIds while keeping window 30 owned.
+  tabsCleanup: {
+    h.tabs.delete(204); // remove unowned foreign fixture tab so window 30 stays clean
+    await h.removeTab(202);
+    await h.flushTabSync();
+    expect(h.state()).toEqual({ ownedWindowId: 30, ownedTabIds: [201] });
+    expect(await h.verifiedGeminiOwnedWindow()).toMatchObject({ id: 30 });
+    break tabsCleanup;
+  }
+
+  // Gemini desktop input tab creation routes through geminiOwnedWindowId (30) instead of opening a separate window.
+  const inputTab = await h.createDesktopInputTab('https://gemini.google.com/app?cos-input=123#cos-input=123', 'gemini', true);
+  await h.flushTabSync();
+  expect(h.createTab).toHaveBeenCalledExactlyOnceWith({
+    windowId: 30,
+    url: 'https://gemini.google.com/app?cos-input=123#cos-input=123',
+    active: true
+  });
+  expect(h.state().ownedTabIds).toContain(inputTab.id);
+
+  // Closing all tabs in window 30 clears owned window custody.
+  await h.removeTab(201);
+  await h.removeTab(inputTab.id);
+  await h.flushTabSync();
+  expect(h.state()).toEqual({ ownedWindowId: null, ownedTabIds: [] });
+});
+
+it('allows cross-account resume placement in placeMainGeminiWorker with low/medium/high effort while enforcing tier and slot fences', async () => {
+  const proSlot = geminiWindowHarness({
+    tier: 'pro',
+    slotId: 'slot-pro-backup',
+    windows: [{ id: 40, state: 'normal' }],
+    tabs: [{ id: 301, windowId: 40, url: 'https://gemini.google.com/app' }]
+  });
+
+  // Ordinary workers still require 'high' effort.
+  expect(await proSlot.placeMainGeminiWorker(
+    { provider: 'gemini', model: 'neon', reasoningEffort: 'medium', active: true },
+    'worker-medium-denied'
+  )).toBe(false);
+
+  // Cross-account resume auto-adopts the clean window and accepts medium/low/high efforts and dynamic Pro models.
+  expect(await proSlot.placeMainGeminiWorker(
+    {
+      provider: 'gemini',
+      model: 'pro-ng-oxygen',
+      reasoningEffort: 'medium',
+      active: true,
+      resume: true,
+      targetSlotId: 'slot-pro-backup'
+    },
+    'resume-cmd-0001'
+  )).toBe(true);
+  expect(proSlot.createTab).toHaveBeenCalledExactlyOnceWith({
+    windowId: 40,
+    url: 'https://gemini.google.com/app?clf=resume-cmd-0001&model=pro-ng-oxygen&reasoning_effort=medium#clf=resume-cmd-0001',
+    active: true
+  });
+
+  // Wrong tier (ultra Carbon on pro grant) and wrong targetSlotId fail closed.
+  expect(await proSlot.placeMainGeminiWorker(
+    { provider: 'gemini', model: 'carbon', reasoningEffort: 'high', active: true, resume: true, targetSlotId: 'slot-pro-backup' },
+    'resume-wrong-tier'
+  )).toBe(false);
+  expect(await proSlot.placeMainGeminiWorker(
+    { provider: 'gemini', model: 'neon', reasoningEffort: 'low', active: true, resume: true, targetSlotId: 'slot-other' },
+    'resume-wrong-slot'
+  )).toBe(false);
+  expect(proSlot.createTab).toHaveBeenCalledTimes(1);
+});

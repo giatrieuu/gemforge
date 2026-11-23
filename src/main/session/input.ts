@@ -1,4 +1,4 @@
-import { REASONING_EFFORTS, workSequence } from '../../shared/session.js';
+import { GEMINI_CHAT_MODES, REASONING_EFFORTS, workSequence } from '../../shared/session.js';
 /** User-authored input has one durable owner across browser and MCP delivery.
  * A claimed browser send is never automatically retried: losing the ACK is ambiguous.
  * Tool delivery repeats under a stable message id until a later request proves receipt.
@@ -8,6 +8,8 @@ import { noteAutomaticReply } from './automatic-replies.js';
 import { authoredTextOf, browserInputModel, manualInput, queuedFollowup, MAX_INPUT_IMAGES, type InputImage } from '../../shared/input.js';
 import type { SessionSummary } from '../../shared/session.js';
 import { CHAT_PROVIDERS, normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
+import { normalizeGeminiSuccessorMap, resolveGeminiModel } from '../../shared/gemini-models.js';
+import { getGeminiModels } from '../gemini-models.js';
 import { getConfig } from '../config.js';
 import { randomUUID } from 'node:crypto';
 import { userTitle } from './title.js';
@@ -61,6 +63,11 @@ export const inputArgs = z.object({
   id: z.string().uuid(),
   /** Exact provider chosen at admission. Legacy entries use ChatGPT. */
   provider: z.enum(CHAT_PROVIDERS).optional(),
+  /**
+   * Gemini composer pill for a top-level Gemini chat (Phase 5). Absent means `chat`; admission
+   * clamps it to absent for ChatGPT, workers and helpers, so only `task` is ever stored.
+   */
+  geminiChatMode: z.enum(GEMINI_CHAT_MODES).optional(),
   /** Existing helper's source session; never an authority supplied by a model tool. */
   decisionSourceSessionId: z.string().min(8).max(64).optional(),
   sessionId: z.string().min(8).max(64).nullable(),
@@ -1237,8 +1244,9 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
         delete comparablePrior.transportIntent;
       }
       const retryProvider = normalizeChatProvider(input.provider ?? comparablePrior.provider);
-      if (JSON.stringify(inputArgs.parse({ ...comparablePrior, provider: retryProvider })) !==
-          JSON.stringify(inputArgs.parse({ ...input, provider: retryProvider }))) throw new Error('Message id already belongs to different input');
+      // The Chat/Task pill is clamped at admission; a retry is the same message whichever it shows.
+      if (JSON.stringify(inputArgs.parse({ ...comparablePrior, provider: retryProvider, geminiChatMode: undefined })) !==
+          JSON.stringify(inputArgs.parse({ ...input, provider: retryProvider, geminiChatMode: undefined }))) throw new Error('Message id already belongs to different input');
       if (!terminal(prior)) await materializeOpening(prior);
       return { ...prior };
     }
@@ -1247,6 +1255,10 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     const inheritedProvider = requestedSession?.provider ?? decisionSource?.provider;
     if (input.provider && inheritedProvider && input.provider !== inheritedProvider) throw new Error('Input provider does not match its owning session');
     input.provider = normalizeChatProvider(inheritedProvider ?? input.provider ?? getConfig().ui.newChatProvider);
+    // Gemini native Tasks run in Google's cloud without local tools: only a top-level Gemini chat
+    // the person addresses may ask for one. Everything else is an ordinary chat turn.
+    if (input.geminiChatMode !== 'task' || input.provider !== 'gemini' || input.decisionSourceSessionId ||
+        requestedSession?.origin?.kind === 'worker' || requestedSession?.origin?.kind === 'helper') delete input.geminiChatMode;
     // Explicit injection has its own recipient and can never spend a browser completion.
     const activity = requestedSession && input.delivery !== 'tool' && input.attachmentDelivery !== 'tool'
       ? deliveryHooks?.activity?.(requestedSession) : null;
@@ -2235,6 +2247,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
         const silenceTurnId = entry.silenceBoundary?.turnId ?? (end?.kind === 'turn_end' && end.outcome === 'failed' &&
           end.reason === 'thinking_failed' && end.turnId && await eligibleStageEnd(entry) === end.turnId ? end.turnId : undefined);
         result.push({ id: entry.id, conversationId, provider: normalizeChatProvider(entry.provider),
+          ...(entry.geminiChatMode === 'task' ? { geminiChatMode: 'task' as const } : {}),
           ...(entry.recovery ? { recovery: { questionId: entry.recovery.questionId, stop: entry.silenceBoundary?.nativeBusy === true && entry.recovery.phase === 'ready' } } : {}),
           ...(silenceTurnId ? { silenceTurnId } : {}),
           ...(entry.directTurn ? { directTurn: entry.directTurn } : {}),
@@ -2689,7 +2702,21 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
         (!inputArgs.shape.images.safeParse([...entry.images ?? [], ...companion.images ?? []]).success ||
          !inputArgs.shape.attachments.safeParse([...entry.attachments ?? [], ...companion.attachments ?? []]).success)) companion = undefined;
     const observed = session?.selectedModel?.conversationId === conversationId ? session?.selectedModel : null;
-    const selection = browserInputModel(entry);
+    const rawSelection = browserInputModel(entry);
+    const selection = normalizeChatProvider(entry.provider) === 'gemini' && rawSelection.model
+      ? (() => {
+          const resolved = resolveGeminiModel(rawSelection.model, getGeminiModels(), {
+            successorMap: normalizeGeminiSuccessorMap(getConfig().ui.geminiSuccessorMap)
+          });
+          if (!resolved) return rawSelection;
+          return {
+            model: resolved.id,
+            reasoningEffort: rawSelection.reasoningEffort && resolved.efforts.includes(rawSelection.reasoningEffort)
+              ? rawSelection.reasoningEffort
+              : resolved.efforts.includes('high') ? 'high' : (resolved.efforts[0] ?? null)
+          };
+        })()
+      : rawSelection;
     const settings = getConfig().ui;
     const instruction = settings.finishTool && entry.purpose !== 'decision' && session?.origin?.kind !== 'worker' && session?.origin?.kind !== 'helper' &&
       isAstraModel(selection.model ?? observed?.model, selection.model ? selection.reasoningEffort ?? undefined : observed?.reasoningEffort)

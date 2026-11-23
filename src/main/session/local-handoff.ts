@@ -16,7 +16,7 @@
  */
 
 import type { AgentPlan } from '../../shared/agent-plan.js';
-import { continuationMarkerOf, normalizedToolOutcome, type SessionEvent, type StoredText } from '../../shared/session.js';
+import { continuationMarkerOf, normalizedToolOutcome, type Handoff, type SessionEvent, type StoredText } from '../../shared/session.js';
 import { MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-prompt.js';
 import { prepareHandoff } from './handoff.js';
 import { getSession, readEvents, readOverflowText, readRecentEvents, readSessionPlan } from './store.js';
@@ -27,6 +27,12 @@ export interface LocalHandoffOptions {
   reason?: LocalHandoffReason;
   /** Bound for the synthesized brief itself. The saved plan and open user steps follow it. */
   maxChars?: number;
+  /**
+   * The Compact & Resume transaction this brief is written for. `continuation.ts` passes it from
+   * inside its single-flight capture so the one handoff file carries the replacement framing and
+   * provenance of that transaction; the brief is never written twice.
+   */
+  continuation?: { token: string; sourceConversationId: string | null; sourceTurnId: string | null };
 }
 
 export interface LocalHandoffResult {
@@ -35,6 +41,7 @@ export interface LocalHandoffResult {
   summary: string;
   title: string;
   turnCount: number;
+  handoff: Handoff;
 }
 
 export const DEFAULT_LOCAL_HANDOFF_CHARS = 24_000;
@@ -252,7 +259,12 @@ export async function synthesizeLocalHistoryBrief(
   const handoff = await prepareHandoff({
     sessionId,
     text: brief.text,
-    notes: [`local-history synthesis (${reason})`, ...brief.omitted]
+    notes: [`local-history synthesis (${reason})`, ...brief.omitted],
+    ...(options.continuation ? {
+      continuationToken: options.continuation.token,
+      sourceConversationId: options.continuation.sourceConversationId,
+      sourceTurnId: options.continuation.sourceTurnId
+    } : {})
   });
-  return { handoffId: handoff.id, summary: handoff.text, title: brief.title, turnCount: brief.turnCount };
+  return { handoffId: handoff.id, summary: handoff.text, title: brief.title, turnCount: brief.turnCount, handoff };
 }

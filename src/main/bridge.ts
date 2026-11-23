@@ -19,14 +19,16 @@ import { CONVERSATION_DELETED } from '../shared/chat-error.js';
 import { prepareSessionPrompt } from './session/prompt.js';
 import { NEW_CHAT, noteAutomaticReply } from './session/automatic-replies.js';
 import { pendingChatModelRequest, observeChatModels, requestChatModels } from './chat-models.js';
+import { getGeminiDomRules, getGeminiModels, observeGeminiModels, pendingGeminiModelRequest, requestGeminiModels } from './gemini-models.js';
+import { normalizeGeminiSuccessorMap, resolveGeminiModel } from '../shared/gemini-models.js';
 import { resumeModelSelection, wakeModelSelection } from './resume-model.js';
 import { isDeliberateEffort, isProModel } from '../shared/chat-models.js';
 import { supportsFinishAutomation } from '../shared/finish.js';
 import { injectedUserMessage, recordedRequestTurn, responseTurnId, type TimelineTurns } from '../shared/chronology.js';
-import type { SessionSummary } from '../shared/session.js';
+import type { GeminiChatMode, SessionSummary } from '../shared/session.js';
 import { CHAT_PROVIDERS, normalizeChatProvider, conversationUrl, newChatUrl, type ChatProvider } from '../shared/chat-provider.js';
 import { geminiForegroundPermitted } from '../shared/gemini-foreground-policy.js';
-import { mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
+import { GEMINI_SLOT_PATTERN, mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
 import { geminiWorkerModel, requiredGeminiAccount, type GeminiAccountTier } from '../shared/gemini-account-routing.js';
 import { STUCK_SUMMARY_MS } from '../shared/session.js';
 import { messageReferences } from '../shared/session.js';
@@ -203,6 +205,7 @@ import { ownCoreHint,
   onSpawnRequest,
   onSwarmChange,
   onSwarmEnd,
+  onWorkerFinished,
   pendingWorkerRevivals,
   pendingWorkerSpawns,
   primeConversationGone,
@@ -256,6 +259,7 @@ import {
   releaseUndeliveredSourceDispatchNow,
   normalizeProjectId,
   openContinuationNow,
+  openLocalHistoryResumeNow,
   reopenWithHandoffNow,
   savedSummaryUsable,
   releaseContinuationDestinationSendNow,
@@ -487,7 +491,7 @@ type CommandSpec =
    * move happened. Keyed by session, because compacting the same chat twice is one job whose
    * brief got newer — not two fresh chats, which is what keying on the handoff produced.
    */
-  | { type: 'resume'; sessionId: string; token: string }
+  | { type: 'resume'; sessionId: string; token: string; targetSlotId?: string }
   | { type: 'stop'; sessionId: string; conversationId: string; turnId: string; userMessageId?: string;
     /** Asked for a turn the page holds after the app stopped counting it as work (`heldTurnId`). */
     held?: true;
@@ -508,7 +512,7 @@ interface Command {
    */
   claimedAt: number | null;
   /** Transient uncollected placement, owned by this command and removed on handout. */
-  placement?: { conversationId: string | null; background: boolean; provider: ChatProvider };
+  placement?: { conversationId: string | null; background: boolean; provider: ChatProvider; targetSlotId?: string };
   /** A current browser build rejected the older source companion at capture. Memory only. */
   sourceBuildWithheldAtCapture?: boolean;
   /**
@@ -640,6 +644,7 @@ interface GeminiBridgePrimeLease {
   conversationId: string;
   /** The input id or resume command id the page echoes as `agentCommandId`. */
   commandId: string;
+  chatMode: GeminiChatMode;
   mintedAt: number;
 }
 
@@ -796,6 +801,7 @@ interface McpBridgeCallInput {
   args: Record<string, unknown>;
   agentCommandId?: string;
   provider?: ChatProvider;
+  geminiChatMode?: GeminiChatMode;
   source?: GeminiBridgeDocument;
 }
 
@@ -845,9 +851,14 @@ function geminiWorkerLease(conversation: string, commandId: string | undefined, 
 const geminiPrimeLeases = new Map<string, GeminiBridgePrimeLease>();
 const GEMINI_PRIME_LEASE_LIMIT = 512;
 
-function mintGeminiPrimeLease(conversation: string, commandId: string, document: GeminiBridgeDocument): void {
+function mintGeminiPrimeLease(
+  conversation: string,
+  commandId: string,
+  document: GeminiBridgeDocument,
+  chatMode: GeminiChatMode = 'chat'
+): void {
   geminiPrimeLeases.delete(conversation);
-  geminiPrimeLeases.set(conversation, { document, conversationId: conversation, commandId, mintedAt: Date.now() });
+  geminiPrimeLeases.set(conversation, { document, conversationId: conversation, commandId, chatMode, mintedAt: Date.now() });
   while (geminiPrimeLeases.size > GEMINI_PRIME_LEASE_LIMIT) geminiPrimeLeases.delete(geminiPrimeLeases.keys().next().value!);
 }
 
@@ -868,7 +879,7 @@ function authorizeGeminiBridgeSession(conversation: string, commandId: string | 
   }
   if (isWorkerConversation(conversation) || retiredWorkerForConversation(conversation) !== null) return null;
   const lease = geminiPrimeLeases.get(conversation);
-  if (!lease || lease.commandId !== commandId || lease.conversationId !== conversation ||
+  if (!lease || lease.chatMode === 'task' || lease.commandId !== commandId || lease.conversationId !== conversation ||
       !sameGeminiBridgeDocument(lease.document, source)) return null;
   return { kind: 'prime', lease };
 }
@@ -897,6 +908,7 @@ async function geminiPrimeCatalogPermitted(req: http.IncomingMessage, body: Reco
     if (!owner.startsWith(`${source.tab}:${source.documentId}:`)) return false;
     const row = (await listInputs()).find(entry => entry.id === body['inputId'] && entry.owner === owner);
     return Boolean(row && row.state === 'browser' && normalizeChatProvider(row.provider) === 'gemini' &&
+      row.geminiChatMode !== 'task' &&
       row.purpose !== 'decision' && row.lifetime !== 'temporary-planner' &&
       (!row.conversationId || !(isWorkerConversation(row.conversationId) || retiredWorkerForConversation(row.conversationId) !== null)));
   }
@@ -913,7 +925,7 @@ async function geminiPrimeCatalogPermitted(req: http.IncomingMessage, body: Reco
  * delivery stays acknowledged; only the tool lease is withheld when any proof is missing.
  */
 async function mintGeminiPrimeInputLease(req: http.IncomingMessage, entry: { id: string; owner?: string | null;
-  provider?: ChatProvider; purpose?: string; lifetime?: string }, body: Record<string, unknown>, conversation: string | null): Promise<boolean> {
+  provider?: ChatProvider; geminiChatMode?: GeminiChatMode; purpose?: string; lifetime?: string }, body: Record<string, unknown>, conversation: string | null): Promise<boolean> {
   if (!conversation || body['provider'] !== 'gemini' || normalizeChatProvider(entry.provider) !== 'gemini' ||
       entry.purpose === 'decision' || entry.lifetime === 'temporary-planner' || typeof entry.owner !== 'string') return false;
   const source = geminiBridgeDocument(body['source'], browserOf(req));
@@ -923,8 +935,9 @@ async function mintGeminiPrimeInputLease(req: http.IncomingMessage, entry: { id:
       retiredWorkerForConversation(conversation) !== null) return false;
   const session = await findSessionByConversation(conversation, { requireUnique: true });
   if (!session || session.conversationId !== conversation || normalizeChatProvider(session.provider) !== 'gemini') return false;
-  mintGeminiPrimeLease(conversation, entry.id, source);
-  return true;
+  const chatMode: GeminiChatMode = entry.geminiChatMode === 'task' ? 'task' : 'chat';
+  mintGeminiPrimeLease(conversation, entry.id, source, chatMode);
+  return chatMode === 'chat';
 }
 
 /** Branch B minting from a committed Gemini Compact & Resume into its fresh destination chat. */
@@ -1230,8 +1243,18 @@ async function completeMcpBridgeCall(record: McpBridgeCallRecord, response: McpB
   }
 }
 
+async function isGeminiTaskModeCallDisabled(input: McpBridgeCallInput): Promise<boolean> {
+  if (input.provider !== 'gemini' || agentInfoForOwnedConversation(input.conversationId)?.role === 'worker') return false;
+  if (input.geminiChatMode === 'task' || geminiPrimeLeases.get(input.conversationId)?.chatMode === 'task') return true;
+  if (!input.agentCommandId) return false;
+  return (await listInputs()).some(row => row.id === input.agentCommandId && row.geminiChatMode === 'task');
+}
+
 async function performMcpBridgeCall(input: McpBridgeCallInput, key: string, fingerprint: string): Promise<McpBridgeCallResult> {
   const gemini = input.provider === 'gemini';
+  if (await isGeminiTaskModeCallDisabled(input)) {
+    return { status: 409, body: { error: 'gemini_task_mode_mcp_disabled' } };
+  }
   if (gemini && !geminiBridgeAuthorized(input)) {
     return { status: 409, body: { error: 'invalid_gemini_document_lease' } };
   }
@@ -1386,6 +1409,9 @@ async function performMcpBridgeCall(input: McpBridgeCallInput, key: string, fing
 }
 
 async function executeMcpBridgeCall(input: McpBridgeCallInput): Promise<McpBridgeCallResult> {
+  if (await isGeminiTaskModeCallDisabled(input)) {
+    return { status: 409, body: { error: 'gemini_task_mode_mcp_disabled' } };
+  }
   if (input.provider === 'gemini' && !geminiBridgeAuthorized(input)) {
     return { status: 409, body: { error: 'invalid_gemini_document_lease' } };
   }
@@ -1533,28 +1559,36 @@ function browserOf(req: http.IncomingMessage): string | null {
  * token bound to the exact extension origin, current bridge and browser ID
  * can collect MAIN Gemini work. Staging keeps its independent verified path.
  */
-function mainGeminiRequestTier(req: http.IncomingMessage): GeminiAccountTier | null {
+function mainGeminiEvidence(req: http.IncomingMessage) {
   const proof = req.headers['x-extension-gemini-proof'];
   const origin = req.headers.origin;
   const host = req.headers['x-extension-host'];
-  return mainGeminiBrowserOwner.authenticatedTier({
+  return {
     browserId: browserOf(req),
     extensionOrigin: typeof origin === 'string' ? origin : null,
     host: typeof host === 'string' ? host : null,
     proof: typeof proof === 'string' ? proof : null,
     bridgePort: port
-  });
+  };
+}
+function mainGeminiRequestTier(req: http.IncomingMessage): GeminiAccountTier | null {
+  return mainGeminiBrowserOwner.authenticatedTier(mainGeminiEvidence(req));
+}
+function mainGeminiRequestSlot(req: http.IncomingMessage): { slotId: string; tier: GeminiAccountTier } | null {
+  return mainGeminiBrowserOwner.authenticatedSlot(mainGeminiEvidence(req));
 }
 function mainGeminiRequestPermitted(req: http.IncomingMessage, model?: unknown): boolean {
   const tier = mainGeminiRequestTier(req);
-  return tier !== null && (model === undefined || (geminiWorkerModel(model) && requiredGeminiAccount(model) === tier));
+  const catalog = getGeminiModels();
+  return tier !== null && (model === undefined || (geminiWorkerModel(model, catalog) && requiredGeminiAccount(model, catalog) === tier));
 }
 
 function dedicatedGeminiCompanion(req: http.IncomingMessage, tier = mainGeminiRequestTier(req)): boolean {
   // On the Windows split install, a browser restart may lose the session grant.
   // The distinct dedicated build still cannot take ordinary browser work.
+  // Any enrolled Gemini slot (active or backup) is also a dedicated Gemini companion.
   const build = extensionBuildOf(req);
-  return tier !== null || (req.headers['x-extension-host'] === 'browser' &&
+  return tier !== null || mainGeminiRequestSlot(req) !== null || (req.headers['x-extension-host'] === 'browser' &&
     build !== null && build === shippedExtensionBuild() && build === splitGeminiExtensionBuild());
 }
 
@@ -3081,7 +3115,7 @@ function parseObservations(input: unknown): ChatObservation[] {
     if (((kind === 'turn_end' && observation.outcome === 'failed') || kind === 'chat_error') && item['reason'] === 'thinking_failed') {
       observation.reason = 'thinking_failed';
     }
-    if (kind === 'chat_error' && item['reason'] === 'stream_gone') observation.reason = 'stream_gone';
+    if (kind === 'chat_error' && (item['reason'] === 'stream_gone' || item['reason'] === 'gemini_quota_exhausted')) observation.reason = item['reason'];
     if (
       item['goalEligible'] === true &&
       kind === 'assistant_message' &&
@@ -3435,6 +3469,10 @@ export type SessionControlsView = {
    * polls again. Not the session list's durable `recoveryStopped`.
    */
   pageless?: boolean;
+  /** True when the latest event in this top-level Gemini chat is a provider quota-exhaustion error. */
+  geminiQuotaExhausted?: boolean;
+  /** Valid paired Gemini backup accounts this session can switch to and resume on from local history. */
+  geminiFailoverTargets?: Array<{ slotId: string; label: string; tier: GeminiAccountTier; active: boolean }>;
 };
 
 /** Renderer authority is a durable session, never a caller-supplied browser identity. */
@@ -3487,6 +3525,53 @@ export function sessionHoldsTurn(session: SessionSummary): boolean {
   if (!id || !session.activeTurnId || session.browserRecoveryDismissedAt !== undefined || isChatBlocked(id)) return false;
   return liveConversations().find(entry => entry.conversationId === id && entry.sessionId === session.id)?.activeTurnId === session.activeTurnId;
 }
+async function geminiFailoverControls(
+  sessionId: string,
+  session: SessionSummary,
+  conversationId: string
+): Promise<Pick<SessionControlsView, 'geminiQuotaExhausted' | 'geminiFailoverTargets'>> {
+  if (
+    normalizeChatProvider(session.provider) !== 'gemini' ||
+    session.origin?.kind === 'worker' ||
+    session.origin?.kind === 'helper' ||
+    goalWorkerChat(conversationId)
+  ) {
+    return {};
+  }
+  const recent = await readRecentEvents(sessionId, 32, {
+    kinds: ['chat_error', 'assistant_message', 'handoff'],
+    maxBytes: 128 * 1024
+  }).catch(() => []);
+  let quotaExhausted = false;
+  for (let index = recent.length - 1; index >= 0; index--) {
+    const event = recent[index]!;
+    if (event.kind === 'handoff') break;
+    if (event.kind === 'assistant_message' && (event.final || event.state === 'final')) break;
+    if (event.kind === 'chat_error' && event.reason === 'gemini_quota_exhausted') {
+      quotaExhausted = true;
+      break;
+    }
+  }
+  const validSlots = mainGeminiBrowserOwner.listSlots().filter(slot => slot.valid);
+  const holderSlotId = chatHolders(conversationId)
+    .map(browser => mainGeminiBrowserOwner.slotIdForBrowserId(browser))
+    .find((slotId): slotId is string => slotId !== null) ?? null;
+  const catalog = getGeminiModels();
+  const observedModel = session.selectedModel?.conversationId === conversationId ? session.selectedModel.model : null;
+  const sourceTier = observedModel && geminiWorkerModel(observedModel, catalog)
+    ? requiredGeminiAccount(observedModel, catalog)
+    : null;
+  const activeByTier = mainGeminiBrowserOwner.selectedSlots();
+  const sourceSlotId = holderSlotId ?? (sourceTier ? activeByTier[sourceTier] : mainGeminiBrowserOwner.selectedSlot());
+  const targets = validSlots
+    .filter(slot => slot.id !== sourceSlotId)
+    .map(slot => ({ slotId: slot.id, label: slot.label, tier: slot.tier, active: slot.active }));
+  return {
+    geminiQuotaExhausted: quotaExhausted,
+    geminiFailoverTargets: targets
+  };
+}
+
 export async function sessionControlsFor(sessionId: string): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
   const control = goalSwitchFor(id);
@@ -3511,6 +3596,7 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
   const userRequests = await userRequestViews(sessionId);
   const finishWaiting = await sessionFinishWaiting(sessionId, activeTurnId, id);
   const recovery = await sessionRecoveryCountdowns(sessionId, id);
+  const geminiFailover = await geminiFailoverControls(sessionId, session, id);
   return { sessionId, plan, userRequests, conversationId: id, activeTurnId, heldTurnId, finishHeld,
     recovery,
     queueAtFinish: !blocked && inputPolicy.queueAtFinish, canInject: !blocked && inputPolicy.canInject,
@@ -3526,7 +3612,8 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
     proLoopDelivery: control.enabled && getConfig().ui.finishTool === true && session.selectedModel?.conversationId === id &&
       supportsFinishAutomation(control.mode, session.selectedModel.model, session.selectedModel.reasoningEffort),
     automation: goalArmedFor(id) && !blocked ? control.enabled ? control.mode : 'goal' : 'off',
-    blocked, job: resumeJobFor(sessionId), lastSummary: await stuckSummaryOffer(sessionId, session), pageless: pagelessChats.has(id) };
+    blocked, job: resumeJobFor(sessionId), lastSummary: await stuckSummaryOffer(sessionId, session), pageless: pagelessChats.has(id),
+    ...geminiFailover };
 }
 
 /**
@@ -3970,6 +4057,65 @@ export async function cancelSessionCompaction(sessionId: string): Promise<Sessio
   return sessionControlsFor(sessionId);
 }
 
+/**
+ * Cross-account Gemini quota failover: switches to a paired backup Gemini account slot,
+ * synthesizes the handoff brief strictly from GemForge's local session record (without asking
+ * the quota-exhausted provider tab), and queues a replacement Gemini chat on `targetSlotId`
+ * preserving the same local session id, project, saved plan and sub-agent fleet.
+ */
+export async function switchGeminiAndResume(sessionId: string, targetSlotId: string): Promise<SessionControlsView> {
+  const id = await controlledConversation(sessionId);
+  if (goalWorkerChat(id)) throw new Error('worker_compaction_disabled');
+  if (isChatBlocked(id)) throw new Error('chat_blocked');
+  const session = await getSession(sessionId);
+  if (!session || session.conversationId !== id) throw new Error('conversation_changed');
+  if (normalizeChatProvider(session.provider) !== 'gemini') throw new Error('gemini_session_required');
+  if (!GEMINI_SLOT_PATTERN.test(targetSlotId)) throw new Error('invalid_gemini_slot');
+  const slot = mainGeminiBrowserOwner.listSlots().find(entry => entry.id === targetSlotId && entry.valid);
+  if (!slot) throw new Error('Gemini account slot is not verified');
+
+  const waiting = continuationForSession(sessionId);
+  if (waiting && waiting.state === 'awaiting-summary' && !waiting.handoffId) {
+    await cancelResumeNow(sessionId);
+  }
+  await selectGeminiEnrollment(slot.id);
+  endActivity(id);
+  repairsInFlight.delete(id);
+
+  const catalog = getGeminiModels();
+  const successorMap = normalizeGeminiSuccessorMap(getConfig().ui.geminiSuccessorMap);
+  const sourceSelection = session.selectedModel?.conversationId === id ? session.selectedModel : null;
+  const resolved = (sourceSelection?.model
+    ? resolveGeminiModel(sourceSelection.model, catalog, {
+        activeTier: slot.tier,
+        availableTiers: [slot.tier],
+        slotId: slot.id,
+        successorMap
+      })
+    : null) ?? resolveGeminiModel('gemini-flagship', catalog, {
+      activeTier: slot.tier,
+      availableTiers: [slot.tier],
+      slotId: slot.id,
+      successorMap
+    });
+  if (!resolved) throw new Error('No Gemini model is available on the selected backup account');
+  const reasoningEffort = sourceSelection?.reasoningEffort && resolved.efforts.includes(sourceSelection.reasoningEffort)
+    ? sourceSelection.reasoningEffort
+    : resolved.efforts.includes('high')
+      ? 'high'
+      : (resolved.efforts[0] ?? 'high');
+
+  const opened = await openLocalHistoryResumeNow(sessionId, {
+    reason: 'quota_failover',
+    requestedModel: { model: resolved.id, reasoningEffort }
+  });
+  if (!opened) throw new Error('Could not start local-history resume for this session');
+  queueResumeCommand(sessionId, opened.token, slot.id);
+  await deliver();
+  changed();
+  return sessionControlsFor(sessionId);
+}
+
 /** A chat the loop may not drive — by role, or by the user's block. */
 function goalFencedChat(id: string): boolean {
   return goalBlockReason(id) !== '';
@@ -4348,7 +4494,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (epoch !== browserCredentialEpoch)
       return json(res, 200, { placement: null }, origin);
     const tier = mainGeminiRequestTier(req);
+    const authSlot = mainGeminiRequestSlot(req);
     const notChosen = notChosenBrowser(req), stale = staleCompanion(req), paused = mainGeminiWorkersPaused();
+    const geminiCatalog = getGeminiModels();
     if (tier !== null && browser !== null) {
       const outcome = notChosen ? 'not-chosen' : stale ? 'stale-build' : paused ? 'paused' : windowReady ? 'eligible' : 'window-not-ready';
       mainGeminiVerifiedPolls.set(`${tier}:${browser}`, {
@@ -4356,20 +4504,24 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       });
       if (outcome === 'eligible' && commands.some(entry => entry.owner === null &&
           entry.placement?.provider === 'gemini' && entry.spec.type === 'worker' &&
-          geminiWorkerModel(entry.spec.model) && requiredGeminiAccount(entry.spec.model) === tier)) {
+          geminiWorkerModel(entry.spec.model, geminiCatalog) && requiredGeminiAccount(entry.spec.model, geminiCatalog) === tier)) {
         const d = mainGeminiHandoutDiagnostics.get(tier);
         if (d) d.eligiblePollWhileOfferedAt = Date.now();
       }
       if (mainGeminiVerifiedPolls.size > 32)
         mainGeminiVerifiedPolls.delete(mainGeminiVerifiedPolls.keys().next().value!);
     }
-    if (!browser || notChosen || stale || (tier !== null && paused)) return json(res, 200, { placement: null }, origin);
+    if (!browser || notChosen || stale) return json(res, 200, { placement: null }, origin);
     // An enrolled Gemini companion must be able to collect an existing worker's
     // wake even when the separate tab-maintenance request is blocked.
-    const readyTier = windowReady ? tier : null;
-    const revivals = readyTier === null ? [] : pendingBrowserRevivals(req, 'gemini-poll');
-    return json(res, 200, { placement: pendingBrowserPlacement(null, browser, readyTier, dedicatedGeminiCompanion(req, tier)),
-      ...(revivals.length > 0 ? { revivals } : {}) }, origin);
+    // A user-requested cross-account resume still proceeds even when background workers are paused.
+    const readyTier = windowReady && !paused ? tier : null;
+    const readySlot = windowReady ? authSlot : null;
+    const revivals = readyTier === null ? [] : await pendingBrowserRevivals(req, 'gemini-poll');
+    return json(res, 200, {
+      placement: pendingBrowserPlacement(null, browser, readyTier, dedicatedGeminiCompanion(req, tier), readySlot),
+      ...(revivals.length > 0 ? { revivals } : {})
+    }, origin);
   }
 
   if (route === '/mcp-bridge/tools') {
@@ -4483,6 +4635,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (provider === 'gemini' && process.env.COS_GEMINI_STAGING !== '1' &&
         !mainGeminiRequestPermitted(req))
       return json(res, 409, { error: 'gemini_main_browser_not_enrolled' }, origin);
+    if (provider === 'gemini' && input['geminiChatMode'] === 'task')
+      return json(res, 409, { error: 'gemini_task_mode_mcp_disabled' }, origin);
     const result = await executeMcpBridgeCall({
       callId,
       conversationId: conversation,
@@ -4490,7 +4644,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       name,
       args: args as Record<string, unknown>,
       ...(typeof agentCommandId === 'string' ? { agentCommandId } : {}),
-      ...(provider === 'gemini' ? { provider: 'gemini', source: source! } : {})
+      ...(provider === 'gemini' ? { provider: 'gemini', source: source!, ...(input['geminiChatMode'] === 'task' ? { geminiChatMode: 'task' as const } : {}) } : {})
     });
     return json(res, result.status, result.body, origin);
   }
@@ -4583,6 +4737,34 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   }
   if (route === '/models' && req.method === 'POST') {
     const accepted = observeChatModels(await readBody(req));
+    if (accepted) changed();
+    return json(res, accepted ? 200 : 409, { ok: accepted }, origin);
+  }
+  if (route === '/gemini/models' && req.method === 'POST') {
+    if (!browserOf(req)) return json(res, 403, { error: 'gemini_browser_unconfirmed' }, origin);
+    let rawBody: unknown;
+    try {
+      rawBody = await readBody(req, 64 * 1024);
+    } catch (err) {
+      if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
+      return json(res, 400, { error: 'bad_request' }, origin);
+    }
+    const authSlot = mainGeminiRequestSlot(req);
+    if (!authSlot && process.env.COS_GEMINI_STAGING !== '1') {
+      return json(res, 403, { error: 'gemini_main_browser_not_enrolled' }, origin);
+    }
+    let payload: unknown = rawBody;
+    let passive: boolean | undefined;
+    if (rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) && 'passive' in rawBody) {
+      const { passive: rawPassive, ...rest } = rawBody as Record<string, unknown>;
+      if (rawPassive === true) passive = true;
+      payload = rest;
+    }
+    const accepted = observeGeminiModels(payload, {
+      slotId: authSlot?.slotId ?? null,
+      accountTier: authSlot?.tier ?? null,
+      ...(passive ? { passive: true } : {})
+    });
     if (accepted) changed();
     return json(res, accepted ? 200 : 409, { ok: accepted }, origin);
   }
@@ -4741,8 +4923,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const repairCleared = url.searchParams.get('repairCleared');
     if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
     const tier = mainGeminiRequestTier(req);
+    const authSlot = mainGeminiRequestSlot(req);
     const dedicated = dedicatedGeminiCompanion(req, tier);
-    const revivals = pendingBrowserRevivals(req);
+    const revivals = await pendingBrowserRevivals(req);
     const revival = revivals[0] ?? null;
     const inputRows = await listInputs();
     const browser = browserOf(req);
@@ -4769,6 +4952,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const pendingInputs = otherBrowser ? [] : dedicated ? eligibleInputs.filter(input => input.provider === 'gemini') : eligibleInputs;
     const pendingIds = new Set(eligibleInputs.map(input => input.id));
     for (const id of openingCustody.keys()) if (!pendingIds.has(id)) openingCustody.delete(id);
+    const geminiPendingRequest = pendingGeminiModelRequest();
+    const geminiModelCatalogRequest =
+      takesWork && (authSlot !== null || process.env.COS_GEMINI_STAGING === '1') && geminiPendingRequest &&
+      (geminiPendingRequest.slotId === null || geminiPendingRequest.slotId === authSlot?.slotId)
+        ? geminiPendingRequest
+        : null;
     return json(
       res,
       200,
@@ -4777,6 +4966,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         conversations: live,
         stopTurns: dedicated ? [] : await pendingStopCommands(),
         modelCatalogRequest: otherBrowser || dedicated ? null : pendingChatModelRequest(),
+        geminiModelCatalogRequest,
+        geminiDomRules: getGeminiDomRules(),
         // This install's connector names, so the extension recognizes exactly its own traffic.
         connectorNames: connectorNames(getConfig().connectorSuffix),
         // Apps proven to be this install's connectors, so a renamed connector is still recognized.
@@ -4944,7 +5135,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // A rejected picker choice invalidates cached availability. Reobserve existing
       // browser documents through the catalog owner; failure grants no new-tab authority.
       // The page words that reason in its own language; its code says it in any (2.1.47 round).
-      if (ok && (body.detail === 'model-unconfirmed' || body.error === 'Requested model or reasoning could not be confirmed')) requestChatModels(false);
+      if (ok && (body.detail === 'model-unconfirmed' || body.error === 'Requested model or reasoning could not be confirmed')) {
+        if (body.provider === 'gemini') requestGeminiModels(false);
+        else requestChatModels(false);
+      }
       return json(res, 200, { ok }, origin);
     }
     if (route === '/input/progress') {
@@ -5491,7 +5685,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const retiredWorker = retiredWorkerForConversation(id);
     // A page in a browser that may not take new work is handed no tab to open (#1852).
     const opensWork = opensNewWork(req, '/activity', id);
-    const revivals = opensWork ? pendingBrowserRevivals(req) : [];
+    const revivals = opensWork ? await pendingBrowserRevivals(req) : [];
     const superseded = await conversationWasSuperseded(id);
     /**
      * What is driving this chat, which is not a fact about the recorder.
@@ -6893,7 +7087,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const command = commands.find((entry) => entry.id === wanted);
       if (!command || command.spec.type !== 'revive' || revivalDeliveryProven(command)) continue;
       if (command.spec.conversationId !== reportedConversation) continue;
-      if (!browserMayRouteRevival(command.spec, req)) continue;
+      if (!(await browserMayRouteRevival(command.spec, req))) continue;
       const revival = revivalFor(command.spec.agent, command.spec.runId);
       if (!revival || revival.conversationId !== reportedConversation) continue;
       pending.push(wanted);
@@ -6980,6 +7174,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (command.spec.type === 'revive' && workerRevivalNativeSendIntent(
       command.spec.agent, command.spec.conversationId, command.id, command.spec.runId).length) {
       return json(res, 409, { error: 'gemini_revival_native_send_uncertain', final: true }, origin);
+    }
+    if (command.spec.type === 'resume' && command.spec.targetSlotId && process.env.COS_GEMINI_STAGING !== '1' &&
+        mainGeminiRequestSlot(req)?.slotId !== command.spec.targetSlotId) {
+      return json(res, 409, { error: 'gemini_main_browser_not_enrolled' }, origin);
     }
     const resumeFence = command.spec.type === 'resume' ? continuationByToken(command.spec.token) : null;
     if (command.spec.type === 'resume' && !(resumeFence && sendUnattempted(resumeFence.destinationSend))) {
@@ -8083,6 +8281,7 @@ async function sweepOwnedSwarm(runId: string, now: number): Promise<boolean> {
 /** Lifecycle subscriptions are disposed before restarting the bridge. */
 let dropSwarmEndListener: (() => void) | null = null;
 let dropSwarmChangeListener: (() => void) | null = null;
+let dropWorkerFinishedListener: (() => void) | null = null;
 let dropGoalChangeListener: (() => void) | null = null;
 let dropSessionChangeListener: (() => void) | null = null;
 let dropRunningToolListener: (() => void) | null = null;
@@ -8344,6 +8543,27 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
     if (geminiForegroundSchedulingEnabled())
       scheduleDeliver();
   });
+  dropWorkerFinishedListener?.();
+  dropWorkerFinishedListener = onWorkerFinished((workerConversationId) => {
+    const prime = primeForOwnedConversation(workerConversationId);
+    if (!prime) return;
+    const wakePrime = () => {
+      wakeBrowserWork();
+      notifyBrowserActivity(prime);
+      if (!waitingForSubAgents(prime) && pickupWatchFloor !== null) {
+        void inspectOwedPickups(Date.now()).catch(() => undefined);
+      }
+    };
+    if (geminiPrimeLeases.has(prime)) {
+      wakePrime();
+      return;
+    }
+    void findSessionByConversation(prime, { requireUnique: true })
+      .then(session => {
+        if (normalizeChatProvider(session?.provider) === 'gemini') wakePrime();
+      })
+      .catch(() => undefined);
+  });
   retireInactiveWorkerRecovery();
   dropGoalChangeListener?.();
   dropGoalChangeListener = onGoalChange((change) => {
@@ -8533,6 +8753,8 @@ export async function stopBridge(): Promise<void> {
     dropSwarmEndListener = null;
     dropSwarmChangeListener?.();
     dropSwarmChangeListener = null;
+    dropWorkerFinishedListener?.();
+    dropWorkerFinishedListener = null;
     dropGoalChangeListener?.();
     dropGoalChangeListener = null;
     dropSessionChangeListener?.();
@@ -9394,15 +9616,15 @@ async function askForTheTabToWakeIn(command: Command, lifecycle: number): Promis
  * the single-use authority for this move, so the command cannot become a second way of
  * claiming a continuation, and a second command for the same session folds into this one.
  */
-export function queueResume(sessionId: string, token: string): BridgeCommand | null {
-  const command = queueResumeCommand(sessionId, token);
+export function queueResume(sessionId: string, token: string, targetSlotId?: string): BridgeCommand | null {
+  const command = queueResumeCommand(sessionId, token, targetSlotId);
   void deliver();
   return describe(command, null);
 }
 
-function queueResumeCommand(sessionId: string, token: string): Command {
+function queueResumeCommand(sessionId: string, token: string, targetSlotId?: string): Command {
   rememberToken(sessionId, token);
-  const command = queue({ type: 'resume', sessionId, token });
+  const command = queue({ type: 'resume', sessionId, token, ...(targetSlotId ? { targetSlotId } : {}) });
   changed();
   return command;
 }
@@ -9534,24 +9756,35 @@ const MAX_REVIVALS_PER_REPLY = 16;
  * one again, and the rest timed out at the revival deadline without reaching the browser at all
  * (#882: "the browser did not claim this command before its deadline", eight workers in #864).
  */
-function browserMayRouteRevival(spec: Extract<CommandSpec, { type: 'revive' }>, req: http.IncomingMessage,
-  lane: 'status' | 'gemini-poll' | 'revalidation' = 'revalidation'): boolean {
-  const worker = agentInfoForOwnedConversation(spec.conversationId);
-  if (worker?.role !== 'worker' || worker.id !== spec.agent || worker.runId !== spec.runId) return false;
-  if (normalizeChatProvider(worker.provider) !== 'gemini' || process.env.COS_GEMINI_STAGING === '1')
+async function browserMayRouteRevival(spec: Extract<CommandSpec, { type: 'revive' }>, req: http.IncomingMessage,
+  lane: 'status' | 'gemini-poll' | 'revalidation' = 'revalidation'): Promise<boolean> {
+  const owner = agentInfoForOwnedConversation(spec.conversationId);
+  if (!owner || owner.id !== spec.agent) return false;
+  if (spec.agent === PRIME_ID) {
+    if (owner.role !== 'prime' || primeConversation(spec.runId) !== spec.conversationId) return false;
+    const session = geminiPrimeLeases.has(spec.conversationId)
+      ? null
+      : await findSessionByConversation(spec.conversationId, { requireUnique: true });
+    const geminiPrime = geminiPrimeLeases.has(spec.conversationId) || normalizeChatProvider(session?.provider) === 'gemini';
+    if (!geminiPrime || process.env.COS_GEMINI_STAGING === '1')
+      return lane !== 'gemini-poll' && !dedicatedGeminiCompanion(req);
+    return lane !== 'status' && !notChosenBrowser(req) && !staleCompanion(req) && mainGeminiRequestPermitted(req);
+  }
+  if (owner.role !== 'worker' || owner.runId !== spec.runId) return false;
+  if (normalizeChatProvider(owner.provider) !== 'gemini' || process.env.COS_GEMINI_STAGING === '1')
     return lane !== 'gemini-poll' && !dedicatedGeminiCompanion(req);
   // Revalidation checks custody of a previously received inert marker. It
   // must remain valid during a temporary window loss, without offering a wake.
-  return lane !== 'status' && !notChosenBrowser(req) && !staleCompanion(req) && mainGeminiRequestPermitted(req, worker.model);
+  return lane !== 'status' && !notChosenBrowser(req) && !staleCompanion(req) && mainGeminiRequestPermitted(req, owner.model);
 }
 
-function pendingBrowserRevivals(req: http.IncomingMessage, lane: 'status' | 'gemini-poll' = 'status'): Array<{ id: string; conversationId: string }> {
+async function pendingBrowserRevivals(req: http.IncomingMessage, lane: 'status' | 'gemini-poll' = 'status'): Promise<Array<{ id: string; conversationId: string }>> {
   tidyCommands();
   const waiting: Array<{ id: string; conversationId: string }> = [];
   for (const entry of commands) {
     if (waiting.length >= MAX_REVIVALS_PER_REPLY) break;
     if (entry.spec.type === 'revive' && entry.owner === null && !revivalDeliveryProven(entry) &&
-        browserMayRouteRevival(entry.spec, req, lane))
+        await browserMayRouteRevival(entry.spec, req, lane))
       waiting.push({ id: entry.id, conversationId: entry.spec.conversationId });
   }
   return waiting;
@@ -9753,56 +9986,103 @@ async function offerPlacement(command: Command): Promise<boolean> {
   const held = command.spec.type === 'resume' && home !== null && chatHolders(home).length > 0;
   let provider: ChatProvider;
   try { provider = await providerForCommand(command); } catch { return false; }
+  const geminiCatalog = getGeminiModels();
   const mainGemini = isMainGeminiWorker(command) && provider === 'gemini';
+  const mainGeminiResume = process.env.COS_GEMINI_STAGING !== '1' && command.spec.type === 'resume' && provider === 'gemini';
   // Only the native-approved model and profile may queue a main Gemini placement.
   // Browser wake presence can belong to another Chrome profile; an enrolled
   // Gemini browser can collect its own placement from its authenticated poll.
-  if (mainGemini && (mainGeminiWorkersPaused() || !mainGeminiBrowserOwner.canServeModel(command.spec.type === 'worker' ? command.spec.model : null)))
+  if (mainGemini && (mainGeminiWorkersPaused() || !mainGeminiBrowserOwner.canServeModel(command.spec.type === 'worker' ? command.spec.model : null, Date.now(), geminiCatalog)))
     return false;
+  const targetSlotId = command.spec.type === 'resume' ? command.spec.targetSlotId : undefined;
+  if (mainGeminiResume) {
+    if (targetSlotId) {
+      const targetSlot = mainGeminiBrowserOwner.listSlots().find(slot => slot.id === targetSlotId && slot.valid);
+      if (!targetSlot) return false;
+    } else if (!mainGeminiBrowserOwner.isEnrolled(Date.now(), 'pro') && !mainGeminiBrowserOwner.isEnrolled(Date.now(), 'ultra')) {
+      return false;
+    }
+  }
   const worker = command.spec.type === 'worker' &&
     (browserWakeConnected() || mainGemini || (provider === 'chatgpt' && needsOrdinaryChromeCompanion()));
-  if (!worker && !held && (!home || home !== placementCollector)) return false;
+  if (!worker && !mainGeminiResume && !held && (!home || home !== placementCollector)) return false;
   if (!commands.includes(command) || command.owner !== null) return false;
-  // An enrolled MAIN Gemini worker is always opened in its dedicated owned
+  // An enrolled MAIN Gemini worker or resume is always opened in its dedicated owned
   // window, even when ordinary ChatGPT chats use Background chats. The Gemini
   // placement remains proof-gated at handout; staging keeps its prior policy.
-  const dedicatedMainGemini = worker && provider === 'gemini' && process.env.COS_GEMINI_STAGING !== '1';
-  command.placement = { conversationId: home, background: worker && getConfig().ui.backgroundChats === true && !dedicatedMainGemini, provider };
-  if (mainGemini && command.spec.type === 'worker' && geminiWorkerModel(command.spec.model)) {
-    mainGeminiHandoutDiagnostics.set(requiredGeminiAccount(command.spec.model), {
+  const dedicatedMainGemini = (worker || command.spec.type === 'resume') && provider === 'gemini' && process.env.COS_GEMINI_STAGING !== '1';
+  command.placement = {
+    conversationId: home,
+    background: worker && getConfig().ui.backgroundChats === true && !dedicatedMainGemini,
+    provider,
+    ...(targetSlotId ? { targetSlotId } : {})
+  };
+  if (mainGemini && command.spec.type === 'worker' && geminiWorkerModel(command.spec.model, geminiCatalog)) {
+    mainGeminiHandoutDiagnostics.set(requiredGeminiAccount(command.spec.model, geminiCatalog), {
       offeredAt: Date.now(), eligiblePollWhileOfferedAt: null, handedOutAt: null
     });
   }
-  if (worker || (held && home !== placementCollector)) wakeBrowserWork();
+  if (worker || mainGeminiResume || (held && home !== placementCollector)) wakeBrowserWork();
   return true;
 }
 
 /**
  * Handout is the irreversible opening boundary, independent of a later page receipt. A page
  * collects the placement for its own chat; a browser's maintenance pass collects a worker's, and
- * a replacement's only while that browser holds the replacement's source chat.
+ * a replacement's only while that browser holds the replacement's source chat — except an
+ * authenticated cross-account Gemini failover (`targetSlotId`), whose replacement chat opens in
+ * the paired backup account's browser instead of the quota-exhausted source browser.
  */
-function pendingBrowserPlacement(conversationId: string | null, browser: string | null = null,
-  mainGeminiTier: GeminiAccountTier | null = null, geminiOnly = false): {
+function pendingBrowserPlacement(
+  conversationId: string | null,
+  browser: string | null = null,
+  mainGeminiTier: GeminiAccountTier | null = null,
+  geminiOnly = false,
+  authGeminiSlot: { slotId: string; tier: GeminiAccountTier } | null = null
+): {
   id: string; provider: ChatProvider; model: string | null; reasoningEffort: ReasoningEffort | null;
   background?: true; active: boolean; homeConversationId: string | null; project: string | null;
+  resume?: true; targetSlotId?: string;
 } | null {
-  const command = commands.find(entry => entry.owner === null && entry.placement &&
-    (!geminiOnly || entry.placement.provider === 'gemini') &&
-    (entry.placement.conversationId === conversationId || (conversationId === null && (entry.spec.type === 'worker' ||
-      (entry.spec.type === 'resume' && browser !== null && entry.placement.conversationId !== null &&
-        chatHolders(entry.placement.conversationId).includes(browser))))) &&
-    // Do not let an unauthorized Gemini placement at the front of the queue
-    // hide an independent ChatGPT worker from the same normal paired browser.
-    (entry.placement.provider !== 'gemini' || process.env.COS_GEMINI_STAGING === '1' ||
-      (browser !== null && mainGeminiTier !== null && entry.spec.type === 'worker' &&
-        geminiWorkerModel(entry.spec.model) && requiredGeminiAccount(entry.spec.model) === mainGeminiTier)));
+  const geminiCatalog = getGeminiModels();
+  const command = commands.find(entry => {
+    if (entry.owner !== null || !entry.placement) return false;
+    if (geminiOnly && entry.placement.provider !== 'gemini') return false;
+    const crossAccountGeminiResume = entry.spec.type === 'resume' && entry.placement.provider === 'gemini' &&
+      Boolean(entry.spec.targetSlotId);
+    const routeMatches = entry.placement.conversationId === conversationId ||
+      (conversationId === null && (
+        entry.spec.type === 'worker' ||
+        (entry.spec.type === 'resume' && crossAccountGeminiResume && browser !== null && authGeminiSlot?.slotId === entry.spec.targetSlotId) ||
+        (entry.spec.type === 'resume' && !crossAccountGeminiResume && browser !== null && entry.placement.conversationId !== null &&
+          (chatHolders(entry.placement.conversationId).includes(browser) ||
+            (entry.placement.provider === 'gemini' && process.env.COS_GEMINI_STAGING !== '1' && authGeminiSlot !== null)))
+      ));
+    if (!routeMatches) return false;
+    if (entry.placement.provider !== 'gemini' || process.env.COS_GEMINI_STAGING === '1') return true;
+    if (browser === null) return false;
+    if (entry.spec.type === 'worker') {
+      return mainGeminiTier !== null && geminiWorkerModel(entry.spec.model, geminiCatalog) &&
+        requiredGeminiAccount(entry.spec.model, geminiCatalog) === mainGeminiTier;
+    }
+    if (entry.spec.type === 'resume') {
+      if (entry.spec.targetSlotId) {
+        return authGeminiSlot !== null && authGeminiSlot.slotId === entry.spec.targetSlotId;
+      }
+      const selection = commandModelSelection(entry);
+      const resumeTier = selection?.model && geminiWorkerModel(selection.model, geminiCatalog)
+        ? requiredGeminiAccount(selection.model, geminiCatalog)
+        : null;
+      return mainGeminiTier !== null && (resumeTier === null || resumeTier === mainGeminiTier);
+    }
+    return false;
+  });
   if (!command?.placement) return null;
   const placement = command.placement;
   delete command.placement;
   command.progress = { ...command.progress, opened: 'browser' };
   if (placement.provider === 'gemini' && mainGeminiTier !== null && command.spec.type === 'worker' &&
-      geminiWorkerModel(command.spec.model) && requiredGeminiAccount(command.spec.model) === mainGeminiTier) {
+      geminiWorkerModel(command.spec.model, geminiCatalog) && requiredGeminiAccount(command.spec.model, geminiCatalog) === mainGeminiTier) {
     const d = mainGeminiHandoutDiagnostics.get(mainGeminiTier);
     if (d) d.handedOutAt = Date.now();
   }
@@ -9811,10 +10091,6 @@ function pendingBrowserPlacement(conversationId: string | null, browser: string 
   }
   const spec = command.spec;
   const worker = spec.type === 'worker';
-  // Foreground selection must be a browser-owned capability, not merely a
-  // model/port choice. The only currently verified owner is isolated staging.
-  // Main-app enrollment will supply BOTH independent identity proofs after
-  // it is implemented and tested; neither is inferred from browser pairing.
   const activeGeminiWorker = geminiForegroundPermitted({
     staging: process.env.COS_GEMINI_STAGING === '1',
     backgroundChats: getConfig().ui.backgroundChats === true,
@@ -9822,17 +10098,18 @@ function pendingBrowserPlacement(conversationId: string | null, browser: string 
     worker,
     placementBackground: placement.background,
     productionEnrollmentVerified: mainGeminiTier !== null && mainGeminiBrowserOwner.isEnrolled(Date.now(), mainGeminiTier),
-    // The caller supplies a tier only from the authenticated window-ready poll.
     browserAndWindowOwned: mainGeminiTier !== null
   });
-  // Only what this ChatGPT account offers: a Free plan has no picker to confirm a model with (#1766).
   const selection = commandModelSelection(command);
   return {
     id: command.id, provider: placement.provider, model: worker ? spec.model : selection?.model ?? null,
     reasoningEffort: worker ? spec.reasoningEffort : selection?.reasoningEffort ?? null,
     active: !worker || activeGeminiWorker,
     homeConversationId: placement.conversationId, project: commandProject(command),
-    ...(placement.background ? { background: true as const } : {})
+    ...(placement.background ? { background: true as const } : {}),
+    ...(spec.type === 'resume' && placement.provider === 'gemini'
+      ? { resume: true as const, ...(spec.targetSlotId ? { targetSlotId: spec.targetSlotId } : {}) }
+      : {})
   };
 }
 
@@ -14034,7 +14311,10 @@ function armPlacementFallback(command: Command): void {
     if (geminiRetry !== null) clearInterval(geminiRetry);
     geminiRetry = null;
   };
-  if (isMainGeminiWorker(command) && command.placement) {
+  const dedicatedGemini = isMainGeminiWorker(command) ||
+    (process.env.COS_GEMINI_STAGING !== '1' && command.spec.type === 'resume' &&
+      (command.placement?.provider === 'gemini' || continuationByToken(command.spec.token)?.provider === 'gemini'));
+  if (dedicatedGemini && command.placement) {
     geminiRetry = setInterval(() => {
       const current = commands.find(entry => entry.id === command.id);
       if (!current || current.owner !== null || !current.placement) {
@@ -14061,11 +14341,16 @@ function armPlacementFallback(command: Command): void {
       timer.unref?.();
       return;
     }
+    const currentDedicatedGemini = isMainGeminiWorker(current) ||
+      (process.env.COS_GEMINI_STAGING !== '1' && current.spec.type === 'resume' &&
+        (current.placement?.provider === 'gemini' || continuationByToken(current.spec.token)?.provider === 'gemini'));
     // Withdraw an offer nobody ever collected, so a late poll cannot open a second chat for a
     // command this app is about to open itself.
     delete current.placement;
-    if (isMainGeminiWorker(current)) {
-      drop(current, 'the Gemini worker could not open in its prepared, focused window before the deadline');
+    if (currentDedicatedGemini) {
+      drop(current, current.spec.type === 'resume'
+        ? 'the paired Gemini browser did not open the resumed chat before the deadline'
+        : 'the Gemini worker could not open in its prepared, focused window before the deadline');
       void deliver();
       return;
     }
@@ -14510,6 +14795,22 @@ function bootstrapText(spec: CommandSpec, summary: string): string {
 
 /** The broker's current plan for waking one worker, or null once it is no longer waking. */
 function revivalFor(agent: string, runId: string): WorkerRevival | null {
+  if (agent === PRIME_ID) {
+    const conv = primeConversation(runId);
+    const owner = conv ? agentInfoForOwnedConversation(conv) : null;
+    if (!conv || owner?.role !== 'prime') return null;
+    const cmd = commands.find(entry => entry.spec.type === 'revive' && entry.spec.agent === PRIME_ID && entry.spec.runId === runId);
+    const wakeText = cmd?.spec.type === 'revive' ? cmd.spec.wake : '';
+    const messageIds = wakeText ? wakeText.split(' ').filter(Boolean) : [];
+    return {
+      id: PRIME_ID,
+      conversationId: conv,
+      runId,
+      primeConversationId: conv,
+      text: wakeText,
+      messageIds
+    };
+  }
   return pendingWorkerRevivals().find((revival) => revival.id === agent && revival.runId === runId) ?? null;
 }
 
@@ -14529,7 +14830,19 @@ function revivalFor(agent: string, runId: string): WorkerRevival | null {
  */
 function commandModelSelection(command: Command): { model: string | null; reasoningEffort: ReasoningEffort | null } | null {
   const spec = command.spec;
-  if (spec.type === 'resume') return resumeModelSelection(continuationByToken(spec.token)?.requestedModel, spec.token);
+  if (spec.type === 'resume') {
+    const continuation = continuationByToken(spec.token);
+    const provider: ChatProvider = command.placement?.provider === 'gemini' || continuation?.provider === 'gemini'
+      ? 'gemini'
+      : 'chatgpt';
+    const targetSlotTier = spec.targetSlotId ? mainGeminiBrowserOwner.slotTier(spec.targetSlotId) : null;
+    return resumeModelSelection(continuation?.requestedModel, spec.token, provider, provider === 'gemini'
+      ? {
+          ...(targetSlotTier ? { activeTier: targetSlotTier, availableTiers: [targetSlotTier] } : {}),
+          ...(spec.targetSlotId ? { slotId: spec.targetSlotId } : {})
+        }
+      : undefined);
+  }
   if (spec.type !== 'revive') return null;
   const agent = agentInfoForOwnedConversation(spec.conversationId);
   if (!agent || agent.id !== spec.agent || (agent.runId !== undefined && agent.runId !== spec.runId)) return null;
@@ -14549,9 +14862,12 @@ function describe(command: Command, client: string | null, claimedSummary?: stri
       ? bootstrapText(spec, claimedSummary)
       : ''
     : bootstrapText(spec, '');
+  const resumeGemini = spec.type === 'resume' &&
+    (command.placement?.provider === 'gemini' || continuationByToken(spec.token)?.provider === 'gemini');
   return {
     id: command.id,
     ...((spec.type === 'worker') ? { provider: normalizeChatProvider(spec.provider) } :
+      resumeGemini ? { provider: 'gemini' as const } :
       (spec.type === 'revive' && agentInfoForOwnedConversation(spec.conversationId)?.id === spec.agent)
         ? { provider: normalizeChatProvider(agentInfoForOwnedConversation(spec.conversationId)?.provider) } : {}),
     expiresAt,
@@ -14687,7 +15003,7 @@ function tidyCommands(): void {
       retire(command, `its worker run ${command.spec.runId} is no longer current`);
       continue;
     }
-    if (command.spec.type === 'revive' && !owesGeminiReceipt &&
+    if (command.spec.type === 'revive' && command.spec.agent !== PRIME_ID && !owesGeminiReceipt &&
         !wakingWorkers.has(`${command.spec.runId}:${command.spec.agent}`)) {
       // The slot stopped waking while this waited: the worker called in by itself, the prime's
       // send rolled back, or the run cleared it. Retiring rather than dropping is deliberate —
@@ -15048,7 +15364,10 @@ function restoredCommandSpec(version: number, record: Partial<DurableCommandReco
     const resume = raw as Extract<CommandSpec, { type: 'resume' }>;
     const continuation = continuationByToken(resume.token);
     if (!continuation || continuation.sessionId !== resume.sessionId || continuation.state === 'aborted') return null;
-    return { type: 'resume', sessionId: resume.sessionId, token: resume.token };
+    const targetSlotId = typeof resume.targetSlotId === 'string' && GEMINI_SLOT_PATTERN.test(resume.targetSlotId)
+      ? resume.targetSlotId
+      : undefined;
+    return { type: 'resume', sessionId: resume.sessionId, token: resume.token, ...(targetSlotId ? { targetSlotId } : {}) };
   }
   return null;
 }

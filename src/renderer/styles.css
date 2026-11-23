@@ -2644,15 +2644,16 @@ input[readonly] {
 .composer-account-choice select { max-width: 100%; min-width: 0; height: 30px; border: 1px solid var(--edge); border-radius: 8px; padding: 0 5px; font: inherit; font-size: calc(11px * var(--text-scale, 1)); color: var(--soft); background: var(--card); text-overflow: ellipsis; cursor: pointer; }
 .composer-account-choice select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .composer #contextMeter { grid-column: 2; grid-row: 2; }
-.composer #modelMenu { grid-column: 3; grid-row: 2; }
+.composer #modelMenu, .composer #geminiModelMenu { grid-column: 3; grid-row: 2; }
+.composer :is(#modelMenu, #geminiModelMenu)[hidden] { display: none; }
 .composer .send-control { grid-column: 4; grid-row: 2; }
 .composer:has(.composer-selected-skills:not([hidden])) textarea { grid-row: 2; }
-.composer:has(.composer-selected-skills:not([hidden]), #composerImages:not([hidden])) :is(.composer-primary-controls, #contextMeter, #modelMenu, .send-control) { grid-row: 3; }
+.composer:has(.composer-selected-skills:not([hidden]), #composerImages:not([hidden])) :is(.composer-primary-controls, #contextMeter, #modelMenu, #geminiModelMenu, .send-control) { grid-row: 3; }
 .composer #composerImages, .composer #composerStatus { grid-column: 1 / -1; }
 .composer:has(#composerImages:not([hidden])) textarea { grid-row: 2; }
 .composer:has(.composer-selected-skills:not([hidden])):has(#composerImages:not([hidden])) #composerImages { grid-row: 2; }
 .composer:has(.composer-selected-skills:not([hidden])):has(#composerImages:not([hidden])) textarea { grid-row: 3; }
-.composer:has(.composer-selected-skills:not([hidden])):has(#composerImages:not([hidden])) :is(.composer-primary-controls, #contextMeter, #modelMenu, .send-control) { grid-row: 4; }
+.composer:has(.composer-selected-skills:not([hidden])):has(#composerImages:not([hidden])) :is(.composer-primary-controls, #contextMeter, #modelMenu, #geminiModelMenu, .send-control) { grid-row: 4; }
 #generateFinishGoal { display: none; }
 .send-button { display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; width: 36px; height: 36px; background: var(--accent-fill, var(--ink)); color: var(--on-accent, var(--page)); cursor: pointer; }
 .send-button > .send-icon { font-size: 20px; }
@@ -4346,8 +4347,8 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
 .model-menu .composer-popover { left: auto; right: 0; width: 300px; max-width: calc(100vw - 32px); max-height: 70vh; overflow-y: auto; padding: 8px; }
 .model-menu { width: max-content; max-width: 100%; min-width: 0; }
 .model-menu > summary { width: 100%; min-width: 0; justify-content: center; }
-#composerModelLabel { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; }
-#composerModelLabel > strong { font-weight: 600; }
+#composerModelLabel, #geminiComposerModelLabel { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; }
+#composerModelLabel > strong, #geminiComposerModelLabel > strong { font-weight: 600; }
 .composer-popover button { display: flex; width: 100%; gap: 10px; align-items: center; padding: 10px; border: 0; background: transparent; color: var(--ink); font: inherit; text-align: left; border-radius: 8px; cursor: pointer; }
 .composer-popover button:hover { background: var(--hover); }
 .composer-popover label { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 9px; color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); }
@@ -4355,7 +4356,18 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
 /* The continuation timing names a choice too long for the side-by-side row; it sits under its label. */
 #loopDeliveryRow { flex-direction: column; align-items: stretch; gap: 6px; }
 #loopDeliveryRow select { width: 100%; }
-.composer :is(#attachmentMenu > summary, #composerSettings > summary, #createPlan, #contextMeterButton, #modelMenu > summary) { box-sizing: border-box; height: 36px; min-height: 36px; border-radius: 8px; padding: 0 8px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.composer :is(#attachmentMenu > summary, #composerSettings > summary, #createPlan, #contextMeterButton, #modelMenu > summary, #geminiModelMenu > summary) { box-sizing: border-box; height: 36px; min-height: 36px; border-radius: 8px; padding: 0 8px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.gemini-chat-mode-switch { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--edge); border-radius: 8px; background: var(--card); min-width: 0; }
+.gemini-chat-mode-switch[hidden] { display: none; }
+.gemini-chat-mode-switch > button { border: 0; border-radius: 6px; padding: 4px 8px; font: inherit; font-size: calc(11px * var(--text-scale, 1)); color: var(--soft); background: transparent; cursor: pointer; white-space: nowrap; }
+.gemini-chat-mode-switch > button[aria-checked="true"] { color: var(--ink); background: var(--hover); font-weight: 600; }
+.gemini-effort-choices { display: flex; gap: 4px; padding: 4px 0 8px; }
+.gemini-effort-choices > .btn { flex: 1 1 0; justify-content: center; height: 28px; font-size: calc(12px * var(--text-scale, 1)); }
+.gemini-effort-choices > .btn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.gemini-failover { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--card); }
+.gemini-failover[hidden] { display: none; }
+.gemini-failover > .gemini-failover-label { font-size: calc(12px * var(--text-scale, 1)); color: var(--ink); font-weight: 500; }
+.gemini-failover > .btn { font-size: calc(12px * var(--text-scale, 1)); }
 .composer #attachmentMenu > summary { padding: 0; }
 .composer :is(#createPlan, #contextMeterButton):disabled { cursor: default; }
 .composer :is(button, summary):where(:not(.send-button):not(:disabled):not([aria-disabled=true])):hover { background: var(--hover); color: var(--ink); }
@@ -4378,7 +4390,8 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
   .composer #composerSettings > summary { gap: 4px; padding-inline: 6px; }
   .composer #createPlan { gap: 4px; padding-inline: 6px; }
   .composer #modelMenu { max-width: 112px; }
-  .composer #modelMenu > summary { gap: 3px; padding-inline: 5px; }
+  .composer #geminiModelMenu { max-width: 112px; }
+  .composer #modelMenu > summary, .composer #geminiModelMenu > summary { gap: 3px; padding-inline: 5px; }
 }
 @container chat-session (max-width: 520px) {
   .composer { width: calc(100% - 24px); padding-inline: 8px; gap: 3px; grid-template-columns: minmax(0, 1fr) auto minmax(0, 84px) 36px; }
@@ -4392,7 +4405,8 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
   #contextMeterCompact { display: none; }
   .composer #contextMeterButton { width: 28px; padding: 0; }
   .composer #modelMenu { width: 84px; max-width: 84px; }
-  .composer #modelMenu > summary { gap: 2px; padding-inline: 4px; }
+  .composer #geminiModelMenu { width: 84px; max-width: 84px; }
+  .composer #modelMenu > summary, .composer #geminiModelMenu > summary { gap: 2px; padding-inline: 4px; }
 }
 
 html[data-theme="dark"] { color-scheme: dark; }

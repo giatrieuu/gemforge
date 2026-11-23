@@ -919,4 +919,14 @@ Load command 11
       if (artifact !== 'SHA256SUMS.txt') expect(planned).toContain(artifact);
     }
   });
+
+  it('packages resources/gemini-dom-rules.json into extraResources as gemini-dom-rules.json', () => {
+    const config = yamlFile('electron-builder.yml');
+    expect(config.extraResources).toContainEqual({
+      from: 'resources/gemini-dom-rules.json',
+      to: 'gemini-dom-rules.json'
+    });
+    const rawRules = JSON.parse(readFileSync(path.join(root, 'resources/gemini-dom-rules.json'), 'utf8'));
+    expect(rawRules).toMatchObject({ version: 1 });
+  });
 });

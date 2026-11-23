@@ -32,6 +32,7 @@ import type {
   TurnOutcome
 } from '../../shared/session.js';
 import { CHAT_ACTIVE_MS, estimateTokens, isUnattributedSession, originTitle, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
+import type { ChatErrorReason } from '../../shared/session.js';
 import { isProModel } from '../../shared/chat-models.js';
 import { chatErrorMessageKey } from '../../shared/chat-error.js';
 import { continuedRequestTurn, effectiveFinalTurnId, overlappingRequestTurns, recordedRequestTurn, responseTurnId, turnOpenAt } from '../../shared/chronology.js';
@@ -2297,8 +2298,11 @@ export interface ChatObservation {
   /** Internal React conversation id used only to cross-check the URL conversation id. */
   fiberConversationId?: string;
   outcome?: TurnOutcome;
-  /** Thinking failed closes input; stream_gone only files a recoverable transport episode. */
-  reason?: 'thinking_failed' | 'stream_gone';
+  /**
+   * Thinking failed closes input; stream_gone only files a recoverable transport episode;
+   * gemini_quota_exhausted marks the Gemini account's usage limit (offers cross-account resume).
+   */
+  reason?: ChatErrorReason;
   /** On `turn_end`: a message sent into the running answer ended this turn and the response went on (#1301). */
   continued?: true;
   detail?: string;
@@ -3020,7 +3024,8 @@ async function recordChatObservationsNow(
         await appendEvent(sessionId, {
           ...base,
           kind: 'chat_error',
-          ...(item.reason === 'thinking_failed' || item.reason === 'stream_gone' ? { reason: item.reason } : {}),
+          ...(item.reason === 'thinking_failed' || item.reason === 'stream_gone' || item.reason === 'gemini_quota_exhausted'
+            ? { reason: item.reason } : {}),
           ...(typeof item.recoverable === 'boolean' ? { recoverable: item.recoverable } : {}),
           ...(typeof item.blocking === 'boolean' ? { blocking: item.blocking } : {}),
           // The same bounds the bridge applies before it honors a Retry-After.

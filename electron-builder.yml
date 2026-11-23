@@ -50,6 +50,8 @@ extraResources:
     filter:
       - '**/*'
       - '!**/*.map'
+  - from: resources/gemini-dom-rules.json
+    to: gemini-dom-rules.json
 
 npmRebuild: false
 

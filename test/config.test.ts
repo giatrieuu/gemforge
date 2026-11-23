@@ -940,6 +940,28 @@ describe('shipped defaults', () => {
     });
     expect((await loadConfig()).multiAgent.strictChatAllowlist).toBe(true);
   });
+
+  it('defaults and normalizes ui.geminiSuccessorMap and ui.geminiChatMode across save and reload', async () => {
+    const config = defaultConfig();
+    expect(config.ui.geminiSuccessorMap).toEqual({});
+    expect(config.ui.geminiChatMode).toBe('chat');
+
+    await saveConfig({
+      ...config,
+      ui: {
+        ...config.ui,
+        geminiChatMode: 'task',
+        geminiSuccessorMap: {
+          Neon: 'pro-g5-oxygen',
+          'pro-g5-oxygen': 'neon', // cycle dropped
+          self: 'self' // self-loop dropped
+        }
+      }
+    });
+    const loaded = await loadConfig();
+    expect(loaded.ui.geminiChatMode).toBe('task');
+    expect(loaded.ui.geminiSuccessorMap).toEqual({ neon: 'pro-g5-oxygen' });
+  });
 });
 
 /**

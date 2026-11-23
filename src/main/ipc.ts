@@ -24,12 +24,14 @@ import { listSkillLibrary } from './skill-library.js';
 import { installRecommendedSkill, listRecommendedSkills } from './recommended-skills.js';
 import { noteChatOrigin } from './session/recorder.js';
 import { refreshAppProxy } from './app-proxy.js';
-import { committedResumeAncestorsFromSummary, DEFAULT_RECORDING_STORAGE_GIB, REASONING_EFFORTS, RECORDING_STORAGE_LIMITS_GIB, type RecordingStorageLimitGiB, type SessionChange } from '../shared/session.js';
+import { committedResumeAncestorsFromSummary, DEFAULT_RECORDING_STORAGE_GIB, GEMINI_CHAT_MODES, REASONING_EFFORTS, RECORDING_STORAGE_LIMITS_GIB, type RecordingStorageLimitGiB, type SessionChange } from '../shared/session.js';
 import { safeExternalLink } from '../shared/external-link.js';
 import { CHAT_PROVIDERS, conversationUrl, newChatUrl, normalizeChatProvider } from '../shared/chat-provider.js';
 import { wakeBrowserWork } from './browser-wake.js';
 import { refreshKeepAwake } from './keep-awake.js';
 import { getChatModels, startChatModelDiscovery, configureChatModelDiscovery } from './chat-models.js';
+import { getGeminiModels, startGeminiModelDiscovery, configureGeminiModelDiscovery } from './gemini-models.js';
+import { normalizeGeminiSuccessorMap } from '../shared/gemini-models.js';
 import { releaseSessionFinish, requestSessionFinishGoal } from './session/finish.js';
 import { GOAL_MARKER_INSTRUCTION } from '../shared/goal-templates.js';
 import { validateInputImages } from './session/input-images.js';
@@ -141,6 +143,7 @@ import {
   setGeminiWorkersPaused,
   selectGeminiEnrollment,
   revokeGeminiEnrollment,
+  switchGeminiAndResume,
   followChatInBackground,
   browserPickupContext,
   notifyBrowserActivity
@@ -199,7 +202,7 @@ import { loadCosBrowser, syncCosBrowser } from './cos-browser/selection.js';
 import { onConnectorProofChange } from './connector-proof.js';
 import { opensInCosBrowser } from '../shared/cos-browser-sites.js';
 import { openInPreferredBrowser } from './browser.js';
-import { mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
+import { GEMINI_SLOT_PATTERN, mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
 import { checkForUpdatesIfStale, manualDownloadUrl, markInstallOnQuit, onUpdateChange, updateStatus } from './update.js';
 import { updateAll } from './update-all.js';
 import {
@@ -327,6 +330,9 @@ const settingsPatch = z.object({
     // Set from the Commit dialog (projectCommit:flow); a settings save carries it through.
     commitFlow: z.enum(['commit', 'ask-push', 'pr']).optional(),
     geminiWorkersPaused: z.boolean().optional(),
+    // Normalized again by the config schema: tier crossing and cycles are dropped there.
+    geminiSuccessorMap: z.record(z.string().max(80), z.string().max(80)).optional(),
+    geminiChatMode: z.enum(GEMINI_CHAT_MODES).optional(),
     theme: z.enum(['light', 'dark', 'system'])
   }),
   sessions: z.object({
@@ -500,6 +506,12 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       autoContinue: pick(current.ui.autoContinue, base.ui.autoContinue, wanted.ui.autoContinue),
       defaultChatModel: pick(current.ui.defaultChatModel, base.ui.defaultChatModel, wanted.ui.defaultChatModel),
       newChatProvider: pick(current.ui.newChatProvider, base.ui.newChatProvider, wanted.ui.newChatProvider),
+      geminiChatMode: wanted.ui.geminiChatMode === undefined ? current.ui.geminiChatMode
+        : pick(current.ui.geminiChatMode ?? 'chat', base.ui.geminiChatMode ?? 'chat', wanted.ui.geminiChatMode),
+      geminiSuccessorMap: wanted.ui.geminiSuccessorMap === undefined ? current.ui.geminiSuccessorMap
+        : JSON.stringify(normalizeGeminiSuccessorMap(base.ui.geminiSuccessorMap)) === JSON.stringify(normalizeGeminiSuccessorMap(wanted.ui.geminiSuccessorMap))
+          ? current.ui.geminiSuccessorMap
+          : normalizeGeminiSuccessorMap(wanted.ui.geminiSuccessorMap),
       defaultChatReasoning: pick(current.ui.defaultChatReasoning, base.ui.defaultChatReasoning, wanted.ui.defaultChatReasoning),
       chatBrowser: pick(current.ui.chatBrowser, base.ui.chatBrowser, wanted.ui.chatBrowser),
       cosBrowserMinimize: pick(current.ui.cosBrowserMinimize, base.ui.cosBrowserMinimize, wanted.ui.cosBrowserMinimize),
@@ -2282,6 +2294,19 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('chatModels:get', async () => getChatModels());
   handle('browser:preferences', async (payload) => requestBrowserPreferences(payload));
   handle('chatModels:request', async () => startChatModelDiscovery());
+  handle('geminiModels:get', async () => getGeminiModels());
+  handle('geminiModels:request', async (payload) => {
+    const parsed = z.object({
+      slotId: z.string().regex(GEMINI_SLOT_PATTERN).nullable().optional()
+    }).strict().parse(payload ?? {});
+    return startGeminiModelDiscovery(true, parsed.slotId ?? null);
+  });
+  handle('session:switchGeminiAndResume', async (payload) => {
+    const { id, targetSlotId } = sessionIdArg.extend({
+      targetSlotId: z.string().regex(GEMINI_SLOT_PATTERN)
+    }).strict().parse(payload);
+    return switchGeminiAndResume(id, targetSlotId);
+  });
   handle('sessions:controls', async (payload) => sessionControlsFor(sessionIdArg.parse(payload).id));
   // Resume now (#1694): the person ends ChatGPT's pause early, at the risk of the limit returning.
   handle('automation:resumeNow', async () => resumeAutomaticSends());
@@ -2984,6 +3009,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       if (getConfig().tunnel.tunnelId.trim()) push('setup:toolApprovalNotice');
     }
   } });
+  configureGeminiModelDiscovery({
+    changed: () => push('geminiModels:changed', getGeminiModels()),
+    wake: async () => {
+      if (!await startBridge()) throw new Error('The browser bridge could not start');
+      wakeBrowserWork();
+    }
+  });
   onUpdateChange(pushState);
   onMacOSDesktopAccessChange(pushState);
   onLog((entry) => push('log:entry', entry));

@@ -384,6 +384,10 @@
                   </div>
                 </div>
                 <p id="geminiEnrollStatus" role="status" aria-live="polite">Checking Gemini enrollment status…</p>
+                <div class="setting">
+                  <span class="setting-text"><b>Available Gemini models</b><em id="geminiModelStatus">Read model choices from your paired Gemini account.</em></span>
+                  <button class="btn" id="refreshGeminiModels" type="button">Refresh</button>
+                </div>
               </div>
             </section>
           </div>
@@ -1542,7 +1546,7 @@
 
               </div>
             </div>
-            <div class="composer-dock" id="composerDock"><div class="composer-dock-body"><div class="background-exec-status" id="backgroundExecStatus" role="status" hidden><i class="ico ph ph-terminal-window" aria-hidden="true"></i><span class="queue-label"></span><span class="background-exec-time"></span><svg class="disclosure-chevron background-exec-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false" hidden><path d="M6 3.5 10.5 8 6 12.5"></path></svg><button class="background-exec-stop" type="button"><i class="ico ph ph-power" aria-hidden="true"></i><span></span></button></div><div class="sr-only" id="backgroundExecLiveStatus" role="status" aria-live="polite" hidden></div><div class="background-exec-list" id="backgroundExecList" role="list" hidden></div><section class="user-requests" id="userRequests" hidden></section><section class="agent-plan" id="agentPlan" aria-label="Agent task plan" hidden></section><div id="branchDraft" class="branch-draft" role="status" hidden></div><div id="editDraft" class="edit-draft" role="status" hidden></div><div id="recoveryStatus" role="status" hidden></div><div id="taskPlanPreview" aria-label="Plan stages" hidden></div><div id="finishQueue" aria-label="Queued tasks" hidden></div><div id="scheduleLine" class="schedule-line" role="status" hidden><i class="ico ph ph-clock" aria-hidden="true"></i><span id="scheduleLineText"></span><button class="dock-action" id="scheduleLinePause" type="button"></button><button class="dock-action" id="scheduleLineEdit" type="button"></button></div><div id="activeGoalRow" hidden></div><div class="tour-offer" id="tourOffer" role="status" hidden><span>New here? Take a 1-minute tour.</span><button class="btn btn-quiet" id="tourOfferYes" type="button">Show me</button><button class="btn btn-quiet" id="tourOfferNo" type="button">No thanks</button></div></div></div>
+            <div class="composer-dock" id="composerDock"><div class="composer-dock-body"><div class="background-exec-status" id="backgroundExecStatus" role="status" hidden><i class="ico ph ph-terminal-window" aria-hidden="true"></i><span class="queue-label"></span><span class="background-exec-time"></span><svg class="disclosure-chevron background-exec-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false" hidden><path d="M6 3.5 10.5 8 6 12.5"></path></svg><button class="background-exec-stop" type="button"><i class="ico ph ph-power" aria-hidden="true"></i><span></span></button></div><div class="sr-only" id="backgroundExecLiveStatus" role="status" aria-live="polite" hidden></div><div class="background-exec-list" id="backgroundExecList" role="list" hidden></div><section class="user-requests" id="userRequests" hidden></section><section class="agent-plan" id="agentPlan" aria-label="Agent task plan" hidden></section><div id="branchDraft" class="branch-draft" role="status" hidden></div><div id="editDraft" class="edit-draft" role="status" hidden></div><div id="recoveryStatus" role="status" hidden></div><div id="geminiFailover" class="gemini-failover" role="status" hidden></div><div id="taskPlanPreview" aria-label="Plan stages" hidden></div><div id="finishQueue" aria-label="Queued tasks" hidden></div><div id="scheduleLine" class="schedule-line" role="status" hidden><i class="ico ph ph-clock" aria-hidden="true"></i><span id="scheduleLineText"></span><button class="dock-action" id="scheduleLinePause" type="button"></button><button class="dock-action" id="scheduleLineEdit" type="button"></button></div><div id="activeGoalRow" hidden></div><div class="tour-offer" id="tourOffer" role="status" hidden><span>New here? Take a 1-minute tour.</span><button class="btn btn-quiet" id="tourOfferYes" type="button">Show me</button><button class="btn btn-quiet" id="tourOfferNo" type="button">No thanks</button></div></div></div>
             <form class="composer" id="composer">
               <div id="skillPicker" class="skill-autocomplete" aria-label="Skills" hidden></div>
               <div id="composerSelectedSkills" class="composer-selected-skills" aria-label="Selected skills" hidden></div>
@@ -1582,6 +1586,11 @@
                     </div>
                   </details>
                   <button id="createPlan" type="button"><i class="ico ph ph-list-checks" aria-hidden="true"></i><span>Plan</span></button>
+                  <div id="geminiChatModeSwitch" class="gemini-chat-mode-switch" role="radiogroup" aria-label="Gemini mode" hidden>
+                    <button type="button" role="radio" id="geminiChatModeChat" data-gemini-chat-mode="chat" aria-checked="true">Chat</button>
+                    <button type="button" role="radio" id="geminiChatModeTask" data-gemini-chat-mode="task" aria-checked="false">Task</button>
+                  </div>
+                  <select hidden id="geminiChatMode" aria-label="Gemini mode"><option value="chat">Chat</option><option value="task">Task</option></select>
                   <label id="geminiComposerAccountWrap" class="composer-account-choice" for="geminiComposerAccount" hidden>
                     <span class="sr-only">Gemini account and profile</span>
                     <select id="geminiComposerAccount" class="language-select" aria-label="Choose active Gemini account"><option value="">Gemini account</option></select>
@@ -1620,6 +1629,23 @@
                     <div id="composerPowerChoices" role="group" aria-label="Thinking effort"></div><label hidden>Model<select id="composerModel" aria-label="ChatGPT model"><option value="" disabled>No observed choices</option></select></label>
                     <label hidden>Reasoning<select id="composerReasoning" aria-label="Reasoning effort"><option value="" disabled>No observed choices</option></select></label>
                     <div id="composerModelChoices" role="group" aria-label="Model" hidden inert><div class="model-list-clip"><div id="composerModelOptions"></div></div></div>
+                  </div>
+                </details>
+                <details class="composer-menu model-menu" id="geminiModelMenu" hidden>
+                  <summary><span id="geminiComposerModelLabel" translate="no">Gemini Flagship</span><svg class="disclosure-chevron dropdown-chevron picker-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg></summary>
+                  <div class="composer-popover">
+                    <p id="geminiComposerModelStatus" class="muted" role="status" hidden></p>
+                    <div class="power-header">
+                      <div class="power-caption">
+                        <strong id="geminiComposerPowerTitle">Thinking effort</strong>
+                        <span id="geminiComposerPowerModel" translate="no">Gemini Flagship</span>
+                      </div>
+                      <button class="btn model-reload" id="refreshComposerGeminiModels" data-keep-menu="true" type="button" title="Reload Gemini models" aria-label="Reload Gemini models"><i class="ico ph ph-arrow-clockwise" aria-hidden="true"></i></button>
+                    </div>
+                    <div id="geminiComposerEffortChoices" class="gemini-effort-choices" role="group" aria-label="Thinking effort"></div>
+                    <div id="geminiComposerModelChoices" role="group" aria-label="Gemini model"><div class="model-list-clip"><div id="geminiComposerModelOptions"></div></div></div>
+                    <label hidden>Gemini model<select id="geminiComposerModel" aria-label="Gemini model"></select></label>
+                    <label hidden>Reasoning<select id="geminiComposerReasoning" aria-label="Reasoning effort"></select></label>
                   </div>
                 </details>
                 <button class="btn" id="generateFinishGoal" type="button" hidden>Generate Goal</button>

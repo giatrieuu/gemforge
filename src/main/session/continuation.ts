@@ -52,6 +52,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { isProModel } from '../../shared/chat-models.js';
+import { normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
 import { continuationMarkerOf, isReasoningEffort, type Handoff, type ReasoningEffort } from '../../shared/session.js';
 import { logInfo, logWarn } from '../logger.js';
 import {
@@ -67,6 +68,7 @@ import { clearChatWorkspace, moveChatWorkspace, workspaceForChat } from '../work
 import { clearGoalObjective, clearGoalSwitch, goalObjectiveFor, goalSwitchFor, moveGoalObjective, moveGoalSwitch, retireGoalDraftsFor } from '../goal.js';
 import { writeDurableNow, writeDurableSoon } from '../durable.js';
 import { handoffContinuationId, handoffMatchesContinuation, prepareHandoff, resumeBootstrapMatches } from './handoff.js';
+import { synthesizeLocalHistoryBrief, type LocalHandoffReason } from './local-handoff.js';
 import { ensureHandoffRecorded, recordHandoff, recordNote, rebindConversation } from './recorder.js';
 import { endResumeClaim, noteResumeClaim, noteResumeDispatch, resetResumeGate } from './resume-gate.js';
 import {
@@ -210,6 +212,7 @@ function requestedModel(value: unknown): RequestedModel | null {
 interface Continuation {
   /** Frozen source selection intent; only the destination picker proves B's actual selection. */
   requestedModel: RequestedModel | null;
+  provider?: ChatProvider;
   sourceTurnId: string | null;
   token: string;
   sessionId: string;
@@ -291,6 +294,7 @@ const RESUME_SHADOW_COLLISION = 'the replacement chat already belongs to another
 interface ContinuationRecord {
   /** Absent in legacy WALs; never reconstruct from a later session selection. */
   requestedModel?: RequestedModel | null;
+  provider?: ChatProvider;
   sourceTurnId?: string | null;
   token: string;
   sessionId: string;
@@ -327,6 +331,7 @@ export interface ContinuationSnapshot {
 function durableRecord(entry: Continuation): ContinuationRecord {
   return {
     requestedModel: requestedModel(entry.requestedModel),
+    ...(entry.provider === 'gemini' ? { provider: 'gemini' as const } : {}),
     sourceTurnId: entry.sourceTurnId,
     token: entry.token,
     sessionId: entry.sessionId,
@@ -385,6 +390,7 @@ function publishRecord(entry: Continuation, record: ContinuationRecord): void {
   entry.to = record.to;
   entry.project = normalizeProjectId(record.project);
   entry.requestedModel = requestedModel(record.requestedModel);
+  entry.provider = record.provider === 'gemini' ? 'gemini' : undefined;
   // Never let a durable read move the deadline backwards: a snapshot written before this field
   // existed reports nothing, and reading that as "last touched when it opened" would expire a
   // handoff that has been progressing since.
@@ -460,6 +466,7 @@ export function setContinuationRecoveryHooks(hooks: ContinuationRecoveryHooks): 
 
 export interface ContinuationView {
   requestedModel: RequestedModel | null;
+  provider?: ChatProvider;
   touchedAt: number;
   token: string;
   sessionId: string;
@@ -480,6 +487,7 @@ export interface ContinuationView {
 
 const view = (entry: Continuation): ContinuationView => ({
   requestedModel: requestedModel(entry.requestedModel),
+  ...(entry.provider === 'gemini' ? { provider: 'gemini' as const } : {}),
   touchedAt: entry.touchedAt,
   token: entry.token,
   sessionId: entry.sessionId,
@@ -825,6 +833,7 @@ export async function openContinuationNow(
     const entry = makeContinuation(sessionId, fromConversationId, automatic, normalizeProjectId(project));
     const source = await getSession(sessionId);
     entry.sourceTurnId = source?.activeTurnId ?? null;
+    if (normalizeChatProvider(source?.provider) === 'gemini') entry.provider = 'gemini';
     if (source?.conversationId === fromConversationId && source.selectedModel?.conversationId === fromConversationId) {
       entry.requestedModel = requestedModel(source.selectedModel);
     }
@@ -1218,6 +1227,51 @@ export async function reopenWithHandoffNow(sessionId: string, handoffId: string)
 }
 
 /**
+ * Opens a Compact & Resume whose brief GemForge writes from its own durable session record
+ * (`local-handoff.ts`) instead of asking chat A. Used when chat A's provider account is the
+ * thing that failed — a Gemini account at its usage limit cannot answer the compaction prompt —
+ * so the source send is recorded as sent and the brief is synthesized locally, then claimed and
+ * committed by the replacement chat exactly as after any capture. The session keeps its id,
+ * project, plan and sub-agent fleet; only its chat moves. Null when the session has no chat yet
+ * or another continuation is already open for it.
+ */
+export async function openLocalHistoryResumeNow(
+  sessionId: string,
+  options: { reason?: LocalHandoffReason; maxChars?: number; requestedModel?: RequestedModel | null } = {}
+): Promise<ContinuationView | null> {
+  sweep();
+  const session = await getSession(sessionId);
+  if (!session?.conversationId) return null;
+  if ([...byToken.values()].some((entry) => entry.sessionId === sessionId && isOpen(entry))) return null;
+  const opened = await openContinuationNow(sessionId, session.conversationId, false, null);
+  const entry = byToken.get(opened.token);
+  if (!entry || opened.state !== 'awaiting-summary') return null;
+  const marked = await withCheckpointLock(entry.token, async () => {
+    if (!isOpen(entry) || entry.state !== 'awaiting-summary' || entry.sourceSend.state !== 'not-attempted') return false;
+    const override = options.requestedModel !== undefined ? requestedModel(options.requestedModel) : entry.requestedModel;
+    await transitionNow(entry, (current) => ({
+      ...current,
+      requestedModel: override,
+      sourceSend: { state: 'sent', messageId: null }
+    }));
+    return true;
+  });
+  if (!marked) return null;
+  const reason = options.reason ?? 'quota_failover';
+  const handoff = await capture(entry.token, '', async (current) => (await synthesizeLocalHistoryBrief(sessionId, {
+    reason,
+    maxChars: options.maxChars,
+    continuation: { token: current.token, sourceConversationId: current.from, sourceTurnId: current.sourceTurnId }
+  })).handoff);
+  if (!handoff) {
+    await abortContinuationNow(entry.token, 'the local-history brief could not be stored');
+    return null;
+  }
+  logInfo(`continuation ${entry.token.slice(0, 8)} opened from local history (${reason}) as ${handoff.id}`);
+  return view(entry);
+}
+
+/**
  * The one path a brief becomes this continuation's.
  *
  * Single-flight, and the lock is taken before the first await. Two captures of the same
@@ -1238,7 +1292,8 @@ async function capture(
   // even once the transaction it belonged to has expired or been abandoned. The brief is on
   // disk either way, and telling a retry "no such thing" would be a lie about durable state.
   if (entry.handoff) {
-    if (entry.handoff.text.trim() !== text.trim()) {
+    // An empty `text` is a locally synthesized brief: there is no re-observed page text to compare.
+    if (text && entry.handoff.text.trim() !== text.trim()) {
       logWarn(`continuation ${entry.token.slice(0, 8)} re-captured a different brief; keeping handoff ${entry.handoffId}`);
     }
     try {
@@ -1788,6 +1843,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
     }
     const entry: Continuation = {
       requestedModel: requestedModel(raw.requestedModel),
+      ...(raw.provider === 'gemini' ? { provider: 'gemini' as const } : {}),
       sourceTurnId: typeof raw.sourceTurnId === 'string' ? raw.sourceTurnId : null,
       token: raw.token,
       sessionId: raw.sessionId,

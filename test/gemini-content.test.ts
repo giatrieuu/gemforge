@@ -27,6 +27,8 @@ function startContentPage(pathname: string, markup: string, options: {
   revivalIntentReplies?: any[];
   workerIntentReplies?: any[];
   holdStatus?: boolean;
+  geminiDomRules?: any;
+  geminiChatMode?: 'chat' | 'task';
   command?: { id: string; type: 'worker' | 'revive' | 'resume'; provider: 'gemini'; model?: string | null;
     reasoningEffort?: string | null; text: string; agent?: string; conversationId?: string | null };
 } = {}) {
@@ -72,9 +74,9 @@ function startContentPage(pathname: string, markup: string, options: {
         }
         if (message.type === 'status') {
           if (options.holdStatus) return await new Promise(resolve => {
-            releaseStatus = () => resolve({ connected: true, paired: true, pending: 0 });
+            releaseStatus = () => resolve({ connected: true, paired: true, pending: 0, ...(options.geminiDomRules !== undefined ? { geminiDomRules: options.geminiDomRules } : {}) });
           });
-          return { connected: true, paired: true, pending: 0 };
+          return { connected: true, paired: true, pending: 0, ...(options.geminiDomRules !== undefined ? { geminiDomRules: options.geminiDomRules } : {}) };
         }
         if (message.type === 'defer_revival') return { ok: true, deferred: true };
         if (message.type === 'redeem' && options.command) return { ok: true, command: {
@@ -91,6 +93,7 @@ function startContentPage(pathname: string, markup: string, options: {
           id: message.id, owner: 'gemini-input-fixture', text: 'Summarize this page', model: null,
           sessionId: 'session-gemini-opening-0001', reasoningEffort: null, attachments: [], images: [], lifetime: 'chat',
           provider: 'gemini',
+          ...(options.geminiChatMode ? { geminiChatMode: options.geminiChatMode } : {}),
           ...(options.opening ? { opening: true } : {})
         } } };
         if (message.type === 'desktop_input' && (message.authorize || message.ack)) return { ok: true, data: { ok: true } };
@@ -2728,5 +2731,188 @@ it('never arms a Gemini page that is neither a worker nor a bridge-accepted Prim
   await new Promise(resolve => setTimeout(resolve, 1250));
   await fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
   expect(fixture.bridgeCalls).toHaveLength(0);
+  fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});
+
+it('forwards geminiDomRules to CLF_DOM.setGeminiDomRules and scans Gemini model inventory explicitly and passively', async () => {
+  const nonce = '11111111-2222-4333-8444-555555555555';
+  const fixture = startContentPage('/app', `
+    <button class="custom-gemini-picker" aria-expanded="false">Picker</button>
+    <div class="custom-gemini-menu" role="menu" data-visible="false" hidden>
+      <div class="custom-gemini-option" role="menuitemradio" data-mode-id="oxy-5" aria-checked="true">5 Oxygen Mới</div>
+      <div class="custom-gemini-option" role="menuitemradio" data-mode-id="hyd-4" aria-checked="false">4 Hydrogen</div>
+    </div>
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+    <button class="send-button" aria-label="Send"></button>`, {
+    geminiDomRules: {
+      version: 1,
+      modePicker: ['.custom-gemini-picker'],
+      modeMenu: ['.custom-gemini-menu'],
+      modeOption: ['.custom-gemini-option']
+    }
+  });
+  const picker = fixture.win.document.querySelector('.custom-gemini-picker');
+  const menu = fixture.win.document.querySelector('.custom-gemini-menu');
+  picker.addEventListener('click', () => {
+    picker.setAttribute('aria-expanded', 'true');
+    menu.setAttribute('data-visible', 'true');
+    menu.hidden = false;
+  });
+  picker.addEventListener('keydown', (e: any) => {
+    if (e.key === 'Escape') {
+      picker.setAttribute('aria-expanded', 'false');
+      menu.setAttribute('data-visible', 'false');
+      menu.hidden = true;
+    }
+  });
+
+  await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+  await vi.waitFor(() => expect(fixture.sent.some(m => m.type === 'status')).toBe(true));
+
+  const explicit = await fixture.runtime({
+    type: 'clf-gemini-model-catalog',
+    nonce,
+    expiresAt: Date.now() + 30_000
+  });
+  expect(explicit).toEqual({ ok: true });
+  expect(fixture.sent).toContainEqual(expect.objectContaining({
+    type: 'gemini_model_catalog',
+    nonce,
+    ok: true,
+    state: 'open',
+    modes: [
+      expect.objectContaining({ modeId: 'oxy-5', label: '5 Oxygen', candidateId: 'g5-oxygen', enabled: true, selected: true }),
+      expect.objectContaining({ modeId: 'hyd-4', label: '4 Hydrogen', candidateId: 'g4-hydrogen', enabled: true, selected: false })
+    ]
+  }));
+  expect(picker.getAttribute('aria-expanded')).toBe('false');
+
+  expect(await fixture.runtime({
+    type: 'clf-gemini-dom-rules',
+    rules: {
+      version: 1,
+      modePicker: ['.custom-gemini-picker'],
+      modeMenu: ['.custom-gemini-menu'],
+      modeOption: ['.custom-gemini-option']
+    }
+  })).toEqual({ ok: true });
+  const passive = await fixture.runtime({ type: 'clf-gemini-model-catalog', passive: true });
+  expect(passive).toEqual({ ok: true });
+  const passivePosts = fixture.sent.filter(m => m.type === 'gemini_model_catalog' && m.passive === true);
+  expect(passivePosts).toHaveLength(1);
+  expect(passivePosts[0].nonce).toBeUndefined();
+  expect(passivePosts[0].modes).toHaveLength(2);
+  fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});
+
+it('selects the Task pill before Send, skips MCP bootstrap, and disarms armGeminiNativeMcpTurn in task mode', async () => {
+  const fixture = startContentPage(`/app/${CONVERSATION}`, `
+    <user-query><div class="query-text">Earlier chat turn</div></user-query>
+    <model-response><message-content><p>Earlier reply</p></message-content></model-response>
+    <button data-test-id="chat-mode-pill" aria-pressed="true">Cuộc trò chuyện</button>
+    <button data-test-id="task-mode-pill" aria-pressed="false">Nhiệm vụ</button>
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+    <button class="send-button" aria-label="Send"></button>`, {
+    geminiChatMode: 'task',
+    toolRows: [{ name: 'exec_command', inputSchema: { type: 'object' } }]
+  });
+  const chatPill = fixture.win.document.querySelector('[data-test-id="chat-mode-pill"]');
+  const taskPill = fixture.win.document.querySelector('[data-test-id="task-mode-pill"]');
+  const editor = fixture.win.document.querySelector('.ql-editor');
+  const send = fixture.win.document.querySelector('.send-button');
+  taskPill.addEventListener('click', () => {
+    chatPill.setAttribute('aria-pressed', 'false');
+    taskPill.setAttribute('aria-pressed', 'true');
+  });
+  let sendClicks = 0;
+  send.addEventListener('click', () => {
+    sendClicks++;
+    fixture.win.setTimeout(() => {
+      const user = fixture.win.document.createElement('user-query');
+      user.innerHTML = '<div class="query-text">Summarize this page</div>';
+      const assistant = fixture.win.document.createElement('model-response');
+      assistant.innerHTML = '<message-content><pre><code class="language-cos-mcp">{"surface":"core","name":"exec_command","arguments":{"cmd":"whoami"}}</code></pre></message-content>';
+      const main = fixture.win.document.querySelector('main');
+      main.append(user, assistant);
+      editor.textContent = '';
+      editor.dispatchEvent(new fixture.win.InputEvent('input', { bubbles: true }));
+    }, 0);
+  });
+
+  await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+  fixture.hook().observe();
+  const firstUser = fixture.win.CLF_DOM.messages().find((row: any) => row.role === 'user').id;
+  expect(fixture.hook().armGeminiPrimeMcpTurnForTest(CONVERSATION, 'prior-cmd', firstUser)).toBe(true);
+  expect(fixture.hook().geminiMcpOwnerForTest().armed).toBeTruthy();
+
+  const res = await fixture.runtime({
+    type: 'clf-desktop-input',
+    id: INPUT_ID,
+    provider: 'gemini',
+    geminiChatMode: 'task',
+    conversationId: CONVERSATION
+  });
+  expect(res).toEqual({ ok: true });
+  expect(taskPill.getAttribute('aria-pressed')).toBe('true');
+  expect(sendClicks).toBe(1);
+  expect(fixture.hook().geminiMcpOwnerForTest()).toMatchObject({ role: null, armed: null });
+
+  fixture.hook().observe();
+  await fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
+  await new Promise(resolve => setTimeout(resolve, 1250));
+  await fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
+  expect(fixture.bridgeCalls).toHaveLength(0);
+  fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});
+
+it('fails closed before Send when geminiChatMode is task and the Task pill cannot be selected', async () => {
+  const fixture = startContentPage('/app', `
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+    <button class="send-button" aria-label="Send"></button>`, {
+    opening: true,
+    geminiChatMode: 'task'
+  });
+  const send = fixture.win.document.querySelector('.send-button');
+  let sendClicks = 0;
+  send.addEventListener('click', () => { sendClicks++; });
+
+  await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+  expect(await fixture.runtime({ type: 'clf-prepare-desktop-input', id: INPUT_ID, provider: 'gemini' })).toMatchObject({ ready: true });
+  const res = await fixture.runtime({ type: 'clf-desktop-input', id: INPUT_ID, provider: 'gemini', geminiChatMode: 'task', conversationId: null });
+  expect(res).toEqual({ ok: false });
+  expect(sendClicks).toBe(0);
+  expect(fixture.sent).toContainEqual(expect.objectContaining({
+    type: 'desktop_input',
+    id: INPUT_ID,
+    fail: true,
+    detail: 'gemini-chat-mode-unconfirmed'
+  }));
+  fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});
+
+it('emits chat_error with reason gemini_quota_exhausted and blocking:true when a Gemini quota banner appears', async () => {
+  const fixture = startContentPage(`/app/${CONVERSATION}`, `
+    <user-query><div class="query-text">Run deep check</div></user-query>
+    <div role="alert" class="quota-banner">Bạn đã đạt đến giới hạn sử dụng hôm nay.</div>
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+    <button class="send-button" aria-label="Send"></button>`, {
+    geminiDomRules: {
+      version: 1,
+      errorContainers: ['[role="alert"]'],
+      quotaErrorPhrases: ['Bạn đã đạt đến giới hạn']
+    }
+  });
+
+  await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+  await vi.waitFor(() => expect(fixture.sent.some(m => m.type === 'status')).toBe(true));
+  fixture.hook().observe();
+  await vi.waitFor(() => {
+    const errors = fixture.events().filter((e: any) => e.kind === 'chat_error');
+    expect(errors).toContainEqual(expect.objectContaining({
+      kind: 'chat_error',
+      reason: 'gemini_quota_exhausted',
+      blocking: true
+    }));
+  });
   fixture.win.__CLF_CONTENT_RECORDER__?.stop();
 });

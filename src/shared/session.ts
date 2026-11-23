@@ -533,7 +533,7 @@ export type SessionEvent =
    * `retryAt` is the first time ChatGPT said a blocking history limit may be retried, kept for the
    * timeline to show. The live hold follows each newer deadline; this one is never an authority.
    */
-  | (BaseEvent & { kind: 'chat_error'; message: StoredText; recoverable?: boolean; blocking?: boolean; retryAt?: number; reason?: 'thinking_failed' | 'stream_gone' })
+  | (BaseEvent & { kind: 'chat_error'; message: StoredText; recoverable?: boolean; blocking?: boolean; retryAt?: number; reason?: ChatErrorReason })
   | (BaseEvent & { kind: 'tool_call'; call: ToolCallRecord; origin?: number })
   /**
    * An app-authored line. `continuation` names the Compact & Resume it is about, so the
@@ -965,6 +965,21 @@ export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 export function isReasoningEffort(value: unknown): value is ReasoningEffort {
   return typeof value === 'string' && (REASONING_EFFORTS as readonly string[]).includes(value);
 }
+
+/**
+ * Gemini Web's composer pill: an ordinary chat turn (`Cuộc trò chuyện`) or a native cloud Task
+ * (`Nhiệm vụ`). Only a top-level Gemini chat may ask for `task`; a Task turn carries no local
+ * MCP protocol and the bridge refuses its tool calls.
+ */
+export const GEMINI_CHAT_MODES = ['chat', 'task'] as const;
+export type GeminiChatMode = (typeof GEMINI_CHAT_MODES)[number];
+
+/**
+ * Why a page reported a chat error, when the page could name it. `gemini_quota_exhausted` is
+ * Gemini's own usage-limit banner: that account cannot answer another turn, so the chat offers a
+ * local-history resume on another paired account instead of a retry.
+ */
+export type ChatErrorReason = 'thinking_failed' | 'stream_gone' | 'gemini_quota_exhausted';
 
 export interface AgentInfo {
   /** Native frontend fixed for the worker at spawn. Legacy workers are ChatGPT. */

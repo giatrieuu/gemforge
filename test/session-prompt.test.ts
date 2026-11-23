@@ -236,5 +236,26 @@ it('frames a top-level Gemini opening with the compact Gemini Prime protocol ins
   expect(readOnly).toContain('This session cannot change files.');
   expect(readOnly).not.toMatch(/- core:[^\n]*apply_patch/);
   expect(readOnly).not.toMatch(/- core:[^\n]*exec_command/);
+
+  // Phase 5: top-level Gemini `task` mode omits local MCP prompt injection and AGENTS.md framing,
+  // while Gemini workers ignore `geminiChatMode: 'task'` and keep their worker protocol.
+  const cloudTask = await prepareSessionPrompt('Draft a cloud research brief', {
+    projectId: project.id,
+    provider: 'gemini',
+    geminiChatMode: 'task'
+  });
+  expect(cloudTask).toBe('Draft a cloud research brief');
+  expect(cloudTask).not.toContain('# Gemini Prime in GemForge');
+  expect(cloudTask).not.toContain('"cos_mcp":true');
+  expect(cloudTask).not.toContain('GEMINI_PRIME_PROJECT_RULE');
+
+  const workerIgnoredTask = await prepareSessionPrompt('Review only', {
+    projectId: project.id,
+    provider: 'gemini',
+    subAgent: true,
+    geminiWorker: true,
+    geminiChatMode: 'task'
+  });
+  expect(workerIgnoredTask).toContain('"cos_mcp":true');
   await saveConfig(defaultConfig());
 });

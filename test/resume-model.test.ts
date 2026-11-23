@@ -111,3 +111,47 @@ it('keeps Gemini wake model and Thinking pinned even when the ChatGPT catalog is
     .toEqual({ model: null, reasoningEffort: null });
   expect(logged).toEqual([]);
 });
+
+it('resolves Gemini role aliases, discovered catalog models and successor mappings without crossing tiers', async () => {
+  const { observeGeminiModels, resetGeminiModelsForTests } = await import('../src/main/gemini-models.js');
+  try {
+    observeGeminiModels(
+      {
+        ok: true,
+        state: 'open',
+        modes: [
+          { modeId: 'oxygen-pro', label: '5 Oxygen', enabled: true },
+          { modeId: 'hydrogen-pro', label: '4 Hydrogen', enabled: true }
+        ]
+      },
+      { slotId: 'pro', accountTier: 'pro' }
+    );
+    observeGeminiModels(
+      {
+        ok: true,
+        state: 'open',
+        modes: [{ modeId: 'xenon-ultra', label: '5 Xenon', enabled: true }]
+      },
+      { slotId: 'ultra', accountTier: 'ultra' }
+    );
+    expect(resumeModelSelection({ model: 'gemini-flagship', reasoningEffort: 'high' }, 'gf-flagship', 'gemini'))
+      .toEqual({ model: 'pro-g5-oxygen', reasoningEffort: 'high' });
+    expect(resumeModelSelection({ model: 'gemini-fast', reasoningEffort: 'medium' }, 'gf-fast', 'gemini'))
+      .toEqual({ model: 'hydrogen', reasoningEffort: 'medium' });
+    expect(
+      resumeModelSelection({ model: 'neon', reasoningEffort: 'high' }, 'gf-successor', 'gemini', {
+        successorMap: { neon: 'pro-g5-oxygen' }
+      })
+    ).toEqual({ model: 'pro-g5-oxygen', reasoningEffort: 'high' });
+    // Cross-tier successor (ultra -> pro) is strictly rejected.
+    expect(
+      resumeModelSelection({ model: 'carbon', reasoningEffort: 'high' }, 'gf-cross-tier', 'gemini', {
+        activeTier: 'ultra',
+        availableTiers: ['ultra'],
+        successorMap: { carbon: 'pro-g5-oxygen' }
+      })
+    ).toEqual({ model: null, reasoningEffort: null });
+  } finally {
+    resetGeminiModelsForTests();
+  }
+});

@@ -45,19 +45,28 @@ export function chatErrorPresentation(error: ChatError, history: readonly Sessio
     next: t('Start a new chat to continue. This history stays in the app.'), resolved: false, reloaded: false };
   const thinking = text === 'Thinking failed';
   const stalled = text.startsWith('No visible progress for ten minutes.');
-  const title = thinking ? t('Thinking failed') : stalled ? t('Response stalled') : t('ChatGPT reported a problem');
+  const geminiQuota = error.reason === 'gemini_quota_exhausted';
+  const title = geminiQuota
+    ? t('Gemini quota reached')
+    : thinking
+      ? t('Thinking failed')
+      : stalled
+        ? t('Response stalled')
+        : t('ChatGPT reported a problem');
   // Older recordings described our open-turn bookkeeping as native generation.
   const message = thinking ? t('ChatGPT’s page reported a failure. This does not prove the work stopped.')
     : stalled ? t('No visible progress for ten minutes. The app could not confirm that this turn finished.') : chatErrorDisplayText(error.message.text, error.recoverable === true);
-  let next = error.blocking === true
-    ? error.retryAt
-      ? t('ChatGPT asked to wait until at least {0}. After that the app continues by itself. Reloading cannot remove this limit.', [retryTime(error.retryAt, error.time)])
-      : t('Wait until ChatGPT allows requests again, then retry. Reloading cannot remove this limit.')
-    : thinking
-      ? t('You can send a follow-up. Automatic recovery, when allowed, refreshes the page and waits five minutes before a queued continuation; new work postpones it.')
-      : error.recoverable === true || stalled
-        ? t('The app will try to refresh this chat when recovery is eligible. A refresh does not resend your message. If it stays stuck, open ChatGPT and check the page before retrying.')
-        : t('Open this chat in ChatGPT and check the error. If your message is already there, do not send it again; otherwise retry when the page is ready.');
+  let next = geminiQuota
+    ? t('This Gemini account reached its usage limit. Switch to another paired Gemini account to continue from local history.')
+    : error.blocking === true
+      ? error.retryAt
+        ? t('ChatGPT asked to wait until at least {0}. After that the app continues by itself. Reloading cannot remove this limit.', [retryTime(error.retryAt, error.time)])
+        : t('Wait until ChatGPT allows requests again, then retry. Reloading cannot remove this limit.')
+      : thinking
+        ? t('You can send a follow-up. Automatic recovery, when allowed, refreshes the page and waits five minutes before a queued continuation; new work postpones it.')
+        : error.recoverable === true || stalled
+          ? t('The app will try to refresh this chat when recovery is eligible. A refresh does not resend your message. If it stays stuck, open ChatGPT and check the page before retrying.')
+          : t('Open this chat in ChatGPT and check the error. If your message is already there, do not send it again; otherwise retry when the page is ready.');
 
   // Use the existing recorded repair row, bounded by the next question/error.
   // Never borrow another turn's recovery, or treat a reload receipt as completion.

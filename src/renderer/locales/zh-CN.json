@@ -4023,5 +4023,19 @@
   "Unknown Gemini account slot": "Unknown Gemini account slot",
   "GemForge updates are unavailable until a GemForge release repository is configured.": "GemForge updates are unavailable until a GemForge release repository is configured.",
   "GemForge extension download is unavailable until a GemForge release repository is configured. Use Open Extension Folder to load the bundled extension.": "GemForge extension download is unavailable until a GemForge release repository is configured. Use Open Extension Folder to load the bundled extension.",
-  "Gemini worker prompt requires a sub-agent assignment": "Gemini worker prompt requires a sub-agent assignment"
+  "Gemini worker prompt requires a sub-agent assignment": "Gemini worker prompt requires a sub-agent assignment",
+  "Available Gemini models": "可用的 Gemini 模型",
+  "Read model choices from your paired Gemini account.": "从已配对的 Gemini 账号读取模型选项。",
+  "Chat": "对话",
+  "Gemini mode": "Gemini 模式",
+  "Gemini model": "Gemini 模型",
+  "Reload Gemini models": "重新加载 Gemini 模型",
+  "Reading Gemini models": "正在读取 Gemini 模型",
+  "Reading your Gemini account’s model choices…": "正在读取 Gemini 账号的模型选项…",
+  "Available in your Gemini account · checked {0}": "在你的 Gemini 账号中可用 · 检查于 {0}",
+  "Pair a Gemini account to load live models.": "配对 Gemini 账号以加载实时模型。",
+  "Gemini quota reached": "已达 Gemini 配额上限",
+  "This Gemini account reached its usage limit. Switch to another paired Gemini account to continue from local history.": "此 Gemini 账号已达使用上限。切换到另一个已配对的 Gemini 账号以从本地历史继续。",
+  "Switch Account & Resume from Local History": "切换账号并从本地历史继续",
+  "Click Connect to start the local Gemini bridge and the GemForge Core tunnel for ChatGPT sub-agents.": "点击连接以启动本地 Gemini 桥接及用于 ChatGPT 子代理的 GemForge Core 隧道。"
 }

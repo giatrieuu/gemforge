@@ -4275,5 +4275,19 @@
   "Unknown Gemini account slot": "Unknown Gemini account slot",
   "GemForge updates are unavailable until a GemForge release repository is configured.": "GemForge updates are unavailable until a GemForge release repository is configured.",
   "GemForge extension download is unavailable until a GemForge release repository is configured. Use Open Extension Folder to load the bundled extension.": "GemForge extension download is unavailable until a GemForge release repository is configured. Use Open Extension Folder to load the bundled extension.",
-  "Gemini worker prompt requires a sub-agent assignment": "Gemini worker prompt requires a sub-agent assignment"
+  "Gemini worker prompt requires a sub-agent assignment": "Gemini worker prompt requires a sub-agent assignment",
+  "Available Gemini models": "Available Gemini models",
+  "Read model choices from your paired Gemini account.": "Read model choices from your paired Gemini account.",
+  "Chat": "Chat",
+  "Gemini mode": "Gemini mode",
+  "Gemini model": "Gemini model",
+  "Reload Gemini models": "Reload Gemini models",
+  "Reading Gemini models": "Reading Gemini models",
+  "Reading your Gemini account’s model choices…": "Reading your Gemini account’s model choices…",
+  "Available in your Gemini account · checked {0}": "Available in your Gemini account · checked {0}",
+  "Pair a Gemini account to load live models.": "Pair a Gemini account to load live models.",
+  "Gemini quota reached": "Gemini quota reached",
+  "This Gemini account reached its usage limit. Switch to another paired Gemini account to continue from local history.": "This Gemini account reached its usage limit. Switch to another paired Gemini account to continue from local history.",
+  "Switch Account & Resume from Local History": "Switch Account & Resume from Local History",
+  "Click Connect to start the local Gemini bridge and the GemForge Core tunnel for ChatGPT sub-agents.": "Click Connect to start the local Gemini bridge and the GemForge Core tunnel for ChatGPT sub-agents."
 }

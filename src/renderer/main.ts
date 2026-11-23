@@ -74,6 +74,7 @@ import {
 import type { SwarmState } from '../shared/session.js';
 import { $, ago, disclosureChevron, el, elapsedDurationText, icon, paintWhenShown, run, shortAgo, toast } from './dom.js';
 import { chatApply, chatSettingsPatch, chatVisible, initChat, openChatSearch, openChatView, openFeedback, openScheduledChat } from './chat.js';
+import { setGeminiActiveSlot } from './gemini-models.js';
 import { publishStopNoticeTexts } from './stop-notices.js';
 import { publishMainTexts } from './main-texts.js';
 import { paintSharedTunnel } from './tunnel-warning.js';
@@ -112,6 +113,7 @@ const paintGeminiEnrollmentStatus = (status: GeminiEnrollmentStatus) => {
     select.disabled = available === 0;
   }
   $('geminiComposerAccountWrap').hidden = status.slots.length === 0;
+  setGeminiActiveSlot(active.value || null);
   const manage = $<HTMLSelectElement>('geminiAccountManage');
   const previous = manage.value;
   manage.replaceChildren(...activeOptions(true));
@@ -983,6 +985,10 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
   const readOnly = over.readOnly ?? previous.readOnly;
   const chatPatch = chatSettingsPatch(previous);
   const selectedBridgePort = $<HTMLSelectElement>('browserBridgePort').value;
+  const geminiModeSelect = document.getElementById('geminiChatMode') as HTMLSelectElement | null;
+  const previousUi = previous.ui as Config['ui'] & { geminiChatMode?: 'chat' | 'task' };
+  const nextGeminiChatMode: 'chat' | 'task' = geminiModeSelect?.value === 'task' ? 'task' : 'chat';
+  const includeGeminiChatMode = geminiModeSelect?.dataset.edited === 'true' || nextGeminiChatMode === 'task' || previousUi.geminiChatMode !== undefined;
   const patch: SettingsPatch = {
     connectorSuffix: connectorSuffixDraft(previous),
     capabilities,
@@ -999,6 +1005,7 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
     },
     ui: {
       ...previous.ui,
+      ...(includeGeminiChatMode ? { geminiChatMode: nextGeminiChatMode } : {}),
       defaultChatModel: $<HTMLSelectElement>('defaultChatModel').value || undefined,
       newChatProvider: $<HTMLSelectElement>('newChatProvider').value as Config['ui']['newChatProvider'],
       defaultChatReasoning: ($<HTMLSelectElement>('defaultChatReasoning').value || undefined) as Config['ui']['defaultChatReasoning'],
@@ -1987,6 +1994,7 @@ function apply(next: AppState): void {
     previousState?.config.tunnel.desktopTunnelId
   );
   applyValue($<HTMLInputElement>('binaryPath'), config.tunnel.binaryPath, previousState?.config.tunnel.binaryPath);
+  applyValue($<HTMLSelectElement>('newChatProvider'), config.ui.newChatProvider ?? 'chatgpt', previousState?.config.ui.newChatProvider ?? 'chatgpt');
   applyValue($<HTMLSelectElement>('chatBrowser'), config.ui.chatBrowser ?? 'chrome', previousState?.config.ui.chatBrowser ?? 'chrome');
   applyValue($<HTMLSelectElement>('cosBrowserMinimize'), config.ui.cosBrowserMinimize ?? 'taskbar', previousState?.config.ui.cosBrowserMinimize ?? 'taskbar');
   applyValue($<HTMLSelectElement>('desktopAsk'), config.ui.desktopAsk ?? 'off', previousState?.config.ui.desktopAsk ?? 'off');
@@ -2120,12 +2128,13 @@ function apply(next: AppState): void {
     ui($('cosBrowserMinimizeTray'), 'textContent', () => t("Tray"));
   }
 
+  const geminiOnly = geminiSelected && !config.multiAgent.enabled;
   const openai = config.tunnel.kind === 'openai';
   const browserRequired = browserExtensionRequired(config);
-  step('tunnel').hidden = !openai || geminiSelected;
-  step('key').hidden = !openai || geminiSelected;
+  step('tunnel').hidden = !openai || geminiOnly;
+  step('key').hidden = !openai || geminiOnly;
   step('browser').hidden = !browserRequired;
-  step('chatgpt').hidden = geminiSelected;
+  step('chatgpt').hidden = geminiOnly;
   const cosBrowser = (config.ui.chatBrowser ?? 'chrome') === 'cos';
   const browserProgress = browserSetup.render(next);
   for (const other of externalSetupLinks) other.hidden = !cosBrowser;
@@ -2169,9 +2178,11 @@ function apply(next: AppState): void {
   const tone = failed ? 'bad' : status.state === 'connected' || localBridgeReady ? 'ok' : running || disconnecting ? 'wait' : 'off';
   ui($('wizConnectLabel'), 'textContent', () => disconnecting ? t('Disconnecting…') : running ? t("Disconnect") : t("Connect"));
   ui($('connectStepTitle'), 'textContent', () => t(geminiSelected ? 'Start the local MCP bridge' : 'Connect the tunnel'));
-  ui($('connectStepLead'), 'textContent', () => t(geminiSelected
-    ? 'Click Connect to start the local bridge. Gemini does not need a remote tunnel or a native ChatGPT plugin.'
-    : 'Click Connect and wait for Connected.'));
+  ui($('connectStepLead'), 'textContent', () => geminiSelected
+    ? config.multiAgent.enabled
+      ? t('Click Connect to start the local Gemini bridge and the GemForge Core tunnel for ChatGPT sub-agents.')
+      : t('Click Connect to start the local bridge. Gemini does not need a remote tunnel or a native ChatGPT plugin.')
+    : t('Click Connect and wait for Connected.'));
   wizConnect.disabled = connectBtn.disabled;
   wizConnect.dataset.tone = tone;
   const pill = $('wizStatusPill');
@@ -2202,7 +2213,7 @@ function apply(next: AppState): void {
   // Created is the plugin existing in ChatGPT: ChatGPT reached it, or listed it as installed.
   const unverified = surfaces.filter((surface) => surface.available && !pluginCreated(surface));
   const chatgptNote = $('wizChatgpt');
-  chatgptNote.hidden = geminiSelected || (reachedAt === null && unverified.length === surfaces.filter(surface => surface.available).length);
+  chatgptNote.hidden = geminiOnly || (reachedAt === null && unverified.length === surfaces.filter(surface => surface.available).length);
   chatgptNote.classList.toggle(
     'is-warn',
     reachedAt !== null && (ranAt === null || unverified.length > 0)
@@ -2233,8 +2244,8 @@ function apply(next: AppState): void {
   paintAccess(next);
   // Any choice finishes the step, read-only too: Ready then says what is limited and how to undo it.
   done.add('access');
-  if (!openai || TUNNEL_ID_PATTERN.test(config.tunnel.tunnelId)) done.add('tunnel');
-  if (!openai || next.hasApiKey) done.add('key');
+  if (geminiOnly || !openai || TUNNEL_ID_PATTERN.test(config.tunnel.tunnelId)) done.add('tunnel');
+  if (geminiOnly || !openai || next.hasApiKey) done.add('key');
   if (geminiSelected ? localBridgeReady : connected) done.add('connect');
   // The only honest proof the ChatGPT step is finished: ChatGPT has actually called the connectors
   // this app cannot work without. Judged per surface, because a Core request says nothing
@@ -2244,7 +2255,7 @@ function apply(next: AppState): void {
   const requiredUnverified = surfaces.some(
     (surface) => surface.available && !surface.optional && !pluginCreated(surface)
   );
-  if (!geminiSelected && !requiredUnverified && (reachedAt !== null || surfaces.some(surface => surface.available && pluginCreated(surface)))) done.add('chatgpt');
+  if (geminiOnly || (!requiredUnverified && (reachedAt !== null || surfaces.some(surface => surface.available && pluginCreated(surface))))) done.add('chatgpt');
   // External installation and the selected execution path must both be ready.
   if (!browserRequired || browserProgress.ready) done.add('browser');
   const current = order.find((name) => !done.has(name)) ?? null;
@@ -2450,8 +2461,9 @@ function facts(next: AppState): HTMLElement[] {
 
   if (geminiBridgeReady(next)) {
     rows.push(['Local MCP bridge', () => t('ready')]);
-    rows.push(['Remote tunnel', () => t('not required for Gemini')]);
-  } else if (isRunning(status.state)) {
+    if (!config.multiAgent.enabled) rows.push(['Remote tunnel', () => t('not required for Gemini')]);
+  }
+  if ((!geminiBridgeReady(next) || config.multiAgent.enabled) && isRunning(status.state)) {
     rows.push(['Route to OpenAI', () => health?.route ?? t('Starting…')]);
     rows.push([
       'Poll errors',

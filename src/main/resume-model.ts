@@ -9,11 +9,17 @@
  * display; they are not the pending observation's answer about what is unavailable.
  */
 import { getChatModels } from './chat-models.js';
+import { getConfig } from './config.js';
+import { getGeminiModels } from './gemini-models.js';
 import { logInfo } from './logger.js';
 import { resolveChatModel } from '../shared/chat-models.js';
+import {
+  normalizeGeminiSuccessorMap,
+  resolveGeminiModel,
+  type ResolveGeminiModelOptions
+} from '../shared/gemini-models.js';
 import type { ReasoningEffort } from '../shared/session.js';
 import type { ChatProvider } from '../shared/chat-provider.js';
-import { geminiWorkerModel, requiredGeminiAccount } from '../shared/gemini-account-routing.js';
 
 type Selection = { model: string | null; reasoningEffort: ReasoningEffort | null };
 
@@ -29,8 +35,51 @@ function note(line: string): void {
   logInfo(line);
 }
 
+function geminiOfferedSelection(
+  requested: { model: string | null; reasoningEffort: ReasoningEffort | null } | null | undefined,
+  options?: ResolveGeminiModelOptions,
+  allowLegacyHistoricalWake = false
+): Selection {
+  if (!requested?.model) return { model: null, reasoningEffort: null };
+  const successorMap = normalizeGeminiSuccessorMap(options?.successorMap ?? getConfig().ui.geminiSuccessorMap);
+  const resolved = resolveGeminiModel(requested.model, getGeminiModels(), {
+    ...options,
+    successorMap
+  });
+  if (resolved) {
+    if (allowLegacyHistoricalWake) {
+      return requested.reasoningEffort && resolved.efforts.includes(requested.reasoningEffort)
+        ? { model: resolved.id, reasoningEffort: requested.reasoningEffort }
+        : { model: null, reasoningEffort: null };
+    }
+    const effort = requested.reasoningEffort && resolved.efforts.includes(requested.reasoningEffort)
+      ? requested.reasoningEffort
+      : resolved.efforts.includes('high')
+        ? 'high'
+        : (resolved.efforts[0] ?? null);
+    return { model: resolved.id, reasoningEffort: effort };
+  }
+  if (
+    allowLegacyHistoricalWake &&
+    requested.model === 'argon' &&
+    !successorMap['argon'] &&
+    (requested.reasoningEffort === 'low' || requested.reasoningEffort === 'medium' || requested.reasoningEffort === 'high')
+  ) {
+    return { model: 'argon', reasoningEffort: requested.reasoningEffort };
+  }
+  return { model: null, reasoningEffort: null };
+}
+
 /** `resume` names the resume being handed out, so each one logs its own decision once. */
-export function resumeModelSelection(requested: { model: string; reasoningEffort: ReasoningEffort | null } | null | undefined, resume = ''): Selection {
+export function resumeModelSelection(
+  requested: { model: string; reasoningEffort: ReasoningEffort | null } | null | undefined,
+  resume = '',
+  provider: ChatProvider = 'chatgpt',
+  geminiOptions?: ResolveGeminiModelOptions
+): Selection {
+  if (provider === 'gemini') {
+    return geminiOfferedSelection(requested, geminiOptions, false);
+  }
   return offeredSelection(requested, resume, 'resume', 'the new chat');
 }
 
@@ -40,16 +89,16 @@ export function resumeModelSelection(requested: { model: string; reasoningEffort
  * worker opened on GPT-5.6 high went on in GPT-6 medium. Vetted against this account exactly as a
  * resume is. `wake` names the wake command, so each logs its decision once.
  */
-export function wakeModelSelection(requested: { model: string | null; reasoningEffort: ReasoningEffort | null } | null | undefined, wake = '', provider: ChatProvider = 'chatgpt'): Selection {
+export function wakeModelSelection(
+  requested: { model: string | null; reasoningEffort: ReasoningEffort | null } | null | undefined,
+  wake = '',
+  provider: ChatProvider = 'chatgpt',
+  geminiOptions?: ResolveGeminiModelOptions
+): Selection {
   if (provider === 'gemini') {
-    // Google Gemini has its own native picker; ChatGPT's catalog cannot
-    // downgrade its Neon/Hydrogen (or legacy Argon) + Thinking selection. A missing or invalid
-    // native pair is intentionally left null so the destination fails closed.
-    return requested && geminiWorkerModel(requested.model) &&
-      requiredGeminiAccount(requested.model) === 'pro' &&
-      (requested.reasoningEffort === 'low' || requested.reasoningEffort === 'medium' || requested.reasoningEffort === 'high')
-      ? { model: requested.model, reasoningEffort: requested.reasoningEffort }
-      : { model: null, reasoningEffort: null };
+    // Google Gemini has its own native picker; ChatGPT's catalog cannot downgrade its selection.
+    // Resolve dynamic catalog models, role aliases and successor mappings within the worker's tier.
+    return geminiOfferedSelection(requested, geminiOptions, true);
   }
   // A worker opened on the account default has no model to choose; its reasoning alone still is.
   if (!requested?.model) return { model: null, reasoningEffort: requested?.reasoningEffort ?? null };

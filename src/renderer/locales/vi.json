@@ -4023,5 +4023,19 @@
   "Unknown Gemini account slot": "Unknown Gemini account slot",
   "GemForge updates are unavailable until a GemForge release repository is configured.": "GemForge updates are unavailable until a GemForge release repository is configured.",
   "GemForge extension download is unavailable until a GemForge release repository is configured. Use Open Extension Folder to load the bundled extension.": "GemForge extension download is unavailable until a GemForge release repository is configured. Use Open Extension Folder to load the bundled extension.",
-  "Gemini worker prompt requires a sub-agent assignment": "Gemini worker prompt requires a sub-agent assignment"
+  "Gemini worker prompt requires a sub-agent assignment": "Gemini worker prompt requires a sub-agent assignment",
+  "Available Gemini models": "Các mô hình Gemini khả dụng",
+  "Read model choices from your paired Gemini account.": "Đọc các lựa chọn mô hình từ tài khoản Gemini đã ghép nối của bạn.",
+  "Chat": "Cuộc trò chuyện",
+  "Gemini mode": "Chế độ Gemini",
+  "Gemini model": "Mô hình Gemini",
+  "Reload Gemini models": "Tải lại mô hình Gemini",
+  "Reading Gemini models": "Đang đọc mô hình Gemini",
+  "Reading your Gemini account’s model choices…": "Đang đọc các lựa chọn mô hình trong tài khoản Gemini của bạn…",
+  "Available in your Gemini account · checked {0}": "Khả dụng trong tài khoản Gemini của bạn · đã kiểm tra lúc {0}",
+  "Pair a Gemini account to load live models.": "Ghép nối tài khoản Gemini để tải các mô hình trực tiếp.",
+  "Gemini quota reached": "Đã chạm giới hạn hạn mức Gemini",
+  "This Gemini account reached its usage limit. Switch to another paired Gemini account to continue from local history.": "Tài khoản Gemini này đã đạt giới hạn sử dụng. Hãy chuyển sang tài khoản Gemini đã ghép nối khác để tiếp tục từ lịch sử cục bộ.",
+  "Switch Account & Resume from Local History": "Chuyển tài khoản & tiếp tục từ lịch sử cục bộ",
+  "Click Connect to start the local Gemini bridge and the GemForge Core tunnel for ChatGPT sub-agents.": "Nhấp Kết nối để khởi động cầu nối Gemini cục bộ và đường hầm GemForge Core cho tác nhân phụ ChatGPT."
 }

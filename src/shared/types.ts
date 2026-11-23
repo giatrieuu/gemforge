@@ -157,6 +157,13 @@ export interface UiPrefs {
   newChatProvider?: import('./chat-provider.js').ChatProvider;
   /** Pause new Gemini Web worker placements and revivals without revoking permanent browser pairing. */
   geminiWorkersPaused?: boolean;
+  /**
+   * User-mapped successors for retired Gemini model ids (e.g. `neon` → `pro-g5-oxygen`). Resolution
+   * never crosses Pro ↔ Ultra; an empty map keeps the catalog's own aliases.
+   */
+  geminiSuccessorMap?: Record<string, string>;
+  /** The Composer's last Gemini Chat/Task pill choice; only top-level Gemini chats use `task`. */
+  geminiChatMode?: import('./session.js').GeminiChatMode;
   /** Maintenance may reuse existing tabs but cannot open helpers or missing chats. */
   browserOnly?: boolean;
   backgroundChats?: boolean;

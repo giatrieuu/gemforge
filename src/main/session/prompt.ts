@@ -14,6 +14,7 @@ import { geminiWorkerCoreInstructions } from './gemini-worker-instructions.js';
 import { geminiPrimeCoreInstructions } from './gemini-prime-instructions.js';
 import { pluginManager } from '../plugins/manager.js';
 import { normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
+import type { GeminiChatMode } from '../../shared/session.js';
 
 type PromptScope = { sessionId?: string | null; projectId?: string | null; autoSkills?: readonly RoutedSkillSelection[];
   /** Verified broker-owned worker checkout; the selected project is only the source of instructions. */
@@ -24,6 +25,8 @@ type PromptScope = { sessionId?: string | null; projectId?: string | null; autoS
   geminiWorker?: boolean;
   /** The provider chosen at admission. A top-level Gemini opening gets the compact Gemini Prime protocol. */
   provider?: ChatProvider;
+  /** Top-level Gemini composer pill (`chat` | `task`). Clamped to `chat` for workers; `task` omits local MCP setup. */
+  geminiChatMode?: GeminiChatMode;
 };
 export type PromptLimits = { maxChars: number; maxBytes: number };
 type ProjectInstructions = { directory: string; text: string; truncated: boolean;
@@ -159,6 +162,15 @@ function activePluginToolsCount(): number {
  * follow-ups, helpers, handoff requests and resumed bootstraps never call this. */
 export async function prepareSessionPrompt(text: string, scope: PromptScope = {}, budget = limits, authored = text): Promise<string> {
   if (scope.geminiWorker && !scope.subAgent) throw new Error('Gemini worker prompt requires a sub-agent assignment');
+  const geminiPrime = !scope.geminiWorker && !scope.subAgent && normalizeChatProvider(scope.provider) === 'gemini';
+  if (geminiPrime && scope.geminiChatMode === 'task') {
+    const normalized = text.replace(/\r\n?/g, '\n');
+    if (normalized.length > Math.min(MAX_CHATGPT_MESSAGE_CHARS, budget.maxChars) ||
+        Buffer.byteLength(normalized, 'utf8') > budget.maxBytes) {
+      throw new Error('The message and main instructions exceed the delivery limit (maximum 96,000 characters). Shorten the message or standing instructions.');
+    }
+    return normalized;
+  }
   const folder = await promptFolder(scope);
   const skillScope = { projectPath: localProjectPath(folder) };
   // Automatic routing has already frozen its decision from the app's published Skill catalog at
@@ -168,7 +180,6 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
   const standing = String(getConfig().mcp?.instructions || '').slice(0, MAX_MCP_INSTRUCTIONS_CHARS);
   // Gemini Web has no native connector: a top-level Gemini chat requests tools through the
   // marked cos-mcp fence, so it gets the compact Prime protocol naming only enabled surfaces.
-  const geminiPrime = !scope.geminiWorker && !scope.subAgent && normalizeChatProvider(scope.provider) === 'gemini';
   const core = scope.geminiWorker
     ? geminiWorkerCoreInstructions(standing)
     : geminiPrime
@@ -195,6 +206,9 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
  * project's folder line once, the same line a new chat there starts with.
  */
 export async function prepareSkillFollowup(text: string, authored: string, budget = limits, scope: PromptScope = {}, projectNote = false): Promise<string> {
+  if (!scope.geminiWorker && !scope.subAgent && normalizeChatProvider(scope.provider) === 'gemini' && scope.geminiChatMode === 'task') {
+    return text.replace(/\r\n?/g, '\n');
+  }
   const folder = await promptFolder(scope);
   const skills = await selectedSkillInstructions(authored, { projectPath: localProjectPath(folder) }, undefined, scope.autoSkills);
   const note = projectNote && folder ? { directory: folder.virtual, text: '', truncated: false, related: await relatedFolders(scope), relatedNote: true } : null;

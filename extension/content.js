@@ -3578,7 +3578,7 @@
         kind: 'chat_error',
         text: error.text,
         turnId: recordedTurn || undefined,
-        ...(error.reason === 'thinking_failed' ? { reason: error.reason } : {}),
+        ...(error.reason === 'thinking_failed' || error.reason === 'gemini_quota_exhausted' ? { reason: error.reason } : {}),
         recoverable: error.recoverable === true,
         // The dialog branch above is the only thing that sets this, and it is what tells the
         // app a provider access limit was identified without the app re-reading the prose.
@@ -3595,7 +3595,10 @@
     // Gemini's Angular transcript has no ChatGPT Fiber turn stamp. Its MCP
     // fences can run only after this document's own exact broker-authorized
     // native worker Send, never by opening/reloading historical conversations.
-    if (isGeminiProvider()) void dispatchGeminiNativeMcpIfSettled();
+    if (isGeminiProvider()) {
+      void dispatchGeminiNativeMcpIfSettled();
+      maybeReportPassiveGeminiModels();
+    }
     maybeRecoverResumeGoalTurn();
     // A revival can be waiting outside the command lease while this exact turn settles. Its
     // readiness depends partly on recorder state (`generating`, pending tools/native work), not
@@ -4712,6 +4715,17 @@
   function clearGeminiRevivalArmTimer() {
     if (geminiRevivalArmTimer !== null) clearTimeout(geminiRevivalArmTimer);
     geminiRevivalArmTimer = null;
+  }
+
+  function disarmGeminiNativeMcpTurn() {
+    clearGeminiNativeSettleTimer();
+    clearGeminiRevivalArmTimer();
+    geminiNativeMcpTurn = null;
+    if (!agent) {
+      geminiMcpRole = null;
+      agentCommandId = null;
+    }
+    geminiMcpArmState = 'disarmed-task-mode';
   }
 
   function armGeminiNativeMcpTurn(target, commandId, userMessageId, resultTurn = 0) {
@@ -12805,6 +12819,14 @@
 
   // -------------------------------------------------------------- commands
 
+  let currentGeminiDomRules = null;
+  function applyGeminiDomRules(rules) {
+    currentGeminiDomRules = rules && typeof rules === 'object' && !Array.isArray(rules) ? rules : null;
+    if (isGeminiProvider() && typeof CLF_DOM.setGeminiDomRules === 'function') {
+      CLF_DOM.setGeminiDomRules(currentGeminiDomRules);
+    }
+  }
+
   /** This install's names, proven apps and remembered Core, from `status` or a redeemed command. */
   function applyCoreIdentity(reply) {
     const known = reply?.ownCoreApp;
@@ -12812,6 +12834,7 @@
       typeof known.name === 'string' ? { path: `app://${known.appId}`, name: known.name } : null;
     if (reply?.connectorNames && CLF_DOM.setConnectorNames(reply.connectorNames)) { ownNamesKnown = true; reportCorePlugin(); }
     if (reply?.connectorApps && CLF_DOM.setConnectorApps(reply.connectorApps)) reportCorePlugin();
+    if (reply && 'geminiDomRules' in reply) applyGeminiDomRules(reply.geminiDomRules);
   }
 
   async function checkStatus() {
@@ -13485,7 +13508,11 @@
     if (await failIfRetargeted()) return;
     let geminiVisibilityFailure = null;
     const ensureGeminiWorkerVisible = async () => {
-      if (!isGeminiProvider() || boot.type !== 'worker' || document.visibilityState !== 'hidden') return true;
+      if (!isGeminiProvider() || document.visibilityState !== 'hidden') return true;
+      if (boot.type !== 'worker') {
+        await ask({ type: 'gemini_worker_visibility', id: boot.id }).catch(() => undefined);
+        return true;
+      }
       // Only the exact owner-marked document can ask the staging browser to
       // show its own tab. The user's foreground-mode preference may permit
       // focusing the isolated staging Chrome window, never another identity.
@@ -14525,6 +14552,9 @@
         SHOW_TIMES = changes[SHOW_TIMES_KEY].newValue === true;
         changed = true;
       }
+      if (changes.geminiDomRules) {
+        applyGeminiDomRules(changes.geminiDomRules.newValue ?? null);
+      }
       if (!changed) return;
       renderPreferenceReady = true;
       paint();
@@ -15234,6 +15264,10 @@
       return false;
     };
     if (desktopInputBusy || modelCatalogBusy || !alive || goalBusy || job?.busy) return false;
+    if (gemini && 'geminiDomRules' in message) applyGeminiDomRules(message.geminiDomRules);
+    if (gemini && document.visibilityState === 'hidden') {
+      await ask({ type: 'gemini_worker_visibility', id: message.id }).catch(() => undefined);
+    }
     // A turn this page still holds although ChatGPT shows no Stop (its history stopped loading,
     // 2026-10-28) is not "an answer running" on the page: it is said apart.
     if (generating && !message.directTurn && !silencePickup) return held(CLF_DOM.generating() ? 'still-answering' : 'turn-held');
@@ -15419,6 +15453,8 @@
       if (input?.silenceBoundary || input?.completedTurnId) { claimedSilence = input; sourceQuiet = true; }
       if (!input) return false;
       claimedInput = input;
+      if (gemini && 'geminiDomRules' in input) applyGeminiDomRules(input.geminiDomRules);
+      const geminiMode = gemini ? (input.geminiChatMode === 'task' || message.geminiChatMode === 'task' ? 'task' : 'chat') : null;
       preparationStage = 'account-and-draft';
       if (!onTarget()) { noteWithdraw(offTarget()); return false; }
       withdrawableRecoveryDraft = Boolean(input.recovery) && !(input.images || []).length && !(input.attachments || []).length;
@@ -15428,7 +15464,7 @@
         const why = target && deletedConversations.has(target.toLowerCase()) ? CONVERSATION_DELETED : error;
         await ask({ type: 'desktop_input', id: input.id, owner: input.owner, fail: true, error: why, ...(detail && why === error ? { detail } : {}) }); return false;
       };
-      if (input.opening === true && !target && isGeminiProvider() && ownsFreshPage()) {
+      if (geminiMode !== 'task' && input.opening === true && !target && isGeminiProvider() && ownsFreshPage()) {
         const bootstrapCurrent = () => ownsFreshPage() && !CLF_DOM.generating() && CLF_DOM.composerVisible() &&
           CLF_DOM.composerWritable() && !CLF_DOM.composerAuthoredText().trim() && !CLF_DOM.hasComposerAttachments();
         const bootstrapKey = typeof input.sessionId === 'string' && input.sessionId
@@ -15522,6 +15558,18 @@
           'content_delivery_model_unconfirmed',
           'Requested model or reasoning could not be confirmed'
         ) + (why ? ` (${why})` : ''), limited ? undefined : 'model-unconfirmed');
+      }
+      if (gemini && !intoRunningTurn()) {
+        preparationStage = 'chat-mode-selection';
+        const modeSelected = await CLF_DOM.selectGeminiChatMode(geminiMode, onTarget);
+        if (!modeSelected && (geminiMode === 'task' || CLF_DOM.geminiChatMode() === 'task')) {
+          return fail(
+            geminiMode === 'task'
+              ? 'Requested Gemini Task mode pill could not be confirmed.'
+              : 'Requested Gemini Chat mode pill could not be confirmed.',
+            'gemini-chat-mode-unconfirmed'
+          );
+        }
       }
       preparationStage = 'composer-after-model';
       // Native picker closure can precede re-enabling the same editor. Wait before
@@ -15621,6 +15669,7 @@
           error: 'Fresh-turn continue declined: no Send while ChatGPT works.', detail: 'no-send' }).catch(() => undefined);
         return false;
       }
+      if (gemini && geminiMode === 'task') disarmGeminiNativeMcpTurn();
       const nativeSend = () => sendSubmittedText(sendingTarget, false, async sendCurrent => {
         // Preserve the outbox's revocable claim until the actual native Send is ready.
         if (input.recovery && !await recoveryPageUnfinished(() => sendCurrent() && onTarget() && draft.current(), withdrawWhy)) return false;
@@ -15770,9 +15819,13 @@
       // so its final assistant fence may request tools; every call is re-proved by the bridge.
       if (accepted && gemini && !agent && acknowledged?.queued !== true && input.purpose !== 'decision' &&
           !temporary && deliveredConversation && receipt.user?.id && sendingTarget()) {
-        geminiMcpRole = 'prime';
-        agentCommandId = input.id;
-        armGeminiNativeMcpTurn(deliveredConversation, input.id, receipt.user.id);
+        if (geminiMode === 'task') {
+          disarmGeminiNativeMcpTurn();
+        } else {
+          geminiMcpRole = 'prime';
+          agentCommandId = input.id;
+          armGeminiNativeMcpTurn(deliveredConversation, input.id, receipt.user.id);
+        }
       }
       return accepted;
     } catch (error) {
@@ -16198,6 +16251,106 @@
     } finally { modelCatalogBusy = false; }
   }
 
+  let lastPassiveGeminiModelsAt = 0;
+  function formatGeminiCatalogModes(inv) {
+    if (!Array.isArray(inv?.modes)) return [];
+    return inv.modes
+      .filter(m => typeof m?.label === 'string' && m.label.trim().length > 0)
+      .map(m => ({
+        modeId: m.modeId ?? null,
+        label: m.label,
+        ...(m.candidateId ? { candidateId: m.candidateId } : {}),
+        enabled: m.enabled !== false,
+        selected: m.selected === true
+      }));
+  }
+  function findGeminiModePickerButton() {
+    const custom = Array.isArray(currentGeminiDomRules?.modePicker) ? currentGeminiDomRules.modePicker : [];
+    const selectors = [...custom, '[data-test-id="bard-mode-menu-button"]', 'bard-mode-switcher [data-test-id="bard-mode-menu-button"]', 'bard-mode-switcher button[aria-haspopup="menu"]'];
+    for (const selector of selectors) {
+      let root = null;
+      try { root = document.querySelector(selector); } catch { continue; }
+      if (!root) continue;
+      if (root.tagName?.toLowerCase() === 'button') return root;
+      const buttons = [...root.querySelectorAll('button')].filter(node => !node.hidden && node.getClientRects?.().length > 0);
+      if (buttons.length === 1) return buttons[0];
+    }
+    return null;
+  }
+  function maybeReportPassiveGeminiModels() {
+    if (!alive || !isGeminiProvider() || modelCatalogBusy || desktopInputBusy || generating || CLF_DOM.generating()) return;
+    if (Date.now() - lastPassiveGeminiModelsAt < 300_000) return;
+    if (typeof CLF_DOM.geminiModelInventory !== 'function') return;
+    const inv = CLF_DOM.geminiModelInventory();
+    if (inv?.state !== 'open') return;
+    const modes = formatGeminiCatalogModes(inv);
+    if (!modes.length) return;
+    lastPassiveGeminiModelsAt = Date.now();
+    void ask({
+      type: 'gemini_model_catalog',
+      passive: true,
+      ok: true,
+      state: 'open',
+      truncated: inv.truncated === true,
+      modes
+    }).catch(() => undefined);
+  }
+  async function inspectGeminiModelCatalog(message) {
+    const passive = message?.passive === true;
+    const nonce = !passive && typeof message?.nonce === 'string' && /^[a-f0-9-]{36}$/i.test(message.nonce) ? message.nonce : null;
+    if (!isGeminiProvider() || modelCatalogBusy || (!passive && (!nonce || Date.now() >= message.expiresAt))) return false;
+    const ownedEpoch = epoch;
+    modelCatalogBusy = true;
+    let openedPicker = null;
+    try {
+      const current = () => alive && epoch === ownedEpoch && !generating && !CLF_DOM.generating() && !desktopInputBusy &&
+        !CLF_DOM.hasComposerAttachments() && !(CLF_DOM.composerText() || '').trim() &&
+        (passive || Date.now() < message.expiresAt);
+      if (!passive && ['composer_missing', 'composer_hidden'].includes(catalogPageBlocker())) {
+        await waitPageView(() => !catalogPageBlocker(), () => alive && epoch === ownedEpoch && Date.now() < message.expiresAt, 10000);
+      }
+      if (!current()) return false;
+      let inv = CLF_DOM.geminiModelInventory();
+      if (inv?.state === 'closed') {
+        const picker = findGeminiModePickerButton();
+        if (picker) {
+          openedPicker = picker;
+          try { picker.click(); } catch {}
+          await waitPageView(() => {
+            const next = CLF_DOM.geminiModelInventory();
+            return next?.state === 'open' && Array.isArray(next.modes) && next.modes.length > 0;
+          }, current, 1500);
+          inv = CLF_DOM.geminiModelInventory();
+        }
+      }
+      if (!current()) return false;
+      const state = ['open', 'closed', 'unreadable'].includes(inv?.state) ? inv.state : 'unreadable';
+      const modes = formatGeminiCatalogModes(inv);
+      const ok = state === 'open' && modes.length > 0;
+      if (passive) {
+        if (!ok) return false;
+        lastPassiveGeminiModelsAt = Date.now();
+        const res = await ask({ type: 'gemini_model_catalog', passive: true, ok: true, state: 'open', truncated: inv?.truncated === true, modes });
+        return res?.ok === true;
+      }
+      const result = await ask({
+        type: 'gemini_model_catalog',
+        nonce,
+        ok,
+        state,
+        truncated: inv?.truncated === true,
+        modes,
+        ...(!ok ? { error: state === 'closed' ? 'picker_unavailable' : 'picker_unreadable' } : {})
+      });
+      return result?.ok === true;
+    } finally {
+      if (openedPicker && CLF_DOM.geminiModelInventory()?.state === 'open') {
+        try { openedPicker.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); } catch {}
+      }
+      modelCatalogBusy = false;
+    }
+  }
+
   /** Popup commands target this tab directly; no bridge credential is involved. */
   if (globalThis.chrome && chrome.runtime && chrome.runtime.onMessage) {
     const runtimeMessage = (message, _sender, sendResponse) => {
@@ -16220,6 +16373,21 @@
       if (message.type === 'clf-model-catalog') {
         void inspectAppModelCatalog(message).then(result => sendResponse({ ok: result === true,
           ...(!result ? { reason: catalogPageBlocker() || 'page_changed' } : {}) })).catch(() => sendResponse({ ok: false, reason: 'inspection_failed' }));
+        return true;
+      }
+      if (message.type === 'clf-gemini-dom-rules') {
+        applyGeminiDomRules(message.rules ?? null);
+        sendResponse({ ok: true });
+        return false;
+      }
+      if (message.type === 'clf-gemini-model-catalog-state') {
+        const reason = !isGeminiProvider() ? 'page_changed' : modelCatalogBusy ? 'inspection_busy' : catalogPageBlocker();
+        sendResponse({ ready: !reason, reason });
+        return false;
+      }
+      if (message.type === 'clf-gemini-model-catalog') {
+        void inspectGeminiModelCatalog(message).then(result => sendResponse({ ok: result === true,
+          ...(!result ? { reason: catalogPageBlocker() || 'picker_unreadable' } : {}) })).catch(() => sendResponse({ ok: false, reason: 'inspection_failed' }));
         return true;
       }
       if (message.type === 'clf-plugin-refresh') {

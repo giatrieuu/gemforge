@@ -629,6 +629,25 @@ input:focus-visible + .track {
   cursor: default;
 }
 
+.top-actions {
+  margin: -4px 0 14px;
+}
+
+.top-actions[hidden],
+.actions button[hidden] {
+  display: none;
+}
+
+.top-actions button {
+  background: var(--accent-fill);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+.top-actions button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-fill) 88%, var(--ink));
+}
+
 button:focus-visible {
   outline: 2px solid var(--muted);
   outline-offset: 2px;

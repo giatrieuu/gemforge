@@ -705,6 +705,8 @@ export interface BridgeStatus {
   port: number | null;
   /** Durable authorization: true once a browser extension has been issued this app's token. */
   paired: boolean;
+  /** True when the user explicitly disconnected the browser extension and has not reconnected yet. */
+  disconnected?: boolean;
   /** Live presence: true only while this app process has heard from the extension recently. */
   present: boolean;
   /** Epoch ms of the last message from the extension, or null. */

@@ -343,7 +343,9 @@ function paintHeader(status) {
 
   // The one state with nothing to click at the top: say what to do instead of a grey pill alone.
   $('appHint').hidden = !(status && !connected && !off);
-  $('retryBtn').hidden = ready || incompatible;
+  const hideRetry = ready || incompatible;
+  $('retryBtn').hidden = hideRetry;
+  $('topActions').hidden = hideRetry;
   $('retryBtn').textContent = off ? t('popup_connect', 'Connect') : t('popup_try_again', 'Try again');
   return ready;
 }

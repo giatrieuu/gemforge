@@ -5513,6 +5513,12 @@ const HANDLERS = {
     if (sender?.id !== chrome.runtime.id || sender.tab ||
         typeof message.code !== 'string' || !/^[a-f0-9]{16}$/.test(message.code))
       return { ok: false, error: 'invalid_enrollment_code' };
+    if (typeof load === 'function') await load();
+    if (disconnected && typeof provision === 'function') {
+      connectionEpoch++;
+      const paired = await provision(true);
+      if (!paired?.ok) return { ok: false, error: paired?.error || 'not_paired' };
+    }
     const epoch = connectionEpoch, owner = browserId;
     let response = await call('/gemini/enroll/claim', {
       method: 'POST', body: JSON.stringify({ code: message.code })

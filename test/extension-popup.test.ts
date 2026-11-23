@@ -90,8 +90,11 @@ it('reports only app reachability from compatible health and pairing', () => {
   (popup!.window as any).paintHeader({ connected: true, paired: false, disconnected: true, compatible: true, port: 8765 });
   expect(document.getElementById('retryBtn')!.textContent).toBe('Connect');
   expect((document.getElementById('retryBtn') as HTMLButtonElement).hidden).toBe(false);
+  expect((document.getElementById('topActions') as HTMLElement).hidden).toBe(false);
+  expect(document.getElementById('more')!.contains(document.getElementById('retryBtn'))).toBe(false);
   expect(hint.hidden).toBe(true);
   (popup!.window as any).paintHeader({ connected: true, paired: true, compatible: true, port: 8765 });
+  expect((document.getElementById('topActions') as HTMLElement).hidden).toBe(true);
   expect(hint.hidden).toBe(true);
 });
 

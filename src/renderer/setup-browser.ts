@@ -165,6 +165,7 @@ export function initBrowserSetup(actions: {
       : blocked ? t('The extension may not open ChatGPT')
       : outdated ? t('Update your extension')
       : live && !knownVersion ? t('Extension version could not be verified')
+      : state.bridge.disconnected ? t('Browser disconnected')
       : t('Waiting for the browser extension'));
     $('extensionStatusBox').dataset.tone = ready ? 'ok' : 'wait';
     ui($('extensionSetupDetail'), 'textContent', () => ready ? ''

@@ -6874,7 +6874,7 @@ describe('Gemini MCP document custody', () => {
     expect(backgroundSource).toContain('const REQUEST_TIMEOUT_MS = 10_000;');
     expect(backgroundSource).toContain('const GEMINI_MCP_REQUEST_TIMEOUT_MS = 30_000;');
     expect(backgroundSource).toContain("call('/mcp-bridge/call', {\n      method: 'POST', body, timeoutMs: GEMINI_MCP_REQUEST_TIMEOUT_MS");
-    expect(backgroundSource).toContain("call('/mcp-bridge/tools', { method: 'POST', body: '{}' })");
+    expect(backgroundSource).toContain("call('/mcp-bridge/tools', { method: 'POST', body: JSON.stringify(prime ?? {}) })");
   });
 
   it('refuses a wrong Gemini route, missing worker lease and navigation before any local MCP request', async () => {
@@ -7859,6 +7859,35 @@ describe('staging Gemini native visibility preflight', () => {
     expect(storageSet).toHaveBeenCalledWith({ geminiMainGrant: {
       tier: 'ultra', proof: 'a'.repeat(64), browserId: 'ultrabrowser00000001', port: 8765
     } });
+  });
+
+  it('auto-reconnects a deliberately disconnected browser when Gemini enrollment submits a valid code', async () => {
+    const start = backgroundSource.indexOf('  async gemini_enroll_claim(');
+    const end = backgroundSource.indexOf('\n  },', start);
+    expect(start).toBeGreaterThan(0);
+    const method = backgroundSource.slice(start, end + 5);
+    const call = vi.fn(async () => ({
+      ok: true, data: { tier: 'pro', proof: 'b'.repeat(64) }
+    }));
+    const storageSet = vi.fn(async () => undefined);
+    const context: any = {
+      browserId: 'probrowser00000001', port: 28765, geminiMainGrant: null, connectionEpoch: 0, disconnected: true,
+      geminiOwnedWindowId: null, call, load: vi.fn(async () => undefined),
+      provision: vi.fn(async (reconnect?: boolean) => {
+        if (reconnect) context.disconnected = false;
+        return { ok: true };
+      }),
+      chrome: { runtime: { id: 'trusted-extension-id' },
+        storage: { session: { set: storageSet, remove: vi.fn(async () => undefined) } } }
+    };
+    const claim = vm.runInNewContext(`({${method}}).gemini_enroll_claim`, context);
+    const code = '0123456789abcdef';
+    expect(await claim({ code }, { id: 'trusted-extension-id' })).toMatchObject({ ok: true, tier: 'pro' });
+    expect(context.provision).toHaveBeenCalledWith(true);
+    expect(context.disconnected).toBe(false);
+    expect(call).toHaveBeenCalledWith('/gemini/enroll/claim', {
+      method: 'POST', body: JSON.stringify({ code })
+    });
   });
 
   it.each([false, true])('renews at browser startup with one local challenge and a session-only proof (disconnected: %s)', async disconnect => {

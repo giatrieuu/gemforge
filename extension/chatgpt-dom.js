@@ -94,9 +94,20 @@ var CLF_DOM = (() => {
     const NEW_CHAT_SELECTOR = 'a[href="/app"], [data-test-id="new-chat-button"], button[aria-label*="New chat" i], button[aria-label*="Nuevo chat" i]';
     const THOUGHT_SELECTOR = 'model-thoughts';
     const DEFAULT_DOM_RULES = {
-      modePicker: ['[data-test-id="bard-mode-menu-button"]'],
-      modeMenu: ['gem-menu[data-test-id="gem-mode-menu"][role="menu"]'],
-      modeOption: ['gem-menu-item[role="menuitemradio"]'],
+      modePicker: [
+        '[data-test-id="bard-mode-menu-button"]',
+        'bard-mode-switcher [data-test-id="bard-mode-menu-button"]',
+        'bard-mode-switcher button[aria-haspopup="menu"]'
+      ],
+      modeMenu: [
+        'gem-menu[data-test-id="gem-mode-menu"][role="menu"]',
+        '[data-test-id="gem-mode-menu"][role="menu"]'
+      ],
+      modeOption: [
+        'gem-menu-item[role="menuitemradio"][data-mode-id]',
+        '[role="menuitemradio"][data-mode-id]',
+        'gem-menu-item[role="menuitemradio"]'
+      ],
       thinkingTrigger: ['gem-menu-item[value="thinking_level"]'],
       chatModePill: [
         '[data-test-id="chat-mode-pill"]',

@@ -16300,6 +16300,7 @@
     }).catch(() => undefined);
   }
   async function inspectGeminiModelCatalog(message) {
+    if (message?.rules) applyGeminiDomRules(message.rules);
     const passive = message?.passive === true;
     const nonce = !passive && typeof message?.nonce === 'string' && /^[a-f0-9-]{36}$/i.test(message.nonce) ? message.nonce : null;
     if (!isGeminiProvider() || modelCatalogBusy || (!passive && (!nonce || Date.now() >= message.expiresAt))) return false;
@@ -16313,18 +16314,23 @@
       if (!passive && ['composer_missing', 'composer_hidden'].includes(catalogPageBlocker())) {
         await waitPageView(() => !catalogPageBlocker(), () => alive && epoch === ownedEpoch && Date.now() < message.expiresAt, 10000);
       }
+      if (!passive && CLF_DOM.geminiModelInventory()?.state === 'unreadable') {
+        await waitPageView(() => CLF_DOM.geminiModelInventory()?.state !== 'unreadable', current, 6000);
+      }
       if (!current()) return false;
       let inv = CLF_DOM.geminiModelInventory();
-      if (inv?.state === 'closed') {
+      for (let attempt = 0; attempt < 2 && current() && inv?.state === 'closed'; attempt++) {
         const picker = findGeminiModePickerButton();
-        if (picker) {
-          openedPicker = picker;
-          try { picker.click(); } catch {}
-          await waitPageView(() => {
-            const next = CLF_DOM.geminiModelInventory();
-            return next?.state === 'open' && Array.isArray(next.modes) && next.modes.length > 0;
-          }, current, 1500);
-          inv = CLF_DOM.geminiModelInventory();
+        if (!picker) break;
+        openedPicker = picker;
+        try { picker.click(); } catch {}
+        await waitPageView(() => {
+          const next = CLF_DOM.geminiModelInventory();
+          return next?.state === 'open' && formatGeminiCatalogModes(next).length > 0;
+        }, current, 2000);
+        inv = CLF_DOM.geminiModelInventory();
+        if (inv?.state === 'closed' && attempt === 0 && current()) {
+          await new Promise(resolve => setTimeout(resolve, 180));
         }
       }
       if (!current()) return false;

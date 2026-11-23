@@ -3745,7 +3745,7 @@ function inspectRequestedGeminiModels(request) {
       }
       await waiting('inspecting');
       if (!current()) return;
-      const inspected = await tabReply(tab.id, { type: 'clf-gemini-model-catalog', nonce: wanted.nonce, expiresAt: wanted.expiresAt }, undefined, Math.max(3000, wanted.expiresAt - Date.now()));
+      const inspected = await tabReply(tab.id, { type: 'clf-gemini-model-catalog', nonce: wanted.nonce, expiresAt: wanted.expiresAt, rules: geminiDomRules }, undefined, Math.max(3000, wanted.expiresAt - Date.now()));
       if (!(inspected === true || inspected?.ok === true)) await waiting(inspected?.reason || 'result_unconfirmed');
     } else {
       await tabReply(tab.id, { type: 'clf-gemini-model-catalog', passive: true }, undefined, 6000).catch(() => null);

@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  defaultGeminiCatalogModels,
   geminiModelDisplayLabel,
   normalizeGeminiSuccessorMap,
   resolveGeminiModel
@@ -461,5 +462,15 @@ describe('getGeminiDomRules validation, overrides, size cap, and symlink/junctio
     if (createdFileLink) {
       expect((await fs.lstat(linkedOverride)).isSymbolicLink()).toBe(true);
     }
+  });
+
+  it('displays Gemini Flagship label according to active Ultra or Pro tier option', () => {
+    const baseline = defaultGeminiCatalogModels();
+    expect(geminiModelDisplayLabel('gemini-flagship', baseline, undefined, { activeTier: 'ultra' })).toBe(
+      'Gemini Flagship (4 Carbon)'
+    );
+    expect(geminiModelDisplayLabel('gemini-flagship', baseline, undefined, { activeTier: 'pro' })).toBe(
+      'Gemini Flagship (4 Neon)'
+    );
   });
 });

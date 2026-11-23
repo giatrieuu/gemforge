@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { JSDOM } from 'jsdom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { GeminiModelCatalog } from '../src/shared/gemini-models.js';
+import { defaultGeminiCatalogModels, type GeminiModelCatalog } from '../src/shared/gemini-models.js';
 import type { Config } from '../src/shared/types.js';
 import { mountChat, waitFor } from './renderer-state.harness.js';
 
@@ -485,5 +485,36 @@ describe('Setup hybrid GemForge Core tunnel card & Composer Gemini wiring (Phase
       expect(doc.getElementById('modelMenu')!.hidden).toBe(false);
       expect(doc.getElementById('geminiModelMenu')!.hidden).toBe(true);
     });
+  });
+
+  it('resolves Gemini Flagship alias and aria-pressed checkmark according to the active Pro or Ultra slot tier', async () => {
+    localDom = new JSDOM(await readFile('src/renderer/index.html', 'utf8'), { url: 'https://local.test/' });
+    vi.stubGlobal('window', localDom.window);
+    vi.stubGlobal('document', localDom.window.document);
+    Object.assign(localDom.window, {
+      api: {
+        getGeminiModels: vi.fn(async () => ({
+          ok: true,
+          data: { state: 'unknown', requestedAt: null, observedAt: null, models: defaultGeminiCatalogModels() }
+        })),
+        onGeminiModelsChanged: () => () => undefined
+      }
+    });
+    const push = await import('../src/renderer/gemini-models.js');
+
+    push.initGeminiModels();
+    push.applyGeminiModels({ ui: {}, multiAgent: {}, goal: {} } as unknown as Config);
+    await waitFor(() => expect(localDom!.window.document.getElementById('geminiComposerModelLabel')).not.toBeNull());
+
+    push.setGeminiActiveSlot('slot-ultra-1', 'ultra');
+    expect(localDom.window.document.getElementById('geminiComposerModelLabel')!.textContent).toContain('Gemini Flagship (4 Carbon)');
+    expect(localDom.window.document.getElementById('geminiComposerPowerModel')!.textContent).toBe('Gemini Flagship (4 Carbon)');
+    const pressedUltra = [...localDom.window.document.querySelectorAll('#geminiComposerModelOptions .model-choice[aria-pressed="true"]')];
+    expect(pressedUltra).toHaveLength(1);
+    expect(pressedUltra[0]!.getAttribute('data-model')).toBe('gemini-flagship');
+
+    push.setGeminiActiveSlot('slot-pro-1', 'pro');
+    expect(localDom.window.document.getElementById('geminiComposerModelLabel')!.textContent).toContain('Gemini Flagship (4 Neon)');
+    expect(localDom.window.document.getElementById('geminiComposerPowerModel')!.textContent).toBe('Gemini Flagship (4 Neon)');
   });
 });

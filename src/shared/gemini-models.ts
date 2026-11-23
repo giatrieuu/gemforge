@@ -437,7 +437,8 @@ function titleCaseSlug(slug: string): string {
 export function geminiModelDisplayLabel(
   id: string | null | undefined,
   catalog?: GeminiModelCatalog | readonly GeminiCatalogModelOption[] | null,
-  successorMap?: GeminiSuccessorMap | null
+  successorMap?: GeminiSuccessorMap | null,
+  options?: ResolveGeminiModelOptions
 ): string {
   const trimmed = (id ?? '').trim();
   if (!trimmed) return 'Gemini';
@@ -445,7 +446,7 @@ export function geminiModelDisplayLabel(
   if (trimmed === 'gemini-flagship' || trimmed === 'gemini-fast') {
     const base = trimmed === 'gemini-flagship' ? 'Gemini Flagship' : 'Gemini Fast';
     if (!catalog) return base;
-    const resolved = resolveGeminiModel(trimmed, catalog, { successorMap });
+    const resolved = resolveGeminiModel(trimmed, catalog, { ...options, successorMap });
     return resolved ? `${base} (${resolved.label})` : base;
   }
 

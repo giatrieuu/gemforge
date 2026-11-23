@@ -2638,10 +2638,10 @@ input[readonly] {
    wrapping after width changes. Measuring scrollHeight while hidden yields zero. */
 .composer textarea { grid-column: 1 / -1; grid-row: 1; width: 100%; field-sizing: content; min-height: 24px; max-height: 220px; resize: none; border: 0; outline: 0; background: transparent; color: var(--ink); font: inherit; font-size: calc(15px * var(--text-scale, 1)); line-height: 1.6; padding: 0 2px 14px; }
 .composer-toolbar { display: contents; }
-.composer-primary-controls { grid-column: 1; grid-row: 2; display: flex; align-items: center; gap: 4px; min-width: 0; }
-.composer-account-choice { display: inline-flex; min-width: 0; max-width: min(168px, 38%); }
+.composer-primary-controls { grid-column: 1; grid-row: 2; display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
+.composer-account-choice { display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: min(132px, 34%); }
 .composer-account-choice[hidden] { display: none; }
-.composer-account-choice select { max-width: 100%; min-width: 0; height: 30px; border: 1px solid var(--edge); border-radius: 8px; padding: 0 5px; font: inherit; font-size: calc(11px * var(--text-scale, 1)); color: var(--soft); background: var(--card); text-overflow: ellipsis; cursor: pointer; }
+.composer-account-choice select { max-width: 100%; min-width: 0; height: 30px; align-items: center; gap: 4px; border: 1px solid var(--edge); border-radius: 8px; padding: 0 6px; font: inherit; font-size: calc(11px * var(--text-scale, 1)); line-height: 28px; color: var(--soft); background: var(--card); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
 .composer-account-choice select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .composer #contextMeter { grid-column: 2; grid-row: 2; }
 .composer #modelMenu, .composer #geminiModelMenu { grid-column: 3; grid-row: 2; }
@@ -4357,7 +4357,7 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
 #loopDeliveryRow { flex-direction: column; align-items: stretch; gap: 6px; }
 #loopDeliveryRow select { width: 100%; }
 .composer :is(#attachmentMenu > summary, #composerSettings > summary, #createPlan, #contextMeterButton, #modelMenu > summary, #geminiModelMenu > summary) { box-sizing: border-box; height: 36px; min-height: 36px; border-radius: 8px; padding: 0 8px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
-.gemini-chat-mode-switch { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--edge); border-radius: 8px; background: var(--card); min-width: 0; }
+.gemini-chat-mode-switch { display: inline-flex; flex: none; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--edge); border-radius: 8px; background: var(--card); min-width: 0; }
 .gemini-chat-mode-switch[hidden] { display: none; }
 .gemini-chat-mode-switch > button { border: 0; border-radius: 6px; padding: 4px 8px; font: inherit; font-size: calc(11px * var(--text-scale, 1)); color: var(--soft); background: transparent; cursor: pointer; white-space: nowrap; }
 .gemini-chat-mode-switch > button[aria-checked="true"] { color: var(--ink); background: var(--hover); font-weight: 600; }
@@ -4386,9 +4386,15 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
    right work dock can make this column narrow even in a wide window. */
 @container chat-session (max-width: 650px) {
   .composer { gap: 4px; }
-  .composer-primary-controls { gap: 1px; }
+  .composer-primary-controls { gap: 2px; }
   .composer #composerSettings > summary { gap: 4px; padding-inline: 6px; }
   .composer #createPlan { gap: 4px; padding-inline: 6px; }
+  .composer:has(#geminiChatModeSwitch:not([hidden])) #attachmentMenu > summary,
+  .composer:has(#geminiChatModeSwitch:not([hidden])) #composerSettings > summary,
+  .composer:has(#geminiChatModeSwitch:not([hidden])) #createPlan { width: 32px; padding: 0; }
+  .composer:has(#geminiChatModeSwitch:not([hidden])) :is(#composerModeLabel, #composerSettings > summary .picker-chevron, #createPlan > span) { display: none; }
+  .gemini-chat-mode-switch > button { padding: 4px 6px; }
+  .composer-account-choice { max-width: 96px; }
   .composer #modelMenu { max-width: 112px; }
   .composer #geminiModelMenu { max-width: 112px; }
   .composer #modelMenu > summary, .composer #geminiModelMenu > summary { gap: 3px; padding-inline: 5px; }
@@ -4404,6 +4410,8 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
   #createPlan > span,
   #contextMeterCompact { display: none; }
   .composer #contextMeterButton { width: 28px; padding: 0; }
+  .gemini-chat-mode-switch > button { padding: 3px 5px; font-size: calc(10.5px * var(--text-scale, 1)); }
+  .composer-account-choice { max-width: 76px; }
   .composer #modelMenu { width: 84px; max-width: 84px; }
   .composer #geminiModelMenu { width: 84px; max-width: 84px; }
   .composer #modelMenu > summary, .composer #geminiModelMenu > summary { gap: 2px; padding-inline: 4px; }
@@ -4441,6 +4449,9 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 :is(#defaultChatModel, #defaultChatReasoning, #workerModel, #workerReasoning, #helperModel, #helperReasoning) option {
   white-space: nowrap; overflow-wrap: normal;
 }
+#geminiComposerAccount { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#geminiComposerAccount::picker(select) { width: max-content; min-width: anchor-size(width); max-width: min(260px, calc(100vw - 24px)); }
+#geminiComposerAccount option { white-space: nowrap; overflow-wrap: normal; }
 
 .session-controls-menu { padding: 8px 0 0; margin-top: 8px; border-top: 1px solid var(--line); }
 #composerSettings > summary { gap: 6px; }
@@ -4523,13 +4534,17 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 /* Keep the closing track renderable; inert revokes input immediately. */
 #composerModelChoices[hidden] { display: grid !important; grid-template-rows: 0fr; opacity: 0; visibility: hidden; transition-delay: 0s, 0s, 240ms; }
 .model-list-clip { min-height: 0; overflow: hidden; }
-#composerModelOptions { display: grid; gap: 3px; border-top: 1px solid var(--edge); margin-top: 12px; padding-top: 8px; }
+#composerModelOptions, #geminiComposerModelOptions { display: grid; gap: 3px; border-top: 1px solid var(--edge); margin-top: 12px; padding-top: 8px; }
 @media (prefers-reduced-motion: reduce) { #composerModelChoices { transition: none; } }
-#composerModelChoices .model-choice { min-height: 40px; justify-content: space-between; padding: 10px 12px; }
-#composerModelChoices .model-choice[aria-pressed=true] { background: var(--control-selected); }
-#composerModelChoices .model-choice .ico { visibility: hidden; }
-#composerModelChoices .model-choice[aria-pressed=true] .ico { visibility: visible; }
-#composerModelStatus { font-size: calc(12px * var(--text-scale, 1)); padding: 4px 10px; line-height: 1.5; }
+:is(#composerModelChoices, #geminiComposerModelChoices) .model-choice { min-height: 40px; justify-content: space-between; padding: 10px 12px; }
+:is(#composerModelChoices, #geminiComposerModelChoices) .model-choice[aria-pressed=true] { background: var(--control-selected); }
+:is(#composerModelChoices, #geminiComposerModelChoices) .model-choice .ico { visibility: hidden; }
+:is(#composerModelChoices, #geminiComposerModelChoices) .model-choice[aria-pressed=true] .ico { visibility: visible; }
+#composerModelStatus, #geminiComposerModelStatus { font-size: calc(12px * var(--text-scale, 1)); padding: 4px 10px; line-height: 1.5; }
+#geminiModelMenu .power-header { grid-template-columns: minmax(0, 1fr) 32px; align-items: center; padding: 4px 6px 10px; }
+#geminiModelMenu .power-caption { align-items: flex-start; text-align: left; }
+#geminiModelMenu .power-caption strong { padding-top: 0; text-align: left; white-space: nowrap; overflow-wrap: normal; }
+#geminiComposerPowerModel { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: calc(12px * var(--text-scale, 1)); color: var(--soft); }
 .power-header { display: grid; grid-template-columns: 32px minmax(0, 1fr) 32px; align-items: start; gap: 4px; padding: 4px 4px 12px; }
 .model-menu .power-spark { position: relative; width: 32px; height: 32px; padding: 0; justify-content: center; overflow: visible; }
 .power-spark .ico { position: absolute; --ico: 16px; --glyph: 16px; pointer-events: none; }

@@ -99,21 +99,31 @@ const paintGeminiEnrollmentStatus = (status: GeminiEnrollmentStatus) => {
     (status.paused ? ' · Workers paused (pairings retained)' : ' · Workers active');
   $<HTMLButtonElement>('geminiEnrollToggle').textContent = status.paused ? 'Resume' : 'Pause';
 
-  const activeOptions = (includeInvalid: boolean) => {
-    const placeholder = new Option(status.slots.length ? 'Choose Gemini account' : 'No paired accounts', '');
-    return [placeholder, ...status.slots.filter(slot => includeInvalid || slot.valid).map(slot =>
-      new Option(slotDescription(slot), slot.id))];
+  const composerSlotLabel = (slot: GeminiEnrollmentStatus['slots'][number]): string => {
+    const tierTag = slot.tier === 'ultra' ? 'Ultra' : 'Pro';
+    return slot.label.toLowerCase().includes(tierTag.toLowerCase()) ? slot.label : `${slot.label} · ${tierTag}`;
+  };
+  const activeOptions = (includeInvalid: boolean, compact = false) => {
+    const placeholder = new Option(status.slots.length ? (compact ? 'Account' : 'Choose Gemini account') : 'No paired accounts', '');
+    return [placeholder, ...status.slots.filter(slot => includeInvalid || slot.valid).map(slot => {
+      const opt = new Option(compact ? composerSlotLabel(slot) : slotDescription(slot), slot.id);
+      opt.title = slotDescription(slot);
+      return opt;
+    })];
   };
   const active = $<HTMLSelectElement>('geminiAccountActive');
   const composer = $<HTMLSelectElement>('geminiComposerAccount');
-  for (const select of [active, composer]) {
-    select.replaceChildren(...activeOptions(false));
-    select.value = status.selectedSlot && status.slots.some(slot => slot.id === status.selectedSlot && slot.valid)
-      ? status.selectedSlot : '';
+  const selectedValidSlot = status.selectedSlot
+    ? status.slots.find(slot => slot.id === status.selectedSlot && slot.valid) ?? null
+    : null;
+  for (const [select, compact] of [[active, false], [composer, true]] as const) {
+    select.replaceChildren(...activeOptions(false, compact));
+    select.value = selectedValidSlot ? selectedValidSlot.id : '';
     select.disabled = available === 0;
+    select.title = selectedValidSlot ? slotDescription(selectedValidSlot) : '';
   }
   $('geminiComposerAccountWrap').hidden = status.slots.length === 0;
-  setGeminiActiveSlot(active.value || null);
+  setGeminiActiveSlot(selectedValidSlot?.id ?? null, selectedValidSlot?.tier ?? null);
   const manage = $<HTMLSelectElement>('geminiAccountManage');
   const previous = manage.value;
   manage.replaceChildren(...activeOptions(true));

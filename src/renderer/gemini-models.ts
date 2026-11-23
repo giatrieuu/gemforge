@@ -37,6 +37,7 @@ let catalog: GeminiModelCatalog = {
 };
 let successorMap: GeminiSuccessorMap = {};
 let activeSlotId: string | null = null;
+let activeSlotTier: 'pro' | 'ultra' | null = null;
 let generation = 0;
 let discovery: Promise<void> | null = null;
 let catalogSubscribed = false;
@@ -67,8 +68,14 @@ function currentSlotId(): string | null {
   return raw || null;
 }
 
-export function setGeminiActiveSlot(slotId: string | null | undefined): void {
+const displayOptions = () => ({ activeTier: activeSlotTier, slotId: currentSlotId() });
+
+export function setGeminiActiveSlot(slotId: string | null | undefined, tier?: 'pro' | 'ultra' | null): void {
   activeSlotId = slotId?.trim() || null;
+  if (tier !== undefined) activeSlotTier = tier ?? null;
+  paintGeminiPair();
+  paintComposerContext();
+  paintStatus();
 }
 
 export function getGeminiCatalogSnapshot(): GeminiModelCatalog {
@@ -90,7 +97,7 @@ export function geminiModelChoices(): GeminiChoiceItem[] {
     const valid = efforts.filter(isGeminiEffort);
     choices.push({
       id,
-      label: () => geminiModelDisplayLabel(id, catalog, successorMap),
+      label: () => geminiModelDisplayLabel(id, catalog, successorMap, displayOptions()),
       efforts: valid.length ? valid : [...GEMINI_REASONING_EFFORTS]
     });
   };
@@ -125,7 +132,7 @@ function knownGeminiModelId(value: string | undefined): string | null {
 }
 
 export function geminiModelName(model: string, reasoningEffort?: string): string {
-  const label = geminiModelDisplayLabel(model, catalog, successorMap);
+  const label = geminiModelDisplayLabel(model, catalog, successorMap, displayOptions());
   return reasoningEffort ? `${label} · ${effortLabel(reasoningEffort)}` : label;
 }
 
@@ -140,7 +147,7 @@ function syncSelect(
     return node;
   });
   if (value && !choices.some(choice => choice.id === value)) {
-    const extra = el('option', '', () => geminiModelDisplayLabel(value, catalog, successorMap)) as HTMLOptionElement;
+    const extra = el('option', '', () => geminiModelDisplayLabel(value, catalog, successorMap, displayOptions())) as HTMLOptionElement;
     extra.value = value;
     desired.push(extra);
   }
@@ -217,7 +224,7 @@ function paintComposerLabel(): void {
   const node = document.getElementById('geminiComposerModelLabel');
   if (!node) return;
   const { model, reasoningEffort } = geminiComposerSendModel();
-  const modelText = () => geminiModelDisplayLabel(model, catalog, successorMap);
+  const modelText = () => geminiModelDisplayLabel(model, catalog, successorMap, displayOptions());
   const fullText = () => `${modelText()} · ${effortLabel(reasoningEffort)}`;
   node.replaceChildren(el('strong', '', modelText), uiText(() => ` · ${effortLabel(reasoningEffort)}`));
   ui(node, 'title', fullText);
@@ -230,6 +237,8 @@ function choicesSignature(choices: readonly GeminiChoiceItem[]): string {
   return JSON.stringify([
     catalog.state,
     catalog.observedAt,
+    activeSlotId,
+    activeSlotTier,
     successorMap,
     choices.map(item => [item.id, item.label(), item.efforts]),
     modelSelect?.value ?? '',
@@ -273,7 +282,7 @@ function paintComposerChoices(): void {
   const powerTitle = document.getElementById('geminiComposerPowerTitle');
   const powerModel = document.getElementById('geminiComposerPowerModel');
   if (powerTitle) ui(powerTitle, 'textContent', () => effortLabel(effortSelect.value || 'high'));
-  if (powerModel) ui(powerModel, 'textContent', () => geminiModelDisplayLabel(modelSelect.value, catalog, successorMap));
+  if (powerModel) ui(powerModel, 'textContent', () => geminiModelDisplayLabel(modelSelect.value, catalog, successorMap, displayOptions()));
 
   effortOptions.replaceChildren();
   for (const power of supported) {

@@ -1,0 +1,1147 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { modelSelectionDiagnostic } from '../src/shared/model-selection-diagnostic.js';
+
+let domSource = '';
+beforeAll(async () => {
+  domSource = await fs.readFile(path.join(process.cwd(), 'extension', 'chatgpt-dom.js'), 'utf8');
+});
+
+class GeminiNode {
+  tagName: string;
+  id = '';
+  textContent: string;
+  innerText: string;
+  className: string;
+  disabled = false;
+  isConnected = true;
+  parentElement: GeminiNode | null = null;
+  attrs = new Map<string, string>();
+  children = new Map<string, GeminiNode[]>();
+  events: string[] = [];
+  clicked = 0;
+  onClick: (() => void) | null = null;
+
+  constructor(tagName: string, text = '', attrs: Record<string, string> = {}) {
+    this.tagName = tagName.toUpperCase();
+    this.textContent = text;
+    this.innerText = text;
+    this.className = attrs.class || '';
+    for (const [key, value] of Object.entries(attrs)) this.attrs.set(key, value);
+    this.id = attrs.id || '';
+  }
+
+  get classList(): string[] { return this.className.split(/\s+/).filter(Boolean); }
+  getAttribute(name: string): string | null { return this.attrs.get(name) ?? null; }
+  setAttribute(name: string, value: string): void { this.attrs.set(name, value); }
+  removeAttribute(name: string): void { this.attrs.delete(name); }
+  hasAttribute(name: string): boolean { return this.attrs.has(name); }
+  querySelectorAll(selector: string): GeminiNode[] { return this.children.get(selector) || []; }
+  querySelector(selector: string): GeminiNode | null { return this.querySelectorAll(selector)[0] || null; }
+  matches(selector: string): boolean {
+    if (selector.includes('[role="menu"]') && this.getAttribute('role') === 'menu') return true;
+    return selector.includes('model-response') && (this.tagName.toLowerCase() === 'model-response' || this.getAttribute('data-test-id') === 'model-response');
+  }
+  closest(selector: string): GeminiNode | null {
+    if (this.matches(selector)) return this;
+    if (selector.includes('[hidden]') && this.attrs.has('hidden')) return this;
+    if (selector.includes('[aria-hidden="true"]') && this.getAttribute('aria-hidden') === 'true') return this;
+    if (selector.includes('[inert]') && this.attrs.has('inert')) return this;
+    return this.parentElement?.closest(selector) || null;
+  }
+  getClientRects(): Array<{ width: number; height: number }> { return [{ width: 20, height: 20 }]; }
+  focus(): void {}
+  addEventListener(): void {}
+  removeEventListener(): void {}
+  dispatchEvent(event: { type?: string }): boolean { this.events.push(event.type || 'unknown'); return true; }
+  click(): void { this.clicked++; this.onClick?.(); }
+  cloneNode(): GeminiNode {
+    const copy = new GeminiNode(this.tagName, this.textContent);
+    copy.innerText = this.innerText;
+    for (const [selector, nodes] of this.children) copy.children.set(selector, nodes.map(node => node.cloneNode()));
+    return copy;
+  }
+  remove(): void { this.isConnected = false; }
+}
+
+const TURN_SELECTOR = 'user-query, [data-test-id="user-query"], model-response, [data-test-id="model-response"]';
+const COMPOSER_SELECTOR = 'rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"][role="textbox"], rich-textarea [contenteditable="true"]';
+const SEND_SELECTOR = 'button[aria-label="Gửi tin nhắn"], button[aria-label="Send message"], ' +
+  'button.send-button, button[aria-label*="Send" i], button[aria-label*="Enviar" i], .send-button-container button:not([disabled])';
+const STOP_SELECTOR = 'button.stop, button[aria-label*="Stop" i], button[aria-label*="Detener" i], .send-button.stop';
+
+type NativePickerOptions = {
+  language?: 'vi' | 'en';
+  selectedMode?: 'neon' | 'argon' | 'hydrogen' | 'carbon' | 'pro-g5-nova';
+  neonAvailable?: boolean;
+  neonDisabled?: boolean;
+  duplicatedNeon?: boolean;
+  selectedThinking?: 'low' | 'medium' | 'high';
+  hydrogenAvailable?: boolean;
+  hydrogenDisabled?: boolean;
+  carbonAvailable?: boolean;
+  carbonDisabled?: boolean;
+  duplicatedCarbon?: boolean;
+  futureModeLabel?: string;
+  futureModeDisabled?: boolean;
+  duplicatedFutureMode?: boolean;
+  highAvailable?: boolean;
+  highDisabled?: boolean;
+  rejectModeClick?: boolean;
+  modeCommitDelayMs?: number;
+  rejectThinkingClick?: boolean;
+  navigationOnModeClick?: boolean;
+  duplicatedHydrogen?: boolean;
+  unlinkedThinkingMenu?: boolean;
+  thinkingCommitDelayMs?: number;
+  composerBlackoutOnModeClickMs?: number;
+  thinkingCloseDelayMs?: number;
+  ignoreFirstModeReopenAfterThinking?: boolean;
+  responsiveModeWrapper?: boolean;
+  thinkingTriggerWithoutValue?: boolean;
+};
+
+function nativePickerFixture(options: NativePickerOptions = {}, location?: { pathname: string }, onModeClick?: () => void) {
+  const state = {
+    mode: options.selectedMode || 'argon',
+    thinking: options.selectedThinking || 'low',
+    rootOpen: false,
+    thinkingOpen: false,
+    modeClicks: 0,
+    thinkingClicks: 0,
+    modeOpens: 0,
+    thinkingOpens: 0,
+    ignoredModeReopens: 0,
+    rerenders: 0
+  };
+  const button = new GeminiNode('button', state.mode, options.responsiveModeWrapper
+    ? { 'aria-label': 'Mở công cụ chọn chế độ, hiện tại là Gemini Hydrogen' }
+    : { 'data-test-id': 'bard-mode-menu-button', 'aria-expanded': 'false' });
+  const wrapper = options.responsiveModeWrapper
+    ? new GeminiNode('gem-button', '', { 'data-test-id': 'bard-mode-menu-button' }) : button;
+  if (wrapper !== button) wrapper.children.set('button', [button]);
+  const setExpanded = (value: boolean) => {
+    if (!options.responsiveModeWrapper) button.setAttribute('aria-expanded', String(value));
+  };
+  let modes: GeminiNode[] = [];
+  let levels: GeminiNode[] = [];
+  let trigger: GeminiNode | null = null;
+  const panel = new GeminiNode('div', '', { id: 'dynamic-thinking-submenu-17' });
+  const nativeMenu = new GeminiNode('gem-menu', '', {
+    role: 'menu', id: 'ng-menu-20261116', 'data-test-id': 'gem-mode-menu', 'data-visible': 'true'
+  });
+  const detach = () => { for (const node of [...modes, ...levels, trigger]) if (node) node.isConnected = false; };
+  const create = () => {
+    detach();
+    state.rerenders++;
+    const argon = new GeminiNode('gem-menu-item', 'Code & analysis 4 Argon', {
+      role: 'menuitemradio', 'data-mode-id': 'argon', 'aria-checked': String(state.mode === 'argon'), 'aria-disabled': 'false'
+    });
+    modes = [argon];
+    if (options.neonAvailable) {
+      const neon = new GeminiNode('gem-menu-item', 'Deeper analysis 4 Neon Mới', {
+        role: 'menuitemradio', 'data-mode-id': 'e6fa609c3fa255c0',
+        'aria-checked': String(state.mode === 'neon'),
+        'aria-disabled': String(options.neonDisabled === true)
+      });
+      modes.push(neon);
+      if (options.duplicatedNeon) modes.push(new GeminiNode('gem-menu-item', 'Deeper analysis 4 Neon', {
+        role: 'menuitemradio', 'data-mode-id': 'new-opaque-neon-id', 'aria-checked': 'false'
+      }));
+    }
+    if (options.hydrogenAvailable !== false) {
+      const hydrogen = new GeminiNode('gem-menu-item', '4 Hydrogen', {
+        role: 'menuitemradio', 'data-mode-id': '56fdd199312815e2',
+        'aria-checked': String(state.mode === 'hydrogen'),
+        'aria-disabled': String(options.hydrogenDisabled === true)
+      });
+      modes.push(hydrogen);
+      if (options.duplicatedHydrogen) modes.push(new GeminiNode('gem-menu-item', '4 Hydrogen', {
+        role: 'menuitemradio', 'data-mode-id': 'different-hydrogen-id', 'aria-checked': 'false'
+      }));
+    }
+    if (options.carbonAvailable) {
+      modes.push(new GeminiNode('gem-menu-item', 'Most complex work 4 Carbon', {
+        role: 'menuitemradio', 'data-mode-id': 'opaque-ultra-mode-id',
+        'aria-checked': String(state.mode === 'carbon'),
+        'aria-disabled': String(options.carbonDisabled === true)
+      }));
+      if (options.duplicatedCarbon) modes.push(new GeminiNode('gem-menu-item', '4 Carbon', {
+        role: 'menuitemradio', 'data-mode-id': 'another-opaque-carbon-id', 'aria-checked': 'false'
+      }));
+    }
+    if (options.futureModeLabel) {
+      modes.push(new GeminiNode('gem-menu-item', options.futureModeLabel, {
+        role: 'menuitemradio', 'data-mode-id': 'rotating-opaque-future-id',
+        'aria-checked': String(state.mode === 'pro-g5-nova'),
+        'aria-disabled': String(options.futureModeDisabled === true)
+      }));
+      if (options.duplicatedFutureMode) modes.push(new GeminiNode('gem-menu-item', options.futureModeLabel, {
+        role: 'menuitemradio', 'data-mode-id': 'second-opaque-future-id',
+        'aria-checked': 'false'
+      }));
+    }
+    for (const [model, radio] of [['argon', argon], ['neon', modes.find(m => m.textContent === 'Deeper analysis 4 Neon Mới')], ['hydrogen', modes.find(m => m.textContent === '4 Hydrogen')],
+      ['carbon', modes.find(m => m.textContent === 'Most complex work 4 Carbon')],
+      ['pro-g5-nova', modes.find(m => m.textContent === options.futureModeLabel)]] as const) {
+      if (!radio) continue;
+      radio.onClick = () => {
+        state.modeClicks++;
+        onModeClick?.();
+        if (options.navigationOnModeClick && location) location.pathname = '/app/0101010101010101';
+        if (options.rejectModeClick) return;
+        const commit = () => {
+          state.mode = model;
+          state.rootOpen = false;
+          state.thinkingOpen = false;
+          setExpanded(false);
+          create();
+        };
+        if (options.modeCommitDelayMs) setTimeout(commit, options.modeCommitDelayMs);
+        else commit();
+      };
+    }
+    trigger = new GeminiNode('gem-menu-item', options.language === 'vi' ? 'Cấp độ tư duy' : 'Thinking level', {
+      ...(options.thinkingTriggerWithoutValue ? { role: 'menuitem' } : { value: 'thinking_level', role: 'menuitem' }),
+      'aria-expanded': 'false',
+      ...(options.unlinkedThinkingMenu ? {} : { 'aria-controls': 'dynamic-thinking-submenu-17' })
+    });
+    trigger.parentElement = nativeMenu;
+    nativeMenu.children.set('gem-menu-item[role="menuitem"]', [trigger]);
+    trigger.onClick = () => {
+      state.thinkingOpen = true;
+      state.thinkingOpens++;
+      trigger?.setAttribute('aria-expanded', 'true');
+      makeThinking();
+    };
+    makeThinking();
+  };
+  const makeThinking = () => {
+    for (const node of levels) node.isConnected = false;
+    const labels = options.language === 'en'
+      ? { low: 'Low Fast and efficient', medium: 'Medium Balanced depth', high: 'High Extra thorough' }
+      : { low: 'Thấp Nhanh gọn', medium: 'Trung bình Cân bằng', high: 'Cao Chuyên sâu' };
+    levels = (['low', 'medium', 'high'] as const)
+      .filter(value => value !== 'high' || options.highAvailable !== false)
+      .map(value => {
+        const radio = new GeminiNode('gem-menu-item', labels[value], {
+          role: 'menuitemradio', 'aria-checked': String(state.thinking === value),
+          'aria-disabled': String(value === 'high' && options.highDisabled === true)
+        });
+        radio.onClick = () => {
+          state.thinkingClicks++;
+          if (options.rejectThinkingClick) return;
+          const commit = () => {
+            state.thinking = value;
+            const close = () => {
+              state.rootOpen = false;
+              state.thinkingOpen = false;
+              setExpanded(false);
+              create();
+            };
+            if (options.thinkingCloseDelayMs) setTimeout(close, options.thinkingCloseDelayMs);
+            else close();
+          };
+          if (options.thinkingCommitDelayMs) setTimeout(commit, options.thinkingCommitDelayMs);
+          else commit();
+        };
+        return radio;
+      });
+    panel.children.set('gem-menu-item[role="menuitemradio"]', levels);
+    nativeMenu.children.set('gem-menu-item[role="menuitemradio"]',
+      state.thinkingOpen ? [...modes, ...levels] : modes);
+  };
+  button.onClick = () => {
+    if (options.ignoreFirstModeReopenAfterThinking && state.thinkingClicks > 0 &&
+        !state.rootOpen && state.ignoredModeReopens === 0) {
+      state.ignoredModeReopens++;
+      return;
+    }
+    state.rootOpen = !state.rootOpen;
+    state.thinkingOpen = false;
+    setExpanded(state.rootOpen);
+    if (state.rootOpen) {
+      state.modeOpens++;
+      create();
+    }
+  };
+  return {
+    state,
+    button,
+    wrapper,
+    nativeMenu,
+    rootRadios: () => state.rootOpen ? modes : [],
+    trigger: () => state.rootOpen && trigger ? [trigger] : [],
+    controlledPanel: (id: string) => id === panel.id && state.rootOpen && state.thinkingOpen ? panel : null
+  };
+}
+
+function loadGeminiDom(options: {
+  turns?: GeminiNode[];
+  composer?: GeminiNode | null;
+  sendButtons?: GeminiNode[];
+  stopButtons?: GeminiNode[];
+  thoughts?: GeminiNode[];
+  pathname?: string;
+  nativePicker?: NativePickerOptions;
+  pickerMountDelayMs?: number;
+  accountControls?: GeminiNode[];
+  accountLinks?: GeminiNode[];
+  sidebarControls?: GeminiNode[];
+  signInControls?: GeminiNode[];
+} = {}) {
+  const pageLocation = { hostname: 'gemini.google.com', pathname: options.pathname || '/app/4f8a9b2c1d3e5f60', origin: 'https://gemini.google.com', href: `https://gemini.google.com${options.pathname || '/app/4f8a9b2c1d3e5f60'}` };
+  let composerBlackoutUntil = 0;
+  const picker = options.nativePicker ? nativePickerFixture(options.nativePicker, pageLocation, () => {
+    composerBlackoutUntil = Date.now() + (options.nativePicker?.composerBlackoutOnModeClickMs || 0);
+  }) : null;
+  const pickerReadyAt = Date.now() + (options.pickerMountDelayMs || 0);
+  const fixture = {
+    turns: options.turns || [],
+    composer: options.composer || null,
+    sendButtons: options.sendButtons || [],
+    stopButtons: options.stopButtons || [],
+    thoughts: options.thoughts || [],
+    listeners: new Set<(event: { source: unknown; origin: string; data: unknown }) => void>(),
+    posted: [] as Array<{ data: Record<string, unknown>; targetOrigin: string }>,
+    picker,
+    pageLocation
+  };
+  const document = {
+    title: 'Gemini',
+    activeElement: null as GeminiNode | null,
+    querySelectorAll(selector: string): GeminiNode[] {
+      if (selector === TURN_SELECTOR) return fixture.turns;
+      if (selector === 'model-thoughts') return fixture.thoughts;
+      if (selector === SEND_SELECTOR) return fixture.sendButtons;
+      if (selector === STOP_SELECTOR) return fixture.stopButtons;
+      if (selector === '[aria-label]') return options.accountControls || [];
+      if (selector === 'side-navigation-v2 a[href], #gb a[href], .boqOnegoogleliteOgbOneGoogleBar a[href]') return options.accountLinks || [];
+      if (selector === 'button, a') return options.signInControls || [];
+      if (selector === 'button') return options.sidebarControls || [];
+      if (selector === 'button[data-test-id="side-nav-sparkle-button"]') return options.sidebarControls || [];
+      if (selector === 'gem-menu-item[role="menuitemradio"]') return picker?.rootRadios() || [];
+      if (selector === 'gem-menu-item[value="thinking_level"]')
+        return (picker?.trigger() || []).filter(node => node.getAttribute('value') === 'thinking_level');
+      if (selector === 'gem-menu[data-test-id="gem-mode-menu"][role="menu"]')
+        return picker?.state.rootOpen ? [picker.nativeMenu] : [];
+      return [];
+    },
+    querySelector(selector: string): GeminiNode | null {
+      if (selector === COMPOSER_SELECTOR) return Date.now() >= composerBlackoutUntil ? fixture.composer : null;
+      if (selector === '[data-test-id="bard-mode-menu-button"]') return Date.now() >= pickerReadyAt ? picker?.wrapper || null : null;
+      return null;
+    },
+    getElementById(id: string): GeminiNode | null { return picker?.controlledPanel(id) || null; },
+    execCommand(command: string, _showUi?: boolean, value?: string): boolean {
+      const editor = fixture.composer;
+      if (!editor) return false;
+      if (command === 'selectAll') return true;
+      if (command === 'insertText') { editor.textContent = value || ''; editor.innerText = value || ''; return true; }
+      if (command === 'delete') { editor.textContent = ''; editor.innerText = ''; return true; }
+      return false;
+    }
+  };
+  const windowObject = {
+    addEventListener(type: string, listener: (event: { source: unknown; origin: string; data: unknown }) => void) {
+      if (type === 'message') fixture.listeners.add(listener);
+    },
+    removeEventListener(type: string, listener: (event: { source: unknown; origin: string; data: unknown }) => void) {
+      if (type === 'message') fixture.listeners.delete(listener);
+    },
+    postMessage(data: Record<string, unknown>, targetOrigin: string) { fixture.posted.push({ data, targetOrigin }); }
+  };
+  const context = vm.createContext({
+    document,
+    location: pageLocation,
+    window: windowObject,
+    URL,
+    Event: class { type: string; constructor(type: string) { this.type = type; } },
+    InputEvent: class { type: string; constructor(type: string) { this.type = type; } },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval
+  });
+  vm.runInContext(domSource, context, { filename: 'chatgpt-dom.js' });
+  return { dom: (context as unknown as { CLF_DOM: any }).CLF_DOM, fixture, windowObject };
+}
+
+function userQuery(text: string): GeminiNode {
+  const node = new GeminiNode('user-query');
+  node.children.set('.query-text', [new GeminiNode('div', text)]);
+  return node;
+}
+
+function userQueryWithNativeA11yPreview(body: string, nativePreview = 'Bạn đã nói ' + body.slice(0, 90) + '…'): GeminiNode {
+  // Live Gemini 2026-11-16: .query-text first contains a provider-created
+  // screen-reader-only h5 preview, then the complete authored body. The first
+  // h5 normalized to precisely 94 extra characters in two unrelated prompts.
+  const node = userQuery(nativePreview + body);
+  const container = node.querySelector('.query-text')!;
+  const summary = new GeminiNode('h5', nativePreview, {
+    class: 'cdk-visually-hidden screen-reader-user-query-label'
+  });
+  container.children.set('h5.cdk-visually-hidden.screen-reader-user-query-label', [summary]);
+  Object.defineProperty(container, 'firstElementChild', { value: summary });
+  return node;
+}
+
+function modelResponse(text: string, attrs: Record<string, string> = {}): GeminiNode {
+  const node = new GeminiNode('model-response', '', attrs);
+  node.children.set('message-content', [new GeminiNode('div', text)]);
+  return node;
+}
+
+describe('Gemini DOM adapter', () => {
+  const pickerEditor = () => new GeminiNode('div', '', { class: 'ql-editor', contenteditable: 'true' });
+
+  it('reveals an authenticated native Google account only through the unique sidebar control', () => {
+    const account = new GeminiNode('a', '', { 'aria-label': 'Google Account: Fixture User' });
+    let expanded = false;
+    account.getClientRects = () => expanded ? [{ width: 20, height: 20 }] : [];
+    const toggle = new GeminiNode('button', '', { 'data-test-id': 'side-nav-sparkle-button', 'aria-label': 'Mở thanh bên' });
+    toggle.onClick = () => { expanded = true; };
+    const { dom } = loadGeminiDom({ accountControls: [account], sidebarControls: [toggle] });
+    expect(dom.geminiAccountStatus()).toBe('unknown');
+    expect(dom.revealGeminiAccount()).toBe(true);
+    expect(toggle.clicked).toBe(1);
+    expect(dom.geminiAccountStatus()).toBe('signed-in');
+    expect(dom.revealGeminiAccount()).toBe(false);
+    expect(toggle.clicked).toBe(1);
+  });
+
+  it('uses the visible narrow Gemini main-menu toggle when the dedicated sidebar control is hidden', () => {
+    const account = new GeminiNode('a', '', { 'aria-label': 'Tài khoản Google: Fixture User' });
+    let expanded = false;
+    account.getClientRects = () => expanded ? [{ width: 20, height: 20 }] : [];
+    const hidden = new GeminiNode('button', '', { 'data-test-id': 'side-nav-sparkle-button', 'aria-label': 'Mở thanh bên' });
+    hidden.getClientRects = () => [];
+    const mainMenu = new GeminiNode('button', '', { 'aria-label': 'Trình đơn chính' });
+    mainMenu.onClick = () => { expanded = true; };
+    const close = new GeminiNode('button', '', { 'aria-label': 'Đóng thanh bên' });
+    close.getClientRects = () => expanded ? [{ width: 20, height: 20 }] : [];
+    close.onClick = () => { expanded = false; };
+    const { dom } = loadGeminiDom({ accountControls: [account], sidebarControls: [hidden, mainMenu, close] });
+    expect(dom.geminiAccountStatus()).toBe('unknown');
+    expect(dom.revealGeminiAccount()).toBe(true);
+    expect(mainMenu.clicked).toBe(1);
+    expect(hidden.clicked).toBe(0);
+    expect(dom.geminiAccountStatus()).toBe('signed-in');
+    expect(dom.restoreGeminiAfterAccountProof()).toBe(true);
+    expect(close.clicked).toBe(1);
+    expect(dom.geminiAccountStatus()).toBe('unknown');
+    expect(dom.restoreGeminiAfterAccountProof()).toBe(false);
+  });
+
+  it('accepts only a visible exact native Google sign-out account link on this Gemini document', () => {
+    const native = new GeminiNode('a', 'My account', {
+      href: 'https://accounts.google.com/SignOutOptions?continue=https://gemini.google.com/app'
+    });
+    const { dom } = loadGeminiDom({ accountLinks: [native] });
+    expect(dom.geminiAccountStatus()).toBe('signed-in');
+
+    const hidden = new GeminiNode('a', 'My account', { href: native.getAttribute('href')! });
+    hidden.getClientRects = () => [];
+    expect(loadGeminiDom({ accountLinks: [hidden] }).dom.geminiAccountStatus()).toBe('unknown');
+
+    const external = new GeminiNode('a', 'My account', {
+      href: 'https://example.com/SignOutOptions?continue=https://gemini.google.com/app'
+    });
+    expect(loadGeminiDom({ accountLinks: [external] }).dom.geminiAccountStatus()).toBe('unknown');
+
+    const mismatchedTarget = new GeminiNode('a', 'My account', {
+      href: 'https://accounts.google.com/SignOutOptions?continue=https://mail.google.com/'
+    });
+    expect(loadGeminiDom({ accountLinks: [mismatchedTarget] }).dom.geminiAccountStatus()).toBe('unknown');
+
+    const anonymous = new GeminiNode('button', 'Đăng nhập');
+    expect(loadGeminiDom({ accountLinks: [native], signInControls: [anonymous] }).dom.geminiAccountStatus()).toBe('unknown');
+  });
+
+  it('never reveals or accepts ambiguous, anonymous or duplicate native account controls', () => {
+    const toggle = new GeminiNode('button', '', { 'data-test-id': 'side-nav-sparkle-button', 'aria-label': 'Open sidebar' });
+    const anonymous = new GeminiNode('button', 'Sign in');
+    const unknown = loadGeminiDom({ sidebarControls: [toggle], signInControls: [anonymous] }).dom;
+    expect(unknown.geminiAccountStatus()).toBe('signed-out');
+    expect(unknown.revealGeminiAccount()).toBe(false);
+    expect(toggle.clicked).toBe(0);
+    const another = new GeminiNode('button', '', { 'data-test-id': 'side-nav-sparkle-button', 'aria-label': 'Open sidebar' });
+    const ambiguous = loadGeminiDom({ sidebarControls: [toggle, another] }).dom;
+    expect(ambiguous.geminiAccountStatus()).toBe('unknown');
+    expect(ambiguous.revealGeminiAccount()).toBe(false);
+    expect(toggle.clicked + another.clicked).toBe(0);
+  });
+
+  it('selects Argon with Vietnamese Thinking Cao and verifies both on newly rendered menus', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker: { language: 'vi' } });
+    expect(await dom.selectModelSettings('argon', 'high')).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({ mode: 'argon', thinking: 'high', modeClicks: 0, thinkingClicks: 1 });
+    expect(fixture.picker!.state.rerenders).toBeGreaterThan(1);
+  });
+
+  it('waits for the native picker to hydrate after the composer without choosing a default', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), pickerMountDelayMs: 120,
+      nativePicker: { language: 'vi', selectedThinking: 'low', unlinkedThinkingMenu: true } });
+    expect(await dom.selectModelSettings('argon', 'high')).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({ mode: 'argon', thinking: 'high', thinkingClicks: 1 });
+  });
+
+  it('waits beyond six seconds for a late native Argon picker without weakening High verification', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), pickerMountDelayMs: 6600,
+      nativePicker: { language: 'vi', selectedThinking: 'low', unlinkedThinkingMenu: true } });
+    expect(await dom.selectModelSettings('argon', 'high', () => true, undefined,
+      { hydrationTimeoutMs: 9500 })).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({ mode: 'argon', thinking: 'high', modeClicks: 0, thinkingClicks: 1 });
+  }, 12500);
+
+  it('fails closed when the leased picker hydration budget expires before the native button mounts', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), pickerMountDelayMs: 1500,
+      nativePicker: { language: 'vi', selectedThinking: 'low' } });
+    expect(await dom.selectModelSettings('argon', 'high', () => true, undefined,
+      { hydrationTimeoutMs: 150 })).toBe(false);
+    expect(dom.modelSelectionFailure()).toBe('picker_or_composer_unavailable');
+    expect(fixture.picker?.state).toMatchObject({ modeClicks: 0, thinkingClicks: 0 });
+  });
+
+  it('refuses route changes while waiting for Gemini picker hydration', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), pickerMountDelayMs: 500,
+      nativePicker: { language: 'vi' } });
+    setTimeout(() => { fixture.pageLocation.pathname = '/app/aabbccddeeff0011'; }, 60);
+    expect(await dom.selectModelSettings('argon', 'high')).toBe(false);
+    expect(fixture.picker?.state).toMatchObject({ thinking: 'low', thinkingClicks: 0 });
+  });
+
+  it('selects native Cao when expanded Thinking submenu has no aria-controls (live Gemini layout)', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(),
+      nativePicker: { language: 'vi', unlinkedThinkingMenu: true } });
+    expect(await dom.selectModelSettings('argon', 'high')).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({
+      mode: 'argon', thinking: 'high', modeClicks: 0, thinkingClicks: 1
+    });
+  });
+
+  it('uses the real provider button and mounted mode menu in a narrow mobile Gemini window', async () => {
+    // Live Profile 7 / 802px normal window: data-test-id is on a <gem-button>
+    // custom-element wrapper, but neither wrapper nor its inner native <button>
+    // has aria-expanded. Only the uniquely visible gem-mode-menu proves open.
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker: {
+      language: 'vi', responsiveModeWrapper: true, thinkingTriggerWithoutValue: true,
+      unlinkedThinkingMenu: true, neonAvailable: true,
+      selectedMode: 'hydrogen', selectedThinking: 'low'
+    } });
+    const result = await dom.selectModelSettings('neon', 'high');
+    expect(result, dom.modelSelectionFailure()).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({
+      mode: 'neon', thinking: 'high', modeClicks: 1, thinkingClicks: 1
+    });
+  });
+
+  it('locates the unique native Thinking menuitem after Gemini removes its legacy value attribute', async () => {
+    // Live Profile 7 maximized window: the native button has aria-expanded,
+    // but Thinking is a role=menuitem labelled Cấp độ tư duy without value.
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker: {
+      language: 'vi', thinkingTriggerWithoutValue: true,
+      neonAvailable: true, selectedMode: 'hydrogen', selectedThinking: 'low'
+    } });
+    const result = await dom.selectModelSettings('neon', 'high');
+    expect(result, dom.modelSelectionFailure()).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({
+      mode: 'neon', thinking: 'high', modeClicks: 1, thinkingClicks: 1
+    });
+  });
+
+  it('waits for a delayed native checked state rather than falsely rejecting a settled High click', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(),
+      nativePicker: { language: 'vi', unlinkedThinkingMenu: true, thinkingCommitDelayMs: 75 } });
+    expect(await dom.selectModelSettings('argon', 'high')).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({ mode: 'argon', thinking: 'high', thinkingClicks: 1 });
+  });
+
+  it('waits for a native Thinking menu to close before verifying High in a newly opened submenu', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker: {
+      language: 'vi', unlinkedThinkingMenu: true, selectedThinking: 'low',
+      thinkingCloseDelayMs: 180
+    } });
+    const result = await dom.selectModelSettings('argon', 'high');
+    expect(result, dom.modelSelectionFailure()).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({
+      mode: 'argon', thinking: 'high', thinkingClicks: 1, modeOpens: 2, thinkingOpens: 2
+    });
+  });
+
+  it('retries only a still-collapsed native picker after Angular ignores its first post-High reopen click', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker: {
+      language: 'vi', selectedThinking: 'low', unlinkedThinkingMenu: true,
+      ignoreFirstModeReopenAfterThinking: true
+    } });
+    const result = await dom.selectModelSettings('argon', 'high');
+    expect(result, dom.modelSelectionFailure()).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({
+      mode: 'argon', thinking: 'high', thinkingClicks: 1,
+      ignoredModeReopens: 1, modeOpens: 2, thinkingOpens: 2
+    });
+  });
+
+  it('publishes bounded native picker phase diagnostics without draft or account content', async () => {
+    const { dom } = loadGeminiDom({ composer: pickerEditor(), nativePicker: {
+      language: 'vi', selectedThinking: 'low', unlinkedThinkingMenu: true
+    } });
+    const phases: Array<Record<string, unknown>> = [];
+    const bridgeTraces: unknown[] = [];
+    expect(await dom.selectModelSettings('argon', 'high', () => true,
+      (data: Record<string, unknown>, trace: unknown) => {
+        phases.push(data);
+        bridgeTraces.push(trace);
+      })).toBe(true);
+    expect(phases.map(item => item.phase)).toContain('thinking-reopening');
+    expect(phases.at(-1)).toMatchObject({
+      provider: 'gemini', phase: 'verified', model: 'argon', effort: 'high',
+      sameRoute: true, ownerCurrent: true, modeChecked: 'true', thinkingChecked: 'true'
+    });
+    expect(JSON.stringify(phases)).not.toMatch(/prompt|email|account|cookie|token|authorization/i);
+    expect(bridgeTraces.length).toBe(phases.length);
+    for (const trace of bridgeTraces) {
+      expect(modelSelectionDiagnostic.safeParse(trace).success).toBe(true);
+    }
+    expect(modelSelectionDiagnostic.parse(bridgeTraces.at(-1))).toMatchObject({
+      phase: 'close', outcome: 'confirmed', requested: { model: 'argon', effort: 'high' },
+      resolved: { model: 'argon', effort: 'high' }
+    });
+  });
+
+  it('publishes a schema-valid failed Gemini Thinking trace without treating a rejected High click as verified', async () => {
+    const { dom } = loadGeminiDom({ composer: pickerEditor(), nativePicker: {
+      language: 'vi', selectedThinking: 'low', rejectThinkingClick: true,
+      unlinkedThinkingMenu: true
+    } });
+    const traces: unknown[] = [];
+    const result = await dom.selectModelSettings('argon', 'high', () => true,
+      (_native: unknown, bridge: unknown) => traces.push(bridge));
+    expect(result).toBe(false);
+    expect(dom.modelSelectionFailure()).not.toBe('');
+    expect(traces.length).toBeGreaterThan(0);
+    for (const trace of traces) {
+      expect(modelSelectionDiagnostic.safeParse(trace).success).toBe(true);
+    }
+    const terminal = modelSelectionDiagnostic.parse(traces.at(-1));
+    expect(terminal.outcome).toBe('failed');
+    expect(terminal.failure).toBe('unknown');
+    expect(terminal.resolved).toBeNull();
+    expect(terminal.after).toBeNull();
+  });
+
+  it('waits for delayed native Argon mode selection instead of failing before Angular commits', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker: {
+      language: 'vi', selectedMode: 'hydrogen', selectedThinking: 'low', modeCommitDelayMs: 100
+    } });
+    const result = await dom.selectModelSettings('argon', 'high');
+    expect(result, dom.modelSelectionFailure()).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({ mode: 'argon', thinking: 'high', modeClicks: 1, thinkingClicks: 1 });
+  });
+
+  it('tolerates a transient Angular editor remount during native mode reopen without losing the model/Thinking proof', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker: {
+      language: 'vi', selectedMode: 'hydrogen', selectedThinking: 'low',
+      composerBlackoutOnModeClickMs: 175
+    } });
+    const result = await dom.selectModelSettings('argon', 'high');
+    expect(result, dom.modelSelectionFailure()).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({ mode: 'argon', thinking: 'high', modeClicks: 1, thinkingClicks: 1 });
+  });
+
+  it('fails closed on unlinked native Thinking menu without a unique Cao option', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(),
+      nativePicker: { language: 'vi', unlinkedThinkingMenu: true, highAvailable: false } });
+    expect(await dom.selectModelSettings('argon', 'high')).toBe(false);
+    expect(fixture.picker?.state.thinkingClicks).toBe(0);
+  });
+
+  it('selects Hydrogen using native text despite an opaque changing data-mode-id', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker: { language: 'vi' } });
+    expect(await dom.selectModelSettings('hydrogen', 'high')).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({ mode: 'hydrogen', thinking: 'high', modeClicks: 1, thinkingClicks: 1 });
+  });
+
+  it('selects the distinct native 4 Neon radio and verifies Vietnamese Thinking Cao', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker: {
+      language: 'vi', neonAvailable: true, selectedMode: 'hydrogen', selectedThinking: 'low'
+    } });
+    expect(await dom.selectModelSettings('neon', 'high')).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({ mode: 'neon', thinking: 'high', modeClicks: 1, thinkingClicks: 1 });
+  });
+
+  it('never interprets Hydrogen, missing or duplicate Neon as a confirmed Neon worker', async () => {
+    for (const nativePicker of [
+      { neonAvailable: false, selectedMode: 'hydrogen' as const },
+      { neonAvailable: true, neonDisabled: true, selectedMode: 'hydrogen' as const },
+      { neonAvailable: true, duplicatedNeon: true, selectedMode: 'hydrogen' as const }
+    ]) {
+      const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker });
+      expect(await dom.selectModelSettings('neon', 'high')).toBe(false);
+      expect(fixture.picker?.state.thinkingClicks).toBe(0);
+    }
+  });
+
+  it('selects Ultra Carbon using native labeled radio and exact High, not Argon fallback', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(),
+      nativePicker: { selectedMode: 'argon', carbonAvailable: true, selectedThinking: 'low' } });
+    expect(await dom.selectModelSettings('carbon', 'high')).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({ mode: 'carbon', thinking: 'high', modeClicks: 1, thinkingClicks: 1 });
+  });
+
+  it('refuses Carbon on non-Ultra picker, disabled option and ambiguous duplicate Carbon', async () => {
+    for (const nativePicker of [
+      { carbonAvailable: false },
+      { carbonAvailable: true, carbonDisabled: true },
+      { carbonAvailable: true, duplicatedCarbon: true }
+    ]) {
+      const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker });
+      expect(await dom.selectModelSettings('carbon', 'high')).toBe(false);
+      expect(fixture.picker?.state.thinkingClicks).toBe(0);
+      expect(fixture.picker?.state.mode).toBe('argon');
+    }
+  });
+
+  it('recognizes an already-selected English High setting without changing it', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker: {
+      language: 'en', selectedMode: 'argon', selectedThinking: 'high'
+    } });
+    expect(await dom.selectModelSettings('argon', 'high')).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({ modeClicks: 0, thinkingClicks: 0 });
+  });
+
+  it('refuses a native Hydrogen mode that is disabled, unavailable or ambiguous', async () => {
+    for (const nativePicker of [
+      { hydrogenDisabled: true }, { hydrogenAvailable: false }, { duplicatedHydrogen: true }
+    ]) {
+      const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker });
+      expect(await dom.selectModelSettings('hydrogen', 'high')).toBe(false);
+      expect(fixture.picker?.state.thinking).toBe('low');
+      expect(fixture.picker?.state.thinkingClicks).toBe(0);
+    }
+  });
+
+  it('never claims High when native Cao is unavailable, disabled or a click does not persist', async () => {
+    for (const nativePicker of [
+      { highAvailable: false }, { highDisabled: true }, { rejectThinkingClick: true }
+    ]) {
+      const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker });
+      expect(await dom.selectModelSettings('argon', 'high')).toBe(false);
+      expect(fixture.picker?.state.thinking).toBe('low');
+    }
+  });
+
+  it('refuses optimistic model clicks and a route change during native selection', async () => {
+    for (const nativePicker of [
+      { rejectModeClick: true }, { navigationOnModeClick: true }
+    ]) {
+      const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker });
+      expect(await dom.selectModelSettings('hydrogen', 'high')).toBe(false);
+      expect(fixture.picker?.state.thinkingClicks).toBe(0);
+    }
+  });
+
+  it('refuses missing native model, missing thinking or unsupported effort before any click', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker: {} });
+    for (const [model, effort] of [['argon', null], [null, 'high'], ['auto', 'high'], ['argon', 'xhigh']]) {
+      expect(await dom.selectModelSettings(model, effort)).toBe(false);
+    }
+    expect(fixture.picker?.state).toMatchObject({ modeClicks: 0, thinkingClicks: 0 });
+  });
+
+  it('discovers native model changes passively without changing the picker or sending a prompt', () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker: {
+      neonAvailable: true, futureModeLabel: 'Deeper analysis 5 Nova New',
+      selectedMode: 'hydrogen'
+    } });
+    expect(dom.geminiModelInventory()).toMatchObject({ state: 'closed', modes: [] });
+    fixture.picker?.button.click();
+    const beforeClicks = fixture.picker?.state.modeClicks;
+    const inventory = dom.geminiModelInventory();
+    expect(inventory.state).toBe('open');
+    expect(inventory.modes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ candidateId: 'g4-neon', enabled: true }),
+      expect.objectContaining({ candidateId: 'g4-hydrogen', selected: true }),
+      expect.objectContaining({ candidateId: 'g5-nova', enabled: true })
+    ]));
+    expect(inventory.modes).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ candidateId: 'pro-g5-nova' })
+    ]));
+    expect(fixture.picker?.state.modeClicks).toBe(beforeClicks);
+    expect(fixture.picker?.state.thinkingClicks).toBe(0);
+    expect(JSON.stringify(inventory)).not.toMatch(/account|cookie|email|token|authorization|data-mode-id/i);
+  });
+
+  it('selects exact future generation-pinned identity only after upstream registry approval', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(), nativePicker: {
+      futureModeLabel: 'Deeper analysis 5 Nova New', selectedMode: 'hydrogen', selectedThinking: 'low'
+    } });
+    // The DOM adapter is version-generic; MAIN still rejects pro-g5-nova
+    // until a human-approved registry addition. No Auto or model fallback.
+    expect(await dom.selectModelSettings('pro-g5-nova', 'high')).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({ mode: 'pro-g5-nova', thinking: 'high',
+      modeClicks: 1, thinkingClicks: 1 });
+  });
+
+  it('fails before Send when old Neon disappears or the new generation is ambiguous', async () => {
+    const changed = loadGeminiDom({ composer: pickerEditor(), nativePicker: {
+      neonAvailable: false, futureModeLabel: '5 Neon', selectedMode: 'hydrogen'
+    } });
+    const traces: unknown[] = [];
+    expect(await changed.dom.selectModelSettings('neon', 'high', () => true,
+      (_native: unknown, bridge: unknown) => traces.push(bridge))).toBe(false);
+    expect(changed.fixture.picker?.state).toMatchObject({ modeClicks: 0, thinkingClicks: 0 });
+    const failure = modelSelectionDiagnostic.parse(traces.at(-1));
+    expect(failure.outcome).toBe('failed');
+    expect(failure.geminiModes).toContainEqual({
+      candidateId: 'g5-neon', enabled: true, selected: false
+    });
+    expect(failure.resolved).toBeNull();
+    const duplicate = loadGeminiDom({ composer: pickerEditor(), nativePicker: {
+      futureModeLabel: '5 Nova', duplicatedFutureMode: true, selectedMode: 'hydrogen'
+    } });
+    expect(await duplicate.dom.selectModelSettings('pro-g5-nova', 'high')).toBe(false);
+    expect(duplicate.fixture.picker?.state).toMatchObject({ modeClicks: 0, thinkingClicks: 0 });
+  });
+
+  it('recognizes only the Gemini /app root as a fresh chat route', () => {
+    const fresh = loadGeminiDom({ pathname: '/app' }).dom;
+    const active = loadGeminiDom({ pathname: '/app/4f8a9b2c1d3e5f60' }).dom;
+    const invalid = loadGeminiDom({ pathname: '/app/not-a-conversation' }).dom;
+
+    expect(fresh.isNewChatPage()).toBe(true);
+    expect(fresh.conversationId()).toBeNull();
+    expect(active.isNewChatPage()).toBe(false);
+    expect(active.conversationId()).toBe('4f8a9b2c1d3e5f60');
+    expect(invalid.isNewChatPage()).toBe(false);
+    expect(invalid.conversationId()).toBeNull();
+  });
+
+  it('extracts ordered turns and text with stable message ids across scans', () => {
+    const question = userQuery('Summarize this page');
+    const answer = modelResponse('Here is the summary.');
+    const { dom } = loadGeminiDom({ turns: [question, answer] });
+
+    const firstTurns = dom.turns();
+    const messages = dom.messages();
+    expect(firstTurns.map((turn: any) => turn.role)).toEqual(['user', 'assistant']);
+    expect(messages.map((message: any) => [message.role, message.text])).toEqual([
+      ['user', 'Summarize this page'], ['assistant', 'Here is the summary.']
+    ]);
+    expect(messages[0].id).toBe(dom.messages()[0].id);
+    expect(firstTurns[0].id).toBe(question.getAttribute('data-turn-key'));
+  });
+
+  it('reports exact completed Gemini native response errors as diagnostics without granting a receipt', () => {
+    const original = "I encountered an error doing what you asked. Could you try again?";
+    const alternative = "I'm having a hard time fulfilling your request. Can I help you with something else instead?";
+    const first = modelResponse(original);
+    const { dom, fixture } = loadGeminiDom({ pathname: '/app/4f8a9b2c1d3e5f60', turns: [
+      userQuery('A harmless staging request'), first
+    ] });
+    expect(dom.nativeResponseFailure()).toMatchObject({
+      code: 'gemini_native_request_error', conversationId: '4f8a9b2c1d3e5f60'
+    });
+    expect(dom.nativeResponseFailure()).not.toHaveProperty('text');
+    fixture.turns.push(modelResponse(alternative));
+    expect(dom.nativeResponseFailure()).toMatchObject({
+      code: 'gemini_native_request_unfulfilled', conversationId: '4f8a9b2c1d3e5f60'
+    });
+    // A partial quotation is ordinary model prose, not provider failure proof.
+    fixture.turns.push(modelResponse('The user wrote: ' + original));
+    expect(dom.nativeResponseFailure()).toBeNull();
+  });
+
+  it('extracts Angular code-block content when the cos-mcp language is only in its header', () => {
+    const response = modelResponse('');
+    const block = new GeminiNode('code-block');
+    const header = new GeminiNode('span', 'cos-mcp');
+    const code = new GeminiNode('code', '{"surface":"core","name":"read_file","arguments":{}}');
+    header.parentElement = block;
+    code.parentElement = block;
+    block.children.set('.code-block-decoration span, [data-test-id="code-block-language"]', [header]);
+    block.children.set('pre > code, pre code', [code]);
+    response.children.set('code-block', [block]);
+    const { dom } = loadGeminiDom({ turns: [response] });
+
+    expect(dom.mcpCodeBlocks(response)).toEqual([{
+      index: 0, text: '{"surface":"core","name":"read_file","arguments":{}}', marked: true
+    }]);
+  });
+
+  it('inserts and clears exact text in the Quill editor and exposes a draft lease', async () => {
+    const editor = new GeminiNode('div', '', { class: 'ql-editor', contenteditable: 'true' });
+    const { dom } = loadGeminiDom({ composer: editor });
+
+    expect(dom.insertPrompt('First line\nSecond line', true)).toBe(true);
+    expect(dom.composerAuthoredText()).toBe('First line\nSecond line');
+    const draft = dom.captureComposerDraft('First line\nSecond line');
+    expect(draft.current()).toBe(true);
+    expect(dom.clearPromptExact('different text')).toBe(false);
+    expect(await draft.clear()).toBe(true);
+    expect(dom.composerAuthoredText()).toBe('');
+    expect(editor.events).toContain('input');
+    expect(() => draft.dispose()).not.toThrow();
+  });
+
+  it('detects active generation, separates stop from send, and accepts a rendered user message after Send', async () => {
+    const editor = new GeminiNode('div', 'Question', { class: 'ql-editor', contenteditable: 'true' });
+    const send = new GeminiNode('button', '', { class: 'send-button' });
+    const { dom, fixture } = loadGeminiDom({ composer: editor, sendButtons: [send] });
+    expect(dom.generating()).toBe(false);
+    expect(dom.sendButton()).toBe(send);
+
+    const stop = new GeminiNode('button', '', { class: 'stop', 'aria-label': 'Stop generating' });
+    fixture.stopButtons.push(stop);
+    expect(dom.generating()).toBe(true);
+    expect(dom.sendButton()).toBe(send);
+    stop.onClick = () => { fixture.stopButtons.splice(0); };
+    expect(dom.stopGeneration()).toBe(true);
+    expect(dom.generating()).toBe(false);
+
+    send.onClick = () => {
+      fixture.turns.push(userQuery('Question'));
+      editor.textContent = '';
+      editor.innerText = '';
+    };
+    expect(await dom.send({ acceptanceTimeoutMs: 200 })).toBe(true);
+  });
+
+  it('accepts exactly the native Gemini user body, not its duplicate screen-reader preview', async () => {
+    const prompt = 'The exact original staging worker message with an unmodified task';
+    const editor = new GeminiNode('div', prompt, { class: 'ql-editor', contenteditable: 'true' });
+    const send = new GeminiNode('button', '', { 'aria-label': 'Gửi tin nhắn' });
+    const { dom, fixture } = loadGeminiDom({ pathname: '/app', composer: editor, sendButtons: [send] });
+    const native = userQueryWithNativeA11yPreview(prompt, 'Bạn đã nói ' + 'Native preview '.repeat(6) + '…');
+    send.onClick = () => { fixture.turns.push(native); editor.innerText = ''; editor.textContent = ''; };
+    expect(await dom.send({ acceptanceTimeoutMs: 200 })).toBe(true);
+    expect(send.clicked).toBe(1);
+    expect(dom.messages().find((message: { role: string }) => message.role === 'user')?.text).toBe(prompt);
+  });
+
+  it('never strips ordinary authored headings or accepts an altered native body', async () => {
+    const prompt = 'The exact staging worker message';
+    const editor = new GeminiNode('div', prompt, { class: 'ql-editor', contenteditable: 'true' });
+    const send = new GeminiNode('button', '', { 'aria-label': 'Gửi tin nhắn' });
+    const { dom, fixture } = loadGeminiDom({ pathname: '/app', composer: editor, sendButtons: [send] });
+    const preview = userQueryWithNativeA11yPreview(prompt + ' UNAUTHORIZED EDIT');
+    send.onClick = () => fixture.turns.push(preview);
+    expect(await dom.send({ acceptanceTimeoutMs: 40 })).toBe(false);
+    expect(send.clicked).toBe(1);
+    const authoredHeading = userQuery('## User heading followed by authored text');
+    fixture.turns.push(authoredHeading);
+    expect(dom.messages().at(-1)?.text).toBe('## User heading followed by authored text');
+    expect(dom.messages()[0].text).toBe(prompt + ' UNAUTHORIZED EDIT');
+  });
+
+  it('does not treat a cleared composer as proof that Gemini accepted a send', async () => {
+    const editor = new GeminiNode('div', 'Question', { class: 'ql-editor', contenteditable: 'true' });
+    const send = new GeminiNode('button', '', { class: 'send-button' });
+    send.onClick = () => { editor.textContent = ''; editor.innerText = ''; };
+    const { dom } = loadGeminiDom({ composer: editor, sendButtons: [send] });
+
+    expect(await dom.send({ acceptanceTimeoutMs: 25 })).toBe(false);
+  });
+
+  it('distinguishes exact native user-row acceptance from an unresolved /app conversation route', async () => {
+    const editor = new GeminiNode('div', 'Read the staging fixture', { class: 'ql-editor', contenteditable: 'true' });
+    const send = new GeminiNode('button', '', { 'aria-label': 'Gửi tin nhắn' });
+    const { dom, fixture } = loadGeminiDom({ pathname: '/app', composer: editor, sendButtons: [send] });
+    send.onClick = () => {
+      fixture.turns.push(userQuery('Read the staging fixture'));
+      editor.textContent = '';
+      editor.innerText = '';
+    };
+    const probes: any[] = [];
+    expect(await dom.send({ acceptanceTimeoutMs: 50, onReceiptProbe: (probe: any) => probes.push(probe) })).toBe(true);
+    expect(dom.conversationId()).toBeNull();
+    expect(send.clicked).toBe(1);
+    expect(probes).toEqual([{ state: 'native-user-matched', newUser: true,
+      exactVisible: true, contentMatched: true, receiptRejected: false,
+      expectedLength: 'Readthestagingfixture'.length, observedLength: 'Readthestagingfixture'.length,
+      commonPrefix: 'Readthestagingfixture'.length, commonSuffix: 0,
+      conversationBound: false }]);
+  });
+
+  it('never accepts a vanished native user row or an unrelated user query after the click', async () => {
+    const editor = new GeminiNode('div', 'Exact worker prompt', { class: 'ql-editor', contenteditable: 'true' });
+    const send = new GeminiNode('button', '', { 'aria-label': 'Gửi tin nhắn' });
+    const { dom, fixture } = loadGeminiDom({ pathname: '/app', composer: editor, sendButtons: [send] });
+    send.onClick = () => {
+      fixture.turns.push(userQuery('Different worker prompt'));
+      editor.textContent = '';
+      editor.innerText = '';
+      setTimeout(() => { fixture.turns.splice(0); }, 5);
+    };
+    const reasons: string[] = [];
+    expect(await dom.send({ acceptanceTimeoutMs: 30, explain: (reason: string) => reasons.push(reason) })).toBe(false);
+    expect(reasons).toContain('not-accepted');
+    expect(send.clicked).toBe(1);
+    expect(dom.conversationId()).toBeNull();
+  });
+
+  it('reports native text mismatch without logging the prompt or accepting the wrong user', async () => {
+    const prompt = 'The private read-only worker brief with unique context';
+    const editor = new GeminiNode('div', prompt, { class: 'ql-editor', contenteditable: 'true' });
+    const button = new GeminiNode('button', '', { 'aria-label': 'Gửi tin nhắn' });
+    const { dom, fixture } = loadGeminiDom({ pathname: '/app', composer: editor, sendButtons: [button] });
+    button.onClick = () => fixture.turns.push(userQuery('Different native response'));
+    const probes: any[] = [];
+    const reasons: string[] = [];
+    expect(await dom.send({ acceptanceTimeoutMs: 30, onReceiptProbe: (probe: any) => probes.push(probe),
+      explain: (reason: string) => reasons.push(reason) })).toBe(false);
+    expect(button.clicked).toBe(1);
+    expect(reasons).toContain('not-accepted');
+    expect(probes).toEqual([expect.objectContaining({ state: 'native-text-mismatch', newUser: true,
+      exactVisible: false, contentMatched: false, receiptRejected: false, conversationBound: false,
+      expectedLength: prompt.replace(/\s+/g, '').length,
+      observedLength: 'Different native response'.replace(/\s+/g, '').length })]);
+    expect(JSON.stringify(probes)).not.toContain('private');
+    expect(JSON.stringify(probes)).not.toContain('Different native response');
+  });
+
+  it('reports bounded native prompt divergence positions without disclosing or accepting the changed text', async () => {
+    const prompt = 'Read this confidential worker task exactly';
+    const rendered = 'Read this confidential worker task EXTRA exactly';
+    const editor = new GeminiNode('div', prompt, { class: 'ql-editor', contenteditable: 'true' });
+    const button = new GeminiNode('button', '', { 'aria-label': 'Gửi tin nhắn' });
+    const { dom, fixture } = loadGeminiDom({ pathname: '/app', composer: editor, sendButtons: [button] });
+    button.onClick = () => fixture.turns.push(userQuery(rendered));
+    const probes: any[] = [];
+    expect(await dom.send({ acceptanceTimeoutMs: 30,
+      onReceiptProbe: (probe: any) => probes.push(probe) })).toBe(false);
+    const original = prompt.replace(/\s+/g, '');
+    const visible = rendered.replace(/\s+/g, '');
+    expect(probes).toHaveLength(1);
+    expect(probes[0]).toMatchObject({
+      state: 'native-text-mismatch', exactVisible: false,
+      expectedLength: original.length, observedLength: visible.length,
+      commonPrefix: 'Readthisconfidentialworkertask'.length,
+      commonSuffix: 'exactly'.length
+    });
+    expect(JSON.stringify(probes)).not.toContain('confidential');
+    expect(JSON.stringify(probes)).not.toContain('EXTRA');
+  });
+
+  it('distinguishes native innerText/textContent divergence without accepting either as Send authority', async () => {
+    const prompt = 'A confidential staged worker prompt';
+    const editor = new GeminiNode('div', prompt, { class: 'ql-editor', contenteditable: 'true' });
+    const button = new GeminiNode('button', '', { 'aria-label': 'Gửi tin nhắn' });
+    const { dom, fixture } = loadGeminiDom({ pathname: '/app', composer: editor, sendButtons: [button] });
+    button.onClick = () => {
+      const row = userQuery(`${prompt} EXTRA`);
+      const value = row.querySelector('.query-text');
+      if (value) value.textContent = `${prompt} ADDITIONAL`;
+      fixture.turns.push(row);
+    };
+    const probes: any[] = [];
+    expect(await dom.send({ acceptanceTimeoutMs: 30, onReceiptProbe: (probe: any) => probes.push(probe) })).toBe(false);
+    expect(button.clicked).toBe(1);
+    expect(probes[0].state).toBe('native-text-mismatch');
+    expect(probes[0].nativeTextShape).toEqual({
+      innerLength: `${prompt} EXTRA`.replace(/\s+/g, '').length,
+      textLength: `${prompt} ADDITIONAL`.replace(/\s+/g, '').length,
+      sourcePrefix: prompt.replace(/\s+/g, '').length,
+      sourceSuffix: 0,
+      sourceDifferent: true
+    });
+    expect(JSON.stringify(probes)).not.toContain('confidential');
+    expect(JSON.stringify(probes)).not.toContain('ADDITIONAL');
+  });
+
+  it('diagnoses exact visible text rejected by the owner source check, but never grants acceptance', async () => {
+    const editor = new GeminiNode('div', 'Worker-owned prompt', { class: 'ql-editor', contenteditable: 'true' });
+    const button = new GeminiNode('button', '', { 'aria-label': 'Gửi tin nhắn' });
+    const { dom, fixture } = loadGeminiDom({ pathname: '/app', composer: editor, sendButtons: [button] });
+    button.onClick = () => fixture.turns.push(userQuery('Worker-owned prompt'));
+    const probes: any[] = [];
+    const earlyProbes: any[] = [];
+    expect(await dom.send({ acceptanceTimeoutMs: 30, matchesUser: () => false,
+      onReceiptProbe: (probe: any) => probes.push(probe),
+      onEarlyReceiptProbe: (probe: any) => earlyProbes.push(probe) })).toBe(false);
+    expect(button.clicked).toBe(1);
+    expect(probes).toEqual([expect.objectContaining({ state: 'visible-exact-source-rejected',
+      exactVisible: true, contentMatched: false, conversationBound: false })]);
+    expect(earlyProbes.map(probe => probe.state)).toEqual(['native-user-observed', 'native-user-mismatch']);
+    expect(JSON.stringify(earlyProbes)).not.toContain('Worker-owned prompt');
+  });
+
+  it('does not synthesize a user-row receipt when native Send clears the editor but mounts no message', async () => {
+    const editor = new GeminiNode('div', 'Read-only prompt', { class: 'ql-editor', contenteditable: 'true' });
+    const button = new GeminiNode('button', '', { 'aria-label': 'Gửi tin nhắn' });
+    button.onClick = () => { editor.textContent = ''; editor.innerText = ''; };
+    const { dom } = loadGeminiDom({ pathname: '/app', composer: editor, sendButtons: [button] });
+    const probes: any[] = [];
+    expect(await dom.send({ acceptanceTimeoutMs: 30, onReceiptProbe: (probe: any) => probes.push(probe) })).toBe(false);
+    expect(button.clicked).toBe(1);
+    expect(probes).toEqual([expect.objectContaining({ state: 'no-fresh-user-row',
+      newUser: false, expectedLength: 'Read-onlyprompt'.length, observedLength: 0 })]);
+  });
+
+  it('waits for Angular to expose the native Gemini Send button for the same draft', async () => {
+    const editor = new GeminiNode('div', 'Read the staging README', { class: 'ql-editor', contenteditable: 'true' });
+    const { dom, fixture } = loadGeminiDom({ composer: editor, sendButtons: [] });
+    const send = new GeminiNode('button', '', { class: 'send-button' });
+    send.onClick = () => {
+      fixture.turns.push(userQuery('Read the staging README'));
+      editor.textContent = '';
+      editor.innerText = '';
+    };
+    setTimeout(() => fixture.sendButtons.push(send), 80);
+    expect(await dom.send({ acceptanceTimeoutMs: 500 })).toBe(true);
+    expect(send.clicked).toBe(1);
+  });
+
+  it('accepts the native Vietnamese Send control but refuses a disabled control', async () => {
+    const editor = new GeminiNode('div', 'Read the file', { class: 'ql-editor', contenteditable: 'true' });
+    const button = new GeminiNode('button', '', { 'aria-label': 'Gửi tin nhắn' });
+    const { dom, fixture } = loadGeminiDom({ composer: editor, sendButtons: [button] });
+    button.disabled = true;
+    const reasons: string[] = [];
+    expect(await dom.send({ acceptanceTimeoutMs: 50, explain: (reason: string) => reasons.push(reason) })).toBe(false);
+    expect(reasons).toContain('send-not-ready');
+    expect(button.clicked).toBe(0);
+    button.disabled = false;
+    button.onClick = () => { fixture.turns.push(userQuery('Read the file')); editor.textContent = ''; editor.innerText = ''; };
+    expect(await dom.send({ acceptanceTimeoutMs: 200 })).toBe(true);
+    expect(button.clicked).toBe(1);
+  });
+
+  it('refuses a changed Gemini draft while waiting for the native Send button', async () => {
+    const editor = new GeminiNode('div', 'Original exact draft', { class: 'ql-editor', contenteditable: 'true' });
+    const { dom, fixture } = loadGeminiDom({ composer: editor, sendButtons: [] });
+    const send = new GeminiNode('button', '', { class: 'send-button' });
+    setTimeout(() => { editor.textContent = 'Replaced draft'; editor.innerText = 'Replaced draft'; fixture.sendButtons.push(send); }, 65);
+    const reasons: string[] = [];
+    expect(await dom.send({ acceptanceTimeoutMs: 250, explain: (reason: string) => reasons.push(reason) })).toBe(false);
+    expect(reasons).toContain('draft-changed');
+    expect(send.clicked).toBe(0);
+  });
+
+  it('answers the v22 Fiber handshake with bounded DOM-backed message descriptors and exact stamps', () => {
+    const question = userQuery('What is in this image?');
+    const answer = modelResponse('A landscape.');
+    const thoughts = new GeminiNode('model-thoughts', 'Analyzing the image');
+    thoughts.parentElement = answer;
+    const { dom, fixture, windowObject } = loadGeminiDom({ turns: [question, answer], thoughts: [thoughts] });
+    const nonce = 'test-scan-123';
+    for (const listener of fixture.listeners) {
+      listener({ source: windowObject, origin: 'https://gemini.google.com', data: { source: 'clf-fiber-ask', nonce, apps: [], appIds: [] } });
+    }
+
+    const reply = fixture.posted.at(-1)?.data as any;
+    expect(reply).toMatchObject({ source: 'clf-fiber-reply', nonce, v: 22, scanOk: true, scanToken: nonce, rows: [] });
+    expect(reply?.turns).toEqual(expect.arrayContaining([
+      expect.objectContaining({ turnId: dom.turns()[0].id, messages: [expect.objectContaining({ role: 'user', rawText: 'What is in this image?' })] }),
+      expect.objectContaining({ turnId: dom.turns()[1].id, endMessageId: dom.messages()[1].id, messages: [expect.objectContaining({ role: 'assistant', rawText: 'A landscape.' })] })
+    ]));
+    expect(reply?.turns?.every((turn: any) => !turn.calls?.length && !turn.requests?.length)).toBe(true);
+    expect(question.getAttribute('data-clf-fiber-turn')).toBe(`${nonce}:0`);
+    expect(question.getAttribute('data-clf-fiber-user')).toContain(`${nonce}:0:`);
+    expect(answer.getAttribute('data-clf-fiber-message')).toContain(`${nonce}:1:`);
+    expect(thoughts.getAttribute('data-clf-fiber-thought')).toContain(`${nonce}:1:`);
+  });
+});

@@ -1,0 +1,258 @@
+/**
+ * Local-history Compact & Resume brief, synthesized from the durable session store.
+ *
+ * Ordinary Compact & Resume asks the source chat to write its own brief. That is impossible
+ * when the source provider tab is the thing that failed — a Gemini Ultra/Pro account that hit
+ * its quota cannot answer one more turn. GemForge already owns the whole session locally
+ * (user prompts, final answers, tool outcomes, edits, worker messages and the saved plan), so
+ * the brief is built deterministically from that record instead and persisted through the
+ * same `prepareHandoff` writer as every other brief. One store, one writer: this module only
+ * shapes the text; the handoff id, plan snapshot, open user steps and budget remain owned by
+ * `handoff.ts`.
+ *
+ * Nothing here reads tool arguments or raw results: the recorder already redacted the
+ * one-line activity summaries used below, and they say what happened without replaying
+ * command output into a new provider account.
+ */
+
+import type { AgentPlan } from '../../shared/agent-plan.js';
+import { continuationMarkerOf, normalizedToolOutcome, type SessionEvent, type StoredText } from '../../shared/session.js';
+import { MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-prompt.js';
+import { prepareHandoff } from './handoff.js';
+import { getSession, readEvents, readOverflowText, readRecentEvents, readSessionPlan } from './store.js';
+
+export type LocalHandoffReason = 'quota_failover' | 'manual';
+
+export interface LocalHandoffOptions {
+  reason?: LocalHandoffReason;
+  /** Bound for the synthesized brief itself. The saved plan and open user steps follow it. */
+  maxChars?: number;
+}
+
+export interface LocalHandoffResult {
+  handoffId: string;
+  /** The exact persisted handoff text (brief plus the plan/user-step notices `prepareHandoff` froze). */
+  summary: string;
+  title: string;
+  turnCount: number;
+}
+
+export const DEFAULT_LOCAL_HANDOFF_CHARS = 24_000;
+/** Below this the brief cannot carry its framing plus any evidence. */
+const MIN_LOCAL_HANDOFF_CHARS = 1_500;
+/** Leaves room for the resume framing, plan and user-step notices inside one message. */
+const MAX_LOCAL_HANDOFF_CHARS = MAX_CHATGPT_MESSAGE_CHARS - 16_000;
+const RECENT_ASSISTANT_MESSAGES = 40;
+const RECENT_TOOL_CALLS = 300;
+const RECENT_AGENT_MESSAGES = 40;
+
+type UserMessage = Extract<SessionEvent, { kind: 'user_message' }>;
+type AssistantMessage = Extract<SessionEvent, { kind: 'assistant_message' }>;
+type ToolCall = Extract<SessionEvent, { kind: 'tool_call' }>;
+type AgentMessage = Extract<SessionEvent, { kind: 'agent_message' }>;
+
+/** Section weights of the evidence budget; they sum to 1. */
+const WEIGHTS = { goal: 0.2, requests: 0.12, plan: 0.04, files: 0.1, tools: 0.17, agents: 0.09, conclusions: 0.28 } as const;
+
+const position = (event: SessionEvent): number =>
+  'origin' in event && typeof event.origin === 'number' ? event.origin : event.seq;
+
+/** Chronological, one row per canonical message (its latest revision). */
+function canonical<T extends SessionEvent>(events: readonly T[], key: (event: T) => string | undefined): T[] {
+  const latest = new Map<string, T>();
+  for (const event of events) {
+    const id = key(event) ?? `seq:${position(event)}`;
+    const previous = latest.get(id);
+    if (!previous || event.seq >= previous.seq) latest.set(id, event);
+  }
+  return [...latest.values()].sort((a, b) => position(a) - position(b) || a.seq - b.seq);
+}
+
+const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();
+
+/** A surrogate-safe prefix with an explicit omission count, never longer than `max`. */
+function clip(text: string, max: number): string {
+  const value = text.trim();
+  if (value.length <= max) return value;
+  if (max <= 0) return '';
+  const notice = (cut: number) => ` […${cut} chars omitted]`;
+  let keep = Math.max(0, max - notice(value.length).length);
+  if (keep > 0 && /[\uD800-\uDBFF]/.test(value[keep - 1]!)) keep--;
+  return (value.slice(0, keep).trimEnd() + notice(value.length - keep)).slice(0, max);
+}
+
+/** Newest-first admission under `max`, presented oldest-first with an omission line. */
+function boundedList(lines: readonly string[], max: number, noun: string): string {
+  if (!lines.length || max <= 0) return '';
+  const kept: string[] = [];
+  let used = 0;
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const omittedReserve = index > 0 ? 48 : 0;
+    const line = lines[index]!;
+    if (used + line.length + 1 + omittedReserve > max) break;
+    kept.unshift(line);
+    used += line.length + 1;
+  }
+  const omitted = lines.length - kept.length;
+  if (!kept.length) return clip(lines[lines.length - 1]!, max);
+  return (omitted ? `- (${omitted} earlier ${noun} omitted)\n` : '') + kept.join('\n');
+}
+
+async function fullText(sessionId: string, stored: StoredText, max: number): Promise<string> {
+  // Only spill back from the overflow asset when the inline cap actually hid text we have room for.
+  if (stored.truncated && stored.assetId && stored.text.length < max) {
+    const whole = await readOverflowText(sessionId, stored.assetId).catch(() => null);
+    if (whole) return whole;
+  }
+  return stored.text;
+}
+
+function authoredText(event: UserMessage, text: string): string {
+  const prompt = event.authoredText ?? userPromptText(text) ?? text;
+  const marker = continuationMarkerOf(prompt);
+  return marker ? prompt.slice(marker.marker.length) : prompt;
+}
+
+function planProgress(plan: AgentPlan | null): string {
+  if (!plan?.plan.length) return '';
+  const counts = new Map<string, number>();
+  for (const step of plan.plan) counts.set(step.status, (counts.get(step.status) ?? 0) + 1);
+  const current = plan.plan.find(step => step.status === 'in_progress') ?? plan.plan.find(step => step.status !== 'completed');
+  return `${plan.plan.length} steps: ${[...counts].map(([status, count]) => `${count} ${status}`).join(', ')}.` +
+    (current ? ` Current: ${oneLine(current.step)}.` : ' All steps reported completed.') +
+    ' The full saved checklist follows this brief.';
+}
+
+function toolLine(call: ToolCall['call']): string {
+  const outcome = normalizedToolOutcome(call);
+  const mark = outcome === 'ok' ? '✓' : `✕ ${outcome ?? 'unknown outcome'}`;
+  const { title, detail, metric } = call.summary;
+  return `- ${mark} ${oneLine(title)}${detail ? ` — ${oneLine(detail)}` : ''}${metric ? ` (${oneLine(metric)})` : ''}`;
+}
+
+function changedFiles(calls: readonly ToolCall[]): string[] {
+  const files = new Map<string, { added: number; removed: number; edits: number }>();
+  for (const { call } of calls) {
+    if (normalizedToolOutcome(call) !== 'ok') continue;
+    for (const change of call.changes ?? []) {
+      const entry = files.get(change.path) ?? { added: 0, removed: 0, edits: 0 };
+      entry.added += change.added; entry.removed += change.removed; entry.edits++;
+      files.delete(change.path); // Re-insert so the most recently touched file sorts last.
+      files.set(change.path, entry);
+    }
+  }
+  return [...files].map(([file, { added, removed, edits }]) =>
+    `- ${file} (+${added} −${removed}${edits > 1 ? `, ${edits} edits` : ''})`);
+}
+
+/**
+ * Builds the brief text only. Exposed for tests and previews; `synthesizeLocalHistoryBrief`
+ * is the one caller that persists it.
+ */
+export async function buildLocalHistoryBrief(sessionId: string, options: LocalHandoffOptions = {}): Promise<{
+  text: string; title: string; turnCount: number; omitted: string[];
+}> {
+  const session = await getSession(sessionId);
+  if (!session) throw new Error(`Session ${sessionId} does not exist`);
+  const reason = options.reason ?? 'manual';
+  const maxChars = Math.min(MAX_LOCAL_HANDOFF_CHARS,
+    Math.max(MIN_LOCAL_HANDOFF_CHARS, Math.floor(options.maxChars ?? DEFAULT_LOCAL_HANDOFF_CHARS)));
+
+  const [userRows, assistantRows, toolRows, agentRows, plan] = await Promise.all([
+    readEvents(sessionId, { kinds: ['user_message'] }),
+    readRecentEvents(sessionId, RECENT_ASSISTANT_MESSAGES, { kinds: ['assistant_message'] }),
+    readRecentEvents(sessionId, RECENT_TOOL_CALLS, { kinds: ['tool_call'] }),
+    readRecentEvents(sessionId, RECENT_AGENT_MESSAGES, { kinds: ['agent_message'] }),
+    readSessionPlan(sessionId)
+  ]);
+  const users = canonical(userRows as UserMessage[], event => event.messageId);
+  const assistants = canonical(assistantRows as AssistantMessage[], event => event.messageId)
+    .filter(event => !event.retracted && event.message.text.trim());
+  const finals = assistants.filter(event => event.final || event.state === 'final');
+  const conclusions = finals.length ? finals : assistants.slice(-1);
+  const tools = canonical(toolRows as ToolCall[], event => event.call.callId).filter(event => !event.call.nested);
+  const agentMessages = canonical(agentRows as AgentMessage[], event => `${event.messageId}:${event.delivery}`)
+    .filter(event => event.delivery === 'sent' || !agentRows.some(other =>
+      other.kind === 'agent_message' && other.messageId === event.messageId && other.delivery === 'sent'));
+
+  const header = [
+    `TASK — GemForge local-history handoff (reason: ${reason})`,
+    'GemForge synthesized this brief from its durable local session record because the previous chat ' +
+      (reason === 'quota_failover' ? 'hit its provider quota and cannot write its own brief.' : 'was compacted locally.') +
+      ' It is a factual digest of recorded events, not the previous model\'s own words.',
+    `Session: ${oneLine(session.title)} (${session.id}) · ${users.length} user turns · ${session.events} events · ~${session.estimatedTokens} tokens`
+  ].join('\n');
+  const tail = [
+    'NEXT / DO NOT',
+    '- Continue the same task from the latest state above; do not restart it or repeat finished work.',
+    '- Re-read files before editing them: the recorded edits describe what changed, not current contents.',
+    '- Do not repeat commands that already succeeded unless you need fresh evidence.',
+    '- Keep the saved plan current with update_plan and report what you verify.'
+  ].join('\n');
+  const headings = {
+    goal: '## Original goal', requests: '## Later user requests (oldest first)', plan: '## Plan progress',
+    files: '## Files changed (successful edits)', tools: '## Recent tool outcomes (oldest first)',
+    agents: '## Sub-agent activity', conclusions: '## Latest assistant conclusions (oldest first)'
+  } as const;
+  const fixed = header.length + tail.length + Object.values(headings).reduce((sum, heading) => sum + heading.length + 3, 0) + 4;
+  const room = Math.max(0, maxChars - fixed);
+  const cap = (section: keyof typeof WEIGHTS) => Math.floor(room * WEIGHTS[section]);
+  const omitted: string[] = [];
+
+  const first = users[0];
+  const goal = first ? clip(authoredText(first, await fullText(sessionId, first.message, cap('goal'))), cap('goal')) : '';
+  const requestLines = users.slice(1).map(event => `- ${oneLine(authoredText(event, event.message.text))}`)
+    .map(line => clip(line, Math.max(120, Math.floor(cap('requests') / 3))));
+  const requests = boundedList(requestLines, cap('requests'), 'requests');
+  const files = boundedList(changedFiles(tools), cap('files'), 'files');
+  const ordinaryTools = tools.filter(event => event.call.tool !== 'agents');
+  const toolLines = boundedList(ordinaryTools.map(event => toolLine(event.call)), cap('tools'), 'tool calls');
+  const agentLines = [
+    ...tools.filter(event => event.call.tool === 'agents').map(event => ({ at: position(event), line: toolLine(event.call) })),
+    ...agentMessages.map(event => ({ at: position(event), line: `- ${event.from} → ${event.to}: ${oneLine(event.message.text)}` }))
+  ].sort((a, b) => a.at - b.at).map(({ line }) => clip(line, Math.max(160, Math.floor(cap('agents') / 3))));
+  const agents = boundedList(agentLines, cap('agents'), 'agent events');
+
+  // The newest conclusion is the most valuable: give it up to two thirds of its section.
+  const conclusionCap = cap('conclusions');
+  const latest = conclusions[conclusions.length - 1];
+  const latestText = latest ? clip(await fullText(sessionId, latest.message, conclusionCap), Math.floor(conclusionCap * 2 / 3)) : '';
+  const earlier = boundedList(conclusions.slice(0, -1).map(event => `- ${clip(oneLine(event.message.text), 600)}`),
+    conclusionCap - latestText.length - 2, 'answers');
+  const conclusionText = [earlier, latestText].filter(Boolean).join('\n\n');
+
+  if (tools.length >= RECENT_TOOL_CALLS) omitted.push(`only the latest ${RECENT_TOOL_CALLS} tool calls were scanned`);
+  if (assistantRows.length >= RECENT_ASSISTANT_MESSAGES) omitted.push(`only the latest ${RECENT_ASSISTANT_MESSAGES} assistant messages were scanned`);
+
+  const body = ([
+    ['goal', goal || '(no user message was recorded)'],
+    ['requests', requests],
+    ['plan', clip(planProgress(plan), cap('plan'))],
+    ['files', files],
+    ['tools', toolLines],
+    ['agents', agents],
+    ['conclusions', conclusionText]
+  ] as const).filter(([, text]) => text).map(([section, text]) => `${headings[section]}\n${text}`);
+  let text = [header, ...body, tail].join('\n\n');
+  // The section caps already sum under maxChars; this is a guard, never the ordinary path.
+  if (text.length > maxChars) text = clip(text.slice(0, text.length - tail.length), maxChars - tail.length - 2) + '\n\n' + tail;
+  return { text, title: session.title, turnCount: users.length, omitted };
+}
+
+/**
+ * Writes a durable handoff for `sessionId` using only local history. The quota-exhausted
+ * provider tab is never asked for anything.
+ */
+export async function synthesizeLocalHistoryBrief(
+  sessionId: string,
+  options: LocalHandoffOptions = {}
+): Promise<LocalHandoffResult> {
+  const reason = options.reason ?? 'manual';
+  const brief = await buildLocalHistoryBrief(sessionId, { ...options, reason });
+  const handoff = await prepareHandoff({
+    sessionId,
+    text: brief.text,
+    notes: [`local-history synthesis (${reason})`, ...brief.omitted]
+  });
+  return { handoffId: handoff.id, summary: handoff.text, title: brief.title, turnCount: brief.turnCount };
+}

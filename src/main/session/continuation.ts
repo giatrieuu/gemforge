@@ -1237,13 +1237,13 @@ export async function reopenWithHandoffNow(sessionId: string, handoffId: string)
  */
 export async function openLocalHistoryResumeNow(
   sessionId: string,
-  options: { reason?: LocalHandoffReason; maxChars?: number; requestedModel?: RequestedModel | null } = {}
+  options: { reason?: LocalHandoffReason; maxChars?: number; requestedModel?: RequestedModel | null; automatic?: boolean } = {}
 ): Promise<ContinuationView | null> {
   sweep();
   const session = await getSession(sessionId);
   if (!session?.conversationId) return null;
   if ([...byToken.values()].some((entry) => entry.sessionId === sessionId && isOpen(entry))) return null;
-  const opened = await openContinuationNow(sessionId, session.conversationId, false, null);
+  const opened = await openContinuationNow(sessionId, session.conversationId, options.automatic === true, null);
   const entry = byToken.get(opened.token);
   if (!entry || opened.state !== 'awaiting-summary') return null;
   const marked = await withCheckpointLock(entry.token, async () => {

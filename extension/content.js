@@ -14175,10 +14175,11 @@
     if (!found || !reportingBootstrap()) { bindProbe('bind-lifetime-revoked'); return; }
     if (boot.type === 'resume') rememberResumeGoalPending(found, boot.id);
     const report = { type: 'ack', id: boot.id, status: 'sent', conversationId: found, agent, client: RUN_ID };
-    if (geminiBootstrap && boot.type === 'worker') geminiAckDeliveryPhase = 'awaiting-reply';
-    let acknowledged = geminiBootstrap && boot.type === 'worker'
+    const geminiCommittedAck = geminiBootstrap && (boot.type === 'worker' || boot.type === 'resume');
+    if (geminiCommittedAck) geminiAckDeliveryPhase = 'awaiting-reply';
+    let acknowledged = geminiCommittedAck
       ? await boundedGeminiAckReply(report) : await ask(report);
-    const validAck = reply => geminiBootstrap && boot.type === 'worker'
+    const validAck = reply => geminiCommittedAck
       ? committedGeminiWorkerAck(reply)
       : reply?.ok === true && reply?.data?.ok !== false;
     bindProbe(validAck(acknowledged)
@@ -14190,11 +14191,14 @@
     // The exact accepted native user receipt expires at 40s. Never retry an
     // ACK after its native proof has expired, even if the durable receipt
     // remains in the app and the worker later appears in an unrelated route.
-    const geminiAckProofBy = geminiBootstrap && boot.type === 'worker'
+    const geminiAckProofBy = geminiCommittedAck
       ? Math.min(reportBy, (acceptedNativeWorkerUser?.at ?? Date.now()) + 35_000) : reportBy;
-    for (let wait = 600; retryableGeminiWorkerAck(acknowledged) && boot.type === 'worker' && alive &&
+    for (let wait = 600; retryableGeminiWorkerAck(acknowledged) &&
+      (boot.type === 'worker' || (geminiBootstrap && boot.type === 'resume')) && alive &&
       reportingBootstrap() && CLF_DOM.conversationId() === found &&
-      (!geminiBootstrap || (acceptedBootstrap?.epoch === epoch && acceptedNativeWorkerUser)) &&
+      (!geminiBootstrap || (boot.type === 'worker'
+        ? (acceptedBootstrap?.epoch === epoch && acceptedNativeWorkerUser)
+        : (acceptedBootstrap?.conversationId === found && acceptedBootstrap.epoch === epoch))) &&
       Date.now() < geminiAckProofBy;
       wait = Math.min(wait * 2, 4_000)) {
       await new Promise(resolve => setTimeout(resolve, wait));
@@ -14202,7 +14206,7 @@
       acknowledged = geminiBootstrap ? await boundedGeminiAckReply(report) : await ask(report);
     }
     if (validAck(acknowledged)) bindProbe('bind-report-sent');
-    if (geminiBootstrap && boot.type === 'worker')
+    if (geminiCommittedAck)
       geminiAckDeliveryPhase = validAck(acknowledged) ? 'committed-reply' :
         retryableGeminiWorkerAck(acknowledged) ? 'unconfirmed-after-retry' : 'rejected-reply';
     await publishBootstrapSelection(found);

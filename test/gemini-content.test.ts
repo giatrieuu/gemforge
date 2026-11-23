@@ -97,6 +97,9 @@ function startContentPage(pathname: string, markup: string, options: {
           ...(options.opening ? { opening: true } : {})
         } } };
         if (message.type === 'desktop_input' && (message.authorize || message.ack)) return { ok: true, data: { ok: true } };
+        if (message.type === 'compact' && (message.destinationAttempt || message.destinationDispatch)) {
+          return { ok: true, data: { allowed: true, armed: true } };
+        }
         if (message.type === 'mcp_bridge_tools') {
           toolCatalogCalls++;
           if (options.unavailableToolsFirst && toolCatalogCalls === 1) return { ok: false, error: 'mcp_unavailable' };
@@ -2913,6 +2916,56 @@ it('emits chat_error with reason gemini_quota_exhausted and blocking:true when a
       reason: 'gemini_quota_exhausted',
       blocking: true
     }));
+  });
+  fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});
+
+it('retries a queued Gemini resume ACK without clicking Send again and arms Prime MCP on commit', async () => {
+  const id = 'deadbeef12345678';
+  const markerToken = 'abcdefabcdefabcd12345678';
+  const prompt = `[[CLF-RESUME:${markerToken}]]\nContinue the Gemini Prime task cleanly`;
+  const fixture = startContentPage('/app', `
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+    <button class="send-button" aria-label="Send"></button>`, {
+    command: { id, type: 'resume', provider: 'gemini', model: 'neon', reasoningEffort: 'high', text: prompt },
+    ackReplies: [
+      { ok: true, queued: true, pending: 1 },
+      { ok: true, status: 200, pending: 0,
+        data: { ok: true, final: true, committed: true, outcome: 'committed' } }
+    ]
+  });
+  await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+  fixture.win.history.replaceState({}, '', `/app?clf=${id}#clf=${id}`);
+  fixture.win.CLF_DOM.selectModelSettings = async () => true;
+  let nativeSendCount = 0;
+  fixture.win.CLF_DOM.send = async (params: any) => {
+    if (await params.beforeSend?.(() => true) !== true) return false;
+    nativeSendCount++;
+    params.onSendClick?.();
+    const editor = fixture.win.document.querySelector('.ql-editor');
+    const submitted = editor.textContent;
+    fixture.win.history.replaceState({}, '', `/app/${CONVERSATION}`);
+    const user = fixture.win.document.createElement('user-query');
+    const text = fixture.win.document.createElement('div');
+    text.className = 'query-text';
+    text.textContent = submitted;
+    user.append(text);
+    fixture.win.document.querySelector('main').append(user);
+    editor.textContent = '';
+    fixture.hook().observe();
+    const receipt = fixture.win.CLF_DOM.messages().find((row: any) => row.role === 'user');
+    expect(params.acceptUserReceipt?.(receipt, CONVERSATION)).toBe(true);
+    return true;
+  };
+  await fixture.hook().runCommand(id, true);
+  expect(nativeSendCount).toBe(1);
+  expect(fixture.sent.filter((message: any) => message.type === 'ack')).toHaveLength(2);
+  expect(fixture.win.__CLF_CONTENT_RECORDER__.geminiMcpDiagnostic()).toMatchObject({
+    workerAckPhase: 'committed-reply',
+    arm: 'armed',
+    armed: true,
+    sameConversation: true,
+    sameEpoch: true
   });
   fixture.win.__CLF_CONTENT_RECORDER__?.stop();
 });

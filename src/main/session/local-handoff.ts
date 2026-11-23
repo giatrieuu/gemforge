@@ -21,7 +21,7 @@ import { MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-pro
 import { prepareHandoff } from './handoff.js';
 import { getSession, readEvents, readOverflowText, readRecentEvents, readSessionPlan } from './store.js';
 
-export type LocalHandoffReason = 'quota_failover' | 'manual';
+export type LocalHandoffReason = 'quota_failover' | 'manual' | 'auto_compaction';
 
 export interface LocalHandoffOptions {
   reason?: LocalHandoffReason;
@@ -185,7 +185,11 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
   const header = [
     `TASK — GemForge local-history handoff (reason: ${reason})`,
     'GemForge synthesized this brief from its durable local session record because the previous chat ' +
-      (reason === 'quota_failover' ? 'hit its provider quota and cannot write its own brief.' : 'was compacted locally.') +
+      (reason === 'quota_failover'
+        ? 'hit its provider quota and cannot write its own brief.'
+        : reason === 'auto_compaction'
+          ? 'crossed its automatic compaction token threshold and was compacted locally.'
+          : 'was compacted locally.') +
       ' It is a factual digest of recorded events, not the previous model\'s own words.',
     `Session: ${oneLine(session.title)} (${session.id}) · ${users.length} user turns · ${session.events} events · ~${session.estimatedTokens} tokens`
   ].join('\n');

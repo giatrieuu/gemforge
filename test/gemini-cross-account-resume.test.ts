@@ -35,6 +35,7 @@ const { flushDurable, initDurableStore, resetDurableForTests, writeDurableNow } 
 const { getSecret, initSecretsPath, resetSecretsCacheForTests } = await import('../src/main/secrets.js');
 const {
   createSession,
+  findSessionByConversation,
   flushSessions,
   getSession,
   initSessionStore,
@@ -62,11 +63,15 @@ const {
   spawn
 } = await import('../src/main/agents.js');
 const { enqueueInput, listInputs, resetInputForTests } = await import('../src/main/session/input.js');
-const { resetContinuationsForTests } = await import('../src/main/session/continuation.js');
+const {
+  continuationForSession,
+  resetContinuationsForTests
+} = await import('../src/main/session/continuation.js');
 const { APP_VERSION, BRIDGE_PROTOCOL } = await import('../src/main/version.js');
 const {
   DEFAULT_PORTS,
   bridgePort,
+  compactSession,
   queueWorkerRevival,
   resetBridgeForTests,
   sessionControlsFor,
@@ -734,5 +739,312 @@ describe('Phase 2B / 4B / 5 Gemini cross-module wiring & cross-account local-his
       status: 409,
       body: { error: 'gemini_task_mode_mcp_disabled' }
     });
+  });
+
+  it('routes manual compactSession on Gemini Prime through local-history handoff, revokes old lease, and commits destination Prime chat', async () => {
+    const proBrowser = 'probrowsercompact001';
+    const proProof = await enrollGeminiSlot({
+      slotId: 'pro',
+      tier: 'pro',
+      label: 'Pro Compact',
+      browserId: proBrowser,
+      select: true
+    });
+    observeGeminiModels(
+      {
+        ok: true,
+        state: 'open',
+        modes: [
+          { modeId: 'neon-pro', label: '4 Neon', enabled: true },
+          { modeId: 'hydrogen-pro', label: '4 Hydrogen', enabled: true }
+        ]
+      },
+      { slotId: 'pro', accountTier: 'pro', passive: true }
+    );
+
+    const inputId = randomUUID();
+    await enqueueInput({
+      id: inputId,
+      sessionId: null,
+      provider: 'gemini',
+      geminiChatMode: 'chat',
+      text: 'Implement manual local-history compaction for Gemini Prime',
+      mode: 'auto',
+      dueAt: Date.now(),
+      model: 'neon',
+      reasoningEffort: 'high'
+    });
+
+    const claimSource = { tab: 41, documentId: 'gemini-manual-compact-doc', navigationEpoch: 0 };
+    const owner = `${claimSource.tab}:${claimSource.documentId}:0`;
+    expect((await request('POST', '/input/claim', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { id: inputId, owner, conversationId: null, requiresAuthorization: true, provider: 'gemini', source: claimSource }
+    })).status).toBe(200);
+    expect((await request('POST', '/input/claim', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { id: inputId, owner, conversationId: null, authorize: true }
+    })).body).toEqual({ ok: true });
+
+    const sourceConv = 'f1a2b3c4d5e60010';
+    const ackSource = { ...claimSource, navigationEpoch: 1 };
+    const inputAck = await request('POST', '/input/ack', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { id: inputId, owner, conversationId: sourceConv, messageId: 'u-manual-1', provider: 'gemini', source: ackSource }
+    });
+    expect(inputAck.body).toEqual({ ok: true, geminiPrime: true });
+
+    const session = await findSessionByConversation(sourceConv, { requireUnique: true });
+    expect(session).toBeTruthy();
+
+    await request('POST', '/events', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: {
+        conversationId: sourceConv,
+        provider: 'gemini',
+        events: [
+          { kind: 'model_selection', time: Date.now(), model: 'neon', reasoningEffort: 'high' }
+        ]
+      }
+    });
+
+    await upsertMessageEvent(session!.id, {
+      kind: 'assistant_message',
+      source: 'extension',
+      time: Date.now(),
+      messageId: 'a-manual-1',
+      final: true,
+      state: 'final',
+      message: { text: 'Initial step complete; ready to compact manually.', chars: 50, truncated: false }
+    });
+
+    // Source document holds valid Prime catalog proof before manual compaction (503 only because MCP server is not mounted in unit test).
+    expect((await request('POST', '/mcp-bridge/tools', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { scope: 'prime', conversationId: sourceConv, agentCommandId: inputId, source: ackSource }
+    })).status).toBe(503);
+
+    const afterCompact = await compactSession(session!.id);
+    expect(afterCompact.job).toMatchObject({ stage: 'opening' });
+    expect(continuationForSession(session!.id)).toMatchObject({
+      automatic: false,
+      state: 'awaiting-chat',
+      sourceSend: { state: 'sent', messageId: null }
+    });
+
+    // Old Gemini Prime lease is immediately revoked at compaction time.
+    expect((await request('POST', '/mcp-bridge/tools', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { scope: 'prime', conversationId: sourceConv, agentCommandId: inputId, source: ackSource }
+    }))).toEqual({ status: 403, body: { error: 'gemini_prime_scope_unverified' } });
+
+    const polled = await request('POST', '/placement/poll', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { windowReady: true }
+    });
+    const placement = polled.body.placement;
+    expect(placement).toMatchObject({
+      provider: 'gemini',
+      model: 'neon',
+      reasoningEffort: 'high',
+      active: true,
+      homeConversationId: sourceConv,
+      resume: true
+    });
+
+    const redeem = await request('POST', '/commands/redeem', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { id: placement.id, client: 'gemini-manual-dest', provider: 'gemini' }
+    });
+    expect(redeem.status).toBe(200);
+    expect(redeem.body.command.text).toContain('GemForge local-history handoff (reason: manual)');
+    expect(redeem.body.command.text).toContain('Implement manual local-history compaction for Gemini Prime');
+
+    const destConv = 'f1a2b3c4d5e60011';
+    const destSource = { tab: 42, documentId: 'gemini-manual-dest-doc', navigationEpoch: 1 };
+    const resumeAck = await request('POST', '/commands/ack', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: {
+        id: placement.id,
+        client: 'gemini-manual-dest',
+        status: 'sent',
+        conversationId: destConv,
+        provider: 'gemini',
+        source: destSource
+      }
+    });
+    expect(resumeAck.status).toBe(200);
+    expect(resumeAck.body).toMatchObject({ ok: true, committed: true });
+
+    const rebound = await getSession(session!.id);
+    expect(rebound).toMatchObject({
+      id: session!.id,
+      conversationId: destConv,
+      contextTokens: 0,
+      provider: 'gemini'
+    });
+    expect((await request('POST', '/mcp-bridge/tools', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { scope: 'prime', conversationId: destConv, agentCommandId: placement.id, source: destSource }
+    })).status).toBe(503);
+  });
+
+  it('auto-compacts Gemini Prime at 400k via local-history only after the active turn settles', async () => {
+    const proBrowser = 'probrowserauto400k01';
+    const proProof = await enrollGeminiSlot({
+      slotId: 'pro',
+      tier: 'pro',
+      label: 'Pro Auto 400k',
+      browserId: proBrowser,
+      select: true
+    });
+    observeGeminiModels(
+      {
+        ok: true,
+        state: 'open',
+        modes: [{ modeId: 'neon-pro', label: '4 Neon', enabled: true }]
+      },
+      { slotId: 'pro', accountTier: 'pro', passive: true }
+    );
+
+    const inputId = randomUUID();
+    await enqueueInput({
+      id: inputId,
+      sessionId: null,
+      provider: 'gemini',
+      geminiChatMode: 'chat',
+      text: 'Long Gemini session heading toward 400k',
+      mode: 'auto',
+      dueAt: Date.now(),
+      model: 'neon',
+      reasoningEffort: 'high'
+    });
+    const claimSource = { tab: 51, documentId: 'gemini-auto400k-doc', navigationEpoch: 0 };
+    const owner = `${claimSource.tab}:${claimSource.documentId}:0`;
+    expect((await request('POST', '/input/claim', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { id: inputId, owner, conversationId: null, requiresAuthorization: true, provider: 'gemini', source: claimSource }
+    })).status).toBe(200);
+    expect((await request('POST', '/input/claim', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { id: inputId, owner, conversationId: null, authorize: true }
+    })).status).toBe(200);
+
+    const sourceConv = 'a2b3c4d5e6f70020';
+    expect((await request('POST', '/input/ack', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: {
+        id: inputId,
+        owner,
+        conversationId: sourceConv,
+        messageId: 'u-init-1',
+        provider: 'gemini',
+        source: { ...claimSource, navigationEpoch: 1 }
+      }
+    })).body).toEqual({ ok: true, geminiPrime: true });
+
+    const session = await findSessionByConversation(sourceConv, { requireUnique: true });
+    expect(session).toBeTruthy();
+
+    // Build history just under the 400k compaction threshold (~378k tokens across 6 recorded chunks).
+    let t = Date.now() - 10_000;
+    for (let i = 0; i < 6; i++) {
+      const filler = `Step ${i} detail ` + 'x'.repeat(251_980);
+      if (i % 2 === 0) {
+        await upsertMessageEvent(session!.id, {
+          kind: 'assistant_message',
+          source: 'extension',
+          time: (t += 10),
+          messageId: `seed-400k-${i}`,
+          final: true,
+          state: 'final',
+          message: { text: filler, chars: filler.length, truncated: false }
+        });
+      } else {
+        await upsertMessageEvent(session!.id, {
+          kind: 'user_message',
+          source: 'extension',
+          time: (t += 10),
+          messageId: `seed-400k-${i}`,
+          message: { text: filler, chars: filler.length, truncated: false }
+        });
+      }
+    }
+    const preCross = await getSession(session!.id);
+    expect(preCross!.contextTokens).toBeGreaterThanOrEqual(370_000);
+    expect(preCross!.contextTokens).toBeLessThan(400_000);
+
+    // Crossing 400k mid-turn must NOT open automatic compaction yet while Gemini is still generating.
+    const turnId = 'turn-gemini-400k';
+    const midRes = await request('POST', '/events', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: {
+        conversationId: sourceConv,
+        provider: 'gemini',
+        events: [
+          { kind: 'turn_start', turnId, time: (t += 10), model: 'neon', reasoningEffort: 'high' },
+          { kind: 'user_message', time: (t += 10), messageId: 'u-cross-400k', turnId, authoredNow: true,
+            model: 'neon', text: `Push past 400k ${'y'.repeat(120_000)}` }
+        ]
+      }
+    });
+    expect(midRes.status).toBe(200);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect((await getSession(session!.id))!.contextTokens).toBeGreaterThanOrEqual(400_000);
+    expect(continuationForSession(session!.id)).toBeNull();
+
+    // Settling the turn triggers automatic Gemini local-history compaction!
+    const endRes = await request('POST', '/events', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: {
+        conversationId: sourceConv,
+        provider: 'gemini',
+        events: [
+          { kind: 'assistant_message', time: (t += 10), messageId: 'a-cross-400k', turnId, final: true,
+            state: 'final', text: 'Completed the 400k milestone summary and edits.' },
+          { kind: 'turn_end', time: (t += 10), turnId, outcome: 'completed' }
+        ]
+      }
+    });
+    expect(endRes.status).toBe(200);
+
+    await vi.waitFor(() => {
+      expect(continuationForSession(session!.id)).toMatchObject({
+        automatic: true,
+        state: 'awaiting-chat',
+        sourceSend: { state: 'sent', messageId: null }
+      });
+    });
+
+    const polled = await request('POST', '/placement/poll', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { windowReady: true }
+    });
+    expect(polled.body.placement).toMatchObject({ provider: 'gemini', resume: true, homeConversationId: sourceConv });
+
+    const redeem = await request('POST', '/commands/redeem', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { id: polled.body.placement.id, client: 'gemini-auto-dest', provider: 'gemini' }
+    });
+    expect(redeem.status).toBe(200);
+    expect(redeem.body.command.text).toContain('GemForge local-history handoff (reason: auto_compaction)');
+    expect(redeem.body.command.text).toContain('crossed its automatic compaction token threshold and was compacted locally.');
   });
 });

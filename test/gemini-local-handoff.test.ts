@@ -4,15 +4,21 @@ import {
   updateSessionPlan, upsertMessageEvent
 } from '../src/main/session/store.js';
 import { flushDurable, initDurableStore, resetDurableForTests } from '../src/main/durable.js';
+import {
+  abortContinuationNow,
+  continuationByToken,
+  openLocalHistoryResumeNow,
+  resetContinuationsForTests
+} from '../src/main/session/continuation.js';
 import { buildLocalHistoryBrief, synthesizeLocalHistoryBrief } from '../src/main/session/local-handoff.js';
 import type { StoredText, ToolCallRecord } from '../src/shared/session.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
 
 let dir: string;
-beforeAll(async () => { dir = await makeTempDir('gf-local-handoff-'); initDurableStore(dir); initSessionStore(dir); });
+beforeAll(async () => { dir = await makeTempDir('gf-local-handoff-'); initDurableStore(dir); initSessionStore(dir); resetContinuationsForTests(); });
 afterAll(async () => {
   await flushSessions(); await flushDurable();
-  resetSessionStoreForTests(); resetDurableForTests(); await removeTempDir(dir);
+  resetContinuationsForTests(); resetSessionStoreForTests(); resetDurableForTests(); await removeTempDir(dir);
 });
 
 const stored = (text: string): StoredText => ({ text, chars: text.length, truncated: false });
@@ -120,4 +126,28 @@ it('bounds the brief by maxChars while keeping the goal, the newest work and the
 
 it('refuses a session that does not exist without writing anything', async () => {
   await expect(synthesizeLocalHistoryBrief('2026-01-01-deadbeef')).rejects.toThrow('does not exist');
+});
+
+it('supports automatic 400k compaction reason and automatic continuation lifecycle', async () => {
+  const session = await createSession({ conversationId: 'local-handoff-auto', title: 'Gemini 400k Auto', provider: 'gemini' });
+  await user(session.id, 'u-auto-1', 'Analyze the whole workspace and refactor the parser.');
+  await assistant(session.id, 'a-auto-1', 'Parser modules updated; running verification next.');
+
+  const result = await synthesizeLocalHistoryBrief(session.id, { reason: 'auto_compaction' });
+  expect(result.summary).toContain('reason: auto_compaction');
+  expect(result.summary).toContain('crossed its automatic compaction token threshold and was compacted locally.');
+  const saved = await readHandoff(session.id, result.handoffId);
+  expect(saved?.notes).toContain('local-history synthesis (auto_compaction)');
+
+  const opened = await openLocalHistoryResumeNow(session.id, { reason: 'auto_compaction', automatic: true });
+  expect(opened).toMatchObject({
+    sessionId: session.id,
+    automatic: true,
+    state: 'awaiting-chat',
+    sourceSend: { state: 'sent', messageId: null }
+  });
+  expect(continuationByToken(opened!.token)?.automatic).toBe(true);
+
+  expect(await abortContinuationNow(opened!.token, 'cancelled')).toBe(true);
+  expect(continuationByToken(opened!.token)?.state).toBe('aborted');
 });

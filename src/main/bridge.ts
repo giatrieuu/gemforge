@@ -4026,8 +4026,66 @@ async function fileCompactionTicket(sessionId: string, id: string, automatic = f
   changed();
   return { opened, started: !existing };
 }
+async function compactGeminiSessionFromLocalHistory(
+  sessionId: string,
+  id: string,
+  options: { reason: 'manual' | 'auto_compaction'; automatic: boolean }
+): Promise<{ opened: ContinuationView; started: boolean }> {
+  if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
+  if (goalWorkerChat(id)) throw new Error('worker_compaction_disabled');
+  if (isChatBlocked(id)) throw new Error('chat_blocked');
+  if (runningToolCalls(id) > 0) {
+    throw new Error(options.automatic ? 'tools_running' : 'Wait for running tool calls to finish before compacting.');
+  }
+  const session = await getSession(sessionId);
+  if (!session || session.conversationId !== id || normalizeChatProvider(session.provider) !== 'gemini') {
+    throw new Error('conversation_changed');
+  }
+  if (options.automatic && !automaticCompactionAllowed(session)) throw new Error('automatic_compaction_disabled');
+
+  const existing = continuationForSession(sessionId);
+  if (existing) {
+    if (!options.automatic && existing.state === 'awaiting-summary' && !existing.handoffId) {
+      await cancelResumeNow(sessionId);
+    } else {
+      rememberToken(sessionId, existing.token);
+      if (existing.state === 'awaiting-chat' && !commands.some((cmd) => cmd.spec.type === 'resume' && cmd.spec.token === existing.token)) {
+        queueResumeCommand(sessionId, existing.token);
+        await deliver();
+      }
+      notifyBrowserActivity(id);
+      changed();
+      return { opened: existing, started: false };
+    }
+  }
+
+  if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
+  if (runningToolCalls(id) > 0) {
+    throw new Error(options.automatic ? 'tools_running' : 'Wait for running tool calls to finish before compacting.');
+  }
+  endActivity(id);
+  repairsInFlight.delete(id);
+  geminiPrimeLeases.delete(id);
+
+  const opened = await openLocalHistoryResumeNow(sessionId, {
+    reason: options.reason,
+    automatic: options.automatic
+  });
+  if (!opened) throw new Error('Could not start local-history resume for this session');
+  queueResumeCommand(sessionId, opened.token);
+  await deliver();
+  notifyBrowserActivity(id);
+  changed();
+  return { opened, started: true };
+}
 export async function compactSession(sessionId: string): Promise<SessionControlsView> {
-  const { opened } = await fileCompactionTicket(sessionId, await controlledConversation(sessionId));
+  const id = await controlledConversation(sessionId);
+  const session = await getSession(sessionId);
+  if (normalizeChatProvider(session?.provider) === 'gemini') {
+    await compactGeminiSessionFromLocalHistory(sessionId, id, { reason: 'manual', automatic: false });
+    return sessionControlsFor(sessionId);
+  }
+  const { opened } = await fileCompactionTicket(sessionId, id);
   if (opened.state === 'awaiting-summary') {
     // The companion owns exact-tab discovery/opening even when Chrome is already
     // running. A cold process start alone cannot deliver a manual desktop request.
@@ -6454,7 +6512,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 200, { cancelled, sessionId, job: resumeJobFor(sessionId) }, origin);
     }
 
-    const autoAllowed = automaticCompactionAllowed(await getSession(sessionId));
+    const currentSession = await getSession(sessionId);
+    const isGemini = normalizeChatProvider(currentSession?.provider) === 'gemini';
+    const autoAllowed = automaticCompactionAllowed(currentSession);
     if (!autoAllowed) {
       const pending = continuationForSession(sessionId);
       await cancelAutomaticResumesNow(sessionId);
@@ -6463,11 +6523,51 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
     }
 
+    const replyGeminiCompactError = (err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message === 'tools_running' || message === 'Wait for running tool calls to finish before compacting.') {
+        return json(res, 409, { error: 'tools_running', message: 'Wait for running tool calls to finish before compacting.', sessionId }, origin);
+      }
+      if (message === 'conversation_changed' || message === 'worker_compaction_disabled' ||
+          message === 'chat_blocked' || message === 'automatic_compaction_disabled') {
+        return json(res, 409, { error: message, sessionId }, origin);
+      }
+      logWarn(`bridge: could not durably file Compact & Resume for ${sessionId} — ${message}`);
+      return json(res, 503, { error: 'continuation_not_durable', retryable: true, sessionId }, origin);
+    };
+
     // File the ticket before the browser interrupts or settles anything. This endpoint does
     // not hand out the prompt: a page that dies after this durable 202 leaves work to collect,
     // while a page that survives must still pass the existing stop/tool barrier below and ask
     // again. Automatic tickets also obey the current model and Infinite Astra policy.
     if (body['ticket'] === true) {
+      if (isGemini) {
+        let geminiTicket: Awaited<ReturnType<typeof compactGeminiSessionFromLocalHistory>>;
+        try {
+          geminiTicket = await compactGeminiSessionFromLocalHistory(sessionId, id, {
+            reason: body['automatic'] === true ? 'auto_compaction' : 'manual',
+            automatic: body['automatic'] === true
+          });
+        } catch (err) {
+          return replyGeminiCompactError(err);
+        }
+        const { opened, started } = geminiTicket;
+        if (compactionDeferrals.delete(opened.token)) changed();
+        return json(
+          res,
+          202,
+          {
+            started,
+            filed: true,
+            sessionId,
+            token: opened.token,
+            sourceSend: opened.sourceSend,
+            prompt: null,
+            job: resumeJobFor(sessionId)
+          },
+          origin
+        );
+      }
       let ticket: Awaited<ReturnType<typeof fileCompactionTicket>>;
       try {
         ticket = await fileCompactionTicket(sessionId, id, body['automatic'] === true);
@@ -6521,6 +6621,27 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 409, { error: 'conversation_superseded' }, origin);
     }
     const already = continuationForSession(sessionId);
+    if (isGemini && (!already || (already.state === 'awaiting-summary' && !already.handoffId))) {
+      let geminiTicket: Awaited<ReturnType<typeof compactGeminiSessionFromLocalHistory>>;
+      try {
+        geminiTicket = await compactGeminiSessionFromLocalHistory(sessionId, id, { reason: 'manual', automatic: false });
+      } catch (err) {
+        return replyGeminiCompactError(err);
+      }
+      return json(
+        res,
+        200,
+        {
+          started: geminiTicket.started,
+          sessionId,
+          token: geminiTicket.opened.token,
+          sourceSend: geminiTicket.opened.sourceSend,
+          prompt: null,
+          job: resumeJobFor(sessionId)
+        },
+        origin
+      );
+    }
     if (already) {
       const prompt =
         already.state === 'awaiting-summary' && sendUnattempted(already.sourceSend)
@@ -8591,6 +8712,12 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
   dropRunningToolListener?.();
   dropRunningToolListener = onRunningToolChange((conversationId) => {
     notifyBrowserActivity(conversationId);
+    if (runningToolCalls(conversationId) === 0) {
+      const live = liveConversations().find((entry) => entry.conversationId === conversationId);
+      if (live?.sessionId && !live.activeTurnId) {
+        void considerAutomaticCompaction(conversationId, live.sessionId, undefined, true);
+      }
+    }
   });
   dropSpawnRequestListener?.();
   dropSpawnRequestListener = onSpawnRequest((workers) => {
@@ -10541,7 +10668,12 @@ async function failedCompactionTurnCurrent(conversationId: string, sessionId: st
   return !!after && after.conversationId === conversationId && !after.activeTurnId && after.events === before.events;
 }
 
-async function considerAutomaticCompaction(conversationId: string, sessionId: string, failedTurn?: string): Promise<void> {
+async function considerAutomaticCompaction(
+  conversationId: string,
+  sessionId: string,
+  failedTurn?: string,
+  settledGeminiTurn = false
+): Promise<void> {
   if (!getConfig().compaction.auto || compactionFilings.has(conversationId)) return;
   if (goalFencedChat(conversationId) || continuationForSession(sessionId) || stopRequestedFor(conversationId)) return;
   // Exact tool attribution already owns this grant and consumes it on final/Stop.
@@ -10553,10 +10685,32 @@ async function considerAutomaticCompaction(conversationId: string, sessionId: st
     return liveTurnIsCurrent(conversationId, now) || Boolean(grant?.sessionId === sessionId && grant.mcpBacked &&
       !grant.thinkingFailed && grant.evidenceAt <= now && grant.until > now);
   };
-  if (!failedTurn && !hasCurrentWork()) return;
+  if (!failedTurn && !settledGeminiTurn && !hasCurrentWork()) return;
   compactionFilings.add(conversationId);
   try {
     const summary = await getSession(sessionId).catch(() => null);
+    if (normalizeChatProvider(summary?.provider) === 'gemini') {
+      if (!(Boolean(failedTurn) || settledGeminiTurn) || runningToolCalls(conversationId) > 0) return;
+      if (!summary || summary.conversationId !== conversationId || summary.endedAt !== null ||
+          summary.browserRecoveryDismissedAt !== undefined || !autoCompactionReady(summary, true)) return;
+      if (await conversationWasSuperseded(conversationId)) return;
+      if (failedTurn && !await failedCompactionTurnCurrent(conversationId, sessionId, failedTurn)) return;
+      const current = await getSession(sessionId);
+      if (!current || current.conversationId !== conversationId || current.endedAt !== null ||
+          current.browserRecoveryDismissedAt !== undefined || !autoCompactionReady(current, true)) return;
+      if (failedTurn && !await failedCompactionTurnCurrent(conversationId, sessionId, failedTurn)) return;
+      if (runningToolCalls(conversationId) > 0 || continuationForSession(sessionId) || goalFencedChat(conversationId) ||
+          stopRequestedFor(conversationId) || !getConfig().compaction.auto || !automaticCompactionAllowed(current)) return;
+      const { opened } = await compactGeminiSessionFromLocalHistory(sessionId, conversationId, {
+        reason: 'auto_compaction',
+        automatic: true
+      });
+      logInfo(
+        `bridge: ${conversationId} ${failedTurn ? 'lost its current turn' : 'finished turn'} at ${current.contextTokens} context tokens — opened Gemini local-history auto-compaction ${opened.token.slice(0, 8)}`
+      );
+      return;
+    }
+    if (!failedTurn && !hasCurrentWork()) return;
     if (!summary || summary.conversationId !== conversationId || summary.endedAt !== null || summary.browserRecoveryDismissedAt !== undefined || !autoCompactionReady(summary, hasCurrentWork())) return;
     if (await conversationWasSuperseded(conversationId)) return;
     if (failedTurn && !await failedCompactionTurnCurrent(conversationId, sessionId, failedTurn)) return;
@@ -11983,6 +12137,9 @@ async function noteRecoveryObservations(
       grantActivity(conversationId, sessionId, Math.min(Date.now(), activity.at ?? Date.now()));
     }
     else endActivity(conversationId);
+  }
+  if (sessionId && (completedFinal || activity.terminal) && lastEnd !== 'stopped' && runningToolCalls(conversationId) === 0) {
+    await considerAutomaticCompaction(conversationId, sessionId, undefined, true);
   }
 
   // Recording an alert does not authorize recovery. Older extension documents also publish

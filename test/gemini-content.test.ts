@@ -2618,3 +2618,115 @@ it('chains Core read to agents.message and agents.finish only through each fresh
   expect(clicks).toBe(3);
   fixture.win.__CLF_CONTENT_RECORDER__?.stop();
 });
+
+it('arms a top-level Gemini Prime opening from its accepted input receipt with a Prime catalog and no connector mention', async () => {
+  const pageFixture = startContentPage('/app', `
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+    <button class="send-button" aria-label="Send"></button>`, {
+    opening: true,
+    toolRows: [{ name: 'apply_patch', description: 'Edit files', inputSchema: { type: 'object' } }]
+  });
+  const editor = pageFixture.win.document.querySelector('.ql-editor');
+  const send = pageFixture.win.document.querySelector('.send-button');
+  let submitted = '';
+  send.addEventListener('click', () => {
+    submitted = editor.textContent;
+    pageFixture.win.setTimeout(() => {
+      pageFixture.win.history.replaceState({}, '', `/app/${CONVERSATION}`);
+      const user = pageFixture.win.document.createElement('user-query');
+      const text = pageFixture.win.document.createElement('div');
+      text.className = 'query-text';
+      text.textContent = submitted;
+      user.append(text);
+      pageFixture.win.document.querySelector('main').append(user);
+      editor.textContent = '';
+      editor.dispatchEvent(new pageFixture.win.InputEvent('input', { bubbles: true }));
+    }, 0);
+  });
+  await vi.waitFor(() => expect(pageFixture.hook()).toBeTruthy());
+  expect(await pageFixture.runtime({ type: 'clf-prepare-desktop-input', id: INPUT_ID, provider: 'gemini' })).toMatchObject({ ready: true });
+  expect(await pageFixture.runtime({ type: 'clf-desktop-input', id: INPUT_ID, provider: 'gemini', conversationId: null })).toEqual({ ok: true });
+  // The opening's catalog is proven by the exact claimed input, never requested unscoped.
+  const catalogs = pageFixture.sent.filter(message => message.type === 'mcp_bridge_tools');
+  expect(catalogs).toEqual([expect.objectContaining({ scope: 'prime', inputId: INPUT_ID, inputOwner: 'gemini-input-fixture' })]);
+  expect(submitted).toContain('apply_patch');
+  // Gemini has no connector: no ChatGPT-style app mention precedes the prompt.
+  expect(submitted.trimStart().startsWith('@')).toBe(false);
+  const owner = pageFixture.hook().geminiMcpOwnerForTest();
+  expect(owner).toMatchObject({ agent: null, agentCommandId: INPUT_ID, role: 'prime' });
+  expect(owner.armed).toMatchObject({ commandId: INPUT_ID, userMessageId: expect.any(String) });
+  pageFixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});
+
+it('dispatches a Gemini Prime apply_patch fence through the Prime catalog and auto-sends its cos-mcp-result', async () => {
+  const fixture = startContentPage(`/app/${CONVERSATION}`, `
+    <user-query><div class="query-text">Create the smoke file.</div></user-query>
+    <model-response><message-content><pre><code class="language-json">{"cos_mcp":true,"surface":"core","name":"apply_patch","arguments":{"patch":"*** Begin Patch\\n*** Add File: smoke.txt\\n+ok\\n*** End Patch"}}</code></pre></message-content></model-response>
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+    <button class="send-button" aria-label="Send"></button>`, {
+    toolRows: [{ name: 'apply_patch', description: 'Edit files', inputSchema: { type: 'object' } }]
+  });
+  const editor = fixture.win.document.querySelector('.ql-editor');
+  let clicks = 0;
+  let resultText = '';
+  fixture.win.document.querySelector('.send-button').addEventListener('click', () => {
+    clicks++;
+    resultText = editor.textContent;
+    fixture.win.setTimeout(() => {
+      const user = fixture.win.document.createElement('user-query');
+      const text = fixture.win.document.createElement('div');
+      text.className = 'query-text';
+      text.textContent = resultText;
+      user.append(text);
+      fixture.win.document.querySelector('main').append(user);
+      editor.textContent = '';
+      editor.dispatchEvent(new fixture.win.InputEvent('input', { bubbles: true }));
+    }, 0);
+  });
+  await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+  fixture.hook().observe();
+  const receipt = fixture.win.CLF_DOM.messages().find((row: any) => row.role === 'user').id;
+  expect(fixture.hook().armGeminiPrimeMcpTurnForTest(CONVERSATION, INPUT_ID, receipt)).toBe(true);
+  await fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
+  await new Promise(resolve => setTimeout(resolve, 1250));
+  await fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
+  await vi.waitFor(() => expect(fixture.bridgeCalls).toHaveLength(1));
+  expect(fixture.bridgeCalls[0]).toMatchObject({ surface: 'core', name: 'apply_patch',
+    conversationId: CONVERSATION, agentCommandId: INPUT_ID });
+  expect(fixture.sent.filter(message => message.type === 'mcp_bridge_tools')).toEqual([
+    expect.objectContaining({ scope: 'prime', conversationId: CONVERSATION, agentCommandId: INPUT_ID })
+  ]);
+  await vi.waitFor(() => expect(clicks).toBe(1));
+  expect(resultText).toContain('cos-mcp-result');
+  expect(resultText).toContain('result for apply_patch');
+  expect(fixture.sent).toContainEqual(expect.objectContaining({ type: 'gemini_mcp_result_intent',
+    conversationId: CONVERSATION, agentCommandId: INPUT_ID, resultTurn: 0 }));
+  fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});
+
+it('never arms a Gemini page that is neither a worker nor a bridge-accepted Prime, and drops Prime on a chat change', async () => {
+  const fixture = startContentPage(`/app/${CONVERSATION}`, `
+    <user-query><div class="query-text">Plain history.</div></user-query>
+    <model-response><message-content><pre><code class="language-cos-mcp">{"surface":"core","name":"exec_command","arguments":{"cmd":"whoami"}}</code></pre></message-content></model-response>
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+    <button class="send-button" aria-label="Send"></button>`, {
+    toolRows: [{ name: 'exec_command', inputSchema: { type: 'object' } }]
+  });
+  await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+  fixture.hook().observe();
+  expect(fixture.hook().geminiMcpOwnerForTest()).toMatchObject({ agent: null, agentCommandId: null, role: null, armed: null });
+  await fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(fixture.bridgeCalls).toHaveLength(0);
+  const receipt = fixture.win.CLF_DOM.messages().find((row: any) => row.role === 'user').id;
+  expect(fixture.hook().armGeminiPrimeMcpTurnForTest(CONVERSATION, INPUT_ID, 'not-the-native-receipt')).toBe(false);
+  expect(fixture.hook().armGeminiPrimeMcpTurnForTest(CONVERSATION, INPUT_ID, receipt)).toBe(true);
+  fixture.win.history.replaceState({}, '', '/app/1111111111111111');
+  fixture.hook().observe();
+  await vi.waitFor(() => expect(fixture.hook().geminiMcpOwnerForTest()).toMatchObject({ role: null, agentCommandId: null }));
+  await fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
+  await new Promise(resolve => setTimeout(resolve, 1250));
+  await fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
+  expect(fixture.bridgeCalls).toHaveLength(0);
+  fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});

@@ -11,6 +11,9 @@ import { selectedSkillInstructions, type SelectedSkill } from './skill-prompt.js
 import { listSkillLibrary } from '../skill-library.js';
 import type { RoutedSkillSelection } from '../../shared/skill-routing.js';
 import { geminiWorkerCoreInstructions } from './gemini-worker-instructions.js';
+import { geminiPrimeCoreInstructions } from './gemini-prime-instructions.js';
+import { pluginManager } from '../plugins/manager.js';
+import { normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
 
 type PromptScope = { sessionId?: string | null; projectId?: string | null; autoSkills?: readonly RoutedSkillSelection[];
   /** Verified broker-owned worker checkout; the selected project is only the source of instructions. */
@@ -19,6 +22,8 @@ type PromptScope = { sessionId?: string | null; projectId?: string | null; autoS
   subAgent?: boolean;
   /** Only for provider-verified Gemini workers. Never change ChatGPT prime/worker prompts. */
   geminiWorker?: boolean;
+  /** The provider chosen at admission. A top-level Gemini opening gets the compact Gemini Prime protocol. */
+  provider?: ChatProvider;
 };
 export type PromptLimits = { maxChars: number; maxBytes: number };
 type ProjectInstructions = { directory: string; text: string; truncated: boolean;
@@ -145,6 +150,11 @@ export function fitSessionPrompt(text: string, core: string, agents: ProjectInst
   return largestFit(0, Math.max(...skills.map(skill => skill.text.length)), n => render(floor, n));
 }
 
+/** Plugin tools the Plugins surface exposes right now; an unavailable manager exposes none. */
+function activePluginToolsCount(): number {
+  try { return pluginManager.tools().length; } catch { return 0; }
+}
+
 /** Opening normal/worker messages only. Callers own first-message eligibility;
  * follow-ups, helpers, handoff requests and resumed bootstraps never call this. */
 export async function prepareSessionPrompt(text: string, scope: PromptScope = {}, budget = limits, authored = text): Promise<string> {
@@ -155,9 +165,20 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
   // admission, so those Skills come from that catalog: only the selected body is read below. Every
   // other Skill the chat can use is still listed, exactly as without routing.
   const library = await listSkillLibrary(scope.autoSkills !== undefined ? { ...skillScope, managedFromCatalog: true } : skillScope);
+  const standing = String(getConfig().mcp?.instructions || '').slice(0, MAX_MCP_INSTRUCTIONS_CHARS);
+  // Gemini Web has no native connector: a top-level Gemini chat requests tools through the
+  // marked cos-mcp fence, so it gets the compact Prime protocol naming only enabled surfaces.
+  const geminiPrime = !scope.geminiWorker && !scope.subAgent && normalizeChatProvider(scope.provider) === 'gemini';
   const core = scope.geminiWorker
-    ? geminiWorkerCoreInstructions(String(getConfig().mcp?.instructions || '').slice(0, MAX_MCP_INSTRUCTIONS_CHARS))
-    : await currentCoreInstructions(library);
+    ? geminiWorkerCoreInstructions(standing)
+    : geminiPrime
+      ? geminiPrimeCoreInstructions({
+        capabilities: effectiveCapabilities(getConfig()),
+        multiAgentEnabled: getConfig().multiAgent.enabled === true,
+        activePluginToolsCount: activePluginToolsCount(),
+        standingInstructions: standing
+      })
+      : await currentCoreInstructions(library);
   const skills = await selectedSkillInstructions(authored, skillScope, library, scope.autoSkills);
   fitSessionPrompt(text, core, null, budget, [], scope.workingDirectory); // Only Core/task overflow is mandatory.
   const found = await projectInstructions(scope);

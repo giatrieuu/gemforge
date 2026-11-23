@@ -197,3 +197,44 @@ it('bounds a large file and refuses invalid file types and revoked access withou
   await saveConfig(defaultConfig());
   await expect(prepareSessionPrompt('Revoked', { projectId: project.id })).rejects.toThrow();
 });
+
+it('frames a top-level Gemini opening with the compact Gemini Prime protocol instead of the ChatGPT connector instructions', async () => {
+  const project = await addProject(directory);
+  await fs.writeFile(path.join(directory, 'AGENTS.md'), 'GEMINI_PRIME_PROJECT_RULE');
+  const config = defaultConfig();
+  const all = Object.fromEntries(Object.keys(config.capabilities).map(key => [key, true])) as typeof config.capabilities;
+  await saveConfig({ ...config, readOnly: false, roots: [{ name: 'work', path: directory }], capabilities: all,
+    multiAgent: { ...config.multiAgent, enabled: true }, mcp: { ...config.mcp, instructions: 'STANDING_RULE_FOR_PRIME' } });
+  const { currentCoreInstructions } = await import('../src/main/mcp/instructions.js');
+  const chatgptCore = await currentCoreInstructions();
+
+  const prime = await prepareSessionPrompt('Create the smoke file', { projectId: project.id, provider: 'gemini' });
+  expect(userPromptText(prime)).toBe('Create the smoke file');
+  expect(prime).toContain('# Gemini Prime in GemForge');
+  expect(prime).toContain('"cos_mcp":true');
+  expect(prime).toMatch(/- core: read, view_image, apply_patch, exec_command, write_stdin, ask_user_to_run, update_plan, agents/);
+  expect(prime).toContain('agents action=spawn');
+  expect(prime).toContain('- desktop:');
+  expect(prime).toContain('STANDING_RULE_FOR_PRIME');
+  expect(prime).toContain('GEMINI_PRIME_PROJECT_RULE');
+  expect(prime).not.toContain(chatgptCore);
+
+  // ChatGPT and legacy (no provider) openings keep the connector instructions unchanged.
+  for (const scope of [{ projectId: project.id }, { projectId: project.id, provider: 'chatgpt' as const }]) {
+    const ordinary = await prepareSessionPrompt('Create the smoke file', scope);
+    expect(ordinary).toContain(chatgptCore);
+    expect(ordinary).not.toContain('# Gemini Prime in GemForge');
+  }
+  // A Gemini worker keeps its own worker protocol even when the provider is named.
+  const worker = await prepareSessionPrompt('Review only', { projectId: project.id, provider: 'gemini', subAgent: true, geminiWorker: true });
+  expect(worker).not.toContain('# Gemini Prime in GemForge');
+
+  // Read-only caps the Prime surface: no writes, no commands, no spawn.
+  await saveConfig({ ...config, readOnly: true, roots: [{ name: 'work', path: directory }], capabilities: all,
+    multiAgent: { ...config.multiAgent, enabled: true } });
+  const readOnly = await prepareSessionPrompt('Look only', { projectId: project.id, provider: 'gemini' });
+  expect(readOnly).toContain('This session cannot change files.');
+  expect(readOnly).not.toMatch(/- core:[^\n]*apply_patch/);
+  expect(readOnly).not.toMatch(/- core:[^\n]*exec_command/);
+  await saveConfig(defaultConfig());
+});

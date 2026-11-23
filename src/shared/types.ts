@@ -460,6 +460,11 @@ export interface MultiAgentSettings {
    * archive; nothing is deleted. Off by default.
    */
   archiveWorkerChats?: boolean;
+  /**
+   * Let Gemini worker chats request apply_patch through the local DOM bridge. Off by default:
+   * a Gemini worker reviews and reports, while the prime owns file changes.
+   */
+  geminiWorkerWrites?: boolean;
 }
 
 /** The user's own additions to what each MCP connector tells the model about itself. */

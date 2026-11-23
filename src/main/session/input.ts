@@ -1112,6 +1112,9 @@ async function materializeOpening(entry: InputEntry): Promise<void> {
     existing.conversationId === entry.conversationId &&
     existing.origin?.kind !== 'worker' && existing.origin?.kind !== 'helper';
   const session = recoveredExactOwner ? existing : await createSession({ reservedId: entry.sessionId,
+    // The provider chosen at admission owns the reserved session: a Gemini opening is a Gemini
+    // session from its first bind, so its Prime prompt, tool lease and MCP calls agree on it.
+    provider: normalizeChatProvider(entry.provider),
     title: userTitle(entry.text, authoredTextOf(entry)), titleSource: 'fallback',
     origin: entry.branch
       ? { kind: 'desktop', fromSessionId: entry.branch.sessionId, agentId: null, task: '',

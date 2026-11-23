@@ -835,6 +835,19 @@ describe('shipped defaults', () => {
     expect((await loadConfig()).multiAgent.archiveWorkerChats).toBe(true);
   });
 
+  it('starts Gemini worker writes off for fresh, legacy and damaged configs and keeps an explicit opt-in', async () => {
+    expect(defaultConfig().multiAgent.geminiWorkerWrites).toBe(false);
+    const saved = JSON.parse(JSON.stringify(defaultConfig())) as Record<string, any>;
+    delete saved.multiAgent.geminiWorkerWrites;
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(saved), 'utf8');
+    expect((await loadConfig()).multiAgent.geminiWorkerWrites).toBe(false);
+    const config = defaultConfig();
+    await saveConfig({ ...config, multiAgent: { ...config.multiAgent, geminiWorkerWrites: true } });
+    expect((await loadConfig()).multiAgent.geminiWorkerWrites).toBe(true);
+    await fs.writeFile(path.join(dir, 'config.json'), '{ definitely-not-json', 'utf8');
+    expect((await loadConfig()).multiAgent.geminiWorkerWrites).toBe(false);
+  });
+
   it('does not turn config corruption into permission consent', async () => {
     await fs.writeFile(path.join(dir, 'config.json'), '{ definitely-not-json', 'utf8');
     const loaded = await loadConfig();

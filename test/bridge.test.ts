@@ -2807,6 +2807,277 @@ describe('MCP-over-DOM bridge gateway', () => {
     }
   });
 
+  // ---------------------------------------------------------------- Gemini Prime (Phase 3)
+
+  const ALL_CAPABILITIES = Object.fromEntries(Object.keys(DEFAULT_CAPABILITIES).map(key => [key, true])) as typeof DEFAULT_CAPABILITIES;
+  const PRIME_CORE_TOOLS = ['read', 'view_image', 'find', 'apply_patch', 'exec_command', 'write_stdin', 'ask_user_to_run',
+    'update_plan', 'agents', 'delete_file'];
+
+  async function primeConfig(patch: { capabilities?: Partial<typeof DEFAULT_CAPABILITIES>; geminiWorkerWrites?: boolean } = {}) {
+    await saveConfig({ ...suiteConfig, readOnly: false,
+      capabilities: { ...ALL_CAPABILITIES, ...patch.capabilities },
+      multiAgent: { ...suiteConfig.multiAgent, enabled: true, geminiWorkerWrites: patch.geminiWorkerWrites ?? false } });
+  }
+
+  async function primeStub() {
+    return startMcpBridgeStub(({ surface, body }) => {
+      if (body['method'] === 'tools/list') {
+        const names = surface === 'core' ? PRIME_CORE_TOOLS : surface === 'desktop' ? ['browser_tabs'] : [];
+        return { jsonrpc: '2.0', id: body['id'], result: { tools: names.map(name => ({ name,
+          description: `${surface} ${name} (spawn, message, status, finish)`, inputSchema: { type: 'object' } })) } };
+      }
+      const params = body['params'] as { name: string };
+      return { jsonrpc: '2.0', id: body['id'], result: { content: [{ type: 'text', text: `${surface}:${params.name} done` }] } };
+    });
+  }
+
+  /** A top-level Gemini input delivered by one exact document, exactly as the extension acknowledges it. */
+  async function deliverGeminiPrimeInput(options: { sessionId?: string | null; conversationId?: string;
+    tab?: number; documentId?: string; ackBrowser?: string; geminiProof?: string } = {}) {
+    const input = await import('../src/main/session/input.js');
+    const id = randomUUID();
+    const claimSource = { tab: options.tab ?? 61, documentId: options.documentId ?? 'gemini-prime-document', navigationEpoch: 0 };
+    const owner = `${claimSource.tab}:${claimSource.documentId}:0`;
+    const conversationId = options.conversationId ?? randomUUID().replaceAll('-', '').slice(0, 16);
+    const target = options.sessionId ? conversationId : null;
+    await input.enqueueInput({ id, sessionId: options.sessionId ?? null, provider: 'gemini', text: 'Prime the local smoke project',
+      mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
+    const claimed = await request('POST', '/input/claim', { body: {
+      id, owner, conversationId: target, requiresAuthorization: true, provider: 'gemini', source: claimSource } });
+    expect(claimed.body.input, JSON.stringify(claimed.body)).toMatchObject({ id, owner });
+    expect((await request('POST', '/input/claim', { body: { id, owner, conversationId: target, authorize: true } })).body).toEqual({ ok: true });
+    // Gemini moves /app to /app/<id> after Send: the receipt names the document's current epoch.
+    const source = { ...claimSource, navigationEpoch: 1 };
+    const ack = await request('POST', '/input/ack', { browser: options.ackBrowser ?? geminiBrowser,
+      ...(options.geminiProof ? { geminiProof: options.geminiProof } : {}),
+      body: { id, owner, conversationId, messageId: `prime-native-user-${id.slice(0, 8)}`, provider: 'gemini', source } });
+    return { id, owner, conversationId, source, ack };
+  }
+
+  async function withCleanInputs(run: () => Promise<void>) {
+    const input = await import('../src/main/session/input.js');
+    input.resetInputForTests();
+    await writeDurableNow('session-input', []);
+    try { await run(); } finally {
+      await writeDurableNow('session-input', []);
+      input.resetInputForTests();
+    }
+  }
+
+  it('unlocks Gemini Prime apply_patch, exec_command, agents.spawn and desktop with timeline correlation and idempotency', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    const stub = await primeStub();
+    await withCleanInputs(async () => {
+      try {
+        const prime = await deliverGeminiPrimeInput();
+        expect(prime.ack.body).toEqual({ ok: true, geminiPrime: true });
+        const session = await findSessionByConversation(prime.conversationId, { requireUnique: true });
+        expect(session).toMatchObject({ conversationId: prime.conversationId, provider: 'gemini' });
+
+        // Unscoped discovery stays fail-closed to the Branch A reviewer catalog.
+        const unscoped = await request('GET', '/mcp-bridge/tools', { browser: geminiBrowser });
+        expect(unscoped.body.tools.map((row: any) => `${row.surface}:${row.tool.name}`))
+          .toEqual(['core:read', 'core:view_image', 'core:agents']);
+        // A verified Prime scope receives every enabled surface and the full agents schema.
+        const scope = { scope: 'prime', conversationId: prime.conversationId, agentCommandId: prime.id, source: prime.source };
+        const catalog = await request('POST', '/mcp-bridge/tools', { browser: geminiBrowser, body: scope });
+        expect(catalog.status).toBe(200);
+        expect(catalog.body.surfaces.map((row: any) => row.surface)).toEqual(['core', 'desktop', 'plugins']);
+        const coreNames = catalog.body.surfaces[0].tools.map((tool: any) => tool.name);
+        expect(coreNames).toEqual(['read', 'view_image', 'apply_patch', 'exec_command', 'write_stdin', 'ask_user_to_run', 'update_plan', 'agents']);
+        expect(catalog.body.surfaces[0].tools.find((tool: any) => tool.name === 'agents').description).toMatch(/spawn/);
+        expect(catalog.body.surfaces[1].tools.map((tool: any) => tool.name)).toEqual(['browser_tabs']);
+        expect((await request('POST', '/mcp-bridge/tools?surface=desktop', { browser: geminiBrowser, body: scope })).body)
+          .toMatchObject({ surface: 'desktop', tools: [expect.objectContaining({ name: 'browser_tabs' })] });
+        expect(await request('POST', '/mcp-bridge/tools', { browser: geminiBrowser,
+          body: { ...scope, source: { ...prime.source, documentId: 'foreign-document' } } }))
+          .toMatchObject({ status: 403, body: { error: 'gemini_prime_scope_unverified' } });
+
+        const base = { conversationId: prime.conversationId, provider: 'gemini', agentCommandId: prime.id, source: prime.source };
+        const calls = [
+          { callId: 'prime-patch-1', surface: 'core', name: 'apply_patch', arguments: { patch: '*** Begin Patch\n*** Add File: smoke.txt\n+ok\n*** End Patch' } },
+          { callId: 'prime-exec-1', surface: 'core', name: 'exec_command', arguments: { cmd: 'node --version' } },
+          { callId: 'prime-spawn-1', surface: 'core', name: 'agents', arguments: { action: 'spawn',
+            workers: [{ task: 'Review smoke.txt', provider: 'chatgpt' }, { task: 'Review smoke.txt', provider: 'gemini' }] } },
+          { callId: 'prime-desktop-1', surface: 'desktop', name: 'browser_tabs', arguments: { action: 'list' } }
+        ];
+        for (const call of calls) {
+          const reply = await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...base, ...call } });
+          expect(reply, call.name).toMatchObject({ status: 200, body: { ok: true, content: [{ type: 'text', text: `${call.surface}:${call.name} done` }] } });
+        }
+        const dispatched = stub.seen.filter(row => row.body['method'] === 'tools/call');
+        expect(dispatched.map(row => `${row.surface}:${(row.body['params'] as any).name}`))
+          .toEqual(['core:apply_patch', 'core:exec_command', 'core:agents', 'desktop:browser_tabs']);
+        for (const [index, row] of dispatched.entries()) {
+          // Timeline attribution: every request id is durably correlated to this Gemini session.
+          expect(row.requestId).toMatch(/^cosmcp_[a-f0-9]{64}$/);
+          expect(requestCorrelation(row.requestId!)).toMatchObject({ conversationId: prime.conversationId,
+            sessionId: session!.id, tool: calls[index]!.name });
+        }
+        // Idempotency ledger: a re-rendered fence replays the stored result and never dispatches twice.
+        const replay = await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...base, ...calls[0] } });
+        expect(replay).toMatchObject({ status: 200, body: { ok: true } });
+        expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser,
+          body: { ...base, ...calls[0], arguments: { patch: 'different' } } }))
+          .toMatchObject({ status: 409, body: { error: 'call_id_conflict' } });
+        expect(stub.seen.filter(row => row.body['method'] === 'tools/call')).toHaveLength(4);
+        const ledger = await readDurable<any>('mcp-bridge-calls');
+        expect(ledger.calls.map((row: any) => row.callId).sort()).toEqual(calls.map(call => call.callId).sort());
+
+        // Exact document custody: navigation, foreign documents, browsers and commands fail closed.
+        const fresh = { ...base, callId: 'prime-fence-check', surface: 'core', name: 'exec_command', arguments: { cmd: 'whoami' } };
+        for (const change of [
+          { source: { ...prime.source, documentId: 'another-gemini-document' } },
+          { source: { ...prime.source, navigationEpoch: prime.source.navigationEpoch + 1 } },
+          { source: { ...prime.source, tab: prime.source.tab + 1 } },
+          { agentCommandId: randomUUID() }
+        ]) {
+          expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...fresh, ...change } }), JSON.stringify(change))
+            .toMatchObject({ status: 409, body: { error: 'invalid_gemini_document_lease' } });
+        }
+        expect(await request('POST', '/mcp-bridge/call', { browser: 'foreigngeminibrowser0001', body: fresh }))
+          .toMatchObject({ status: 409, body: { error: 'invalid_gemini_document_lease' } });
+        expect(stub.seen.filter(row => row.body['method'] === 'tools/call')).toHaveLength(4);
+      } finally { await stub.close(); }
+    });
+  });
+
+  it('fences a superseded Gemini Prime document, disabled capabilities and an unenrolled production browser', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    const stub = await primeStub();
+    await withCleanInputs(async () => {
+      try {
+        const first = await deliverGeminiPrimeInput();
+        expect(first.ack.body).toEqual({ ok: true, geminiPrime: true });
+        const session = await findSessionByConversation(first.conversationId, { requireUnique: true });
+        const call = { conversationId: first.conversationId, provider: 'gemini', agentCommandId: first.id, source: first.source,
+          callId: 'prime-read-before', surface: 'core', name: 'read', arguments: { paths: ['README.md'] } };
+        expect((await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: call })).status).toBe(200);
+
+        // A later app-owned send in the same chat, from another document, supersedes the old lease.
+        const second = await deliverGeminiPrimeInput({ sessionId: session!.id, conversationId: first.conversationId,
+          tab: 62, documentId: 'gemini-prime-document-2' });
+        expect(second.ack.body).toEqual({ ok: true, geminiPrime: true });
+        expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...call, callId: 'prime-read-stale' } }))
+          .toMatchObject({ status: 409, body: { error: 'invalid_gemini_document_lease' } });
+        const current = { ...call, agentCommandId: second.id, source: second.source };
+        expect((await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...current, callId: 'prime-read-current' } })).status).toBe(200);
+
+        // Capability off: the tool is neither advertised nor executable.
+        await primeConfig({ capabilities: { command: false } });
+        const catalog = await request('POST', '/mcp-bridge/tools?surface=core', { browser: geminiBrowser,
+          body: { scope: 'prime', conversationId: second.conversationId, agentCommandId: second.id, source: second.source } });
+        expect(catalog.body.tools.map((tool: any) => tool.name)).not.toContain('exec_command');
+        expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...current,
+          callId: 'prime-exec-disabled', name: 'exec_command', arguments: { cmd: 'whoami' } } }))
+          .toMatchObject({ status: 403, body: { error: 'gemini_prime_tool_disabled' } });
+        await primeConfig({ capabilities: { screen: false, control: false, clipboardRead: false, clipboardWrite: false } });
+        expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...current,
+          callId: 'prime-desktop-disabled', surface: 'desktop', name: 'browser_tabs', arguments: {} } }))
+          .toMatchObject({ status: 403, body: { error: 'gemini_prime_tool_disabled' } });
+        expect(stub.seen.filter(row => row.body['method'] === 'tools/call').map(row => (row.body['params'] as any).name))
+          .toEqual(['read', 'read']);
+
+        // Production without the enrolled profile proof: no catalog, no call, no lease.
+        delete process.env.COS_GEMINI_STAGING;
+        expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...current, callId: 'prime-unenrolled' } }))
+          .toMatchObject({ status: 409, body: { error: 'gemini_main_browser_not_enrolled' } });
+        const unproven = await deliverGeminiPrimeInput({ tab: 63, documentId: 'gemini-prime-document-3' });
+        expect(unproven.ack.body).toEqual({ ok: true });
+        process.env.COS_GEMINI_STAGING = '1';
+        expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { conversationId: unproven.conversationId,
+          provider: 'gemini', agentCommandId: unproven.id, source: unproven.source, callId: 'prime-never-minted',
+          surface: 'core', name: 'read', arguments: {} } }))
+          .toMatchObject({ status: 409, body: { error: 'invalid_gemini_document_lease' } });
+      } finally { await stub.close(); }
+    });
+  });
+
+  it('keeps a Gemini worker on Branch A: no agents.spawn or Prime catalog, apply_patch only with geminiWorkerWrites', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    const parent = randomUUID().replaceAll('-', '').slice(0, 16);
+    await createSession({ conversationId: parent });
+    spawn({ workers: [{ task: 'Review the smoke file', provider: 'gemini', model: 'neon', reasoning_effort: 'high' }],
+      caller: { conversationId: parent } });
+    await waitForOpened(1);
+    const worker = await openGeminiWorker(0, parent);
+    const stub = await primeStub();
+    const base = { conversationId: worker.conversationId, provider: 'gemini', agentCommandId: worker.commandId, source: worker.source };
+    try {
+      expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...base, callId: 'worker-spawn',
+        surface: 'core', name: 'agents', arguments: { action: 'spawn', workers: [{ task: 'Escalate', provider: 'chatgpt' }] } } }))
+        .toMatchObject({ status: 403, body: { error: 'gemini_reviewer_read_only' } });
+      for (const [name, args] of [['apply_patch', { patch: 'x' }], ['exec_command', { cmd: 'whoami' }]] as const) {
+        expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...base, callId: `worker-${name}`,
+          surface: 'core', name, arguments: args } }))
+          .toMatchObject({ status: 403, body: { error: 'gemini_reviewer_read_only' } });
+      }
+      expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...base, callId: 'worker-desktop',
+        surface: 'desktop', name: 'browser_tabs', arguments: {} } }))
+        .toMatchObject({ status: 403, body: { error: 'gemini_reviewer_read_only' } });
+      expect(await request('POST', '/mcp-bridge/tools', { browser: geminiBrowser, body: {
+        scope: 'prime', conversationId: worker.conversationId, agentCommandId: worker.commandId, source: worker.source } }))
+        .toMatchObject({ status: 403, body: { error: 'gemini_prime_scope_unverified' } });
+
+      await primeConfig({ geminiWorkerWrites: true });
+      const catalog = await request('GET', '/mcp-bridge/tools?surface=core', { browser: geminiBrowser });
+      expect(catalog.body.tools.map((tool: any) => tool.name)).toEqual(['read', 'view_image', 'apply_patch', 'agents']);
+      expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...base, callId: 'worker-apply-opted-in',
+        surface: 'core', name: 'apply_patch', arguments: { patch: 'x' } } }))
+        .toMatchObject({ status: 200, body: { ok: true } });
+      expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...base, callId: 'worker-spawn-opted-in',
+        surface: 'core', name: 'agents', arguments: { action: 'spawn', workers: [{ task: 'Escalate', provider: 'chatgpt' }] } } }))
+        .toMatchObject({ status: 403, body: { error: 'gemini_reviewer_read_only' } });
+      expect(stub.seen.filter(row => row.body['method'] === 'tools/call').map(row => (row.body['params'] as any).name))
+        .toEqual(['apply_patch']);
+    } finally { await stub.close(); }
+  });
+
+  it('continues a committed Gemini Compact & Resume as a Prime only in its exact destination document', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    const from = randomUUID().replaceAll('-', '').slice(0, 16);
+    const session = await createSession({ conversationId: from, provider: 'gemini', title: 'Gemini Prime before compaction' });
+    const token = await readyContinuation(session.id, 'NEXT — keep building the smoke project as Gemini Prime.', from);
+    const command = queueResume(session.id, token)!;
+    expect(command).not.toBeNull();
+    await waitForOpened(1);
+    const client = 'gemini-resume-page';
+    const source = { tab: 71, documentId: 'gemini-resume-document', navigationEpoch: 0 };
+    const redeemed = await request('POST', '/commands/redeem', { browser: geminiBrowser, body: { id: command.id, client, provider: 'gemini', source } });
+    expect(redeemed.status, JSON.stringify(redeemed.body)).toBe(200);
+    // Its leased command proves the Prime catalog for the fresh chat's bootstrap.
+    const stub = await primeStub();
+    try {
+      expect((await request('POST', '/mcp-bridge/tools', { browser: geminiBrowser,
+        body: { scope: 'prime', commandId: command.id, client, source } })).status).toBe(200);
+      expect(await request('POST', '/mcp-bridge/tools', { browser: geminiBrowser,
+        body: { scope: 'prime', commandId: command.id, client: 'another-page', source } }))
+        .toMatchObject({ status: 403, body: { error: 'gemini_prime_scope_unverified' } });
+      const destination = randomUUID().replaceAll('-', '').slice(0, 16);
+      const routed = { ...source, navigationEpoch: 1 };
+      const ack = await request('POST', '/commands/ack', { browser: geminiBrowser, body: {
+        id: command.id, client, status: 'sent', conversationId: destination, provider: 'gemini', source: routed } });
+      expect(ack).toMatchObject({ status: 200, body: { committed: true } });
+      expect(await findSessionByConversation(destination, { requireUnique: true })).toMatchObject({ id: session.id, provider: 'gemini' });
+      const call = { conversationId: destination, provider: 'gemini', agentCommandId: command.id, source: routed,
+        callId: 'resume-prime-exec', surface: 'core', name: 'exec_command', arguments: { cmd: 'node --version' } };
+      expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: call }))
+        .toMatchObject({ status: 200, body: { ok: true } });
+      expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...call, callId: 'resume-prime-old-chat', conversationId: from } }))
+        .toMatchObject({ status: 409 });
+      expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...call, callId: 'resume-prime-old-epoch', source } }))
+        .toMatchObject({ status: 409, body: { error: 'invalid_gemini_document_lease' } });
+    } finally { await stub.close(); }
+  });
+
   it('proves a unique session before dispatch, passes exact request ownership and replays by callId', async () => {
     await pair();
     const conversationId = randomUUID().replaceAll('-', '').slice(0, 16);

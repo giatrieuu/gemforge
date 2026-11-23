@@ -313,6 +313,13 @@
   // app will only accept lost-ACK recovery when this full random id still names the leased worker
   // command that opened this document. It comes only from the extension's redeemed command.
   let agentCommandId = null;
+  /**
+   * Which Gemini DOM-bridge authority this page's armed MCP turn holds: 'worker' for an
+   * app-opened worker (`agent` set), 'prime' for a top-level Gemini Prime whose app-owned
+   * input or Compact & Resume receipt the bridge accepted, null for neither. The bridge
+   * re-proves every call; this only decides whether the page scans for a tool fence.
+   */
+  let geminiMcpRole = null;
 
   const queue = [];
   const queueSizes = new WeakMap();
@@ -3044,6 +3051,7 @@
         // the worker". A tab that has left the worker's chat is nobody's worker.
         agent = null;
         agentCommandId = null;
+        geminiMcpRole = null;
         resetConversation();
         // New Chat can be reached from an older chat in the same document. Retire that
         // old recording normally, transferring only this dispatched opening to its first
@@ -4710,7 +4718,7 @@
     // Only the specific native user row proven by CLF_DOM.send's fresh-message
     // receipt can authorize a later assistant tool fence. The visible "latest
     // user" is not sufficient: a remount or another user Send may change it.
-    if (!isGeminiProvider() || !agent || !commandId || agentCommandId !== commandId ||
+    if (!isGeminiProvider() || !geminiMcpActor() || !commandId || agentCommandId !== commandId ||
         !userMessageId || !target || CLF_DOM.conversationId() !== target) {
       geminiMcpArmState = 'owner-or-route-refused';
       return false;
@@ -4870,7 +4878,7 @@
     const receipt = proof?.resultReceipt;
     if (!receipt || proof.epoch !== epoch || proof.conversationId !== conversationId ||
         CLF_DOM.conversationId() !== proof.conversationId ||
-        !agent || agentCommandId !== proof.commandId ||
+        !geminiMcpActor() || agentCommandId !== proof.commandId ||
         Date.now() - receipt.at > 40_000 || Date.now() < receipt.at) return false;
     // No positional fallback to a recent user: require the exact immediately
     // preceding assistant that dispatched the authenticated result, exactly
@@ -4896,7 +4904,7 @@
     // CLF_DOM.send returns, so its presentation id cannot alone grant the
     // next MCP turn. Bind a single successor to the authenticated preceding
     // assistant and the original Send callback's complete result receipt.
-    if (!owner || !agent || !commandId || agentCommandId !== commandId ||
+    if (!owner || !geminiMcpActor() || !commandId || agentCommandId !== commandId ||
         !geminiMcpConversationCurrent(owner) ||
         !acceptedResultUser?.id || !acceptedResultUser.node ||
         acceptedResultUser.conversationId !== owner.conversationId ||
@@ -4945,7 +4953,7 @@
   }
 
   function geminiNativeFinalCandidate(proof) {
-    if (!proof || proof.dispatched || !agent || agentCommandId !== proof.commandId ||
+    if (!proof || proof.dispatched || !geminiMcpActor() || agentCommandId !== proof.commandId ||
         proof.epoch !== epoch || proof.conversationId !== conversationId ||
         // `generating` is the ChatGPT Fiber recorder's lifecycle. After an
         // app-authored cos-mcp-result it can remain true despite a *completed*
@@ -5105,27 +5113,37 @@
     return tools;
   }
 
-  async function loadGeminiMcpTools(current = () => true) {
-    if (Array.isArray(geminiMcpTools)) return geminiMcpTools;
-    if (geminiMcpToolsFlight) return geminiMcpToolsFlight;
-    geminiMcpToolsFlight = (async () => {
-      const reply = await ask({ type: 'mcp_bridge_tools' }, current);
+  async function loadGeminiMcpTools(current = () => true, scope = null) {
+    // Worker and Prime catalogs differ; never serve one from the other's cache.
+    const key = scope?.scope === 'prime' ? 'prime' : 'worker';
+    if (Array.isArray(geminiMcpTools?.[key])) return geminiMcpTools[key];
+    if (geminiMcpToolsFlight?.[key]) return geminiMcpToolsFlight[key];
+    const flight = (async () => {
+      const reply = await ask(key === 'prime' ? { type: 'mcp_bridge_tools', ...scope } : { type: 'mcp_bridge_tools' }, current);
       if (!current()) return null;
       const tools = readGeminiMcpTools(reply);
-      if (tools) geminiMcpTools = tools;
+      if (tools) geminiMcpTools = { ...(geminiMcpTools || {}), [key]: tools };
       return tools;
-    })().finally(() => { geminiMcpToolsFlight = null; });
-    return geminiMcpToolsFlight;
+    })().finally(() => {
+      if (geminiMcpToolsFlight?.[key] === flight) delete geminiMcpToolsFlight[key];
+    });
+    geminiMcpToolsFlight = { ...(geminiMcpToolsFlight || {}), [key]: flight };
+    return flight;
   }
 
-  async function withGeminiMcpBootstrap(text, cacheKey, current = () => true) {
+  /** A page scans for tool fences only for a worker it opened or a bridge-accepted Prime turn. */
+  function geminiMcpActor() {
+    return Boolean(agent) || geminiMcpRole === 'prime';
+  }
+
+  async function withGeminiMcpBootstrap(text, cacheKey, current = () => true, scope = null) {
     const original = String(text || '');
     if (!isGeminiProvider() || !CLF_DOM.isNewChatPage?.() || original.includes(GEMINI_MCP_BOOTSTRAP_HEADER)) return original;
     if (cacheKey && geminiMcpBootstrapCache.has(cacheKey)) {
       const block = geminiMcpBootstrapCache.get(cacheKey);
       return block ? `${original}${original ? '\n\n' : ''}${block}` : original;
     }
-    const tools = await loadGeminiMcpTools(current);
+    const tools = await loadGeminiMcpTools(current, scope);
     if (!current()) return null;
     if (!tools || tools.length === 0) {
       if (cacheKey) geminiMcpBootstrapCache.set(cacheKey, '');
@@ -5363,7 +5381,7 @@
   async function dispatchGeminiMcpBlocks(proof, owner, found) {
     const { conversationId: ownerConversation, commandId, resultTurn } = proof;
     const { blocks } = found;
-    const commandCurrent = () => geminiNativeMcpTurn === proof && agent && agentCommandId === commandId &&
+    const commandCurrent = () => geminiNativeMcpTurn === proof && geminiMcpActor() && agentCommandId === commandId &&
       geminiMcpConversationCurrent(owner);
     const sourceCurrent = () => {
       if (!commandCurrent() || !geminiMcpAssistantCurrent(owner)) return false;
@@ -5374,7 +5392,8 @@
     };
     const ready = () => sourceCurrent() && !CLF_DOM.composerAuthoredText().trim();
     if (!ready()) return false;
-    const tools = await loadGeminiMcpTools(ready);
+    const tools = await loadGeminiMcpTools(ready, !agent && geminiMcpRole === 'prime'
+      ? { scope: 'prime', conversationId: ownerConversation, agentCommandId: commandId } : null);
     if (!ready() || !tools) return false;
     const outputs = [];
     // Generated call IDs stay stable through DOM re-keying. MAIN's own
@@ -13550,7 +13569,10 @@
       const bootstrapCurrent = () => stillOnTarget() && CLF_DOM.isNewChatPage() &&
         !generating && !CLF_DOM.generating() && CLF_DOM.composerVisible() && CLF_DOM.composerWritable() &&
         !CLF_DOM.composerAuthoredText().trim() && !CLF_DOM.hasComposerAttachments();
-      const bootstrapped = await withGeminiMcpBootstrap(boot.text, `command:${boot.id}`, bootstrapCurrent);
+      // A Gemini Compact & Resume continues a top-level Prime: its leased command proves the
+      // Prime catalog. A worker keeps the reviewer catalog.
+      const bootstrapped = await withGeminiMcpBootstrap(boot.text, `command:${boot.id}`, bootstrapCurrent,
+        boot.type === 'resume' ? { scope: 'prime', commandId: boot.id, client: RUN_ID } : null);
       if (bootstrapped === null || !bootstrapCurrent()) {
         return void (await fail(t(
           'content_bootstrap_fresh_chat_changed',
@@ -14023,6 +14045,7 @@
     }
     agent = boot.agent || null;
     agentCommandId = agent && typeof boot.id === 'string' ? boot.id : null;
+    geminiMcpRole = agent ? 'worker' : null;
     if (geminiBootstrap && boot.type === 'worker') geminiNativeAcceptedAt = Date.now();
 
     // A resume is committed from its unique server-authored marker: refreshFiber() performs that
@@ -14167,6 +14190,13 @@
       } else if (validAck(acknowledged)) {
         geminiAckDeliveryPhase = 'arm-owner-gate-refused';
       }
+    } else if (geminiBootstrap && boot.type === 'resume' && !agent && committedGeminiWorkerAck(acknowledged) &&
+        acceptedBootstrap?.conversationId === found && acceptedBootstrap.epoch === epoch) {
+      // The committed Gemini Compact & Resume ACK is the bridge's Prime lease for this exact
+      // document. Arm only the accepted destination opening row; the bridge re-proves each call.
+      geminiMcpRole = 'prime';
+      agentCommandId = boot.id;
+      armGeminiNativeMcpTurn(found, boot.id, acceptedBootstrap.messageId);
     }
     await clearAcknowledgedBootstrap(validAck(acknowledged) ? acknowledged : null);
     } finally { bootstrapDraft.dispose(); }
@@ -15404,7 +15434,10 @@
         const bootstrapKey = typeof input.sessionId === 'string' && input.sessionId
           ? `session:${input.sessionId}`
           : `input:${input.id}`;
-        const bootstrapped = await withGeminiMcpBootstrap(input.text, bootstrapKey, bootstrapCurrent);
+        // A top-level Gemini opening is a Prime: this claimed input proves the Prime catalog.
+        // A decision helper keeps the reviewer catalog.
+        const bootstrapped = await withGeminiMcpBootstrap(input.text, bootstrapKey, bootstrapCurrent,
+          input.purpose !== 'decision' && input.lifetime !== 'temporary-planner' ? { scope: 'prime', inputId: input.id, inputOwner: input.owner } : null);
         if (bootstrapped === null || !bootstrapCurrent()) return fail('The fresh Gemini chat changed before tool discovery.');
         input.text = bootstrapped;
       }
@@ -15618,7 +15651,8 @@
       }, matchesSubmittedBootstrap, DESKTOP_RECEIPT_MS, noteWithdraw,
       // A person's message asking for a picture goes out without the mention (the app decides:
       // ChatGPT switches its own image tool off for a message that mentions an app).
-      input.purpose === 'decision' || (input.coreMention === false && !input.recovery && !agent) ? null
+      // Gemini has no connector to mention: its Prime reaches tools through the DOM bridge.
+      gemini || input.purpose === 'decision' || (input.coreMention === false && !input.recovery && !agent) ? null
         : input.recovery || agent ? currentCoreMention()
           // Plugins replaces Core only on ordinary prompts, and only this computer's own Plugins app;
           // when that app is not found the message keeps Core rather than going out with no app.
@@ -15730,6 +15764,15 @@
       // rejected/cancelled claim, trusted edit, replacement editor or route preserves it.
       if (accepted && sendingTarget() && CLF_DOM.messages().filter(row => row.role === 'user').at(-1)?.id === receipt.user.id) {
         try { await draft.clear(); } catch { /* Unprovable native cleanup preserves the draft. */ }
+      }
+      // A top-level Gemini Prime: the bridge minted this exact document's tool lease from the
+      // receipt it just took (not mere outbox custody). Arm the one accepted native user row
+      // so its final assistant fence may request tools; every call is re-proved by the bridge.
+      if (accepted && gemini && !agent && acknowledged?.queued !== true && input.purpose !== 'decision' &&
+          !temporary && deliveredConversation && receipt.user?.id && sendingTarget()) {
+        geminiMcpRole = 'prime';
+        agentCommandId = input.id;
+        armGeminiNativeMcpTurn(deliveredConversation, input.id, receipt.user.id);
       }
       return accepted;
     } catch (error) {
@@ -16773,6 +16816,15 @@
         agentCommandId = commandId;
         return armGeminiNativeMcpTurn(target, commandId, userMessageId);
       },
+      /** A top-level Gemini Prime turn: no worker identity, only the bridge-accepted command. */
+      armGeminiPrimeMcpTurnForTest: (target, commandId, userMessageId = null) => {
+        agent = null;
+        geminiMcpRole = 'prime';
+        agentCommandId = commandId;
+        return armGeminiNativeMcpTurn(target, commandId, userMessageId);
+      },
+      geminiMcpOwnerForTest: () => ({ agent, agentCommandId, role: geminiMcpRole,
+        armed: geminiNativeMcpTurn ? { commandId: geminiNativeMcpTurn.commandId, userMessageId: geminiNativeMcpTurn.userMessageId } : null }),
       dispatchGeminiNativeMcpIfSettledForTest: dispatchGeminiNativeMcpIfSettled,
       setActivityWakeForTest: (on) => {
         testActivityWake = on === true;

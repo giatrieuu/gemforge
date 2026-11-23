@@ -276,7 +276,8 @@ import { completeImageExport, IMAGE_EXPORT_BODY_BYTES, pendingImageExports } fro
 import { bindAgentWorkspace } from './workspace.js';
 import { extensionUpdateOffer, materializedExtensionBuild, prepareExtensionUpdate, preservesSharedExtension, shippedExtensionBuild, splitGeminiExtensionBuild } from './extension-path.js';
 import { bridgeMcpEndpointUrl, bridgeMcpEndpointUrls, localBridgeHeaders } from './mcp/bridge-endpoint.js';
-import { SURFACE_IDS, type SurfaceId } from './mcp/surfaces.js';
+import { SURFACE_IDS, surfaceIsUseful, type SurfaceId } from './mcp/surfaces.js';
+import { geminiPrimeCoreTools } from './session/gemini-prime-instructions.js';
 
 /** Fixed candidates so the extension can find the app without being told a port. */
 export const DEFAULT_PORTS = BROWSER_BRIDGE_AUTO_PORTS;
@@ -626,6 +627,26 @@ interface GeminiBridgeWorkerLease {
   runId: string;
 }
 
+/**
+ * Exact authority of one top-level (non-worker) Gemini Prime turn chain.
+ *
+ * Minted only from an app-owned send receipt: a Gemini `/input/ack` or a committed Gemini
+ * Compact & Resume `/commands/ack`, each carrying the authenticated sending document. The
+ * newest receipt for a conversation supersedes every earlier one, so a stale page or an old
+ * command id can never keep a tool lease after the person (or Goal/Loop) sent again.
+ */
+interface GeminiBridgePrimeLease {
+  document: GeminiBridgeDocument;
+  conversationId: string;
+  /** The input id or resume command id the page echoes as `agentCommandId`. */
+  commandId: string;
+  mintedAt: number;
+}
+
+type GeminiBridgeAuthority =
+  | { kind: 'worker'; lease: GeminiBridgeWorkerLease }
+  | { kind: 'prime'; lease: GeminiBridgePrimeLease };
+
 interface CommandReceipt {
   id: string;
   client: string | null;
@@ -820,8 +841,135 @@ function geminiWorkerLease(conversation: string, commandId: string | undefined, 
   return lease;
 }
 
+/** One lease per Gemini Prime conversation: the newest app-owned send receipt. */
+const geminiPrimeLeases = new Map<string, GeminiBridgePrimeLease>();
+const GEMINI_PRIME_LEASE_LIMIT = 512;
+
+function mintGeminiPrimeLease(conversation: string, commandId: string, document: GeminiBridgeDocument): void {
+  geminiPrimeLeases.delete(conversation);
+  geminiPrimeLeases.set(conversation, { document, conversationId: conversation, commandId, mintedAt: Date.now() });
+  while (geminiPrimeLeases.size > GEMINI_PRIME_LEASE_LIMIT) geminiPrimeLeases.delete(geminiPrimeLeases.keys().next().value!);
+}
+
+/**
+ * The one Gemini DOM-bridge authority check (Branch A worker vs Branch B Prime).
+ *
+ * A conversation owned by a worker slot is judged ONLY by its worker lease, and a chat that
+ * was ever a worker never becomes a Prime by finishing. Everything else needs the exact
+ * Prime lease minted from its newest send receipt, bound to the same browser, tab, document
+ * and navigation epoch.
+ */
+function authorizeGeminiBridgeSession(conversation: string, commandId: string | undefined,
+  source: GeminiBridgeDocument | undefined): GeminiBridgeAuthority | null {
+  if (!commandId || !source) return null;
+  if (agentInfoForOwnedConversation(conversation)?.role === 'worker') {
+    const lease = geminiWorkerLease(conversation, commandId, source);
+    return lease ? { kind: 'worker', lease } : null;
+  }
+  if (isWorkerConversation(conversation) || retiredWorkerForConversation(conversation) !== null) return null;
+  const lease = geminiPrimeLeases.get(conversation);
+  if (!lease || lease.commandId !== commandId || lease.conversationId !== conversation ||
+      !sameGeminiBridgeDocument(lease.document, source)) return null;
+  return { kind: 'prime', lease };
+}
+
+/** Whether this exact Gemini document may currently request local tools for this conversation. */
+function geminiBridgeAuthorized(input: Pick<McpBridgeCallInput, 'conversationId' | 'agentCommandId' | 'source'>): boolean {
+  return authorizeGeminiBridgeSession(input.conversationId, input.agentCommandId, input.source) !== null;
+}
+
+/**
+ * Whether a Prime-scoped catalog request comes from a document that holds Prime work.
+ *
+ * Reading the catalog executes nothing, but it still names exactly one of: a current Prime
+ * lease (conversation + agentCommandId), a top-level Gemini input this document has claimed
+ * and not yet sent (its opening bootstrap), or a Gemini Compact & Resume command this page
+ * has leased. A worker chat, a decision helper or a foreign document gets no Prime catalog.
+ */
+async function geminiPrimeCatalogPermitted(req: http.IncomingMessage, body: Record<string, unknown>): Promise<boolean> {
+  const source = geminiBridgeDocument(body['source'], browserOf(req));
+  if (!source) return false;
+  const conversation = conversationId(body['conversationId']);
+  if (conversation && typeof body['agentCommandId'] === 'string')
+    return authorizeGeminiBridgeSession(conversation, body['agentCommandId'], source)?.kind === 'prime';
+  if (typeof body['inputId'] === 'string' && typeof body['inputOwner'] === 'string') {
+    const owner = body['inputOwner'];
+    if (!owner.startsWith(`${source.tab}:${source.documentId}:`)) return false;
+    const row = (await listInputs()).find(entry => entry.id === body['inputId'] && entry.owner === owner);
+    return Boolean(row && row.state === 'browser' && normalizeChatProvider(row.provider) === 'gemini' &&
+      row.purpose !== 'decision' && row.lifetime !== 'temporary-planner' &&
+      (!row.conversationId || !(isWorkerConversation(row.conversationId) || retiredWorkerForConversation(row.conversationId) !== null)));
+  }
+  if (typeof body['commandId'] === 'string' && typeof body['client'] === 'string' && body['client']) {
+    const command = commands.find(entry => entry.id === body['commandId']);
+    if (!command || command.spec.type !== 'resume' || command.claimedAt === null || command.owner !== body['client']) return false;
+    return normalizeChatProvider((await getSession(command.spec.sessionId))?.provider) === 'gemini';
+  }
+  return false;
+}
+
+/**
+ * Branch B minting from a delivered top-level Gemini input. Never fails the receipt itself:
+ * delivery stays acknowledged; only the tool lease is withheld when any proof is missing.
+ */
+async function mintGeminiPrimeInputLease(req: http.IncomingMessage, entry: { id: string; owner?: string | null;
+  provider?: ChatProvider; purpose?: string; lifetime?: string }, body: Record<string, unknown>, conversation: string | null): Promise<boolean> {
+  if (!conversation || body['provider'] !== 'gemini' || normalizeChatProvider(entry.provider) !== 'gemini' ||
+      entry.purpose === 'decision' || entry.lifetime === 'temporary-planner' || typeof entry.owner !== 'string') return false;
+  const source = geminiBridgeDocument(body['source'], browserOf(req));
+  if (!source || !entry.owner.startsWith(`${source.tab}:${source.documentId}:`)) return false;
+  if (process.env.COS_GEMINI_STAGING !== '1' && !mainGeminiRequestPermitted(req)) return false;
+  if (agentInfoForOwnedConversation(conversation)?.role === 'worker' || isWorkerConversation(conversation) ||
+      retiredWorkerForConversation(conversation) !== null) return false;
+  const session = await findSessionByConversation(conversation, { requireUnique: true });
+  if (!session || session.conversationId !== conversation || normalizeChatProvider(session.provider) !== 'gemini') return false;
+  mintGeminiPrimeLease(conversation, entry.id, source);
+  return true;
+}
+
+/** Branch B minting from a committed Gemini Compact & Resume into its fresh destination chat. */
+async function mintGeminiPrimeResumeLease(req: http.IncomingMessage, commandId: string, receipt: CommandReceipt,
+  body: Record<string, unknown>): Promise<boolean> {
+  const conversation = receipt.conversationId;
+  if (!receipt.committed || !conversation || body['provider'] !== 'gemini' || body['status'] !== 'sent') return false;
+  const source = geminiBridgeDocument(body['source'], browserOf(req));
+  if (!source) return false;
+  if (process.env.COS_GEMINI_STAGING !== '1' && !mainGeminiRequestPermitted(req)) return false;
+  if (agentInfoForOwnedConversation(conversation)?.role === 'worker' || isWorkerConversation(conversation) ||
+      retiredWorkerForConversation(conversation) !== null) return false;
+  const session = await findSessionByConversation(conversation, { requireUnique: true });
+  if (!session || session.conversationId !== conversation || normalizeChatProvider(session.provider) !== 'gemini') return false;
+  mintGeminiPrimeLease(conversation, commandId, source);
+  return true;
+}
+
+/** Core tools a Gemini Prime may use under the current effective capabilities. */
+function geminiPrimeCoreToolNames(): Set<string> {
+  const config = getConfig();
+  return new Set(geminiPrimeCoreTools(effectiveCapabilities(config), config.multiAgent.enabled === true));
+}
+
+/** Surfaces a Gemini Prime may see; the per-surface MCP server still enforces every tool. */
+function geminiPrimeSurfaces(): SurfaceId[] {
+  const surfaces: SurfaceId[] = ['core'];
+  if (surfaceIsUseful('desktop', effectiveCapabilities(getConfig())) && validateMcpBridgeEndpoint('desktop')) surfaces.push('desktop');
+  if (validateMcpBridgeEndpoint('plugins')) surfaces.push('plugins');
+  return surfaces;
+}
+
+function geminiPrimeToolAllowed(input: { surface: SurfaceId; name: string }): boolean {
+  if (input.surface === 'core') return geminiPrimeCoreToolNames().has(input.name);
+  return geminiPrimeSurfaces().includes(input.surface);
+}
+
+/** Branch A: the reviewer table, plus apply_patch only when the user opted Gemini workers into writes. */
+function geminiWorkerCoreToolNames(): Set<string> {
+  return getConfig().multiAgent.geminiWorkerWrites === true
+    ? new Set([...GEMINI_BRIDGE_CORE_TOOLS, 'apply_patch']) : GEMINI_BRIDGE_CORE_TOOLS;
+}
+
 function geminiMcpToolAllowed(input: { surface: SurfaceId; name: string; args?: Record<string, unknown> }): boolean {
-  if (input.surface !== 'core' || !GEMINI_BRIDGE_CORE_TOOLS.has(input.name)) return false;
+  if (input.surface !== 'core' || !geminiWorkerCoreToolNames().has(input.name)) return false;
   if (input.name !== 'agents') return true;
   const args = input.args;
   if (args?.['action'] === 'finish' || args?.['action'] === 'status') return true;
@@ -1084,7 +1232,7 @@ async function completeMcpBridgeCall(record: McpBridgeCallRecord, response: McpB
 
 async function performMcpBridgeCall(input: McpBridgeCallInput, key: string, fingerprint: string): Promise<McpBridgeCallResult> {
   const gemini = input.provider === 'gemini';
-  if (gemini && !geminiWorkerLease(input.conversationId, input.agentCommandId, input.source)) {
+  if (gemini && !geminiBridgeAuthorized(input)) {
     return { status: 409, body: { error: 'invalid_gemini_document_lease' } };
   }
   try {
@@ -1110,21 +1258,26 @@ async function performMcpBridgeCall(input: McpBridgeCallInput, key: string, fing
   if (normalizeChatProvider(session.provider) !== normalizeChatProvider(input.provider)) {
     return { status: 409, body: { error: 'mcp_provider_mismatch' } };
   }
-  // The Gemini Web page is an untrusted model output surface. During the initial
-  // rollout it may review files and report to its prime, but it cannot acquire
-  // write, terminal, browser-control or plugin powers by emitting a cos-mcp fence.
-  // A browser document alone is not evidence of a worker assignment.
+  // The Gemini Web page is an untrusted model output surface. A browser document alone is
+  // never authority: Branch A (a worker slot) keeps the reviewer table, while Branch B (a
+  // top-level Prime minted from an app-owned send receipt) gets the enabled surfaces only.
+  const authority = gemini ? authorizeGeminiBridgeSession(input.conversationId, input.agentCommandId, input.source) : null;
   if (gemini) {
-    const owner = agentInfoForOwnedConversation(input.conversationId);
-    if (!owner || owner.role !== 'worker' || normalizeChatProvider(owner.provider) !== 'gemini') {
-      return { status: 409, body: { error: 'gemini_worker_identity_unconfirmed' } };
-    }
-    if (!geminiMcpToolAllowed(input)) {
-      return { status: 403, body: { error: 'gemini_reviewer_read_only' } };
+    if (!authority) return { status: 409, body: { error: 'invalid_gemini_document_lease' } };
+    if (authority.kind === 'worker') {
+      const owner = agentInfoForOwnedConversation(input.conversationId);
+      if (!owner || owner.role !== 'worker' || normalizeChatProvider(owner.provider) !== 'gemini') {
+        return { status: 409, body: { error: 'gemini_worker_identity_unconfirmed' } };
+      }
+      if (!geminiMcpToolAllowed(input)) {
+        return { status: 403, body: { error: 'gemini_reviewer_read_only' } };
+      }
+    } else if (!geminiPrimeToolAllowed(input)) {
+      return { status: 403, body: { error: 'gemini_prime_tool_disabled' } };
     }
   }
-  if (input.agentCommandId) {
-    const agent = gemini ? geminiWorkerLease(input.conversationId, input.agentCommandId, input.source)?.agent
+  if (input.agentCommandId && authority?.kind !== 'prime') {
+    const agent = gemini ? (authority?.kind === 'worker' ? authority.lease.agent : null)
       : bindLeasedWorkerCommandId(input.agentCommandId, input.conversationId);
     if (!agent || agentForOwnedConversation(input.conversationId) !== agent) {
       return { status: 409, body: { error: 'invalid_worker_lease' } };
@@ -1152,7 +1305,7 @@ async function performMcpBridgeCall(input: McpBridgeCallInput, key: string, fing
       confirmed.sessionId !== session.id || !current || current.id !== session.id || current.conversationId !== input.conversationId) {
     return { status: 409, body: { error: 'request_correlation_unconfirmed' } };
   }
-  if (gemini && !geminiWorkerLease(input.conversationId, input.agentCommandId, input.source)) {
+  if (gemini && !geminiBridgeAuthorized(input)) {
     return { status: 409, body: { error: 'invalid_gemini_document_lease' } };
   }
 
@@ -1177,7 +1330,7 @@ async function performMcpBridgeCall(input: McpBridgeCallInput, key: string, fing
 
   // The admission write can outlive the worker's authority. Settle the
   // reserved ID as refused before any tool reaches Core.
-  if (gemini && !geminiWorkerLease(input.conversationId, input.agentCommandId, input.source))
+  if (gemini && !geminiBridgeAuthorized(input))
     return completeMcpBridgeCall(record, { status: 409, body: { error: 'invalid_gemini_document_lease' } });
 
   let rpc: Record<string, unknown>;
@@ -1215,7 +1368,7 @@ async function performMcpBridgeCall(input: McpBridgeCallInput, key: string, fing
     return completeMcpBridgeCall(record, { status: 502, body: { error: 'invalid_tool_result', callId: input.callId } });
   }
   const completed = await completeMcpBridgeCall(record, { status: 200, body });
-  if (gemini && !geminiWorkerLease(input.conversationId, input.agentCommandId, input.source)) {
+  if (gemini && !geminiBridgeAuthorized(input)) {
     // `agents.finish` ends its *own* worker while this authenticated call is
     // executing. The ordinary post-dispatch lease check must still suppress
     // a stale read result if some other actor finished that worker. Only a
@@ -1233,7 +1386,7 @@ async function performMcpBridgeCall(input: McpBridgeCallInput, key: string, fing
 }
 
 async function executeMcpBridgeCall(input: McpBridgeCallInput): Promise<McpBridgeCallResult> {
-  if (input.provider === 'gemini' && !geminiWorkerLease(input.conversationId, input.agentCommandId, input.source)) {
+  if (input.provider === 'gemini' && !geminiBridgeAuthorized(input)) {
     return { status: 409, body: { error: 'invalid_gemini_document_lease' } };
   }
   let fingerprint: string;
@@ -1245,7 +1398,7 @@ async function executeMcpBridgeCall(input: McpBridgeCallInput): Promise<McpBridg
   if (current) {
     if (current.fingerprint !== fingerprint) return { status: 409, body: { error: 'call_id_conflict' } };
     const response = await current.work;
-    return input.provider === 'gemini' && !geminiWorkerLease(input.conversationId, input.agentCommandId, input.source)
+    return input.provider === 'gemini' && !geminiBridgeAuthorized(input)
       ? { status: 409, body: { error: 'invalid_gemini_document_lease' } } : response;
   }
   const work = Promise.resolve().then(() => performMcpBridgeCall(input, key, fingerprint));
@@ -4226,18 +4379,31 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // Both methods still pass the SAME exact browser/proof/tier guard below.
     if (req.method !== 'GET' && req.method !== 'POST')
       return json(res, 405, { error: 'method_not_allowed' }, origin);
-    // Gemini receives only the reviewer catalog; never advertise desktop/plugins or mutations.
+    // Unscoped lookups receive only the Branch A worker catalog. A Prime catalog needs a
+    // POST naming `scope: "prime"` plus proof of a current Prime lease or claimed send.
     if (!browserOf(req)) return json(res, 409, { error: 'gemini_browser_unconfirmed' }, origin);
     if (process.env.COS_GEMINI_STAGING !== '1' && !mainGeminiRequestPermitted(req))
       return json(res, 409, { error: 'gemini_main_browser_not_enrolled' }, origin);
+    let scopeBody: Record<string, unknown> = {};
+    if (req.method === 'POST') {
+      try {
+        const parsed = await readBody(req, 8 * 1024);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) scopeBody = parsed as Record<string, unknown>;
+      } catch { return json(res, 400, { error: 'bad_request' }, origin); }
+    }
+    const prime = scopeBody['scope'] === 'prime';
+    if (prime && !(await geminiPrimeCatalogPermitted(req, scopeBody)))
+      return json(res, 403, { error: 'gemini_prime_scope_unverified' }, origin);
+    const allowedSurfaces: SurfaceId[] = prime ? geminiPrimeSurfaces() : ['core'];
     const requested = url.searchParams.get('surface');
-    if (requested !== null && requested !== 'all' && requested !== 'core') {
+    if (requested !== null && requested !== 'all' && !allowedSurfaces.includes(requested as SurfaceId)) {
       return json(res, 400, { error: 'bad_surface' }, origin);
     }
     const available = bridgeMcpEndpointUrls();
     if (!available) return json(res, 503, { error: 'mcp_unavailable' }, origin);
-    const selected: SurfaceId[] = ['core'];
+    const selected: SurfaceId[] = requested && requested !== 'all' ? [requested as SurfaceId] : allowedSurfaces;
     if (selected.length === 0) return json(res, 503, { error: 'mcp_unavailable' }, origin);
+    const coreNames = prime ? geminiPrimeCoreToolNames() : geminiWorkerCoreToolNames();
     const listed: Partial<Record<SurfaceId, unknown[]>> = {};
     for (const surface of selected) {
       const endpoint = validateMcpBridgeEndpoint(surface);
@@ -4252,8 +4418,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         if (!Array.isArray(tools) || Buffer.byteLength(JSON.stringify(tools)) > MCP_BRIDGE_MAX_RESPONSE_BYTES) {
           return json(res, 502, { error: 'invalid_mcp_tool_list', surface }, origin);
         }
-        listed[surface] = tools.filter((tool) => tool && typeof tool === 'object' &&
-          GEMINI_BRIDGE_CORE_TOOLS.has((tool as Record<string, unknown>)['name'] as string)).map(geminiVisibleTool);
+        const rows = tools.filter((tool) => tool && typeof tool === 'object' && !Array.isArray(tool));
+        listed[surface] = surface !== 'core' ? rows
+          : rows.filter((tool) => coreNames.has((tool as Record<string, unknown>)['name'] as string))
+            .map(prime ? (tool: unknown) => tool : geminiVisibleTool);
       } catch (error) {
         const status = error instanceof McpBridgeUpstreamError ? error.status : 502;
         return json(res, status, { error: status === 503 ? 'mcp_unavailable' : 'mcp_list_failed', surface }, origin);
@@ -4807,7 +4975,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (route === '/input/answer') return json(res, 200, { ok: typeof body.response === 'string' && await completeBrowserDecision(body.id, body.owner, body.response, deliveredConversation) }, origin);
       const acknowledged = await acknowledgeBrowserInput(body.id, body.owner, deliveredConversation, typeof body.messageId === 'string' ? body.messageId : undefined);
       if (acknowledged && deliveredConversation) await collectRecordedBrowserDecision(deliveredConversation);
-      return json(res, 200, { ok: acknowledged }, origin);
+      // Branch B: the exact Gemini document that delivered this top-level message now holds
+      // its conversation's Prime tool lease, superseding any earlier send in that chat.
+      const geminiPrime = acknowledged && body.provider === 'gemini' &&
+        await mintGeminiPrimeInputLease(req, entry, body, deliveredConversation);
+      return json(res, 200, { ok: acknowledged, ...(geminiPrime ? { geminiPrime: true } : {}) }, origin);
     }
     const target = body.conversationId === null ? null : conversationId(body.conversationId);
     if (body.conversationId !== null && !target) return json(res, 400, { error: 'bad_conversation_id' }, origin);
@@ -7643,6 +7815,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // completion.
       return json(res, 503, { error: 'command_receipt_not_durable', retryable: true }, origin);
     }
+    // Branch B: a committed Gemini Compact & Resume continues the same local session as a
+    // Prime in its fresh chat; only the exact sending document receives that lease.
+    if (command.spec.type === 'resume' && receipt.committed && client && command.owner === client &&
+        conversation === receipt.conversationId)
+      await mintGeminiPrimeResumeLease(req, id, receipt, body);
     // A failed bootstrap/revival can be the transition that frees the final worker slot, and
     // unlike an MCP call there is no dispatcher epilogue after this ACK. Settle the durable
     // command first, then release/park the quiescent active incarnation if no slot is occupied.
@@ -15147,6 +15324,7 @@ export function workerBriefForTests(agent: string, task: string): string {
 export function resetBridgeForTests(): void {
   mainGeminiBrowserOwner.revoke();
   resetMcpBridgeCallsForTests();
+  geminiPrimeLeases.clear();
   geminiNativeMcpAutoFinishHolds.clear();
   resetApprovalWaits();
   clearCompanionDiagnostics();

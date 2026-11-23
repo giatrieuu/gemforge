@@ -1503,7 +1503,8 @@ async function drainCommandAcks(targetId = null) {
         continue;
       }
       const inputReceipt = entry.kind === 'input';
-      const payload = inputReceipt ? { id: entry.id, owner: entry.owner, conversationId: entry.conversationId, messageId: entry.messageId } : {
+      const payload = inputReceipt ? { id: entry.id, owner: entry.owner, conversationId: entry.conversationId, messageId: entry.messageId,
+        ...(entry.provider === 'gemini' && entry.source ? { provider: 'gemini', source: entry.source } : {}) } : {
         ...commandAckPayload(
         entry.id,
         entry.status === 'failed' ? 'failed' : 'sent',
@@ -1613,14 +1614,15 @@ async function retireFailedCommandTab(entry) {
 /** A proven browser send hands only its receipt to the existing durable ACK journal.
  * Replays never read the current tab or send text: the captured owner and conversation
  * remain authoritative after navigation, MV3 suspension and browser/app restart. */
-async function ackDesktopInput(id, owner, conversationId, messageId) {
+async function ackDesktopInput(id, owner, conversationId, messageId, geminiSource = undefined) {
   await load();
   if (!conversationId || typeof messageId !== 'string' || !messageId || messageId.length > 256) return { ok: false, error: 'missing_send_receipt' };
   const previous = commandAckOutbox.find(entry => entry.kind === 'input' && entry.id === id);
   if (previous && (previous.owner !== owner || previous.conversationId !== conversationId || previous.messageId !== messageId)) return { ok: false, error: 'conflicting_send_receipt' };
   if (!previous) {
     if (commandAckOutbox.length >= 200) return { ok: false, error: 'receipt_journal_full' };
-    commandAckOutbox.push({ kind: 'input', id, owner, conversationId, messageId, queuedAt: Date.now() });
+    commandAckOutbox.push({ kind: 'input', id, owner, conversationId, messageId,
+      ...(geminiSource ? { provider: 'gemini', source: geminiSource } : {}), queuedAt: Date.now() });
   }
   await persistLive();
   scheduleRetry();
@@ -5546,7 +5548,7 @@ const HANDLERS = {
     if (connectorNames?.core) await rememberOwnCoreApp({ appId: message.appId, name: connectorNames.core });
     return call('/core-plugin', { method: 'POST', body: JSON.stringify({ appId: message.appId }) });
   },
-  async mcp_bridge_tools(_message, _sender, source) {
+  async mcp_bridge_tools(message, _sender, source) {
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
     const tab = await chrome.tabs.get(source.tab).catch(() => null);
     if (!tab || tab.pendingUrl || !isGeminiUrl(tab.url) || !ownsDocument(source)) return { ok: false, error: 'gemini_only' };
@@ -5555,7 +5557,20 @@ const HANDLERS = {
     // when a browser ID and proof header are present. A same-origin JSON POST
     // causes Chrome to supply the native Origin; never synthesize that header
     // or weaken the bridge's profile/account authorization.
-    const result = await call('/mcp-bridge/tools', { method: 'POST', body: '{}' });
+    // A Prime catalog names the exact Prime work this document holds; the app
+    // re-proves it against this worker-owned document identity.
+    const text = (value, pattern) => typeof value === 'string' && pattern.test(value) ? value : undefined;
+    const prime = message?.scope === 'prime' ? {
+      scope: 'prime',
+      source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch },
+      conversationId: text(message.conversationId, /^[a-f0-9]{16}$/i),
+      agentCommandId: text(message.agentCommandId, GEMINI_COMMAND_ID),
+      inputId: text(message.inputId, /^[a-f0-9-]{36}$/i),
+      inputOwner: text(message.inputOwner, /^[0-9]+:[^\s]{1,120}:[0-9]+$/),
+      commandId: text(message.commandId, GEMINI_COMMAND_ID),
+      client: text(message.client, /^[A-Za-z0-9_-]{1,64}$/)
+    } : null;
+    const result = await call('/mcp-bridge/tools', { method: 'POST', body: JSON.stringify(prime ?? {}) });
     const latest = await chrome.tabs.get(source.tab).catch(() => null);
     if (!ownsDocument(source) || !latest || latest.pendingUrl || !isGeminiUrl(latest.url)) return { ok: false, error: 'stale_document' };
     return result;
@@ -5644,6 +5659,10 @@ const HANDLERS = {
     const prefix = `${source.tab}:${sender.documentId}:`;
     const completed = message.ack === true || message.fail === true || typeof message.response === 'string' || typeof message.partial === 'string';
     const owner = completed ? String(message.owner || '') : `${prefix}${source.navigationEpoch}`;
+    // A Gemini page names its exact document on claim and receipt: the app binds a top-level
+    // Gemini Prime's tool lease to the document that delivered the message, never to the tab.
+    const geminiSource = isGeminiUrl(tab.url) && Number.isSafeInteger(source.navigationEpoch) && source.documentId
+      ? { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch } : undefined;
     if (completed) {
       if (!owner.startsWith(prefix) || !ownsDocument(source)) return { ok: false };
       if (message.lifetime === 'temporary-planner' && (owner !== `${prefix}${source.navigationEpoch}` ||
@@ -5657,7 +5676,7 @@ const HANDLERS = {
     }
     if (message.ack === true && message.lifetime !== 'temporary-planner') {
       if (message.conversationId !== conversationId || !ownsDocument(source)) return { ok: false, error: 'stale_send_receipt' };
-      return ackDesktopInput(id, owner, conversationId, message.messageId);
+      return ackDesktopInput(id, owner, conversationId, message.messageId, geminiSource);
     }
     if (typeof message.attachmentId === 'string') {
       if (message.owner !== owner || !ownsDocument(source)) return { ok: false };
@@ -5666,7 +5685,7 @@ const HANDLERS = {
     }
     if (message.recoveryAction && message.owner !== owner) return { ok: false };
     const result = await call(typeof message.partial === 'string' ? '/input/progress' : typeof message.response === 'string' ? '/input/answer' : message.fail === true ? '/input/fail' : message.ack === true ? '/input/ack' : '/input/claim', {
-      method: 'POST', body: JSON.stringify({ id, owner, conversationId, recoveryAction: ['stop', 'stopped'].includes(message.recoveryAction) ? message.recoveryAction : undefined, silenceBusyTurnId: typeof message.silenceBusyTurnId === 'string' ? message.silenceBusyTurnId : undefined, recoveryVeto: message.recoveryVeto === 'page-final' ? 'page-final' : undefined, requiresAuthorization: message.requiresAuthorization === true, authorize: message.authorize === true, partial: typeof message.partial === 'string' ? message.partial.slice(-8000) : undefined, messageId: typeof message.messageId === 'string' ? message.messageId : undefined, error: message.error, detail: typeof message.detail === 'string' && RELEASE_DETAIL.test(message.detail) ? message.detail : undefined, response: typeof message.response === 'string' ? message.response.slice(0, 16001) : undefined, project: typeof message.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(message.project) ? message.project : undefined })
+      method: 'POST', body: JSON.stringify({ id, owner, conversationId, recoveryAction: ['stop', 'stopped'].includes(message.recoveryAction) ? message.recoveryAction : undefined, silenceBusyTurnId: typeof message.silenceBusyTurnId === 'string' ? message.silenceBusyTurnId : undefined, recoveryVeto: message.recoveryVeto === 'page-final' ? 'page-final' : undefined, requiresAuthorization: message.requiresAuthorization === true, authorize: message.authorize === true, partial: typeof message.partial === 'string' ? message.partial.slice(-8000) : undefined, messageId: typeof message.messageId === 'string' ? message.messageId : undefined, error: message.error, detail: typeof message.detail === 'string' && RELEASE_DETAIL.test(message.detail) ? message.detail : undefined, response: typeof message.response === 'string' ? message.response.slice(0, 16001) : undefined, project: typeof message.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(message.project) ? message.project : undefined, ...(geminiSource && !completed ? { provider: 'gemini', source: geminiSource } : {}) })
     });
     if (typeof message.response === 'string' && message.lifetime === 'temporary-planner' && result.ok && result.data?.ok === true && ownsDocument(source)) {
       // Acceptance retires this exact helper immediately. Fresh page proof still

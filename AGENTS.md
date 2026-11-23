@@ -24,7 +24,7 @@ Read this file first before modifying **GemForge** (`E:\Project\gemforge`). For 
 `GemForge` is built to run **simultaneously side-by-side** with `Chat On Steroids` (`CoS - GT`) on the same Windows/macOS/Linux machine without ever colliding:
 
 1. **NEVER touch existing `Chat On Steroids` installations, source, or data:**
-   - Do NOT read, modify, or delete anything in `E:\Project\chat-on-steroids-gemini`, `%LOCALAPPDATA%\Programs\Chat On Steroids`, or `%APPDATA%\chat-on-steroids` (especially its 9 protected historical queues).
+   - Do NOT edit, overwrite, or delete anything in `E:\Project\chat-on-steroids-gemini`, `%LOCALAPPDATA%\Programs\Chat On Steroids`, or `%APPDATA%\chat-on-steroids` (especially its 9 protected historical queues). Reading `%APPDATA%\chat-on-steroids\control-api\endpoint.json` + `token` strictly in-memory inside [`scripts/cos-delegate.mjs`](scripts/cos-delegate.mjs) for loopback worker delegation is the ONLY sanctioned CoS runtime handshake read (never log or print the token).
    - Do NOT instruct or configure GemForge to share CoS's Chrome `Profile 3` or `Profile 7` or live `8765–8769` bridge ports.
 2. **Dedicated GemForge Runtime Identity:**
    - `productName`: `GemForge` | `appId`: `com.gemforge.app` | `name`: `gemforge`
@@ -71,3 +71,15 @@ Even when unlocking **Gemini Prime Orchestrator** (`Core`, `Desktop`, `Plugins`,
   - Build Windows NSIS installer: `node scripts/package.mjs --platform win32 --arch x64`
 - **Browser Safety:** Never auto-kill running Chrome/`Chat On Steroids` processes, never write into Chrome's live extension/AppData while Chrome is open, and never read/print/log `secrets.bin` contents, cookies, or `control-api/token`.
 - **User Communication:** Always reply in **Vietnamese**, keep explanations concise and structured with clickable `[basename](file:///E:/Project/gemforge/...)` links, and state only directly observed test/file facts.
+
+---
+
+## 6. Automatic Antigravity <-> CoS Delegation (`scripts/cos-delegate.mjs`)
+
+To maximize development speed while saving 70–80% of Antigravity Turbo usage, Antigravity orchestrates phases directly with the local **Chat On Steroids (`CoS`)** worker broker via [`scripts/cos-delegate.mjs`](scripts/cos-delegate.mjs) — with zero manual user copy-pasting:
+
+1. **Preflight Check:** Run `node scripts/cos-delegate.mjs health` (`WaitMsBeforeAsync: 5000`). Confirm `ok: true`, `actionsEnabled: true`, and `bridgePaired: true`.
+2. **Git Baseline & Handoff Spec:** Before delegating any phase/task, ensure the working tree has a clean Git checkpoint, write a temporary delegation spec JSON under `<scratch>/phaseN-spec.json` (`context` <= 4000 chars, each `worker.task` <= 4000 chars), and assign distinct roles to CoS workers (`chatgpt` `gpt-6-thinking` `xhigh` and/or `gemini` `neon` `high`).
+3. **Virtual Path Mapping for CoS Workers:** On this machine, **`E:\Project\gemforge` is mounted inside CoS Core MCP as `/project/gemforge`**. Every worker prompt MUST instruct workers to read/edit `/project/gemforge/...` (starting with `/project/gemforge/AGENTS.md` and `/project/gemforge/GEMFORGE_ROADMAP.md`) and run shell checks in `E:\Project\gemforge` using PowerShell 5.1 syntax (`;` + `$LASTEXITCODE`), keeping prompts concise (< 4000 chars) by referencing files instead of pasting large code.
+4. **Zero-Polling Background Delegation:** Launch `node scripts/cos-delegate.mjs spawn --spec <spec.json>` (or `message --spec <spec.json>`) with `WaitMsBeforeAsync: 5000` so Antigravity sleeps at zero token cost until reactive wakeup arrives. **Strict Baton Pass:** While CoS workers are running on a task, Antigravity MUST NOT edit the same files concurrently.
+5. **Compact Verification & Commit:** Upon wakeup, read `<spec>.result.json` (reports are already auto-ACKed by `cos-delegate.mjs`), review `git status` and `git diff --stat`, run targeted final checks (`tsc --noEmit` + `vitest`), `git commit` the completed phase cleanly, and advance immediately to the next phase.

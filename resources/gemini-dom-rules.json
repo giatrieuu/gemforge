@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "modePicker": [
+    "[data-test-id=\"bard-mode-menu-button\"]",
+    "bard-mode-switcher [data-test-id=\"bard-mode-menu-button\"]",
+    "bard-mode-switcher button[aria-haspopup=\"menu\"]"
+  ],
+  "modeMenu": [
+    "gem-menu[data-test-id=\"gem-mode-menu\"][role=\"menu\"]",
+    "[data-test-id=\"gem-mode-menu\"][role=\"menu\"]"
+  ],
+  "modeOption": [
+    "gem-menu-item[role=\"menuitemradio\"][data-mode-id]",
+    "[role=\"menuitemradio\"][data-mode-id]"
+  ],
+  "thinkingTrigger": [
+    "gem-menu-item[value=\"thinking_level\"]",
+    "gem-menu[data-test-id=\"gem-mode-menu\"] gem-menu-item[role=\"menuitem\"]"
+  ],
+  "chatModePill": [
+    "[data-test-id=\"chat-mode-pill\"]",
+    "[data-test-id=\"composer-mode-chat\"]",
+    "input-area-v2 button[role=\"tab\"][aria-selected]"
+  ],
+  "taskModePill": [
+    "[data-test-id=\"task-mode-pill\"]",
+    "[data-test-id=\"composer-mode-task\"]",
+    "input-area-v2 button[role=\"tab\"]"
+  ],
+  "chatModeLabels": [
+    "Cuộc trò chuyện",
+    "Chat"
+  ],
+  "taskModeLabels": [
+    "Nhiệm vụ",
+    "Tasks",
+    "Task"
+  ],
+  "taskContainer": [
+    "task-execution-card",
+    "[data-test-id=\"task-container\"]",
+    "model-response [data-test-id*=\"task\"]",
+    "async-task-view"
+  ],
+  "taskBusyIndicator": [
+    "task-execution-card [aria-busy=\"true\"]",
+    "[data-test-id=\"task-busy-indicator\"]",
+    "model-response [aria-busy=\"true\"]",
+    ".result-streaming"
+  ],
+  "taskResultBody": [
+    "task-execution-card .markdown",
+    "[data-test-id=\"task-result-body\"]",
+    "message-content .markdown"
+  ],
+  "quotaErrorPhrases": [
+    "You've reached your limit",
+    "You have reached your usage limit",
+    "reached your Gemini",
+    "quota exceeded",
+    "try again later or switch to another model",
+    "Bạn đã đạt đến giới hạn",
+    "Đã đạt giới hạn sử dụng",
+    "hết lượt sử dụng"
+  ],
+  "unfulfilledErrorPhrases": [
+    "I encountered an error doing what you asked. Could you try again?",
+    "I'm having a hard time fulfilling your request. Can I help you with something else instead?",
+    "Đã xảy ra lỗi khi thực hiện yêu cầu của bạn. Bạn thử lại nhé?",
+    "Tôi đang gặp khó khăn khi thực hiện yêu cầu của bạn."
+  ]
+}

@@ -336,7 +336,7 @@ const api = {
   showCosBrowser: () => call<boolean>('cosBrowser:show'),
   openChatGpt: () => call<boolean>('chatgpt:open'),
   signOutChatGpt: () => call<boolean>('chatgpt:signOut'),
-  openSetupBrowser: (browser: 'chrome' | 'edge' | 'brave' | 'firefox', page: 'extensions' | 'chatgpt') => call<boolean>('browser:setupOpen', { browser, page }),
+  openSetupBrowser: (browser: 'chrome' | 'edge' | 'brave' | 'firefox', page: 'extensions' | 'chatgpt' | 'gemini') => call<boolean>('browser:setupOpen', { browser, page }),
   startGeminiEnrollment: (tier: 'pro' | 'ultra', name?: string) =>
     call<{ state: 'cancelled' | 'awaiting-extension'; tier?: 'pro' | 'ultra'; slotId?: string }>('gemini:enrollmentStart', { tier, ...(name ? { name } : {}) }),
   geminiEnrollmentStatus: () => call<GeminiEnrollmentStatus>('gemini:enrollmentStatus'),

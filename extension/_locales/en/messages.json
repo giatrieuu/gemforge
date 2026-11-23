@@ -1200,7 +1200,7 @@
     "message": "The app could not save the task. Check free disk space and try saving it again."
   },
   "popup_sign_in_transfer": {
-    "message": "Bring session to CoS browser"
+    "message": "Bring session to GemForge browser"
   },
   "popup_sign_in_permission": {
     "message": "Cookie access not allowed. Click again."
@@ -1209,10 +1209,10 @@
     "message": "Session transferred"
   },
   "popup_sign_in_imported_detail": {
-    "message": "You're signed in to the CoS browser."
+    "message": "You're signed in to the GemForge browser."
   },
   "popup_sign_in_failed": {
-    "message": "Transfer failed. Start sign-in again from CoS."
+    "message": "Transfer failed. Start sign-in again from GemForge."
   },
   "popup_app_not_running_help": {
     "message": "Make sure GemForge is open on this computer. The extension connects on its own."

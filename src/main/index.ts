@@ -905,8 +905,10 @@ void app.whenReady().then(async () => {
   // exactly its previous ChatGPT autoConnect behaviour.
   if (getConfig().ui.autoConnect) {
     const tunnel = getConfig().tunnel;
+    // Gemini Prime needs only its local MCP endpoint; ChatGPT keeps its remote tunnel path.
+    const provider = getConfig().ui.newChatProvider === 'gemini' ? 'gemini' : 'chatgpt';
     void (geminiStagingData && !stagingRemoteCoreAutoConnect(geminiStagingData, tunnel)
-      ? connect('gemini') : connect());
+      ? connect('gemini') : connect(provider));
   }
   if (!geminiStagingData) void resumeUpdateRefresh().catch((error: Error) => logWarn(`update refresh did not resume: ${error.message}`));
 

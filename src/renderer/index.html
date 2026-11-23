@@ -625,7 +625,7 @@
         <section class="panel setup-panel scroll" data-panel="setup">
           <div class="sheet settings-page-content">
             <div class="setup-heading settings-page-head">
-              <div><h1 id="setupTitle">Setup</h1><p>Connect your workspace to ChatGPT.</p></div>
+              <div><h1 id="setupTitle">Setup</h1><p id="setupSubtitle">Connect your workspace to ChatGPT.</p></div>
               <div class="language-tabs" role="group" aria-label="Language">
                 <button type="button" data-language="de" lang="de" translate="no" title="Deutsch" aria-label="Deutsch" aria-pressed="false"><svg class="language-flag" viewBox="0 0 900 600" aria-hidden="true"><image href="./flags/de.svg" width="900" height="600"/></svg></button>
                 <button type="button" data-language="en" lang="en" translate="no" title="English" aria-label="English" aria-pressed="true"><svg class="language-flag" viewBox="0 0 60 40" aria-hidden="true"><path fill="#012169" d="M0 0h60v40H0z"/><path stroke="#fff" stroke-width="8" d="m0 0 60 40M60 0 0 40"/><path stroke="#c8102e" stroke-width="3" d="m0 0 60 40M60 0 0 40"/><path stroke="#fff" stroke-width="13" d="M30 0v40M0 20h60"/><path stroke="#c8102e" stroke-width="7" d="M30 0v40M0 20h60"/></svg></button>
@@ -712,7 +712,7 @@
                   <div class="browser-setup-header">
                     <ol class="browser-phases" aria-label="Connect your ChatGPT">
                     <li id="browserPhaseExtension" aria-current="step"><span class="phase-number" aria-hidden="true" translate="no">A</span><span>Install the extension</span></li>
-                    <li id="browserPhaseLocation"><span class="phase-number" aria-hidden="true" translate="no">B</span><span>Where ChatGPT runs</span></li>
+                    <li id="browserPhaseLocation"><span class="phase-number" aria-hidden="true" translate="no">B</span><span id="browserPhaseLocationLabel">Where ChatGPT runs</span></li>
                   </ol>
                     <div class="browser-picker">
                       <p class="step-lead">Choose your browser.</p>
@@ -755,7 +755,7 @@
                         <button class="browser-option" id="useExtensionBrowser" type="button" role="radio" data-browser-choice="extension"><img id="setupExternalIcon" src="./browser-icons/chrome.svg" alt="" /><b>In your browser</b><em id="setupExternalLabel"></em></button>
                       </div>
                       <div data-browser-variant="cos" class="browser-action"><button class="btn btn-solid" id="showCosBrowser" type="button"><i class="ico ph ph-sign-in" aria-hidden="true"></i><span>Sign in to ChatGPT</span></button><span class="status-pill" id="cosBrowserState" data-tone="off" role="status"></span></div>
-                      <div data-browser-variant="extension" class="browser-action"><button class="btn btn-solid" id="openSelectedChatGpt" type="button"><i class="ico ph ph-sign-in" aria-hidden="true"></i><span>Sign in to ChatGPT</span></button><span class="status-pill" id="externalBrowserState" data-tone="off" role="status"></span></div>
+                      <div data-browser-variant="extension" class="browser-action"><button class="btn btn-solid" id="openSelectedChatGpt" type="button"><i class="ico ph ph-sign-in" aria-hidden="true"></i><span>Sign in to ChatGPT</span></button><button class="btn btn-solid" id="openGeminiPairSettings" type="button" hidden><i class="ico ph ph-link" aria-hidden="true"></i><span id="openGeminiPairLabel">Pair Gemini Chrome profile</span></button><span class="status-pill" id="externalBrowserState" data-tone="off" role="status"></span></div>
                       <div id="browserConnectionLost" class="browser-connection-lost" role="status" hidden><p>Reconnect or update your browser extension to continue.</p><button id="browserReviewExtension" class="btn btn-quiet" type="button">Review extension</button></div>
                       <button class="btn step-back browser-back" id="browserBack" type="button"><i class="ico ph ph-arrow-left" aria-hidden="true"></i><span>Back</span></button>
                     </div>
@@ -771,7 +771,7 @@
                 </div>
                 <div class="step-body">
                   <h3>Pick a folder to share</h3>
-                  <p class="step-lead">ChatGPT can only work inside the folders you share.</p>
+                  <p class="step-lead" id="folderStepLead">ChatGPT can only work inside the folders you share.</p>
                   <ul class="folder-list" id="wizFolders"></ul>
                   <div class="step-actions">
                     <button class="btn step-link" id="wizManageFolders" type="button">Manage folders</button>
@@ -799,7 +799,7 @@
                   <div class="browser-choice access-choice" role="radiogroup" aria-labelledby="accessTitle">
                     <button class="browser-option" type="button" role="radio" data-access="full"><i class="ico ph ph-monitor" aria-hidden="true"></i><b>Full access</b><em>Edit files, run commands, and use your browser and desktop apps.</em></button>
                     <button class="browser-option" type="button" role="radio" data-access="files"><i class="ico ph ph-terminal-window" aria-hidden="true"></i><b>Files and terminal</b><em>Edit files and run commands. No browser or desktop control.</em></button>
-                    <button class="browser-option" type="button" role="radio" data-access="read"><i class="ico ph ph-eye" aria-hidden="true"></i><b>Read only</b><em>Read and search files. ChatGPT can't change anything or run commands.</em></button>
+                    <button class="browser-option" type="button" role="radio" data-access="read"><i class="ico ph ph-eye" aria-hidden="true"></i><b>Read only</b><em id="accessReadDesc">Read and search files. ChatGPT can't change anything or run commands.</em></button>
                   </div>
                   <p class="hint" id="accessNote" hidden></p>
                   <!-- Workspace's own permission switches, not a copy: the app moves that one surface
@@ -817,7 +817,7 @@
                 </div>
                 <div class="step-body">
                   <h3>Create a tunnel</h3>
-                  <p class="step-lead">A private line from ChatGPT to this app.</p>
+                  <p class="step-lead" id="tunnelStepLead">A private line from ChatGPT to this app.</p>
                   <div class="step-actions">
                     <button
                       class="btn btn-solid setup-tunnel-open"
@@ -924,7 +924,7 @@
                        pictures and the reference notes on the right. -->
                   <div class="step-main">
                     <h3>Add it in ChatGPT</h3>
-                    <p class="step-lead">Create the Core plugin with the name and description below.</p>
+                    <p class="step-lead" id="chatgptStepLead">Create the Core plugin with the name and description below.</p>
                     <div class="step-actions">
                       <button class="btn btn-solid setup-tunnel-open" type="button" data-link="https://chatgpt.com/plugins">
                         <i class="ico ph ph-arrow-square-out" aria-hidden="true"></i>Open ChatGPT Plugins
@@ -994,7 +994,7 @@
                   <ul class="ready-checks" id="readyChecks"></ul>
                   <div class="ready-limited" id="readyLimited" role="status" hidden>
                     <i class="ico ph ph-warning" aria-hidden="true"></i>
-                    <p>Access is limited, so ChatGPT can't edit files or run commands. If you change your mind, choose Full access in Setup's Access step, or turn permissions on in Workspace.</p>
+                    <p id="readyLimitedCopy">Access is limited, so ChatGPT can't edit files or run commands. If you change your mind, choose Full access in Setup's Access step, or turn permissions on in Workspace.</p>
                     <button class="btn" id="readyChangeAccess" type="button">Change access</button>
                   </div>
                   <div class="step-actions">

@@ -245,7 +245,15 @@ initSetupGuide();
 const browserSetup = initBrowserSetup({
   choose: chooseChatBrowser,
   repaint: () => { setupOpenStep = 'browser'; if (state) apply(state); },
-  open: (browser, page) => run(api.openSetupBrowser(browser, page === 'gemini' ? 'chatgpt' : page))
+  open: (browser, page) => run(api.openSetupBrowser(browser, page))
+});
+// Pairing the dedicated Gemini Chrome profile lives with its account controls in Appearance.
+$('openGeminiPairSettings').addEventListener('click', () => {
+  showTab('appearance');
+  window.setTimeout(() => {
+    $('geminiEnrollStart').scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+    $('geminiEnrollStart').focus();
+  }, 0);
 });
 // Escape the translucent sidebar's backdrop-filter containing block.
 document.body.append($('connectionPopover'));
@@ -2128,6 +2136,17 @@ function apply(next: AppState): void {
     ui($('cosBrowserMinimizeTray'), 'textContent', () => t("Tray"));
   }
 
+  // Setup speaks for whichever provider leads: Gemini Prime with optional ChatGPT workers, or ChatGPT.
+  ui($('setupSubtitle'), 'textContent', () => t(geminiSelected ? 'Connect your workspace to Gemini and optional ChatGPT sub-agents.' : 'Connect your workspace to ChatGPT.'));
+  ui($('folderStepLead'), 'textContent', () => t(geminiSelected ? 'GemForge agents can only work inside the folders you share.' : 'ChatGPT can only work inside the folders you share.'));
+  ui($('accessTitle'), 'textContent', () => t(geminiSelected ? 'Choose what GemForge agents can do' : 'Choose what ChatGPT can do'));
+  ui($('accessReadDesc'), 'textContent', () => t(geminiSelected ? 'Read and search files. Agents can\'t change anything or run commands.' : 'Read and search files. ChatGPT can\'t change anything or run commands.'));
+  ui($('tunnelStepLead'), 'textContent', () => t(geminiSelected ? 'Optional — only needed for hybrid ChatGPT workers (GemForge Core & Desktop). Gemini already runs Core, Desktop and Plugins locally.' : 'A private line from ChatGPT to this app.'));
+  ui($('chatgptStepLead'), 'textContent', () => t(geminiSelected ? 'Optional — create GemForge Core (and optional GemForge Desktop; GemForge Plugins is in the Plugins tab) in ChatGPT to enable hybrid GPT-6 workers.' : 'Create the Core plugin with the name and description below.'));
+  ui($('readyLimitedCopy'), 'textContent', () => t(geminiSelected
+    ? 'Access is limited, so Gemini can\'t edit files or run commands. If you change your mind, choose Full access in Setup\'s Access step, or turn permissions on in Workspace.'
+    : 'Access is limited, so ChatGPT can\'t edit files or run commands. If you change your mind, choose Full access in Setup\'s Access step, or turn permissions on in Workspace.'));
+
   const geminiOnly = geminiSelected && !config.multiAgent.enabled;
   const openai = config.tunnel.kind === 'openai';
   const browserRequired = browserExtensionRequired(config);
@@ -2244,8 +2263,11 @@ function apply(next: AppState): void {
   paintAccess(next);
   // Any choice finishes the step, read-only too: Ready then says what is limited and how to undo it.
   done.add('access');
-  if (geminiOnly || !openai || TUNNEL_ID_PATTERN.test(config.tunnel.tunnelId)) done.add('tunnel');
-  if (geminiOnly || !openai || next.hasApiKey) done.add('key');
+  // Gemini Prime finishes on its local bridge; with no tunnel id, the hybrid ChatGPT-worker steps
+  // stay visible and clickable but optional, and are judged again once a tunnel id is entered.
+  const hybridTunnelUnconfigured = geminiSelected && !config.tunnel.tunnelId.trim();
+  if (geminiOnly || hybridTunnelUnconfigured || !openai || TUNNEL_ID_PATTERN.test(config.tunnel.tunnelId)) done.add('tunnel');
+  if (geminiOnly || hybridTunnelUnconfigured || !openai || next.hasApiKey) done.add('key');
   if (geminiSelected ? localBridgeReady : connected) done.add('connect');
   // The only honest proof the ChatGPT step is finished: ChatGPT has actually called the connectors
   // this app cannot work without. Judged per surface, because a Core request says nothing
@@ -2255,7 +2277,7 @@ function apply(next: AppState): void {
   const requiredUnverified = surfaces.some(
     (surface) => surface.available && !surface.optional && !pluginCreated(surface)
   );
-  if (geminiOnly || (!requiredUnverified && (reachedAt !== null || surfaces.some(surface => surface.available && pluginCreated(surface))))) done.add('chatgpt');
+  if (geminiOnly || hybridTunnelUnconfigured || (!requiredUnverified && (reachedAt !== null || surfaces.some(surface => surface.available && pluginCreated(surface))))) done.add('chatgpt');
   // External installation and the selected execution path must both be ready.
   if (!browserRequired || browserProgress.ready) done.add('browser');
   const current = order.find((name) => !done.has(name)) ?? null;

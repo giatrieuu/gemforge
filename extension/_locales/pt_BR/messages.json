@@ -1233,7 +1233,7 @@
     "message": "O aplicativo não conseguiu salvar a tarefa. Verifique o espaço livre em disco e tente salvar de novo."
   },
   "popup_sign_in_transfer": {
-    "message": "Levar sessão para o CoS browser"
+    "message": "Levar sessão para o GemForge browser"
   },
   "popup_sign_in_permission": {
     "message": "Acesso aos cookies negado. Clique de novo."
@@ -1242,10 +1242,10 @@
     "message": "Sessão transferida"
   },
   "popup_sign_in_imported_detail": {
-    "message": "Você entrou no CoS browser."
+    "message": "Você entrou no GemForge browser."
   },
   "popup_sign_in_failed": {
-    "message": "Falhou. Recomece o login pelo CoS."
+    "message": "Falhou. Recomece o login pelo GemForge."
   },
   "popup_app_not_running_help": {
     "message": "Verifique se o GemForge está aberto neste computador. A extensão se conecta sozinha."

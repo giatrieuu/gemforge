@@ -1167,7 +1167,7 @@
     "message": "Ứng dụng không thể lưu tác vụ. Hãy kiểm tra dung lượng đĩa trống và thử lưu lại."
   },
   "popup_sign_in_transfer": {
-    "message": "Chuyển phiên sang CoS browser"
+    "message": "Chuyển phiên sang GemForge browser"
   },
   "popup_sign_in_permission": {
     "message": "Quyền cookie bị từ chối. Nhấp lại."
@@ -1176,10 +1176,10 @@
     "message": "Đã chuyển phiên"
   },
   "popup_sign_in_imported_detail": {
-    "message": "Bạn đã đăng nhập vào CoS browser."
+    "message": "Bạn đã đăng nhập vào GemForge browser."
   },
   "popup_sign_in_failed": {
-    "message": "Thất bại. Bắt đầu đăng nhập lại từ CoS."
+    "message": "Thất bại. Bắt đầu đăng nhập lại từ GemForge."
   },
   "popup_app_not_running_help": {
     "message": "Hãy chắc rằng GemForge đang mở trên máy tính này. Tiện ích sẽ tự kết nối."

@@ -6,6 +6,7 @@
  *   build/icon-preview.png    256px preview, for looking at what changed
  *   build/runtime-icon.png    256px Linux BrowserWindow icon, packaged as a real resource
  *   extension/icons/*.png     16/32/48/128 for the Chrome extension
+ *   src/renderer/browser-icons/cos.png  128px Setup built-in browser mark
  *
  *   artwork/app-icon-source.png  selected ImageGen concept (the one source image)
  *
@@ -373,3 +374,8 @@ for (const size of EXTENSION_SIZES) {
   writeFileSync(path.join(iconsDir, `icon${size}.png`), pngFor(size));
 }
 console.log(`Wrote extension/icons/icon{${EXTENSION_SIZES.join(',')}}.png`);
+
+const browserIconsDir = path.join(root, 'src', 'renderer', 'browser-icons');
+mkdirSync(browserIconsDir, { recursive: true });
+writeFileSync(path.join(browserIconsDir, 'cos.png'), pngFor(128));
+console.log('Wrote src/renderer/browser-icons/cos.png');

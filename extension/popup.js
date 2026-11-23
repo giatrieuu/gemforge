@@ -565,9 +565,9 @@ $('signInTransferBtn').addEventListener('click', async () => {
       // The receipt takes the button's place.
       $('signInTransferBtn').hidden = true;
       $('signInTransferDone').hidden = false;
-    } else result.textContent = t('popup_sign_in_failed', 'Transfer failed. Start sign-in again from CoS.');
+    } else result.textContent = t('popup_sign_in_failed', 'Transfer failed. Start sign-in again from GemForge.');
   } catch {
-    result.textContent = t('popup_sign_in_failed', 'Transfer failed. Start sign-in again from CoS.');
+    result.textContent = t('popup_sign_in_failed', 'Transfer failed. Start sign-in again from GemForge.');
   } finally {
     transferringSignIn = false;
     section.removeAttribute('aria-busy');
@@ -637,7 +637,7 @@ $('geminiEnrollmentForm').addEventListener('submit', async event => {
   const output = $('geminiEnrollmentResult');
   const code = String(codeInput.value || '').trim().toLowerCase();
   if (!/^[a-f0-9]{16}$/.test(code)) {
-    output.textContent = 'Enter the exact 16-character code from the CoS desktop app.';
+    output.textContent = 'Enter the exact 16-character code from the GemForge desktop app.';
     return;
   }
   button.disabled = true;

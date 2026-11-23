@@ -1233,7 +1233,7 @@
     "message": "L’application n’a pas pu enregistrer la tâche. Vérifiez l’espace disque disponible et essayez de l’enregistrer à nouveau."
   },
   "popup_sign_in_transfer": {
-    "message": "Transférer la session vers CoS browser"
+    "message": "Transférer la session vers GemForge browser"
   },
   "popup_sign_in_permission": {
     "message": "Accès aux cookies refusé. Cliquez à nouveau."
@@ -1242,10 +1242,10 @@
     "message": "Session transférée"
   },
   "popup_sign_in_imported_detail": {
-    "message": "Vous êtes connecté à CoS browser."
+    "message": "Vous êtes connecté à GemForge browser."
   },
   "popup_sign_in_failed": {
-    "message": "Échec. Relancez la connexion depuis CoS."
+    "message": "Échec. Relancez la connexion depuis GemForge."
   },
   "popup_app_not_running_help": {
     "message": "Vérifiez que GemForge est ouvert sur cet ordinateur. L’extension se connecte d’elle-même."

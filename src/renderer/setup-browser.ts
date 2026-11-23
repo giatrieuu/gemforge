@@ -68,14 +68,18 @@ export function initBrowserSetup(actions: {
    * labels for Developer mode and Load unpacked, and where they are on its page. Repainted on a
    * language change through ui(), like every other text.
    */
-  const paintInstallSteps = (label: string): void => {
+  const paintInstallSteps = (label: string, geminiSelected: boolean): void => {
     // Firefox installs the signed add-on from this version's release: no Developer mode, no folder.
     const gecko = external === 'firefox';
     for (const step of $('browserExtensionStage').querySelectorAll<HTMLElement>('[data-install-engine]')) {
       step.hidden = step.dataset.installEngine !== (gecko ? 'gecko' : 'chromium');
     }
     $('browserExtensionStage').querySelector<HTMLElement>('.extension-help')!.hidden = gecko;
-    ui($('extensionStepChatGpt'), 'textContent', () => t('Open ChatGPT in {0}', [label]));
+    ui($('extensionStepChatGpt'), 'textContent', () => geminiSelected
+      ? t('Open Gemini in {0}', [label]) : t('Open ChatGPT in {0}', [label]));
+    ui($('openProviderBrowserLabel'), 'textContent', () => t(geminiSelected ? 'Open Gemini' : 'Open ChatGPT'));
+    ui($('browserPhaseLocationLabel'), 'textContent', () => t(geminiSelected ? 'Where Gemini & workers run' : 'Where ChatGPT runs'));
+    ui($('browserLocationTitle'), 'textContent', () => t(geminiSelected ? 'Where should Gemini & workers run?' : 'Where should ChatGPT run?'));
     if (external === 'firefox') return;
     const chromium = external;
     ui($('extensionStepOpen'), 'textContent', () => t('Open the extensions page in {0}', [label]));
@@ -153,7 +157,9 @@ export function initBrowserSetup(actions: {
     const address = `${external}://extensions`;
     $('setupExtensionAddress').textContent = address;
     const label = LABELS[external];
-    paintInstallSteps(label);
+    paintInstallSteps(label, geminiSelected);
+    $('openGeminiPairSettings').hidden = !geminiSelected || cos;
+    ui($('openGeminiPairLabel'), 'textContent', () => t('Pair Gemini Chrome profile'));
     ui($('setupExternalLabel'), 'textContent', () => t('Use {0} and your existing profile.', [label]));
     ui($('extensionStatus'), 'textContent', () => ready ? (live ? t('Extension connected and up to date') : t('Extension installed and up to date'))
       : blocked ? t('The extension may not open ChatGPT')
@@ -223,7 +229,9 @@ export function initBrowserSetup(actions: {
     if (current) render(current);
   })());
   $('openFirefoxAddon').addEventListener('click', () => { void actions.open('firefox', 'extensions'); });
-  $('openChatGptBrowser').addEventListener('click', () => { void actions.open(external, 'chatgpt'); });
+  $('openChatGptBrowser').addEventListener('click', () => {
+    void actions.open(external, current?.config.ui.newChatProvider === 'gemini' ? 'gemini' : 'chatgpt');
+  });
   $('openSelectedChatGpt').addEventListener('click', event => void run(
     (event.currentTarget as HTMLElement).dataset.signedIn === 'true' ? window.api.signOutChatGpt() : window.api.openChatGpt()));
   return { render };

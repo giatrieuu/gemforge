@@ -74,7 +74,7 @@ const STOP_SELECTOR = 'button.stop, button[aria-label*="Stop" i], button[aria-la
 
 type NativePickerOptions = {
   language?: 'vi' | 'en';
-  selectedMode?: 'neon' | 'argon' | 'hydrogen' | 'carbon' | 'pro-g5-nova';
+  selectedMode?: string;
   neonAvailable?: boolean;
   neonDisabled?: boolean;
   duplicatedNeon?: boolean;
@@ -87,6 +87,7 @@ type NativePickerOptions = {
   futureModeLabel?: string;
   futureModeDisabled?: boolean;
   duplicatedFutureMode?: boolean;
+  extraModes?: Array<{ key: string; label: string; modeId: string; disabled?: boolean; subtitle?: string }>;
   highAvailable?: boolean;
   highDisabled?: boolean;
   rejectModeClick?: boolean;
@@ -183,9 +184,25 @@ function nativePickerFixture(options: NativePickerOptions = {}, location?: { pat
         'aria-checked': 'false'
       }));
     }
+    const extraPairs: Array<readonly [string, GeminiNode]> = [];
+    for (const extra of options.extraModes || []) {
+      const fullText = extra.subtitle ? `${extra.label}\n${extra.subtitle}` : extra.label;
+      const item = new GeminiNode('gem-menu-item', fullText, {
+        role: 'menuitemradio',
+        'data-mode-id': extra.modeId,
+        'aria-checked': String(state.mode === extra.key),
+        'aria-disabled': String(extra.disabled === true)
+      });
+      if (extra.subtitle) {
+        item.children.set('.mode-description', [new GeminiNode('span', extra.subtitle, { class: 'mode-description' })]);
+      }
+      modes.push(item);
+      extraPairs.push([extra.key, item] as const);
+    }
     for (const [model, radio] of [['argon', argon], ['neon', modes.find(m => m.textContent === 'Deeper analysis 4 Neon Mới')], ['hydrogen', modes.find(m => m.textContent === '4 Hydrogen')],
       ['carbon', modes.find(m => m.textContent === 'Most complex work 4 Carbon')],
-      ['pro-g5-nova', modes.find(m => m.textContent === options.futureModeLabel)]] as const) {
+      ['pro-g5-nova', modes.find(m => m.textContent === options.futureModeLabel)],
+      ...extraPairs] as const) {
       if (!radio) continue;
       radio.onClick = () => {
         state.modeClicks++;
@@ -291,6 +308,7 @@ function loadGeminiDom(options: {
   accountLinks?: GeminiNode[];
   sidebarControls?: GeminiNode[];
   signInControls?: GeminiNode[];
+  customSelectors?: Record<string, GeminiNode[] | 'throw'>;
 } = {}) {
   const pageLocation = { hostname: 'gemini.google.com', pathname: options.pathname || '/app/4f8a9b2c1d3e5f60', origin: 'https://gemini.google.com', href: `https://gemini.google.com${options.pathname || '/app/4f8a9b2c1d3e5f60'}` };
   let composerBlackoutUntil = 0;
@@ -304,6 +322,7 @@ function loadGeminiDom(options: {
     sendButtons: options.sendButtons || [],
     stopButtons: options.stopButtons || [],
     thoughts: options.thoughts || [],
+    customSelectors: options.customSelectors || {},
     listeners: new Set<(event: { source: unknown; origin: string; data: unknown }) => void>(),
     posted: [] as Array<{ data: Record<string, unknown>; targetOrigin: string }>,
     picker,
@@ -313,6 +332,11 @@ function loadGeminiDom(options: {
     title: 'Gemini',
     activeElement: null as GeminiNode | null,
     querySelectorAll(selector: string): GeminiNode[] {
+      if (Object.prototype.hasOwnProperty.call(fixture.customSelectors, selector)) {
+        const entry = fixture.customSelectors[selector];
+        if (entry === 'throw') throw new SyntaxError(`Invalid selector: ${selector}`);
+        return entry || [];
+      }
       if (selector === TURN_SELECTOR) return fixture.turns;
       if (selector === 'model-thoughts') return fixture.thoughts;
       if (selector === SEND_SELECTOR) return fixture.sendButtons;
@@ -330,6 +354,11 @@ function loadGeminiDom(options: {
       return [];
     },
     querySelector(selector: string): GeminiNode | null {
+      if (Object.prototype.hasOwnProperty.call(fixture.customSelectors, selector)) {
+        const entry = fixture.customSelectors[selector];
+        if (entry === 'throw') throw new SyntaxError(`Invalid selector: ${selector}`);
+        return (entry || [])[0] || null;
+      }
       if (selector === COMPOSER_SELECTOR) return Date.now() >= composerBlackoutUntil ? fixture.composer : null;
       if (selector === '[data-test-id="bard-mode-menu-button"]') return Date.now() >= pickerReadyAt ? picker?.wrapper || null : null;
       return null;
@@ -1143,5 +1172,256 @@ describe('Gemini DOM adapter', () => {
     expect(question.getAttribute('data-clf-fiber-user')).toContain(`${nonce}:0:`);
     expect(answer.getAttribute('data-clf-fiber-message')).toContain(`${nonce}:1:`);
     expect(thoughts.getAttribute('data-clf-fiber-thought')).toContain(`${nonce}:1:`);
+  });
+
+  it('parses numbered and generation-less model titles, strips subtitles, captures modeId, and rejects Auto/Default/invalid labels', () => {
+    const { dom, fixture } = loadGeminiDom({
+      composer: pickerEditor(),
+      nativePicker: {
+        selectedMode: 'hydrogen',
+        extraModes: [
+          { key: 'oxygen', label: 'Oxygen Mới', modeId: 'oxy-genless-01', subtitle: 'Phân tích chuyên sâu cho các tác vụ phức tạp' },
+          { key: 'g5-oxygen', label: '5 Oxygen Mới', modeId: 'oxy-g5-02', subtitle: 'Suy luận thế hệ mới' },
+          { key: 'gemini-pro', label: 'Gemini Pro New', modeId: 'gem-pro-03', subtitle: 'Best for everyday coding and tasks' },
+          { key: 'flash', label: 'Flash', modeId: 'flash-fast-04', subtitle: 'Fast answers' },
+          { key: 'auto', label: 'Auto', modeId: 'auto-mode-05', subtitle: 'Tự động chọn chế độ' },
+          { key: 'vi-auto', label: 'Tự động', modeId: 'vi-auto-06' },
+          { key: 'default', label: 'Default', modeId: 'default-07' }
+        ]
+      }
+    });
+
+    expect(dom.parseGeminiNativeModelLabel('4 Neon')).toMatchObject({ candidateId: 'g4-neon', generation: 4, nativeName: 'Neon', label: '4 Neon' });
+    expect(dom.parseGeminiNativeModelLabel('5 Oxygen Mới')).toMatchObject({ candidateId: 'g5-oxygen', generation: 5, nativeName: 'Oxygen', label: '5 Oxygen' });
+    expect(dom.parseGeminiNativeModelLabel('Oxygen\nPhân tích chuyên sâu')).toMatchObject({ candidateId: 'ng-oxygen', generation: null, nativeName: 'Oxygen', label: 'Oxygen' });
+    expect(dom.parseGeminiNativeModelLabel('Gemini Pro New')).toMatchObject({ candidateId: 'ng-gemini-pro', generation: null, nativeName: 'Gemini Pro', label: 'Gemini Pro' });
+    expect(dom.parseGeminiNativeModelLabel('Flash')).toMatchObject({ candidateId: 'ng-flash', generation: null, nativeName: 'Flash', label: 'Flash' });
+    for (const invalid of ['Auto', 'Tự động', 'Default', 'Mặc định', '0 Nova', '1 Neon', '4', 'https://gemini.google.com/app', '<script>alert(1)</script>']) {
+      expect(dom.parseGeminiNativeModelLabel(invalid)).toBeNull();
+    }
+
+    fixture.picker?.button.click();
+    const inventory = dom.geminiModelInventory();
+    expect(inventory.state).toBe('open');
+    expect(inventory.modes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ candidateId: 'ng-oxygen', label: 'Oxygen', generation: null, nativeName: 'Oxygen', modeId: 'oxy-genless-01', enabled: true }),
+      expect.objectContaining({ candidateId: 'g5-oxygen', label: '5 Oxygen', generation: 5, nativeName: 'Oxygen', modeId: 'oxy-g5-02', enabled: true }),
+      expect.objectContaining({ candidateId: 'ng-gemini-pro', label: 'Gemini Pro', generation: null, nativeName: 'Gemini Pro', modeId: 'gem-pro-03', enabled: true }),
+      expect.objectContaining({ candidateId: 'ng-flash', label: 'Flash', generation: null, nativeName: 'Flash', modeId: 'flash-fast-04', enabled: true }),
+      expect.objectContaining({ candidateId: null, label: '', modeId: 'auto-mode-05' }),
+      expect.objectContaining({ candidateId: null, label: '', modeId: 'vi-auto-06' }),
+      expect.objectContaining({ candidateId: null, label: '', modeId: 'default-07' })
+    ]));
+  });
+
+  it('prioritizes exact data-mode-id selection ahead of (generation, nativeName) and falls back cleanly when modeId rotates', async () => {
+    // Even when two Oxygen variants exist or the label is localized, exact targetModeId picks the exact radio.
+    const { dom, fixture } = loadGeminiDom({
+      composer: pickerEditor(),
+      nativePicker: {
+        language: 'vi',
+        selectedMode: 'hydrogen',
+        selectedThinking: 'low',
+        extraModes: [
+          { key: 'oxygen-v1', label: 'Oxygen', modeId: 'mode-oxy-alpha', subtitle: 'Bản tiêu chuẩn' },
+          { key: 'oxygen-v2', label: '5 Oxygen Mới', modeId: 'mode-oxy-beta', subtitle: 'Bản nâng cao' }
+        ]
+      }
+    });
+
+    const traces: unknown[] = [];
+    const ok = await dom.selectModelSettings('pro:mode-oxy-beta', 'high', () => true,
+      (_native: unknown, trace: unknown) => traces.push(trace),
+      { targetModeId: 'mode-oxy-beta' });
+    expect(ok, dom.modelSelectionFailure()).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({ mode: 'oxygen-v2', thinking: 'high', modeClicks: 1, thinkingClicks: 1 });
+    for (const trace of traces) {
+      expect(modelSelectionDiagnostic.safeParse(trace).success).toBe(true);
+    }
+
+    // When targetModeId rotated on the page, falls back to generation-less normalized label ('oxygen' -> Oxygen).
+    const rotated = loadGeminiDom({
+      composer: pickerEditor(),
+      nativePicker: {
+        language: 'en',
+        selectedMode: 'hydrogen',
+        selectedThinking: 'low',
+        extraModes: [
+          { key: 'oxygen-only', label: 'Oxygen New', modeId: 'rotated-oxy-id-999', subtitle: 'Deep reasoning' }
+        ]
+      }
+    });
+    expect(await rotated.dom.selectModelSettings('oxygen', 'high', () => true, undefined, {
+      targetModeId: 'stale-oxy-id-000'
+    })).toBe(true);
+    expect(rotated.fixture.picker?.state).toMatchObject({ mode: 'oxygen-only', thinking: 'high', modeClicks: 1, thinkingClicks: 1 });
+  });
+
+  it('detects English and Vietnamese gemini_quota_exhausted banners in alert/error containers while ignoring user prompts and code blocks', () => {
+    const userSpoof = userQuery("You've reached your limit. Bạn đã đạt đến giới hạn.");
+    const spoofAlertInsideUser = new GeminiNode('div', "You've reached your Carbon limit", { role: 'alert', class: 'quota-banner' });
+    spoofAlertInsideUser.parentElement = userSpoof;
+
+    const assistantWithCode = modelResponse('');
+    const markdownNode = new GeminiNode('div', "You've reached your usage limit", { class: 'markdown' });
+    markdownNode.parentElement = assistantWithCode;
+    assistantWithCode.children.set('message-content', [markdownNode]);
+    const codeBlock = new GeminiNode('code-block', 'Bạn đã đạt đến giới hạn sử dụng');
+    codeBlock.parentElement = assistantWithCode;
+    const alertInsideCode = new GeminiNode('div', 'Quota exceeded for this model', { role: 'alert' });
+    alertInsideCode.parentElement = codeBlock;
+
+    const safePage = loadGeminiDom({
+      pathname: '/app/4f8a9b2c1d3e5f60',
+      turns: [userSpoof, assistantWithCode],
+      customSelectors: {
+        '[role="alert"]': [spoofAlertInsideUser, alertInsideCode],
+        '.quota-banner': [spoofAlertInsideUser]
+      }
+    });
+    expect(safePage.dom.errors()).toEqual([]);
+    expect(safePage.dom.nativeResponseFailure()).toBeNull();
+
+    // Real Vietnamese quota banner in alert container:
+    const viBanner = new GeminiNode('div', 'Bạn đã đạt đến giới hạn sử dụng Carbon cho hôm nay. Hãy thử lại sau.', {
+      role: 'alert',
+      class: 'quota-banner'
+    });
+    const viPage = loadGeminiDom({
+      pathname: '/app/4f8a9b2c1d3e5f60',
+      turns: [userQuery('Continue phase 2'), modelResponse('Partial answer')],
+      customSelectors: {
+        '[role="alert"]': [viBanner]
+      }
+    });
+    expect(viPage.dom.errors()).toEqual([
+      expect.objectContaining({
+        reason: 'gemini_quota_exhausted',
+        code: 'gemini_quota_exhausted',
+        recoverable: false,
+        blocking: true,
+        node: viBanner
+      })
+    ]);
+    const viFailure = viPage.dom.nativeResponseFailure();
+    expect(viFailure).toMatchObject({
+      code: 'gemini_quota_exhausted',
+      reason: 'gemini_quota_exhausted',
+      conversationId: '4f8a9b2c1d3e5f60'
+    });
+    expect(viFailure).not.toHaveProperty('text');
+
+    // Real English quota banner in warning/limit container:
+    const enBanner = new GeminiNode('div', "You've reached your Gemini Advanced usage limit until 5:00 PM.", {
+      'data-test-id': 'usage-limit-banner'
+    });
+    const enPage = loadGeminiDom({
+      pathname: '/app/4f8a9b2c1d3e5f60',
+      customSelectors: {
+        '[data-test-id*="limit" i]': [enBanner]
+      }
+    });
+    expect(enPage.dom.errors()).toHaveLength(1);
+    expect(enPage.dom.errors()[0]).toMatchObject({ reason: 'gemini_quota_exhausted', blocking: true });
+    expect(enPage.dom.nativeResponseFailure()).toMatchObject({ code: 'gemini_quota_exhausted' });
+  });
+
+  it('selects Gemini chat vs task mode pills fail-closed and reads taskBusyIndicator and taskResultBody', async () => {
+    const chatPill = new GeminiNode('button', 'Cuộc trò chuyện', {
+      'data-test-id': 'chat-mode-pill',
+      'aria-pressed': 'true'
+    });
+    const taskPill = new GeminiNode('button', 'Nhiệm vụ', {
+      'data-test-id': 'task-mode-pill',
+      'aria-pressed': 'false'
+    });
+    chatPill.onClick = () => {
+      chatPill.setAttribute('aria-pressed', 'true');
+      taskPill.setAttribute('aria-pressed', 'false');
+    };
+    taskPill.onClick = () => {
+      chatPill.setAttribute('aria-pressed', 'false');
+      taskPill.setAttribute('aria-pressed', 'true');
+    };
+
+    const taskTurn = new GeminiNode('gemini-task-container', 'Task header noise\nCompleted research report.', {
+      'data-test-id': 'task-container'
+    });
+    const busySpinner = new GeminiNode('div', 'Working…', { 'data-test-id': 'task-busy-indicator' });
+    const resultBody = new GeminiNode('div', 'Completed research report.', { 'data-test-id': 'task-result-body' });
+    taskTurn.children.set('[data-test-id="task-result-body"]', [resultBody]);
+
+    const { dom, fixture } = loadGeminiDom({
+      turns: [userQuery('Research multi-PC architecture')],
+      customSelectors: {
+        '[data-test-id="chat-mode-pill"]': [chatPill],
+        '[data-test-id="task-mode-pill"]': [taskPill],
+        'gemini-task-container': [taskTurn],
+        '[data-test-id="task-busy-indicator"]': [busySpinner]
+      }
+    });
+
+    expect(dom.geminiChatMode()).toBe('chat');
+    expect(await dom.selectGeminiChatMode('chat')).toBe(true);
+    expect(chatPill.clicked).toBe(0);
+
+    expect(await dom.selectGeminiChatMode('task')).toBe(true);
+    expect(taskPill.clicked).toBe(1);
+    expect(dom.geminiChatMode()).toBe('task');
+
+    // Task busy indicator keeps generating() true until cleared, and messages() extracts taskResultBody cleanly.
+    expect(dom.generating()).toBe(true);
+    fixture.customSelectors['[data-test-id="task-busy-indicator"]'] = [];
+    expect(dom.generating()).toBe(false);
+    expect(dom.messages().map((m: any) => [m.role, m.text])).toEqual([
+      ['user', 'Research multi-PC architecture'],
+      ['assistant', 'Completed research report.']
+    ]);
+
+    // Unconfirmed click fails closed.
+    const unconfirmedTaskPill = new GeminiNode('button', 'Nhiệm vụ', {
+      'data-test-id': 'task-mode-pill',
+      'aria-selected': 'false'
+    });
+    const broken = loadGeminiDom({
+      customSelectors: { '[data-test-id="task-mode-pill"]': [unconfirmedTaskPill] }
+    });
+    expect(await broken.dom.selectGeminiChatMode('task', () => true, { timeoutMs: 80 })).toBe(false);
+    expect(unconfirmedTaskPill.clicked).toBe(1);
+    expect(await broken.dom.selectGeminiChatMode('invalid' as any)).toBe(false);
+  });
+
+  it('supports setGeminiDomRules hot-overrides and falls back safely when a custom selector has invalid CSS syntax', async () => {
+    const customChatPill = new GeminiNode('button', 'Custom Chat', { 'aria-checked': 'false' });
+    customChatPill.onClick = () => customChatPill.setAttribute('aria-checked', 'true');
+    const customBanner = new GeminiNode('div', 'Hạn mức tùy chỉnh đã cạn kiệt.', { class: 'custom-quota-toast' });
+
+    const { dom } = loadGeminiDom({
+      composer: pickerEditor(),
+      nativePicker: { language: 'vi', selectedMode: 'argon', selectedThinking: 'high' },
+      customSelectors: {
+        '[invalid((selector': 'throw',
+        '.custom-chat-pill': [customChatPill],
+        '.custom-quota-toast': [customBanner]
+      }
+    });
+
+    dom.setGeminiDomRules({
+      modePicker: ['[invalid((selector'],
+      modeMenu: ['[invalid((selector'],
+      chatModePill: ['[invalid((selector', '.custom-chat-pill'],
+      errorContainers: ['[invalid((selector', '.custom-quota-toast'],
+      quotaErrorPhrases: ['hạn mức tùy chỉnh đã cạn kiệt']
+    });
+
+    // Invalid modePicker/modeMenu selectors are caught and fall back cleanly to built-in Gemini selectors.
+    expect(await dom.selectModelSettings('argon', 'high')).toBe(true);
+    // Custom chatModePill after an invalid selector still works.
+    expect(await dom.selectGeminiChatMode('chat')).toBe(true);
+    expect(customChatPill.clicked).toBe(1);
+    // Custom error container + custom quota phrase triggers gemini_quota_exhausted.
+    expect(dom.errors()).toEqual([
+      expect.objectContaining({ reason: 'gemini_quota_exhausted', text: 'Hạn mức tùy chỉnh đã cạn kiệt.' })
+    ]);
   });
 });

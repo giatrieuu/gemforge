@@ -95,6 +95,7 @@ vi.mock('../src/main/secrets.js', () => ({
   })
 }));
 vi.mock('../src/main/tunnel/index.js', () => ({
+  TunnelError: class TunnelError extends Error {},
   startTunnel: vi.fn(async (options: { label?: string; report: (report: Record<string, unknown>) => void }) => {
     mocks.starts += 1;
     mocks.report = options.report;
@@ -1073,7 +1074,7 @@ describe('persistent connector URLs', () => {
     await connection.disconnect();
   });
 
-  // #1733 edge: the kept port can be taken by another program; the endpoint then listens on
+    // #1733 edge: the kept port can be taken by another program; the endpoint then listens on
   // another one, and a tunnel of the user's own still points at the old one until they change it.
   it('says when the kept port was taken and the endpoint moved, and clears that on disconnect', async () => {
     vi.resetModules();
@@ -1092,4 +1093,168 @@ describe('persistent connector URLs', () => {
     } finally { mocks.config.mcp.persistentUrls = false; }
   });
 });
+
+describe('Gemini hybrid tunnel and ensureRemoteTunnelConnected', () => {
+  beforeEach(() => {
+    vi.useRealTimers();
+    mocks.report = null;
+    mocks.reports.clear();
+    mocks.initialTunnelState = 'connected';
+    mocks.starts = 0;
+    mocks.prewarm.mockClear();
+    mocks.endpointStop.mockClear();
+    mocks.publication.mockClear();
+    mocks.endpointStartReached.mockClear();
+    mocks.endpointContexts.length = 0;
+    mocks.endpointStartGate = null;
+    mocks.tunnelStartReached.mockClear();
+    mocks.tunnelStartGate = null;
+    mocks.optionalStartGate = null;
+    mocks.optionalStartReached.mockClear();
+    mocks.tunnelStop.mockClear();
+    mocks.secretReached.mockClear();
+    mocks.secretGate = null;
+    mocks.config.roots = [{ name: 'workspace', path: 'C:\\workspace' }];
+    mocks.config.readOnly = true;
+    mocks.config.multiAgent.enabled = false;
+    delete (mocks.config as Record<string, unknown>).connectorSuffix;
+    mocks.config.tunnel.kind = 'cloudflared';
+    mocks.config.tunnel.tunnelId = '';
+    mocks.config.tunnel.desktopTunnelId = '';
+    mocks.config.tunnel.pluginsTunnelId = '';
+    mocks.config.tunnel.binaryPath = '';
+    vi.resetModules();
+  });
+
+  it('starts localMcpReady immediately and connects GemForge Core (with connectorSuffix) when Gemini hybrid swarm is enabled', async () => {
+    mocks.config.multiAgent.enabled = true;
+    (mocks.config as Record<string, unknown>).connectorSuffix = 'Laptop';
+    let releaseTunnel!: () => void;
+    mocks.tunnelStartGate = new Promise<void>(resolve => { releaseTunnel = resolve; });
+    const connection = await import('../src/main/connection.js');
+    const { bridgeMcpEndpointUrls } = await import('../src/main/mcp/bridge-endpoint.js');
+
+    const connecting = connection.connect('gemini');
+    await vi.waitFor(() => expect(mocks.tunnelStartReached).toHaveBeenCalledTimes(1));
+
+    // Local MCP bridge is immediately ready for Gemini Prime before the remote tunnel completes.
+    expect(connection.getStatus()).toMatchObject({
+      state: 'connecting-tunnel',
+      localMcpReady: true,
+      detail: expect.stringContaining('GemForge Core (Laptop)')
+    });
+    expect(bridgeMcpEndpointUrls()).toEqual({
+      core: 'http://127.0.0.1:45678/mcp/core/core-token',
+      desktop: 'http://127.0.0.1:45678/mcp/desktop/desktop-token',
+      plugins: 'http://127.0.0.1:45678/mcp/plugins/plugins-token'
+    });
+
+    releaseTunnel();
+    await connecting;
+
+    const connected = connection.getStatus();
+    expect(connected).toMatchObject({
+      state: 'connected',
+      localMcpReady: true,
+      publicUrl: 'https://example.trycloudflare.com/mcp/core/core-token'
+    });
+    expect(connected.surfaces.find(surface => surface.id === 'core')).toMatchObject({
+      connectorName: 'GemForge Core (Laptop)',
+      state: 'live',
+      publicUrl: 'https://example.trycloudflare.com/mcp/core/core-token'
+    });
+    await connection.disconnect();
+  });
+
+  it('connects OpenAI Secure Tunnel for Gemini when tunnelId and API key are configured, and stays local-only when API key is missing', async () => {
+    mocks.config.tunnel.kind = 'openai';
+    mocks.config.tunnel.tunnelId = 'tunnel_0123456789abcdef0123456789abcdef';
+    mocks.config.multiAgent.enabled = true;
+    const { getSecret } = await import('../src/main/secrets.js');
+    vi.mocked(getSecret).mockResolvedValueOnce(null);
+
+    const connection = await import('../src/main/connection.js');
+    await connection.connect('gemini');
+    expect(mocks.starts).toBe(0);
+    expect(connection.getStatus()).toMatchObject({
+      state: 'disconnected',
+      localMcpReady: true
+    });
+
+    // Once API key is present, calling connect('gemini') attaches the tunnel without restarting the local MCP server.
+    vi.mocked(getSecret).mockResolvedValueOnce('sk-tunnel-secret');
+    await connection.connect('gemini');
+    expect(mocks.endpointStop).not.toHaveBeenCalled();
+    expect(mocks.starts).toBe(1);
+    expect(connection.getStatus()).toMatchObject({
+      state: 'connected',
+      localMcpReady: true
+    });
+    await connection.disconnect();
+  });
+
+  it('keeps Gemini local MCP active when hybrid remote tunnel startup throws TunnelError', async () => {
+    mocks.config.multiAgent.enabled = true;
+    const { startTunnel, TunnelError } = await import('../src/main/tunnel/index.js');
+    vi.mocked(startTunnel).mockRejectedValueOnce(new TunnelError('cloudflared binary missing'));
+    const connection = await import('../src/main/connection.js');
+    const { bridgeMcpEndpointUrls } = await import('../src/main/mcp/bridge-endpoint.js');
+
+    await connection.connect('gemini');
+    expect(mocks.endpointStop).not.toHaveBeenCalled();
+    expect(bridgeMcpEndpointUrls()?.core).toBe('http://127.0.0.1:45678/mcp/core/core-token');
+    expect(connection.getStatus()).toMatchObject({
+      localMcpReady: true,
+      detail: expect.stringContaining('Local MCP bridge ready')
+    });
+    expect(connection.getStatus().surfaces.find(surface => surface.id === 'core')).toMatchObject({
+      state: 'error',
+      detail: 'cloudflared binary missing'
+    });
+    await connection.disconnect();
+  });
+
+  it('ensureRemoteTunnelConnected attaches GemForge Core onto a live Gemini local server with zero endpoint downtime', async () => {
+    (mocks.config as Record<string, unknown>).connectorSuffix = 'GT';
+    const connection = await import('../src/main/connection.js');
+    await connection.connect('gemini');
+    expect(connection.getStatus().localMcpReady).toBe(true);
+    expect(mocks.starts).toBe(0);
+
+    const attached = await connection.ensureRemoteTunnelConnected();
+    expect(attached).toBe(true);
+    expect(mocks.endpointStop).not.toHaveBeenCalled();
+    expect(mocks.endpointStartReached).toHaveBeenCalledTimes(1);
+    expect(mocks.starts).toBe(1);
+    expect(connection.getStatus()).toMatchObject({
+      state: 'connected',
+      localMcpReady: true
+    });
+    expect(connection.getStatus().surfaces.find(surface => surface.id === 'core')).toMatchObject({
+      connectorName: 'GemForge Core (GT)',
+      state: 'live'
+    });
+
+    // Idempotent when already connected.
+    expect(await connection.ensureRemoteTunnelConnected()).toBe(true);
+    expect(mocks.starts).toBe(1);
+    await connection.disconnect();
+  });
+
+  it('ensureRemoteTunnelConnected boots both local MCP and remote tunnel from disconnected, or returns false cleanly if OpenAI key is absent', async () => {
+    const connection = await import('../src/main/connection.js');
+    expect(await connection.ensureRemoteTunnelConnected()).toBe(true);
+    expect(connection.getStatus()).toMatchObject({ state: 'connected', localMcpReady: true });
+    expect(mocks.starts).toBe(1);
+    await connection.disconnect();
+
+    mocks.config.tunnel.kind = 'openai';
+    mocks.config.tunnel.tunnelId = '';
+    expect(await connection.ensureRemoteTunnelConnected()).toBe(false);
+    expect(connection.getStatus().localMcpReady).toBe(true);
+    expect(mocks.starts).toBe(1);
+    await connection.disconnect();
+  });
+});
+
 

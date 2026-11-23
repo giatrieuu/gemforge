@@ -93,6 +93,188 @@ var CLF_DOM = (() => {
     const STOP_SELECTOR = 'button.stop, button[aria-label*="Stop" i], button[aria-label*="Detener" i], .send-button.stop';
     const NEW_CHAT_SELECTOR = 'a[href="/app"], [data-test-id="new-chat-button"], button[aria-label*="New chat" i], button[aria-label*="Nuevo chat" i]';
     const THOUGHT_SELECTOR = 'model-thoughts';
+    const DEFAULT_DOM_RULES = {
+      modePicker: ['[data-test-id="bard-mode-menu-button"]'],
+      modeMenu: ['gem-menu[data-test-id="gem-mode-menu"][role="menu"]'],
+      modeOption: ['gem-menu-item[role="menuitemradio"]'],
+      thinkingTrigger: ['gem-menu-item[value="thinking_level"]'],
+      chatModePill: [
+        '[data-test-id="chat-mode-pill"]',
+        '[data-test-id="bard-chat-mode-pill"]',
+        'button[data-mode="chat"]',
+        '[role="tab"][data-mode="chat"]',
+        '[role="radio"][data-mode="chat"]'
+      ],
+      taskModePill: [
+        '[data-test-id="task-mode-pill"]',
+        '[data-test-id="bard-task-mode-pill"]',
+        'button[data-mode="task"]',
+        '[role="tab"][data-mode="task"]',
+        '[role="radio"][data-mode="task"]'
+      ],
+      chatModeLabels: ['cuộc trò chuyện', 'chat'],
+      taskModeLabels: ['nhiệm vụ', 'task', 'tasks'],
+      taskContainer: [
+        'gemini-task-container',
+        'deep-research-result',
+        '[data-test-id="task-container"]',
+        '[data-test-id="gemini-task-container"]',
+        '.task-response-container'
+      ],
+      taskBusyIndicator: [
+        '[data-test-id="task-busy-indicator"]',
+        '[data-test-id="task-progress-indicator"]',
+        'gemini-task-container [aria-busy="true"]',
+        '.task-running-indicator',
+        '.task-progress-spinner'
+      ],
+      taskResultBody: [
+        '[data-test-id="task-result-body"]',
+        '.task-result-body',
+        '.task-final-report',
+        'gemini-task-container message-content',
+        'gemini-task-container .markdown'
+      ],
+      errorContainers: [
+        '[role="alert"]',
+        '[role="alertdialog"]',
+        '[aria-live="assertive"]',
+        'mat-snack-bar-container',
+        'simple-snack-bar',
+        '[data-test-id*="quota" i]',
+        '[data-test-id*="limit" i]',
+        '[data-test-id*="error" i]',
+        '[data-test-id*="warning" i]',
+        '[data-test-id*="banner" i]',
+        '.quota-banner',
+        '.limit-banner',
+        '.error-banner',
+        '.warning-banner',
+        '.rate-limit-banner',
+        '.usage-limit-banner'
+      ],
+      quotaErrorPhrases: [
+        "you've reached your",
+        'you have reached your',
+        'reached your limit',
+        'reached the limit',
+        'usage limit',
+        'daily limit',
+        'prompt limit',
+        'message limit',
+        'quota exceeded',
+        'quota exhausted',
+        'exceeded your quota',
+        'out of quota',
+        'too many requests',
+        'rate limit',
+        'bạn đã đạt đến giới hạn',
+        'bạn đã đạt giới hạn',
+        'đã đạt đến giới hạn',
+        'đã hết lượt',
+        'hết lượt sử dụng',
+        'hết hạn mức',
+        'đạt hạn mức',
+        'vượt quá hạn mức',
+        'vượt quá giới hạn',
+        'giới hạn sử dụng',
+        'quá nhiều yêu cầu'
+      ],
+      unfulfilledErrorPhrases: [
+        'i encountered an error doing what you asked. could you try again?',
+        "i'm having a hard time fulfilling your request. can i help you with something else instead?",
+        'đã xảy ra lỗi khi thực hiện yêu cầu của bạn. bạn có thể thử lại không?',
+        'tôi đang gặp khó khăn khi thực hiện yêu cầu của bạn.'
+      ]
+    };
+    const emptyCustomRules = () => ({
+      modePicker: [],
+      modeMenu: [],
+      modeOption: [],
+      thinkingTrigger: [],
+      chatModePill: [],
+      taskModePill: [],
+      chatModeLabels: [],
+      taskModeLabels: [],
+      taskContainer: [],
+      taskBusyIndicator: [],
+      taskResultBody: [],
+      errorContainers: [],
+      quotaErrorPhrases: [],
+      unfulfilledErrorPhrases: []
+    });
+    let customDomRules = emptyCustomRules();
+    const normalizeRuleStrings = (raw, maxLen = 300, maxItems = 24) => {
+      const list = typeof raw === 'string' ? [raw] : Array.isArray(raw) ? raw : [];
+      const out = [];
+      const seen = new Set();
+      for (const entry of list) {
+        if (typeof entry !== 'string') continue;
+        const trimmed = entry.trim();
+        if (!trimmed || trimmed.length > maxLen || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        out.push(trimmed);
+        if (out.length >= maxItems) break;
+      }
+      return out;
+    };
+    const setGeminiDomRules = rules => safe(() => {
+      const next = emptyCustomRules();
+      if (!rules || typeof rules !== 'object' || Array.isArray(rules)) {
+        customDomRules = next;
+        return customDomRules;
+      }
+      const nestedSelectors = rules.selectors && typeof rules.selectors === 'object' && !Array.isArray(rules.selectors)
+        ? rules.selectors : {};
+      for (const key of [
+        'modePicker', 'modeMenu', 'modeOption', 'thinkingTrigger', 'chatModePill', 'taskModePill',
+        'taskContainer', 'taskBusyIndicator', 'taskResultBody', 'errorContainers'
+      ]) {
+        next[key] = normalizeRuleStrings(rules[key] !== undefined ? rules[key] : nestedSelectors[key]);
+      }
+      for (const key of ['chatModeLabels', 'taskModeLabels', 'quotaErrorPhrases', 'unfulfilledErrorPhrases']) {
+        const rawVal = rules[key] !== undefined ? rules[key] : nestedSelectors[key];
+        next[key] = normalizeRuleStrings(rawVal, 240, 32).map(phrase => phrase.normalize('NFKC').replace(/\s+/g, ' ').toLowerCase());
+      }
+      customDomRules = next;
+      return customDomRules;
+    }, customDomRules);
+    const activeRuleList = key => [...(customDomRules[key] || []), ...(DEFAULT_DOM_RULES[key] || [])];
+    const safeRuleQueryAll = (root, key) => {
+      if (!root || typeof root.querySelectorAll !== 'function') return [];
+      const out = [];
+      const seen = new Set();
+      for (const selector of activeRuleList(key)) {
+        if (!selector) continue;
+        try {
+          const matches = root.querySelectorAll(selector) || [];
+          for (const node of matches) {
+            if (node && !seen.has(node)) {
+              seen.add(node);
+              out.push(node);
+            }
+          }
+        } catch {
+          // Ignore invalid custom CSS selectors so built-in fallbacks continue working.
+        }
+      }
+      return out;
+    };
+    const safeRuleQueryFirst = (root, key) => {
+      if (!root) return null;
+      for (const selector of activeRuleList(key)) {
+        if (!selector) continue;
+        try {
+          const single = typeof root.querySelector === 'function'
+            ? root.querySelector(selector)
+            : (typeof root.querySelectorAll === 'function' ? (root.querySelectorAll(selector) || [])[0] : null);
+          if (single) return single;
+        } catch {
+          // Ignore invalid custom CSS selectors and try remaining fallbacks.
+        }
+      }
+      return null;
+    };
     const MAX_TURNS = 400;
     const MAX_MESSAGE_TEXT = 64_000;
     const MAX_TOTAL_TEXT = 1024 * 1024;
@@ -100,23 +282,70 @@ var CLF_DOM = (() => {
 
     const compact = value => String(value || '').replace(/\s+/g, '');
     const cleanText = value => String(value || '').replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n').trim();
-    const safeQueryAll = (root, selector) => safe(() => [...(root?.querySelectorAll?.(selector) || [])], []);
+    const safeQueryAll = (root, selector) => safe(() => {
+      if (!root || typeof root.querySelectorAll !== 'function') return [];
+      try { return [...(root.querySelectorAll(selector) || [])]; } catch { return []; }
+    }, []);
     const visible = node => safe(() => {
       if (!node || node.disabled || node.getAttribute?.('aria-disabled') === 'true' ||
           node.closest?.('[hidden], [aria-hidden="true"], [inert]')) return false;
       if (typeof node.getClientRects === 'function' && node.getClientRects().length === 0) return false;
       return true;
     }, false);
+    const hasForbiddenErrorAncestor = node => {
+      for (let cur = node; cur; cur = cur.parentElement) {
+        const tag = String(cur.tagName || '').toLowerCase();
+        const testId = String(cur.getAttribute?.('data-test-id') || '').toLowerCase();
+        const cls = cur.classList || [];
+        if (tag === 'user-query' || testId === 'user-query' ||
+            tag === 'code-block' || testId === 'code-block' ||
+            tag === 'pre' || tag === 'code' ||
+            cls.includes?.('markdown') || cls.includes?.('code-container') ||
+            cls.includes?.('code-block') || cls.includes?.('query-text')) {
+          return true;
+        }
+      }
+      if (typeof node?.closest === 'function') {
+        try {
+          if (node.closest('user-query, [data-test-id="user-query"], code-block, pre, code, .markdown, .code-container, .code-block, .query-text')) {
+            return true;
+          }
+        } catch { /* Mock or non-standard closest implementation already covered by parentElement walk. */ }
+      }
+      return false;
+    };
+    const isTaskTurnNode = node => {
+      if (!node) return false;
+      const tag = String(node.tagName || '').toLowerCase();
+      const testId = String(node.getAttribute?.('data-test-id') || '').toLowerCase();
+      if (tag === 'gemini-task-container' || tag === 'deep-research-result' ||
+          testId === 'task-container' || testId === 'gemini-task-container') return true;
+      return safeRuleQueryAll(document, 'taskContainer').includes(node);
+    };
+    const insideStandardTurn = node => {
+      for (let cur = node?.parentElement; cur; cur = cur.parentElement) {
+        const tag = String(cur.tagName || '').toLowerCase();
+        const testId = String(cur.getAttribute?.('data-test-id') || '').toLowerCase();
+        if (tag === 'user-query' || testId === 'user-query' ||
+            tag === 'model-response' || testId === 'model-response') return true;
+      }
+      return false;
+    };
     const roleOf = node => {
       const tag = String(node?.tagName || '').toLowerCase();
       const testId = String(node?.getAttribute?.('data-test-id') || '').toLowerCase();
       if (tag === 'user-query' || testId === 'user-query') return 'user';
       if (tag === 'model-response' || testId === 'model-response') return 'assistant';
+      if (isTaskTurnNode(node) && !insideStandardTurn(node)) return 'assistant';
       return null;
     };
     const turnNodes = () => {
       const seen = new Set();
-      return safeQueryAll(document, TURN_SELECTOR).filter(node => {
+      const combined = [
+        ...safeQueryAll(document, TURN_SELECTOR),
+        ...safeRuleQueryAll(document, 'taskContainer').filter(node => !insideStandardTurn(node))
+      ];
+      return combined.filter(node => {
         const role = roleOf(node);
         if (!role || seen.has(node)) return false;
         seen.add(node);
@@ -211,7 +440,19 @@ var CLF_DOM = (() => {
       const source = clone || node;
       return cleanText(typeof source?.innerText === 'string' ? source.innerText : source?.textContent).slice(0, MAX_MESSAGE_TEXT);
     }, '');
-    const messageText = node => roleOf(node) === 'user' ? textIn(node, USER_TEXT) : textIn(node, ASSISTANT_TEXT);
+    const assistantTaskBodyText = node => safe(() => {
+      for (const body of safeRuleQueryAll(node, 'taskResultBody')) {
+        if (!body || hasForbiddenErrorAncestor(body)) continue;
+        const value = cleanText(typeof body.innerText === 'string' ? body.innerText : body.textContent);
+        if (value) return value.slice(0, MAX_MESSAGE_TEXT);
+      }
+      return '';
+    }, '');
+    const messageText = node => {
+      if (roleOf(node) === 'user') return textIn(node, USER_TEXT);
+      const taskBody = assistantTaskBodyText(node);
+      return taskBody || textIn(node, ASSISTANT_TEXT);
+    };
     // Gemini may render a long Quill prompt with different DOM text forms.
     // Record only bounded lengths and relative match positions, never either
     // form's content. This is diagnostic, not a second authority for Send.
@@ -265,20 +506,109 @@ var CLF_DOM = (() => {
       return currentTurns().flatMap((turn, index) => messagesIn(turn, index, seen));
     };
     const latestAssistant = () => [...turnNodes()].reverse().find(node => roleOf(node) === 'assistant') || null;
+    const sanitizedAlertBannerText = node => safe(() => {
+      if (!node || !visible(node) || node.isConnected === false || hasForbiddenErrorAncestor(node)) return '';
+      if (safeQueryAll(node, 'user-query, [data-test-id="user-query"]').length > 0 ||
+          safeQueryAll(node, 'user-query').length > 0) return '';
+      const forbiddenChildren = [
+        ...safeQueryAll(node, 'code-block'),
+        ...safeQueryAll(node, 'pre'),
+        ...safeQueryAll(node, 'code'),
+        ...safeQueryAll(node, '.code-container'),
+        ...safeQueryAll(node, '.markdown')
+      ];
+      let raw = '';
+      if (forbiddenChildren.length > 0) {
+        const clone = node.cloneNode?.(true);
+        if (clone?.querySelectorAll) {
+          for (const sel of ['code-block', 'pre', 'code', '.code-container', '.markdown', 'user-query', '[data-test-id="user-query"]']) {
+            for (const item of safeQueryAll(clone, sel)) item.remove?.();
+          }
+        }
+        const original = String(typeof node.innerText === 'string' ? node.innerText : node.textContent || '');
+        const cloned = String(clone ? (typeof clone.innerText === 'string' ? clone.innerText : clone.textContent || '') : original);
+        raw = cloned;
+        if (cloned === original) {
+          for (const child of forbiddenChildren) {
+            const snippet = String(typeof child.innerText === 'string' ? child.innerText : child.textContent || '');
+            if (snippet) raw = raw.split(snippet).join(' ');
+          }
+        }
+      } else {
+        raw = String(typeof node.innerText === 'string' ? node.innerText : node.textContent || '');
+      }
+      const normalized = cleanText(raw).replace(/\s+/g, ' ').trim();
+      return normalized.length >= 4 && normalized.length <= 500 ? normalized : '';
+    }, '');
+    const matchesQuotaPhrase = value => {
+      const lower = String(value || '').normalize('NFKC').replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').trim().toLowerCase();
+      if (!lower) return false;
+      return activeRuleList('quotaErrorPhrases').some(phrase => {
+        const needle = String(phrase || '').normalize('NFKC').replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').trim().toLowerCase();
+        return Boolean(needle && lower.includes(needle));
+      });
+    };
+    const matchesUnfulfilledPhrase = value => {
+      const lower = String(value || '').normalize('NFKC').replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').trim().toLowerCase();
+      if (!lower) return false;
+      return activeRuleList('unfulfilledErrorPhrases').some(phrase => {
+        const needle = String(phrase || '').normalize('NFKC').replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').trim().toLowerCase();
+        return Boolean(needle && lower === needle);
+      });
+    };
+    const ownerTurnForErrorNode = node => {
+      for (let cur = node; cur; cur = cur.parentElement) {
+        if (roleOf(cur) === 'assistant') return turnIdOf(cur);
+      }
+      return currentTurns().at(-1)?.id ?? null;
+    };
+    const geminiErrors = () => safe(() => {
+      const out = [];
+      const seenTexts = new Set();
+      const containers = safeRuleQueryAll(document, 'errorContainers');
+      for (const node of containers) {
+        const textValue = sanitizedAlertBannerText(node);
+        if (!textValue || seenTexts.has(textValue)) continue;
+        if (matchesQuotaPhrase(textValue)) {
+          seenTexts.add(textValue);
+          out.push({
+            text: textValue,
+            node,
+            turnId: ownerTurnForErrorNode(node),
+            reason: 'gemini_quota_exhausted',
+            code: 'gemini_quota_exhausted',
+            recoverable: false,
+            blocking: true
+          });
+        }
+      }
+      return out;
+    }, []);
     // Gemini can persist the user turn and show a completed *error response*
     // instead of performing the task. This is diagnostic evidence only: it
     // never authorizes a Send receipt, worker binding, retry or MCP tool call.
     // Keep the classifier narrowly confined to an entire native assistant
-    // message, not a substring of a user's prompt or quoted model content.
+    // message (or scoped provider quota banner), not a substring of a user's
+    // prompt or quoted model content.
     const nativeResponseFailure = () => safe(() => {
+      const quotaError = geminiErrors().find(err => err.reason === 'gemini_quota_exhausted');
+      if (quotaError) {
+        const assistantNode = latestAssistant();
+        return {
+          code: 'gemini_quota_exhausted',
+          reason: 'gemini_quota_exhausted',
+          messageId: assistantNode ? messageIdOf(assistantNode) : null,
+          conversationId: conversationFromPath(location.pathname)
+        };
+      }
       const node = latestAssistant();
       if (!node || generating()) return null;
       const value = messageText(node);
       const code = value === 'I encountered an error doing what you asked. Could you try again?'
         ? 'gemini_native_request_error'
-        : value === "I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+        : (value === "I'm having a hard time fulfilling your request. Can I help you with something else instead?" || matchesUnfulfilledPhrase(value))
           ? 'gemini_native_request_unfulfilled' : null;
-      return code ? { code, messageId: messageIdOf(node), conversationId: conversationFromPath(location.pathname) } : null;
+      return code ? { code, reason: code, messageId: messageIdOf(node), conversationId: conversationFromPath(location.pathname) } : null;
     }, null);
     const composer = () => safe(() => document.querySelector(COMPOSER_SELECTOR), null);
     const composerAuthoredText = () => safe(() => cleanText(composer()?.innerText ?? composer()?.textContent), '');
@@ -289,7 +619,21 @@ var CLF_DOM = (() => {
     };
     const stopButton = () => safe(() => safeQueryAll(document, STOP_SELECTOR).find(visible) || null, null);
     const sendButton = () => safe(() => safeQueryAll(document, SEND_SELECTOR).find(button => visible(button) && button !== stopButton()) || null, null);
-    const generating = () => safe(() => Boolean(stopButton() || safeQueryAll(latestAssistant(), '[aria-busy="true"], .result-streaming').some(visible)), false);
+    const taskBusyActive = () => safe(() => {
+      const indicators = safeRuleQueryAll(document, 'taskBusyIndicator')
+        .filter(node => !hasForbiddenErrorAncestor(node) && visible(node));
+      if (indicators.length > 0) return true;
+      return safeRuleQueryAll(document, 'taskContainer').some(container =>
+        visible(container) && (
+          container.getAttribute?.('aria-busy') === 'true' ||
+          safeQueryAll(container, '[aria-busy="true"], .result-streaming').some(visible)
+        ));
+    }, false);
+    const generating = () => safe(() => Boolean(
+      stopButton() ||
+      safeQueryAll(latestAssistant(), '[aria-busy="true"], .result-streaming').some(visible) ||
+      taskBusyActive()
+    ), false);
     const sendButtonEnabled = button => Boolean(button && visible(button) && !button.disabled &&
       button.getAttribute?.('aria-disabled') !== 'true');
     const dispatchInput = (box, value, inputType = 'insertText') => {
@@ -557,12 +901,16 @@ var CLF_DOM = (() => {
      * *unique* native radio by its visible provider label, never that value.
      */
     const modePicker = () => safe(() => {
-      const root = document.querySelector('[data-test-id="bard-mode-menu-button"]');
-      if (root?.tagName?.toLowerCase() === 'button') return root;
+      const root = safeRuleQueryFirst(document, 'modePicker');
+      if (!root) return null;
+      if (root.tagName?.toLowerCase() === 'button') return root;
       // In the 2026-11-20 narrow Gemini layout this same test id is on a
       // <gem-button> host, not the actual clickable <button>. The host has no
       // aria-expanded, and calling host.click() does not prove menu opening.
-      if (root?.tagName?.toLowerCase() !== 'gem-button') return null;
+      if (root.tagName?.toLowerCase() !== 'gem-button') {
+        const inner = safeQueryAll(root, 'button').filter(node => visible(node) && node.isConnected !== false);
+        return inner.length === 1 ? inner[0] : null;
+      }
       const buttons = safeQueryAll(root, 'button').filter(node => visible(node) && node.isConnected !== false);
       return buttons.length === 1 ? buttons[0] : null;
     }, null);
@@ -570,8 +918,10 @@ var CLF_DOM = (() => {
     // visible Gemini-owned mode menu with provider data-visible=true is a
     // substitute; a stale/foreign menu or a hidden overlay is never proof.
     const nativeModeMenu = () => safe(() => {
-      const matches = safeQueryAll(document, 'gem-menu[data-test-id="gem-mode-menu"][role="menu"]')
-        .filter(node => node.isConnected !== false && visible(node) && node.getAttribute('data-visible') === 'true');
+      const matches = safeRuleQueryAll(document, 'modeMenu')
+        .filter(node => node.isConnected !== false && visible(node) &&
+          (node.getAttribute('data-visible') === 'true' ||
+           (customDomRules.modeMenu.length > 0 && node.getAttribute('data-visible') !== 'false')));
       return matches.length === 1 ? matches[0] : null;
     }, null);
     const nativeModeMenuState = () => {
@@ -651,26 +1001,211 @@ var CLF_DOM = (() => {
       controls[0].click();
       return true;
     }, false);
-    const nativeRadios = root => safeQueryAll(root, 'gem-menu-item[role="menuitemradio"]')
+    const nativeRadios = root => safeRuleQueryAll(root, 'modeOption')
       .filter(node => visible(node) && node.isConnected !== false);
-    // Registry admission occurs in MAIN. The DOM adapter only interprets
-    // immutable requested identities; finding a new provider label is NEVER
-    // permission to use it. Future verified entries use tier-gN-name, so one
-    // registry approval can add a model without adding another switch here.
-    const geminiRequestedNativeIdentity = model => {
-      const legacy = { neon: 'g4-neon', hydrogen: 'g4-hydrogen',
-        carbon: 'g4-carbon', argon: 'g4-argon' };
-      if (Object.prototype.hasOwnProperty.call(legacy, model)) return legacy[model];
-      const match = /^(?:pro|ultra)-g([1-9][0-9]?)-([a-z][a-z0-9-]{1,31})$/.exec(String(model || ''));
-      if (!match || Number(match[1]) < 2) return null;
-      return 'g' + Number(match[1]) + '-' + match[2];
+    const GEMINI_LABEL_STOPWORDS = new Set([
+      'auto', 'tự động', 'tu dong', 'default', 'mặc định', 'mac dinh', 'automatic',
+      'new', 'mới', 'moi', 'thinking level', 'cấp độ tư duy',
+      'low', 'medium', 'high', 'thấp', 'trung bình', 'cao'
+    ]);
+    const safeModeId = value => {
+      if (typeof value !== 'string') return null;
+      const trimmed = value.trim();
+      if (!trimmed || trimmed.length > 128) return null;
+      if (!/^[A-Za-z0-9._:-]{1,128}$/.test(trimmed)) return null;
+      if (/account|cookie|email|token|authorization|data-mode-id/i.test(trimmed)) return null;
+      return trimmed;
     };
-    const geminiNativeLabelIdentity = value => {
-      const label = cleanText(value).normalize('NFKC').replace(/\s+/g, ' ');
-      if (label.length > 160) return null;
-      const match = /(?:^|\s)([1-9][0-9]?)\s+([A-Za-z][A-Za-z0-9-]{1,31})(?:\s+(?:New|Mới))?$/i.exec(label);
-      if (!match || Number(match[1]) < 2) return null;
-      return 'g' + Number(match[1]) + '-' + match[2].toLowerCase();
+    const parseSingleLineGeminiModelLabel = rawLine => {
+      const line = String(rawLine || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
+      if (!line || line.length > 160) return null;
+      if (/https?:\/\/|[<>`{};\\@]/.test(line)) return null;
+      if (/^\d+(?:\.\d+)?$/.test(line)) return null;
+      if (/(?:^|\s)[01]\s+[A-Za-z]/i.test(line)) return null;
+      const withoutBadge = line.replace(/^(.+?)\s+(?:New|Mới)$/i, '$1').trim();
+      if (!withoutBadge || GEMINI_LABEL_STOPWORDS.has(withoutBadge.toLowerCase())) return null;
+      const leadingNumbered = /^([2-9]|[1-9][0-9])\s+([A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z][A-Za-z0-9-]*){0,2})$/.exec(withoutBadge);
+      if (leadingNumbered) {
+        const generation = Number(leadingNumbered[1]);
+        const nativeName = leadingNumbered[2].trim();
+        if (GEMINI_LABEL_STOPWORDS.has(nativeName.toLowerCase())) return null;
+        const slug = nativeName.toLowerCase().replace(/\s+/g, '-');
+        if (!/^[a-z][a-z0-9-]{0,47}$/.test(slug)) return null;
+        return {
+          candidateId: `g${generation}-${slug}`,
+          generation,
+          nativeName,
+          slug,
+          label: `${generation} ${nativeName}`
+        };
+      }
+      const trailingNumbered = /(?:^|\s)([2-9]|[1-9][0-9])\s+([A-Za-z][A-Za-z0-9-]{1,31})$/.exec(withoutBadge);
+      if (trailingNumbered) {
+        const generation = Number(trailingNumbered[1]);
+        const nativeName = trailingNumbered[2].trim();
+        if (GEMINI_LABEL_STOPWORDS.has(nativeName.toLowerCase())) return null;
+        const slug = nativeName.toLowerCase();
+        if (!/^[a-z][a-z0-9-]{1,31}$/.test(slug)) return null;
+        return {
+          candidateId: `g${generation}-${slug}`,
+          generation,
+          nativeName,
+          slug,
+          label: `${generation} ${nativeName}`
+        };
+      }
+      if (withoutBadge.length < 2 || withoutBadge.length > 48) return null;
+      const generationLess = /^([A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z][A-Za-z0-9-]*){0,2})$/.exec(withoutBadge);
+      if (!generationLess) return null;
+      const nativeName = generationLess[1].trim();
+      const words = nativeName.toLowerCase().split(/\s+/);
+      if (words.some(word => GEMINI_LABEL_STOPWORDS.has(word))) return null;
+      const slug = nativeName.toLowerCase().replace(/\s+/g, '-');
+      if (!/^[a-z][a-z0-9-]{1,47}$/.test(slug)) return null;
+      return {
+        candidateId: `ng-${slug}`,
+        generation: null,
+        nativeName,
+        slug,
+        label: nativeName
+      };
+    };
+    const parseGeminiNativeModelLabel = value => safe(() => {
+      if (typeof value !== 'string') return null;
+      const normalized = cleanText(value).normalize('NFKC');
+      if (!normalized || normalized.length > 240) return null;
+      if (/https?:\/\/|[<>`{};\\@]/.test(normalized)) return null;
+      const rawLines = normalized.split('\n').map(part => part.replace(/\s+/g, ' ').trim()).filter(Boolean);
+      if (rawLines.length === 0) return null;
+      const candidateLines = [];
+      if (rawLines.length >= 2 && /^(?:New|Mới)$/i.test(rawLines[1])) {
+        candidateLines.push(`${rawLines[0]} ${rawLines[1]}`);
+      }
+      for (let i = 0; i < rawLines.length; i++) {
+        const mergedBadge = i + 1 < rawLines.length && /^(?:New|Mới)$/i.test(rawLines[i + 1])
+          ? `${rawLines[i]} ${rawLines[i + 1]}` : rawLines[i];
+        if (/(?:^|\s)([2-9]|[1-9][0-9])\s+[A-Za-z]/.test(mergedBadge)) {
+          candidateLines.unshift(mergedBadge);
+        }
+      }
+      const firstBeforeSep = rawLines[0].split(/\s+(?:—|–|·)\s+/)[0]?.trim();
+      if (firstBeforeSep && firstBeforeSep !== rawLines[0]) candidateLines.push(firstBeforeSep);
+      candidateLines.push(rawLines[0]);
+      for (const candidate of candidateLines) {
+        const parsed = parseSingleLineGeminiModelLabel(candidate);
+        if (parsed) return parsed;
+      }
+      return null;
+    }, null);
+    const extractGeminiRadioTitle = node => safe(() => {
+      if (!node) return '';
+      for (const titleSel of [
+        '[data-test-id="mode-title"]',
+        '[data-test-id="mode-name"]',
+        '.mode-title',
+        '.title-and-badge',
+        '.gds-title-m',
+        '.gds-label-l'
+      ]) {
+        const found = safeQueryAll(node, titleSel)[0];
+        if (found) {
+          const textValue = cleanText(typeof found.innerText === 'string' ? found.innerText : found.textContent);
+          if (textValue && parseGeminiNativeModelLabel(textValue)) return textValue;
+        }
+      }
+      const subtitleSelectors = [
+        '[data-test-id="mode-description"]',
+        '[data-test-id="description"]',
+        '.mode-description',
+        '.description',
+        '.subtitle',
+        '.gds-body-s',
+        '.mat-mdc-menu-item-secondary-text'
+      ];
+      const subtitles = subtitleSelectors.flatMap(sel => safeQueryAll(node, sel));
+      if (subtitles.length > 0) {
+        const clone = node.cloneNode?.(true);
+        if (clone?.querySelectorAll) {
+          for (const sel of subtitleSelectors) {
+            for (const sub of safeQueryAll(clone, sel)) sub.remove?.();
+          }
+        }
+        const original = String(typeof node.innerText === 'string' ? node.innerText : node.textContent || '');
+        let stripped = String(clone ? (typeof clone.innerText === 'string' ? clone.innerText : clone.textContent || '') : original);
+        if (stripped === original) {
+          for (const sub of subtitles) {
+            const subText = String(typeof sub.innerText === 'string' ? sub.innerText : sub.textContent || '');
+            if (subText) stripped = stripped.split(subText).join('\n');
+          }
+        }
+        if (cleanText(stripped)) return stripped;
+      }
+      return typeof node.innerText === 'string' && node.innerText.trim() ? node.innerText : (node.textContent || '');
+    }, '');
+    const resolveRequestedGeminiTarget = (model, options = {}) => {
+      const explicitModeId = safeModeId(options?.targetModeId);
+      const raw = typeof model === 'string' ? model.trim() : '';
+      const prefixedModeId = /^(?:pro|ultra):([A-Za-z0-9._:-]{1,128})$/i.exec(raw);
+      const targetModeId = explicitModeId || (prefixedModeId ? safeModeId(prefixedModeId[1]) : null);
+      const legacy = {
+        neon: { generation: 4, slug: 'neon', requireArgonId: false },
+        hydrogen: { generation: 4, slug: 'hydrogen', requireArgonId: false },
+        carbon: { generation: 4, slug: 'carbon', requireArgonId: false },
+        argon: { generation: 4, slug: 'argon', requireArgonId: true }
+      };
+      if (Object.prototype.hasOwnProperty.call(legacy, raw)) {
+        const item = legacy[raw];
+        return {
+          targetModeId,
+          generation: item.generation,
+          slug: item.slug,
+          requireArgonId: item.requireArgonId
+        };
+      }
+      const tieredGen = /^(?:(?:pro|ultra)-)?g([0-9]{1,2})-([a-z][a-z0-9-]{1,47})$/i.exec(raw);
+      if (tieredGen) {
+        const gen = Number(tieredGen[1]);
+        if (gen < 2) return null;
+        const slug = tieredGen[2].toLowerCase();
+        if (GEMINI_LABEL_STOPWORDS.has(slug)) return null;
+        return { targetModeId, generation: gen, slug, requireArgonId: false };
+      }
+      const tieredGenless = /^(?:(?:pro|ultra)-)?ng-([a-z][a-z0-9-]{1,47})$/i.exec(raw);
+      if (tieredGenless) {
+        const slug = tieredGenless[1].toLowerCase();
+        if (GEMINI_LABEL_STOPWORDS.has(slug)) return null;
+        return { targetModeId, generation: null, slug, requireArgonId: false };
+      }
+      const optGen = Number.isInteger(options?.targetGeneration) && options.targetGeneration >= 2 && options.targetGeneration <= 99
+        ? options.targetGeneration : null;
+      const optParsed = typeof options?.targetNativeName === 'string'
+        ? parseGeminiNativeModelLabel(options.targetNativeName)
+        : (typeof options?.targetLabel === 'string' ? parseGeminiNativeModelLabel(options.targetLabel) : null);
+      if (prefixedModeId && targetModeId) {
+        return {
+          targetModeId,
+          generation: optGen ?? optParsed?.generation ?? null,
+          slug: optParsed?.slug ?? null,
+          requireArgonId: false
+        };
+      }
+      if (!raw) {
+        return targetModeId ? {
+          targetModeId,
+          generation: optGen ?? optParsed?.generation ?? null,
+          slug: optParsed?.slug ?? null,
+          requireArgonId: false
+        } : null;
+      }
+      const strippedTier = /^(?:pro|ultra)-([a-z][a-z0-9-]{1,47})$/i.exec(raw)?.[1] ?? raw;
+      const parsed = parseGeminiNativeModelLabel(strippedTier);
+      if (!parsed) return targetModeId ? { targetModeId, generation: optGen, slug: optParsed?.slug ?? null, requireArgonId: false } : null;
+      return {
+        targetModeId,
+        generation: optGen ?? parsed.generation,
+        slug: parsed.slug,
+        requireArgonId: false
+      };
     };
     const geminiNativeModeRadios = () => nativeRadios(document)
       .filter(node => node.hasAttribute('data-mode-id') && node.getAttribute('data-mode-id'));
@@ -681,27 +1216,55 @@ var CLF_DOM = (() => {
         return { state: 'closed', modes: [], truncated: false };
       const radios = geminiNativeModeRadios();
       const modes = radios.slice(0, 16).map(node => {
-        const id = geminiNativeLabelIdentity(node.textContent);
-        return { label: id ? id.slice(1).replace('-', ' ') : '',
-          candidateId: id, enabled: node.getAttribute('aria-disabled') !== 'true',
-          selected: node.getAttribute('aria-checked') === 'true' };
+        const parsed = parseGeminiNativeModelLabel(extractGeminiRadioTitle(node));
+        const modeId = safeModeId(node.getAttribute('data-mode-id'));
+        return {
+          label: parsed ? parsed.label : '',
+          candidateId: parsed ? parsed.candidateId : null,
+          modeId,
+          generation: parsed ? parsed.generation : null,
+          nativeName: parsed ? parsed.nativeName : null,
+          enabled: node.getAttribute('aria-disabled') !== 'true',
+          selected: node.getAttribute('aria-checked') === 'true'
+        };
       });
       return { state: 'open', modes, truncated: radios.length > 16 };
     }, { state: 'unreadable', modes: [], truncated: false });
-    const nativeModel = model => safe(() => {
-      const requested = geminiRequestedNativeIdentity(model);
-      if (!requested) return null;
-      const matches = geminiNativeModeRadios().filter(node => {
-        const id = node.getAttribute('data-mode-id');
-        if (!id) return false;
-        // Argon's legacy ID is preserved, but not sufficient by itself if
-        // Google repurposes the visible model label.
-        if (model === 'argon' && id !== 'argon') return false;
-        // Never accept the name without the expected generation. A future
-        // 5 Neon is a NEW model, not the retired 4 Neon identity.
-        return geminiNativeLabelIdentity(node.textContent) === requested;
-      });
-      return matches.length === 1 ? matches[0] : null;
+    const nativeModel = (model, options = {}) => safe(() => {
+      const target = resolveRequestedGeminiTarget(model, options);
+      if (!target) return null;
+      const radios = geminiNativeModeRadios();
+      // 1. Prioritize exact data-mode-id match when provided.
+      if (target.targetModeId) {
+        const byModeId = radios.filter(node => safeModeId(node.getAttribute('data-mode-id')) === target.targetModeId);
+        if (byModeId.length === 1) return byModeId[0];
+        if (byModeId.length > 1) return null;
+        if (target.generation === null && !target.slug) return null;
+      }
+      // 2. Match exact (generation, nativeName/slug) when a generation is pinned.
+      if (target.generation !== null && target.slug) {
+        const byGenAndName = radios.filter(node => {
+          const id = node.getAttribute('data-mode-id');
+          if (!id) return false;
+          if (target.requireArgonId && !target.targetModeId && id !== 'argon') return false;
+          const parsed = parseGeminiNativeModelLabel(extractGeminiRadioTitle(node));
+          return Boolean(parsed && parsed.generation === target.generation && parsed.slug === target.slug);
+        });
+        return byGenAndName.length === 1 ? byGenAndName[0] : null;
+      }
+      // 3. Normalized label / generation-less fallback when no generation was pinned.
+      if (target.slug) {
+        const parsedRadios = radios.map(node => ({
+          node,
+          parsed: parseGeminiNativeModelLabel(extractGeminiRadioTitle(node))
+        })).filter(entry => Boolean(entry.node.getAttribute('data-mode-id') && entry.parsed));
+        const exactGenLess = parsedRadios.filter(entry => entry.parsed.generation === null && entry.parsed.slug === target.slug);
+        if (exactGenLess.length === 1) return exactGenLess[0].node;
+        if (exactGenLess.length > 1) return null;
+        const anyNormalized = parsedRadios.filter(entry => entry.parsed.slug === target.slug);
+        return anyNormalized.length === 1 ? anyNormalized[0].node : null;
+      }
+      return null;
     }, null);
     const thinkingLabels = {
       low: ['low', 'thấp'], medium: ['medium', 'trung bình'], high: ['high', 'cao']
@@ -744,7 +1307,7 @@ var CLF_DOM = (() => {
       return matches.length === 1 ? matches[0] : null;
     }, null);
     const nativeThinkingTrigger = () => safe(() => {
-      const found = safeQueryAll(document, 'gem-menu-item[value="thinking_level"]')
+      const found = safeRuleQueryAll(document, 'thinkingTrigger')
         .filter(node => visible(node) && node.isConnected !== false);
       if (found.length === 1) return found[0];
       if (found.length > 1) return null;
@@ -777,7 +1340,7 @@ var CLF_DOM = (() => {
       };
       const observer = typeof MutationObserver === 'function' ? new MutationObserver(check) : null;
       observer?.observe(document.documentElement, { childList: true, subtree: true, attributes: true,
-        attributeFilter: ['class', 'aria-expanded', 'aria-checked', 'aria-controls', 'aria-hidden'] });
+        attributeFilter: ['class', 'aria-expanded', 'aria-checked', 'aria-controls', 'aria-hidden', 'aria-pressed', 'aria-selected'] });
       timer = setTimeout(() => finish(null), timeoutMs);
       // Angular can commit a state update after a menu re-render without a
       // matching mutation on the currently observed subtree. Bounded polling
@@ -785,6 +1348,63 @@ var CLF_DOM = (() => {
       poll = setInterval(check, 75);
       check();
     });
+    const isModePillConfirmed = node => Boolean(
+      node && visible(node) && node.isConnected !== false && (
+        node.getAttribute?.('aria-pressed') === 'true' ||
+        node.getAttribute?.('aria-checked') === 'true' ||
+        node.getAttribute?.('aria-selected') === 'true'
+      )
+    );
+    const findGeminiChatModePill = mode => safe(() => {
+      if (mode !== 'chat' && mode !== 'task') return null;
+      const ruleKey = mode === 'chat' ? 'chatModePill' : 'taskModePill';
+      const byRule = safeRuleQueryAll(document, ruleKey)
+        .filter(node => visible(node) && node.isConnected !== false && !hasForbiddenErrorAncestor(node) && !insideStandardTurn(node));
+      if (byRule.length === 1) return byRule[0];
+      if (byRule.length > 1) return null;
+      const allowedLabels = new Set(activeRuleList(mode === 'chat' ? 'chatModeLabels' : 'taskModeLabels')
+        .map(item => String(item || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase())
+        .filter(Boolean));
+      const candidates = [
+        ...safeQueryAll(document, 'button, [role="tab"], [role="radio"], mat-chip-option'),
+        ...safeQueryAll(document, 'button')
+      ];
+      const seen = new Set();
+      const matched = [];
+      for (const node of candidates) {
+        if (!node || seen.has(node)) continue;
+        seen.add(node);
+        if (!visible(node) || node.isConnected === false || hasForbiddenErrorAncestor(node) || insideStandardTurn(node)) continue;
+        const textLabel = cleanText(typeof node.innerText === 'string' ? node.innerText : node.textContent).normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+        const ariaLabel = cleanText(node.getAttribute?.('aria-label') || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (allowedLabels.has(textLabel) || allowedLabels.has(ariaLabel)) matched.push(node);
+      }
+      return matched.length === 1 ? matched[0] : null;
+    }, null);
+    const geminiChatMode = () => safe(() => {
+      const taskPill = findGeminiChatModePill('task');
+      if (isModePillConfirmed(taskPill)) return 'task';
+      const chatPill = findGeminiChatModePill('chat');
+      if (isModePillConfirmed(chatPill)) return 'chat';
+      return null;
+    }, null);
+    const selectGeminiChatMode = async (mode, stillCurrent = () => true, options = {}) => {
+      if (mode !== 'chat' && mode !== 'task') return false;
+      if (!stillCurrent()) return false;
+      const initialPath = String(location.pathname || '');
+      const current = () => Boolean(stillCurrent()) && String(location.pathname || '') === initialPath;
+      const pill = findGeminiChatModePill(mode);
+      if (!pill || !visible(pill) || pill.disabled || pill.getAttribute?.('aria-disabled') === 'true') return false;
+      if (isModePillConfirmed(pill)) return true;
+      try { pill.click(); } catch { return false; }
+      const timeoutMs = Number.isFinite(options?.timeoutMs)
+        ? Math.max(50, Math.min(5000, options.timeoutMs)) : 2500;
+      const confirmed = await awaitNative(() => {
+        const updated = findGeminiChatModePill(mode);
+        return isModePillConfirmed(updated) ? updated : null;
+      }, current, timeoutMs);
+      return Boolean(confirmed && current());
+    };
     const openNativeModeMenu = async current => {
       if (!current()) return false;
       if (geminiNativeModeRadios().length > 0 && nativeModeMenuState() === 'open') return true;
@@ -842,13 +1462,17 @@ var CLF_DOM = (() => {
       geminiModelSelectionWhy = '';
       const initialDiagnosticPath = String(location.pathname || '');
       const diagnosticStarted = Date.now();
+      const findTargetMode = () => nativeModel(model, options);
+      const safePairModel = String(model || options?.targetModeId || 'gemini').replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 80) || 'gemini';
+      const safeRequestedModel = model === null || model === undefined ? null : String(model).slice(0, 80);
+      const requireThinking = options?.requireThinking !== false;
       const report = phase => {
         if (typeof diagnostic !== 'function') return;
         const picker = modePicker();
         const inventory = geminiModelInventory();
-        const modelRadio = nativeModel(model);
+        const modelRadio = findTargetMode();
         const thinkingTrigger = nativeThinkingTrigger();
-        const level = nativeThinking(effort);
+        const level = effort ? nativeThinking(effort) : null;
         // Surface state only: never emit prompt, identity, raw URL, or user text.
         const snapshot = {
           provider: 'gemini', phase, model, effort,
@@ -875,7 +1499,7 @@ var CLF_DOM = (() => {
           phase === 'composer_draft_appeared' || phase === 'native_mode_unavailable' ||
           phase === 'native_thinking_unavailable' || phase === 'native_mode_not_selected' ||
           phase === 'native_thinking_not_selected' || phase === 'mode_or_destination_changed_after_thinking' ||
-          phase === 'thinking_menu_unavailable' || phase === 'mode_menu_unavailable';
+          phase === 'thinking_menu_unavailable' || phase === 'mode_menu_unavailable' || phase === 'invalid_request';
         const confirmed = phase === 'verified';
         const bridgePhase = phase === 'model-opening' ? 'open' :
           phase === 'model-reopening' ? 'select-version' :
@@ -889,14 +1513,15 @@ var CLF_DOM = (() => {
           `route-${snapshot.sameRoute ? 'yes' : 'no'}`,
           `editor-${snapshot.editorWritable ? 'yes' : 'no'}`
         ].join(':');
+        const resolvedEffort = ['low', 'medium', 'high'].includes(effort) ? effort : 'medium';
         const bridgeTrace = {
           attempt: 1, phase: bridgePhase,
           outcome: failed ? 'failed' : confirmed ? 'confirmed' : 'pending',
           failure: failed ? (snapshot.ownerCurrent ? 'unknown' : 'owner-lost') : null,
           failedPhase: failed ? bridgePhase : null, failedVersion: failed ? phase : null,
-          requested: { model, effort },
-          resolved: confirmed ? { model, effort } : null,
-          before: null, selected: null, after: confirmed ? { model, effort } : null,
+          requested: { model: safeRequestedModel, effort: ['low', 'medium', 'high'].includes(effort) ? effort : null },
+          resolved: confirmed ? { model: safePairModel, effort: resolvedEffort } : null,
+          before: null, selected: null, after: confirmed ? { model: safePairModel, effort: resolvedEffort } : null,
           targetVersion: phase, observedVersion: encodedState,
           restore: 'not-needed', closed: null, offered: [], offeredTruncated: false,
           geminiModes: inventory.state === 'open' ? inventory.modes.map(item => ({
@@ -909,17 +1534,14 @@ var CLF_DOM = (() => {
         try { diagnostic(snapshot, bridgeTrace); } catch {}
       };
       const refuse = reason => { geminiModelSelectionWhy = reason; report(reason); return false; };
-      if (!model && !effort) return stillCurrent();
-      if (!geminiRequestedNativeIdentity(model) || !['low', 'medium', 'high'].includes(effort)) return refuse('invalid_request');
+      if (!model && !effort && !options?.targetModeId) return stillCurrent();
+      const target = resolveRequestedGeminiTarget(model, options);
+      if (!target || (requireThinking ? !['low', 'medium', 'high'].includes(effort) : (effort && !['low', 'medium', 'high'].includes(effort)))) {
+        return refuse('invalid_request');
+      }
       if (!stillCurrent()) return refuse('destination_changed');
       const initialPath = String(location.pathname || '');
       const sameRoute = () => stillCurrent() && String(location.pathname || '') === initialPath;
-      // On a fresh 2026-11-18 Gemini worker page the Angular Quill editor was
-      // already writable while its native mode picker had not mounted, even
-      // after document.readyState=complete. The old six-second polling loop
-      // failed a valid Pro Argon worker PRE-SEND. Observe the provider-owned
-      // picker insertion directly instead of relying on background-tab timers;
-      // preserve a strict bounded lease, unchanged route and untouched draft.
       const hydrationBudget = Number.isFinite(options?.hydrationTimeoutMs)
         ? Math.max(0, Math.min(18000, options.hydrationTimeoutMs)) : 18000;
       const undisturbed = () => sameRoute() && !composerAuthoredText().trim();
@@ -930,70 +1552,50 @@ var CLF_DOM = (() => {
       if (composerAuthoredText().trim()) return refuse('composer_draft_appeared');
       if (!sameRoute()) return refuse('destination_changed');
       if (!button || !button.isConnected || !visible(button) || !composerWritable()) return refuse('picker_or_composer_unavailable');
-      // Gemini Angular can briefly detach the editor while committing a native
-      // model/Thinking change. The caller's command lease and exact route remain
-      // mandatory during the picker transaction; transient editor hydration is
-      // checked again before reporting success, rather than being mistaken for
-      // a failed menu reopen.
       const current = () => stillCurrent() && String(location.pathname || '') === initialPath &&
         modePicker()?.isConnected !== false;
       try {
         report('model-opening');
         if (!await openNativeModeMenu(current)) return refuse('mode_menu_unavailable');
-        const mode = await awaitNative(() => nativeModel(model), current);
+        const mode = await awaitNative(() => findTargetMode(), current);
         if (!mode || mode.getAttribute('aria-disabled') === 'true' || !current()) return refuse('native_mode_unavailable');
         if (mode.getAttribute('aria-checked') !== 'true') {
           mode.click();
-          // Gemini can commit the mode asynchronously and close the menu
-          // only after the Angular state transition. Reopening immediately
-          // may observe the old unchecked radio and must not become proof.
           await awaitNative(() => {
-            if (nativeModel(model)?.getAttribute('aria-checked') === 'true') return true;
-            return !nativeModel(model) ? true : null;
+            if (findTargetMode()?.getAttribute('aria-checked') === 'true') return true;
+            return !findTargetMode() ? true : null;
           }, current, 1200);
         }
         // A click often closes and re-renders the Angular menu. Re-fetch nodes.
         report('model-reopening');
         if (!await openNativeModeMenu(current)) return refuse('mode_menu_reopen_failed');
-        // The menu may already be visible while Angular is still committing
-        // the model radio's selected state. Require that exact provider-owned
-        // `aria-checked`, bounded and on the same document/route, just as the
-        // Thinking confirmation below does; never assume a click succeeded.
         const provenMode = await awaitNative(() => {
-          const selected = nativeModel(model);
+          const selected = findTargetMode();
           return selected?.getAttribute('aria-checked') === 'true' ? selected : null;
         }, current, 3000);
         if (!provenMode) return refuse('native_mode_not_selected');
-        report('thinking-opening');
-        if (!await openNativeThinkingMenu(current)) return refuse('thinking_menu_unavailable');
-        const desiredLevel = await awaitNative(() => nativeThinking(effort), current);
-        if (!desiredLevel || desiredLevel.getAttribute('aria-disabled') === 'true' || !current()) return refuse('native_thinking_unavailable');
-        if (desiredLevel.getAttribute('aria-checked') !== 'true') {
-          desiredLevel.click();
-          report('thinking-clicked');
-          // A successful Angular choice can close its menu *asynchronously*.
-          // Wait for either verified native selection or actual menu close
-          // before reopening. Otherwise the still-open stale submenu would
-          // masquerade as a fresh post-click verification.
-          await awaitNative(() => {
-            if (nativeThinking(effort)?.getAttribute('aria-checked') === 'true') return true;
-            return !nativeModel(model) ? true : null;
-          }, current, 1200);
+        if (effort) {
+          report('thinking-opening');
+          if (!await openNativeThinkingMenu(current)) return refuse('thinking_menu_unavailable');
+          const desiredLevel = await awaitNative(() => nativeThinking(effort), current);
+          if (!desiredLevel || desiredLevel.getAttribute('aria-disabled') === 'true' || !current()) return refuse('native_thinking_unavailable');
+          if (desiredLevel.getAttribute('aria-checked') !== 'true') {
+            desiredLevel.click();
+            report('thinking-clicked');
+            await awaitNative(() => {
+              if (nativeThinking(effort)?.getAttribute('aria-checked') === 'true') return true;
+              return !findTargetMode() ? true : null;
+            }, current, 1200);
+          }
+          report('thinking-reopening');
+          if (!await reopenNativeThinkingMenu(current)) return refuse('thinking_menu_reopen_failed');
+          const provenLevel = await awaitNative(() => {
+            const level = nativeThinking(effort);
+            return level?.getAttribute('aria-checked') === 'true' ? level : null;
+          }, current, 3000);
+          if (!provenLevel) return refuse('native_thinking_not_selected');
+          if (!findTargetMode() || findTargetMode().getAttribute('aria-checked') !== 'true' || !current()) return refuse('mode_or_destination_changed_after_thinking');
         }
-        // Confirm in *reopened* menus so a detached node or optimistic click
-        // cannot claim success. Never downgrade to Auto/Low/another model.
-        report('thinking-reopening');
-        if (!await reopenNativeThinkingMenu(current)) return refuse('thinking_menu_reopen_failed');
-        // Angular can paint the newly reopened submenu before it commits the
-        // radio's checked state. A synchronous read falsely rejects a native
-        // click that is still settling. Await provider-owned aria-checked;
-        // missing or unchanged selection still fails closed.
-        const provenLevel = await awaitNative(() => {
-          const level = nativeThinking(effort);
-          return level?.getAttribute('aria-checked') === 'true' ? level : null;
-        }, current, 3000);
-        if (!provenLevel) return refuse('native_thinking_not_selected');
-        if (!nativeModel(model) || nativeModel(model).getAttribute('aria-checked') !== 'true' || !current()) return refuse('mode_or_destination_changed_after_thinking');
         const editorDeadline = Date.now() + 3000;
         while (current() && !composerWritable() && Date.now() < editorDeadline) {
           await new Promise(resolve => setTimeout(resolve, 75));
@@ -1063,9 +1665,13 @@ var CLF_DOM = (() => {
       connectorNames: empty,
       pluginInstalledButtons: empty,
       pluginManagementIdle: () => true,
+      setGeminiDomRules,
+      parseGeminiNativeModelLabel,
       // Read-only view; does not open menus, change the native model, or Send.
       geminiModelInventory,
       selectModelSettings: selectGeminiModelSettings,
+      selectGeminiChatMode,
+      geminiChatMode,
       modelSelectionFailure: () => geminiModelSelectionWhy,
       temporaryChatReady: no,
       confirmTemporaryChatIntroduction: () => undefined,
@@ -1102,7 +1708,7 @@ var CLF_DOM = (() => {
       activitySummaryRows: empty,
       thoughtActivityRows: empty,
       toolLabel: node => cleanText(node?.textContent).slice(0, 300),
-      errors: empty,
+      errors: geminiErrors,
       composer,
       composerSubmitReady: () => Boolean(composerWritable() && !generating() && !composerAuthoredText()),
       clearRevivalResidue: no,

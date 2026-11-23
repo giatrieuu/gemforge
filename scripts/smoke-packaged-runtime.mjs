@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { RIPGREP, TUNNEL_CLIENT } from './packaging-versions.mjs';
@@ -37,6 +37,9 @@ const packageRoot = explicitRoot ? path.resolve(explicitRoot) : packageRootCandi
 if (!packageRoot) throw new Error(`Could not find unpacked ${targetPlatform}-${targetArch} package under ${releaseDir}`);
 
 const sourcePackage = JSON.parse(readFileSync(path.join(repository, 'package.json'), 'utf8'));
+if (sourcePackage.name !== 'gemforge') {
+  throw new Error(`Expected GemForge package name 'gemforge', got ${JSON.stringify(sourcePackage.name)}`);
+}
 const expectedVersion = sourcePackage.version;
 const expectedElectronVersion = sourcePackage.devDependencies?.electron;
 if (!/^\d+\.\d+\.\d+$/.test(expectedElectronVersion ?? '')) {
@@ -130,6 +133,54 @@ const extensionManifest = JSON.parse(readFileSync(path.join(resourcesDir, 'exten
 if (extensionManifest.version !== expectedVersion) {
   throw new Error(`Packaged extension ${extensionManifest.version} does not match app ${expectedVersion}`);
 }
+if (!String(extensionManifest.name ?? '').includes('GemForge')) {
+  throw new Error(`Packaged extension name must identify GemForge, got ${JSON.stringify(extensionManifest.name)}`);
+}
+const hostPerms = Array.isArray(extensionManifest.host_permissions) ? extensionManifest.host_permissions : [];
+if (!hostPerms.includes('http://127.0.0.1:28765/*') || hostPerms.some((perm) => String(perm).includes('127.0.0.1:8765'))) {
+  throw new Error(`Packaged extension host_permissions must target GemForge 28765 without colliding with CoS 8765: ${JSON.stringify(hostPerms)}`);
+}
+
+function validateOptionalGeminiDomRules(filePath) {
+  if (!existsSync(filePath)) return;
+  const linkStat = lstatSync(filePath);
+  if (linkStat.isSymbolicLink() || !linkStat.isFile()) {
+    throw new Error(`Packaged gemini-dom-rules.json must be a regular file: ${filePath}`);
+  }
+  if (linkStat.size <= 0 || linkStat.size > 32_768) {
+    throw new Error(`Packaged gemini-dom-rules.json size out of bounds (${linkStat.size} bytes)`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch (err) {
+    throw new Error(`Packaged gemini-dom-rules.json is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.version !== 1) {
+    throw new Error('Packaged gemini-dom-rules.json must be a plain object with version === 1');
+  }
+  const validateRuleField = (label, value) => {
+    if (value === undefined) return;
+    const list = typeof value === 'string' ? [value] : Array.isArray(value) ? value : null;
+    if (!list || list.length > 32 || list.some((item) => typeof item !== 'string' || !item.trim() || item.length > 300)) {
+      throw new Error(`Packaged gemini-dom-rules.json has invalid field ${label}`);
+    }
+  };
+  const ruleKeys = [
+    'modePicker', 'modeMenu', 'modeOption', 'thinkingTrigger', 'chatModePill', 'taskModePill',
+    'chatModeLabels', 'taskModeLabels', 'taskContainer', 'taskBusyIndicator', 'taskResultBody',
+    'errorContainers', 'quotaErrorPhrases', 'unfulfilledErrorPhrases'
+  ];
+  for (const key of ruleKeys) validateRuleField(key, parsed[key]);
+  if (parsed.selectors !== undefined) {
+    if (!parsed.selectors || typeof parsed.selectors !== 'object' || Array.isArray(parsed.selectors)) {
+      throw new Error('Packaged gemini-dom-rules.json selectors must be a plain object when present');
+    }
+    for (const key of ruleKeys) validateRuleField(`selectors.${key}`, parsed.selectors[key]);
+  }
+}
+
+validateOptionalGeminiDomRules(path.join(resourcesDir, 'gemini-dom-rules.json'));
 const tunnelVersion = readFileSync(path.join(resourcesDir, 'tunnel', 'VERSION'), 'utf8').trim();
 const rgVersion = readFileSync(path.join(resourcesDir, 'rg', 'VERSION'), 'utf8').trim();
 if (tunnelVersion !== TUNNEL_CLIENT.version) throw new Error(`Packaged tunnel-client ${tunnelVersion} != ${TUNNEL_CLIENT.version}`);
@@ -194,6 +245,17 @@ const probe = String.raw`
   const Parser = require(base + '/app.asar/node_modules/tree-sitter');
   const Bash = require(base + '/app.asar/node_modules/tree-sitter-bash');
   const manifest = require(base + '/app.asar/package.json');
+  const os = require('node:os');
+  const nodePath = require('node:path');
+  const appDataRoot = process.platform === 'win32'
+    ? (process.env.APPDATA || nodePath.join(os.homedir(), 'AppData', 'Roaming'))
+    : process.platform === 'darwin'
+      ? nodePath.join(os.homedir(), 'Library', 'Application Support')
+      : (process.env.XDG_CONFIG_HOME || nodePath.join(os.homedir(), '.config'));
+  const expectedUserData = nodePath.join(appDataRoot, manifest.name);
+  if (manifest.name !== 'gemforge' || nodePath.basename(expectedUserData).toLowerCase() !== 'gemforge' || expectedUserData.toLowerCase().includes('chat-on-steroids')) {
+    throw new Error('Packaged runtime appData/userData identity mismatch: ' + expectedUserData);
+  }
   // Resolve the JavaScript-only MCP runtime through the packaged app itself, not through this
   // checkout. A linked/foreign node_modules tree can let electron-builder include the direct
   // SDK packages while silently dropping @modelcontextprotocol/core, which only becomes visible
@@ -232,7 +294,7 @@ const probe = String.raw`
     terminal.onData((data) => { output += data; });
     terminal.onExit(({ exitCode }) => { clearTimeout(timer); exitCode === 0 ? resolve() : reject(new Error('node-pty child exited ' + exitCode)); });
   });
-  process.stdout.write(JSON.stringify({ version: manifest.version, electron: process.versions.electron, mcp: true, sharp: sharp.versions.sharp, vips: sharp.versions.vips, png: png.length, pty: output.includes('packaged-pty'), tree: tree.rootNode.type, desktop, petFocus }) + '\n');
+  process.stdout.write(JSON.stringify({ name: manifest.name, userDataLeaf: nodePath.basename(expectedUserData).toLowerCase(), version: manifest.version, electron: process.versions.electron, mcp: true, sharp: sharp.versions.sharp, vips: sharp.versions.vips, png: png.length, pty: output.includes('packaged-pty'), tree: tree.rootNode.type, desktop, petFocus }) + '\n');
   process.exit(0);
 })().catch((error) => process.stderr.write(String(error?.stack || error) + '\n', () => process.exit(1)));`;
 
@@ -247,7 +309,7 @@ if (result.stdout) process.stdout.write(result.stdout);
 if (result.stderr) process.stderr.write(result.stderr);
 if (result.status !== 0) process.exit(result.status ?? 1);
 const runtime = JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1));
-if (runtime.version !== expectedVersion || runtime.electron !== expectedElectronVersion || runtime.mcp !== true || !runtime.sharp || !runtime.vips || runtime.png <= 0 || !runtime.pty || runtime.tree !== 'program' || (targetPlatform === 'darwin' && runtime.desktop !== true) || (targetPlatform === 'win32' && runtime.petFocus !== true)) {
+if (runtime.name !== 'gemforge' || runtime.userDataLeaf !== 'gemforge' || runtime.version !== expectedVersion || runtime.electron !== expectedElectronVersion || runtime.mcp !== true || !runtime.sharp || !runtime.vips || runtime.png <= 0 || !runtime.pty || runtime.tree !== 'program' || (targetPlatform === 'darwin' && runtime.desktop !== true) || (targetPlatform === 'win32' && runtime.petFocus !== true)) {
   throw new Error(`Packaged native runtime probe failed: ${JSON.stringify(runtime)}`);
 }
 process.stdout.write(`Packaged ${targetPlatform}-${targetArch} resources and native runtimes verified for ${expectedVersion}.\n`);

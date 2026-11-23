@@ -372,90 +372,49 @@ function siblingPublicUrl(publicUrl: string | null, localUrl: string | null): st
   }
 }
 
-async function connectImpl(current: () => boolean = () => true, provider: ChatProvider = 'chatgpt'): Promise<void> {
-  if (shutdownRequested || pendingDisconnect || !current()) return;
-  // Offline counts as running: the tunnel is alive and retrying on its own.
-  if (
-    status.state === 'connected' ||
-    status.state === 'offline' ||
-    status.state === 'starting-server' ||
-    status.state === 'connecting-tunnel'
-  ) {
-    return;
+function wantsGeminiHybridTunnel(config: ReturnType<typeof getConfig>): boolean {
+  if (config.tunnel.kind === 'openai') {
+    return Boolean(config.tunnel.tunnelId?.trim());
   }
-  if (provider === 'gemini' && endpoint) return;
-  await disconnectImpl();
-  // disconnectImpl can itself await a live endpoint/tunnel. Final shutdown may be requested
-  // while that stop is in progress; never mint a fresh generation afterwards and thereby undo
-  // the synchronous invalidation performed by shutdownConnection().
-  if (shutdownRequested || pendingDisconnect || !current()) return;
-  const generation = ++connectionGeneration;
+  return Boolean(config.multiAgent?.enabled === true || config.tunnel.binaryPath?.trim());
+}
 
-  const config = getConfig();
-  // The endpoint generation belongs to the Setup profile selected when it was created. Keep
-  // this immutable while live config remains dynamic for permissions/roots: a profile switch
-  // commits config before the old endpoint has fully drained, so reading getConfig() inside a
-  // late old-profile call would otherwise relabel that call as the new connection.
-  const setupProfileId = config.tunnel.profileId ?? 'default';
-  const caps = effectiveCapabilities(config);
-  // A root is required by the capabilities that actually cross the filesystem boundary,
-  // not by the mere presence or absence of Desktop. Otherwise enabling screen/clipboard
-  // could accidentally waive the root needed by Core's file or command semantics.
-  if (config.roots.length === 0 && requiresApprovedFilesystemRoot(config)) {
-    setStatus({ state: 'disconnected', detail: 'Add a folder before connecting.' });
-    return;
+async function attachRemoteTunnels(
+  generation: number,
+  config: ReturnType<typeof getConfig>,
+  current: () => boolean,
+  preserveLocalOnError: boolean
+): Promise<boolean> {
+  if (!endpoint || shutdownRequested || pendingDisconnect || generation !== connectionGeneration || !current()) {
+    return false;
   }
-
   let starting = true;
   const startupCurrent = () => !starting || current();
   try {
-    setStatus({ state: 'starting-server', detail: 'Starting the local server…', publicUrl: null });
-    // Opt-in stable URLs for a tunnel of the user's own (#924): the stored tokens, else fresh ones.
-    const keepUrls = getConfig().mcp?.persistentUrls === true;
-    const kept = keepUrls ? await loadSurfaceTokens().catch(() => ({})) : {};
-    const keptPort = keepUrls ? await loadKeptPort().catch(() => null) : null;
-    const startedEndpoint = await startMcpServer(() => {
-      const live = getConfig();
-      return {
-        setupProfileId,
-        roots: live.roots,
-        caps: effectiveCapabilities(live),
-        readOnly: live.readOnly,
-        privacyScreenshots: live.ui.privacyScreenshots
-      };
-    }, kept, keptPort ? { port: keptPort } : {});
-    if (keepUrls && !(await rememberSurfaceTokens(startedEndpoint.urls))) {
-      logWarn('connector URLs: secure storage is unavailable, so they change at the next start');
+    const coreConnectorLabel = configuredConnectorName('core');
+    if (preserveLocalOnError) {
+      setStatus({
+        state: 'connecting-tunnel',
+        detail: `Local MCP bridge ready. Connecting ${coreConnectorLabel}…`
+      });
     }
-    if (shutdownRequested) {
-      await startedEndpoint.stop({ forceAfterMs: 30_000 }).catch(() => {});
-      return;
-    }
-    if (!current()) {
-      await startedEndpoint.stop();
-      await disconnectImpl();
-      return;
-    }
-    endpoint = startedEndpoint;
-    publishBridgeMcpEndpoint(startedEndpoint.urls);
-    if (generation !== connectionGeneration) {
-      await disconnectImpl();
-      return;
-    }
-    setStatus({ localUrl: endpoint.url, keptPortMoved: keptPort && endpoint.port !== keptPort ? { from: keptPort, to: endpoint.port } : null,
-      surfaces: describeSurfaces() });
-    if (desktopAutomationSupported() && (caps.screen || caps.control)) void prewarmComputerHelper();
-    if (provider === 'gemini') {
-      updateSurface('core', { state: 'off', detail: 'Not published remotely. The local MCP bridge is available to the paired Gemini extension.' });
-      setStatus({ state: 'disconnected', detail: 'Local MCP bridge ready. Remote tunnel and native ChatGPT connector are not required for Gemini.' });
-      return;
-    }
-    updateSurface('core', { state: 'starting', detail: 'Connecting…' });
+    updateSurface('core', { state: 'starting', detail: `Connecting ${coreConnectorLabel}…` });
 
     const apiKey = await getSecret(setupApiKeySlot(config.tunnel.profileId));
     if (shutdownRequested || generation !== connectionGeneration || !current()) {
       await disconnectImpl();
-      return;
+      return false;
+    }
+    if (preserveLocalOnError && config.tunnel.kind === 'openai' && (!config.tunnel.tunnelId?.trim() || !apiKey?.trim())) {
+      updateSurface('core', {
+        state: 'off',
+        detail: 'Not published remotely. Add a Secure Tunnel ID and API key in Settings to connect hybrid ChatGPT workers.'
+      });
+      setStatus({
+        state: 'disconnected',
+        detail: 'Local MCP bridge ready. Remote tunnel credentials are not configured yet.'
+      });
+      return false;
     }
     activeCoreTransport = coreTransport(config.tunnel);
     const reportLoss = connectionLossReporter('core');
@@ -503,20 +462,138 @@ async function connectImpl(current: () => boolean = () => true, provider: ChatPr
       // belongs to this attempt, and its transport must outlive the accepted drain.
       await disconnectImpl(30_000);
       await startedTunnel.stop().catch(() => {});
-      return;
+      return false;
     }
     tunnel = startedTunnel;
     if (generation !== connectionGeneration || !current()) {
       await disconnectImpl();
-      return;
+      return false;
     }
 
     warnOnSharedTunnelIds(config.tunnel);
     for (const id of optionalSurfaces) {
-      if (!current()) { await disconnectImpl(); return; }
+      if (!current()) { await disconnectImpl(); return false; }
       await startOptionalTunnel(id, generation, config.tunnel, apiKey, startupCurrent);
     }
-    if (!current()) await disconnectImpl();
+    if (!current()) {
+      await disconnectImpl();
+      return false;
+    }
+    return true;
+  } catch (err) {
+    if (shutdownRequested || generation !== connectionGeneration || !current()) {
+      await disconnectImpl();
+      return false;
+    }
+    const message = err instanceof TunnelError ? err.message : (err as Error).message;
+    if (preserveLocalOnError && endpoint) {
+      activeCoreTransport = null;
+      logWarn(`hybrid remote tunnel unavailable while local MCP remains active: ${message}`);
+      updateSurface('core', { state: 'error', detail: message, publicUrl: null });
+      setStatus({
+        state: err instanceof TunnelError ? 'tunnel-unavailable' : 'disconnected',
+        publicUrl: null,
+        detail: `Local MCP bridge ready. ${configuredConnectorName('core')} tunnel unavailable: ${message}`
+      });
+      return false;
+    }
+    logError(`connect failed: ${message}`);
+    await disconnectImpl();
+    setStatus({
+      state: err instanceof TunnelError ? 'tunnel-unavailable' : 'disconnected',
+      detail: message
+    });
+    return false;
+  } finally {
+    // Once startup commits, ordinary health belongs to the connection generation. An
+    // unrelated later config save must not disable that established report stream.
+    starting = false;
+  }
+}
+
+async function connectImpl(current: () => boolean = () => true, provider: ChatProvider = 'chatgpt'): Promise<void> {
+  if (shutdownRequested || pendingDisconnect || !current()) return;
+  // Offline counts as running: the tunnel is alive and retrying on its own.
+  if (
+    status.state === 'connected' ||
+    status.state === 'offline' ||
+    status.state === 'starting-server' ||
+    status.state === 'connecting-tunnel'
+  ) {
+    return;
+  }
+  if (provider === 'gemini' && endpoint) {
+    const liveConfig = getConfig();
+    if (!tunnel && wantsGeminiHybridTunnel(liveConfig)) {
+      await attachRemoteTunnels(connectionGeneration, liveConfig, current, true);
+    }
+    return;
+  }
+  await disconnectImpl();
+  // disconnectImpl can itself await a live endpoint/tunnel. Final shutdown may be requested
+  // while that stop is in progress; never mint a fresh generation afterwards and thereby undo
+  // the synchronous invalidation performed by shutdownConnection().
+  if (shutdownRequested || pendingDisconnect || !current()) return;
+  const generation = ++connectionGeneration;
+
+  const config = getConfig();
+  // The endpoint generation belongs to the Setup profile selected when it was created. Keep
+  // this immutable while live config remains dynamic for permissions/roots: a profile switch
+  // commits config before the old endpoint has fully drained, so reading getConfig() inside a
+  // late old-profile call would otherwise relabel that call as the new connection.
+  const setupProfileId = config.tunnel.profileId ?? 'default';
+  const caps = effectiveCapabilities(config);
+  // A root is required by the capabilities that actually cross the filesystem boundary,
+  // not by the mere presence or absence of Desktop. Otherwise enabling screen/clipboard
+  // could accidentally waive the root needed by Core's file or command semantics.
+  if (config.roots.length === 0 && requiresApprovedFilesystemRoot(config)) {
+    setStatus({ state: 'disconnected', detail: 'Add a folder before connecting.' });
+    return;
+  }
+
+  try {
+    setStatus({ state: 'starting-server', detail: 'Starting the local server…', publicUrl: null });
+    // Opt-in stable URLs for a tunnel of the user's own (#924): the stored tokens, else fresh ones.
+    const keepUrls = getConfig().mcp?.persistentUrls === true;
+    const kept = keepUrls ? await loadSurfaceTokens().catch(() => ({})) : {};
+    const keptPort = keepUrls ? await loadKeptPort().catch(() => null) : null;
+    const startedEndpoint = await startMcpServer(() => {
+      const live = getConfig();
+      return {
+        setupProfileId,
+        roots: live.roots,
+        caps: effectiveCapabilities(live),
+        readOnly: live.readOnly,
+        privacyScreenshots: live.ui.privacyScreenshots
+      };
+    }, kept, keptPort ? { port: keptPort } : {});
+    if (keepUrls && !(await rememberSurfaceTokens(startedEndpoint.urls))) {
+      logWarn('connector URLs: secure storage is unavailable, so they change at the next start');
+    }
+    if (shutdownRequested) {
+      await startedEndpoint.stop({ forceAfterMs: 30_000 }).catch(() => {});
+      return;
+    }
+    if (!current()) {
+      await startedEndpoint.stop();
+      await disconnectImpl();
+      return;
+    }
+    endpoint = startedEndpoint;
+    publishBridgeMcpEndpoint(startedEndpoint.urls);
+    if (generation !== connectionGeneration) {
+      await disconnectImpl();
+      return;
+    }
+    setStatus({ localUrl: endpoint.url, keptPortMoved: keptPort && endpoint.port !== keptPort ? { from: keptPort, to: endpoint.port } : null,
+      surfaces: describeSurfaces() });
+    if (desktopAutomationSupported() && (caps.screen || caps.control)) void prewarmComputerHelper();
+    if (provider === 'gemini' && !wantsGeminiHybridTunnel(config)) {
+      updateSurface('core', { state: 'off', detail: 'Not published remotely. The local MCP bridge is available to the paired Gemini extension.' });
+      setStatus({ state: 'disconnected', detail: 'Local MCP bridge ready. Remote tunnel and native ChatGPT connector are not required for Gemini.' });
+      return;
+    }
+    await attachRemoteTunnels(generation, config, current, provider === 'gemini');
   } catch (err) {
     if (shutdownRequested || generation !== connectionGeneration || !current()) {
       await disconnectImpl();
@@ -529,10 +606,6 @@ async function connectImpl(current: () => boolean = () => true, provider: ChatPr
       state: err instanceof TunnelError ? 'tunnel-unavailable' : 'disconnected',
       detail: message
     });
-  } finally {
-    // Once startup commits, ordinary health belongs to the connection generation. An
-    // unrelated later config save must not disable that established report stream.
-    starting = false;
   }
 }
 
@@ -629,6 +702,15 @@ async function applySettingsImpl(): Promise<void> {
     if (config.ui.newChatProvider === 'gemini') await connectImpl(() => true, 'gemini');
     return;
   }
+  const caps = effectiveCapabilities(config);
+  if (desktopAutomationSupported() && (caps.screen || caps.control)) void prewarmComputerHelper();
+  if (!tunnel && !activeCoreTransport) {
+    setStatus({ surfaces: describeSurfaces() });
+    if (config.ui.newChatProvider === 'gemini' && wantsGeminiHybridTunnel(config)) {
+      await attachRemoteTunnels(connectionGeneration, config, () => true, true);
+    }
+    return;
+  }
   const desiredCoreTransport = coreTransport(config.tunnel);
   if (activeCoreTransport && !sameCoreTransport(activeCoreTransport, desiredCoreTransport)) {
     logInfo('core connection settings changed; reconnecting');
@@ -636,8 +718,6 @@ async function applySettingsImpl(): Promise<void> {
     await connectImpl();
     return;
   }
-  const caps = effectiveCapabilities(config);
-  if (desktopAutomationSupported() && (caps.screen || caps.control)) void prewarmComputerHelper();
   // Rebuild the cards first: permissions may have changed which tools each surface would
   // advertise, and on a whole-origin transport that is all there is to do.
   setStatus({ surfaces: describeSurfaces() });
@@ -725,10 +805,38 @@ export async function rememberRunningSurfaceTokens(): Promise<boolean> {
   return endpoint ? rememberSurfaceTokens(endpoint.urls) : true;
 }
 
-export function connect(current?: (() => boolean) | ChatProvider): Promise<void> {
+export function connect(current?: (() => boolean) | ChatProvider, providerArg?: ChatProvider): Promise<void> {
   if (shutdownRequested) return Promise.resolve();
-  return enqueueLifecycle(() => connectImpl(typeof current === 'function' ? current : () => true,
-    typeof current === 'string' ? current : 'chatgpt'));
+  const currentFn = typeof current === 'function' ? current : () => true;
+  const targetProvider = typeof current === 'string' ? current : (providerArg ?? 'chatgpt');
+  return enqueueLifecycle(() => connectImpl(currentFn, targetProvider));
+}
+
+/**
+ * Ensures the remote `GemForge Core` tunnel is published for hybrid ChatGPT workers without
+ * restarting or interrupting an already-running local MCP endpoint serving Gemini Prime.
+ */
+export async function ensureRemoteTunnelConnected(current: () => boolean = () => true): Promise<boolean> {
+  if (shutdownRequested) return false;
+  let connected = false;
+  await enqueueLifecycle(async () => {
+    if (shutdownRequested || pendingDisconnect || !current()) return;
+    if (tunnel !== null || status.state === 'connected' || status.state === 'offline') {
+      connected = true;
+      return;
+    }
+    if (!endpoint) {
+      await connectImpl(current, 'gemini');
+      if (shutdownRequested || pendingDisconnect || !current()) return;
+      if (tunnel !== null) {
+        connected = true;
+        return;
+      }
+    }
+    if (!endpoint) return;
+    connected = await attachRemoteTunnels(connectionGeneration, getConfig(), current, true);
+  });
+  return connected;
 }
 
 export function disconnect(): Promise<void> {

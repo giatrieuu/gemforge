@@ -31,12 +31,12 @@ describe('browser bridge port config', () => {
     const legacy = defaultConfig(); delete legacy.ui.browserBridgePort;
     await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(legacy), 'utf8');
     expect((await loadConfig()).ui.browserBridgePort).toBe('auto');
-    for (const browserBridgePort of ['auto', 8765, 8766, 8767, 8768, 8769] as const) {
+    for (const browserBridgePort of ['auto', 28765, 28766, 28767, 28768, 28769] as const) {
       await saveConfig({ ...defaultConfig(), ui: { ...defaultConfig().ui, browserBridgePort } });
       expect((await loadConfig()).ui.browserBridgePort).toBe(browserBridgePort);
     }
   });
-  it.each([null, '', '8765', 'Auto', 0, 8764, 8770, 8765.5, true])('rejects an explicit invalid choice: %s', async value => {
+  it.each([null, '', '28765', 'Auto', 0, 28764, 28770, 28765.5, true])('rejects an explicit invalid choice: %s', async value => {
     const before = await fs.readFile(path.join(dir, 'config.json'), 'utf8');
     await expect(saveConfig({ ...defaultConfig(), ui: { ...defaultConfig().ui, browserBridgePort: value as any } })).rejects.toThrow();
     expect(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).toBe(before);
@@ -44,15 +44,15 @@ describe('browser bridge port config', () => {
 });
 
 describe('new chat provider preference', () => {
-  it('defaults legacy settings to ChatGPT and persists an explicit Gemini choice', async () => {
+  it('defaults new and legacy settings to Gemini and persists an explicit ChatGPT choice', async () => {
     const legacy = defaultConfig();
-    expect(legacy.ui.newChatProvider).toBe('chatgpt');
+    expect(legacy.ui.newChatProvider).toBe('gemini');
     delete legacy.ui.newChatProvider;
     await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(legacy), 'utf8');
-    expect((await loadConfig()).ui.newChatProvider).toBe('chatgpt');
-
-    await saveConfig({ ...defaultConfig(), ui: { ...defaultConfig().ui, newChatProvider: 'gemini' } });
     expect((await loadConfig()).ui.newChatProvider).toBe('gemini');
+
+    await saveConfig({ ...defaultConfig(), ui: { ...defaultConfig().ui, newChatProvider: 'chatgpt' } });
+    expect((await loadConfig()).ui.newChatProvider).toBe('chatgpt');
   });
 });
 
@@ -503,12 +503,12 @@ describe('settings migration', () => {
       tunnel: {
         ...config.tunnel,
         tunnelId: 'tunnel_0123456789abcdef0123456789abcdef',
-        desktopTunnelId: 'tunnel_fedcba9876543210fedcba9876543210'
+        desktopTunnelId: 'tunnel_fedcba92876543210fedcba92876543210'
       }
     });
     const loaded = await loadConfig();
     expect(loaded.tunnel.tunnelId).toBe('tunnel_0123456789abcdef0123456789abcdef');
-    expect(loaded.tunnel.desktopTunnelId).toBe('tunnel_fedcba9876543210fedcba9876543210');
+    expect(loaded.tunnel.desktopTunnelId).toBe('tunnel_fedcba92876543210fedcba92876543210');
   });
 
   /**

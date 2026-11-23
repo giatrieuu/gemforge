@@ -17,7 +17,7 @@ import { afterKeychainRead, beforeKeychainRead } from './keychain-notice.js';
 
 const FILE_NAME = 'secrets.bin';
 const LINUX_BASIC_TEXT_PREFIX = Buffer.from('v10', 'ascii');
-const LINUX_STORAGE_PROBE = 'chat-on-steroids-safe-storage-probe';
+const LINUX_STORAGE_PROBE = 'gemforge-safe-storage-probe';
 
 let secretsPath = '';
 let cache: Record<string, string> | null = null;
@@ -90,7 +90,7 @@ function enqueue<T>(operation: () => Promise<T>): Promise<T> {
  * drafts, one per active provider), so they live under the same OS-backed encrypted blob
  * as the rest and never leave the main process.
  */
-export type SecretKey = 'openaiApiKey' | 'bridgeToken' | 'openRouterApiKey' | 'customProviderApiKey' | 'ntfyToken' | 'telegramBotToken' | `plugin:${string}` | `setup:${string}` | `mcp:path:${string}` | `geminiOwner:${'pro' | 'ultra'}`;
+export type SecretKey = 'openaiApiKey' | 'bridgeToken' | 'openRouterApiKey' | 'customProviderApiKey' | 'ntfyToken' | 'telegramBotToken' | `plugin:${string}` | `setup:${string}` | `mcp:path:${string}` | `geminiOwner:${string}`;
 
 export function initSecretsPath(userDataDir: string): void {
   secretsPath = path.join(userDataDir, FILE_NAME);
@@ -163,7 +163,7 @@ export async function secureStorageStatus(platform: NodeJS.Platform = process.pl
         return {
           available: false,
           detail:
-            'Linux secure storage fell back to Electron’s insecure hard-coded-key provider. Start or unlock a desktop keyring/Secret Service (for example GNOME Keyring or KWallet), then restart Chat On Steroids.'
+            'Linux secure storage fell back to Electron’s insecure hard-coded-key provider. Start or unlock a desktop keyring/Secret Service (for example GNOME Keyring or KWallet), then restart GemForge.'
         };
       }
     }

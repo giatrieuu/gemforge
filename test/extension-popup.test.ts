@@ -85,7 +85,7 @@ it('reports only app reachability from compatible health and pairing', () => {
   expect(document.getElementById('state')!.textContent).toBe('App not reachable');
   // Unreachable is the state people report as "it doesn't work": say what to do, right there.
   expect(hint.hidden).toBe(false);
-  expect(hint.textContent).toBe('Make sure Chat On Steroids is open on this computer. The extension connects on its own.');
+  expect(hint.textContent).toBe('Make sure GemForge is open on this computer. The extension connects on its own.');
   expect(document.getElementById('unpairBtn')).toBeNull();
   (popup!.window as any).paintHeader({ connected: true, paired: false, disconnected: true, compatible: true, port: 8765 });
   expect(document.getElementById('retryBtn')!.textContent).toBe('Connect');
@@ -106,7 +106,7 @@ it('checks Gemini placement without Pair, Prepare, native Send, or displaying gr
     return null;
   };
   document.getElementById('geminiReadinessCheck')!.click();
-  await expect.poll(() => document.getElementById('geminiReadinessResult')!.textContent).toContain('Select the dedicated Gemini window');
+  await expect.poll(() => document.getElementById('geminiReadinessResult')!.textContent).toContain('Restore (unminimize) the dedicated Gemini window');
   expect(sent).toEqual(['gemini_readiness_check']);
   expect(document.getElementById('geminiReadinessResult')!.textContent).not.toContain('proof');
 });
@@ -140,7 +140,7 @@ it('automatically checks read-only Gemini readiness after the person explicitly 
   };
   document.getElementById('geminiPrepareWindow')!.click();
   await expect.poll(() => document.getElementById('geminiReadinessResult')!.textContent)
-    .toContain('Select the dedicated Gemini window');
+    .toContain('Restore (unminimize) the dedicated Gemini window');
   expect(calls).toEqual(['gemini_prepare_window', 'gemini_readiness_check']);
   expect(document.getElementById('geminiReadinessResult')!.textContent).not.toContain('proof');
   expect(document.getElementById('geminiWindowResult')!.textContent).toContain('Dedicated Gemini window ready');

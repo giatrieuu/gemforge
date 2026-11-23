@@ -6,7 +6,7 @@
     "message": "la aplicación no respondió"
   },
   "content_app_not_running": {
-    "message": "Chat On Steroids no se está ejecutando en este PC."
+    "message": "GemForge no se está ejecutando en este PC."
   },
   "content_auto_compaction": {
     "message": "Compactación automática"
@@ -84,7 +84,7 @@
     "message": "la página abierta para ello mostraba una conversación distinta"
   },
   "content_browser_disconnected": {
-    "message": "La conexión del navegador está desconectada en Chat On Steroids."
+    "message": "La conexión del navegador está desconectada en GemForge."
   },
   "content_cancel": {
     "message": "Cancelar"
@@ -93,7 +93,7 @@
     "message": "Chat bloqueado"
   },
   "content_chat_blocked_tip": {
-    "message": "Este chat está bloqueado en la aplicación Chat On Steroids: se rechazan sus llamadas a herramientas y Objetivo, Bucle y la compactación automática están desactivados. Para desbloquearlo, abre el menú ⋯ de este chat en la barra lateral de la aplicación y elige «Desbloquear chat»."
+    "message": "Este chat está bloqueado en la aplicación GemForge: se rechazan sus llamadas a herramientas y Objetivo, Bucle y la compactación automática están desactivados. Para desbloquearlo, abre el menú ⋯ de este chat en la barra lateral de la aplicación y elige «Desbloquear chat»."
   },
   "content_chat_still_opening": {
     "message": "este chat aún se está abriendo — inténtalo de nuevo"
@@ -609,7 +609,7 @@
     "message": "Guardando…"
   },
   "content_settings_aria": {
-    "message": "Ajustes de Chat On Steroids"
+    "message": "Ajustes de GemForge"
   },
   "content_stage_handoff_attention": {
     "message": "La respuesta de traspaso necesita atención"
@@ -792,13 +792,13 @@
     "message": "Escribiendo…"
   },
   "extension_action_title": {
-    "message": "Chat On Steroids"
+    "message": "GemForge"
   },
   "extension_description": {
-    "message": "Conecta ChatGPT con Chat On Steroids y controla pestañas del navegador en segundo plano mediante DOM, capturas de pantalla y herramientas para desarrolladores."
+    "message": "Conecta ChatGPT con GemForge y controla pestañas del navegador en segundo plano mediante DOM, capturas de pantalla y herramientas para desarrolladores."
   },
   "extension_name": {
-    "message": "Extensión de navegador de Chat On Steroids"
+    "message": "Extensión de navegador de GemForge"
   },
   "popup_advanced": {
     "message": "Avanzado"
@@ -1026,7 +1026,7 @@
     "message": "Registro de la sesión"
   },
   "popup_secure_storage_unavailable": {
-    "message": "El almacenamiento seguro de credenciales no está disponible. Abre Chat On Steroids para ver las instrucciones de configuración."
+    "message": "El almacenamiento seguro de credenciales no está disponible. Abre GemForge para ver las instrucciones de configuración."
   },
   "popup_sent_to_app": {
     "message": "Enviado a la aplicación"
@@ -1116,7 +1116,7 @@
     "message": "Intentar de nuevo"
   },
   "popup_version_mismatch_help": {
-    "message": "Aplicación v$1 (protocolo $2); extensión v$3 (protocolo $4). Abre la página Extensiones del navegador, activa el modo de desarrollador y después actualiza o recarga esta extensión. Si la incompatibilidad continúa, usa Abrir carpeta de la extensión en Chat On Steroids y carga esa carpeta. Recarga las pestañas de ChatGPT cuando termine su trabajo activo."
+    "message": "Aplicación v$1 (protocolo $2); extensión v$3 (protocolo $4). Abre la página Extensiones del navegador, activa el modo de desarrollador y después actualiza o recarga esta extensión. Si la incompatibilidad continúa, usa Abrir carpeta de la extensión en GemForge y carga esa carpeta. Recarga las pestañas de ChatGPT cuando termine su trabajo activo."
   },
   "popup_yes": {
     "message": "sí"
@@ -1155,7 +1155,7 @@
     "message": "El endpoint de continuación personalizado no es válido. Revisa su URL en Ajustes; usa HTTPS o un endpoint HTTP local."
   },
   "content_history_rate_limited": {
-    "message": "ChatGPT ha limitado temporalmente el acceso al historial de este chat. Chat On Steroids pausa la recuperación automática hasta que termine la espera."
+    "message": "ChatGPT ha limitado temporalmente el acceso al historial de este chat. GemForge pausa la recuperación automática hasta que termine la espera."
   },
   "content_goal_error_rate_limited": {
     "message": "El proveedor de continuación está limitando la frecuencia de las solicitudes. Espera al reintento indicado o elige otro modelo de continuación."
@@ -1248,7 +1248,7 @@
     "message": "Falló. Vuelve a iniciar sesión desde CoS."
   },
   "popup_app_not_running_help": {
-    "message": "Asegúrate de que Chat On Steroids esté abierto en este ordenador. La extensión se conecta sola."
+    "message": "Asegúrate de que GemForge esté abierto en este ordenador. La extensión se conecta sola."
   },
   "content_workers_finished": {
     "message": "$1 finalizados"
@@ -1323,7 +1323,7 @@
     "message": "esperando a la aplicación"
   },
   "content_task_waiting_app": {
-    "message": "Esperando la respuesta de Chat On Steroids."
+    "message": "Esperando la respuesta de GemForge."
   },
   "content_revival_draft_appeared": {
     "message": "Se escribió algo en el chat mientras se preparaba el aviso del worker, así que el aviso no lo reemplazó."

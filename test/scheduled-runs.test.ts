@@ -1287,7 +1287,7 @@ it('reports a future schedule version through both list paths and never overwrit
   const durable = await import('../src/main/durable.js');
   const future = { version: 2, schedules: 'future-format' };
   await durable.writeDurableNow('scheduled-runs', future);
-  const message = 'These schedules were saved by a newer version of Chat On Steroids. Update the app to change them.';
+  const message = 'These schedules were saved by a newer version of GemForge. Update the app to change them.';
   await expect(runs.listSchedules()).rejects.toThrow(message);
   await expect(runs.listScheduleItems(local('2026-10-24T09:00:00'), {
     session: async id => ({ id, title: 'Schedule' }), inputs: async () => [], log: vi.fn()

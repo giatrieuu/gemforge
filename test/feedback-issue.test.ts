@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { feedbackIssueUrl, operatingSystemName, MAX_ISSUE_URL } from '../src/main/feedback.js';
 
+// The release repository is an explicit distribution setting, never inherited from CoS.
+process.env.GEMFORGE_RELEASE_REPOSITORY = 'fixtures/gemforge';
+
 const env = { version: '2.1.46', os: 'macOS 15.6', arch: 'arm64', extension: { present: true, version: '2.1.46' } };
 const fields = (url: string) => Object.fromEntries(new URL(url).searchParams);
 
 describe('the prefilled GitHub issue', () => {
   it('opens the bug form with everything the app knows and what the person wrote', () => {
     const { url, trimmed } = feedbackIssueUrl({ kind: 'bug', what: 'The Stop button stays grey.\nIt happens after a reload.', steps: '1. Reload\n2. Send', frequency: 'Sometimes' }, env);
-    expect(url.startsWith('https://github.com/totec448-spec/chat-on-steroids/issues/new?')).toBe(true);
+    expect(url.startsWith('https://github.com/fixtures/gemforge/issues/new?')).toBe(true);
     expect(fields(url)).toEqual({
       template: 'bug_report.yml', title: 'The Stop button stays grey.', version: '2.1.46', operating_system: 'macOS 15.6',
       architecture: 'ARM64', extension: 'Yes, and its version matches the app', what: 'The Stop button stays grey.\nIt happens after a reload.',

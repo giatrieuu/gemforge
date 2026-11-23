@@ -281,7 +281,9 @@ export function paintWhatsNew(version: string): boolean {
     row.append(badge, words);
     return row;
   }));
-  $<HTMLButtonElement>('whatsNewNotes').dataset.version = version;
+  const notes = $<HTMLButtonElement>('whatsNewNotes');
+  notes.dataset.version = version;
+  notes.hidden = releaseNotesUrl(version).length === 0;
   return true;
 }
 
@@ -313,7 +315,7 @@ function wire(dialog: HTMLDialogElement): void {
   $('whatsNewDone').addEventListener('click', close);
   $('whatsNewNotes').addEventListener('click', () => {
     const version = $<HTMLButtonElement>('whatsNewNotes').dataset.version;
-    if (version) void run(window.api.openLink(releaseNotesUrl(version), { external: true }));
+    if (version && releaseNotesUrl(version)) void run(window.api.openLink(releaseNotesUrl(version), { external: true }));
   });
   // Escape and a click on the backdrop dismiss it like the button does, with the same motion.
   dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });

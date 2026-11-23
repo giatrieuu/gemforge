@@ -11,21 +11,29 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
-export const FIREFOX_ADDON_ID = 'companion@chatonsteroids.app';
-export const FIREFOX_XPI = 'Chat-On-Steroids-Firefox.xpi';
+export const FIREFOX_ADDON_ID = 'companion@gemforge.app';
+export const FIREFOX_XPI = 'GemForge-Firefox.xpi';
 export const FIREFOX_UPDATES = 'firefox-updates.json';
-const RELEASES = 'https://github.com/totec448-spec/chat-on-steroids/releases';
-export const FIREFOX_UPDATE_URL = `${RELEASES}/latest/download/${FIREFOX_UPDATES}`;
+function releaseBase(repository) {
+  if (typeof repository !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(repository) ||
+      repository.toLowerCase().includes('chat-on-steroids')) return null;
+  return `https://github.com/${repository}/releases`;
+}
+export const FIREFOX_UPDATE_URL = releaseBase(process.env.GEMFORGE_RELEASE_REPOSITORY)
+  ? `${releaseBase(process.env.GEMFORGE_RELEASE_REPOSITORY)}/latest/download/${FIREFOX_UPDATES}` : null;
 
-export function firefoxUpdateManifest({ version, sha256 }) {
+export function firefoxUpdateManifest({ version, sha256, repository = process.env.GEMFORGE_RELEASE_REPOSITORY }) {
   // A fourth part is a Firefox-only build of the release named by the first three (2.1.43.1 → v2.1.43).
   if (!/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(version)) throw new Error(`Not a release version: ${version}`);
   if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error('Not a sha256 digest');
+  const releases = releaseBase(repository);
+  if (!releases) throw new Error('A separate GemForge release repository must be configured before publishing Firefox updates');
   const release = version.split('.').slice(0, 3).join('.');
   return {
     addons: {
       [FIREFOX_ADDON_ID]: {
-        updates: [{ version, update_link: `${RELEASES}/download/v${release}/${FIREFOX_XPI}`, update_hash: `sha256:${sha256}` }]
+        updates: [{ version, update_link: `${releases}/download/v${release}/${FIREFOX_XPI}`, update_hash: `sha256:${sha256}` }]
       }
     }
   };

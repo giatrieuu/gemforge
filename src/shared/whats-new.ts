@@ -16,5 +16,5 @@ export function whatsNewAction(current: string, lastSeen: string | undefined, ha
 
 /** The full notes of a version, on the project's release page. */
 export function releaseNotesUrl(version: string): string {
-  return RELEASES_PAGE.replace(/\/latest$/, `/tag/v${encodeURIComponent(version)}`);
+  return RELEASES_PAGE ? RELEASES_PAGE.replace(/\/latest$/, `/tag/v${encodeURIComponent(version)}`) : '';
 }

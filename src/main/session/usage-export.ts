@@ -28,7 +28,7 @@ export async function exportUsageCsv(divisor: number, owner: BrowserWindow | nul
   const now = Date.now();
   const options = {
     ...dialogLabel('Export usage as CSV'),
-    defaultPath: path.join(app.getPath('downloads'), `chat-on-steroids-usage-${usageDateKey(new Date(now))}.csv`),
+    defaultPath: path.join(app.getPath('downloads'), `gemforge-usage-${usageDateKey(new Date(now))}.csv`),
     filters: [{ name: mainText('CSV files'), extensions: ['csv'] }]
   };
   const result = owner ? await dialog.showSaveDialog(owner, options) : await dialog.showSaveDialog(options);

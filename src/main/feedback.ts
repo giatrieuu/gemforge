@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { gemforgeReleaseRepository } from '../shared/gemforge-release-repo.js';
 
 /**
  * In-app feedback: a GitHub issue form opened in the person's browser with what they wrote and
@@ -7,7 +8,6 @@ import os from 'node:os';
  * .github/ISSUE_TEMPLATE, and the dropdown answers are their option texts word for word.
  */
 
-const REPOSITORY = 'https://github.com/totec448-spec/chat-on-steroids';
 /** GitHub refuses longer addresses; a little room is kept below its limit. */
 export const MAX_ISSUE_URL = 7800;
 
@@ -84,9 +84,11 @@ function titleOf(text: string): string {
 }
 
 function address(fields: ReadonlyArray<readonly [string, string | undefined]>): string {
+  const repo = gemforgeReleaseRepository();
+  if (!repo) throw new Error('GemForge issue reporting is unavailable until a GemForge release repository is configured.');
   const query = new URLSearchParams();
   for (const [name, value] of fields) if (value !== undefined && value !== '') query.set(name, value);
-  return `${REPOSITORY}/issues/new?${query}`;
+  return `https://github.com/${repo}/issues/new?${query}`;
 }
 
 /**

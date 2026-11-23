@@ -50,18 +50,120 @@ afterEach(() => {
 });
 
 describe('main Gemini browser owner cannot be inferred from ordinary extension pairing', () => {
-  it('pairs and renews only from the native-confirmed Chrome Profile 7, rejecting a copied browser identity', () => {
+  it('retains three named Pro/Ultra slots independently, switches the active Pro without mixing proofs, and restores after restart', () => {
+    if (process.platform !== 'win32') return;
+    temp = mkdtempSync(path.join(process.cwd(), '.gemforge-owner-slots-'));
+    const localAppData = path.join(temp, 'local');
+    const userData = path.join(localAppData, 'Google', 'Chrome', 'User Data');
+    const folders = ['Profile 8', 'Profile 9', 'Profile 10'];
+    for (const folder of folders) mkdirSync(path.join(userData, folder), { recursive: true });
+    const statePath = path.join(userData, 'Local State');
+    const emailMap: Record<string, { user_name: string }> = Object.fromEntries(folders.map((folder, i) =>
+      [folder, { user_name: `account${i}@example.test` }]));
+    const saveState = () => writeFileSync(statePath, JSON.stringify({ profile: { info_cache: emailMap } }));
+    saveState();
+    const oldAppData = process.env.LOCALAPPDATA;
+    process.env.LOCALAPPDATA = localAppData;
+    try {
+      const isolated = new GeminiMainBrowserOwner();
+      const slots = [
+        { id: `slot-${'a'.repeat(16)}`, tier: 'pro' as const, label: 'Primary Pro', profile: folders[0]!, browser: 'profileeightbrowser001' },
+        { id: `slot-${'b'.repeat(16)}`, tier: 'pro' as const, label: 'Backup Pro', profile: folders[1]!, browser: 'profileninebrowser0002' },
+        { id: `slot-${'c'.repeat(16)}`, tier: 'ultra' as const, label: 'Ultra', profile: folders[2]!, browser: 'profiletenbrowser00003' }
+      ];
+      const proofs = new Map<string, string>();
+      for (const slot of slots) {
+        const profilePath = path.join(userData, slot.profile);
+        const code = isolated.beginNativePairing(slot.tier, profilePath, Date.now(), slot.id, slot.label)?.code;
+        expect(code).toMatch(/^[a-f0-9]{16}$/);
+        const identity = { browserId: slot.browser, extensionOrigin, host: 'browser', bridgePort };
+        const claim = isolated.claimNativePairing({ ...identity, code: code! });
+        expect(claim).toMatchObject({ slotId: slot.id, tier: slot.tier });
+        expect(claim?.proof).toBeUndefined();
+        const store = path.join(profilePath, 'Local Extension Settings', extensionOrigin.slice('chrome-extension://'.length));
+        mkdirSync(store, { recursive: true });
+        writeFileSync(path.join(store, '000003.log'), profileChallengeLog(claim!.challenge!));
+        const grant = isolated.completeProfileChallenge(identity, claim!.challenge!);
+        expect(grant?.slotId).toBe(slot.id);
+        expect(grant?.proof).toMatch(/^[a-f0-9]{64}$/);
+        proofs.set(slot.id, grant!.proof);
+      }
+      expect(isolated.listSlots()).toHaveLength(3);
+      expect(isolated.isEnrolled()).toBe(false); // named slots need explicit selection
+      expect(isolated.selectSlot(slots[0]!.id)).toBe(true);
+      expect(isolated.selectSlot(slots[2]!.id)).toBe(true);
+      const evidence = (index: number) => ({
+        browserId: slots[index]!.browser, extensionOrigin, host: 'browser', bridgePort,
+        proof: proofs.get(slots[index]!.id)!
+      });
+      expect(isolated.authenticatedTier(evidence(0))).toBe('pro');
+      expect(isolated.authenticatedTier(evidence(1))).toBeNull();
+      expect(isolated.authenticatedTier(evidence(2))).toBe('ultra');
+      expect(isolated.verifyForModel(evidence(0), 'carbon')).toBe(false);
+      expect(isolated.verifyForModel(evidence(2), 'neon')).toBe(false);
+
+      const activeSnapshot = isolated.activeSlotsSnapshot();
+      const restarted = new GeminiMainBrowserOwner();
+      for (const slot of slots) {
+        const saved = isolated.protectedSnapshot(slot.id);
+        expect(saved).toContain('"version":2');
+        expect(saved).not.toContain(proofs.get(slot.id)!);
+        expect(restarted.restoreProtectedSnapshot(slot.id, saved)).toBe(true);
+      }
+      expect(restarted.restoreActiveSlots(activeSnapshot)).toBe(true);
+      expect(restarted.selectedSlot()).toBe(slots[2]!.id);
+      expect(restarted.authenticatedTier(evidence(0))).toBe('pro');
+      expect(restarted.selectSlot(slots[1]!.id)).toBe(true);
+      expect(restarted.authenticatedTier(evidence(0))).toBeNull();
+      expect(restarted.authenticatedTier(evidence(1))).toBe('pro');
+      expect(restarted.authenticatedTier(evidence(2))).toBe('ultra');
+      expect(restarted.restoreActiveSlots(JSON.stringify({ version: 1, pro: slots[2]!.id, ultra: slots[1]!.id }))).toBe(false);
+
+      emailMap['Profile 9'] = { user_name: 'different@example.test' };
+      saveState();
+      expect(restarted.listSlots().find(s => s.id === slots[1]!.id)?.valid).toBe(false);
+      expect(restarted.canServeModel('neon')).toBe(false);
+      restarted.revoke(slots[1]!.id);
+      expect(restarted.isEnrolled()).toBe(false); // no silent fallback to Pro #1
+      expect(restarted.verifyForModel(evidence(2), 'carbon')).toBe(true);
+    } finally {
+      if (oldAppData === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = oldAppData;
+    }
+  });
+
+  it('refuses reusing one Chrome profile or browser identity for a second named slot', () => {
+    const primary = profile();
+    const secondRoot = path.join(temp!, 'second');
+    const backup = path.join(secondRoot, 'gemini-staging-chrome-profile');
+    mkdirSync(backup, { recursive: true });
+    writeFileSync(path.join(backup, '.cos-staging-profile.json'),
+      JSON.stringify({ owner: 'cos-gemini-smoke-v1', profile: backup }));
+    const slotA = `slot-${'a'.repeat(16)}`;
+    const slotB = `slot-${'b'.repeat(16)}`;
+    const isolated = new GeminiMainBrowserOwner();
+    const approved = { approved: true, tier: 'pro' as const, extensionOrigin, bridgePort, browserId, slotId: slotA, profilePath: primary };
+    expect(isolated.enrollAfterNativeApproval(approved)).toMatch(/^[a-f0-9]{64}$/);
+    expect(isolated.beginNativePairing('pro', primary, Date.now(), slotB, 'Duplicate')).toBeNull();
+    expect(isolated.enrollAfterNativeApproval({ ...approved, slotId: slotB, profilePath: backup })).toBeNull();
+    expect(isolated.enrollAfterNativeApproval({ ...approved, slotId: slotB, browserId: 'anotherdedicatedbrowserid', profilePath: backup })).toMatch(/^[a-f0-9]{64}$/);
+    expect(isolated.listSlots()).toHaveLength(2);
+  });
+  it('pairs and renews the native-approved Profile 8 but refuses reserved CoS Profiles 3 and 7', () => {
     if (process.platform !== 'win32') return;
     temp = mkdtempSync(path.join(os.tmpdir(), 'cos-profile7-enrollment-'));
     const localAppData = path.join(temp, 'LocalAppData');
     const userData = path.join(localAppData, 'Google', 'Chrome', 'User Data');
+    const profile8 = path.join(userData, 'Profile 8');
     const profile7 = path.join(userData, 'Profile 7');
     const profile3 = path.join(userData, 'Profile 3');
-    mkdirSync(profile7, { recursive: true });
+    mkdirSync(profile8, { recursive: true });
+    mkdirSync(profile7);
     mkdirSync(profile3);
     const stateFile = path.join(userData, 'Local State');
     const registered = (email: string) => JSON.stringify({ profile: { info_cache: {
-      'Profile 7': { user_name: email }, 'Profile 3': { user_name: 'other@example.test' }
+      'Profile 8': { user_name: email }, 'Profile 7': { user_name: 'reserved@example.test' },
+      'Profile 3': { user_name: 'other@example.test' }
     } } });
     writeFileSync(stateFile, registered('approved@example.test'));
     const publish = (profilePath: string, challenge: string, contents = profileChallengeLog(challenge)) => {
@@ -75,8 +177,8 @@ describe('main Gemini browser owner cannot be inferred from ordinary extension p
     try {
       const isolated = new GeminiMainBrowserOwner();
       expect(isolated.beginNativePairing('pro', profile3)).toBeNull();
-      expect(isolated.beginNativePairing('ultra', profile7)).toBeNull();
-      const code = isolated.beginNativePairing('pro', profile7)?.code;
+      expect(isolated.beginNativePairing('pro', profile7)).toBeNull();
+      const code = isolated.beginNativePairing('pro', profile8)?.code;
       expect(code).toMatch(/^[a-f0-9]{16}$/);
       expect(isolated.isEnrolled()).toBe(false);
       const identity = { browserId, extensionOrigin, host: 'browser', bridgePort };
@@ -86,7 +188,7 @@ describe('main Gemini browser owner cannot be inferred from ordinary extension p
       expect(isolated.isEnrolled()).toBe(false);
       publish(profile3, claim!.challenge!);
       expect(isolated.completeProfileChallenge(identity, claim!.challenge!)).toBeNull();
-      publish(profile7, claim!.challenge!);
+      publish(profile8, claim!.challenge!);
       const grant = isolated.completeProfileChallenge(identity, claim!.challenge!);
       expect(grant?.proof).toMatch(/^[a-f0-9]{64}$/);
       expect(isolated.isEnrolled()).toBe(true);
@@ -100,14 +202,14 @@ describe('main Gemini browser owner cannot be inferred from ordinary extension p
       const first = restarted.beginProfileRenewal(identity)!;
       const second = restarted.beginProfileRenewal(identity)!;
       expect(second).not.toBe(first);
-      publish(profile7, first);
+      publish(profile8, first);
       // A clone gets its own challenge. It cannot redeem the first caller's
       // marker with the second challenge, even when both have the same browser ID.
       publish(profile3, second);
       expect(restarted.completeProfileChallenge(identity, second)).toBeNull();
-      publish(profile7, second, Buffer.from(JSON.stringify({ cosGeminiProfileChallenge: second })));
+      publish(profile8, second, Buffer.from(JSON.stringify({ cosGeminiProfileChallenge: second })));
       expect(restarted.completeProfileChallenge(identity, second)).toBeNull();
-      publish(profile7, second);
+      publish(profile8, second);
       expect(restarted.completeProfileChallenge({ ...identity, bridgePort: 9999 }, second)).toBeNull();
       const renewed = restarted.completeProfileChallenge(identity, second);
       expect(renewed?.proof).not.toBe(grant?.proof);
@@ -116,7 +218,7 @@ describe('main Gemini browser owner cannot be inferred from ordinary extension p
       expect(restarted.completeProfileChallenge(identity, second)).toBeNull();
       const startedAt = Date.now();
       const expires = restarted.beginProfileRenewal(identity, startedAt)!;
-      publish(profile7, expires);
+      publish(profile8, expires);
       expect(restarted.completeProfileChallenge(identity, expires, startedAt + 30_001)).toBeNull();
       const thirtyDaysLater = saved.createdAt + 30 * 24 * 60 * 60 * 1000;
       expect(restarted.isEnrolled(thirtyDaysLater)).toBe(true);

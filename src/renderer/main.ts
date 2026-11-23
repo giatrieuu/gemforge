@@ -57,7 +57,7 @@ import { parseCommandAllowlistText } from '../shared/command-allowlist.js';
  * process instead of freezing at a number that is quietly going stale.
  */
 
-import type { AppApi, SettingsPatch } from '../preload/index.js';
+import type { AppApi, SettingsPatch, GeminiEnrollmentStatus } from '../preload/index.js';
 import { requiresApprovedFilesystemRoot } from '../shared/capabilities.js';
 import type { AppState, Capability, ChatBrowser, Config, LogEntry, SurfaceStatus } from '../shared/types.js';
 import { opensInCosBrowser } from '../shared/cos-browser-sites.js';
@@ -88,35 +88,61 @@ const api = window.api;
 // A real native dialog — not a renderer boolean — confirms the dedicated
 // browser folder. The renderer never receives the pairing code or proof.
 const geminiEnrollStatus = $('geminiEnrollStatus');
-let latestGeminiEnrollment: { pro: boolean; ultra: boolean; paused: boolean } | null = null;
-const paintGeminiEnrollmentStatus = (status: { pro: boolean; ultra: boolean; paused: boolean }) => {
+let latestGeminiEnrollment: GeminiEnrollmentStatus | null = null;
+const slotDescription = (slot: GeminiEnrollmentStatus['slots'][number]): string =>
+  `${slot.label} · ${slot.tier.toUpperCase()} · ${slot.profile.split(/[\\/]/).pop() ?? 'Chrome'}${slot.valid ? '' : ' (profile unavailable)'}`;
+const paintGeminiEnrollmentStatus = (status: GeminiEnrollmentStatus) => {
   latestGeminiEnrollment = status;
-  const anyPaired = status.pro || status.ultra;
-  const modeText = status.paused
-    ? ' · Workers: paused (permanent pairing kept)'
-    : anyPaired ? ' · Workers: active' : '';
-  geminiEnrollStatus.textContent =
-    `Pro: ${status.pro ? 'paired (permanent)' : 'not paired'} · Ultra: ${status.ultra ? 'paired (permanent)' : 'not paired'}${modeText}`;
-  const toggleBtn = $<HTMLButtonElement>('geminiEnrollToggle');
-  toggleBtn.textContent = status.paused ? 'Resume' : 'Pause';
-  const selectedTier = $<HTMLSelectElement>('geminiEnrollTier').value === 'ultra' ? 'ultra' : 'pro';
-  $<HTMLButtonElement>('geminiEnrollRevoke').disabled = !status[selectedTier];
+  const available = status.slots.filter(slot => slot.valid).length;
+  geminiEnrollStatus.textContent = `${status.slots.length} paired Gemini accounts · ${available} verified` +
+    (status.paused ? ' · Workers paused (pairings retained)' : ' · Workers active');
+  $<HTMLButtonElement>('geminiEnrollToggle').textContent = status.paused ? 'Resume' : 'Pause';
+
+  const activeOptions = (includeInvalid: boolean) => {
+    const placeholder = new Option(status.slots.length ? 'Choose Gemini account' : 'No paired accounts', '');
+    return [placeholder, ...status.slots.filter(slot => includeInvalid || slot.valid).map(slot =>
+      new Option(slotDescription(slot), slot.id))];
+  };
+  const active = $<HTMLSelectElement>('geminiAccountActive');
+  const composer = $<HTMLSelectElement>('geminiComposerAccount');
+  for (const select of [active, composer]) {
+    select.replaceChildren(...activeOptions(false));
+    select.value = status.selectedSlot && status.slots.some(slot => slot.id === status.selectedSlot && slot.valid)
+      ? status.selectedSlot : '';
+    select.disabled = available === 0;
+  }
+  $('geminiComposerAccountWrap').hidden = status.slots.length === 0;
+  const manage = $<HTMLSelectElement>('geminiAccountManage');
+  const previous = manage.value;
+  manage.replaceChildren(...activeOptions(true));
+  manage.value = status.slots.some(slot => slot.id === previous) ? previous :
+    status.selectedSlot ?? status.slots[0]?.id ?? '';
+  $<HTMLButtonElement>('geminiEnrollRevoke').disabled = !manage.value;
 };
 const refreshGeminiEnrollment = async () => {
   const status = await run(api.geminiEnrollmentStatus());
   if (status) paintGeminiEnrollmentStatus(status);
 };
-$('geminiEnrollTier').addEventListener('change', () => {
-  if (latestGeminiEnrollment) paintGeminiEnrollmentStatus(latestGeminiEnrollment);
+const selectGeminiAccount = async (slotId: string) => {
+  if (!slotId || latestGeminiEnrollment?.selectedSlot === slotId) return;
+  const updated = await run(api.selectGeminiEnrollment(slotId));
+  if (updated) paintGeminiEnrollmentStatus(updated);
+  else if (latestGeminiEnrollment) paintGeminiEnrollmentStatus(latestGeminiEnrollment);
+};
+for (const id of ['geminiAccountActive', 'geminiComposerAccount'])
+  $(id).addEventListener('change', () => void selectGeminiAccount($<HTMLSelectElement>(id).value));
+$('geminiAccountManage').addEventListener('change', () => {
+  $<HTMLButtonElement>('geminiEnrollRevoke').disabled = !$<HTMLSelectElement>('geminiAccountManage').value;
 });
 $('geminiEnrollStart').addEventListener('click', async () => {
   const button = $<HTMLButtonElement>('geminiEnrollStart');
   button.disabled = true;
   try {
     const tier = $<HTMLSelectElement>('geminiEnrollTier').value === 'ultra' ? 'ultra' : 'pro';
-    const result = await run(api.startGeminiEnrollment(tier));
+    const name = $<HTMLInputElement>('geminiEnrollName').value.trim();
+    const result = await run(api.startGeminiEnrollment(tier, name || undefined));
     geminiEnrollStatus.textContent = result?.state === 'awaiting-extension'
-      ? 'Enter the one-time code in the CoS extension popup of that exact Gemini Chrome profile.'
+      ? 'Enter the one-time code in the GemForge extension popup of that exact Chrome profile, then press Check.'
       : 'Gemini pairing was cancelled.';
   } finally { button.disabled = false; }
 });
@@ -133,12 +159,12 @@ $('geminiEnrollRevoke').addEventListener('click', async () => {
   const button = $<HTMLButtonElement>('geminiEnrollRevoke');
   button.disabled = true;
   try {
-    const tier = $<HTMLSelectElement>('geminiEnrollTier').value === 'ultra' ? 'ultra' : 'pro';
-    const result = await run(api.revokeGeminiEnrollment(tier));
+    const slotId = $<HTMLSelectElement>('geminiAccountManage').value;
+    if (!slotId) return;
+    const result = await run(api.revokeGeminiEnrollment(slotId));
     if (result) paintGeminiEnrollmentStatus(result);
   } finally {
-    const selectedTier = $<HTMLSelectElement>('geminiEnrollTier').value === 'ultra' ? 'ultra' : 'pro';
-    button.disabled = !latestGeminiEnrollment?.[selectedTier];
+    button.disabled = !$<HTMLSelectElement>('geminiAccountManage').value;
   }
 });
 $('geminiEnrollRefresh').addEventListener('click', () => void refreshGeminiEnrollment());
@@ -682,15 +708,15 @@ let linuxScreenshotConsentBusy = false;
 /** Only translate known, fixed main-process errors; never display arbitrary backend text. */
 function linuxScreenshotConsentErrorText(error: unknown): string {
   switch (error) {
-    case 'Activate the Chat On Steroids window before requesting screenshot permission.':
-    case 'The Chat On Steroids window lost focus; no screenshot was requested.':
-      return t('Activate the Chat On Steroids window, then try again.');
+    case 'Activate the GemForge window before requesting screenshot permission.':
+    case 'The GemForge window lost focus; no screenshot was requested.':
+      return t('Activate the GemForge window, then try again.');
     case 'Enable native Linux Desktop and Screen access first.':
     case 'Screen access was disabled before the screenshot request.':
     case 'Native Linux Desktop or Screen access was disabled during the screenshot request.':
       return t('Enable native Linux Desktop access and Screen permission, then try again.');
-    case 'Screenshot permission can be requested only from the Chat On Steroids main window.':
-      return t('Screenshot permission can be requested only from the Chat On Steroids main window.');
+    case 'Screenshot permission can be requested only from the GemForge main window.':
+      return t('Screenshot permission can be requested only from the GemForge main window.');
     case 'A screenshot permission request is already running.':
       return t('A screenshot permission request is already running.');
     default:
@@ -702,7 +728,7 @@ function linuxScreenshotConsentRow(): HTMLElement {
   const body = el('span');
   body.append(
     el('strong', '', () => t('Test GNOME screenshot permission')),
-    el('em', '', () => t('Click while the Chat On Steroids window is active. If GNOME asks, choose Allow. The screenshot is discarded.'))
+    el('em', '', () => t('Click while the GemForge window is active. If GNOME asks, choose Allow. The screenshot is discarded.'))
   );
   const button = document.createElement('button');
   button.type = 'button';
@@ -897,9 +923,9 @@ function paintDesktopAccess(next: AppState): void {
   // earlier grant is remembered; the first version that remembers grants knows of none.
   const repairable = problem?.missing === true;
   ui($('desktopAccessTitle'), 'textContent', () => t("Desktop access needs attention"));
-  ui($('desktopAccessDetail'), 'textContent', () => t("{0}. These are live verdicts from the native backend executing inside Chat On Steroids. ", [missing.join(' · ')]) +
+  ui($('desktopAccessDetail'), 'textContent', () => t("{0}. These are live verdicts from the native backend executing inside GemForge. ", [missing.join(' · ')]) +
     (stale
-      ? t("macOS still shows Chat On Steroids as allowed, but that permission belongs to an earlier version: without a developer signature, every update is a new app to macOS. Choose Repair permissions, allow it when macOS asks, then fully quit and reopen the app.")
+      ? t("macOS still shows GemForge as allowed, but that permission belongs to an earlier version: without a developer signature, every update is a new app to macOS. Choose Repair permissions, allow it when macOS asks, then fully quit and reopen the app.")
       : repairable
         ? t("Choose Repair permissions and allow it when macOS asks, then fully quit and reopen the app. Repair also fixes a permission that System Settings shows as allowed but that no longer applies after an update.")
         : t("Grant the missing macOS permission, then fully quit and reopen the app.")));
@@ -1524,7 +1550,7 @@ function updateSummary({ bridge, update, config, status }: AppState): { text: st
   let tone: UpdateTone = 'work';
   // #1490: an installer that stopped silently left this start on the old version.
   if (update.notInstalled) {
-    lines.push(t("Chat On Steroids {0} did not install; this is still {1}. Choose Install to try again; Windows may ask for permission.", [update.notInstalled, update.current]));
+    lines.push(t("GemForge {0} did not install; this is still {1}. Choose Install to try again; Windows may ask for permission.", [update.notInstalled, update.current]));
     tone = 'bad';
   }
   if (update.latest && !(update.notInstalled === update.latest && update.stage === 'ready')) {
@@ -1535,12 +1561,12 @@ function updateSummary({ bridge, update, config, status }: AppState): { text: st
       update.stage === 'checking'
         ? t("Checking for the latest update…")
         : update.stage === 'ready'
-        ? t("Chat On Steroids {0} is downloaded and ready. Install it now, or it installs the next time you quit.", [update.latest])
+        ? t("GemForge {0} is downloaded and ready. Install it now, or it installs the next time you quit.", [update.latest])
         : update.stage === 'downloading'
-          ? t("Chat On Steroids {0} is downloading. Keep working; you can install it when it lands.", [update.latest])
+          ? t("GemForge {0} is downloading. Keep working; you can install it when it lands.", [update.latest])
           : update.stage === 'failed'
-            ? t("Chat On Steroids {0} could not be downloaded: {1}.", [update.latest, update.error ? updateErrorText(update.error) : t("the download stopped")])
-            : t("Chat On Steroids {0} is out. This installation has to be updated by hand.", [update.latest])
+            ? t("GemForge {0} could not be downloaded: {1}.", [update.latest, update.error ? updateErrorText(update.error) : t("the download stopped")])
+            : t("GemForge {0} is out. This installation has to be updated by hand.", [update.latest])
     );
     if (update.stage === 'failed' || update.notInstalled) tone = 'bad';
   } else if (update.stage === 'failed') {
@@ -1550,7 +1576,7 @@ function updateSummary({ bridge, update, config, status }: AppState): { text: st
     lines.push(t("Checking for a newer version…"));
   } else if (!stale && !missing && !update.notInstalled) {
     const extension = bridge.present && bridge.extensionVersion ? t(" · extension {0}", [bridge.extensionVersion]) : '';
-    lines.push(t("Up to date! Chat On Steroids {0}{1}", [update.current, extension]));
+    lines.push(t("Up to date! GemForge {0}{1}", [update.current, extension]));
     tone = 'ok';
   }
   if (stale) {
@@ -3002,7 +3028,7 @@ function confirmUpdateRestart(version: string): Promise<boolean> {
     const title = document.createElement('h2'); title.id = 'updateRestartTitle';
     ui(title, 'textContent', () => t('Restart to install the update?'));
     const lead = document.createElement('p'); lead.className = 'whats-new-lead'; lead.id = 'updateRestartLead';
-    ui(lead, 'textContent', () => t('Chat On Steroids will close and restart. Running chats, agents and commands may be interrupted.'));
+    ui(lead, 'textContent', () => t('GemForge will close and restart. Running chats, agents and commands may be interrupted.'));
     dialog.setAttribute('aria-labelledby', title.id); dialog.setAttribute('aria-describedby', lead.id);
     head.append(hero, named, title, lead);
     const actions = document.createElement('footer'); actions.className = 'whats-new-actions';
@@ -3038,7 +3064,7 @@ updateAllButton.addEventListener('click', async () => {
     if (!reply.ok) { updateAllError = reply.error; toast(updateErrorText(reply.error)); return; }
     const result = reply.data;
     if (result === 'manual') toast(t('Download link opened. Install the app to continue; your settings are kept.'));
-    else if (result === 'restarting') toast(t('Installing the update. Chat On Steroids closes and starts again as the new version.'));
+    else if (result === 'restarting') toast(t('Installing the update. GemForge closes and starts again as the new version.'));
     else if (result === 'checking-connectors') toast(document.getElementById('updateReadinessCard') ? t('Plugin checks requested. Any remaining steps are shown in Update status.') : t('Checking…'));
     else if (result === 'confirm') toast(t('Update postponed. You can keep working.'));
   } catch (error) {
@@ -3059,7 +3085,7 @@ updateAllButton.addEventListener('click', async () => {
  * click looking like a crash. Both buttons are the same action; either can be the one pressed.
  */
 function installUpdate(): void {
-  toast(t("Installing the update. Chat On Steroids closes and starts again as the new version."));
+  toast(t("Installing the update. GemForge closes and starts again as the new version."));
   void run(api.installUpdate());
 }
 

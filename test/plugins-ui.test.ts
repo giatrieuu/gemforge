@@ -103,7 +103,7 @@ it('keeps the longest-call limit independent per plugin and reconnects when othe
   document.querySelector<HTMLInputElement>('#pluginDialog .plugin-field input')!.value = 'Renamed plugin';
   [...document.querySelectorAll<HTMLButtonElement>('#pluginDialog button')].find(node => node.textContent === 'Save')!.click(); await tick();
   expect(api.pluginsConfigure).toHaveBeenLastCalledWith('one', expect.objectContaining({ name: 'Renamed plugin', longestCallSeconds: 40 }));
-  expect(document.querySelector('.toast')!.textContent).toContain('Refresh Chat On Steroids Plugins in ChatGPT');
+  expect(document.querySelector('.toast')!.textContent).toContain('Refresh GemForge Plugins in ChatGPT');
 });
 
 it('recognizes cleared configuration values and additional JSON keys as reconnecting changes', async () => {
@@ -136,7 +136,7 @@ it('sends the full patch for a new empty config key and changed longest-call lim
     config: { REGION: 'eu', HTTP_PROXY: '' },
     longestCallSeconds: 45,
   }));
-  expect(document.querySelector('.toast')!.textContent).toContain('Refresh Chat On Steroids Plugins in ChatGPT');
+  expect(document.querySelector('.toast')!.textContent).toContain('Refresh GemForge Plugins in ChatGPT');
 });
 
 it('keeps the limit-only path when an existing config key is already empty', async () => {
@@ -156,11 +156,11 @@ it('routes exact plugin and tool identity for disabling a discovered tool', asyn
   const toggle = document.querySelector<HTMLInputElement>('.plugin-tool input')!;
   toggle.checked = false; toggle.dispatchEvent(new dom.window.Event('change')); await tick();
   expect(api.pluginsSetToolEnabled).toHaveBeenCalledWith('one', 'remember', false);
-  expect(document.querySelector('.toast')!.textContent).toContain('Refresh Chat On Steroids Plugins in ChatGPT');
+  expect(document.querySelector('.toast')!.textContent).toContain('Refresh GemForge Plugins in ChatGPT');
 });
 
 it('distinguishes a serving connector from evidence of ChatGPT contact', () => {
-  applyPluginsState({ config: { tunnel: { kind: 'manual' } }, status: { surfaces: [{ id: 'plugins', state: 'live', connectorName: 'Chat On Steroids Plugins', description: 'Plugins', localUrl: 'http://localhost/mcp', lastRequestAt: null }] } } as unknown as AppState);
+  applyPluginsState({ config: { tunnel: { kind: 'manual' } }, status: { surfaces: [{ id: 'plugins', state: 'live', connectorName: 'GemForge Plugins', description: 'Plugins', localUrl: 'http://localhost/mcp', lastRequestAt: null }] } } as unknown as AppState);
   expect(document.getElementById('pluginsConnectionStatus')!.textContent).toBe('Plugin online · waiting for ChatGPT');
   expect(document.getElementById('pluginsSetup')).toBeNull();
   expect(document.querySelector('[data-panel="setup"] #pluginsTunnelId')).toBeNull();
@@ -171,7 +171,7 @@ it('distinguishes a serving connector from evidence of ChatGPT contact', () => {
 it('keeps saved plugin setup compact after restart even while its connector is offline', () => {
   applyPluginsState({ config: { tunnel: { kind: 'openai', pluginsTunnelId: 'saved-plugins' } }, status: { surfaces: [] } } as unknown as AppState);
   expect(document.querySelector('.plugin-connection')!.classList.contains('is-configured')).toBe(true);
-  expect(document.getElementById('pluginsConnectionStatus')!.textContent).toBe('Chat On Steroids Plugins offline');
+  expect(document.getElementById('pluginsConnectionStatus')!.textContent).toBe('GemForge Plugins offline');
   expect(document.getElementById('pluginsSetupLink')!.textContent).toBe('Plugin setup');
   applyPluginsState({ config: { tunnel: { kind: 'openai', pluginsTunnelId: '' } }, status: { surfaces: [] } } as unknown as AppState);
   expect(document.querySelector('.plugin-connection')!.classList.contains('is-configured')).toBe(false);
@@ -182,8 +182,8 @@ it('keeps first-use setup and the connector-refresh instruction visible, includi
   expect(document.querySelector('.plugin-connection')!.textContent).toContain('before your first use');
   expect(document.querySelector('.plugin-refresh-guide')!.textContent).toContain('After installing, updating or changing enabled plugins');
   applyPluginsState({ config: { tunnel: { kind: 'manual' } }, status: { surfaces: [{ id: 'plugins', state: 'live', lastRequestAt: 1, tools: [] }] } } as unknown as AppState);
-  expect(document.getElementById('pluginsSetupTitle')!.textContent).toBe('Chat On Steroids Plugins in ChatGPT');
-  expect(document.querySelector('.plugin-refresh-guide')!.textContent).toContain('refresh Chat On Steroids Plugins in ChatGPT');
+  expect(document.getElementById('pluginsSetupTitle')!.textContent).toBe('GemForge Plugins in ChatGPT');
+  expect(document.querySelector('.plugin-refresh-guide')!.textContent).toContain('refresh GemForge Plugins in ChatGPT');
   document.getElementById('pluginsOpenChatGPT')!.click(); await tick();
   expect(api.openLink).toHaveBeenCalledExactlyOnceWith('https://chatgpt.com/plugins');
   document.getElementById('pluginsSetupLink')!.click();
@@ -194,7 +194,7 @@ it('keeps first-use setup and the connector-refresh instruction visible, includi
 });
 
 it('keeps plugin connection setup local, preserves a draft and saves through the existing settings authority', async () => {
-  const next = { hasApiKey: true, config: { tunnel: { kind: 'openai', tunnelId: 'core-original', pluginsTunnelId: 'plugins-original' }, ui: { theme: 'dark' } }, status: { surfaces: [{ id: 'plugins', state: 'live', tools: ['get_scene_info'], connectorName: 'Chat On Steroids Plugins', description: 'External tools', lastRequestAt: 1 }] } } as unknown as AppState;
+  const next = { hasApiKey: true, config: { tunnel: { kind: 'openai', tunnelId: 'core-original', pluginsTunnelId: 'plugins-original' }, ui: { theme: 'dark' } }, status: { surfaces: [{ id: 'plugins', state: 'live', tools: ['get_scene_info'], connectorName: 'GemForge Plugins', description: 'External tools', lastRequestAt: 1 }] } } as unknown as AppState;
   initPlugins(); applyPluginsState(next); await tick();
   document.getElementById('pluginsSetupLink')!.click();
   expect(document.getElementById('pluginDialogTitle')!.textContent).toBe('Plugin setup');
@@ -213,7 +213,7 @@ it('keeps plugin connection setup local, preserves a draft and saves through the
 
 // #1872: a saved Plugins tunnel ID that OpenAI doesn't know kept a failing Plugins connection with no way to remove it.
 it('turns off a saved Plugins connection by clearing only its tunnel ID, and offers it only while one is saved', async () => {
-  const next = { hasApiKey: true, config: { tunnel: { kind: 'openai', tunnelId: 'core-original', desktopTunnelId: 'desktop-original', pluginsTunnelId: 'plugins-original' }, ui: { theme: 'dark' } }, status: { surfaces: [{ id: 'plugins', state: 'error', detail: 'OpenAI refused the tunnel (HTTP 404)', tools: [], connectorName: 'Chat On Steroids Plugins', description: 'External tools' }] } } as unknown as AppState;
+  const next = { hasApiKey: true, config: { tunnel: { kind: 'openai', tunnelId: 'core-original', desktopTunnelId: 'desktop-original', pluginsTunnelId: 'plugins-original' }, ui: { theme: 'dark' } }, status: { surfaces: [{ id: 'plugins', state: 'error', detail: 'OpenAI refused the tunnel (HTTP 404)', tools: [], connectorName: 'GemForge Plugins', description: 'External tools' }] } } as unknown as AppState;
   initPlugins(); applyPluginsState(next); await tick();
   document.getElementById('pluginsSetupLink')!.click();
   const off = () => [...document.querySelectorAll<HTMLButtonElement>('#pluginDialog button')].find(node => node.textContent === 'Turn off Plugins connection');
@@ -380,7 +380,7 @@ it('keeps a custom remote server without OAuth on its static credential', async 
 it('names this computer\'s own Plugins connector everywhere the page tells the user to act on it', async () => {
   // One ChatGPT account on several computers: this computer's connector carries its suffix,
   // and an instruction naming the plain one would send the user to the other computer's plugin.
-  const named = 'Chat On Steroids Plugins (Windows)';
+  const named = 'GemForge Plugins (Windows)';
   const withName = (lastRequestAt: number | null) => ({ config: { tunnel: { kind: 'openai', pluginsTunnelId: '' } },
     status: { surfaces: [{ id: 'plugins', state: 'off', connectorName: named, lastRequestAt, tools: [] }] } }) as unknown as AppState;
   initPlugins(); await tick();
@@ -397,7 +397,7 @@ it('names this computer\'s own Plugins connector everywhere the page tells the u
   expect(document.querySelector('.plugin-refresh-guide')!.textContent).toContain(named);
   setLanguage('en');
   applyPluginsState({ config: { tunnel: { kind: 'openai', pluginsTunnelId: '' } }, status: { surfaces: [] } } as unknown as AppState);
-  expect(document.querySelector('.plugin-refresh-guide strong')!.textContent).toBe('Chat On Steroids Plugins');
+  expect(document.querySelector('.plugin-refresh-guide strong')!.textContent).toBe('GemForge Plugins');
 });
 
 it('asks before uninstalling like removing a skill: Cancel first and focused, the destructive step last', async () => {

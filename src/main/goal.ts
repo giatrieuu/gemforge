@@ -101,8 +101,7 @@ const OPENROUTER_BASE = 'https://openrouter.ai/api/v1';
  * uses to attribute traffic. Neither header carries anything about the user or the chat.
  */
 const ATTRIBUTION_HEADERS: Record<string, string> = {
-  'HTTP-Referer': 'https://github.com/chat-on-steroids',
-  'X-Title': 'Chat On Steroids'
+  'X-Title': 'GemForge'
 };
 
 /** Which LLM endpoint the Goal/Loop second model runs on, resolved per call from config. */

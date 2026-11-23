@@ -21,7 +21,7 @@ afterEach(async () => {
   });
 });
 
-it.skipIf(process.platform !== 'win32')('preserves a Windows MAIN shared extension during path lookup and auto-update', async () => {
+it.skipIf(process.platform !== 'win32')('shares one GemForge extension across GPT and Gemini profiles with safe updates', async () => {
   vi.stubEnv('COS_GEMINI_STAGING', '0');
   base = await makeTempDir('clf-extension-isolation-');
   const resources = path.join(base, 'resources');
@@ -39,20 +39,15 @@ it.skipIf(process.platform !== 'win32')('preserves a Windows MAIN shared extensi
   const { extensionDir, extensionUpdateOffer, prepareExtensionUpdate, shippedExtensionBuild,
     materializedExtensionBuild, splitGeminiExtensionBuild, preservesSharedExtension } =
     await import('../src/main/extension-path.js');
-  expect(preservesSharedExtension()).toBe(true);
+  expect(preservesSharedExtension()).toBe(false);
   expect(shippedExtensionBuild()).toBe('bbbbbbbbbbbb');
   expect(materializedExtensionBuild()).toBe('aaaaaaaaaaaa');
-  // A newly packaged companion is *not* the current ordinary Chrome companion.
-  // Until separately and safely updated, it is classified as a split Gemini build.
-  expect(splitGeminiExtensionBuild()).toBe('bbbbbbbbbbbb');
+  expect(splitGeminiExtensionBuild()).toBeNull();
   const offer = extensionUpdateOffer('aaaaaaaaaaaa');
   const prepared = prepareExtensionUpdate('aaaaaaaaaaaa');
   const selected = extensionDir();
   expect({ offer, prepared, selected, mirror: await fs.readFile(path.join(stable, 'background.js'), 'utf8') })
-    .toEqual({ offer: null, prepared: null, selected: bundled, mirror: 'aaaaaaaaaaaa' });
-  // Updating the simulated ordinary copy only after its own safe publication
-  // reconciles the stamps; packaged path lookup must not have done the update.
-  await fs.writeFile(path.join(stable, 'build-stamp.txt'), 'bbbbbbbbbbbb\n');
+    .toEqual({ offer: { build: 'bbbbbbbbbbbb' }, prepared: { build: 'bbbbbbbbbbbb', ready: true }, selected: stable, mirror: 'bbbbbbbbbbbb' });
   expect(splitGeminiExtensionBuild()).toBeNull();
 });
 
@@ -213,7 +208,7 @@ it('restores an interrupted in-place update even when the mixed published tree s
   await fs.mkdir(stage, { recursive: true });
   await fs.writeFile(path.join(stage, 'manifest.json'), JSON.stringify({ version: '2.0.3' }));
   await fs.writeFile(path.join(stage, 'background.js'), 'next package');
-  await fs.writeFile(path.join(stage, '.chat-on-steroids-source'), 'complete-stage');
+  await fs.writeFile(path.join(stage, '.gemforge-source'), 'complete-stage');
 
   Object.defineProperty(process, 'resourcesPath', {
     configurable: true,

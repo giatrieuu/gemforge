@@ -134,21 +134,20 @@
    * the conversation that made it. The name is not user input: ChatGPT takes `app_name`
    * from the `resource_name` this app serves in its own protected-resource metadata
    * (`server.ts`), so these are this app naming itself rather than labels somebody typed.
-   * The pre-1.7.1 name stays so an older chat's evidence still reads.
+   * GemForge has its own connector identity; the original CoS legacy app is not ours.
    *
-   * Exact names, never a prefix: `Chat On Steroids Backup` would be somebody else's
+   * Exact names, never a prefix: `GemForge Backup` would be somebody else's
    * connector, and a prefix test would have this app vouch for its traffic.
    *
    * A computer that shares its ChatGPT account with another names its connectors with a suffix
-   * ("Chat On Steroids Core (Windows)"). The content script passes this install's names with
+   * ("GemForge Core (Windows)"). The content script passes this install's names with
    * every ask, and only those are ours: the other computer's calls run there, not here. Measured
    * 2026-10-04: the call path, `invocation.server` and `app_name` all carry the name as typed.
    */
-  const PLAIN_APPS = ['Chat On Steroids Core', 'Chat On Steroids Desktop', 'Chat On Steroids Plugins'];
-  const LEGACY_APPS = ['TobisComputer'];
-  const SUFFIXED_APP = /^Chat On Steroids (Core|Desktop|Plugins) \([\p{L}\p{N} ._-]{1,32}\)$/u;
-  let OUR_APPS = [...PLAIN_APPS, ...LEGACY_APPS];
-  /** Takes the names an ask carries: three "Chat On Steroids …" names, in core/desktop/plugins order. */
+  const PLAIN_APPS = ['GemForge Core', 'GemForge Desktop', 'GemForge Plugins'];
+  const SUFFIXED_APP = /^GemForge (Core|Desktop|Plugins) \([\p{L}\p{N} ._-]{1,32}\)$/u;
+  let OUR_APPS = [...PLAIN_APPS];
+  /** Takes the names an ask carries: three "GemForge …" names, in core/desktop/plugins order. */
   function adoptAppNames(names) {
     if (!Array.isArray(names) || names.length !== 3) return;
     const words = ['Core', 'Desktop', 'Plugins'];
@@ -156,7 +155,7 @@
       const name = names[at];
       if (typeof name !== 'string' || (name !== PLAIN_APPS[at] && SUFFIXED_APP.exec(name)?.[1] !== words[at])) return;
     }
-    OUR_APPS = [...names, ...LEGACY_APPS];
+    OUR_APPS = [...names];
   }
   /** The Plugins connector of any computer: it only sets that connector's larger action limits. */
   function pluginsConnectorName(name) {
@@ -211,7 +210,6 @@
    */
   function ownByName(name, appId, linkId) {
     if (typeof name !== 'string') return false;
-    for (let at = 0; at < LEGACY_APPS.length; at++) if (LEGACY_APPS[at] === name) return true;
     const surface = surfaceOfName(name);
     if (!surface) return false;
     const known = OUR_APP_IDS.filter(app => app.surface === surface);
@@ -362,7 +360,7 @@
    *
    * Row identity must never come from this list because it contains many requests. For
    * attribution cardinality, though, that is exactly the useful property: it lets us count
-   * how many requests in the turn actually target TobisComputer instead of treating
+   * how many requests in the turn actually target GemForge instead of treating
    * ChatGPT's folded-row count as if api_tool metadata calls were local MCP calls.
    */
   function turnMessagesOf(fiber) {
@@ -1414,7 +1412,7 @@
     return out;
   }
 
-  /** "/Chat On Steroids Core/link_…/read" -> "read", or null if that is not a name. */
+  /** "/GemForge Core/link_…/read" -> "read", or null if that is not a name. */
   function toolName(value) {
     if (typeof value !== 'string' || value.length === 0) return null;
     const tail = value.slice(value.lastIndexOf('/') + 1);

@@ -84,7 +84,7 @@ import { BROWSER_BRIDGE_AUTO_PORTS } from '../shared/browser-bridge.js';
 import { bridgePortSelection } from './bridge-ports.js';
 import { isNewer, type Config } from '../shared/types.js';
 import type { PluginSurface } from '../shared/plugin-refresh.js';
-import { getSecret, secureStorageStatus, setSecret, setSecrets } from './secrets.js';
+import { getSecret, readSecretsFor, secureStorageStatus, setSecret, setSecrets } from './secrets.js';
 import {
   acceptGoalReplyNow,
   astraFinishOnly,
@@ -377,7 +377,11 @@ const MCP_BRIDGE_MAX_RESPONSE_BYTES = 1024 * 1024;
  * that could disagree with the token after a crash.
  */
 const BROWSER_DISCONNECTED = '!browser-disconnected';
-const GEMINI_OWNER_SECRET_KEYS = ['geminiOwner:pro', 'geminiOwner:ultra'] as const;
+async function geminiOwnerSecretKeys(): Promise<Array<`geminiOwner:${string}`>> {
+  // Never print or return the secret values; include every named slot in global Disconnect.
+  const records = await readSecretsFor(key => key.startsWith('geminiOwner:'));
+  return Object.keys(records) as Array<`geminiOwner:${string}`>;
+}
 let browserCredentialEpoch = 0;
 let browserCredentialQueue: Promise<void> = Promise.resolve();
 function withBrowserCredentials<T>(operation: () => Promise<T>): Promise<T> {
@@ -2308,10 +2312,26 @@ export async function setGeminiWorkersPaused(paused: boolean): Promise<boolean> 
   return next.ui.geminiWorkersPaused === true;
 }
 
-export async function revokeGeminiEnrollment(tier: GeminiAccountTier): Promise<void> {
+export async function selectGeminiEnrollment(slotId: string): Promise<void> {
   await withBrowserCredentials(async () => {
-    await setSecrets({}, [`geminiOwner:${tier}`]);
-    mainGeminiBrowserOwner.revoke(tier);
+    // Persist first: a failed keychain write must not change which browser is authorized.
+    const snapshot = mainGeminiBrowserOwner.activeSlotsSnapshot(slotId);
+    await setSecret('geminiOwner:active', snapshot);
+    if (!mainGeminiBrowserOwner.selectSlot(slotId)) throw new Error('Gemini slot became unavailable');
+    mainGeminiVerifiedPolls.clear();
+    mainGeminiHandoutDiagnostics.clear();
+    wakeBrowserWork();
+    changed();
+  });
+}
+
+export async function revokeGeminiEnrollment(slotId: string): Promise<void> {
+  await withBrowserCredentials(async () => {
+    const tier = mainGeminiBrowserOwner.slotTier(slotId);
+    if (!tier) throw new Error('Unknown Gemini account slot');
+    await setSecrets({ 'geminiOwner:active': mainGeminiBrowserOwner.activeSlotsWithout(slotId) },
+      [`geminiOwner:${slotId}`]);
+    mainGeminiBrowserOwner.revoke(slotId);
     for (const key of [...mainGeminiVerifiedPolls.keys()]) {
       if (key.startsWith(`${tier}:`)) mainGeminiVerifiedPolls.delete(key);
     }
@@ -2328,7 +2348,7 @@ export async function unpair(): Promise<void> {
   ++browserCredentialEpoch;
   cosSignInTransfer.cancel();
   await withBrowserCredentials(async () => {
-    await setSecrets({ bridgeToken: BROWSER_DISCONNECTED }, GEMINI_OWNER_SECRET_KEYS);
+    await setSecrets({ bridgeToken: BROWSER_DISCONNECTED }, await geminiOwnerSecretKeys());
     mainGeminiBrowserOwner.revoke();
     mainGeminiVerifiedPolls.clear();
     lastSeenAt = null;
@@ -3936,7 +3956,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       res,
       200,
       {
-        app: 'chat-on-steroids',
+        app: 'gemforge',
         version: APP_VERSION,
         bridge: BRIDGE_PROTOCOL,
         // Unknown, not incompatible, for a caller that states no protocol (curl in a bug report).
@@ -4010,7 +4030,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (stored === BROWSER_DISCONNECTED) {
         // Upgrades may encounter a Disconnect written by an older build that
         // still retained its Gemini approval. Clear it in the same commit.
-        await setSecrets({ bridgeToken: token }, GEMINI_OWNER_SECRET_KEYS);
+        await setSecrets({ bridgeToken: token }, await geminiOwnerSecretKeys());
         mainGeminiBrowserOwner.revoke();
         mainGeminiVerifiedPolls.clear();
       } else if (!reused) await setSecret('bridgeToken', token);
@@ -4080,10 +4100,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return json(res, 401, { error: 'unauthorised' }, origin);
       if (route === '/gemini/enroll/renew') {
         const next = mainGeminiBrowserOwner.beginProfileRenewal(identity);
-        return next ? json(res, 200, { tier: 'pro', challenge: next }, origin)
+        return next ? json(res, 200, { tier: mainGeminiBrowserOwner.tierForBrowser(identity), challenge: next }, origin)
           : json(res, 409, { error: 'gemini_enrollment_not_approved' }, origin);
       }
-      const previous = route === '/gemini/enroll/verify-profile' ? mainGeminiBrowserOwner.protectedSnapshot('pro') : null;
+      const slotId = route === '/gemini/enroll/claim'
+        ? mainGeminiBrowserOwner.pendingPairingSlotId() : mainGeminiBrowserOwner.challengeSlotId(challenge as string);
+      const previous = slotId ? mainGeminiBrowserOwner.protectedSnapshot(slotId) : null;
+      const previousActive = mainGeminiBrowserOwner.activeSlotsSnapshot();
       const granted = route === '/gemini/enroll/claim'
         ? mainGeminiBrowserOwner.claimNativePairing({ ...identity, code: code as string })
         : mainGeminiBrowserOwner.completeProfileChallenge(identity, challenge as string);
@@ -4091,18 +4114,23 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         ? 'gemini_enrollment_not_approved' : 'gemini_profile_challenge_unverified' }, origin);
       if ('challenge' in granted && granted.challenge) return json(res, 200, granted, origin);
       // Publish a new session proof only after its replacement digest is durable.
-      const snapshot = mainGeminiBrowserOwner.protectedSnapshot(granted.tier);
+      const snapshot = mainGeminiBrowserOwner.protectedSnapshot(granted.slotId);
       try {
         if (!snapshot) throw new Error('no valid enrollment');
-        await setSecret(`geminiOwner:${granted.tier}`, snapshot);
+        // The owner and selected account are one encrypted transaction. Proof leaves this
+        // boundary only after both the identity and the selection survive a restart.
+        await setSecrets({ [`geminiOwner:${granted.slotId}`]: snapshot,
+          'geminiOwner:active': mainGeminiBrowserOwner.activeSlotsSnapshot(granted.slotId) });
+        mainGeminiBrowserOwner.selectSlot(granted.slotId);
       } catch {
-        mainGeminiBrowserOwner.revoke(granted.tier);
-        if (previous) mainGeminiBrowserOwner.restoreProtectedSnapshot('pro', previous);
+        mainGeminiBrowserOwner.revoke(granted.slotId);
+        if (previous) mainGeminiBrowserOwner.restoreProtectedSnapshot(granted.slotId, previous);
+        mainGeminiBrowserOwner.restoreActiveSlots(previousActive);
         return json(res, 503, { error: 'gemini_enrollment_not_persisted' }, origin);
       }
       if (epoch !== browserCredentialEpoch) return json(res, 401, { error: 'unauthorised' }, origin);
       mainGeminiVerifiedPolls.delete(`${granted.tier}:${browserId}`);
-      return json(res, 200, { tier: granted.tier, proof: granted.proof }, origin);
+      return json(res, 200, { tier: granted.tier, slotId: granted.slotId, proof: granted.proof }, origin);
     });
   }
 
@@ -6909,7 +6937,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       } else if (workingDirectory) {
         // Revivals carry the prime's latest user-authored message, without repeating Core or
         // source AGENTS. Reassert the same checkout after a restart or worker reuse.
-        described.text += `\n\n(Chat On Steroids worker working directory: ${workingDirectory}. Keep worker task changes in this allocated Git worktree; the source project only supplies instructions.)`;
+        described.text += `\n\n(GemForge worker working directory: ${workingDirectory}. Keep worker task changes in this allocated Git worktree; the source project only supplies instructions.)`;
       }
     }
     if (!commands.includes(command) || command.owner !== client) return json(res, 409, { error: 'command_taken' }, origin);
@@ -14293,7 +14321,7 @@ function bootstrapText(spec: CommandSpec, summary: string): string {
     // think before it starts.
     return (
       `${spec.task}\n\n` +
-      `(Chat On Steroids: you are ${spec.agent}, a worker. Report to prime through the agents tool${ownCoreHint()} — ` +
+      `(GemForge: you are ${spec.agent}, a worker. Report to prime through the agents tool${ownCoreHint()} — ` +
       'action=message to="prime" as you go, action=finish once at the end. Workers cannot reach each other. ' +
       'The prime assigns your task; its later messages may update the task and assigned files, including a read-only audit becoming an edit task. ' +
       'Follow that latest assignment within the user’s permissions and standing constraints. ' +

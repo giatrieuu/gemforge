@@ -53,6 +53,13 @@ import type {
 
 type Reply<T> = { ok: true; data: T } | { ok: false; error: string };
 
+export interface GeminiEnrollmentStatus {
+  pro: boolean; ultra: boolean; paused: boolean;
+  slots: Array<{ id: string; label: string; tier: 'pro' | 'ultra'; profile: string; active: boolean; valid: boolean }>;
+  activeSlots: { pro: string | null; ultra: string | null };
+  selectedSlot: string | null;
+}
+
 const call = <T>(channel: string, payload?: unknown): Promise<Reply<T>> =>
   ipcRenderer.invoke(channel, payload) as Promise<Reply<T>>;
 
@@ -329,13 +336,14 @@ const api = {
   openChatGpt: () => call<boolean>('chatgpt:open'),
   signOutChatGpt: () => call<boolean>('chatgpt:signOut'),
   openSetupBrowser: (browser: 'chrome' | 'edge' | 'brave' | 'firefox', page: 'extensions' | 'chatgpt') => call<boolean>('browser:setupOpen', { browser, page }),
-  startGeminiEnrollment: (tier: 'pro' | 'ultra') =>
-    call<{ state: 'cancelled' | 'awaiting-extension'; tier?: 'pro' | 'ultra' }>('gemini:enrollmentStart', { tier }),
-  geminiEnrollmentStatus: () => call<{ pro: boolean; ultra: boolean; paused: boolean }>('gemini:enrollmentStatus'),
+  startGeminiEnrollment: (tier: 'pro' | 'ultra', name?: string) =>
+    call<{ state: 'cancelled' | 'awaiting-extension'; tier?: 'pro' | 'ultra'; slotId?: string }>('gemini:enrollmentStart', { tier, ...(name ? { name } : {}) }),
+  geminiEnrollmentStatus: () => call<GeminiEnrollmentStatus>('gemini:enrollmentStatus'),
+  selectGeminiEnrollment: (slotId: string) => call<GeminiEnrollmentStatus>('gemini:enrollmentSelect', { slotId }),
   setGeminiWorkersPaused: (paused: boolean) =>
-    call<{ pro: boolean; ultra: boolean; paused: boolean }>('gemini:workersSetPaused', { paused }),
-  revokeGeminiEnrollment: (tier: 'pro' | 'ultra') =>
-    call<{ state: 'cancelled' | 'revoked'; pro: boolean; ultra: boolean; paused: boolean }>('gemini:enrollmentRevoke', { tier }),
+    call<GeminiEnrollmentStatus>('gemini:workersSetPaused', { paused }),
+  revokeGeminiEnrollment: (slotId: string) =>
+    call<GeminiEnrollmentStatus & { state: 'cancelled' | 'revoked' }>('gemini:enrollmentRevoke', { slotId }),
   // Applies the update this app has already downloaded and verified: the app quits, the
   // installer runs, and the app comes back as the new version. It takes no argument because
   // there is nothing here to choose - the main process knows what is staged.

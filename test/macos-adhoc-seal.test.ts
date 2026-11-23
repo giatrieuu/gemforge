@@ -23,7 +23,7 @@ function successfulSpawn(command: string, args: string[]) {
     }
   }
   return { status: 0, stdout: '',
-    stderr: args.includes('--display') ? 'Identifier=com.chatonsteroids.app\nSignature=adhoc\nTeamIdentifier=not set\n' : '' };
+    stderr: args.includes('--display') ? 'Identifier=com.gemforge.app\nSignature=adhoc\nTeamIdentifier=not set\n' : '' };
 }
 
 beforeEach(() => {

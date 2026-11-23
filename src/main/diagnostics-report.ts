@@ -197,7 +197,7 @@ export function renderDiagnosticsReport(sources: DiagnosticsReportSources): stri
         : value;
   const ended = sources.sessions.filter(session => session.endedAt !== null).length;
   const header = [
-    '# Chat On Steroids diagnostics report',
+    '# GemForge diagnostics report',
     '',
     `Created ${new Date(sources.now).toISOString()}.`,
     'This file is meant for a bug report. It contains versions, settings (on/off values, numbers and option names),',
@@ -284,7 +284,7 @@ export async function saveDiagnosticsReport(text: string, owner: BrowserWindow |
   const options = {
     // In the interface language, like the tray (2.1.39: English title in a German app).
     ...dialogLabel('Diagnostics report'),
-    defaultPath: path.join(app.getPath('downloads'), `chat-on-steroids-diagnostics-${stamp}.txt`),
+    defaultPath: path.join(app.getPath('downloads'), `gemforge-diagnostics-${stamp}.txt`),
     filters: [{ name: mainText('Text files'), extensions: ['txt'] }]
   };
   const result = owner ? await dialog.showSaveDialog(owner, options) : await dialog.showSaveDialog(options);

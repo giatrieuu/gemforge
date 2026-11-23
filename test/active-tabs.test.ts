@@ -26,7 +26,7 @@ function setup(stored: unknown[] = []) {
       sendCommand: vi.fn(async () => ({}))
     }
   };
-  const make = () => vm.runInNewContext(`${source}; createActiveTabs(chrome)`, { chrome, setTimeout, clearTimeout });
+  const make = () => vm.runInNewContext(`${source}; createActiveTabs(chrome)`, { chrome, URL, setTimeout, clearTimeout });
   return { chrome, data, tabs, attached, make, control: make() };
 }
 

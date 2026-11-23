@@ -13,7 +13,7 @@ import type { MacOSPermissionState } from '../../shared/types.js';
  */
 
 /** electron-builder's `appId`, the bundle macOS files the grants under. */
-export const MACOS_BUNDLE_ID = 'com.chatonsteroids.app';
+export const MACOS_BUNDLE_ID = 'com.gemforge.app';
 
 export type MacOSPermission = 'screen' | 'accessibility';
 export interface MacOSGrantsSeen { screen: boolean; accessibility: boolean }

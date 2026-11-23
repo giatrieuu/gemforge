@@ -6,23 +6,23 @@ import { strFromU8, unzipSync } from 'fflate';
 
 /** The files release.yml publishes, in its SHA256SUMS.txt order. */
 export const RELEASE_FILES = [
-  'Chat-On-Steroids-Setup-x64.exe',
-  'Chat-On-Steroids-Setup-arm64.exe',
-  'Chat-On-Steroids-macOS-x64.dmg',
-  'Chat-On-Steroids-macOS-x64.zip',
-  'Chat-On-Steroids-macOS-arm64.dmg',
-  'Chat-On-Steroids-macOS-arm64.zip',
-  'Chat-On-Steroids-Linux-x64.AppImage',
-  'Chat-On-Steroids-Linux-x64.deb',
-  'Chat-On-Steroids-Linux-arm64.AppImage',
-  'Chat-On-Steroids-Linux-arm64.deb',
-  'Chat-On-Steroids-Extension.zip',
-  'Chat-On-Steroids-Native-Sources.tar.gz',
-  'Chat-On-Steroids-Firefox.xpi',
+  'GemForge-Setup-x64.exe',
+  'GemForge-Setup-arm64.exe',
+  'GemForge-macOS-x64.dmg',
+  'GemForge-macOS-x64.zip',
+  'GemForge-macOS-arm64.dmg',
+  'GemForge-macOS-arm64.zip',
+  'GemForge-Linux-x64.AppImage',
+  'GemForge-Linux-x64.deb',
+  'GemForge-Linux-arm64.AppImage',
+  'GemForge-Linux-arm64.deb',
+  'GemForge-Extension.zip',
+  'GemForge-Native-Sources.tar.gz',
+  'GemForge-Firefox.xpi',
   'firefox-updates.json'
 ];
-const EXTENSION = 'Chat-On-Steroids-Extension.zip';
-const FIREFOX = 'Chat-On-Steroids-Firefox.xpi';
+const EXTENSION = 'GemForge-Extension.zip';
+const FIREFOX = 'GemForge-Firefox.xpi';
 const FIREFOX_UPDATES = 'firefox-updates.json';
 
 function sha256(file) {

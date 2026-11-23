@@ -1,97 +1,26 @@
-/**
- * Main-CoS Gemini browser ownership, separate from ordinary shared browser
- * pairing. This authority is deliberately EMPTY on startup: production may not
- * infer enrollment from an installed extension, bridge port or browserId.
- *
- * Native approval selects the profile. The Profile 7 companion also proves
- * a fresh write in its own local Chrome store before it gets a session proof.
- */
+/** Native-approved, profile-bound Gemini accounts. A shared bridge token never enrolls a profile. */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import path from 'node:path';
 import { geminiWorkerModel, requiredGeminiAccount, type GeminiAccountTier } from '../shared/gemini-account-routing.js';
 import { sawGeminiProfileChallenge } from './gemini-profile-challenge.js';
+import { verifiedGeminiProfile, type VerifiedGeminiProfile } from './gemini-chrome-profiles.js';
 
-const PROFILE_IDENTITIES: Readonly<Record<GeminiAccountTier, { directory: string; marker: string; owner: string }>> = {
-  pro: { directory: 'gemini-staging-chrome-profile', marker: '.cos-staging-profile.json', owner: 'cos-gemini-smoke-v1' },
-  ultra: { directory: 'gemini-ultra-chrome-profile', marker: '.cos-gemini-ultra-profile.json', owner: 'cos-gemini-ultra-v1' }
-};
 const EXTENSION_ORIGIN = /^chrome-extension:\/\/[a-p]{32}$/;
 const BROWSER_ID = /^[a-z0-9]{16,64}$/;
 const PROOF = /^[a-f0-9]{64}$/;
 const PAIRING_WINDOW_MS = 2 * 60 * 1000;
 const PROFILE_CHALLENGE_MS = 30_000;
-
-interface VerifiedProfile {
-  path: string;
-  markerDigest: Buffer;
-  chromeProfile7?: true;
-}
-
-function verifiedDedicatedProfile(candidate: string, tier: GeminiAccountTier): VerifiedProfile | null {
-  // An explicitly approved existing Chrome Profile 7 is an additional Pro
-  // enrollment option on this Windows MAIN. It is NOT an extension-declared
-  // ownership claim: native selection + native confirmation + a one-time code
-  // claimed by the chosen browser are still mandatory. In particular Profile 2
-  // and Profile 3 remain forbidden. Do not write markers or Google credentials
-  // into Chrome's user-data directory to impersonate the old staging profile.
-  if (tier === 'pro') {
-    const existing = verifiedApprovedChromeProfile7(candidate);
-    if (existing) return existing;
-  }
-  try {
-    const identity = PROFILE_IDENTITIES[tier];
-    if (!path.isAbsolute(candidate)) return null;
-    const resolved = path.resolve(candidate);
-    if (path.basename(resolved).toLowerCase() !== identity.directory ||
-        lstatSync(resolved).isSymbolicLink() || !statSync(resolved).isDirectory() ||
-        realpathSync(resolved) !== resolved) return null;
-    const markerPath = path.join(resolved, identity.marker);
-    if (lstatSync(markerPath).isSymbolicLink() || !statSync(markerPath).isFile()) return null;
-    const raw = readFileSync(markerPath);
-    if (raw.byteLength > 4096) return null;
-    const marker: unknown = JSON.parse(raw.toString('utf8'));
-    if (!marker || typeof marker !== 'object' || Array.isArray(marker)) return null;
-    const metadata = marker as Record<string, unknown>;
-    if (metadata.owner !== identity.owner || typeof metadata.profile !== 'string' ||
-        path.resolve(metadata.profile) !== resolved) return null;
-    return { path: resolved, markerDigest: createHash('sha256').update(raw).digest() };
-  } catch { return null; }
-}
-
-/** Read-only identity check for the user's native-approved existing Gemini Pro Chrome Profile 7. */
-function verifiedApprovedChromeProfile7(candidate: string): VerifiedProfile | null {
-  try {
-    if (process.platform !== 'win32' || !process.env.LOCALAPPDATA ||
-        !path.isAbsolute(candidate) || !path.isAbsolute(process.env.LOCALAPPDATA)) return null;
-    const userData = path.resolve(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'User Data');
-    const expected = path.join(userData, 'Profile 7');
-    const resolved = path.resolve(candidate);
-    if (resolved.toLowerCase() !== expected.toLowerCase() ||
-        lstatSync(userData).isSymbolicLink() || lstatSync(resolved).isSymbolicLink() ||
-        !statSync(resolved).isDirectory() || realpathSync(resolved).toLowerCase() !== resolved.toLowerCase())
-      return null;
-    // Chrome's profile registry identifies the selected user profile. Read
-    // metadata only: no cookies, tokens, browser session state or Google data.
-    const localState = path.join(userData, 'Local State');
-    if (lstatSync(localState).isSymbolicLink() || statSync(localState).size > 8 * 1024 * 1024)
-      return null;
-    const state = JSON.parse(readFileSync(localState, 'utf8')) as {
-      profile?: { info_cache?: Record<string, { user_name?: unknown }> }
-    };
-    const email = state.profile?.info_cache?.['Profile 7']?.user_name;
-    if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) return null;
-    // Digest changes if this Chrome profile is signed into a different account;
-    // the original approval cannot silently migrate to a new account/profile.
-    const markerDigest = createHash('sha256')
-      .update(JSON.stringify(['native-approved-windows-gemini-pro-profile7-v1', resolved.toLowerCase(), email.trim().toLowerCase()]))
-      .digest();
-    return { path: resolved, markerDigest, chromeProfile7: true };
-  } catch { return null; }
+export const GEMINI_SLOT_PATTERN = /^(?:pro|ultra|slot-[a-z0-9]{12,32})$/;
+export type GeminiSlotId = string;
+export interface GeminiSlotInfo {
+  id: string; label: string; tier: GeminiAccountTier; profile: string;
+  active: boolean; valid: boolean;
 }
 
 interface Grant {
-  profile: VerifiedProfile;
+  profile: VerifiedGeminiProfile;
+  slotId: GeminiSlotId;
+  tier: GeminiAccountTier;
+  label: string;
   browserId: string;
   extensionOrigin: string;
   bridgePort: number;
@@ -115,28 +44,130 @@ function matchesBrowser(grant: Omit<Grant, 'secretDigest'>, evidence: BrowserIde
 }
 
 export class GeminiMainBrowserOwner {
-  private grants = new Map<GeminiAccountTier, Grant>();
+  private grants = new Map<GeminiSlotId, Grant>();
+  private activeSlots: Partial<Record<GeminiAccountTier, GeminiSlotId>> = {};
+  private displayedSlot: GeminiSlotId | null = null;
   private pending: {
     tier: GeminiAccountTier;
-    profile: VerifiedProfile;
+    slotId: GeminiSlotId;
+    label: string;
+    profile: VerifiedGeminiProfile;
     codeDigest: Buffer;
     expiresAt: number;
     attempts: number;
   } | null = null;
-  private profileChallenge: {
+  private profileChallenges = new Map<GeminiSlotId, {
     value: string;
     grant: Omit<Grant, 'secretDigest'>;
     previous: Grant | undefined;
     renewal: boolean;
     expiresAt: number;
-  } | null = null;
+  }>();
+
+  /** A tier resolves only to its explicitly selected account; never choose another slot silently. */
+  private activeGrant(tier: GeminiAccountTier): Grant | undefined {
+    const id = this.activeSlots[tier];
+    const grant = id ? this.grants.get(id) : undefined;
+    return grant?.tier === tier ? grant : undefined;
+  }
+
+  private grantForBrowser(evidence: BrowserIdentity): Grant | undefined {
+    return [...this.grants.values()].find(grant => matchesBrowser(grant, evidence));
+  }
+
+  private validSlot(id: string, now = Date.now()): boolean {
+    const grant = this.grants.get(id);
+    if (!grant || now < grant.createdAt || process.env.COS_GEMINI_STAGING === '1') return false;
+    const profile = verifiedGeminiProfile(grant.profile.path, grant.tier);
+    return Boolean(profile && timingSafeEqual(profile.markerDigest, grant.profile.markerDigest));
+  }
+
+  slotTier(id: GeminiSlotId): GeminiAccountTier | null { return this.grants.get(id)?.tier ?? null; }
+
+  tierForBrowser(evidence: BrowserIdentity): GeminiAccountTier | null {
+    return this.grantForBrowser(evidence)?.tier ?? null;
+  }
+
+  listSlots(now = Date.now()): GeminiSlotInfo[] {
+    return [...this.grants.values()].map(grant => ({
+      id: grant.slotId, label: grant.label, tier: grant.tier,
+      profile: grant.profile.path, active: this.activeSlots[grant.tier] === grant.slotId,
+      valid: this.validSlot(grant.slotId, now)
+    }));
+  }
+
+  selectedSlots(): { pro: string | null; ultra: string | null } {
+    return { pro: this.activeSlots.pro ?? null, ultra: this.activeSlots.ultra ?? null };
+  }
+
+  selectedSlot(): string | null { return this.displayedSlot; }
+
+  /** Persist this value in OS-encrypted storage before publishing the selected grant. */
+  activeSlotsSnapshot(nextSlot?: GeminiSlotId): string {
+    const active = { ...this.activeSlots };
+    if (nextSlot) {
+      const grant = this.grants.get(nextSlot);
+      if (!grant || !this.validSlot(nextSlot)) throw new Error('Gemini account slot is not verified');
+      active[grant.tier] = nextSlot;
+    }
+    return JSON.stringify({ version: 1, pro: active.pro ?? null, ultra: active.ultra ?? null,
+      selected: nextSlot ?? this.displayedSlot });
+  }
+
+  activeSlotsWithout(slotId: GeminiSlotId): string {
+    const active = { ...this.activeSlots };
+    for (const tier of ['pro', 'ultra'] as const)
+      if (active[tier] === slotId) delete active[tier];
+    return JSON.stringify({ version: 1, pro: active.pro ?? null, ultra: active.ultra ?? null,
+      selected: this.displayedSlot === slotId ? null : this.displayedSlot });
+  }
+
+  pendingPairingSlotId(): GeminiSlotId | null { return this.pending?.slotId ?? null; }
+
+  challengeSlotId(value: string): GeminiSlotId | null {
+    return [...this.profileChallenges.values()].find(request => request.value === value)?.grant.slotId ?? null;
+  }
+
+  restoreActiveSlots(raw: string | null): boolean {
+    if (!raw) {
+      // Legacy permanent enrollments had one grant per tier and no selection key.
+      for (const tier of ['pro', 'ultra'] as const) if (this.grants.has(tier)) this.activeSlots[tier] = tier;
+      this.displayedSlot = this.activeSlots.pro ?? this.activeSlots.ultra ?? null;
+      return true;
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+      const row = parsed as Record<string, unknown>;
+      if (row.version !== 1) return false;
+      const next: Partial<Record<GeminiAccountTier, GeminiSlotId>> = {};
+      for (const tier of ['pro', 'ultra'] as const) {
+        const id = row[tier];
+        if (id === null) continue;
+        if (typeof id !== 'string' || this.grants.get(id)?.tier !== tier) return false;
+        next[tier] = id;
+      }
+      const selected = row.selected;
+      if (selected !== undefined && selected !== null &&
+          (typeof selected !== 'string' || !Object.values(next).includes(selected))) return false;
+      this.activeSlots = next;
+      this.displayedSlot = typeof selected === 'string' ? selected : (next.pro ?? next.ultra ?? null);
+      return true;
+    } catch { return false; }
+  }
+
+  selectSlot(id: GeminiSlotId): boolean {
+    const grant = this.grants.get(id);
+    if (!grant || !this.validSlot(id)) return false;
+    this.activeSlots[grant.tier] = id;
+    this.displayedSlot = id;
+    return true;
+  }
 
   /** Broker-side serialization may be armed only for a still-valid permanent grant. */
   isEnrolled(now = Date.now(), tier: GeminiAccountTier = 'pro'): boolean {
-    const grant = this.grants.get(tier);
-    if (!grant || now < grant.createdAt || process.env.COS_GEMINI_STAGING === '1') return false;
-    const profile = verifiedDedicatedProfile(grant.profile.path, tier);
-    return Boolean(profile && timingSafeEqual(profile.markerDigest, grant.profile.markerDigest));
+    const grant = this.activeGrant(tier);
+    return Boolean(grant && this.validSlot(grant.slotId, now));
   }
 
   /** Never redirect Carbon to Pro or Neon/Hydrogen/legacy Argon to another Google login. */
@@ -149,16 +180,21 @@ export class GeminiMainBrowserOwner {
    * code is displayed to the person there, who must enter it in the *specific*
    * dedicated browser's extension popup. Shared pairing alone is insufficient.
    */
-  beginNativePairing(tier: GeminiAccountTier, profilePath: string, now = Date.now()):
-    { tier: GeminiAccountTier; code: string } | null {
-    if (process.env.COS_GEMINI_STAGING === '1' || (tier !== 'pro' && tier !== 'ultra')) return null;
-    const profile = verifiedDedicatedProfile(profilePath, tier);
-    if (!profile) return null;
+  beginNativePairing(tier: GeminiAccountTier, profilePath: string, now = Date.now(),
+    slotId: GeminiSlotId = tier, label = tier === 'pro' ? 'Pro' : 'Ultra'):
+    { tier: GeminiAccountTier; slotId: string; code: string } | null {
+    if (process.env.COS_GEMINI_STAGING === '1' || !GEMINI_SLOT_PATTERN.test(slotId) ||
+        (tier !== 'pro' && tier !== 'ultra') || (slotId === 'pro' && tier !== 'pro') ||
+        (slotId === 'ultra' && tier !== 'ultra') || !label.trim() || label.trim().length > 80) return null;
+    const profile = verifiedGeminiProfile(profilePath, tier);
+    if (this.grants.get(slotId)?.tier && this.grants.get(slotId)!.tier !== tier) return null;
+    if (!profile || [...this.grants.values()].some(grant =>
+      grant.slotId !== slotId && grant.profile.path.toLowerCase() === profile.path.toLowerCase())) return null;
     const code = randomBytes(8).toString('hex');
-    if (tier === 'pro') this.profileChallenge = null;
-    this.pending = { tier, profile, codeDigest: createHash('sha256').update(code).digest(),
+    this.profileChallenges.delete(slotId);
+    this.pending = { tier, slotId, label: label.trim(), profile, codeDigest: createHash('sha256').update(code).digest(),
       expiresAt: now + PAIRING_WINDOW_MS, attempts: 0 };
-    return { tier, code };
+    return { tier, slotId, code };
   }
 
   /**
@@ -172,7 +208,7 @@ export class GeminiMainBrowserOwner {
     extensionOrigin: string;
     host: string;
     bridgePort: number;
-  }, now = Date.now()): { tier: GeminiAccountTier; proof?: string; challenge?: string } | null {
+  }, now = Date.now()): { tier: GeminiAccountTier; slotId: string; proof?: string; challenge?: string } | null {
     const pending = this.pending;
     if (!pending || now > pending.expiresAt || pending.attempts >= 3) {
       this.pending = null;
@@ -186,68 +222,80 @@ export class GeminiMainBrowserOwner {
     }
     // Burn the one-time code before any I/O or profile verification.
     this.pending = null;
-    const profile = verifiedDedicatedProfile(pending.profile.path, pending.tier);
+    const profile = verifiedGeminiProfile(pending.profile.path, pending.tier);
     if (!profile || !timingSafeEqual(profile.markerDigest, pending.profile.markerDigest)) return null;
-    if (profile.chromeProfile7) {
+    if (profile.chromeProfile) {
       if (!EXTENSION_ORIGIN.test(input.extensionOrigin) || !BROWSER_ID.test(input.browserId) ||
           !Number.isInteger(input.bridgePort) || input.bridgePort < 1024 || input.bridgePort > 65535 ||
           process.env.COS_GEMINI_STAGING === '1') return null;
-      const grant = { profile, browserId: input.browserId, extensionOrigin: input.extensionOrigin,
-        bridgePort: input.bridgePort, createdAt: now };
-      return { tier: 'pro', challenge: this.newProfileChallenge(grant, false, now) };
+      const grant = { profile, slotId: pending.slotId, tier: pending.tier, label: pending.label,
+        browserId: input.browserId, extensionOrigin: input.extensionOrigin, bridgePort: input.bridgePort, createdAt: now };
+      if ([...this.grants.values()].some(other => other.slotId !== pending.slotId &&
+          (other.profile.path.toLowerCase() === profile.path.toLowerCase() ||
+            (other.browserId === input.browserId && other.extensionOrigin === input.extensionOrigin)))) return null;
+      return { tier: pending.tier, slotId: pending.slotId, challenge: this.newProfileChallenge(grant, false, now) };
     }
     const proof = this.enrollAfterNativeApproval({
       approved: true, profilePath: profile.path, tier: pending.tier,
       extensionOrigin: input.extensionOrigin, browserId: input.browserId,
-      bridgePort: input.bridgePort
+      bridgePort: input.bridgePort, slotId: pending.slotId, label: pending.label
     }, now);
-    return proof ? { tier: pending.tier, proof } : null;
+    return proof ? { tier: pending.tier, slotId: pending.slotId, proof } : null;
   }
 
   private newProfileChallenge(grant: Omit<Grant, 'secretDigest'>, renewal: boolean, now: number): string {
     const value = randomBytes(32).toString('hex');
-    this.profileChallenge = { value, grant, previous: this.grants.get('pro'), renewal,
-      expiresAt: now + PROFILE_CHALLENGE_MS };
+    this.profileChallenges.set(grant.slotId, { value, grant, previous: this.grants.get(grant.slotId), renewal,
+      expiresAt: now + PROFILE_CHALLENGE_MS });
     return value;
   }
 
   /** A discovery hint only. The challenge route still independently verifies the exact origin and profile. */
   mayOfferProfileRenewal(browserId: string | null, bridgePort: number | null, now = Date.now()): boolean {
-    const grant = this.grants.get('pro');
-    return !!grant?.profile.chromeProfile7 && grant.browserId === browserId && grant.bridgePort === bridgePort &&
-      now >= grant.createdAt && process.env.COS_GEMINI_STAGING !== '1' && this.isEnrolled(now, 'pro');
+    return [...this.grants.values()].some(grant => Boolean(grant.profile.chromeProfile &&
+      grant.browserId === browserId && grant.bridgePort === bridgePort && this.validSlot(grant.slotId, now)));
   }
 
   beginProfileRenewal(evidence: BrowserIdentity, now = Date.now()): string | null {
-    const grant = this.grants.get('pro');
-    if (!grant?.profile.chromeProfile7 || !matchesBrowser(grant, evidence) || !this.isEnrolled(now) ||
-        (this.pending?.tier === 'pro' && now <= this.pending.expiresAt) ||
-        (this.profileChallenge && !this.profileChallenge.renewal && now <= this.profileChallenge.expiresAt)) return null;
+    const grant = this.grantForBrowser(evidence);
+    if (!grant?.profile.chromeProfile || !this.validSlot(grant.slotId, now) ||
+        (this.pending?.slotId === grant.slotId && now <= this.pending.expiresAt) ||
+        (this.profileChallenges.get(grant.slotId) &&
+          !this.profileChallenges.get(grant.slotId)!.renewal &&
+          now <= this.profileChallenges.get(grant.slotId)!.expiresAt)) return null;
     // Every caller gets a distinct challenge. A copied browser ID cannot
     // obtain the original caller's challenge and then redeem its disk write.
     return this.newProfileChallenge(grant, true, now);
   }
 
   completeProfileChallenge(evidence: BrowserIdentity, value: string, now = Date.now()):
-    { tier: 'pro'; proof: string } | null {
-    const request = this.profileChallenge;
+    { tier: GeminiAccountTier; slotId: string; proof: string } | null {
+    const request = [...this.profileChallenges.values()].find(item => item.value === value);
     if (!request || !PROOF.test(value) || value !== request.value || now > request.expiresAt ||
-        this.grants.get('pro') !== request.previous || !matchesBrowser(request.grant, evidence) ||
+        this.grants.get(request.grant.slotId) !== request.previous || !matchesBrowser(request.grant, evidence) ||
         process.env.COS_GEMINI_STAGING === '1' ||
-        (request.renewal && !this.isEnrolled(now))) return null;
-    const profile = verifiedApprovedChromeProfile7(request.grant.profile.path);
+        (request.renewal && !this.validSlot(request.grant.slotId, now))) return null;
+    const profile = verifiedGeminiProfile(request.grant.profile.path, request.grant.tier);
     if (!profile || !timingSafeEqual(profile.markerDigest, request.grant.profile.markerDigest) ||
         !sawGeminiProfileChallenge(profile.path, request.grant.extensionOrigin, value)) return null;
-    this.profileChallenge = null;
+    if ([...this.grants.values()].some(other => other.slotId !== request.grant.slotId &&
+      (other.profile.path.toLowerCase() === profile.path.toLowerCase() ||
+        (other.browserId === request.grant.browserId && other.extensionOrigin === request.grant.extensionOrigin)))) return null;
+    this.profileChallenges.delete(request.grant.slotId);
     const proof = randomBytes(32).toString('hex');
-    this.grants.set('pro', { ...request.grant, profile,
+    this.grants.set(request.grant.slotId, { ...request.grant, profile,
       secretDigest: createHash('sha256').update(proof, 'utf8').digest() });
-    return { tier: 'pro', proof };
+    if (request.grant.slotId === request.grant.tier && !this.activeSlots[request.grant.tier])
+      this.activeSlots[request.grant.tier] = request.grant.tier;
+    if (request.grant.slotId === request.grant.tier && !this.displayedSlot)
+      this.displayedSlot = request.grant.slotId;
+    return { tier: request.grant.tier, slotId: request.grant.slotId, proof };
   }
 
   cancelPairing(): void {
     this.pending = null;
-    if (!this.profileChallenge?.renewal) this.profileChallenge = null;
+    for (const [slotId, request] of this.profileChallenges)
+      if (!request.renewal) this.profileChallenges.delete(slotId);
   }
 
   /**
@@ -263,33 +311,50 @@ export class GeminiMainBrowserOwner {
     browserId: string;
     bridgePort: number;
     tier?: GeminiAccountTier;
+    slotId?: GeminiSlotId;
+    label?: string;
   }, now = Date.now()): string | null {
     if (!input.approved || process.env.COS_GEMINI_STAGING === '1' ||
         !EXTENSION_ORIGIN.test(input.extensionOrigin) || !BROWSER_ID.test(input.browserId) ||
         !Number.isInteger(input.bridgePort) || input.bridgePort < 1024 || input.bridgePort > 65535) return null;
     const tier = input.tier ?? 'pro';
-    if (tier !== 'pro' && tier !== 'ultra') return null;
-    const profile = verifiedDedicatedProfile(input.profilePath, tier);
-    if (!profile) return null;
+    const slotId = input.slotId ?? tier;
+    const label = (input.label ?? (tier === 'pro' ? 'Pro' : 'Ultra')).trim();
+    if (!GEMINI_SLOT_PATTERN.test(slotId) || (slotId === 'pro' && tier !== 'pro') ||
+        (slotId === 'ultra' && tier !== 'ultra') || !label || label.length > 80) return null;
+    const profile = verifiedGeminiProfile(input.profilePath, tier);
+    if (this.grants.get(slotId)?.tier && this.grants.get(slotId)!.tier !== tier) return null;
+    if (!profile || [...this.grants.values()].some(grant => grant.slotId !== slotId &&
+      (grant.profile.path.toLowerCase() === profile.path.toLowerCase() ||
+        (grant.browserId === input.browserId && grant.extensionOrigin === input.extensionOrigin)))) return null;
     const proof = randomBytes(32).toString('hex');
-    this.grants.set(tier, {
-      profile,
+    this.grants.set(slotId, {
+      profile, slotId, tier, label,
       browserId: input.browserId,
       extensionOrigin: input.extensionOrigin,
       bridgePort: input.bridgePort,
       secretDigest: createHash('sha256').update(proof, 'utf8').digest(),
       createdAt: now
     });
+    // Preserve the legacy single-account behavior; a new named slot must be selected explicitly.
+    if (slotId === tier && !this.activeSlots[tier]) this.activeSlots[tier] = tier;
+    if (slotId === tier && !this.displayedSlot) this.displayedSlot = tier;
     return proof;
   }
 
   verify(evidence: MainGeminiBrowserEvidence, now = Date.now()): boolean {
-    return this.verifyForTier(evidence, 'pro', now) || this.verifyForTier(evidence, 'ultra', now);
+    return [...this.grants.values()].some(grant => this.verifySlot(evidence, grant.slotId, now));
   }
 
   authenticatedTier(evidence: MainGeminiBrowserEvidence, now = Date.now()): GeminiAccountTier | null {
     if (this.verifyForTier(evidence, 'pro', now)) return 'pro';
     return this.verifyForTier(evidence, 'ultra', now) ? 'ultra' : null;
+  }
+
+  /** Used only for rollback after OS-encrypted persistence refuses a newly enrolled grant. */
+  snapshotForBrowser(evidence: BrowserIdentity): string | null {
+    const grant = this.grantForBrowser(evidence);
+    return grant ? this.protectedSnapshot(grant.slotId) : null;
   }
 
   /**
@@ -298,11 +363,14 @@ export class GeminiMainBrowserOwner {
    * its matching proof for this browser session only. Profile 7 can replace
    * that proof after a fresh path challenge during the original approval.
    */
-  protectedSnapshot(tier: GeminiAccountTier): string | null {
-    const grant = this.grants.get(tier);
-    if (!grant || !this.isEnrolled(Date.now(), tier)) return null;
+  protectedSnapshot(slotId: GeminiSlotId): string | null {
+    const grant = this.grants.get(slotId);
+    if (!grant || !this.validSlot(slotId)) return null;
     return JSON.stringify({
-      version: 1, tier, profilePath: grant.profile.path,
+      version: slotId === grant.tier ? 1 : 2,
+      tier: grant.tier,
+      ...(slotId === grant.tier ? {} : { slotId, label: grant.label }),
+      profilePath: grant.profile.path,
       profileDigest: grant.profile.markerDigest.toString('hex'),
       browserId: grant.browserId, extensionOrigin: grant.extensionOrigin,
       bridgePort: grant.bridgePort, proofDigest: grant.secretDigest.toString('hex'),
@@ -310,13 +378,17 @@ export class GeminiMainBrowserOwner {
     });
   }
 
-  restoreProtectedSnapshot(tier: GeminiAccountTier, raw: string | null, now = Date.now()): boolean {
+  restoreProtectedSnapshot(slotId: GeminiSlotId, raw: string | null, now = Date.now()): boolean {
     if (!raw || process.env.COS_GEMINI_STAGING === '1') return false;
     try {
       const parsed: unknown = JSON.parse(raw);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
       const row = parsed as Record<string, unknown>;
-      if (row.version !== 1 || row.tier !== tier ||
+      const tier = row.tier;
+      if ((tier !== 'pro' && tier !== 'ultra') || !GEMINI_SLOT_PATTERN.test(slotId) ||
+          (slotId === 'pro' && tier !== 'pro') || (slotId === 'ultra' && tier !== 'ultra') ||
+          !(row.version === 1 && slotId === tier || row.version === 2 && row.slotId === slotId && slotId !== tier &&
+            typeof row.label === 'string' && row.label.trim().length > 0 && row.label.length <= 80) ||
           typeof row.profilePath !== 'string' || typeof row.profileDigest !== 'string' ||
           !PROOF.test(row.profileDigest) ||
           typeof row.browserId !== 'string' || !BROWSER_ID.test(row.browserId) ||
@@ -326,23 +398,34 @@ export class GeminiMainBrowserOwner {
           (row.bridgePort as number) > 65535 || !Number.isSafeInteger(row.createdAt) ||
           (row.createdAt as number) > now)
         return false;
-      const profile = verifiedDedicatedProfile(row.profilePath, tier);
+      const profile = verifiedGeminiProfile(row.profilePath, tier);
       if (!profile || !timingSafeEqual(profile.markerDigest, Buffer.from(row.profileDigest, 'hex')))
         return false;
-      this.grants.set(tier, {
-        profile, browserId: row.browserId, extensionOrigin: row.extensionOrigin,
+      if ([...this.grants.values()].some(grant => grant.slotId !== slotId &&
+        (grant.profile.path.toLowerCase() === profile.path.toLowerCase() ||
+          (grant.browserId === row.browserId && grant.extensionOrigin === row.extensionOrigin)))) return false;
+      this.grants.set(slotId, {
+        profile, slotId, tier, label: row.version === 1 ? tier : (row.label as string).trim(),
+        browserId: row.browserId, extensionOrigin: row.extensionOrigin,
         bridgePort: row.bridgePort as number,
         secretDigest: Buffer.from(row.proofDigest, 'hex'),
         createdAt: row.createdAt as number
       });
+      if (slotId === tier && !this.activeSlots[tier]) this.activeSlots[tier] = tier;
+      if (slotId === tier && !this.displayedSlot) this.displayedSlot = tier;
       return true;
     } catch { return false; }
   }
 
   verifyForTier(evidence: MainGeminiBrowserEvidence, tier: GeminiAccountTier, now = Date.now()): boolean {
-    const grant = this.grants.get(tier);
+    const grant = this.activeGrant(tier);
+    return grant ? this.verifySlot(evidence, grant.slotId, now) : false;
+  }
+
+  private verifySlot(evidence: MainGeminiBrowserEvidence, slotId: GeminiSlotId, now = Date.now()): boolean {
+    const grant = this.grants.get(slotId);
     if (!grant || !evidence || !matchesBrowser(grant, evidence) ||
-        typeof evidence.proof !== 'string' || !PROOF.test(evidence.proof) || !this.isEnrolled(now, tier)) return false;
+        typeof evidence.proof !== 'string' || !PROOF.test(evidence.proof) || !this.validSlot(slotId, now)) return false;
     return timingSafeEqual(createHash('sha256').update(evidence.proof, 'utf8').digest(), grant.secretDigest);
   }
 
@@ -351,11 +434,21 @@ export class GeminiMainBrowserOwner {
       this.verifyForTier(evidence, requiredGeminiAccount(model), now);
   }
 
-  revoke(tier?: GeminiAccountTier): void {
-    this.pending = null;
-    if (!tier || tier === 'pro') this.profileChallenge = null;
-    if (tier) this.grants.delete(tier);
-    else this.grants.clear();
+  revoke(slotId?: GeminiSlotId): void {
+    if (!slotId) {
+      this.pending = null;
+      this.profileChallenges.clear();
+      this.grants.clear();
+      this.activeSlots = {};
+      this.displayedSlot = null;
+      return;
+    }
+    if (this.pending?.slotId === slotId) this.pending = null;
+    this.profileChallenges.delete(slotId);
+    const tier = this.grants.get(slotId)?.tier;
+    this.grants.delete(slotId);
+    if (tier && this.activeSlots[tier] === slotId) delete this.activeSlots[tier];
+    if (this.displayedSlot === slotId) this.displayedSlot = null;
   }
 }
 

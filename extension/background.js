@@ -28,8 +28,8 @@ import './i18n.js';
 const activeTabs = globalThis.chrome?.debugger ? createActiveTabs(chrome) : null;
 
 // The app's Auto order (src/shared/browser-bridge.ts): the primary range, then two fallback ranges
-// for when Windows reserves 8765-8769 (#1314). Refused local ports fail at once, so scanning is cheap.
-const PORTS = [8765, 8766, 8767, 8768, 8769, 18765, 18766, 18767, 18768, 18769, 38765, 38766, 38767, 38768, 38769];
+// for when Windows reserves 28765-28769 (#1314). Refused local ports fail at once, so scanning is cheap.
+const PORTS = [28765, 28766, 28767, 28768, 28769, 29765, 29766, 29767, 29768, 29769, 39765, 39766, 39767, 39768, 39769];
 const HELLO_TIMEOUT_MS = 1200;
 const REQUEST_TIMEOUT_MS = 10_000;
 /**
@@ -280,7 +280,7 @@ const COMMAND_TAB_PROTECTION_MS = 30 * 60_000;
 /**
  * This install's connector names in ChatGPT, as the paired app reports them. A computer that
  * shares its ChatGPT account with another one names its connectors with a suffix, e.g.
- * "Chat On Steroids Core (Windows)"; pages recognize exactly these names as this app's traffic.
+ * "GemForge Core (Windows)"; pages recognize exactly these names as this app's traffic.
  * Kept in local storage so a restarted service worker does not fall back to the plain names
  * and claim the other computer's calls until the app answers again. Null until the app says.
  */
@@ -296,19 +296,19 @@ let ownCoreApp = null;
 function cleanOwnCoreApp(value) {
   return value && typeof value === 'object' && typeof value.appId === 'string' &&
     /^asdk_app_[A-Za-z0-9_-]{1,160}$/.test(value.appId) && typeof value.name === 'string' &&
-    /^Chat On Steroids Core(?: \([\p{L}\p{N} ._-]{1,32}\))?$/u.test(value.name)
+    /^GemForge Core(?: \([\p{L}\p{N} ._-]{1,32}\))?$/u.test(value.name)
     ? { appId: value.appId, name: value.name } : null;
 }
 
-/** The app's names, or null for anything that is not three plain "Chat On Steroids …" strings. */
+/** The app's names, or null for anything that is not three plain "GemForge …" strings. */
 function cleanConnectorNames(value) {
   if (!value || typeof value !== 'object') return null;
   const names = {};
   for (const [surface, word] of [['core', 'Core'], ['desktop', 'Desktop'], ['plugins', 'Plugins']]) {
     const name = value[surface];
-    if (typeof name !== 'string' || name.length > 80 || (name !== `Chat On Steroids ${word}` &&
-        !/^Chat On Steroids (Core|Desktop|Plugins) \([\p{L}\p{N} ._-]{1,32}\)$/u.test(name)) ||
-        !name.startsWith(`Chat On Steroids ${word}`)) return null;
+    if (typeof name !== 'string' || name.length > 80 || (name !== `GemForge ${word}` &&
+        !/^GemForge (Core|Desktop|Plugins) \([\p{L}\p{N} ._-]{1,32}\)$/u.test(name)) ||
+        !name.startsWith(`GemForge ${word}`)) return null;
     names[surface] = name;
   }
   return names;
@@ -1140,7 +1140,7 @@ async function hello(candidate) {
     }, HELLO_TIMEOUT_MS);
     if (!response.ok) return null;
     const body = await response.json();
-    return body && body.app === 'chat-on-steroids' ? body : null;
+    return body && body.app === 'gemforge' ? body : null;
   } catch {
     return null;
   }
@@ -1461,7 +1461,7 @@ async function redeemCommand(id, client, conversationId = null, projectEntry = f
   };
   const command = result.data && result.data.command ? result.data.command : null;
   // A tab the app opened runs its command before its first status reply. Without this install's
-  // names it would take the plain "Chat On Steroids Core" for its own, which on a computer with a
+  // names it would take the plain "GemForge Core" for its own, which on a computer with a
   // suffix is the other computer's, and mention that Core in the bootstrap.
   return { ok: true, command, ...(command ? { identity: { connectorNames, connectorApps, ownCoreApp } } : {}) };
 }
@@ -2055,8 +2055,11 @@ async function restoreMainGeminiGrant(forceDiscover = false) {
     const begin = await call('/gemini/enroll/renew', { method: 'POST', body: '{}', isCurrent: current });
     if (!begin.ok || !current()) return;
     const result = await verifyMainGeminiProfile(begin.data?.challenge, current);
-    if (!result.ok || result.data?.tier !== 'pro' || !/^[a-f0-9]{64}$/.test(result.data.proof || '') || !current()) return;
-    const grant = { proof: result.data.proof, tier: 'pro', browserId: owner, port: approvedPort };
+    // The browser is bound to the specific native-approved tier. A reopened Ultra
+    // profile must never silently renew as Pro, or receive a Pro worker placement.
+    if (!result.ok || !['pro', 'ultra'].includes(begin.data?.tier) ||
+        result.data?.tier !== begin.data.tier || !/^[a-f0-9]{64}$/.test(result.data.proof || '') || !current()) return;
+    const grant = { proof: result.data.proof, tier: result.data.tier, browserId: owner, port: approvedPort };
     await chrome.storage.session.set({ geminiMainGrant: grant });
     if (current()) {
       geminiMainGrant = grant;
@@ -2451,7 +2454,7 @@ async function storedBackgroundWindow() {
  * only trusted while the group still carries the app's title: group ids are per browser session,
  * onStartup drops the mirror, and a group the user renamed is theirs now.
  */
-const BACKGROUND_GROUP_TITLE = 'Chat On Steroids';
+const BACKGROUND_GROUP_TITLE = 'GemForge';
 const BACKGROUND_GROUP_MIRROR = 'chatBackgroundGroupMirror';
 async function rememberBackgroundGroup(id) {
   await chrome.storage.session.set({ chatBackgroundGroup: id });
@@ -5840,7 +5843,7 @@ const HANDLERS = {
     await persist();
     return { ok: true };
   },
-  /** Ask every eligible ChatGPT tab to rebuild its Chat On Steroids activity stream now. */
+  /** Ask every eligible ChatGPT tab to rebuild its GemForge activity stream now. */
   async overwriteNow() {
     await load();
     const known = Object.keys(tabConversations)

@@ -24,8 +24,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ICO_SIZES = [256, 128, 64, 48, 32, 16];
 const EXTENSION_SIZES = [128, 48, 32, 16];
 const SOURCE_PATH = path.join(root, 'artwork', 'app-icon-source.png');
-const INK = [12, 12, 14];
-const PAPER = [244, 244, 246];
+const INK = [19, 28, 79]; // deep indigo
+const PAPER = [46, 221, 164]; // luminous emerald
 
 // ------------------------------------------------------------- source png
 
@@ -211,7 +211,7 @@ function render(size) {
           const alpha = source.pixels[at + 3] / 255;
           const luminance =
             source.pixels[at] * 0.2126 + source.pixels[at + 1] * 0.7152 + source.pixels[at + 2] * 0.0722;
-          const colour = luminance >= 128 ? PAPER : INK;
+          const colour = luminance >= 128 ? PAPER : [Math.round(INK[0] + (114 - INK[0]) * (sx / source.width)), Math.round(INK[1] + (60 - INK[1]) * (sy / source.height)), Math.round(INK[2] + (219 - INK[2]) * (sx / source.width))];
           for (let channel = 0; channel < 3; channel++) {
             premultiplied[channel] += colour[channel] * alpha * weight;
           }

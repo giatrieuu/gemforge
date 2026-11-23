@@ -95,6 +95,16 @@ describe('extension release metadata', () => {
     expect(code).not.toMatch(/JSON\.stringify/);
   });
 
+  it('recognizes only GemForge connector names and never a CoS or legacy connector', async () => {
+    const [fiber, content] = await Promise.all(['fiber.js', 'content.js'].map(file =>
+      fs.readFile(path.join(process.cwd(), 'extension', file), 'utf8')));
+    expect(fiber).toContain("const PLAIN_APPS = ['GemForge Core', 'GemForge Desktop', 'GemForge Plugins']");
+    expect(fiber).toContain('const SUFFIXED_APP = /^GemForge (Core|Desktop|Plugins)');
+    expect(fiber).not.toMatch(/const LEGACY_APPS/);
+    expect(content).not.toMatch(/const LEGACY_CONNECTORS/);
+    expect(content).toContain("CLF_DOM.connectorNames().includes(name)");
+  });
+
   it('does not identify the provider Plugins panel by its localized tab label', async () => {
     const source = await fs.readFile(path.join(process.cwd(), 'extension', 'fiber.js'), 'utf8');
     expect(source).not.toContain('-trigger-Plugins');
@@ -558,7 +568,7 @@ interface WorkerHarness {
 
 function response(status: number, data: unknown) {
   const body =
-    data && typeof data === 'object' && (data as Record<string, unknown>).app === 'chat-on-steroids'
+    data && typeof data === 'object' && (data as Record<string, unknown>).app === 'gemforge'
       ? { bridge: BRIDGE_PROTOCOL, compatible: true, ...structuredClone(data as Record<string, unknown>) }
       : structuredClone(data);
   return {
@@ -883,7 +893,7 @@ describe('popup-only ChatGPT session transfer', () => {
     };
     const permissions = { contains: vi.fn(async () => permission) };
     const fetch = vi.fn(async (input: string, init?: Record<string, unknown>) => {
-      if (input.endsWith('/hello')) return response(200, { app: 'chat-on-steroids', paired: true });
+      if (input.endsWith('/hello')) return response(200, { app: 'gemforge', paired: true });
       if (input.endsWith('/cos-browser/sign-in')) {
         if (init?.method === 'POST') { requests.push(JSON.parse(String(init.body))); return response(200, { ok: true, imported: true }); }
         return response(200, { offer: { id, browser: 'brave' } });
@@ -902,7 +912,7 @@ describe('popup-only ChatGPT session transfer', () => {
       setBadgeBackgroundColor: vi.fn(async () => undefined) };
     const cookies = { getAllCookieStores: vi.fn(async () => []), getAll: vi.fn(async () => []) };
     let offer: unknown = { id, browser: 'edge' };
-    const fetch = vi.fn(async (input: string) => input.endsWith('/hello') ? response(200, { app: 'chat-on-steroids', paired: true })
+    const fetch = vi.fn(async (input: string) => input.endsWith('/hello') ? response(200, { app: 'gemforge', paired: true })
       : input.endsWith('/cos-browser/sign-in') ? response(200, { offer }) : response(404, {}));
     const worker = loadWorker({ local: new FakeStorageArea({ port: 8765, token: 'paired-token' }), session: new FakeStorageArea(),
       cookies, action, fetch });
@@ -995,7 +1005,7 @@ describe('popup-only ChatGPT session transfer', () => {
     const bodies: Array<Record<string, unknown>> = [];
     const fetch = vi.fn(async (input: string, init?: Record<string, unknown>) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/status') { if (init?.body) bodies.push(JSON.parse(String(init.body))); return response(200, { ok: true, repairs: [] }); }
       return response(404, {});
     });
@@ -1011,7 +1021,7 @@ describe('popup-only ChatGPT session transfer', () => {
   it('reports the browser presence with ChatGPT’s answer, asking once per page load', async () => {
     const presence: unknown[] = [];
     const fetch = vi.fn(async (input: string, init?: Record<string, unknown>) => {
-      if (input.endsWith('/hello')) return response(200, { app: 'chat-on-steroids', paired: true });
+      if (input.endsWith('/hello')) return response(200, { app: 'gemforge', paired: true });
       if (input.endsWith('/browser/presence')) { presence.push(JSON.parse(String(init?.body))); return response(200, { ok: true }); }
       if (input.endsWith('/cos-browser/sign-in')) return response(200, { offer: { id, browser: 'chrome' } });
       return response(404, {});
@@ -1221,7 +1231,7 @@ describe('accepted helper tab cleanup', () => {
         },
         fetch: async (input) => {
           const route = new URL(input).pathname;
-          if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+          if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
           if (route === '/input/answer') {
             if (outcome === 'navigated') url = `https://chatgpt.com/c/${other}`;
             return response(200, { ok: outcome !== 'rejected' });
@@ -1256,7 +1266,7 @@ describe('a linked Project ChatGPT no longer has (#1759)', () => {
       tabsGet: async () => ({ id: tabId, url, ...(pendingUrl ? { pendingUrl } : {}) }),
       fetch: async (input, init: any = {}) => {
         const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (route === '/project-create') calls.push(JSON.parse(init.body));
         return response(200, { ok: true });
       }
@@ -1275,7 +1285,7 @@ describe('a linked Project ChatGPT no longer has (#1759)', () => {
       tabsGet: async () => { if (closed) throw new Error('No tab with id: 1.'); return { id: 1, url: `https://chatgpt.com/g/${project}/project` }; },
       fetch: async (input, init: any = {}) => {
         const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (route === '/project-create') calls.push(JSON.parse(init.body));
         return response(200, { ok: true });
       }
@@ -1296,7 +1306,7 @@ describe('a page\'s release reason', () => {
       tabsGet: async () => ({ id: 1, url: 'https://chatgpt.com/c/6adb3318-5500-83eb-afe8-d70d1bd49d1f' }),
       fetch: async (input, init: any = {}) => {
         const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (route === '/input/fail') posted.push(JSON.parse(init.body));
         return response(200, { ok: true });
       }
@@ -1314,7 +1324,7 @@ describe('a page\'s release reason', () => {
       tabsGet: async () => ({ id: 1, url: 'https://chatgpt.com/c/6adb3318-5500-83eb-afe8-d70d1bd49d1f' }),
       fetch: async (input, init: any = {}) => {
         const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (route === '/input/fail') posted.push(JSON.parse(init.body));
         return response(200, { ok: true });
       }
@@ -1341,7 +1351,7 @@ describe('browser identity', () => {
         const headers = (init.headers ?? {}) as Record<string, string>;
         if (new URL(input).pathname !== '/hello') seen.push(headers['x-extension-browser'] ?? '');
         return new URL(input).pathname === '/hello'
-          ? response(200, { app: 'chat-on-steroids', paired: true })
+          ? response(200, { app: 'gemforge', paired: true })
           : response(200, { ok: true });
       }
     });
@@ -1361,7 +1371,7 @@ describe('ChatGPT\'s plugin list as proof', () => {
       local: new FakeStorageArea({ port: 8765, token: 'paired-token' }), session: new FakeStorageArea(),
       fetch: async (input, init = {}) => {
         const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (route === '/core-plugin') posted.push(JSON.parse(String(init.body)));
         return response(200, { ok: true });
       }
@@ -1388,7 +1398,7 @@ describe('a chat deleted in ChatGPT', () => {
       local: new FakeStorageArea({ port: 8765, token: 'paired-token' }), session: new FakeStorageArea(),
       fetch: async (input, init = {}) => {
         const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (route === '/conversation-deleted') posted.push(JSON.parse(String(init.body)));
         return response(200, { ok: true, ended: 0 });
       }
@@ -1406,15 +1416,15 @@ describe('this install\'s Core app for fresh tabs (#1086)', () => {
   it('hands a redeeming page this install\'s Core identity with its command', async () => {
     // A tab the app opened runs its command before its first status reply, so the command
     // carries what the page needs to mention this install's own Core rather than another's.
-    const names = { core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' };
-    const ownCoreApp = { appId: 'asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' };
+    const names = { core: 'GemForge Core (Windows)', desktop: 'GemForge Desktop (Windows)', plugins: 'GemForge Plugins (Windows)' };
+    const ownCoreApp = { appId: 'asdk_app_win2222', name: 'GemForge Core (Windows)' };
     const local = new FakeStorageArea({ port: 8765, token: 'paired-token', connectorNames: names, ownCoreApp });
     const worker = loadWorker({
       local, session: new FakeStorageArea(),
       tabsGet: async () => ({ id: 1, url: 'https://chatgpt.com/' }),
       fetch: async input => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/commands/redeem') return response(200, { command: { id: 'cmd-1', kind: 'resume', text: 'brief', agent: null } });
         return response(404, {});
       }
@@ -1425,17 +1435,17 @@ describe('this install\'s Core app for fresh tabs (#1086)', () => {
   });
 
   it('remembers the Core app a page lists under this install\'s name, and forgets it when it goes missing', async () => {
-    const names = { core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' };
+    const names = { core: 'GemForge Core (Windows)', desktop: 'GemForge Desktop (Windows)', plugins: 'GemForge Plugins (Windows)' };
     const local = new FakeStorageArea({ port: 8765, token: 'paired-token', connectorNames: names });
     const worker = loadWorker({
       local, session: new FakeStorageArea(),
       fetch: async input => new URL(input).pathname === '/hello'
-        ? response(200, { app: 'chat-on-steroids', paired: true }) : response(200, { ok: true })
+        ? response(200, { app: 'gemforge', paired: true }) : response(200, { ok: true })
     });
     await worker.registerTab(1);
     expect((await worker.send({ type: 'status' }, 1)).ownCoreApp).toBeNull();
     expect((await worker.send({ type: 'core_plugin', appId: 'asdk_app_win2222' }, 1)).ok).toBe(true);
-    const remembered = { appId: 'asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' };
+    const remembered = { appId: 'asdk_app_win2222', name: 'GemForge Core (Windows)' };
     expect((await worker.send({ type: 'status' }, 1)).ownCoreApp).toEqual(remembered);
     expect((await local.get(['ownCoreApp'])).ownCoreApp).toEqual(remembered);
     // The page's complete plugin list without this install's Core takes the sighting back.
@@ -1459,7 +1469,7 @@ describe('automatic Continue shares scheduled reload custody', () => {
       },
       fetch: async (address, init) => {
         const route = new URL(address).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (route === '/input/claim') {
           const body = JSON.parse(String(init?.body)); actions.push(body.recoveryAction);
           if (body.recoveryAction === 'stopped') {
@@ -1517,7 +1527,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     let minted = 0;
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/closed') return response(200, { ok: true });
       if (url.pathname === '/status') {
         const repaired = url.searchParams.get('repaired');
@@ -1586,7 +1596,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
       const trace: string[] = [];
       const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/repairs/claim') {
           trace.push('claim');
           if (mode === 'navigated-during-claim') navigated = true;
@@ -1648,7 +1658,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     const trace: string[] = [];
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/repairs/claim') { trace.push('claim'); return response(200, { allowed: true }); }
       if (url.pathname === '/status') {
         if (url.searchParams.has('repaired')) trace.push('repaired');
@@ -1698,7 +1708,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     const actions: string[] = [];
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/status') {
         if (url.searchParams.has('repaired')) actions.push(url.searchParams.get('repairAction')!);
         if (handed) return response(200, { repairs: [] });
@@ -1725,7 +1735,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     const reports: string[] = [];
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/repairs/claim') throw new Error('a held repair must not be claimed');
       if (url.pathname === '/status') {
         if (url.searchParams.has('repairHeld')) reports.push(`${url.searchParams.get('repairHeld')}:${url.searchParams.get('why')}`);
@@ -1753,7 +1763,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     const checks: Array<Record<string, unknown>> = [];
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/repairs/claim') return response(200, { allowed: false });
       if (url.pathname === '/status') {
         if (url.searchParams.has('repairCleared')) cleared.push(url.searchParams.get('repairCleared')!);
@@ -1791,7 +1801,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
       let armed = false, handed = false, claimed = false, receipts = 0;
       const fetch = vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/repairs/claim') { claimed = true; return response(200, { allowed: true }); }
         if (url.pathname === '/status') {
           if (url.searchParams.has('repaired')) receipts++;
@@ -1833,7 +1843,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     const failures: (string | null)[] = [];
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/repairs/claim') { claimed = true; return response(200, { allowed: true }); }
       if (url.pathname === '/status') {
         if (url.searchParams.has('repairFailed')) failures.push(url.searchParams.get('detail'));
@@ -1868,7 +1878,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
       let armed = false, handed = false, claimed = false, repaired = 0, failed = 0;
       const fetch = vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/repairs/claim') { claimed = true; return response(200, { allowed: true }); }
         if (url.pathname === '/status') {
           if (url.searchParams.has('repaired')) repaired++;
@@ -1974,7 +1984,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     let minted = 0;
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/closed') return response(200, { ok: true });
       if (url.pathname === '/status') {
         const repaired = url.searchParams.get('repaired');
@@ -2011,7 +2021,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     let done = false;
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/closed') return response(200, { ok: true });
       if (url.pathname === '/status') {
         if (token && url.searchParams.get('repaired') === token) done = true;
@@ -2041,7 +2051,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     let closed = false;
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/closed' && init.method === 'POST') {
         closed = true;
         return response(200, { ok: true });
@@ -2107,7 +2117,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     const fetch = vi.fn(async (value: string) => {
       const path = new URL(value).pathname;
       paths.push(path);
-      if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (path === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (path === '/commands/ack') await delayedAck;
       if (path === '/status') return response(200, { recoveryMonitoring: false, inputOpeningIds: [], inputs: [] });
       return response(200, {});
@@ -2138,7 +2148,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     const fetch = vi.fn(async (value: string) => {
       const route = new URL(value).pathname;
       paths.push(route);
-      if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (route === '/browser/presence') await blockedPresence;
       return response(200, { recoveryMonitoring: false, inputOpeningIds: [], inputs: [] });
     });
@@ -2180,19 +2190,19 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
       const path = new URL(input).pathname;
       const headers = (init?.headers ?? {}) as Record<string, string>;
       observed.push({ path, method: String(init?.method ?? 'GET'), proof: headers['x-extension-gemini-proof'] === proof });
-      if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (path === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (path === '/browser/presence') await blockedPresence;
       if (path === '/placement/poll') return response(200, { placement: null });
       return response(200, {});
     });
     const worker = loadWorker({
-      local: new FakeStorageArea({ port: 8765, token: 'paired-token', browserId }),
-      session: new FakeStorageArea({ geminiMainGrant: { tier: 'pro', proof, port: 8765, browserId } }),
+      local: new FakeStorageArea({ port: 28765, token: 'paired-token', browserId }),
+      session: new FakeStorageArea({ geminiMainGrant: { tier: 'pro', proof, port: 28765, browserId } }),
       fetch, webSocketClass: FakeSocket
     });
     try {
       await vi.waitFor(() => expect(sockets).toHaveLength(1));
-      expect(sockets[0].url).toBe('ws://127.0.0.1:8765/wake?host=browser');
+      expect(sockets[0].url).toBe('ws://127.0.0.1:28765/wake?host=browser');
       await vi.waitFor(() => expect(sockets[0].send).toHaveBeenCalledWith('paired-token'));
       sockets[0].onmessage?.({ data: 'wake' });
       await vi.waitFor(() => expect(observed).toContainEqual({ path: '/placement/poll', method: 'POST', proof: true }));
@@ -2262,7 +2272,7 @@ describe('active agent tab discard protection', () => {
     let live = true;
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/status') {
         return response(200, {
           ok: true,
@@ -2301,7 +2311,7 @@ describe('active agent tab discard protection', () => {
     const COMPACTED = 'cccccccc-dddd-4eee-8fff-000000000000';
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/status') {
         return response(200, {
           ok: true,
@@ -2341,7 +2351,7 @@ describe('active agent tab discard protection', () => {
     let live = true;
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/status') {
         return response(200, {
           ok: true,
@@ -2376,7 +2386,7 @@ describe('active agent tab discard protection', () => {
       session: new FakeStorageArea(),
       fetch: vi.fn(async (input: string, init?: Record<string, unknown>) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/status') {
           posted.push(JSON.parse(String(init?.body || '{}')));
           return response(200, { ok: true, repairs: [] });
@@ -2410,7 +2420,7 @@ describe('active agent tab discard protection', () => {
       session: new FakeStorageArea(),
       fetch: vi.fn(async (input: string, init?: Record<string, unknown>) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/status') {
           posted.push(JSON.parse(String(init?.body || '{}')));
           const reveals = handed ? [] : [TARGET, 'not a chat id'];
@@ -2451,7 +2461,7 @@ describe('active agent tab discard protection', () => {
       session: new FakeStorageArea(),
       fetch: vi.fn(async (input: string, init?: Record<string, unknown>) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/reveal/failed') { failed.push(JSON.parse(String(init?.body)).conversationId); return response(200, { ok: true }); }
         if (url.pathname === '/status') {
           const reveals = handed ? [] : [TARGET];
@@ -2485,7 +2495,7 @@ describe('active agent tab discard protection', () => {
       local, session,
       fetch: vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/status') { const follow = handed ? undefined : TARGET; handed = true; return response(200, { ok: true, repairs: [], ...(follow ? { follow } : {}) }); }
         return response(404, {});
       }),
@@ -2512,13 +2522,13 @@ describe('active agent tab discard protection', () => {
 
   describe('keep-awake in the app tab group (#128)', () => {
     type GroupTab = { id: number; windowId: number; groupId: number; url: string; status: string; active: boolean; frozen: boolean };
-    const GROUP = { id: 50, windowId: 7, title: 'Chat On Steroids', collapsed: true };
+    const GROUP = { id: 50, windowId: 7, title: 'GemForge', collapsed: true };
     const groupWorker = (tabs: GroupTab[], placement: () => string = () => 'group', groups = [GROUP]) => loadWorker({
       local: new FakeStorageArea({ ...paired, backgroundPlacement: 'group' }),
       session: new FakeStorageArea({ chatBackgroundGroup: 50 }),
       fetch: vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/status') return response(200, { ok: true, repairs: [], backgroundPlacement: placement() });
         return response(404, {});
       }),
@@ -2610,7 +2620,7 @@ describe('active agent tab discard protection', () => {
         session: new FakeStorageArea({ chatBackgroundGroup: 50 }),
         fetch: vi.fn(async (input: string) => {
           const url = new URL(input);
-          if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+          if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
           if (url.pathname === '/status') {
             const placement = offered ? {} : { placement: { id: 'cmd-successor', homeConversationId: CHAT } };
             offered = true;
@@ -2647,7 +2657,7 @@ describe('active agent tab discard protection', () => {
         session: new FakeStorageArea({ chatBackgroundGroup: 50 }),
         fetch: vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
           const url = new URL(input);
-          if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+          if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
           if (url.pathname === '/status') return response(200, { ok: true, recoveryMonitoring: true, repairs: [], revival, backgroundPlacement: 'group' });
           if (url.pathname === '/commands/revivals/pending') {
             const body = JSON.parse(String(init.body || '{}'));
@@ -2703,7 +2713,7 @@ describe('active agent tab discard protection', () => {
       local, session: new FakeStorageArea(),
       fetch: vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/status') return response(200, { ok: true, repairs: [], ...(sent === undefined ? {} : { backgroundPlacement: sent }) });
         return response(404, {});
       })
@@ -2721,7 +2731,7 @@ describe('active agent tab discard protection', () => {
       session: new FakeStorageArea({ chatBackgroundWindow: BACKGROUND }),
       fetch: vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/status') return response(200, { ok: true, repairs: [], backgroundPlacement: 'group', follow: TARGET });
         return response(404, {});
       }),
@@ -2746,7 +2756,7 @@ describe('active agent tab discard protection', () => {
       session: new FakeStorageArea({ chatBackgroundWindow: BACKGROUND }),
       fetch: vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/status') {
           polls++;
           const follow = handed ? undefined : target;
@@ -2793,7 +2803,7 @@ describe('active agent tab discard protection', () => {
       session: new FakeStorageArea(),
       fetch: vi.fn(async (input: string, init?: Record<string, unknown>) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/status') {
           posted.push(JSON.parse(String(init?.body || '{}')));
           // Still pending on the next poll: the worker must not hand the same export out twice.
@@ -2833,7 +2843,7 @@ describe('active agent tab discard protection', () => {
       session: new FakeStorageArea(),
       fetch: vi.fn(async (input: string, init?: Record<string, unknown>) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/page-note') { notes.push(JSON.parse(String(init?.body || '{}'))); return response(200, { ok: true }); }
         return response(200, { ok: true, repairs: [] });
       })
@@ -2865,7 +2875,7 @@ describe('active agent tab discard protection', () => {
       session: new FakeStorageArea(),
       fetch: vi.fn(async (input: string, init?: Record<string, unknown>) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/commands/step') { steps.push(JSON.parse(String(init?.body || '{}'))); return response(200, { ok: true }); }
         return response(200, { ok: true, repairs: [] });
       })
@@ -2890,7 +2900,7 @@ describe('active agent tab discard protection', () => {
       tabsGet: async () => ({ id: 41, url: 'https://chatgpt.com/' }),
       fetch: async (input, init = {}) => {
         const route = new URL(input).pathname, body = JSON.parse(String(init.body || '{}'));
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (route === '/commands/step' && body.step === 'model-diagnostic') {
           reports.push(body.modelSelection);
           if (reports.length === 1) return new Promise(resolve => { release = () => resolve(response(200, { ok: true })); });
@@ -2926,7 +2936,7 @@ describe('active agent tab discard protection', () => {
     const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(),
       fetch: async (input, init = {}) => {
         const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (route === '/commands/step') {
           reports.push(JSON.parse(String(init.body || '{}')));
           if (reports.length === 1) return new Promise(resolve => { release = () => resolve(response(200, { ok: true })); });
@@ -2961,7 +2971,7 @@ describe('active agent tab discard protection', () => {
       fetch: async (input, init = {}) => {
         const route = new URL(input).pathname;
         if (route === '/hello') return new Promise(resolve => {
-          release = () => resolve(response(200, { app: 'chat-on-steroids', paired: true }));
+          release = () => resolve(response(200, { app: 'gemforge', paired: true }));
         });
         if (route === '/commands/step') reports.push(JSON.parse(String(init.body || '{}')));
         return response(200, { ok: true });
@@ -2986,7 +2996,7 @@ describe('active agent tab discard protection', () => {
       session,
       fetch: vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/status') {
           return response(200, { ok: true, repairs: [], inputs: [{ id: inputId }], inputOpeningIds: [inputId] });
         }
@@ -3154,7 +3164,7 @@ describe('app-owned retained tab pool', () => {
       const options = { local, session,
         fetch: async (input: string, init: Record<string, unknown> = {}) => {
           const route = new URL(input).pathname;
-          if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+          if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
           if (route === '/closed') {
             closes.push(JSON.parse(String(init.body)));
             return response(closeOnline ? 200 : 503, {});
@@ -3218,7 +3228,7 @@ describe('app-owned retained tab pool', () => {
     const worker = loadWorker({
       local: new FakeStorageArea({ port: 8765, token: 'paired-token' }),
       session: new FakeStorageArea({ tabDocuments: Object.fromEntries(tabs.map(tab => [tab.id, `doc-${tab.id}`])), tabEpochs: Object.fromEntries(tabs.map(tab => [tab.id, 0])) }),
-      fetch: async input => response(200, new URL(input).pathname === '/hello' ? { app: 'chat-on-steroids', paired: true } : {
+      fetch: async input => response(200, new URL(input).pathname === '/hello' ? { app: 'gemforge', paired: true } : {
         ok: true, repairs: [], tabsToKeepOpen: options.keep ?? 2, retiredConversations: options.retired ? [id(2), id(5)] : [],
         workerConversations: [1, 2, 3, 5].filter(n => n !== options.ordinary).map(id), sleepingWorkerConversations: [2, 3, 5].map(id),
         conversationActivityAt: Object.fromEntries([1, 2, 3, 5].map(n => [id(n), (options.reverseActivity ? 10 - n : n) * 1000])),
@@ -3288,7 +3298,7 @@ describe('worker settings authority', () => {
       tabsGet: async () => ({ id: 42, url: `https://chatgpt.com/c/${CHAT}` }),
       fetch: async input => {
         const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
         posted.push(route);
         return response(200, { ok: true, command: { type: 'stop', conversationId: CHAT, turnId: 'live-turn' } });
       }
@@ -3308,7 +3318,7 @@ describe('worker settings authority', () => {
     const posted: Record<string, unknown>[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/settings' && init.method === 'POST') {
         posted.push(JSON.parse(String(init.body || '{}')));
         return response(409, { error: 'worker_compaction_disabled' });
@@ -3328,7 +3338,7 @@ describe('worker settings authority', () => {
     const posted: Record<string, unknown>[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/compact' && init.method === 'POST') {
         posted.push(JSON.parse(String(init.body || '{}')));
         return response(200, { ok: true });
@@ -3363,7 +3373,7 @@ describe('worker settings authority', () => {
     const posted: Record<string, unknown>[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/compact' && init.method === 'POST') {
         posted.push(JSON.parse(String(init.body || '{}')));
         return response(200, { ok: true });
@@ -3396,7 +3406,7 @@ describe('worker settings authority', () => {
     const posted: Record<string, unknown>[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/compact' && init.method === 'POST') {
         posted.push(JSON.parse(String(init.body || '{}')));
         return response(200, { ok: true });
@@ -3425,7 +3435,7 @@ describe('worker settings authority', () => {
       : `https://chatgpt.com/g/g-p-abcdef1234567890abcdef1234567890/c/${CHAT}`;
     const posted: Record<string, unknown>[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
-      if (new URL(input).pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (new URL(input).pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (new URL(input).pathname === '/compact') posted.push(JSON.parse(String(init.body)));
       return response(200, { ok: true });
     });
@@ -3475,7 +3485,7 @@ describe('worker settings authority', () => {
     let offered = false;
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/status') {
         if (offered) return response(200, { ok: true, repairs: [] });
         offered = true;
@@ -3500,7 +3510,7 @@ describe('worker settings authority', () => {
   it('opens the replacement chat in the window of the chat it continues', async () => {
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/compact' && init.method === 'POST') {
         return response(200, { stored: true, commandId: 'cmd-handoff', placement: { id: 'cmd-handoff' } });
       }
@@ -3538,7 +3548,7 @@ describe('worker settings authority', () => {
     const acknowledgements: Array<Record<string, unknown>> = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/compact' && init.method === 'POST') {
         return response(200, { stored: true, commandId: 'cmd-create-failed', placement: { id: 'cmd-create-failed' } });
       }
@@ -3577,7 +3587,7 @@ describe('worker settings authority', () => {
     const acknowledgements: Array<Record<string, unknown>> = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/compact' && init.method === 'POST') {
         return response(200, { stored: true, commandId: 'cmd-created', placement: { id: 'cmd-created' } });
       }
@@ -3612,7 +3622,7 @@ describe('worker settings authority', () => {
     const acknowledgements: Array<Record<string, unknown>> = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/compact' && init.method === 'POST') {
         return response(200, { stored: true, commandId: 'cmd-window-missing', placement: { id: 'cmd-window-missing' } });
       }
@@ -3651,7 +3661,7 @@ describe('worker settings authority', () => {
     let placementHandedOut = false;
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/compact' && init.method === 'POST') {
         placementHandedOut = true;
         return response(200, { stored: true, commandId: 'cmd-home-gone', placement: { id: 'cmd-home-gone' } });
@@ -3692,7 +3702,7 @@ describe('worker settings authority', () => {
   it('leaves a compaction reply that places nothing to the app’s own opener', async () => {
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/compact' && init.method === 'POST') {
         // What an automatic pickup or a restart-restored resume answers with: there is no page
         // in flight to hand the successor to, so the app opened it the way it always did.
@@ -3720,7 +3730,7 @@ describe('worker settings authority', () => {
   it('refuses a settings write that names a different conversation than the source tab owns', async () => {
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       return response(200, {});
     });
     const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch });
@@ -3764,7 +3774,7 @@ describe('worker settings authority', () => {
     const posted: Record<string, unknown>[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/compact' && init.method === 'POST') {
         posted.push(JSON.parse(String(init.body || '{}')));
         return response(200, { allowed: true });
@@ -3790,7 +3800,7 @@ describe('worker settings authority', () => {
     const posted: Record<string, unknown>[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/compact' && init.method === 'POST') {
         posted.push(JSON.parse(String(init.body || '{}')));
         return response(200, { allowed: true });
@@ -3816,7 +3826,7 @@ describe('worker settings authority', () => {
 
   it.each(['conversation', 'pending-conversation', 'pending-foreign'])('refuses a replacement permit on a %s route', async state => {
     const fetch = vi.fn(async (input: string) => new URL(input).pathname === '/hello'
-      ? response(200, { app: 'chat-on-steroids', paired: true }) : response(200, { allowed: true }));
+      ? response(200, { app: 'gemforge', paired: true }) : response(200, { allowed: true }));
     const home = 'https://chatgpt.com/?clf=cmd-successor';
     const chat = `https://chatgpt.com/c/${CHAT}`;
     const tab = { id: 48, url: state === 'conversation' ? chat : home,
@@ -3844,7 +3854,7 @@ describe('worker settings authority', () => {
     const posted: Record<string, unknown>[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/goal/objective') {
         posted.push(JSON.parse(String(init.body || '{}')));
         return response(200, { objective: 'build the sandbox', enabled: true, mode: 'loop' });
@@ -3890,7 +3900,7 @@ describe('extension command delivery', () => {
     const bodies: Array<Record<string, unknown>> = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/commands/redeem') {
         const body = JSON.parse(String(init.body));
         bodies.push(body);
@@ -3922,7 +3932,7 @@ describe('extension command delivery', () => {
     const session = new FakeStorageArea({ settled: ['cmd-done'] });
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       return response(200, { command: { id: 'cmd-done', text: 'again?' } });
     });
     const worker = loadWorker({ local, session, fetch, tabsGet: async () => ({ id: 1, url: 'https://chatgpt.com/' }) });
@@ -3940,7 +3950,7 @@ describe('extension command delivery', () => {
     ]);
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/commands/redeem') {
         const body = JSON.parse(String(init.body));
         return response(200, {
@@ -4002,7 +4012,7 @@ describe('extension command delivery', () => {
     const url = 'https://chatgpt.com/?clf=cmd-render-step#clf=cmd-render-step';
     const fetch = vi.fn(async (input: string) => {
       const path = new URL(input).pathname;
-      if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (path === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (path === '/commands/redeem') {
         return response(200, {
           command: {
@@ -4067,7 +4077,7 @@ describe('extension command delivery', () => {
     let workerRef: ReturnType<typeof loadWorker> | null = null;
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const path = new URL(input).pathname;
-      if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (path === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (path === '/commands/redeem') {
         // Exact live b5885d55d3d7c9d0 race: Chrome emits status-only loading onUpdated while
         // POST /commands/redeem is in flight, stamping terminalDocuments before redeem returns.
@@ -4200,7 +4210,7 @@ describe('extension command delivery', () => {
     const session = new FakeStorageArea();
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       return response(404, {});
     });
     const worker = loadWorker({ local, session, fetch });
@@ -4253,7 +4263,7 @@ describe('extension command delivery', () => {
       const chat = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
       const fetch = vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/status') return response(200, { ok: true, repairs: [], commandIds: [] });
         return response(404, {});
       });
@@ -4289,7 +4299,7 @@ describe('extension command delivery', () => {
       let commandIds: string[] | undefined = scenario === 'unknown-policy' ? undefined : ['cmd-handoff'];
       const fetch = vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (url.pathname === '/status') return response(200, { ok: true, repairs: [], commandIds });
         return response(404, {});
       });
@@ -4374,7 +4384,7 @@ describe('extension command delivery', () => {
     const session = new FakeStorageArea();
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       return response(404, {});
     });
     const worker = loadWorker({ local, session, fetch });
@@ -4395,7 +4405,7 @@ describe('extension command delivery', () => {
       const url = new URL(input);
       const headers = (init.headers ?? {}) as Record<string, string>;
       seen.push({ path: url.pathname, auth: headers.authorization });
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: false });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: false });
       if (url.pathname === '/pair') return response(200, { token: 'fresh-token' });
       if (url.pathname === '/commands/redeem') return response(200, { command: null });
       return response(404, {});
@@ -4422,7 +4432,7 @@ describe('extension command delivery', () => {
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
       paths.push(url.pathname);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', bridge: BRIDGE_PROTOCOL, paired: true });
       if (url.pathname === '/pair') return response(200, { token: 'fresh-start-token' });
       return response(200, {});
     });
@@ -4436,7 +4446,7 @@ describe('extension command delivery', () => {
     const session = new FakeStorageArea();
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, paired: false });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', bridge: BRIDGE_PROTOCOL, paired: false });
       if (url.pathname === '/pair') return response(200, { token: 'unwanted-token' });
       return response(200, {});
     });
@@ -4453,7 +4463,7 @@ describe('extension command delivery', () => {
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
       const headers = (init.headers ?? {}) as Record<string, string>;
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/pair') return response(200, { token: 'second-token' });
       if (url.pathname === '/commands/redeem') {
         tokens.push(headers.authorization);
@@ -4488,15 +4498,15 @@ describe('extension revival delivery', () => {
   const PRIME = '11111111-2222-4333-8444-555555555555';
   const revival = { id: 'cmd-wake', conversationId: CHAT };
   const browserId = 'enrolledgeminibrowser01';
-  const geminiPaired = { ...paired, browserId };
+  const geminiPaired = { ...paired, port: 28765, browserId };
   const geminiSession = (tab: number) => new FakeStorageArea({ recoveryMonitoring: true,
-    geminiMainGrant: { tier: 'pro', proof: 'e'.repeat(64), port: 8765, browserId },
+    geminiMainGrant: { tier: 'pro', proof: 'e'.repeat(64), port: 28765, browserId },
     geminiOwnedWindowId: 7, geminiOwnedTabIds: [tab] });
 
   const app = (route: 'status' | 'activity' = 'status') =>
     vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === `/${route}`) {
         return response(200, { ok: true, recoveryMonitoring: true, repairs: [], revival });
       }
@@ -4547,7 +4557,7 @@ describe('extension revival delivery', () => {
     const geminiRevival = { id: 'fd84d1a9267dd11f', conversationId: GEMINI_CHAT };
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/status') return response(200, {
         ok: true, recoveryMonitoring: true, repairs: [], revival: geminiRevival
       });
@@ -4580,7 +4590,7 @@ describe('extension revival delivery', () => {
     const geminiRevival = { id: 'fd84d1a9267dd11f', conversationId: GEMINI_CHAT };
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/status') return response(200, { ok: true, recoveryMonitoring: true,
         repairs: [], revival: geminiRevival });
       if (url.pathname === '/commands/revivals/pending') {
@@ -4614,7 +4624,7 @@ describe('extension revival delivery', () => {
     const blockedTabs = new Promise<[]>(resolve => { releaseTabs = () => resolve([]); });
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/placement/poll') return response(200, { placement: null, revivals: [marker] });
       if (url.pathname === '/commands/revivals/pending') return response(200, { pending: [marker.id] });
       return response(200, {});
@@ -4644,7 +4654,7 @@ describe('extension revival delivery', () => {
     let windowState = minimizeOnReservation ? 'ready' : 'minimized';
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/status' || url.pathname === '/placement/poll')
         return response(200, { ok: true, placement: null, recoveryMonitoring: true, revivals: [marker], repairs: [] });
       if (url.pathname === '/commands/revivals/pending') return response(200, { pending: [marker.id] });
@@ -4683,7 +4693,7 @@ describe('extension revival delivery', () => {
     const marker = { id: 'fd84d1a9267dd11f', conversationId: '4ed8ea873d4856aa' };
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/placement/poll') return response(200, { placement: null, revivals: [marker] });
       if (url.pathname === '/commands/revivals/pending') return response(200, { pending: [marker.id] });
       return response(200, {});
@@ -4707,7 +4717,7 @@ describe('extension revival delivery', () => {
     const marker = { id: 'fd84d1a9267dd11f', conversationId: '4ed8ea873d4856aa' };
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/status') return response(200, { ok: true, revivals: [marker], repairs: [] });
       if (url.pathname === '/commands/revivals/pending') return response(200, { pending: [marker.id] });
       return response(404, {});
@@ -4723,7 +4733,7 @@ describe('extension revival delivery', () => {
     const second = { id: 'cmd-wake-2', conversationId: OTHER_CHAT };
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/status') return response(200, { ok: true, recoveryMonitoring: true, repairs: [], revival, revivals: [revival, second] });
       if (url.pathname === '/commands/revivals/pending') {
         const body = JSON.parse(String(init.body || '{}'));
@@ -4922,7 +4932,7 @@ describe('extension revival delivery', () => {
     });
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/commands/revivals/pending') return response(200, { pending: [] });
       return response(404, {});
     });
@@ -4939,7 +4949,7 @@ describe('extension revival delivery', () => {
     const local = new FakeStorageArea({ ...paired, deferredRevivals: [marker] });
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/commands/revivals/pending') return response(503, { error: 'bridge_recovering' });
       return response(404, {});
     });
@@ -5002,7 +5012,7 @@ describe('the ChatGPT Projects a page lists (#1756)', () => {
       session: new FakeStorageArea(),
       fetch: async (input, init = {}) => {
         const pathname = new URL(input).pathname;
-        if (pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (pathname !== '/chatgpt-projects') return response(404, {});
         posted.push(JSON.parse(String(init.body)));
         return response(200, { ok: true, changed: true });
@@ -5045,7 +5055,7 @@ describe('extension observation journal', () => {
       session: new FakeStorageArea(),
       fetch: async (input, init = {}) => {
         const pathname = new URL(input).pathname;
-        if (pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (pathname !== '/events') return response(404, {});
         const batch = JSON.parse(String(init.body));
         posted.push(batch);
@@ -5072,7 +5082,7 @@ describe('extension observation journal', () => {
     let delayed = false;
     const worker = loadWorker({ local, session, fetch: async (input, init = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname !== '/events') return response(404, {});
       const batch = JSON.parse(String(init.body));
       posted.push(batch);
@@ -5123,7 +5133,7 @@ describe('extension observation journal', () => {
     let healthy = false;
     const worker = loadWorker({ local, session, fetch: async (input, init = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname !== '/events') return response(404, {});
       if (healthy) return response(200, { stored: 1 });
       const signal = init.signal as AbortSignal;
@@ -5168,7 +5178,7 @@ describe('extension observation journal', () => {
     let drafts = 0;
     const worker = loadWorker({ local, session, fetch: async (input, init = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/events') {
         const batch = JSON.parse(String(init.body));
         posted.push(batch);
@@ -5222,7 +5232,7 @@ describe('extension observation journal', () => {
     const posted: string[] = [];
     const worker = loadWorker({ local, session, fetch: async (input, init = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/commands/ack') return healthy ? response(200, { ok: true }) : response(503, {});
       if (url.pathname === '/events') {
         const id = JSON.parse(String(init.body)).conversationId;
@@ -5263,7 +5273,7 @@ describe('extension observation journal', () => {
     const posted: string[] = [];
     const worker = loadWorker({ local, session, fetch: async (input, init = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/events') {
         const id = JSON.parse(String(init.body)).conversationId;
         posted.push(id);
@@ -5287,7 +5297,7 @@ describe('extension observation journal', () => {
     const session = new FakeStorageArea();
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/commands/ack') return response(200, { ok: true });
       return response(404, {});
     });
@@ -5304,7 +5314,7 @@ describe('extension observation journal', () => {
     const session = new FakeStorageArea();
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/events') return response(426, { error: 'upgrade_required' });
       return response(404, {});
     });
@@ -5335,7 +5345,7 @@ describe('extension observation journal', () => {
     let healthy = false;
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/events') return healthy ? response(200, { ok: true }) : response(503, { error: 'retry' });
       if (url.pathname === '/closed') return response(200, { ok: true });
       if (url.pathname === '/status') return response(200, { ok: true, repairs: [], recoveryMonitoring: false });
@@ -5367,7 +5377,7 @@ describe('extension observation journal', () => {
     const session = new FakeStorageArea();
     const firstFetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/commands/ack') return response(503, { error: 'temporarily_unavailable' });
       return response(404, {});
     });
@@ -5390,7 +5400,7 @@ describe('extension observation journal', () => {
     const bodies: Array<Record<string, unknown>> = [];
     const secondFetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/commands/ack') {
         bodies.push(JSON.parse(String(init.body)));
         return response(200, { ok: true, committed: true });
@@ -5414,7 +5424,7 @@ describe('extension observation journal', () => {
     const session = new FakeStorageArea();
     const firstFetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/commands/ack') return response(503, { error: 'temporarily_unavailable' });
       return response(404, {});
     });
@@ -5440,7 +5450,7 @@ describe('extension observation journal', () => {
     const bodies: Array<Record<string, unknown>> = [];
     const secondFetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/commands/ack') {
         bodies.push(JSON.parse(String(init.body)));
         return response(200, { ok: true, committed: false, outcome: 'terminal-failure' });
@@ -5470,7 +5480,7 @@ describe('extension observation journal', () => {
     const postedEvents: Array<Record<string, unknown>> = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/commands/ack') {
         return ackHealthy ? response(200, { ok: true, committed: true }) : response(503, { error: 'retry' });
       }
@@ -5697,7 +5707,7 @@ describe('extension observation journal', () => {
     const posted: Array<{ conversationId: string; events: Array<{ text?: string }> }> = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/events') {
         posted.push(JSON.parse(String(init.body)));
         return response(200, { sessionId: 'session', stored: 1 });
@@ -5732,7 +5742,7 @@ describe('extension observation journal', () => {
     const order: string[] = [];
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/events') {
         order.push('/events');
         return acceptEvents
@@ -5792,7 +5802,7 @@ describe('extension observation journal', () => {
     const seen: Array<{ route: string; client: string | null }> = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/activity') {
         seen.push({ route: url.pathname, client: url.searchParams.get('goalClient') });
         return response(200, { sessionId: 'session', entries: [], stream: [], nextSince: 0 });
@@ -5826,7 +5836,7 @@ describe('extension observation journal', () => {
     const seen: Array<string | null> = [];
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/activity') {
         seen.push(url.searchParams.get('fiber'));
         return response(200, { sessionId: 'session', entries: [], stream: [], nextSince: 0 });
@@ -5884,7 +5894,7 @@ describe('extension observation journal', () => {
     let drafts = 0;
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/events') return response(503, { error: 'temporarily_unavailable' });
       if (url.pathname === '/goal/draft') {
         drafts += 1;
@@ -5937,7 +5947,7 @@ describe('extension observation journal', () => {
     const closed: string[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/events') return response(200, { sessionId: 'session', stored: 1 });
       if (url.pathname === '/closed') {
         closed.push(JSON.parse(String(init.body)).conversationId);
@@ -5976,7 +5986,7 @@ describe('extension observation journal', () => {
     const detailBodies: unknown[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const path = new URL(input).pathname;
-      if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (path === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (path === '/activity/detail') {
         detailBodies.push(JSON.parse(String(init.body)));
         return response(200, { ok: true, conversationId, callId: 'call-1', detailRevision: 17 });
@@ -6020,7 +6030,7 @@ describe('extension observation journal', () => {
     let tabUrl = `https://chatgpt.com/c/${conversationId}`;
     const fetch = vi.fn(async (input: string) => {
       const path = new URL(input).pathname;
-      if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (path === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (path === '/activity/detail') {
         tabUrl = `https://chatgpt.com/c/${other}`;
         return response(200, { ok: true, conversationId, callId: 'call-1', detailRevision: 17 });
@@ -6056,7 +6066,7 @@ describe('extension observation journal', () => {
         },
         fetch: async (input, init = {}) => {
           const path = new URL(input).pathname;
-          if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+          if (path === '/hello') return response(200, { app: 'gemforge', paired: true });
           if (path === '/closed') closed.push(JSON.parse(String(init.body)).conversationId);
           return response(200, {});
         }
@@ -6083,7 +6093,7 @@ describe('extension observation journal', () => {
       tabsQuery: () => new Promise((resolve) => { finishQuery = resolve; }),
       fetch: async (input, init = {}) => {
         const path = new URL(input).pathname;
-        if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (path === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (path === '/closed') closed.push(JSON.parse(String(init.body)).conversationId);
         return response(200, {});
       }
@@ -6111,7 +6121,7 @@ describe('extension observation journal', () => {
         url: `https://chatgpt.com/c/${conversationId}`, pendingUrl: 'https://example.com/away' }],
       fetch: async (input, init = {}) => {
         const path = new URL(input).pathname;
-        if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (path === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (path === '/closed') closed.push(JSON.parse(String(init.body)).conversationId);
         return response(200, {});
       }
@@ -6129,7 +6139,7 @@ describe('extension observation journal', () => {
     const closed: string[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/events') return response(200, { sessionId: 'session', stored: 1 });
       if (url.pathname === '/closed') {
         closed.push(JSON.parse(String(init.body)).conversationId);
@@ -6166,7 +6176,7 @@ describe('extension observation journal', () => {
     const closed: string[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/events') return response(200, { sessionId: 'session', stored: 1 });
       if (url.pathname === '/closed') {
         closed.push(JSON.parse(String(init.body)).conversationId);
@@ -6198,7 +6208,7 @@ describe('extension observation journal', () => {
     const closed: string[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/closed') {
         closed.push(JSON.parse(String(init.body)).conversationId);
         return response(200, { ok: true });
@@ -6228,7 +6238,7 @@ describe('extension observation journal', () => {
     const closed: string[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/closed') {
         closed.push(JSON.parse(String(init.body)).conversationId);
         return response(200, { ok: true });
@@ -6261,7 +6271,7 @@ describe('extension observation journal', () => {
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
       calls.push(url.pathname);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/activity') return response(200, { sessionId: 'session', stream: [] });
       return response(200, { ok: true });
     });
@@ -6301,7 +6311,7 @@ describe('extension observation journal', () => {
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
       calls.push(url.pathname);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/activity') return response(200, { sessionId: 'session', stream: [] });
       return response(200, { ok: true });
     });
@@ -6334,7 +6344,7 @@ describe('extension observation journal', () => {
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
       calls.push(url.pathname);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/activity') return response(200, { sessionId: 'session', stream: [] });
       return response(200, { ok: true });
     });
@@ -6364,7 +6374,7 @@ describe('extension observation journal', () => {
     const closed: string[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/closed') closed.push(JSON.parse(String(init.body)).conversationId);
       return response(200, { ok: true });
     });
@@ -6512,7 +6522,7 @@ describe('extension observation journal', () => {
     let rejected = false;
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/events') {
         const body = JSON.parse(String(init.body));
         if (!rejected) {
@@ -6643,7 +6653,7 @@ describe('Gemini MCP document custody', () => {
     let mainReady = false;
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const route = new URL(input).pathname;
-      if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (route.startsWith('/commands/')) commands.push({ route, body: JSON.parse(String(init.body)) });
       if (route === '/commands/ack') return mainReady
         ? response(200, { ok: true, committed: true, conversationId })
@@ -6676,7 +6686,7 @@ describe('Gemini MCP document custody', () => {
     const approval = new Promise<ReturnType<typeof response>>(resolve => { reply = resolve; });
     const fetch = vi.fn(async (input: string) => {
       const route = new URL(input).pathname;
-      if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (route === '/commands/step') {
         started();
         return approval;
@@ -6701,7 +6711,7 @@ describe('Gemini MCP document custody', () => {
     let url = `https://gemini.google.com/app?clf=${workerCommand}#clf=${workerCommand}`;
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const route = new URL(input).pathname;
-      if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
       sent.push({ route, body: init.body ? JSON.parse(String(init.body)) : null });
       if (route === '/commands/redeem') return response(200, { command: { id: workerCommand, type: 'worker' } });
       return response(200, { ok: true, authorized: true });
@@ -6734,7 +6744,7 @@ describe('Gemini MCP document custody', () => {
     const sent: Array<{ route: string; body: any }> = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const route = new URL(input).pathname;
-      if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
       sent.push({ route, body: init.body ? JSON.parse(String(init.body)) : null });
       if (route === '/commands/redeem') return response(200, { command: { id: workerCommand, type: 'worker' } });
       if (route === '/commands/ack') return response(200, { ok: true, committed: true });
@@ -6768,7 +6778,7 @@ describe('Gemini MCP document custody', () => {
     const sent: Array<{ route: string; body: any }> = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const route = new URL(input).pathname;
-      if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
       sent.push({ route, body: init.body ? JSON.parse(String(init.body)) : null });
       return response(200, { ok: true });
     });
@@ -6796,7 +6806,7 @@ describe('Gemini MCP document custody', () => {
       const seen: { signal?: AbortSignal; requests: number } = { requests: 0 };
       const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
         const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (route !== '/mcp-bridge/call') return response(200, { ok: true });
         seen.requests++;
         const signal = init.signal as AbortSignal;
@@ -6832,7 +6842,7 @@ describe('Gemini MCP document custody', () => {
       let calls = 0;
       const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
         const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (route !== '/mcp-bridge/call') return response(200, { ok: true });
         calls++;
         const signal = init.signal as AbortSignal;
@@ -6873,7 +6883,7 @@ describe('Gemini MCP document custody', () => {
     const fetch = vi.fn(async (input: string) => {
       const route = new URL(input).pathname;
       paths.push(route);
-      return route === '/hello' ? response(200, { app: 'chat-on-steroids', paired: true }) : response(200, { ok: true });
+      return route === '/hello' ? response(200, { app: 'gemforge', paired: true }) : response(200, { ok: true });
     });
     const worker = loadWorker({ local: new FakeStorageArea({ port: 8765, token: 'paired-token' }),
       session: new FakeStorageArea(), fetch, tabsGet: async () => tab });
@@ -6906,7 +6916,7 @@ describe('extension connection', () => {
       tokens: 0,
       async fetch(input: string) {
         state.calls.push(input);
-        if (input.endsWith('/hello')) return response(200, { app: 'chat-on-steroids', paired: true });
+        if (input.endsWith('/hello')) return response(200, { app: 'gemforge', paired: true });
         if (input.endsWith('/pair')) {
           state.tokens++;
           return response(200, { token: `token-${state.tokens}` });
@@ -6945,7 +6955,7 @@ describe('extension connection', () => {
     let body: any = null;
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/correlations') {
         body = JSON.parse(String(init.body));
         return response(200, {
@@ -6995,7 +7005,7 @@ describe('extension connection', () => {
       const pathname = new URL(input).pathname;
       requested.push(pathname);
       return pathname === '/hello'
-        ? response(200, { app: 'chat-on-steroids', paired: true })
+        ? response(200, { app: 'gemforge', paired: true })
         : response(200, { ok: true });
     });
     const worker = loadWorker({
@@ -7057,7 +7067,7 @@ describe('extension connection', () => {
     let pairCalls = 0;
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/pair') {
         pairCalls++;
         return response(200, { token: 'should-never-be-minted' });
@@ -7089,7 +7099,7 @@ describe('extension connection', () => {
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
       if (url.pathname === '/hello') {
-        return response(200, { app: 'chat-on-steroids', paired: false, disconnected: true });
+        return response(200, { app: 'gemforge', paired: false, disconnected: true });
       }
       if (url.pathname === '/pair') {
         pairCalls++;
@@ -7121,7 +7131,7 @@ describe('extension connection', () => {
     });
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: false });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: false });
       if (url.pathname === '/pair') {
         pairStarted();
         await pairGate;
@@ -7247,7 +7257,7 @@ describe('the goal opening, which waits on a model', () => {
     const seen: { signal: AbortSignal | null } = { signal: null };
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/goal/open') {
         const signal = init.signal as AbortSignal;
         seen.signal = signal;
@@ -8637,7 +8647,7 @@ describe('staging Gemini native visibility preflight', () => {
     };
     const fetch = vi.fn(async (input: string) => {
       const path = new URL(input).pathname;
-      if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (path === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (path === '/commands/redeem') {
         return response(200, {
           command: { id: '0123456789abcdef', type: 'worker', provider: 'gemini', model: 'neon', reasoningEffort: 'high', text: 'Task', agent: 'worker-2' }
@@ -8645,9 +8655,9 @@ describe('staging Gemini native visibility preflight', () => {
       }
       return response(200, { ok: true });
     });
-    const localStore = { port: 8765, token: 'paired-token', browserId: 'browser1111111111111111' };
+    const localStore = { port: 28765, token: 'paired-token', browserId: 'browser1111111111111111' };
     const session = new FakeStorageArea({
-      geminiMainGrant: { proof: 'a'.repeat(64), tier: 'pro', browserId: localStore.browserId, port: 8765 },
+      geminiMainGrant: { proof: 'a'.repeat(64), tier: 'pro', browserId: localStore.browserId, port: 28765 },
       geminiOwnedWindowId: 77,
       geminiOwnedTabIds: [88]
     });
@@ -8791,7 +8801,7 @@ describe('staging Gemini native visibility preflight', () => {
 
 describe('this install\'s connector names', () => {
   const windows = {
-    core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)'
+    core: 'GemForge Core (Windows)', desktop: 'GemForge Desktop (Windows)', plugins: 'GemForge Plugins (Windows)'
   };
   const paired = { port: 8765, token: 'paired-token' };
   it('keeps the app\'s proven connector apps across a worker restart, drops malformed ones and hands them to pages', async () => {
@@ -8803,7 +8813,7 @@ describe('this install\'s connector names', () => {
       desktop: [], plugins: [{ appId: 'asdk_app_p1', linkId: 'bogus', name: 'x'.repeat(80) }] };
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/status') return response(200, { connectorNames: windows, connectorApps: apps });
       return response(200, {});
     });
@@ -8814,7 +8824,7 @@ describe('this install\'s connector names', () => {
     expect((await worker.send({ type: 'status' }) as any).connectorApps).toEqual(expected);
     expect(local.data.connectorApps).toEqual(expected);
     const quiet = vi.fn(async (input: string) => new URL(input).pathname === '/hello'
-      ? response(200, { app: 'chat-on-steroids', paired: true }) : response(200, {}));
+      ? response(200, { app: 'gemforge', paired: true }) : response(200, {}));
     const restarted = loadWorker({ local, session, fetch: quiet });
     expect((await restarted.send({ type: 'status' }) as any).connectorApps).toEqual(expected);
   });
@@ -8827,7 +8837,7 @@ describe('this install\'s connector names', () => {
     let names: unknown = windows;
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
       if (url.pathname === '/status') return response(200, { connectorNames: names });
       return response(200, {});
     });
@@ -8838,21 +8848,21 @@ describe('this install\'s connector names', () => {
     expect(local.data.connectorNames).toEqual(windows);
 
     const quiet = vi.fn(async (input: string) => new URL(input).pathname === '/hello'
-      ? response(200, { app: 'chat-on-steroids', paired: true }) : response(200, {}));
+      ? response(200, { app: 'gemforge', paired: true }) : response(200, {}));
     const restarted = loadWorker({ local, session, fetch: quiet });
     expect((await restarted.send({ type: 'status' }) as any).connectorNames).toEqual(windows);
 
     for (const foreign of [
-      { ...windows, core: 'Chat On Steroids Backup' },
-      { ...windows, core: 'Chat On Steroids Desktop (Windows)' },
-      { ...windows, plugins: 'Chat On Steroids Plugins (Win/VM)' },
-      'Chat On Steroids Core'
+      { ...windows, core: 'GemForge Backup' },
+      { ...windows, core: 'GemForge Desktop (Windows)' },
+      { ...windows, plugins: 'GemForge Plugins (Win/VM)' },
+      'GemForge Core'
     ]) {
       names = foreign;
       await worker.fireAlarm();
       expect((await worker.send({ type: 'status' }) as any).connectorNames).toEqual(windows);
     }
-    names = { core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop', plugins: 'Chat On Steroids Plugins' };
+    names = { core: 'GemForge Core', desktop: 'GemForge Desktop', plugins: 'GemForge Plugins' };
     await worker.fireAlarm();
     expect((await worker.send({ type: 'status' }) as any).connectorNames).toEqual(names);
   });
@@ -8867,7 +8877,7 @@ describe('archiving retired worker chats (#1460)', () => {
       local: new FakeStorageArea({ port: 8765, token: 'paired-token' }), session: new FakeStorageArea(),
       fetch: async (input, init = {}) => {
         const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (route === '/worker-archive/next') { const body = next ?? { conversationId: null }; next = null; return response(200, body); }
         if (route === '/worker-archive/result') { results.push(JSON.parse(String(init.body))); return response(200, { ok: true }); }
         return response(200, {});
@@ -8930,7 +8940,7 @@ describe('a ChatGPT page that moves to a new address', () => {
     return loadWorker({
       local: new FakeStorageArea({ port: 8765, token: 'paired-token' }), session: new FakeStorageArea(),
       fetch: async (input) => new URL(input).pathname === '/hello'
-        ? response(200, { app: 'chat-on-steroids', paired: true }) : response(200, {})
+        ? response(200, { app: 'gemforge', paired: true }) : response(200, {})
     });
   }
   const routeNotices = (worker: ReturnType<typeof routeWorker>) =>
@@ -9070,15 +9080,15 @@ it('hydrates a cold Pro session and performs the alarm poll even if unrelated ma
     const headers = (init?.headers ?? {}) as Record<string, string>;
     seen.push({ path, proof: headers['x-extension-gemini-proof'] === proof,
       method: String(init?.method || 'GET') });
-    if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+    if (path === '/hello') return response(200, { app: 'gemforge', paired: true });
     if (path === '/commands/acks') await blocked;
     if (path === '/placement/poll') return response(200, { placement: null });
     if (path === '/status') return response(200, { recoveryMonitoring: false, inputOpeningIds: [] });
     return response(200, {});
   });
   const worker = loadWorker({
-    local: new FakeStorageArea({ port: 8765, token: 'paired-token', browserId }),
-    session: new FakeStorageArea({ geminiMainGrant: { tier: 'pro', proof, browserId, port: 8765 } }),
+    local: new FakeStorageArea({ port: 28765, token: 'paired-token', browserId }),
+    session: new FakeStorageArea({ geminiMainGrant: { tier: 'pro', proof, browserId, port: 28765 } }),
     fetch
   });
   try {
@@ -9130,7 +9140,7 @@ describe('activity push wakes over /wake', () => {
       WebSocket: FakeWebSocket,
       fetch: async (input) => {
         const pathName = new URL(input).pathname;
-        if (pathName === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (pathName === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (pathName === '/status') return response(200, { inputs: [], commands: [] });
         if (pathName === '/bind') return response(200, { ok: true, sessionId: 'sess-1' });
         return response(200, { ok: true });
@@ -9195,7 +9205,7 @@ describe('activity push wakes over /wake', () => {
       ],
       fetch: async (input) => {
         const pathName = new URL(input).pathname;
-        if (pathName === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (pathName === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (pathName === '/status') return response(200, { inputs: [], commands: [] });
         if (pathName === '/bind') return response(200, { ok: true, sessionId: 'sess-1' });
         return response(200, { ok: true });
@@ -9285,7 +9295,7 @@ describe('activity push wakes over /wake', () => {
       tabsQuery: async () => [{ id: 10, url: `https://chatgpt.com/c/${navigated ? convB : convA}` }],
       fetch: async (input) => {
         const pathName = new URL(input).pathname;
-        if (pathName === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (pathName === '/hello') return response(200, { app: 'gemforge', paired: true });
         if (pathName === '/status') return response(200, { inputs: [], commands: [] });
         if (pathName === '/bind') return response(200, { ok: true, sessionId: 'sess-1' });
         return response(200, { ok: true });

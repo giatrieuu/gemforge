@@ -356,13 +356,13 @@ function paintAlert(status, info) {
   const text = incompatible
     ? t(
       'popup_version_mismatch_help',
-      "App v$1 (protocol $2); extension v$3 (protocol $4). Open your browser's Extensions page, enable Developer mode, then Update / Reload this extension. If the mismatch remains, use Open extension folder in Chat On Steroids and load that folder. Reload ChatGPT tabs when their active work is finished.",
+      "App v$1 (protocol $2); extension v$3 (protocol $4). Open your browser's Extensions page, enable Developer mode, then Update / Reload this extension. If the mismatch remains, use Open extension folder in GemForge and load that folder. Reload ChatGPT tabs when their active work is finished.",
       [status.appVersion || '?', status.appProtocol ?? '?', status.extensionVersion || '?', status.extensionProtocol ?? '?']
     )
     : pairError && pairError.message
       ? pairError.message
       : pairError && pairError.error === 'secure_storage_unavailable'
-        ? t('popup_secure_storage_unavailable', 'Secure credential storage is unavailable. Open Chat On Steroids for setup instructions.')
+        ? t('popup_secure_storage_unavailable', 'Secure credential storage is unavailable. Open GemForge for setup instructions.')
     : error && Date.now() - error.at < 10 * 60 * 1000
       ? error.text
       : '';
@@ -647,11 +647,11 @@ $('geminiEnrollmentForm').addEventListener('submit', async event => {
     output.textContent = result?.ok
       ? `Paired ${result.tier === 'ultra' ? 'Ultra (Carbon)' : 'Pro (Neon/Hydrogen)'} permanently (auto-renews across restarts).`
       : result?.error === 'gemini_profile_challenge_unverified'
-        ? 'CoS could not verify this Chrome profile. Use the extension popup in the Profile 7 approved in CoS.'
-        : 'Pairing was refused or expired. Start again in the CoS desktop app.';
+        ? 'GemForge could not verify this Chrome profile. Use the extension popup in the exact Chrome profile approved in GemForge.'
+        : 'Pairing was refused or expired. Start again in the GemForge desktop app.';
     if (result?.ok) await checkGeminiPlacementReadiness();
   } catch {
-    output.textContent = 'Could not reach the CoS app. Keep the correct Chrome profile open and try again.';
+    output.textContent = 'Could not reach GemForge. Keep the correct Chrome profile open and try again.';
   } finally { button.disabled = false; }
 });
 
@@ -679,10 +679,10 @@ async function checkGeminiPlacementReadiness() {
       }
     }
     if (!result?.ok) output.textContent = 'Could not check readiness in this browser.';
-    else if (!result.localGrant) output.textContent = 'This browser has no active Gemini grant. Pair once in CoS Settings if not yet enrolled.';
+    else if (!result.localGrant) output.textContent = 'This browser has no active Gemini grant. Pair once in GemForge Settings if not yet enrolled.';
     else if (result.serverProof !== 'accepted') output.textContent = result.serverProof === 'unreachable'
-      ? 'The CoS bridge could not verify this browser session.'
-      : 'CoS rejected this browser session proof. Check the official pairing state in CoS Settings.';
+      ? 'The GemForge bridge could not verify this browser session.'
+      : 'GemForge rejected this browser session proof. Check the pairing state in GemForge Settings.';
     else if (shippedBuild && runningBuild !== shippedBuild)
       output.textContent = 'Reload this existing extension in the approved Chrome profile while idle, then run Check again.';
     else if (result.paused === true)
@@ -724,7 +724,7 @@ $('geminiTogglePause')?.addEventListener('click', async () => {
       paused: !geminiWorkersPausedState
     });
     if (!reply?.ok) {
-      output.textContent = 'Could not update Gemini worker pause state. Check that Chat On Steroids is open.';
+      output.textContent = 'Could not update Gemini worker pause state. Check that GemForge is open.';
     } else {
       await checkGeminiPlacementReadiness();
     }
@@ -748,10 +748,10 @@ $('geminiPrepareWindow').addEventListener('click', async () => {
     });
     output.textContent = result?.ok
       ? 'Dedicated Gemini window ready for background execution (keep unminimized; no focus required).'
-      : 'Prepare refused. Pair this exact dedicated profile with main CoS, or check whether its Gemini window has changed.';
+      : 'Prepare refused. Pair this exact profile with GemForge, or check whether its Gemini window has changed.';
     if (result?.ok) await checkGeminiPlacementReadiness();
   } catch {
-    output.textContent = 'Could not prepare a Gemini window. Check the connected main CoS application.';
+    output.textContent = 'Could not prepare a Gemini window. Check the connected GemForge application.';
   } finally { button.disabled = false; }
 });
 $('geminiReadinessCheck').addEventListener('click', checkGeminiPlacementReadiness);

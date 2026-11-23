@@ -260,7 +260,7 @@ const {
 const { makeTempDir, removeTempDir, SAMPLE_BRIEF, faultGate } = await import('./helpers.js');
 const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
 const { getLog } = await import('../src/main/logger.js');
-const { setShippedExtensionBuildForTest } = await import('../src/main/extension-path.js');
+const { setShippedExtensionBuildForTest, splitGeminiExtensionBuild } = await import('../src/main/extension-path.js');
 const { gitExecutable } = await import('../src/main/project-git.js');
 const { allocWorkerWorkspace, resetWorkerWorktreeRegistryForTests, restoreManagedWorktrees } = await import('../src/main/worktrees/index.js');
 
@@ -533,7 +533,7 @@ beforeAll(async () => {
   };
   await saveConfig(suiteConfig);
   const port = await startBridge();
-  expect(port, 'no loopback port in 8765-8769 was free').not.toBeNull();
+  expect(port, 'no loopback port in 28765-28769 was free').not.toBeNull();
   base = `http://127.0.0.1:${port}`;
 });
 
@@ -590,7 +590,7 @@ describe('lost first-message opening', () => {
     try {
       const status = await request('POST', '/status', { browser, body: { openConversations: [] } });
       expect(status.status).toBe(200);
-      expect(status.body.inputs).toContainEqual({ id: entry.id, conversationId: null, provider: 'chatgpt' });
+      expect(status.body.inputs).toContainEqual({ id: entry.id, conversationId: null, provider: 'gemini' });
       // The opening-custody sweep should reuse the same coherent offer list.
       // Re-evaluating it can repeat per-row session/policy reads and durable
       // scheduled pickup accounting before the browser sees its response.
@@ -606,7 +606,7 @@ describe('lost first-message opening', () => {
         mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
       if (phase !== 'no-handout') {
         const status = await request('POST', '/status', { browser, body: { openConversations: [] } });
-        expect(status.body.inputs).toContainEqual({ id: row.id, conversationId: null, provider: 'chatgpt' });
+        expect(status.body.inputs).toContainEqual({ id: row.id, conversationId: null, provider: 'gemini' });
       }
       if (phase === 'claimed' || phase === 'authorized')
         expect(await input.claimBrowserInput(row.id, '7:document:0', null, true)).not.toBeNull();
@@ -1198,13 +1198,13 @@ describe('who is allowed to talk to it', () => {
   // The suite binds ephemeral ports so it can never collide with the installed app, so the
   // shipped range has to be asserted directly or a typo in it would ship unnoticed.
   it('ships the fixed candidate range the extension scans', () => {
-    expect(DEFAULT_PORTS).toEqual([8765, 8766, 8767, 8768, 8769, 18765, 18766, 18767, 18768, 18769, 38765, 38766, 38767, 38768, 38769]);
+    expect(DEFAULT_PORTS).toEqual([28765, 28766, 28767, 28768, 28769, 29765, 29766, 29767, 29768, 29769, 39765, 39766, 39767, 39768, 39769]);
   });
 
   it('identifies itself to an extension without any credential', async () => {
     const reply = await request('GET', '/hello', { auth: null });
     expect(reply.status).toBe(200);
-    expect(reply.body.app).toBe('chat-on-steroids');
+    expect(reply.body.app).toBe('gemforge');
     // Against the constant, not a literal: what matters is that the handshake reports the
     // build's own version, and a hard-coded number here only ever fails on release day.
     expect(reply.body.version).toBe(APP_VERSION);
@@ -7342,7 +7342,7 @@ describe('delivering a bootstrap', () => {
           {
             kind: 'user_message',
             time: Date.now(),
-            text: 'Continue the previous Chat On Steroids session. Read the handoff below.',
+            text: 'Continue the previous GemForge session. Read the handoff below.',
             messageId: 'boot-resume'
           }
         ]
@@ -11354,11 +11354,11 @@ describe('a worker chat that never opens', () => {
     }
   });
 
-  it.skipIf(process.platform !== 'win32')('rotates a restored Profile 7 proof only after exact storage evidence, and revokes on Disconnect', async () => {
+  it.skipIf(process.platform !== 'win32')('rotates a restored GemForge Profile 8 proof only after exact storage evidence, and revokes on Disconnect', async () => {
     const oldLocal = process.env.LOCALAPPDATA;
     const local = path.join(dir, 'profile-renewal-local');
     const chrome = path.join(local, 'Google', 'Chrome', 'User Data');
-    const profile = path.join(chrome, 'Profile 7');
+    const profile = path.join(chrome, 'Profile 8');
     const extensionBuild = 'c7'.repeat(6);
     const identity = { browser: 'geminiprofile7renewal2026', host: 'browser', extensionBuild };
     const { getSecret } = await import('../src/main/secrets.js');
@@ -11370,7 +11370,7 @@ describe('a worker chat that never opens', () => {
       process.env.LOCALAPPDATA = local;
       await fs.mkdir(profile, { recursive: true });
       await fs.writeFile(path.join(chrome, 'Local State'), JSON.stringify({
-        profile: { info_cache: { 'Profile 7': { user_name: 'fixture@example.test' } } }
+        profile: { info_cache: { 'Profile 8': { user_name: 'fixture@example.test' } } }
       }));
       setShippedExtensionBuildForTest(extensionBuild);
       await setSecret('geminiOwner:pro', '');
@@ -13254,7 +13254,7 @@ describe('unattributed activity recovery', () => {
       {
         kind: 'user_message',
         time: Date.now(),
-        text: '[[CLF-RESUME:O8THi8gMTC6LvH9GLclDIQ]]\n\nContinuing a Chat On Steroids session that was compacted.',
+        text: '[[CLF-RESUME:O8THi8gMTC6LvH9GLclDIQ]]\n\nContinuing a GemForge session that was compacted.',
         messageId: 'm-b-bootstrap'
       }
     ]);
@@ -21517,7 +21517,7 @@ it('preserves pending commands and durable ACK receipts across a port switch', a
   try {
     const { updateConfig } = await import('../src/main/config.js');
     const { publishBridgePortChange } = await import('../src/main/bridge.js');
-    await updateConfig(config => ({ ...config, ui: { ...config.ui, browserBridgePort: 8767 } }), undefined, publishBridgePortChange);
+    await updateConfig(config => ({ ...config, ui: { ...config.ui, browserBridgePort: 28767 } }), undefined, publishBridgePortChange);
     base = `http://127.0.0.1:${bridgePort()}`;
     expect(pendingCommands()).toEqual(pending);
     expect(await readDurable('bridge-commands')).toEqual(before);
@@ -21526,168 +21526,28 @@ it('preserves pending commands and durable ACK receipts across a port switch', a
 });
 
 describe('which extension build is running', () => {
-  it.skipIf(process.platform !== 'win32').each(['/status', '/placement/poll'])(
-    'keeps automatic ChatGPT openings on the ordinary companion of a Windows split install (%s)', async route => {
+  it.skipIf(process.platform !== 'win32')('offers one shared GemForge extension update without split-stamp lockout', async () => {
+    await pair();
     const stableStamp = 'aaaaaaaaaaaa', shippedStamp = 'bbbbbbbbbbbb';
     const stable = path.join(dir, 'extension');
     await fs.mkdir(stable, { recursive: true });
-    await fs.writeFile(path.join(stable, 'build-stamp.txt'), stableStamp + '\n');
-    extensionApp.isPackaged = true;
-    extensionApp.getPath.mockReturnValue(dir);
-    setShippedExtensionBuildForTest(shippedStamp);
-    const ordinary = { extensionBuild: stableStamp, browser: 'ordinarycompanionprofile3', host: 'browser' };
-    // A browser restart can drop native enrollment, while the two installed builds stay distinct.
-    const dedicated = { extensionBuild: shippedStamp, browser: 'dedicatedgeminiprofile7', host: 'browser' };
-    let socket: WebSocket | undefined;
-    try {
-      // The earlier restore fixture temporarily replaces the singleton spawn
-      // callback. Start the real test bridge with its own broker registration.
-      await stopBridge();
-      const port = await startBridge();
-      expect(port).not.toBeNull();
-      base = `http://127.0.0.1:${port}`;
-      await pair();
-      socket = new WebSocket(base.replace('http:', 'ws:') + '/wake', { origin: EXTENSION_ORIGIN });
-      await once(socket, 'open');
-      const authenticated = once(socket, 'message');
-      socket.send(token!);
-      await authenticated;
-      const { enqueueInput } = await import('../src/main/session/input.js');
-      const entry = await enqueueInput({ id: randomUUID(), sessionId: null, text: 'Offline ChatGPT draft',
-        mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
-      const offered = once(socket, 'message');
-      spawn({ workers: [{ task: 'Offline ChatGPT worker', provider: 'chatgpt' }], caller: { conversationId: PRIME_CHAT } });
-      await offered;
-      await vi.waitFor(async () => {
-        const reply = await request('POST', route, { ...dedicated, body: { openConversations: [] } });
-        expect(reply.status).toBe(200);
-        expect(reply.body.placement).toBeNull();
-        const available = await request('GET', '/status', ordinary);
-        expect(available.body.inputs).toContainEqual(expect.objectContaining({ id: entry.id, provider: 'chatgpt' }));
-        expect(available.body.placement).toMatchObject({ provider: 'chatgpt' });
-      }, { timeout: 3000 });
-      const status = await request('GET', '/status', dedicated);
-      expect(status.body.inputs).not.toContainEqual(expect.objectContaining({ id: entry.id }));
-      expect(opened).toEqual([]);
-    } finally {
-      if (socket) { const closed = once(socket, 'close'); socket.close(); await closed; }
-      setShippedExtensionBuildForTest();
-      extensionApp.isPackaged = false;
-      extensionApp.getPath.mockReset();
-    }
-  });
-
-  it.skipIf(process.platform !== 'win32')('keeps the protected shared companion eligible for ordinary work with current Gemini online', async () => {
-    await pair();
-    const stableStamp = 'aaaaaaaaaaaa';
-    const shippedStamp = 'bbbbbbbbbbbb';
-    const stable = path.join(dir, 'extension');
-    await fs.mkdir(stable, { recursive: true });
+    await fs.writeFile(path.join(stable, 'manifest.json'), '{}');
     await fs.writeFile(path.join(stable, 'build-stamp.txt'), stableStamp + '\n');
     extensionApp.isPackaged = true;
     extensionApp.getPath.mockReturnValue(dir);
     setShippedExtensionBuildForTest(shippedStamp);
     try {
-      await request('GET', '/status', { extensionBuild: shippedStamp });
-      const ordinary = { extensionBuild: stableStamp, browser: 'ordinarycompanionprofile3', host: 'browser' };
+      const ordinary = { extensionBuild: stableStamp, browser: 'gemforgegptprofile001', host: 'browser' };
       const status = await request('GET', '/status', ordinary);
       expect(status.status).toBe(200);
-      expect(status.body.extensionUpdate).toBeNull();
-      const attempted = await request('POST', '/commands/redeem', { ...ordinary, body: { id: 'x', client: 'same-host' } });
-      expect(attempted.body.error).toBe('no_such_command');
-      const prepare = await request('POST', '/extension/update', { ...ordinary, body: {} });
-      expect(prepare.body.ready).toBe(false);
-      expect(await fs.readFile(path.join(stable, 'build-stamp.txt'), 'utf8')).toBe(stableStamp + '\n');
+      expect(status.body.extensionUpdate).toMatchObject({ build: shippedStamp });
+      expect(splitGeminiExtensionBuild()).toBeNull();
     } finally {
       setShippedExtensionBuildForTest();
       extensionApp.isPackaged = false;
       extensionApp.getPath.mockReset();
     }
-  });
-
-  it.skipIf(process.platform !== 'win32')(
-    'keeps GPT inputs on the ordinary companion after a hypothetical owner-approved candidate copy, not the Gemini Profile 7 build',
-    async () => {
-      // R5 extension-only picker candidate is not deployed. This fixture only
-      // explores the routing contract after a *future, separately approved*
-      // ordinary companion update. Do not let the distinct Gemini build
-      // inherit GPT work merely because it is the MAIN shipped build.
-      const ordinaryCandidate = 'd5c4ff9b048d';
-      const geminiShipped = '713953146e88';
-      const stable = path.join(dir, 'extension');
-      await fs.mkdir(stable, { recursive: true });
-      await fs.writeFile(path.join(stable, 'build-stamp.txt'), ordinaryCandidate + '\n');
-      extensionApp.isPackaged = true;
-      extensionApp.getPath.mockReturnValue(dir);
-      setShippedExtensionBuildForTest(geminiShipped);
-      const ordinary = { extensionBuild: ordinaryCandidate, browser: 'ordinarycompanionprofile3', host: 'browser' };
-      const gemini = { extensionBuild: geminiShipped, browser: 'dedicatedgeminiprofile7', host: 'browser' };
-      try {
-        await pair();
-        await request('GET', '/status', gemini);
-        const { enqueueInput, resetInputForTests } = await import('../src/main/session/input.js');
-        resetInputForTests();
-        await writeDurableNow('session-input', []);
-        const input = await enqueueInput({ id: randomUUID(), sessionId: null,
-          text: 'R5 offline proposed GPT candidate routing check', mode: 'auto',
-          dueAt: Date.now(), model: null, reasoningEffort: null });
-        const geminiStatus = await request('POST', '/status', { ...gemini, body: { openConversations: [] } });
-        const ordinaryStatus = await request('POST', '/status', { ...ordinary, body: { openConversations: [] } });
-        expect(geminiStatus.body.inputs ?? []).not.toContainEqual(expect.objectContaining({ id: input.id }));
-        expect(ordinaryStatus.body.inputs).toContainEqual(expect.objectContaining({ id: input.id, provider: 'chatgpt' }));
-        expect(ordinaryStatus.body.extensionUpdate).toBeNull();
-        expect((await request('POST', '/commands/redeem', {
-          ...ordinary, body: { id: 'not-a-real-command', client: 'offline-check' }
-        })).body.error).toBe('no_such_command');
-        expect(await fs.readFile(path.join(stable, 'build-stamp.txt'), 'utf8')).toBe(ordinaryCandidate + '\n');
-      } finally {
-        const { resetInputForTests } = await import('../src/main/session/input.js');
-        resetInputForTests();
-        await writeDurableNow('session-input', []);
-        setShippedExtensionBuildForTest();
-        extensionApp.isPackaged = false;
-        extensionApp.getPath.mockReset();
-      }
-    }
-  );
-
-  it.skipIf(process.platform !== 'win32')(
-    'does not give GPT work to a Gemini-only shipped companion when the ordinary build remains protected and old',
-    async () => {
-      const stable = path.join(dir, 'extension');
-      await fs.mkdir(stable, { recursive: true });
-      await fs.writeFile(path.join(stable, 'build-stamp.txt'), '77c75f69cd55\n');
-      extensionApp.isPackaged = true;
-      extensionApp.getPath.mockReturnValue(dir);
-      setShippedExtensionBuildForTest('713953146e88');
-      try {
-        await pair();
-        const { enqueueInput, resetInputForTests } = await import('../src/main/session/input.js');
-        resetInputForTests();
-        await writeDurableNow('session-input', []);
-        const entry = await enqueueInput({ id: randomUUID(), sessionId: null,
-          text: 'R5 offline wrong-target veto', mode: 'auto', dueAt: Date.now(),
-          model: null, reasoningEffort: null });
-        const gemini = await request('POST', '/status', {
-          extensionBuild: '713953146e88', browser: 'dedicatedgeminiprofile7',
-          host: 'browser', body: { openConversations: [] }
-        });
-        const ordinary = await request('GET', '/status', {
-          extensionBuild: '77c75f69cd55', browser: 'ordinarycompanionprofile3', host: 'browser'
-        });
-        expect(gemini.body.inputs ?? []).not.toContainEqual(expect.objectContaining({ id: entry.id }));
-        expect(ordinary.body.inputs).toContainEqual(expect.objectContaining({ id: entry.id, provider: 'chatgpt' }));
-      } finally {
-        const { resetInputForTests } = await import('../src/main/session/input.js');
-        resetInputForTests();
-        await writeDurableNow('session-input', []);
-        setShippedExtensionBuildForTest();
-        extensionApp.isPackaged = false;
-        extensionApp.getPath.mockReset();
-      }
-    }
-  );
-  const SHIPPED = 'a0a0a0a0a0a0';
+  });  const SHIPPED = 'a0a0a0a0a0a0';
   afterEach(() => setShippedExtensionBuildForTest());
 
   it('announces each build once while two browsers alternate, and says when one is not the shipped build', async () => {
@@ -22013,7 +21873,7 @@ describe('worker brief on a computer with its own connector names', () => {
     await saveConfig({ ...previous, connectorSuffix: 'Windows VM' });
     try {
       expect(workerBriefForTests('worker-1', 'Check the tests'))
-        .toContain('Report to prime through the agents tool of Chat On Steroids Core (Windows VM) — ');
+        .toContain('Report to prime through the agents tool of GemForge Core (Windows VM) — ');
     } finally { await saveConfig(previous); }
   });
 });
@@ -22031,7 +21891,7 @@ describe('connector identity through the bridge', () => {
     const conversationId = 'a1a1a1a1-0000-4000-8000-00000000c1d1';
     await request('POST', '/events', { body: { conversationId, events: [{ kind: 'app_sightings', time: Date.now(), apps: [
       { requestId: 'req-renamed', appId: 'asdk_app_6ac261da79588191af4e6096fadeeee2', linkId: 'link_6ac262533e048191933934eaee5cd69f', appName: 'My tools' },
-      { requestId: 'not-ours', appId: 'asdk_app_foreign', linkId: null, appName: 'Chat On Steroids Core' }
+      { requestId: 'not-ours', appId: 'asdk_app_foreign', linkId: null, appName: 'GemForge Core' }
     ] }] } });
     const status = (await request('GET', '/status')).body;
     expect(status.connectorApps.core).toEqual([{ appId: 'asdk_app_6ac261da79588191af4e6096fadeeee2', linkId: 'link_6ac262533e048191933934eaee5cd69f', name: 'My tools' }]);

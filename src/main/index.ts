@@ -34,7 +34,7 @@ import { flushLogBeforeExit, initLogFile, logError, logInfo, logWarn, onLog, sna
 import { noteRuntimeEvent, tallyLogEntry } from './diagnostics-facts.js';
 import { unifiedExecManager } from './codex/manager.js';
 import { workspaceTerminalsExited } from './workspace-terminal.js';
-import { getSecret, initSecretsPath, keychainReadPending } from './secrets.js';
+import { getSecret, initSecretsPath, keychainReadPending, readSecretsFor } from './secrets.js';
 import { mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
 import { installPhonePush, pushToPhone } from './phone-push.js';
 import { noteAutomationChanged, startTelegram, stopTelegram, telegramDestination } from './telegram-app.js';
@@ -164,6 +164,8 @@ const usageWarmup = new AbortController();
 // One instance only: two copies would fight over the tunnel and the config file.
 // The explicit staging opt-in must establish a distinct userData directory and
 // bridge port before Electron obtains this lock; it never changes production.
+app.setName('GemForge');
+app.setPath('userData', path.join(app.getPath('appData'), 'gemforge'));
 const geminiStagingData = configureGeminiStaging(app);
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) {
@@ -202,7 +204,7 @@ function createWindow(): void {
     ...(process.platform === 'darwin' ? { titleBarStyle: 'hidden' as const, titleBarOverlay: true } : {}),
     // Painted before the renderer loads, so a dark window never flashes white.
     backgroundColor: windowBackgroundForTheme(shownTheme(getConfig().ui.theme), getConfig().ui.appearance),
-    title: 'Chat On Steroids',
+    title: 'GemForge',
     webPreferences: {
       zoomFactor: UI_BASE_ZOOM,
       preload: path.join(__dirname, '../preload/index.js'),
@@ -306,7 +308,7 @@ const phoneNeedsYou = (sessionId: string): void => {
     // An approval card that waits, unanswered: Telegram offers Deny under the message (#1934).
     const card = summary?.conversationId ? approvalCardView(summary.conversationId) : null;
     return pushToPhone({ kind: 'needs-you', sessionId,
-      chatTitle: summary?.title || 'Chat On Steroids', conversationId: summary?.conversationId ?? null,
+      chatTitle: summary?.title || 'GemForge', conversationId: summary?.conversationId ?? null,
       ...(card && !card.answer ? { approval: { sessionId, cardId: card.id } } : {}) });
   });
 };
@@ -413,7 +415,7 @@ function refreshTray(): void {
   const label = mainText(connected ? 'Connected' : offline ? (getStatus().offlineCause === 'service' ? 'OpenAI outage' : 'No internet') : 'Not connected');
   tray.setImage(trayIcon(running));
   // Not lowercased: that would break translated nouns ("Keine Internetverbindung").
-  tray.setToolTip(`Chat On Steroids — ${label}`);
+  tray.setToolTip(`GemForge — ${label}`);
   const cosBrowser = loadedCosBrowser();
   tray.setContextMenu(
     Menu.buildFromTemplate([
@@ -503,10 +505,18 @@ void app.whenReady().then(async () => {
   // An absent/unreadable keychain or changed profile marker fails closed.
   // Never restore a staging enrollment into the main app.
   if (process.env.COS_GEMINI_STAGING !== '1') {
-    for (const tier of ['pro', 'ultra'] as const) {
-      const snapshot = await getSecret(`geminiOwner:${tier}`).catch(() => null);
-      mainGeminiBrowserOwner.restoreProtectedSnapshot(tier, snapshot);
+    // One OS-encrypted authority for every named account plus its active selection.
+    // Unknown/invalid snapshots and unavailable keychain reads cannot authorize a browser.
+    const records: Record<string, string> = await readSecretsFor(key => key.startsWith('geminiOwner:'))
+      .catch(() => ({} as Record<string, string>));
+    for (const tier of ['pro', 'ultra'] as const)
+      mainGeminiBrowserOwner.restoreProtectedSnapshot(tier, records[`geminiOwner:${tier}`] ?? null);
+    for (const [key, value] of Object.entries(records)) {
+      const slotId = key.slice('geminiOwner:'.length);
+      if (slotId !== 'pro' && slotId !== 'ultra' && slotId !== 'active')
+        mainGeminiBrowserOwner.restoreProtectedSnapshot(slotId, value);
     }
+    mainGeminiBrowserOwner.restoreActiveSlots(records['geminiOwner:active'] ?? null);
   }
   markStartup('config');
   setRecordingStorageLimit(getConfig().sessions.storageLimitGiB ?? DEFAULT_RECORDING_STORAGE_GIB);

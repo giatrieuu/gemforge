@@ -431,7 +431,7 @@ it('reports a newer schedule store as incompatible instead of claiming there are
     const result = await call('schedules:list');
     expect(result).toEqual({
       ok: false,
-      error: 'These schedules were saved by a newer version of Chat On Steroids. Update the app to change them.'
+      error: 'These schedules were saved by a newer version of GemForge. Update the app to change them.'
     });
     expect(await call('schedules:get', { sessionId: 'future-session-id' })).toEqual(result);
     expect(await readDurable('scheduled-runs')).toEqual(future);
@@ -595,11 +595,11 @@ it('saves port choices, merges stale snapshots and serializes concurrent port ed
   const selection = vi.spyOn(ports, 'bridgePortSelection').mockReturnValue({ candidates: [0], overridden: false });
   try {
     const base = getConfig();
-    const results = await Promise.all([8767, 8768].map(browserBridgePort => save({ ...base, ui: { ...base.ui, browserBridgePort } }, base)));
+    const results = await Promise.all([28767, 28768].map(browserBridgePort => save({ ...base, ui: { ...base.ui, browserBridgePort } }, base)));
     expect(results.every(result => result.ok)).toBe(true);
     const active = bridge.bridgePort();
     expect(await save({ ...base, ui: { ...base.ui, theme: 'light' } }, base)).toMatchObject({ ok: true });
-    expect(getConfig().ui).toMatchObject({ browserBridgePort: 8768, theme: 'light' });
+    expect(getConfig().ui).toMatchObject({ browserBridgePort: 28768, theme: 'light' });
     expect(bridge.bridgePort()).toBe(active);
   } finally { selection.mockRestore(); }
 });
@@ -614,7 +614,7 @@ it('rejects occupied port edits through Settings IPC and preserves the old bridg
   const selection = vi.spyOn(ports, 'bridgePortSelection').mockReturnValue({ candidates: [(blocker.address() as { port: number }).port], overridden: false });
   try {
     const base = getConfig(); const disk = await fs.readFile(path.join(dir, 'config.json'), 'utf8');
-    expect(await save({ ...base, ui: { ...base.ui, browserBridgePort: 8767 } }, base)).toMatchObject({ ok: false });
+    expect(await save({ ...base, ui: { ...base.ui, browserBridgePort: 28767 } }, base)).toMatchObject({ ok: false });
     expect(getConfig()).toBe(base); expect(bridge.bridgePort()).toBe(old);
     expect(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).toBe(disk);
   } finally { selection.mockRestore(); await new Promise<void>(resolve => blocker.close(() => resolve())); }
@@ -623,7 +623,7 @@ it('rejects occupied port edits through Settings IPC and preserves the old bridg
 it('enforces the environment override for explicit edits while accepting unrelated saves', async () => {
   const base = getConfig();
   // vitest.config.ts supplies the real CLF_BRIDGE_PORTS=0 override.
-  const result = await save({ ...base, ui: { ...base.ui, browserBridgePort: 8767 } }, base);
+  const result = await save({ ...base, ui: { ...base.ui, browserBridgePort: 28767 } }, base);
   expect(result).toMatchObject({ ok: false, error: expect.stringContaining('CLF_BRIDGE_PORTS') });
   expect(getConfig().ui.browserBridgePort).toBe('auto');
   const unrelated = await save({ ...base, ui: { ...base.ui, theme: 'light' } }, base);
@@ -1343,11 +1343,17 @@ describe('bounded IPC identities and OS launch results', () => {
 
   it('opens the extension recovery ZIP from the installed app version, never releases/latest', async () => {
     vi.mocked(app.getVersion).mockReturnValueOnce('1.8.8');
-    const reply = await handlers.get('bridge:downloadExtension')!(null, undefined);
-
-    expect(reply).toEqual({ ok: true, data: true });
-    expect(shell.openExternal).toHaveBeenCalledWith(extensionDownloadUrl('1.8.8'));
-    expect(vi.mocked(shell.openExternal).mock.calls[0]?.[0]).not.toContain('/releases/latest/');
+    const old = process.env.GEMFORGE_RELEASE_REPOSITORY;
+    process.env.GEMFORGE_RELEASE_REPOSITORY = 'fixtures/gemforge';
+    try {
+      const reply = await handlers.get('bridge:downloadExtension')!(null, undefined);
+      expect(reply).toEqual({ ok: true, data: true });
+      expect(shell.openExternal).toHaveBeenCalledWith(extensionDownloadUrl('1.8.8'));
+      expect(vi.mocked(shell.openExternal).mock.calls[0]?.[0]).not.toContain('/releases/latest/');
+    } finally {
+      if (old === undefined) delete process.env.GEMFORGE_RELEASE_REPOSITORY;
+      else process.env.GEMFORGE_RELEASE_REPOSITORY = old;
+    }
   });
 
   it('bounds and validates an agent id before it reaches the global broker', async () => {
@@ -1856,16 +1862,12 @@ describe('Commit & PR', () => {
 });
 
 describe('in-app feedback', () => {
-  it("opens GitHub's form filled in, with the app's version, and says nothing was shortened", async () => {
+  it('refuses to open any inherited upstream issue page without a GemForge release repository', async () => {
     vi.mocked(app.getVersion).mockReturnValue('2.1.46');
+    const opened = vi.mocked(shell.openExternal).mock.calls.length;
     const reply = await handlers.get('feedback:openIssue')!(null, { kind: 'bug', what: 'The Stop button stays grey.', frequency: 'Sometimes' });
-    expect(reply).toEqual({ ok: true, data: { trimmed: false } });
-    const url = new URL(vi.mocked(shell.openExternal).mock.calls.at(-1)![0] as string);
-    expect(url.origin + url.pathname).toBe('https://github.com/totec448-spec/chat-on-steroids/issues/new');
-    expect(url.searchParams.get('template')).toBe('bug_report.yml');
-    expect(url.searchParams.get('version')).toBe('2.1.46');
-    expect(url.searchParams.get('operating_system')).toBeTruthy();
-    expect(url.searchParams.get('frequency')).toBe('Sometimes');
+    expect(reply).toEqual({ ok: false, error: 'GemForge issue reporting is unavailable until a GemForge release repository is configured.' });
+    expect(vi.mocked(shell.openExternal).mock.calls.length).toBe(opened);
   });
 
   it.each([
@@ -2986,7 +2988,7 @@ it('saves a diagnostics report through the renderer channel without personal det
     (app as { getPath: typeof getPath }).getPath = getPath;
   }
   const report = await fs.readFile(target, 'utf8');
-  expect(report).toContain('# Chat On Steroids diagnostics report');
+    expect(report).toContain('# GemForge diagnostics report');
   expect(report).toContain('did not report back in time');
   expect(report).toMatch(/open '~[\\/]<p:[0-9a-f]{4}>[\\/]<p:[0-9a-f]{4}>\.xlsx'/);
   for (const personal of ['home-jane', 'Acme', 'invoice', 'jane@example.com', 'Quarterly tax return']) expect(report).not.toContain(personal);
@@ -3136,7 +3138,7 @@ describe('native worker checkout cleanup confirmation', () => {
   };
   const preview = {
     ...offer,
-    workspace: '/approved/.chat-on-steroids-worktrees/owned/checkout',
+    workspace: '/approved/.gemforge-worktrees/owned/checkout',
     branch: 'cos/worker-1',
     headOid: 'a'.repeat(40),
     dirty: true,
@@ -3358,7 +3360,7 @@ describe('settings backup over IPC', () => {
     expect(text).not.toContain(key);
     expect(text).not.toContain(tunnelA);
     expect(text).not.toContain(dir);
-    expect(JSON.parse(text)).toMatchObject({ format: 'chat-on-steroids-settings', version: 1, appVersion: '0.0.0', settings: { readOnly: true, ui: { theme: 'dark' } } });
+    expect(JSON.parse(text)).toMatchObject({ format: 'gemforge-settings', version: 1, appVersion: '0.0.0', settings: { readOnly: true, ui: { theme: 'dark' } } });
     // Not even as an unset (null) entry: this computer's own settings are not in the file at all.
     const settings = JSON.parse(text).settings;
     expect(settings.tunnel?.tunnelId).toBeUndefined();
@@ -3425,7 +3427,7 @@ describe('settings backup over IPC', () => {
   it('refuses a file that is not a backup, and does nothing when a dialog is cancelled', async () => {
     const other = path.join(dir, 'package.json');
     await fs.writeFile(other, JSON.stringify({ name: 'something' }));
-    expect(await pick(other)).toEqual({ ok: false, error: 'This file is not a Chat On Steroids settings backup.' });
+    expect(await pick(other)).toEqual({ ok: false, error: 'This file is not a GemForge settings backup.' });
     vi.mocked(dialog.showOpenDialog).mockResolvedValueOnce({ canceled: true, filePaths: [] });
     expect(await handlers.get('settings:importPick')!(null, undefined)).toEqual({ ok: true, data: null });
     vi.mocked(dialog.showSaveDialog).mockResolvedValueOnce({ canceled: true } as never);
@@ -3750,7 +3752,7 @@ describe('removing a new chat before its first Send is confirmed', () => {
         const row = await outbox.enqueueInput(args);
         expect(row).toMatchObject({ id, opening: true, state: 'queued', sessionId: id });
         expect(await getSession(id)).not.toBeNull();
-        expect(await outbox.pendingBrowserInputs()).toContainEqual({ id, conversationId: null, provider: 'chatgpt' });
+        expect(await outbox.pendingBrowserInputs()).toContainEqual({ id, conversationId: null, provider: 'gemini' });
         if (state !== 'queued') expect(await outbox.claimBrowserInput(id, 'test-page', null, true)).not.toBeNull();
         if (state === 'authorized') expect(await outbox.authorizeBrowserInput(id, 'test-page', null)).toBe(true);
         const other = await outbox.enqueueInput({ ...args, id: randomUUID(), text: 'Another queued opening' });

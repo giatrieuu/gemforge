@@ -1,11 +1,10 @@
 {
-  "name": "chat-on-steroids",
+  "name": "gemforge",
   "version": "2.1.54",
-  "description": "Local coding bridge for ChatGPT over MCP, with native desktop control and approved-folder capability limits.",
+  "description": "GemForge desktop workspace for Gemini and ChatGPT orchestration with secure local MCP tools.",
   "license": "MIT",
-  "author": "Chat On Steroids",
-  "homepage": "https://github.com/totec448-spec/chat-on-steroids",
-  "desktopName": "com.chatonsteroids.app.desktop",
+  "author": "GemForge",
+  "desktopName": "com.gemforge.app.desktop",
   "main": "out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",

@@ -2300,14 +2300,14 @@ describe('desktop input delivery and helper ownership', () => {
   });
 
   it.each([
-    ['the reported Core app', { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat On Steroids Core' }, { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat On Steroids Core' }],
+    ['the reported Core app', { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'GemForge Core' }, { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'GemForge Core' }],
     ['no report', null, null],
     ['an ambiguous report', { path: null, name: null }, null],
-    ['a malformed path', { path: 'https://evil.example/', name: 'Chat On Steroids Core' }, null]
+    ['a malformed path', { path: 'https://evil.example/', name: 'GemForge Core' }, null]
   ])('mentions %s on a desktop-delivered prompt (#861)', async (_case, report, expected) => {
     live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop', plugins: 'Chat On Steroids Plugins' } }),
+        core: 'GemForge Core', desktop: 'GemForge Desktop', plugins: 'GemForge Plugins' } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed() } })
     });
     await settle();
@@ -2328,17 +2328,17 @@ describe('desktop input delivery and helper ownership', () => {
 
   it.each([
     ['its own suffixed Core among both computers\' Cores', [
-      { name: 'Chat On Steroids Core', path: 'app://asdk_app_mac1111' },
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win2222' }
-    ], { path: 'app://asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' }],
-    ['nothing when only the other computer\'s Core is listed', [{ name: 'Chat On Steroids Core', path: 'app://asdk_app_mac1111' }], null],
-    ['nothing when its own name is ambiguous', [{ name: 'Chat On Steroids Core (Windows)', path: null }], null]
+      { name: 'GemForge Core', path: 'app://asdk_app_mac1111' },
+      { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win2222' }
+    ], { path: 'app://asdk_app_win2222', name: 'GemForge Core (Windows)' }],
+    ['nothing when only the other computer\'s Core is listed', [{ name: 'GemForge Core', path: 'app://asdk_app_mac1111' }], null],
+    ['nothing when its own name is ambiguous', [{ name: 'GemForge Core (Windows)', path: null }], null]
   ])('mentions %s on a computer with its own connector names', async (_case, candidates, expected) => {
     // One ChatGPT account on two computers: the page lists every Core, and this install mentions
     // the one with its own name, so its prompts reach its own tools and never the other computer.
     live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } }),
+        core: 'GemForge Core (Windows)', desktop: 'GemForge Desktop (Windows)', plugins: 'GemForge Plugins (Windows)' } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed() } })
     });
     await settle();
@@ -2350,7 +2350,7 @@ describe('desktop input delivery and helper ownership', () => {
       live!.document.querySelector('#prompt-textarea')!.textContent = '';
     });
     const adapter = (live.window as any).CLF_DOM;
-    expect(adapter.connectorNames()).toEqual(['Chat On Steroids Core (Windows)', 'Chat On Steroids Desktop (Windows)', 'Chat On Steroids Plugins (Windows)']);
+    expect(adapter.connectorNames()).toEqual(['GemForge Core (Windows)', 'GemForge Desktop (Windows)', 'GemForge Plugins (Windows)']);
     const send = adapter.send;
     const mentions: unknown[] = [];
     adapter.send = (options: { mention?: unknown }) => { mentions.push(options.mention ?? null); return send({ ...options, mention: null }); };
@@ -2359,10 +2359,10 @@ describe('desktop input delivery and helper ownership', () => {
   });
 
   it.each([
-    ['the remembered Core before the page lists its apps', 'Chat On Steroids Core (Windows)', null,
-      { path: 'app://asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' }],
-    ['nothing when the remembered Core has another name', 'Chat On Steroids Core', null, null],
-    ['nothing once the page\'s complete list lacks this Core', 'Chat On Steroids Core (Windows)',
+    ['the remembered Core before the page lists its apps', 'GemForge Core (Windows)', null,
+      { path: 'app://asdk_app_win2222', name: 'GemForge Core (Windows)' }],
+    ['nothing when the remembered Core has another name', 'GemForge Core', null, null],
+    ['nothing once the page\'s complete list lacks this Core', 'GemForge Core (Windows)',
       { type: 'cos-core-mention', path: null, name: null, candidates: [], pluginList: true }, null]
   ] as const)('mentions %s in a fresh tab (#1086)', async (_case, rememberedName, pageList, expected) => {
     // A worker's fresh tab can send before its own plugin list arrives. Its first message then went
@@ -2370,7 +2370,7 @@ describe('desktop input delivery and helper ownership', () => {
     // the worker's calls to that computer's plain Core. Another tab's sighting stands in.
     live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' },
+        core: 'GemForge Core (Windows)', desktop: 'GemForge Desktop (Windows)', plugins: 'GemForge Plugins (Windows)' },
         ownCoreApp: { appId: 'asdk_app_win2222', name: rememberedName } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed() } })
     });
@@ -2392,7 +2392,7 @@ describe('desktop input delivery and helper ownership', () => {
 
   it('takes no Core for its own while the app has not named it', async () => {
     // Seen live (2026-10-11): a suffixed computer's fresh tab got the plugin list before the app's
-    // names, matched the plain "Chat On Steroids Core" (the other computer's) and reported it as
+    // names, matched the plain "GemForge Core" (the other computer's) and reported it as
     // its own. The worker remembered it under this computer's name, and a later Compact & Resume
     // bootstrap mentioned the other computer's Core, whose sandbox refused the chat's calls.
     const asks: any[] = [];
@@ -2404,8 +2404,8 @@ describe('desktop input delivery and helper ownership', () => {
     await settle();
     live.window.dispatchEvent(new live.window.MessageEvent('message', {
       source: live.window as unknown as Window, origin: 'https://chatgpt.com', data: { type: 'cos-core-mention', path: null, name: null,
-        candidates: [{ name: 'Chat On Steroids Core', path: 'app://asdk_app_mac1111' },
-          { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win2222' }], pluginList: true } }));
+        candidates: [{ name: 'GemForge Core', path: 'app://asdk_app_mac1111' },
+          { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win2222' }], pluginList: true } }));
     await settle();
     expect(asks).toEqual([]);
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
@@ -2427,9 +2427,9 @@ describe('desktop input delivery and helper ownership', () => {
     // computer's app. The app's proven Core id outranks it.
     live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' },
-        connectorApps: { core: [{ appId: 'asdk_app_win2222', linkId: 'link_w', name: 'Chat On Steroids Core (Windows)' }], desktop: [], plugins: [] },
-        ownCoreApp: { appId: 'asdk_app_mac1111', name: 'Chat On Steroids Core (Windows)' } }),
+        core: 'GemForge Core (Windows)', desktop: 'GemForge Desktop (Windows)', plugins: 'GemForge Plugins (Windows)' },
+        connectorApps: { core: [{ appId: 'asdk_app_win2222', linkId: 'link_w', name: 'GemForge Core (Windows)' }], desktop: [], plugins: [] },
+        ownCoreApp: { appId: 'asdk_app_mac1111', name: 'GemForge Core (Windows)' } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed() } })
     });
     await settle();
@@ -2493,69 +2493,69 @@ describe('desktop input delivery and helper ownership', () => {
   it('keeps the plain names for a status reply that carries foreign or malformed names', async () => {
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat On Steroids Backup', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } })
+        core: 'GemForge Backup', desktop: 'GemForge Desktop (Windows)', plugins: 'GemForge Plugins (Windows)' } })
     });
     await settle();
-    expect((live.window as any).CLF_DOM.connectorNames()).toEqual(['Chat On Steroids Core', 'Chat On Steroids Desktop', 'Chat On Steroids Plugins']);
+    expect((live.window as any).CLF_DOM.connectorNames()).toEqual(['GemForge Core', 'GemForge Desktop', 'GemForge Plugins']);
   });
 
   it.each([
     ['default remains Core', false, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, {}],
+      { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'GemForge Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'GemForge Core (Windows)' }, {}],
     ['opt-in selects this computer\'s Plugins', true, [
-      { name: 'Chat On Steroids Plugins', path: 'app://asdk_app_other_plugins' },
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_plugins', name: 'Chat On Steroids Plugins (Windows)' }, {}],
+      { name: 'GemForge Plugins', path: 'app://asdk_app_other_plugins' },
+      { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'GemForge Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_plugins', name: 'GemForge Plugins (Windows)' }, {}],
     // Without this computer's own Plugins app the message keeps Core: never another computer's
     // app, and never no app at all on an account that attaches apps only when mentioned (#861).
     ['opt-in never substitutes another computer\'s Plugins and keeps Core', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins', path: 'app://asdk_app_other_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, {}],
+      { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'GemForge Plugins', path: 'app://asdk_app_other_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'GemForge Core (Windows)' }, {}],
     ['opt-in does not use ambiguous Plugins and keeps Core', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: null }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, {}],
+      { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'GemForge Plugins (Windows)', path: null }
+    ], { path: 'app://asdk_app_win_core', name: 'GemForge Core (Windows)' }, {}],
     ['opt-in with the Core mention off sends no app when Plugins is missing', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' }
+      { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win_core' }
     ], null, { mentionCore: false }],
     ['opt-in with the Core mention off still uses this computer\'s Plugins', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_plugins', name: 'Chat On Steroids Plugins (Windows)' }, { mentionCore: false }],
+      { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'GemForge Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_plugins', name: 'GemForge Plugins (Windows)' }, { mentionCore: false }],
     ['Core-only default keeps Goal on Core', false, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { finishOwner: 'goal-run' }],
+      { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'GemForge Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'GemForge Core (Windows)' }, { finishOwner: 'goal-run' }],
     ['opt-in retains Core for Goal completion', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { finishOwner: 'goal-run' }],
+      { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'GemForge Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'GemForge Core (Windows)' }, { finishOwner: 'goal-run' }],
     ['opt-in retains Core for Loop automation', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { automation: 'loop' }],
+      { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'GemForge Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'GemForge Core (Windows)' }, { automation: 'loop' }],
     ['opt-in retains Core for Goal automation', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { automation: 'goal' }],
+      { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'GemForge Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'GemForge Core (Windows)' }, { automation: 'goal' }],
     // Live 2026-10-16: every ordinary message the app sends carries automation 'off'. Read as "an
     // automated send", it kept Core on all of them and the option never took effect.
     ['opt-in selects Plugins for an ordinary message with automation off', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_plugins', name: 'Chat On Steroids Plugins (Windows)' }, { automation: 'off' }],
+      { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'GemForge Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_plugins', name: 'GemForge Plugins (Windows)' }, { automation: 'off' }],
     ['opt-in retains Core for a fresh-turn rotation', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { purpose: 'rotation' }]
+      { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'GemForge Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'GemForge Core (Windows)' }, { purpose: 'rotation' }]
   ] as const)('selects one managed-message app: %s', async (_case, preferPlugins, candidates, expected, extra) => {
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } }),
+        core: 'GemForge Core (Windows)', desktop: 'GemForge Desktop (Windows)', plugins: 'GemForge Plugins (Windows)' } }),
       activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null,
         userAnchors: [], mentionCore: (extra as { mentionCore?: boolean }).mentionCore ?? true, mentionPlugins: preferPlugins } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed(Object.fromEntries(Object.entries(extra).filter(([key]) => key !== 'mentionCore'))) } })
@@ -2582,21 +2582,21 @@ describe('desktop input delivery and helper ownership', () => {
       { name: '作業用 Tools', path: 'app://asdk_app_win_plugins' }
     ], { path: 'app://asdk_app_win_plugins', name: '作業用 Tools' }, true],
     ['the proven app instead of a same-named different app', [{ appId: 'asdk_app_win_plugins', name: 'Previous name' }], [
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_other_plugins' },
+      { name: 'GemForge Plugins (Windows)', path: 'app://asdk_app_other_plugins' },
       { name: '作業用 Tools', path: 'app://asdk_app_win_plugins' }
     ], { path: 'app://asdk_app_win_plugins', name: '作業用 Tools' }, true],
     ['Core when only a same-named different id is listed', [{ appId: 'asdk_app_win_plugins', name: 'Previous name' }], [
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_other_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, true],
+      { name: 'GemForge Plugins (Windows)', path: 'app://asdk_app_other_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'GemForge Core (Windows)' }, true],
     ['Core when two proven Plugins apps are listed', [
-      { appId: 'asdk_app_win_plugins', name: 'Chat On Steroids Plugins (Windows)' },
+      { appId: 'asdk_app_win_plugins', name: 'GemForge Plugins (Windows)' },
       { appId: 'asdk_app_older_plugins', name: 'Older tools' }
     ], [
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' },
+      { name: 'GemForge Plugins (Windows)', path: 'app://asdk_app_win_plugins' },
       { name: 'Older tools', path: 'app://asdk_app_older_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, true],
+    ], { path: 'app://asdk_app_win_core', name: 'GemForge Core (Windows)' }, true],
     ['nothing from default names before this installation names its apps', [], [
-      { name: 'Chat On Steroids Plugins', path: 'app://asdk_app_other_plugins' }
+      { name: 'GemForge Plugins', path: 'app://asdk_app_other_plugins' }
     ], null, false],
     ['a proven id before configured names arrive', [{ appId: 'asdk_app_win_plugins', name: 'Previous name' }], [
       { name: '作業用 Tools', path: 'app://asdk_app_win_plugins' }
@@ -2605,7 +2605,7 @@ describe('desktop input delivery and helper ownership', () => {
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0,
         ...(namesKnown ? { connectorNames: {
-          core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } } : {}),
+          core: 'GemForge Core (Windows)', desktop: 'GemForge Desktop (Windows)', plugins: 'GemForge Plugins (Windows)' } } : {}),
         connectorApps: { core: [], desktop: [], plugins } }),
       activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null,
         userAnchors: [], mentionCore: true, mentionPlugins: true } }),
@@ -2615,7 +2615,7 @@ describe('desktop input delivery and helper ownership', () => {
     live.window.dispatchEvent(new live.window.MessageEvent('message', {
       source: live.window as unknown as Window, origin: 'https://chatgpt.com',
       data: { type: 'cos-core-mention', candidates: [
-        { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' }, ...candidates
+        { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win_core' }, ...candidates
       ], pluginList: true }
     }));
     let sentMentions: unknown[] = [];
@@ -2644,7 +2644,7 @@ describe('desktop input delivery and helper ownership', () => {
   ] as const)('follows the mention setting when it is off: %s (#952)', async (_case, extra, expected) => {
     // Off is for accounts where ChatGPT reads the mention as "use this app now" and opens a plain
     // question with a probe call. Continue keeps it, Goal's helper never gets it.
-    const core = { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat On Steroids Core' };
+    const core = { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'GemForge Core' };
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null, userAnchors: [], mentionCore: false } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.response ? { ok: true } : { input: claimed({ ...extra }) } })
@@ -2670,10 +2670,10 @@ describe('desktop input delivery and helper ownership', () => {
   ] as const)('leaves the Core mention off only where the app says so: %s', async (_case, extra, expected) => {
     // ChatGPT switches its own image tool off for a message that mentions an app, so the app marks
     // a person's request for a picture; every other message keeps the mention (setting on).
-    const core = { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat On Steroids Core' };
+    const core = { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'GemForge Core' };
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop', plugins: 'Chat On Steroids Plugins' } }),
+        core: 'GemForge Core', desktop: 'GemForge Desktop', plugins: 'GemForge Plugins' } }),
       activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null, userAnchors: [], mentionCore: true } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.response ? { ok: true } : { input: claimed({ ...extra }) } })
     });
@@ -6600,7 +6600,7 @@ describe('the app-owned chronological stream', () => {
       ({ messageId, rawMessageId: messageId, stable: true, rawText, renderedHtml: '' }));
     section.setAttribute('data-clf-fiber-turn', '0');
     await replyFiber([{
-      v: fiberVersion, index: 0, messageId: 'interim-native-X', tool: 'read', app: 'Chat On Steroids Core', answered: true,
+      v: fiberVersion, index: 0, messageId: 'interim-native-X', tool: 'read', app: 'GemForge Core', answered: true,
       conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
     }], [{ turnId: 'interrupted-fold-page', conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', messages,
       calls: [{ messageId: 'interim-native-X', requestId, tool: 'read', order: 0, answered: true }], activities: [],
@@ -7950,10 +7950,10 @@ describe('the app-owned chronological stream', () => {
     blocks[0]!.setAttribute('data-clf-fiber', '0');
     blocks[1]!.setAttribute('data-clf-fiber', '1');
     const rows = (secondAnswered: boolean) => [
-      { v: fiberVersion, index: 0, messageId: 'fiber-one', tool: 'read_file', path: '/Chat On Steroids Core/read_file',
-        app: 'Chat On Steroids Core', answered: true, conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' },
-      { v: fiberVersion, index: 1, messageId: 'fiber-two', tool: 'exec_command', path: '/Chat On Steroids Core/exec_command',
-        app: 'Chat On Steroids Core', answered: secondAnswered, conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
+      { v: fiberVersion, index: 0, messageId: 'fiber-one', tool: 'read_file', path: '/GemForge Core/read_file',
+        app: 'GemForge Core', answered: true, conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' },
+      { v: fiberVersion, index: 1, messageId: 'fiber-two', tool: 'exec_command', path: '/GemForge Core/exec_command',
+        app: 'GemForge Core', answered: secondAnswered, conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
     ];
     const turn = (secondAnswered: boolean) => ({
       turnId: 'page-live-call-gap',
@@ -7979,8 +7979,8 @@ describe('the app-owned chronological stream', () => {
   });
 
   it.each([
-    ['Chat On Steroids Plugins', true],
-    ['Chat On Steroids Backup', false]
+    ['GemForge Plugins', true],
+    ['GemForge Backup', false]
   ] as const)('suppresses only an answered exact supported connector block (%s)', async (app, hidden) => {
     live = await harness(undefined, { activity: () => ({ ok: true, data: {
       entries: [], userAnchors: [{ seq: 0, time: 50, messageId: 'm-exact-block-owner' }], stream: [
@@ -8004,7 +8004,7 @@ describe('the app-owned chronological stream', () => {
 
   it.each([
     ['My tools', true, true],
-    ['Chat On Steroids Plugins', false, false]
+    ['GemForge Plugins', false, false]
   ] as const)('trusts fiber.js\'s own verdict for a connector row (%s, own %s)', async (app, own, hidden) => {
     // A connector renamed in ChatGPT is recognized by its app id in fiber.js (2026-10-11); a
     // same-named app that fiber.js proved foreign stays native.
@@ -8063,7 +8063,7 @@ describe('the app-owned chronological stream', () => {
     blocks.forEach((block, index) => block.setAttribute('data-clf-fiber', String(index)));
     const calls = ['read', secondTool].map((tool, index) => ({ messageId: `result-provider-${index}`, tool, order: index, requestId, answered: true }));
     await replyFiber(calls.map((call, index) => ({ v: fiberVersion, index, ...call, path: null,
-      app: 'Chat On Steroids Core', resource: `/asdk_app_fixture/link_fixture/${call.tool}`,
+      app: 'GemForge Core', resource: `/asdk_app_fixture/link_fixture/${call.tool}`,
       conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' })), [{ turnId: 'result-only-page', calls }]);
     await live.hook.pullActivity(); live.hook.renderStreams();
     expect(overwriteRows(section, '[data-clf-call]')).toHaveLength(1);
@@ -9033,7 +9033,7 @@ describe('the app-owned chronological stream', () => {
     block.setAttribute('data-clf-fiber', '0');
     const bind = async (answered: boolean) => replyFiber([{
       v: fiberVersion, index: 0, messageId: 'fiber-moved-call', tool: 'read_file',
-      path: '/Chat On Steroids Core/read_file', app: 'Chat On Steroids Core', answered,
+      path: '/GemForge Core/read_file', app: 'GemForge Core', answered,
       conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
     }], [{ turnId, calls: [{ messageId: 'fiber-moved-call', tool: 'read_file', order: 0,
       answered, requestId: 'wfr-app-stream' }] }]);
@@ -15393,7 +15393,7 @@ describe('content-script localization', () => {
 
   it('uses the page-local catalog for settings, accessibility and progress labels', async () => {
     live = await harness(undefined, {}, localized({
-      content_settings_aria: 'Chat On Steroids ayarları',
+      content_settings_aria: 'GemForge ayarları',
       content_mode_off: 'Kapalı',
       content_mode_goal: 'Hedef',
       content_mode_loop: 'Döngü',
@@ -15410,8 +15410,8 @@ describe('content-script localization', () => {
     expect(control.querySelector('svg circle')?.getAttribute('r')).toBe('3.1');
     expect(control.querySelector('svg path')?.getAttribute('d')?.startsWith('M19.4 15a1.65')).toBe(true);
     const menu = live.document.querySelector('.clf-menu') as HTMLElement;
-    expect(control.getAttribute('aria-label')).toBe('Chat On Steroids ayarları');
-    expect(menu.getAttribute('aria-label')).toBe('Chat On Steroids ayarları');
+    expect(control.getAttribute('aria-label')).toBe('GemForge ayarları');
+    expect(menu.getAttribute('aria-label')).toBe('GemForge ayarları');
     expect(menu.querySelector('.clf-menu-mode-track')?.getAttribute('aria-label')).toBe('Hedef modu');
     expect([...menu.querySelectorAll('.clf-menu-mode-option')].map(node => node.textContent)).toEqual([
       'Kapalı',
@@ -15926,7 +15926,7 @@ describe('the Compact & resume control', () => {
     expect(state({})).toMatchObject({ mode: 'idle', label: 'Compact', action: 'start' });
     expect(state({ disconnected: true })).toMatchObject({
       mode: 'off',
-      hint: 'Browser connection is disconnected in Chat On Steroids.',
+      hint: 'Browser connection is disconnected in GemForge.',
       action: 'none'
     });
     expect(state({ pressedAt: 900 })).toMatchObject({ mode: 'busy', label: 'Starting…', action: 'none' });
@@ -16593,7 +16593,7 @@ describe('the Compact & resume control', () => {
     live.hook.injectControl();
     const stale =
       '[[CLF-HANDOFF:fedcba9876543210fedcba9876543210]]\n\n' +
-      'Chat On Steroids is compacting this conversation so a fresh chat can continue the work. Stop whatever you were doing and do only this.\n\n' +
+      'GemForge is compacting this conversation so a fresh chat can continue the work. Stop whatever you were doing and do only this.\n\n' +
       'stale rejected handoff prompt';
     live.document.querySelector('#prompt-textarea')!.textContent = stale;
 
@@ -17564,12 +17564,12 @@ describe('the fresh chat the app opened', () => {
   it('mentions this install\'s own Core on the bootstrap before its first status reply', async () => {
     // Seen live (2026-10-11): a computer with a suffix shares its ChatGPT account with another
     // computer. Its resume tab sent the bootstrap before status arrived, matched the plain
-    // "Chat On Steroids Core" (the other computer's) and the new chat called that computer's tools.
+    // "GemForge Core" (the other computer's) and the new chat called that computer's tools.
     let releaseStatus: () => void = () => undefined;
     const statusHeld = new Promise((resolve) => {
       releaseStatus = () => resolve({ connected: true, paired: true, port: 8765, pending: 0 });
     });
-    const names = { core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' };
+    const names = { core: 'GemForge Core (Windows)', desktop: 'GemForge Desktop (Windows)', plugins: 'GemForge Plugins (Windows)' };
     let releaseRedeem: () => void = () => undefined;
     const redeemHeld = new Promise((resolve) => {
       releaseRedeem = () => resolve({
@@ -17597,12 +17597,12 @@ describe('the fresh chat the app opened', () => {
     adapter.send = (options: { mention?: unknown }) => { mentions.push(options.mention ?? null); return send({ ...options, mention: null }); };
     live.window.dispatchEvent(new live.window.MessageEvent('message', {
       source: live.window as unknown as Window, origin: 'https://chatgpt.com', data: { type: 'cos-core-mention', path: null, name: null,
-        candidates: [{ name: 'Chat On Steroids Core', path: 'app://asdk_app_mac1111' },
-          { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win2222' }], pluginList: true } }));
+        candidates: [{ name: 'GemForge Core', path: 'app://asdk_app_mac1111' },
+          { name: 'GemForge Core (Windows)', path: 'app://asdk_app_win2222' }], pluginList: true } }));
     releaseRedeem();
     await settle(200);
     await settle();
-    expect(mentions).toEqual([{ path: 'app://asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' }]);
+    expect(mentions).toEqual([{ path: 'app://asdk_app_win2222', name: 'GemForge Core (Windows)' }]);
     releaseStatus();
     await settle();
   });
@@ -18773,7 +18773,7 @@ describe('the fresh chat the app opened', () => {
             type: 'worker',
             text: `${task}
 
-(You are a worker agent in a Chat On Steroids multi-agent run.)`,
+(You are a worker agent in a GemForge multi-agent run.)`,
             agent: 'worker-1'
           }
         }),
@@ -18783,7 +18783,7 @@ describe('the fresh chat the app opened', () => {
         document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
           submitted = composerText(document);
           dom.reconfigure({ url: 'https://chatgpt.com/c/22222222-3333-4444-5555-666666666666' });
-          userTurn(document, 'accepted-short-worker', `${task}\n\n(You are a worker agent in a Chat On Steroids multi-agent run.)`, { sent: false });
+          userTurn(document, 'accepted-short-worker', `${task}\n\n(You are a worker agent in a GemForge multi-agent run.)`, { sent: false });
         });
       }
     );
@@ -19249,7 +19249,7 @@ describe('the fresh chat the app opened', () => {
     // tab opens again. The wake waited for an empty editor until its deadline, every time.
     const chat = reclaim ? '25252525-3636-4747-8888-818181818181' : '26262626-3737-4848-8989-828282828282';
     const draft = reclaim
-      ? 'Old instruction.\n\n(Chat On Steroids: you are still worker-1 in the same run, and this is the prime agent talking to you again in the chat you already know. Pick up from what you did here before rather than starting over. Report with agents action=message to="prime" as you go and action=finish when this piece is done.)'
+      ? 'Old instruction.\n\n(GemForge: you are still worker-1 in the same run, and this is the prime agent talking to you again in the chat you already know. Pick up from what you did here before rather than starting over. Report with agents action=message to="prime" as you go and action=finish when this piece is done.)'
       : 'My own note for this worker';
     let redeemCalls = 0;
     let sends = 0;
@@ -21053,7 +21053,7 @@ describe('one live isolated-world recorder per document', () => {
     live = await harness();
     await settle();
     const chat = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
-    const sighting = { requestId: '11111111-2222-4333-8444-555555555555', appId: 'asdk_app_6ac261da', linkId: 'link_6ac26253', appName: 'Chat On Steroids Core' };
+    const sighting = { requestId: '11111111-2222-4333-8444-555555555555', appId: 'asdk_app_6ac261da', linkId: 'link_6ac26253', appName: 'GemForge Core' };
     const publish = (conversationId: string, sightings: unknown[]) => live!.window.dispatchEvent(new live!.window.MessageEvent('message', {
       source: live!.window as unknown as Window, origin: 'https://chatgpt.com',
       data: { type: 'cos-app-sighting', conversationId, sightings }
@@ -24650,7 +24650,7 @@ describe('the goal loop', () => {
       expect(view.mode).toMatchObject({ value: '', note: 'waiting for the app', warn: false, disabled: true });
       expect(view.rows[0]).toMatchObject({ key: 'autoCompact', note: 'waiting for the app', disabled: true });
       expect(view.tip).toBe('Auto-compaction: waiting for the app\nGoal and Loop: waiting for the app');
-      expect(view.objective).toMatchObject({ available: false, unavailable: 'Waiting for Chat On Steroids to answer.' });
+      expect(view.objective).toMatchObject({ available: false, unavailable: 'Waiting for GemForge to answer.' });
       expect(JSON.stringify(view)).not.toMatch(/OpenRouter|API key/);
     });
 
@@ -25788,9 +25788,9 @@ describe('ordinary Continue native recovery', () => {
     live = await harness(`https://chatgpt.com/c/${chat}`);
     await settle();
     const composer = live.document.getElementById('prompt-textarea')!;
-    composer.textContent = '[[CLF-HANDOFF:IRpyIega8lPGQZNCPaB0tQ]]Chat On Steroids is compacting this conversation';
+    composer.textContent = '[[CLF-HANDOFF:IRpyIega8lPGQZNCPaB0tQ]]GemForge is compacting this conversation';
     expect(await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chat })).not.toMatchObject({ why: 'draft' });
-    composer.textContent = 'Chat On Steroids is compacting this conversation';
+    composer.textContent = 'GemForge is compacting this conversation';
     expect(await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chat })).toMatchObject({ safe: false, why: 'draft' });
   });
 
@@ -26026,7 +26026,7 @@ it.each([false, true])('opens the first turn of a prompt sent with an app mentio
     const node = live!.document.createElement('span');
     node.setAttribute('data-prompt-link-href', 'app://asdk_app_fixture');
     node.setAttribute('app-mention-path', 'app://asdk_app_fixture');
-    node.textContent = 'Chat On Steroids Core';
+    node.textContent = 'GemForge Core';
     parent.append(node);
   };
   if (chip) addChip(box);

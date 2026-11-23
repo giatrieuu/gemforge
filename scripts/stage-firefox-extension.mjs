@@ -34,7 +34,7 @@ export function firefoxManifest(source, build = '') {
       id: FIREFOX_ADDON_ID,
       // 140 is the ESR line, and the first with tab groups and data_collection_permissions.
       strict_min_version: '140.0',
-      update_url: FIREFOX_UPDATE_URL,
+      ...(FIREFOX_UPDATE_URL ? { update_url: FIREFOX_UPDATE_URL } : {}),
       data_collection_permissions: {
         required: ['personalCommunications', 'websiteContent']
       }

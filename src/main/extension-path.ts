@@ -29,7 +29,7 @@ import {
 import path from 'node:path';
 import { app } from 'electron';
 
-const MATERIALIZED_FINGERPRINT = '.chat-on-steroids-source';
+const MATERIALIZED_FINGERPRINT = '.gemforge-source';
 const PUBLISH_LAST = new Set(['manifest.json', MATERIALIZED_FINGERPRINT]);
 
 function extensionFingerprint(root: string): string {
@@ -66,7 +66,7 @@ function validExtension(dir: string): boolean {
 }
 
 export function preservesSharedExtension(): boolean {
-  return process.platform === 'win32' && app?.isPackaged === true && process.env.COS_GEMINI_STAGING !== '1';
+  return false;
 }
 
 function materializedFingerprint(dir: string): string | null {

@@ -26,7 +26,7 @@ function workflow(options: { unchanged?: boolean; deny?: boolean; navigateDuring
   });
   context.ask = ask;
   vm.runInContext(`${section}\nwaitPageView = async (read, current) => current() ? read() : null; globalThis.run = refreshManagedPlugin;`, context);
-  return { click, ask, run: () => (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'Chat On Steroids Core', tools, observeOnly: options.observeOnly }) };
+  return { click, ask, run: () => (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'GemForge Core', tools, observeOnly: options.observeOnly }) };
 }
 it('claims before exactly one click and completes only a newly observed matching schema', async () => {
   const h = workflow();
@@ -54,7 +54,7 @@ it('notices refreshed tools that arrive without any change on the page', async (
   });
   vm.runInContext(`${section}\nglobalThis.run = refreshManagedPlugin;`, context);
   const started = Date.now();
-  expect(await (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'Chat On Steroids Core', tools })).toBe(true);
+  expect(await (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'GemForge Core', tools })).toBe(true);
   expect(Date.now() - started).toBeLessThan(4000);
   expect(click).toHaveBeenCalledTimes(1);
   expect(ask.mock.calls.map(([message]) => message.action)).toEqual(['claim', 'complete']);
@@ -73,7 +73,7 @@ it.each([false, true])('waits for readable tool schemas before claim (navigation
         tools: ready ? (refreshed ? tools : [{ ...tools[0], description: 'Old' }]) : null }) }
   });
   vm.runInContext(`${section}\nglobalThis.run = refreshManagedPlugin;`, context);
-  const pending = (context.run as Function)({ id, appId: null, connectorName: 'Chat On Steroids Core', tools });
+  const pending = (context.run as Function)({ id, appId: null, connectorName: 'GemForge Core', tools });
   expect(ask).not.toHaveBeenCalled(); expect(click).not.toHaveBeenCalled();
   ready = true;
   if (navigate) context.epoch = 2;
@@ -94,7 +94,7 @@ it('keeps a loading settings index pending and restores custody after its instal
       pluginRefreshView: () => ({ appId: 'asdk_app_synthetic' }) }
   });
   vm.runInContext(`${section}\nwaitPageView = async (read, current) => current() ? read() : null; globalThis.run = refreshManagedPlugin;`, context);
-  const run = () => (context.run as Function)({ id, appId: null, connectorName: 'Chat On Steroids Core', tools });
+  const run = () => (context.run as Function)({ id, appId: null, connectorName: 'GemForge Core', tools });
   expect(await run()).toBe(false);
   expect(ask).not.toHaveBeenCalled(); // no durable missing-plugin verdict while loading
   buttons = [{ click: () => { location.href = 'https://chatgpt.com/#settings/Plugins/plugin_asdk_app_synthetic'; } }];
@@ -116,7 +116,7 @@ it('keeps a legacy known-absent row on its existing failure path', async () => {
     t: (_key: string, fallback: string) => fallback,
     CLF_DOM: { generating: () => false, pluginManagementIdle: () => true, pluginInstalledButtons: () => [] } });
   vm.runInContext(`${section}\nwaitPageView = async (read, current) => current() ? read() : null; globalThis.run = refreshManagedPlugin;`, context);
-  expect(await (context.run as Function)({ id, appId: null, surface: 'core', connectorName: 'Chat On Steroids Core', tools })).toBe(false);
+  expect(await (context.run as Function)({ id, appId: null, surface: 'core', connectorName: 'GemForge Core', tools })).toBe(false);
   expect(ask.mock.calls.map(([message]) => message.action)).toEqual(['fail']);
   expect(assign).not.toHaveBeenCalled();
 });
@@ -139,7 +139,7 @@ it('stops automatic retry when a changed schema has no Refresh control', async (
   expect(h.ask.mock.calls.map(([message]) => message.action)).toEqual(['manual']);
   expect(h.ask.mock.calls[0]?.[0]).toMatchObject({
     appId: 'asdk_app_synthetic',
-    connectorName: 'Chat On Steroids Core',
+    connectorName: 'GemForge Core',
     tools: [{ name: 'read', description: 'Old description.' }]
   });
 });
@@ -210,7 +210,7 @@ it('reports why a page it owns produced no readable view, instead of returning i
     CLF_DOM: { generating: () => false, pluginManagementIdle: () => true, pluginRefreshView: () => null }
   });
   vm.runInContext(`${section}\nwaitPageView = async (read, current) => current() ? read() : null; globalThis.run = refreshManagedPlugin;`, context);
-  expect(await (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'Chat On Steroids Core', tools })).toBe(false);
+  expect(await (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'GemForge Core', tools })).toBe(false);
   expect(ask.mock.calls.map(([message]) => message.action)).toEqual(['fail']);
   expect(String(ask.mock.calls[0]?.[0].error)).toMatch(/card|settings/i);
 });
@@ -242,7 +242,7 @@ function registrationGatedWorkflow(action: 'current' | 'manual' | 'claim' | 'fai
   });
   vm.runInContext(`${askSection}\n${section}\nwaitPageView = async (read, current) => current() ? read() : null; globalThis.run = refreshManagedPlugin;`, context);
   return { click, sendToWorker, location, waiting, release,
-    run: () => (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'Chat On Steroids Core', tools }) as Promise<boolean> };
+    run: () => (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'GemForge Core', tools }) as Promise<boolean> };
 }
 it.each(['current', 'manual', 'claim', 'fail', 'complete'] as const)(
   'keeps %s publication owned across the real document-registration await', async action => {
@@ -266,7 +266,7 @@ const nativeFixtures: JSDOM[] = [];
 afterEach(() => { for (const dom of nativeFixtures.splice(0)) dom.window.close(); });
 function nativeInstalledWorkflow(appId: string | null = null, observeOnly = true, realWait = false) {
   const listed = `https://chatgpt.com/settings/plugins-settings?cos-plugin-refresh=${id}`;
-  const dom = new JSDOM('<main><a href="/settings/plugins-settings/plugin_asdk_app_synthetic"><span>Chat On Steroids Core</span></a></main>', { runScripts: 'outside-only', url: listed });
+  const dom = new JSDOM('<main><a href="/settings/plugins-settings/plugin_asdk_app_synthetic"><span>GemForge Core</span></a></main>', { runScripts: 'outside-only', url: listed });
   nativeFixtures.push(dom);
   Object.defineProperty(dom.window.HTMLElement.prototype, 'getClientRects', { value() { return this.hidden ? [] : [{}]; } });
   dom.window.eval(domSource);
@@ -274,7 +274,7 @@ function nativeInstalledWorkflow(appId: string | null = null, observeOnly = true
   const click = vi.spyOn(link, 'click').mockImplementation(() => {});
   const api = (dom.window as any).CLF_DOM;
   if (appId) {
-    api.setConnectorApps({ core: [{ appId, name: 'Chat On Steroids Core' },
+    api.setConnectorApps({ core: [{ appId, name: 'GemForge Core' },
       { appId: 'asdk_app_other', name: 'Other proven Core' }], desktop: [], plugins: [] });
     link.insertAdjacentHTML('afterend', '<a href="/settings/plugins-settings/plugin_asdk_app_other"><span>Other proven Core</span></a>');
   }
@@ -289,7 +289,7 @@ function nativeInstalledWorkflow(appId: string | null = null, observeOnly = true
     CLF_DOM: { generating: () => false, pluginManagementIdle: () => true, pluginInstalledButtons: installed, pluginRefreshView: view } });
   vm.runInContext(`${section}\n${realWait ? '' : 'waitPageView = async (read, current) => current() ? read() : null;'} globalThis.run = refreshManagedPlugin;`, context);
   return { dom, link, click, installed, view, assign, ask, replace, location, checks,
-    run: () => (context.run as Function)({ id, appId, surface: 'core', connectorName: 'Chat On Steroids Core', tools, observeOnly }) as Promise<boolean> };
+    run: () => (context.run as Function)({ id, appId, surface: 'core', connectorName: 'GemForge Core', tools, observeOnly }) as Promise<boolean> };
 }
 it('navigates the sole reverified native link with custody attached before inspecting its card', async () => {
   const h = nativeInstalledWorkflow();
@@ -303,7 +303,7 @@ it('navigates the sole reverified native link with custody attached before inspe
 });
 it('keeps unambiguous proven-ID discovery before initial enrollment when the installed name changed', async () => {
   const h = nativeInstalledWorkflow(null, false);
-  (h.dom.window as any).CLF_DOM.setConnectorApps({ core: [{ appId: 'asdk_app_synthetic', name: 'Chat On Steroids Core' }], desktop: [], plugins: [] });
+  (h.dom.window as any).CLF_DOM.setConnectorApps({ core: [{ appId: 'asdk_app_synthetic', name: 'GemForge Core' }], desktop: [], plugins: [] });
   h.link.querySelector('span')!.textContent = 'User renamed it 日本語';
   expect(await h.run()).toBe(true);
   expect(h.assign).toHaveBeenCalledExactlyOnceWith(pathRouted);
@@ -314,7 +314,7 @@ it('keeps unambiguous proven-ID discovery before initial enrollment when the ins
 });
 it.each(['unbound', 'bound', 'duplicate'])('inspects a recreated configured-name row only without a bound target or duplicate (%s)', async mode => {
   const h = nativeInstalledWorkflow(mode === 'bound' ? 'asdk_app_previous' : null, mode === 'bound');
-  (h.dom.window as any).CLF_DOM.setConnectorApps({ core: [{ appId: 'asdk_app_previous', name: 'Chat On Steroids Core' }], desktop: [], plugins: [] });
+  (h.dom.window as any).CLF_DOM.setConnectorApps({ core: [{ appId: 'asdk_app_previous', name: 'GemForge Core' }], desktop: [], plugins: [] });
   if (mode === 'duplicate') h.link.after(h.link.cloneNode(true));
   expect(await h.run()).toBe(mode === 'unbound');
   expect(h.assign.mock.calls.map(([url]) => url)).toEqual(mode === 'unbound' ? [pathRouted] : []);
@@ -324,7 +324,7 @@ it.each(['unbound', 'bound', 'duplicate'])('inspects a recreated configured-name
 });
 it.each(['hidden', 'disabled'])('does not replace a proven-ID row that is still installed but unavailable (%s)', async mode => {
   const h = nativeInstalledWorkflow(null, false);
-  (h.dom.window as any).CLF_DOM.setConnectorApps({ core: [{ appId: 'asdk_app_previous', name: 'Chat On Steroids Core' }], desktop: [], plugins: [] });
+  (h.dom.window as any).CLF_DOM.setConnectorApps({ core: [{ appId: 'asdk_app_previous', name: 'GemForge Core' }], desktop: [], plugins: [] });
   const previous = h.dom.window.document.createElement('a');
   previous.href = '/settings/plugins-settings/plugin_asdk_app_previous';
   previous.innerHTML = '<span>Previously renamed 日本語</span>';
@@ -356,7 +356,7 @@ it.each(['configured-hidden', 'configured-disabled', 'proven-hidden', 'proven-di
       const other = h.link.cloneNode(true) as HTMLAnchorElement;
       other.href = '/settings/plugins-settings/plugin_asdk_app_other';
       if (mode.startsWith('proven')) {
-        (h.dom.window as any).CLF_DOM.setConnectorApps({ core: [{ appId: 'asdk_app_other', name: 'Chat On Steroids Core' }], desktop: [], plugins: [] });
+        (h.dom.window as any).CLF_DOM.setConnectorApps({ core: [{ appId: 'asdk_app_other', name: 'GemForge Core' }], desktop: [], plugins: [] });
         other.innerHTML = '<span>Previously renamed 日本語</span>';
       }
       if (mode.endsWith('hidden')) other.hidden = true;
@@ -401,8 +401,8 @@ it.each(['original', 'renamed'])('rechecks the exact enrolled installed link bef
   if (name === 'renamed') h.link.querySelector('span')!.textContent = 'User renamed it 日本語';
   expect(await h.run()).toBe(true);
   expect(h.installed).toHaveBeenCalledTimes(2);
-  expect(h.installed).toHaveBeenNthCalledWith(1, 'Chat On Steroids Core', 'asdk_app_synthetic', 'core', true);
-  expect(h.installed).toHaveBeenNthCalledWith(2, 'Chat On Steroids Core', 'asdk_app_synthetic', 'core', true);
+  expect(h.installed).toHaveBeenNthCalledWith(1, 'GemForge Core', 'asdk_app_synthetic', 'core', true);
+  expect(h.installed).toHaveBeenNthCalledWith(2, 'GemForge Core', 'asdk_app_synthetic', 'core', true);
   expect(h.assign).toHaveBeenCalledExactlyOnceWith(pathRouted);
   expect(h.click).not.toHaveBeenCalled();
   expect(h.view).not.toHaveBeenCalled();
@@ -412,8 +412,8 @@ it.each(['absent', 'duplicate', 'foreign-name', 'button'])('does not bypass inst
   const h = nativeInstalledWorkflow('asdk_app_synthetic');
   if (mode === 'absent') h.link.remove();
   if (mode === 'duplicate') h.link.after(h.link.cloneNode(true));
-  if (mode === 'foreign-name') { h.link.href = '/settings/plugins-settings/plugin_asdk_app_foreign'; h.link.textContent = 'Chat On Steroids Core'; }
-  if (mode === 'button') h.link.outerHTML = '<button><span>Chat On Steroids Core</span></button>';
+  if (mode === 'foreign-name') { h.link.href = '/settings/plugins-settings/plugin_asdk_app_foreign'; h.link.textContent = 'GemForge Core'; }
+  if (mode === 'button') h.link.outerHTML = '<button><span>GemForge Core</span></button>';
   expect(await h.run()).toBe(false);
   expect(h.assign).not.toHaveBeenCalled();
   expect(h.click).not.toHaveBeenCalled();
@@ -472,7 +472,7 @@ it.each(['matching', 'unreadable'])('does not claim or fail after a management r
     t: (_key: string, fallback: string) => fallback,
     CLF_DOM: { generating: () => false, pluginManagementIdle: () => true, pluginRefreshView: () => reading } });
   vm.runInContext(`${section}\nwaitPageView = async (read, current) => { const value = await read(); return current() ? value : null; }; globalThis.run = refreshManagedPlugin;`, context);
-  const pending = (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'Chat On Steroids Core', tools });
+  const pending = (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'GemForge Core', tools });
   location.href = pathRouted.replace('/settings/plugins-settings/', '/plugins/');
   location.pathname = '/plugins/plugin_asdk_app_synthetic';
   release(outcome === 'matching' ? { appId: 'asdk_app_synthetic', tools, refresh: { click } } : null);
@@ -521,7 +521,7 @@ it('owns the path-routed settings page, so an unreadable card is reported rather
     CLF_DOM: { generating: () => false, pluginManagementIdle: () => true, pluginRefreshView: () => null }
   });
   vm.runInContext(`${section}\nwaitPageView = async (read, current) => current() ? read() : null; globalThis.run = refreshManagedPlugin;`, context);
-  expect(await (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'Chat On Steroids Core', tools })).toBe(false);
+  expect(await (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'GemForge Core', tools })).toBe(false);
   expect(ask.mock.calls.map(([message]) => message.action)).toEqual(['fail']);
 });
 
@@ -547,9 +547,9 @@ it('continues from the installed list on the path-routed settings page', async (
       pluginRefreshView: () => ({ appId: 'asdk_app_synthetic' }) }
   });
   vm.runInContext(`${section}\nwaitPageView = async (read, current) => current() ? read() : null; globalThis.run = refreshManagedPlugin;`, context);
-  expect(await (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'Chat On Steroids Core', tools })).toBe(true);
+  expect(await (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'GemForge Core', tools })).toBe(true);
   expect(assign).toHaveBeenCalledExactlyOnceWith(pathRouted);
-  expect(await (context.run as Function)({ id, appId: null, connectorName: 'Chat On Steroids Core', tools })).toBe(true);
+  expect(await (context.run as Function)({ id, appId: null, connectorName: 'GemForge Core', tools })).toBe(true);
   expect(replace).toHaveBeenCalledExactlyOnceWith(undefined, '', pathRouted);
   expect(ask).not.toHaveBeenCalled();
 });
@@ -576,7 +576,7 @@ it('refreshes a settled empty Plugins page and passes its tunnel id to the claim
     CLF_DOM: { generating: () => false, pluginManagementIdle: () => true,
       pluginRefreshView: () => ({ appId: 'asdk_app_synthetic', refresh, tunnelId: 'tunnel_synthetic01', settled: true, tools: refreshed ? tools : [] }) } });
   vm.runInContext(`${section}\n${ticking}; globalThis.run = refreshManagedPlugin;`, context);
-  expect(await (context.run as Function)({ id, appId: null, connectorName: 'Chat On Steroids Plugins', tools })).toBe(true);
+  expect(await (context.run as Function)({ id, appId: null, connectorName: 'GemForge Plugins', tools })).toBe(true);
   expect(click).toHaveBeenCalledTimes(1);
   expect(ask.mock.calls.map(([message]) => message.action)).toEqual(['claim', 'complete']);
   expect(ask.mock.calls[0]?.[0]).toMatchObject({ tunnelId: 'tunnel_synthetic01', tools: [] });
@@ -590,7 +590,7 @@ it.each(['claim', 'current'])('forwards the page tunnel id for %s from the exten
   const context = vm.createContext({ call, ownsDocument: () => true, maintain: () => {}, pluginRefreshMarker: () => id,
     chrome: { tabs: { get: async () => ({ url: pathRouted }) } } });
   vm.runInContext(`globalThis.handlers = {\n${handler}\n};`, context);
-  const send = (tunnelId: unknown) => (context.handlers as any).plugin_refresh({ action, id, appId: 'asdk_app_synthetic', connectorName: 'Chat On Steroids Desktop', tools, tunnelId }, null, { tab: 7 });
+  const send = (tunnelId: unknown) => (context.handlers as any).plugin_refresh({ action, id, appId: 'asdk_app_synthetic', connectorName: 'GemForge Desktop', tools, tunnelId }, null, { tab: 7 });
   await send('tunnel_synthetic01');
   expect(JSON.parse(call.mock.calls[0]![1].body)).toMatchObject({ action, tunnelId: 'tunnel_synthetic01' });
   await send('tunnel_x"; drop');
@@ -610,7 +610,7 @@ it('waits for the Refresh control that renders just after the tools, and settles
     CLF_DOM: { generating: () => false, pluginManagementIdle: () => true,
       pluginRefreshView: () => ({ appId: 'asdk_app_synthetic', settled: true, refresh: ++reads > 1 ? refresh : null, tools: [{ ...tools[0], description: 'Old' }] }) } });
   vm.runInContext(`${section}\n${ticking}; globalThis.run = refreshManagedPlugin;`, context);
-  await (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'Chat On Steroids Core', tools });
+  await (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'GemForge Core', tools });
   expect(ask.mock.calls.map(([message]) => message.action)[0]).toBe('claim');
   expect(click).toHaveBeenCalledTimes(1);
   expect(reads).toBeGreaterThanOrEqual(1 + 1500 / 250);
@@ -623,7 +623,7 @@ it('reports a missing Refresh control only after it stayed absent', async () => 
     CLF_DOM: { generating: () => false, pluginManagementIdle: () => true,
       pluginRefreshView: () => (++reads, { appId: 'asdk_app_synthetic', settled: true, refresh: null, tools: [{ ...tools[0], description: 'Old' }] }) } });
   vm.runInContext(`${section}\n${ticking}; globalThis.run = refreshManagedPlugin;`, context);
-  await (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'Chat On Steroids Core', tools });
+  await (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'GemForge Core', tools });
   expect(ask.mock.calls.map(([message]) => message.action)).toEqual(['manual']);
   expect(reads).toBeGreaterThanOrEqual(1 + 4000 / 250);
 });
@@ -644,7 +644,7 @@ it('waits for slow provider settings hydration without consuming inspection fail
   });
   try {
     vm.runInContext(`${section}\nglobalThis.run = refreshManagedPlugin;`, context);
-    const pending = (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'Chat On Steroids Core', tools });
+    const pending = (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'GemForge Core', tools });
     await vi.advanceTimersByTimeAsync(20_000);
     expect(ask).not.toHaveBeenCalled();
     ready = true;

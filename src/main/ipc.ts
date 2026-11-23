@@ -139,6 +139,7 @@ import {
   unpair,
   mainGeminiWorkersPaused,
   setGeminiWorkersPaused,
+  selectGeminiEnrollment,
   revokeGeminiEnrollment,
   followChatInBackground,
   browserPickupContext,
@@ -730,7 +731,7 @@ const SCHEDULE_SAFE_ERRORS = new Set([
   'The session exists but its metadata could not be read.',
   'Could not read scheduled-runs state',
   'The saved manual run id belongs to a different scheduled message.',
-  'These schedules were saved by a newer version of Chat On Steroids. Update the app to change them.',
+  'These schedules were saved by a newer version of GemForge. Update the app to change them.',
   'This chat is not connected to a ChatGPT conversation yet.',
   'Write the message to send.',
   'Choose a schedule that runs at least once an hour apart.',
@@ -848,62 +849,78 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   // authorize itself, supply a browser ID, receive proof or pick a bridge port.
   // A paired extension must separately claim the one-time code in ITS popup.
   handle('gemini:enrollmentStart', async payload => {
-    const { tier } = z.object({ tier: z.enum(['pro', 'ultra']) }).strict().parse(payload);
+    const { tier, name } = z.object({ tier: z.enum(['pro', 'ultra']),
+      name: z.string().trim().min(1).max(80).optional() }).strict().parse(payload);
     if (process.env.COS_GEMINI_STAGING === '1')
-      throw new Error('Enroll Gemini only from the main Chat On Steroids application');
+      throw new Error('Enroll Gemini only from the main GemForge application');
     const owner = getWindow();
     const selection = owner && !owner.isDestroyed()
       ? await dialog.showOpenDialog(owner, {
-        title: 'Choose the approved Gemini Chrome profile folder (dedicated or Profile 7)',
+        ...dialogLabel('Choose a Gemini Chrome profile folder'),
         properties: ['openDirectory']
       })
       : { canceled: true, filePaths: [] as string[] };
     if (selection.canceled || !selection.filePaths[0]) return { state: 'cancelled' as const };
     const { response } = await dialog.showMessageBox({
       type: 'warning',
-      title: 'Approve the Gemini browser profile?',
-      message: `Connect a Gemini ${tier === 'ultra' ? 'Ultra / Carbon' : 'Pro / Neon & Hydrogen'} browser`,
-      detail: 'Confirm the selected folder is either the originally dedicated Gemini Chrome profile or the expressly approved Chrome Profile 7 for Gemini Pro. Once paired, this profile stays permanently paired across restarts unless you click Unpair or switch Google accounts. Keep a separate Gemini-only window unminimized for background workers, and never mix personal tabs or Profile 2/3 into it.',
-      buttons: ['Cancel', 'Approve this exact Gemini profile'],
+      title: mainText('Approve the Gemini browser profile?'),
+      message: mainText('Connect a Gemini {0} browser').replace('{0}', tier === 'ultra' ? 'Ultra / Carbon' : 'Pro / Neon & Hydrogen'),
+      detail: mainText('Choose a registered Chrome profile. GemForge checks metadata and extension proof. CoS Profiles 3 and 7 are excluded. Pairing lasts until unpair or a Google account change.'),
+      buttons: [mainText('Cancel'), mainText('Approve this exact Gemini profile')],
       defaultId: 0,
       cancelId: 0,
       noLink: true
     });
     if (response !== 1) return { state: 'cancelled' as const };
-    const pairing = mainGeminiBrowserOwner.beginNativePairing(tier, selection.filePaths[0]);
+    const label = name ?? `${tier === 'pro' ? 'Pro' : 'Ultra'} ${mainGeminiBrowserOwner.listSlots().filter(slot => slot.tier === tier).length + 1}`;
+    let slotId: string;
+    do { slotId = `slot-${randomUUID().replace(/-/g, '').slice(0, 16)}`; }
+    while (mainGeminiBrowserOwner.slotTier(slotId) !== null);
+    const pairing = mainGeminiBrowserOwner.beginNativePairing(tier, selection.filePaths[0], Date.now(), slotId, label);
     if (!pairing)
-      throw new Error('The selected folder is not a verified approved Gemini profile (dedicated marker or registered Profile 7)');
+      throw new Error('The selected folder is not a verified Chrome profile or is already paired to another account slot');
     await dialog.showMessageBox({
-      type: 'info', title: 'Pair the Gemini extension in the chosen Chrome profile',
-      message: 'Open the CoS extension in that exact approved Chrome profile',
-      detail: `In its Gemini pairing section, enter this one-time code:\n\n${pairing.code}\n\nThe code expires after two minutes. Once claimed, pairing is permanent. Do not enter it in Profile 3 or a different browser.`,
-      buttons: ['OK'], noLink: true
+      type: 'info', title: mainText('Pair the Gemini extension in the chosen Chrome profile'),
+      message: mainText('Open the GemForge extension in that exact Chrome profile'),
+      detail: mainText('Account: {0} ({1}). Enter this one-time extension pairing code: {2}. It expires after two minutes.')
+        .replace('{0}', label).replace('{1}', tier).replace('{2}', pairing.code),
+      buttons: [mainText('OK')], noLink: true
     });
     // The proof is delivered only to the extension that claims the code, not
     // to this renderer or a model-facing tool.
-    return { state: 'awaiting-extension' as const, tier };
+    return { state: 'awaiting-extension' as const, tier, slotId };
   });
   const currentGeminiEnrollmentStatus = () => ({
     pro: mainGeminiBrowserOwner.isEnrolled(),
     ultra: mainGeminiBrowserOwner.isEnrolled(Date.now(), 'ultra'),
-    paused: mainGeminiWorkersPaused()
+    paused: mainGeminiWorkersPaused(),
+    slots: mainGeminiBrowserOwner.listSlots(),
+    activeSlots: mainGeminiBrowserOwner.selectedSlots(),
+    selectedSlot: mainGeminiBrowserOwner.selectedSlot()
   });
   handle('gemini:enrollmentStatus', async () => currentGeminiEnrollmentStatus());
+  handle('gemini:enrollmentSelect', async payload => {
+    const { slotId } = z.object({ slotId: z.string().regex(/^slot-[a-z0-9]{12,32}$|^pro$|^ultra$/) }).strict().parse(payload);
+    await selectGeminiEnrollment(slotId);
+    return currentGeminiEnrollmentStatus();
+  });
   handle('gemini:workersSetPaused', async payload => {
     const { paused } = z.object({ paused: z.boolean() }).strict().parse(payload);
     await setGeminiWorkersPaused(paused);
     return currentGeminiEnrollmentStatus();
   });
   handle('gemini:enrollmentRevoke', async payload => {
-    const { tier } = z.object({ tier: z.enum(['pro', 'ultra']) }).strict().parse(payload);
+    const { slotId } = z.object({ slotId: z.string().regex(/^slot-[a-z0-9]{12,32}$|^pro$|^ultra$/) }).strict().parse(payload);
+    const slot = mainGeminiBrowserOwner.listSlots().find(item => item.id === slotId);
+    if (!slot) throw new Error('Unknown Gemini account slot');
     const owner = getWindow();
-    const label = tier === 'ultra' ? 'Ultra / Carbon' : 'Pro / Neon & Hydrogen';
+    const label = `${slot.label} (${slot.tier})`;
     const boxOptions = {
       type: 'warning' as const,
-      title: 'Unpair Gemini browser profile?',
-      message: `Remove permanent Gemini ${label} pairing?`,
-      detail: 'Chat On Steroids will forget this Gemini profile pairing until you pair it again with a new one-time code. To temporarily stop Gemini workers without re-pairing later, use Pause instead.',
-      buttons: ['Cancel', 'Unpair browser'],
+      title: mainText('Unpair Gemini browser profile?'),
+      message: mainText('Remove permanent Gemini {0} pairing?').replace('{0}', label),
+      detail: mainText('GemForge forgets only this account and browser proof. Other accounts remain paired. Pause instead if you want to keep this pairing.'),
+      buttons: [mainText('Cancel'), mainText('Unpair browser')],
       defaultId: 0,
       cancelId: 0,
       noLink: true
@@ -912,7 +929,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       ? await dialog.showMessageBox(owner, boxOptions)
       : await dialog.showMessageBox(boxOptions);
     if (response !== 1) return { state: 'cancelled' as const, ...currentGeminiEnrollmentStatus() };
-    await revokeGeminiEnrollment(tier);
+    await revokeGeminiEnrollment(slotId);
     return { state: 'revoked' as const, ...currentGeminiEnrollmentStatus() };
   });
   handle('setup:profile', async payload => {
@@ -1183,7 +1200,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const text = await buildBackup({ settings: settingsForBackup(settingsPatch, getConfig()), appVersion: app.getVersion(), now: new Date(),
       ...(keys ? { secrets: { values: keys, passphrase: passphrase! } } : {}) });
     const options: Electron.SaveDialogOptions = { ...dialogLabel('Export settings'),
-      defaultPath: path.join(app.getPath('documents'), `chat-on-steroids-settings-${new Date().toISOString().slice(0, 10)}.json`),
+      defaultPath: path.join(app.getPath('documents'), `gemforge-settings-${new Date().toISOString().slice(0, 10)}.json`),
       filters: [{ name: mainText('Settings backups'), extensions: ['json'] }] };
     const owner = getWindow();
     const chosen = owner && !owner.isDestroyed() ? await dialog.showSaveDialog(owner, options) : await dialog.showSaveDialog(options);
@@ -1659,7 +1676,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('roots:rename', async (payload) => {
     const { name, newName } = renameRoot.parse(payload);
     if (RESERVED_ROOT_NAMES.has(newName)) {
-      throw new SandboxError(`/${newName} is reserved by Chat On Steroids and cannot be used as a folder name`);
+      throw new SandboxError(`/${newName} is reserved by GemForge and cannot be used as a folder name`);
     }
     await updateConfig((config) => {
       if (!config.roots.some((root) => root.name === name)) throw new Error(`/${name} is not an approved folder`);
@@ -2007,7 +2024,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const window = getWindow();
     if (!window || window.isDestroyed() || event.sender !== window.webContents) {
       logInfo('linux screenshot consent: refused because the request was not from the main window');
-      throw new Error('Screenshot permission can be requested only from the Chat On Steroids main window.');
+      throw new Error('Screenshot permission can be requested only from the GemForge main window.');
     }
     if (linuxScreenshotConsentPending) {
       logInfo('linux screenshot consent: refused because another request is already running');
@@ -2110,7 +2127,9 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   });
 
   handle('update:download', async () => {
-    await shell.openExternal(manualDownloadUrl(updateStatus().latest));
+    const url = manualDownloadUrl(updateStatus().latest);
+    if (!url) throw new Error('GemForge updates are unavailable until a GemForge release repository is configured.');
+    await shell.openExternal(url);
     return true;
   });
 
@@ -2628,7 +2647,9 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('bridge:downloadExtension', async () => {
     // This is a recovery path for the extension bundled with *this installed app*. Never use
     // releases/latest here: an old app must not fetch a newer extension with a newer protocol.
-    await shell.openExternal(extensionDownloadUrl(app.getVersion()));
+    const url = extensionDownloadUrl(app.getVersion());
+    if (!url) throw new Error('GemForge extension download is unavailable until a GemForge release repository is configured. Use Open Extension Folder to load the bundled extension.');
+    await shell.openExternal(url);
     return true;
   });
 

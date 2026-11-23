@@ -48,11 +48,12 @@ import { pipeline } from 'node:stream/promises';
 import { app } from 'electron';
 import { logInfo, logWarn } from './logger.js';
 import { APP_VERSION } from './version.js';
+import { gemforgeReleaseRepository } from '../shared/gemforge-release-repo.js';
 import { isNewer, type UpdateStatus } from '../shared/types.js';
 import { canApplyUnreviewedUpstreamUpdate, GEMINI_UPDATE_REVIEW_REASON } from './gemini-updater-policy.js';
 
-const REPO = 'totec448-spec/chat-on-steroids';
-const LATEST_RELEASE_API = `https://api.github.com/repos/${REPO}/releases/latest`;
+const REPO = gemforgeReleaseRepository();
+const LATEST_RELEASE_API = REPO ? `https://api.github.com/repos/${REPO}/releases/latest` : '';
 
 const CHECK_TIMEOUT_MS = 15_000;
 /**
@@ -104,9 +105,9 @@ export function stagedArtifact(
 ): { name: string; kind: 'installer' | 'appimage'; target: string } | null {
   if (!packaged) return null;
   if (arch !== 'x64' && arch !== 'arm64') return null;
-  if (platform === 'win32') return { name: `Chat-On-Steroids-Setup-${arch}.exe`, kind: 'installer', target: '' };
+  if (platform === 'win32') return { name: `GemForge-Setup-${arch}.exe`, kind: 'installer', target: '' };
   if (platform === 'linux' && appImage) {
-    return { name: `Chat-On-Steroids-Linux-${arch}.AppImage`, kind: 'appimage', target: appImage };
+    return { name: `GemForge-Linux-${arch}.AppImage`, kind: 'appimage', target: appImage };
   }
   return null;
 }
@@ -126,13 +127,14 @@ export function manualDownloadName(
   packaged: boolean = app.isPackaged
 ): string | null {
   if (!packaged || (arch !== 'x64' && arch !== 'arm64')) return null;
-  if (platform === 'darwin') return `Chat-On-Steroids-macOS-${arch}.dmg`;
-  if (platform === 'linux' && !appImage) return `Chat-On-Steroids-Linux-${arch}.deb`;
+  if (platform === 'darwin') return `GemForge-macOS-${arch}.dmg`;
+  if (platform === 'linux' && !appImage) return `GemForge-Linux-${arch}.deb`;
   return null;
 }
 
 /** Where "Get update" sends this installation: its exact file for `version`, else the page. */
 export function manualDownloadUrl(version: string | null, name: string | null = manualDownloadName()): string {
+  if (!REPO) return '';
   const page = `https://github.com/${REPO}/releases/latest`;
   return version && /^\d+\.\d+\.\d+$/.test(version) && name ? `https://github.com/${REPO}/releases/download/v${version}/${name}` : page;
 }
@@ -219,6 +221,7 @@ export async function restoreUpdateHandoff(): Promise<void> {
 }
 
 export function startUpdateChecks(): void {
+  if (!REPO) return; // No live GemForge release source has been approved or configured.
   void restoreUpdateHandoff();
   if (recheck) clearInterval(recheck);
   recheck = setInterval(() => void checkForUpdates(), RECHECK_MS);
@@ -256,6 +259,7 @@ export function checkForUpdatesIfStale(now = Date.now()): Promise<void> {
  * from downloading the same installer twice.
  */
 export function checkForUpdates(): Promise<void> {
+  if (!REPO) return Promise.resolve();
   if (pass) return pass;
   // The pass, its failure and its retry all belong to the reset they started under.
   const run = passGeneration.run(generation, () => runPass()
@@ -434,7 +438,7 @@ async function latestVersionFromPage(): Promise<string> {
     method: 'HEAD',
     signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
     redirect: 'follow',
-    headers: { 'user-agent': `chat-on-steroids/${APP_VERSION}` }
+    headers: { 'user-agent': `gemforge/${APP_VERSION}` }
   });
   if (!response.ok) throw new Error(`the release page answered ${response.status}`);
   let landed: URL | null = null;
@@ -473,7 +477,7 @@ async function get(url: string, timeout: number | AbortSignal, headers: Record<s
   const response = await fetch(url, {
     signal: typeof timeout === 'number' ? AbortSignal.timeout(timeout) : timeout,
     redirect: 'follow',
-    headers: { 'user-agent': `chat-on-steroids/${APP_VERSION}`, ...headers }
+    headers: { 'user-agent': `gemforge/${APP_VERSION}`, ...headers }
   });
   if (!response.ok) throw new Error(`${new URL(url).pathname.split('/').pop()} answered ${response.status}`);
   return response;

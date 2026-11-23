@@ -1101,7 +1101,7 @@
       ? event.data.candidates.slice(0, 16).filter(entry => typeof entry?.name === 'string' && entry.name.length <= 80)
         .map(entry => ({ name: entry.name, path: valid(entry.path) }))
       // An observer from before suffixes names only the plain Core.
-      : event.data.name === 'Chat On Steroids Core' ? [{ name: event.data.name, path: valid(event.data.path) }] : [];
+      : event.data.name === 'GemForge Core' ? [{ name: event.data.name, path: valid(event.data.path) }] : [];
     corePluginList = event.data.pluginList === true;
     reportCorePlugin();
   });
@@ -1555,7 +1555,7 @@
   function setKeepAwake(on) {
     const locks = globalThis.navigator && globalThis.navigator.locks;
     if (on && !keepAwakeRelease && locks && typeof locks.request === 'function') {
-      const name = `chat-on-steroids-keep-awake-${Math.random().toString(36).slice(2, 12).padEnd(8, '0')}`;
+      const name = `gemforge-keep-awake-${Math.random().toString(36).slice(2, 12).padEnd(8, '0')}`;
       let release = null;
       const held = new Promise((resolve) => { release = resolve; });
       keepAwakeRelease = release;
@@ -1668,7 +1668,7 @@
     const takeUtf8 = (value, budget) => {
       if (typeof value !== 'string') return value;
       if (utf8Bytes(value) <= budget) return value;
-      const marker = '\n\n[Chat On Steroids: browser observation truncated to fit transport.]';
+      const marker = '\n\n[GemForge: browser observation truncated to fit transport.]';
       const markerBytes = utf8Bytes(marker);
       let low = 0;
       let high = value.length;
@@ -7725,16 +7725,14 @@
    * like a stranger's — so it produced no attribution evidence and, worse, local rows were
    * classified as ChatGPT-native activity and re-recorded as the assistant's own captions.
    * The names are this install's: the plain ones, or with this computer's suffix when one
-   * ChatGPT account is used on several computers ("Chat On Steroids Core (Windows)"). The other
+   * ChatGPT account is used on several computers ("GemForge Core (Windows)"). The other
    * computer's calls run there, so they are not ours here (CLF_DOM.connectorNames).
    *
-   * Exact names, never a prefix: `Chat On Steroids Backup` would be somebody else's
+   * Exact names, never a prefix: `GemForge Backup` would be somebody else's
    * connector, and a prefix test would have this app vouch for its traffic.
    */
-  const LEGACY_CONNECTORS = ['TobisComputer'];
-
   function ourConnectorApp(name) {
-    return typeof name === 'string' && (CLF_DOM.connectorNames().includes(name) || LEGACY_CONNECTORS.includes(name));
+    return typeof name === 'string' && CLF_DOM.connectorNames().includes(name);
   }
 
   function ourConnectorSeen(seen) {
@@ -8724,7 +8722,7 @@
       return {
         mode: 'off',
         label: t('content_compact', 'Compact'),
-        hint: t('content_browser_disconnected', 'Browser connection is disconnected in Chat On Steroids.'),
+        hint: t('content_browser_disconnected', 'Browser connection is disconnected in GemForge.'),
         action: 'none'
       };
     }
@@ -8732,7 +8730,7 @@
       return {
         mode: 'off',
         label: t('content_compact', 'Compact'),
-        hint: t('content_app_not_running', 'Chat On Steroids is not running on this PC.'),
+        hint: t('content_app_not_running', 'GemForge is not running on this PC.'),
         action: 'none'
       };
     }
@@ -9025,7 +9023,7 @@
             : blocked === 'blocked'
               ? t('content_task_blocked_unavailable', 'This chat is blocked in the app. Release it there to drive it again.')
               : goalUnknown
-              ? t('content_task_waiting_app', 'Waiting for Chat On Steroids to answer.')
+              ? t('content_task_waiting_app', 'Waiting for GemForge to answer.')
               : !hasKey
               ? t('content_task_api_key_unavailable', 'Add an OpenRouter API key in the app first.')
               : ''
@@ -9376,7 +9374,7 @@
       'data-clf-tip',
       t(
         'content_chat_blocked_tip',
-        'This chat is blocked in the Chat On Steroids app: its tool calls are refused and Goal, Loop and auto-compaction are off. To release it, open this chat’s ⋯ menu in the app’s sidebar and choose “Release chat”.'
+        'This chat is blocked in the GemForge app: its tool calls are refused and Goal, Loop and auto-compaction are off. To release it, open this chat’s ⋯ menu in the app’s sidebar and choose “Release chat”.'
       )
     );
     blocked.hidden = true;
@@ -9469,7 +9467,7 @@
     root.className = 'clf-menu';
     root.dataset.clfMenu = '1';
     root.setAttribute('role', 'dialog');
-    root.setAttribute('aria-label', t('content_settings_aria', 'Chat On Steroids settings'));
+    root.setAttribute('aria-label', t('content_settings_aria', 'GemForge settings'));
     root.hidden = true;
     (document.body || document.documentElement).append(root);
     return root;
@@ -10231,7 +10229,7 @@
     // Never disabled any more: it opens a sheet, and a sheet that explains why compaction is
     // unavailable is exactly what somebody clicking a dead button wanted to be told.
     control.button.disabled = false;
-    setAttr(control.button, 'aria-label', t('content_settings_aria', 'Chat On Steroids settings'));
+    setAttr(control.button, 'aria-label', t('content_settings_aria', 'GemForge settings'));
     setAttr(control.button, 'aria-haspopup', 'dialog');
     if (!control.button.hasAttribute('aria-expanded')) control.button.setAttribute('aria-expanded', 'false');
     // The meter only while the button is a button. During a run the control is saying what
@@ -11772,7 +11770,7 @@
    * the person's draft again, which is preserved (#134).
    */
   // ChatGPT's editor keeps paragraphs as elements, so in its text the marker runs straight into the
-  // instruction ("]]Chat On Steroids…"); CONTINUATION_MARKER, which wants a space, missed it live.
+  // instruction ("]]GemForge…"); CONTINUATION_MARKER, which wants a space, missed it live.
   const HANDOFF_MARKED = /^\s*\[\[CLF-HANDOFF:[A-Za-z0-9_-]{16,64}\]\]/;
   /** A composer holding a handoff request this app typed (any attempt's), and no attachment. */
   function handoffMarked(box) {
@@ -12781,7 +12779,7 @@
     if (data.error) return String(data.error).slice(0, 160);
     if (reply.error === 'app_not_found') return t(
       'content_app_not_running',
-      'Chat On Steroids is not running on this PC.'
+      'GemForge is not running on this PC.'
     );
     return reply.error ? String(reply.error).slice(0, 160) : '';
   }
@@ -14282,7 +14280,7 @@
     if (!why) return true;
     if (now - historyRetryHeldToldAt >= 60_000) {
       historyRetryHeldToldAt = now;
-      console.info(`Chat On Steroids: not pressing Retry: ${why}.`);
+      console.info(`GemForge: not pressing Retry: ${why}.`);
     }
     return false;
   }
@@ -14602,7 +14600,7 @@
     limit.published = limit.retryAt;
     emit({
       kind: 'chat_error',
-      text: t('content_history_rate_limited', 'ChatGPT temporarily limited access to this conversation history. Chat On Steroids is pausing automatic recovery until the retry wait ends.'),
+      text: t('content_history_rate_limited', 'ChatGPT temporarily limited access to this conversation history. GemForge is pausing automatic recovery until the retry wait ends.'),
       recoverable: false,
       blocking: true,
       retryAt: limit.retryAt
@@ -16551,7 +16549,7 @@
   // model responses, credentials, command IDs, browser IDs, or file contents.
   // This method cannot arm, dispatch, acknowledge, revive or replay a worker.
   try {
-    if (chrome.runtime?.getManifest?.()?.name === 'Chat On Steroids browser extension') {
+    if (chrome.runtime?.getManifest?.()?.name === 'GemForge browser extension') {
       recorderHandle.geminiMcpSafeDiagnostic = () => {
         if (!alive || !isGeminiProvider()) return null;
         const proof = geminiNativeMcpTurn;

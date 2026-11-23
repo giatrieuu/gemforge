@@ -8,18 +8,31 @@ import type { MainText } from '../shared/main-texts.js';
  * Literal `t()` calls keep the catalog audit able to see each key.
  */
 export function mainTexts(): Record<MainText, string> {
-  return {
+  const translated: Record<MainText, string> = {
+    'Choose a Gemini Chrome profile folder': t('Choose a Gemini Chrome profile folder'),
+    'Approve the Gemini browser profile?': t('Approve the Gemini browser profile?'),
+    'Connect a Gemini {0} browser': t('Connect a Gemini {0} browser'),
+    'Choose a registered Chrome profile. GemForge checks metadata and extension proof. CoS Profiles 3 and 7 are excluded. Pairing lasts until unpair or a Google account change.': t('Choose a registered Chrome profile. GemForge checks metadata and extension proof. CoS Profiles 3 and 7 are excluded. Pairing lasts until unpair or a Google account change.'),
+    'Approve this exact Gemini profile': t('Approve this exact Gemini profile'),
+    'Pair the Gemini extension in the chosen Chrome profile': t('Pair the Gemini extension in the chosen Chrome profile'),
+    'Open the GemForge extension in that exact Chrome profile': t('Open the GemForge extension in that exact Chrome profile'),
+    'Account: {0} ({1}). Enter this one-time extension pairing code: {2}. It expires after two minutes.': t('Account: {0} ({1}). Enter this one-time extension pairing code: {2}. It expires after two minutes.'),
+    'OK': t('OK'),
+    'Unpair Gemini browser profile?': t('Unpair Gemini browser profile?'),
+    'Remove permanent Gemini {0} pairing?': t('Remove permanent Gemini {0} pairing?'),
+    'GemForge forgets only this account and browser proof. Other accounts remain paired. Pause instead if you want to keep this pairing.': t('GemForge forgets only this account and browser proof. Other accounts remain paired. Pause instead if you want to keep this pairing.'),
+    'Unpair browser': t('Unpair browser'),
     'Open': t('Open'),
     'Show browser': t('Show browser'),
     'Hide browser': t('Hide browser'),
     'Connect': t('Connect'),
     'Disconnect': t('Disconnect'),
     'Quit': t('Quit'),
-    'Updating Chat On Steroids': t('Updating Chat On Steroids'),
+    'Updating GemForge': t('Updating GemForge'),
     'Saving your work…': t('Saving your work…'),
     'Waiting for your permission in Windows…': t('Waiting for your permission in Windows…'),
-    'Starting the installer. Chat On Steroids opens again by itself.':
-      t('Starting the installer. Chat On Steroids opens again by itself.'),
+    'Starting the installer. GemForge opens again by itself.':
+      t('Starting the installer. GemForge opens again by itself.'),
     'Connected': t('Connected'),
     'No internet': t('No internet'),
     'OpenAI outage': t('OpenAI outage'),
@@ -28,13 +41,13 @@ export function mainTexts(): Record<MainText, string> {
     'Core connection lost': t('Core connection lost'),
     'Desktop connection lost': t('Desktop connection lost'),
     'Plugins connection lost': t('Plugins connection lost'),
-    'The tunnel disconnected unexpectedly. Open Chat On Steroids to check the connection.':
-      t('The tunnel disconnected unexpectedly. Open Chat On Steroids to check the connection.'),
+    'The tunnel disconnected unexpectedly. Open GemForge to check the connection.':
+      t('The tunnel disconnected unexpectedly. Open GemForge to check the connection.'),
     'Astra is wrapping up': t('Astra is wrapping up'),
     'Send an automatic Goal or write your next instruction.': t('Send an automatic Goal or write your next instruction.'),
     'Send Automatic Goal': t('Send Automatic Goal'),
     'Write Directly': t('Write Directly'),
-    'The Chat On Steroids browser is still running': t('The Chat On Steroids browser is still running'),
+    'The GemForge browser is still running': t('The GemForge browser is still running'),
     'Your chats keep going. Choose Show browser in the tray icon’s menu to bring it back.':
       t('Your chats keep going. Choose Show browser in the tray icon’s menu to bring it back.'),
     'Your chats keep going. Choose Show browser in the menu bar icon’s menu to bring it back.':
@@ -55,10 +68,10 @@ export function mainTexts(): Record<MainText, string> {
     'Save here and replace any existing file?': t('Save here and replace any existing file?'),
     'Save': t('Save'),
     'A chat is waiting for you.': t('A chat is waiting for you.'),
-    'Something failed in Chat On Steroids.': t('Something failed in Chat On Steroids.'),
+    'Something failed in GemForge.': t('Something failed in GemForge.'),
     'A chat finished.': t('A chat finished.'),
     'Finished after {0} min.': t('Finished after {0} min.'),
-    'This is a test from Chat On Steroids. Phone notifications work.': t('This is a test from Chat On Steroids. Phone notifications work.'),
+    'This is a test from GemForge. Phone notifications work.': t('This is a test from GemForge. Phone notifications work.'),
     'Import CoS Pet folder': t('Import CoS Pet folder'),
     'Export settings': t('Export settings'),
     'Import settings': t('Import settings'),
@@ -94,7 +107,7 @@ export function mainTexts(): Record<MainText, string> {
     'Goal result needs review': t('Goal result needs review'),
     'The Goal helper thinks the work is complete, but this has not been checked. Review the chat or send another instruction.':
       t('The Goal helper thinks the work is complete, but this has not been checked. Review the chat or send another instruction.'),
-    'Chat On Steroids wants to use your mouse and keyboard': t('Chat On Steroids wants to use your mouse and keyboard'),
+    'GemForge wants to use your mouse and keyboard': t('GemForge wants to use your mouse and keyboard'),
     'Click': t('Click'),
     'Double-click': t('Double-click'),
     'Type': t('Type'),
@@ -111,16 +124,16 @@ export function mainTexts(): Record<MainText, string> {
     'Open {0}': t('Open {0}'),
     'New chat': t('New chat'),
     'hidden': t('hidden'),
-    'Shared from Chat On Steroids': t('Shared from Chat On Steroids'),
-    'Connected to Chat On Steroids. Its notifications arrive here.': t('Connected to Chat On Steroids. Its notifications arrive here.'),
-    'This code is not valid any more. Get a new one in Chat On Steroids: Settings → Phone notifications → Telegram.': t('This code is not valid any more. Get a new one in Chat On Steroids: Settings → Phone notifications → Telegram.'),
-    'Send /start with the code shown in Chat On Steroids: Settings → Phone notifications → Telegram.': t('Send /start with the code shown in Chat On Steroids: Settings → Phone notifications → Telegram.'),
-    'Chat On Steroids notifications arrive here. Commands: /status, /stop, /pause, /resume. Reply to a notification to send that chat a message.': t('Chat On Steroids notifications arrive here. Commands: /status, /stop, /pause, /resume. Reply to a notification to send that chat a message.'),
+    'Shared from GemForge': t('Shared from GemForge'),
+    'Connected to GemForge. Its notifications arrive here.': t('Connected to GemForge. Its notifications arrive here.'),
+    'This code is not valid any more. Get a new one in GemForge: Settings → Phone notifications → Telegram.': t('This code is not valid any more. Get a new one in GemForge: Settings → Phone notifications → Telegram.'),
+    'Send /start with the code shown in GemForge: Settings → Phone notifications → Telegram.': t('Send /start with the code shown in GemForge: Settings → Phone notifications → Telegram.'),
+    'GemForge notifications arrive here. Commands: /status, /stop, /pause, /resume. Reply to a notification to send that chat a message.': t('GemForge notifications arrive here. Commands: /status, /stop, /pause, /resume. Reply to a notification to send that chat a message.'),
     'I know /status, /stop, /pause, /resume and /help. Reply to a notification to send that chat a message.': t('I know /status, /stop, /pause, /resume and /help. Reply to a notification to send that chat a message.'),
     'Deny': t('Deny'),
     'Denied from Telegram at {0}.': t('Denied from Telegram at {0}.'),
     'Already answered.': t('Already answered.'),
-    'Could not deny it. Open the chat in Chat On Steroids.': t('Could not deny it. Open the chat in Chat On Steroids.'),
+    'Could not deny it. Open the chat in GemForge.': t('Could not deny it. Open the chat in GemForge.'),
     'Stopped.': t('Stopped.'),
     'Nothing is running there.': t('Nothing is running there.'),
     'Nothing is running.': t('Nothing is running.'),
@@ -130,11 +143,11 @@ export function mainTexts(): Record<MainText, string> {
     'Resumed.': t('Resumed.'),
     'It was not paused from here.': t('It was not paused from here.'),
     'No chat was paused from here.': t('No chat was paused from here.'),
-    'Could not do that. Open the chat in Chat On Steroids.': t('Could not do that. Open the chat in Chat On Steroids.'),
+    'Could not do that. Open the chat in GemForge.': t('Could not do that. Open the chat in GemForge.'),
     'Several chats could be meant. Reply to that chat\'s notification with {0}.': t('Several chats could be meant. Reply to that chat\'s notification with {0}.'),
     'On its way to the chat.': t('On its way to the chat.'),
     'Queued: it goes to the chat after its current answer.': t('Queued: it goes to the chat after its current answer.'),
-    'Sending messages to chats from Telegram is off. Turn it on in Chat On Steroids: Settings → Phone notifications → Telegram.': t('Sending messages to chats from Telegram is off. Turn it on in Chat On Steroids: Settings → Phone notifications → Telegram.'),
+    'Sending messages to chats from Telegram is off. Turn it on in GemForge: Settings → Phone notifications → Telegram.': t('Sending messages to chats from Telegram is off. Turn it on in GemForge: Settings → Phone notifications → Telegram.'),
     'That chat cannot take messages from here.': t('That chat cannot take messages from here.'),
     'That notification is too old to answer. Send /status to see your chats.': t('That notification is too old to answer. Send /status to see your chats.'),
     'Nothing is running and nothing waits for you.': t('Nothing is running and nothing waits for you.'),
@@ -143,8 +156,10 @@ export function mainTexts(): Record<MainText, string> {
     'waits for your approval': t('waits for your approval'),
     'working': t('working'),
     '{0} more': t('{0} more'),
-    'This is a test from Chat On Steroids. Telegram notifications work.': t('This is a test from Chat On Steroids. Telegram notifications work.')
+    'This is a test from GemForge. Telegram notifications work.': t('This is a test from GemForge. Telegram notifications work.')
   };
+  // Keep the inherited translation catalog keys stable while displaying GemForge as the app name.
+  return Object.fromEntries(Object.entries(translated).map(([key, value]) => [key, value.replaceAll('GemForge', 'GemForge')])) as Record<MainText, string>;
 }
 
 /** Publishes now and after every language change; a failed hand-over leaves English texts. */

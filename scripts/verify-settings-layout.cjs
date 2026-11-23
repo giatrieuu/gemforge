@@ -213,7 +213,8 @@ app.whenReady().then(async () => {
         }
       }
     }
-    assert.deepEqual(failures, []);
+    if (failures.length) fs.writeFileSync(path.join(output, 'geometry-failures.json'), JSON.stringify(failures, null, 2));
+    assert.deepEqual(failures, [], `Settings geometry violations: ${JSON.stringify(failures, null, 2)}`);
     win.setSize(1440, 950); win.webContents.setZoomFactor(1);
     const review = await js(`(async () => {
       document.querySelectorAll('.panel').forEach(p => p.classList.toggle('is-active', p.dataset.panel === 'chat'));

@@ -1,28 +1,21 @@
-# App icon artwork
+# GemForge App Icon Artwork
 
 The production icon is generated from `app-icon-source.png` by
 `scripts/make-icon.mjs`. Run `npm run icon` to regenerate the Windows ICO, its preview,
-and the four Chrome extension PNGs.
+NSIS installer bitmaps, and the four Chrome extension PNGs.
 
-## 2026-08-21 redesign
+## GemForge Dual-Polarity Fusion (3D)
 
-The app redesign is intentionally monochrome: near-black `#0c0c0e`, warm white
-`#f4f4f6`, rounded geometry, and no decorative brand colour. Five separate concepts were
-generated with the built-in ImageGen tool as transparent, text-free, square logo marks:
+GemForge intentionally replaces upstream CoS's monochrome folder/speech-bubble ribbon
+silhouette with a completely distinct brand emblem so both apps remain unmistakable
+side-by-side on the Windows taskbar, system tray, and Chrome toolbar:
 
-1. a friendly folder/speech-bubble character with two dot eyes;
-2. file and chat panels meeting through a small bridge and spark;
-3. a soft-brutalist file-drawer companion with a speech-bubble handle;
-4. a speech bubble containing a welcoming doorway into a local folder;
-5. one continuous ribbon folding into a folder pocket and conversation tail.
-
-Every prompt required a bold 16 px silhouette, the same black/white palette, generous
-padding, no lettering, no ChatGPT/OpenAI mark, no thin strokes, no colour, and no enclosing
-app-store mockup. Concept 5 was selected because it is the least generic, preserves the old
-folder-plus-conversation meaning, and still reads when reduced to toolbar size.
-
-The checked-in PNG is the selected model output, not a hand-assembled composite. The
-generator decodes that one source without an image dependency, tight-crops its alpha,
-quantizes the slight model shading to the renderer's exact two colours, area-resamples each
-required size, and writes the multi-resolution ICO plus extension assets. This keeps the
-model-created silhouette while making every shipped binary deterministic and reviewable.
+- **Emblem:** Two interlocking 3D refractive crystalline blades — emerald-teal (Gemini
+  Prime) and electric indigo-violet (ChatGPT / Swarm workers) — spiraling around a
+  central 4-point Gemini star core inside a dark obsidian rounded squircle (`#0B0F22`).
+- **True-colour deterministic pipeline:** `scripts/make-icon.mjs` decodes the checked-in
+  non-interlaced 8-bit RGBA `app-icon-source.png` without runtime dependencies, preserves
+  its full 3D colour channels with premultiplied area-resampling, and writes every size
+  from `1024px` (`build/icon.png`) down to `16px` (`build/icon.ico` + extension icons).
+- **In-app stroke mark:** `<g id="i-mark">` in `src/renderer/index.html` renders the
+  matching interlocking arcs + 4-point star on the 24×24 vector grid.

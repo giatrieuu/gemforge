@@ -9,10 +9,11 @@
  *
  *   artwork/app-icon-source.png  selected ImageGen concept (the one source image)
  *
- * The selected concept is a single continuous ribbon that folds into both a folder
- * pocket and a conversation tail. It keeps the old product meaning while matching the
- * monochrome, generously rounded app redesign. The source is decoded, reduced to the
- * UI's ink/paper palette, and area-resampled here so every shipped size is reproducible.
+ * The selected GemForge concept (Dual-Polarity Fusion 3D) pairs two interlocking
+ * emerald-teal and indigo-violet crystalline blades spiraling around a central
+ * 4-point Gemini Prime star inside a rounded obsidian squircle. The source is
+ * decoded as 8-bit RGBA and premultiplied-area-resampled here so every shipped
+ * icon preserves full 3D colour fidelity and crisp edges down to 16px.
  */
 
 import { deflateSync, inflateSync } from 'node:zlib';
@@ -24,8 +25,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ICO_SIZES = [256, 128, 64, 48, 32, 16];
 const EXTENSION_SIZES = [128, 48, 32, 16];
 const SOURCE_PATH = path.join(root, 'artwork', 'app-icon-source.png');
-const INK = [19, 28, 79]; // deep indigo
-const PAPER = [46, 221, 164]; // luminous emerald
+const INK = [11, 15, 34]; // deep obsidian space-indigo for NSIS installer sidebar
 
 // ------------------------------------------------------------- source png
 
@@ -102,20 +102,18 @@ function decodeSourcePng(encoded) {
 const source = decodeSourcePng(readFileSync(SOURCE_PATH));
 
 /**
- * Image generation left a handful of isolated opaque flecks outside the mark. Keep the
- * largest alpha-connected component only; the ribbon, its outline and the local dot are
- * one continuous component, while dust is not. The threshold also discards the model's
- * near-transparent shadow matte before any downsampling can turn it into a grey halo.
+ * Keep every substantial opaque component (>= 64 pixels, alpha >= 24) while discarding
+ * stray isolated flecks and near-transparent shadow fringe outside the rounded badge.
  */
 function sourceMask() {
   const count = source.width * source.height;
   const labels = new Uint32Array(count);
   const queue = new Int32Array(count);
+  const componentSizes = [0];
   let nextLabel = 0;
-  let largestLabel = 0;
   let largestSize = 0;
   for (let start = 0; start < count; start++) {
-    if (labels[start] !== 0 || source.pixels[start * 4 + 3] < 32) continue;
+    if (labels[start] !== 0 || source.pixels[start * 4 + 3] < 24) continue;
     const label = ++nextLabel;
     let head = 0;
     let tail = 0;
@@ -134,7 +132,7 @@ function sourceMask() {
         if (
           neighbour < 0 ||
           labels[neighbour] !== 0 ||
-          source.pixels[neighbour * 4 + 3] < 32
+          source.pixels[neighbour * 4 + 3] < 24
         ) {
           continue;
         }
@@ -142,14 +140,15 @@ function sourceMask() {
         queue[tail++] = neighbour;
       }
     }
-    if (tail > largestSize) {
-      largestLabel = label;
-      largestSize = tail;
-    }
+    componentSizes.push(tail);
+    if (tail > largestSize) largestSize = tail;
   }
-  if (largestLabel === 0) throw new Error('app icon source contains no visible component');
+  if (nextLabel === 0 || largestSize < 64) throw new Error('app icon source contains no visible component');
   const mask = new Uint8Array(count);
-  for (let index = 0; index < count; index++) if (labels[index] === largestLabel) mask[index] = 1;
+  for (let index = 0; index < count; index++) {
+    const label = labels[index];
+    if (label > 0 && componentSizes[label] >= 64) mask[index] = 1;
+  }
   return mask;
 }
 
@@ -183,8 +182,8 @@ function sourceCrop() {
 const crop = sourceCrop();
 
 /**
- * Area-resample the generated concept after collapsing its near-monochrome shading to
- * the exact renderer palette. Premultiplied accumulation keeps transparent edges clean.
+ * Area-resample the full-colour RGBA source artwork at every shipped size.
+ * Premultiplied accumulation keeps transparent rounded corners clean.
  */
 function render(size) {
   const pixels = Buffer.alloc(size * size * 4);
@@ -209,9 +208,7 @@ function render(size) {
           if (visibleSource[sourceIndex] === 0) continue;
           const at = sourceIndex * 4;
           const alpha = source.pixels[at + 3] / 255;
-          const luminance =
-            source.pixels[at] * 0.2126 + source.pixels[at + 1] * 0.7152 + source.pixels[at + 2] * 0.0722;
-          const colour = luminance >= 128 ? PAPER : [Math.round(INK[0] + (114 - INK[0]) * (sx / source.width)), Math.round(INK[1] + (60 - INK[1]) * (sy / source.height)), Math.round(INK[2] + (219 - INK[2]) * (sx / source.width))];
+          const colour = [source.pixels[at], source.pixels[at + 1], source.pixels[at + 2]];
           for (let channel = 0; channel < 3; channel++) {
             premultiplied[channel] += colour[channel] * alpha * weight;
           }

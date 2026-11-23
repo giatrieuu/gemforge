@@ -34,9 +34,9 @@
       <p class="alert" id="alert" hidden></p>
       <details id="geminiEnrollment">
         <summary>Pair Gemini browser (Pro / Ultra)</summary>
-        <p class="hint">Only in the dedicated Chrome profile selected in the CoS desktop app. Do not use your personal browser or Profile 3.</p>
+        <p class="hint">Only in the dedicated Chrome profile selected in the GemForge desktop app. Do not use your personal browser or Profile 3.</p>
         <form id="geminiEnrollmentForm">
-          <label for="geminiEnrollmentCode">One-time code from CoS</label>
+          <label for="geminiEnrollmentCode">One-time code from GemForge</label>
           <input id="geminiEnrollmentCode" type="text" required minlength="16" maxlength="16" pattern="[a-f0-9]{16}" autocomplete="off" spellcheck="false" placeholder="16-character code" />
           <button id="geminiEnrollmentSubmit" type="submit">Pair this browser</button>
           <p id="geminiEnrollmentResult" role="status" aria-live="polite"></p>
@@ -50,7 +50,7 @@
       <section class="transfer" id="signInTransfer" hidden>
         <button class="transfer-button" id="signInTransferBtn" type="button">
           <img class="transfer-mark" src="icons/icon32.png" alt="" width="18" height="18" />
-          <span id="signInTransferLabel" data-i18n="popup_sign_in_transfer">Bring session to CoS browser</span>
+          <span id="signInTransferLabel" data-i18n="popup_sign_in_transfer">Bring session to GemForge browser</span>
         </button>
         <div class="transfer-done" id="signInTransferDone" role="status" hidden>
           <span class="done-logo" aria-hidden="true">
@@ -59,7 +59,7 @@
           </span>
           <span class="done-text">
             <strong data-i18n="popup_sign_in_imported">Session transferred</strong>
-            <span data-i18n="popup_sign_in_imported_detail">You're signed in to the CoS browser.</span>
+            <span data-i18n="popup_sign_in_imported_detail">You're signed in to the GemForge browser.</span>
           </span>
         </div>
         <p id="signInTransferResult" role="status" aria-live="polite"></p>

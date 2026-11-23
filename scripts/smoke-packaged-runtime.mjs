@@ -133,8 +133,20 @@ const extensionManifest = JSON.parse(readFileSync(path.join(resourcesDir, 'exten
 if (extensionManifest.version !== expectedVersion) {
   throw new Error(`Packaged extension ${extensionManifest.version} does not match app ${expectedVersion}`);
 }
-if (!String(extensionManifest.name ?? '').includes('GemForge')) {
-  throw new Error(`Packaged extension name must identify GemForge, got ${JSON.stringify(extensionManifest.name)}`);
+const rawExtName = String(extensionManifest.name ?? '');
+const msgMatch = rawExtName.match(/^__MSG_([A-Za-z0-9_]+)__$/);
+const resolvedExtName = msgMatch
+  ? String(
+      JSON.parse(
+        readFileSync(
+          path.join(resourcesDir, 'extension', '_locales', String(extensionManifest.default_locale || 'en'), 'messages.json'),
+          'utf8'
+        )
+      )?.[msgMatch[1]]?.message ?? ''
+    )
+  : rawExtName;
+if (!resolvedExtName.includes('GemForge')) {
+  throw new Error(`Packaged extension name must identify GemForge, got ${JSON.stringify(resolvedExtName)} (raw: ${JSON.stringify(extensionManifest.name)})`);
 }
 const hostPerms = Array.isArray(extensionManifest.host_permissions) ? extensionManifest.host_permissions : [];
 if (!hostPerms.includes('http://127.0.0.1:28765/*') || hostPerms.some((perm) => String(perm).includes('127.0.0.1:8765'))) {

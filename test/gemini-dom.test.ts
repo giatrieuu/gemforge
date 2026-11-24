@@ -1424,4 +1424,39 @@ describe('Gemini DOM adapter', () => {
       expect.objectContaining({ reason: 'gemini_quota_exhausted', text: 'Hạn mức tùy chỉnh đã cạn kiệt.' })
     ]);
   });
+
+  it('strips hidden Gemini speaker headings, parses collapsed COS_CONTEXT/MCP bootstrap prompts, and reads plain code-block code tags', () => {
+    const response = new GeminiNode('model-response', '');
+    const content = new GeminiNode('message-content', 'Gemini đã nóiHey there! Ready when you are.');
+    const srHeading = new GeminiNode('h2', 'Gemini đã nói', { class: 'cdk-visually-hidden' });
+    content.children.set('.cdk-visually-hidden, .sr-only, [class*="visually-hidden"], [class*="screen-reader"], [data-test-id="model-response-screen-reader-label"]', [srHeading]);
+    response.children.set('message-content', [content]);
+
+    const codeBlock = new GeminiNode('code-block', '');
+    const plainCode = new GeminiNode('code', '{"cos_mcp":true,"surface":"core","name":"agents","arguments":{"action":"status"}}');
+    codeBlock.children.set('code', [plainCode]);
+    response.children.set('code-block', [codeBlock]);
+
+    const { dom } = loadGeminiDom({
+      pathname: '/app/98a2a464df28e111',
+      turns: [userQuery('hello'), response]
+    });
+
+    const assistant = dom.messages().find((row: any) => row.role === 'assistant');
+    expect(assistant?.text).toBe('Hey there! Ready when you are.');
+
+    const mcpBlocks = dom.mcpCodeBlocks(response);
+    expect(mcpBlocks).toEqual([
+      expect.objectContaining({
+        text: '{"cos_mcp":true,"surface":"core","name":"agents","arguments":{"action":"status"}}'
+      })
+    ]);
+
+    const collapsedPrompt =
+      '[[COS_CONTEXT:44]]  # Gemini Prime in GemForge  You own the goal  [[/COS_CONTEXT]]  hello  ' +
+      '## Local CoS MCP tools (cos-mcp v1)  Use only the listed local tools when useful.  ' +
+      'Available tools (JSON):  [{"surface":"core","name":"agents"}]';
+    expect(dom.userPromptText(collapsedPrompt)).toBe('hello');
+    expect(dom.userPromptText('plain hello')).toBeNull();
+  });
 });

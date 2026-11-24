@@ -91,8 +91,27 @@ export interface GeminiChoiceItem {
 export function geminiModelChoices(): GeminiChoiceItem[] {
   const choices: GeminiChoiceItem[] = [];
   const seen = new Set<string>();
-  const add = (id: string, efforts: readonly ReasoningEffort[] = GEMINI_REASONING_EFFORTS): void => {
+  const seenCandidateIds = new Set<string>();
+  const seenLabels = new Set<string>();
+  const normalizeKey = (value: string | null | undefined): string =>
+    (value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const matchesActiveTier = (tier: 'pro' | 'ultra' | null | undefined): boolean =>
+    !activeSlotTier || !tier || tier === activeSlotTier;
+  const legacyTierFor = (id: (typeof LEGACY_RENDERED_IDS)[number]): 'pro' | 'ultra' =>
+    id === 'carbon' ? 'ultra' : 'pro';
+  const add = (
+    id: string,
+    efforts: readonly ReasoningEffort[] = GEMINI_REASONING_EFFORTS,
+    concreteMeta?: { candidateId?: string | null; label?: string | null }
+  ): void => {
     if (!id || seen.has(id)) return;
+    if (concreteMeta) {
+      const candidateKey = normalizeKey(concreteMeta.candidateId);
+      const labelKey = normalizeKey(concreteMeta.label ?? geminiModelDisplayLabel(id, catalog, successorMap, displayOptions()));
+      if ((candidateKey && seenCandidateIds.has(candidateKey)) || (labelKey && seenLabels.has(labelKey))) return;
+      if (candidateKey) seenCandidateIds.add(candidateKey);
+      if (labelKey) seenLabels.add(labelKey);
+    }
     seen.add(id);
     const valid = efforts.filter(isGeminiEffort);
     choices.push({
@@ -106,18 +125,28 @@ export function geminiModelChoices(): GeminiChoiceItem[] {
     add(alias, GEMINI_REASONING_EFFORTS);
   }
   for (const model of catalog.models) {
-    if (model.status === 'available' && !model.seeded) {
-      add(model.id, model.supportsThinking === false ? ['high'] : model.efforts);
+    if (model.status === 'available' && !model.seeded && matchesActiveTier(model.accountTier)) {
+      add(model.id, model.supportsThinking === false ? ['high'] : model.efforts, {
+        candidateId: model.candidateId,
+        label: model.label
+      });
     }
   }
   for (const model of catalog.models) {
-    if (model.status === 'available' && model.seeded) {
-      add(model.id, model.supportsThinking === false ? ['high'] : model.efforts);
+    if (model.status === 'available' && model.seeded && matchesActiveTier(model.accountTier)) {
+      add(model.id, model.supportsThinking === false ? ['high'] : model.efforts, {
+        candidateId: model.candidateId,
+        label: model.label
+      });
     }
   }
   for (const legacyId of LEGACY_RENDERED_IDS) {
+    if (activeSlotTier && legacyTierFor(legacyId) !== activeSlotTier) continue;
     const entry = catalog.models.find(item => item.id === legacyId);
-    add(legacyId, entry ? (entry.supportsThinking === false ? ['high'] : entry.efforts) : GEMINI_REASONING_EFFORTS);
+    add(legacyId, entry ? (entry.supportsThinking === false ? ['high'] : entry.efforts) : GEMINI_REASONING_EFFORTS, {
+      candidateId: entry?.candidateId ?? `g4-${legacyId}`,
+      label: geminiModelDisplayLabel(legacyId, catalog, successorMap, displayOptions())
+    });
   }
   return choices;
 }
@@ -127,7 +156,7 @@ function knownGeminiModelId(value: string | undefined): string | null {
   if (!trimmed) return null;
   if (isGeminiModelAlias(trimmed) || isGeminiLegacyModelId(trimmed)) return trimmed;
   if (catalog.models.some(item => item.id === trimmed)) return trimmed;
-  const resolved = resolveGeminiModel(trimmed, catalog, { successorMap });
+  const resolved = resolveGeminiModel(trimmed, catalog, { ...displayOptions(), successorMap });
   return resolved?.id ?? null;
 }
 

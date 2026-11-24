@@ -805,6 +805,7 @@
    * this document does hold about its own doing: which send it has already acted on.
    */
   let openedUserMessageId = null;
+  let openedGeminiUserSnapshot = null;
   // User rows already rendered when this generation opened. If an unanchored row
   // appears later, its position alone cannot prove which answer belongs to us.
   let questionsAtGenerationOpen = new Set();
@@ -2177,6 +2178,7 @@
     pendingPresentation = null;
     userAnchorByMessage.clear();
     openedUserMessageId = null;
+    openedGeminiUserSnapshot = null;
     liveFiberClosingProof = null;
     questionsAtGenerationOpen.clear();
     streamEntries = [];
@@ -2783,7 +2785,26 @@
     // this transcript is unreadable rather than merely unopenable.
     if (resumeIdentityPending) return null;
     let newUserMessage = null;
-    const rendered = CLF_DOM.messages();
+    let rendered = CLF_DOM.messages();
+    if (isGeminiProvider() && generating && openedGeminiUserSnapshot &&
+        openedGeminiUserSnapshot.id === openedUserMessageId &&
+        openedGeminiUserSnapshot.conversationId === conversationId &&
+        openedGeminiUserSnapshot.epoch === epoch) {
+      const liveUsers = rendered.filter(message => message.role === 'user' && message.id &&
+        message.node?.isConnected && !isStale(message.node));
+      const lastUser = liveUsers.at(-1);
+      // Angular replaces the optimistic <user-query> node 1-for-1 when the server hydrates the turn,
+      // dropping our synthetic data-clf-gemini-message-id / data-turn-key. Re-bind that exact replaced
+      // node so the same user turn is not re-emitted as a duplicate or marked interrupted.
+      if (liveUsers.length === openedGeminiUserSnapshot.userCount &&
+          !liveUsers.some(message => message.id === openedGeminiUserSnapshot.id) &&
+          lastUser && lastUser.id !== openedGeminiUserSnapshot.id &&
+          sendText(lastUser.text) === openedGeminiUserSnapshot.text) {
+        if (openedGeminiUserSnapshot.turnId) lastUser.node.setAttribute?.('data-turn-key', openedGeminiUserSnapshot.turnId);
+        lastUser.node.setAttribute?.('data-clf-gemini-message-id', openedGeminiUserSnapshot.id);
+        rendered = CLF_DOM.messages();
+      }
+    }
     // The newest user message on screen, by document order. A send the user has just made is
     // always the last one; anything above it is transcript, however new it is to this
     // document — which is what makes scrolling an old turn back into a virtualized page
@@ -3301,6 +3322,19 @@
     if (newUserMessage && !generating) {
       if (!continuedTurn) steeredTurns.clear();
       openedUserMessageId = newUserMessage;
+      openedGeminiUserSnapshot = isGeminiProvider() ? (() => {
+        const users = CLF_DOM.messages().filter(message => message.role === 'user' && message.id &&
+          message.node?.isConnected && !isStale(message.node));
+        const opened = users.find(message => message.id === newUserMessage);
+        return opened ? {
+          id: opened.id,
+          turnId: opened.turnId || null,
+          text: sendText(opened.text),
+          userCount: users.length,
+          conversationId,
+          epoch
+        } : null;
+      })() : null;
       questionsAtGenerationOpen = new Set(observedTurns.flatMap(turn => CLF_DOM.messagesIn(turn))
         .filter(message => message.role === 'user' && message.id).map(message => message.id));
       generating = true;
@@ -4966,6 +5000,36 @@
     return true;
   }
 
+  function reproveGeminiPrimeUserRemount(proof, rows) {
+    const receipt = proof?.primeReceipt;
+    if (!receipt || proof.epoch !== epoch || proof.conversationId !== conversationId ||
+        CLF_DOM.conversationId() !== proof.conversationId ||
+        agent || geminiMcpRole !== 'prime' || agentCommandId !== proof.commandId ||
+        Date.now() - receipt.at > 40_000 || Date.now() < receipt.at) return false;
+    const matchesPrimeText = user =>
+      sendText(user.text) === receipt.text || matchesSubmittedBootstrap(user, receipt.text);
+    if (receipt.priorAssistantId) {
+      const prior = rows.findIndex(row => row.role === 'assistant' &&
+        row.id === receipt.priorAssistantId && row.node?.isConnected);
+      if (prior < 0 || rows.length < prior + 2 || rows.length > prior + 3) return false;
+      const user = rows[prior + 1];
+      if (!user || user.role !== 'user' || !user.id || !user.node?.isConnected ||
+          !matchesPrimeText(user) ||
+          rows.filter(row => row.role === 'user' && row.id === user.id).length !== 1 ||
+          (rows.length === prior + 3 && rows[prior + 2]?.role !== 'assistant')) return false;
+      proof.userMessageId = user.id;
+      proof.primeReceipt = null; // Exactly one bounded re-proof per acknowledged Prime Send.
+      return true;
+    }
+    const users = rows.filter(row => row.role === 'user' && row.id && row.node?.isConnected);
+    if (users.length !== 1 || rows.length < 1 || rows.length > 2 || rows[0] !== users[0] ||
+        (rows.length === 2 && rows[1]?.role !== 'assistant') ||
+        !matchesPrimeText(users[0])) return false;
+    proof.userMessageId = users[0].id;
+    proof.primeReceipt = null;
+    return true;
+  }
+
   function geminiNativeFinalCandidate(proof) {
     if (!proof || proof.dispatched || !geminiMcpActor() || agentCommandId !== proof.commandId ||
         proof.epoch !== epoch || proof.conversationId !== conversationId ||
@@ -4976,7 +5040,7 @@
         CLF_DOM.conversationId() !== proof.conversationId) return null;
     const rows = CLF_DOM.messages();
     let userIndex = rows.findIndex(row => row.role === 'user' && row.id === proof.userMessageId);
-    if (userIndex < 0 && (reproveGeminiResultUserRemount(proof, rows) || reproveGeminiRevivalUserRemount(proof, rows)))
+    if (userIndex < 0 && (reproveGeminiResultUserRemount(proof, rows) || reproveGeminiRevivalUserRemount(proof, rows) || reproveGeminiPrimeUserRemount(proof, rows)))
       userIndex = rows.findIndex(row => row.role === 'user' && row.id === proof.userMessageId);
     // Exactly one assistant follows our *owned* newly submitted user row.
     // Refuse inserted/rewritten turns, old history and later user prompts.
@@ -15554,7 +15618,10 @@
       if (limitation) return fail(limitation);
       const choosing = Date.now();
       preparationStage = 'model-selection';
-      if (!intoRunningTurn() && !(await CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget))) {
+      const geminiModelOptions = gemini && typeof input.targetModeId === 'string' && input.targetModeId
+        ? { targetModeId: input.targetModeId }
+        : undefined;
+      if (!intoRunningTurn() && !(await CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget, undefined, geminiModelOptions))) {
         // A limit shown meanwhile is the reason, even when its dialog was already closed.
         const limited = providerLimitation() || CLF_DOM.accessNoticeSince?.(choosing);
         const why = limited ? '' : CLF_DOM.modelSelectionFailure?.();
@@ -15642,7 +15709,11 @@
         'content_delivery_draft_preserved',
         'The composer changed; your draft was preserved'
       ));
-      const previousUserId = CLF_DOM.messages().filter(row => row.role === 'user').at(-1)?.id;
+      const preSendMessages = CLF_DOM.messages();
+      const previousUserId = preSendMessages.filter(row => row.role === 'user').at(-1)?.id;
+      const priorAssistantId = gemini
+        ? (preSendMessages.filter(row => row.role === 'assistant' && row.node?.isConnected).at(-1)?.id ?? null)
+        : null;
       rememberUserSend();
       const submittedText = sendText(CLF_DOM.composerText());
       if (input.purpose === 'decision') {
@@ -15652,6 +15723,7 @@
       // The legacy wire field also binds unfiled reserved openings before recorder evidence.
       if (input.opening || input.projectId) desktopProjectInput = { id: input.id, owner: input.owner };
       let receipt = null;
+      let primeReceiptAt = 0;
       // This text was inserted by the app, and the newer shell stores inserted text
       // Markdown-escaped — hard breaks as `\<newline>`. Measured 2026-09-26 on a chat started
       // from the app: its first row read back `[[COS_CONTEXT:19956]]\ You are…`, the raw
@@ -15700,6 +15772,7 @@
         // Freeze only identity while native Send still holds the proven row. React
         // may replace it before this async operation resumes; do not rediscover it.
         receipt = { conversation, user: { id: user.id } };
+        primeReceiptAt = Date.now();
         return true;
       }, matchesSubmittedBootstrap, DESKTOP_RECEIPT_MS, noteWithdraw,
       // A person's message asking for a picture goes out without the mention (the app decides:
@@ -15828,7 +15901,23 @@
         } else {
           geminiMcpRole = 'prime';
           agentCommandId = input.id;
-          armGeminiNativeMcpTurn(deliveredConversation, input.id, receipt.user.id);
+          const primeReceipt = { at: primeReceiptAt || Date.now(), text: submittedText, priorAssistantId };
+          if (armGeminiNativeMcpTurn(deliveredConversation, input.id, receipt.user.id)) {
+            geminiNativeMcpTurn.primeReceipt = primeReceipt;
+          } else {
+            // Angular may replace the optimistic <user-query> node before the ACK returns.
+            // Re-prove that single exact turn using the bounded receipt; never adopt a foreign row.
+            const probe = {
+              epoch,
+              conversationId: deliveredConversation,
+              commandId: input.id,
+              userMessageId: receipt.user.id,
+              primeReceipt
+            };
+            if (reproveGeminiPrimeUserRemount(probe, CLF_DOM.messages())) {
+              armGeminiNativeMcpTurn(deliveredConversation, input.id, probe.userMessageId);
+            }
+          }
         }
       }
       return accepted;

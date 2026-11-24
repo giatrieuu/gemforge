@@ -2969,3 +2969,81 @@ it('retries a queued Gemini resume ACK without clicking Send again and arms Prim
   });
   fixture.win.__CLF_CONTENT_RECORDER__?.stop();
 });
+
+it('re-proves a Gemini Prime follow-up after Angular remounts user-query and dispatches agents.spawn without duplicate user messages', async () => {
+  const prompt = 'Summarize this page';
+  const fixture = startContentPage(`/app/${CONVERSATION}`, `
+    <user-query><div class="query-text">hello</div></user-query>
+    <model-response><message-content>Hey there! Ready when you are.</message-content></model-response>
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+    <button class="send-button" aria-label="Send"></button>`, {
+    opening: false,
+    toolRows: [{ name: 'agents', description: 'Manage workers', inputSchema: { type: 'object' } }]
+  });
+  const editor = fixture.win.document.querySelector('.ql-editor');
+  const send = fixture.win.document.querySelector('.send-button');
+  let submitted = '';
+  let sentCount = 0;
+  send.addEventListener('click', () => {
+    sentCount++;
+    submitted = editor.textContent;
+    fixture.win.setTimeout(() => {
+      const user = fixture.win.document.createElement('user-query');
+      const text = fixture.win.document.createElement('div');
+      text.className = 'query-text';
+      text.textContent = submitted;
+      user.append(text);
+      fixture.win.document.querySelector('main').append(user);
+      editor.textContent = '';
+      editor.dispatchEvent(new fixture.win.InputEvent('input', { bubbles: true }));
+    }, 0);
+  });
+
+  await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+  fixture.hook().observe();
+  expect(await fixture.runtime({ type: 'clf-desktop-input', id: INPUT_ID, provider: 'gemini', conversationId: CONVERSATION })).toEqual({ ok: true });
+  expect(sentCount).toBe(1);
+  fixture.hook().observe();
+
+  // Simulate Angular detaching the optimistic <user-query> and mounting a fresh hydrated <user-query>
+  // (dropping data-clf-gemini-message-id and data-turn-key) right before the assistant's tool call arrives.
+  const allUsers = [...fixture.win.document.querySelectorAll('user-query')];
+  const optimistic = allUsers.at(-1)!;
+  const hydrated = fixture.win.document.createElement('user-query');
+  const hydratedText = fixture.win.document.createElement('div');
+  hydratedText.className = 'query-text';
+  hydratedText.textContent = prompt;
+  hydrated.append(hydratedText);
+  optimistic.replaceWith(hydrated);
+
+  const assistant = fixture.win.document.createElement('model-response');
+  assistant.innerHTML =
+    '<message-content><code-block><code>{"cos_mcp":true,"surface":"core","name":"agents","arguments":{"action":"spawn","workers":[{"label":"Hello","provider":"chatgpt","model":"gpt-6","reasoning_effort":"xhigh","task":"Say hello"}]}}</code></code-block></message-content>';
+  fixture.win.document.querySelector('main').append(assistant);
+
+  fixture.hook().observe();
+  await fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
+  await new Promise(resolve => setTimeout(resolve, 1250));
+  await fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
+
+  await vi.waitFor(() => expect(fixture.bridgeCalls).toHaveLength(1));
+  expect(fixture.bridgeCalls[0]).toMatchObject({
+    surface: 'core',
+    name: 'agents',
+    conversationId: CONVERSATION,
+    agentCommandId: INPUT_ID,
+    arguments: {
+      action: 'spawn',
+      workers: [expect.objectContaining({ provider: 'chatgpt', model: 'gpt-6', reasoning_effort: 'xhigh' })]
+    }
+  });
+  const matchingUserEvents = fixture.events().filter((event: any) =>
+    event.kind === 'user_message' && event.text === prompt
+  );
+  expect(matchingUserEvents).toHaveLength(1);
+  const interruptedTurns = fixture.events().filter((event: any) =>
+    event.kind === 'turn_end' && event.outcome === 'interrupted'
+  );
+  expect(interruptedTurns).toHaveLength(0);
+  fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});

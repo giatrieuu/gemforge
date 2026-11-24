@@ -407,7 +407,8 @@ var CLF_DOM = (() => {
         // marker unless the provider itself labels the block cos-mcp.
         const code = [
           ...safeQueryAll(block, 'pre > code, pre code'),
-          ...safeQueryAll(block, 'code.code-container, code.formatted')
+          ...safeQueryAll(block, 'code.code-container, code.formatted'),
+          ...safeQueryAll(block, 'code')
         ].find(node => node.textContent);
         if (language === 'cos-mcp' || code) add(code, language === 'cos-mcp', index++);
       }
@@ -417,7 +418,20 @@ var CLF_DOM = (() => {
       }
       return blocks.slice(0, 32);
     }, []);
+    const HIDDEN_SPEAKER_LABEL_SELECTOR =
+      '.cdk-visually-hidden, .sr-only, [class*="visually-hidden"], [class*="screen-reader"], [data-test-id="model-response-screen-reader-label"]';
+    const stripAssistantHiddenPrefix = (container, rawText) => {
+      let out = String(rawText ?? '');
+      for (const hidden of safeQueryAll(container, HIDDEN_SPEAKER_LABEL_SELECTOR)) {
+        const label = cleanText(typeof hidden?.innerText === 'string' ? hidden.innerText : hidden?.textContent);
+        if (!label) continue;
+        const trimmed = out.trimStart();
+        if (trimmed.startsWith(label)) out = trimmed.slice(label.length);
+      }
+      return out;
+    };
     const textIn = (node, selectors) => safe(() => {
+      const role = roleOf(node);
       for (const selector of selectors.split(', ')) {
         const candidate = node?.querySelector?.(selector);
         if (candidate) {
@@ -431,7 +445,7 @@ var CLF_DOM = (() => {
           // arbitrary leading characters or user-authored h5/Markdown. If
           // its structure is inconsistent, refuse the user text instead of
           // falling back to the concatenated preview + body.
-          if (roleOf(node) === 'user' && selector === '.query-text') {
+          if (role === 'user' && selector === '.query-text') {
             const summary = candidate.querySelector?.('h5.cdk-visually-hidden.screen-reader-user-query-label');
             if (summary) {
               const all = String(candidate.textContent ?? '');
@@ -440,16 +454,22 @@ var CLF_DOM = (() => {
               return cleanText(all.slice(label.length)).slice(0, MAX_MESSAGE_TEXT);
             }
           }
-          const value = cleanText(typeof candidate.innerText === 'string' ? candidate.innerText : candidate.textContent);
+          const raw = typeof candidate.innerText === 'string' ? candidate.innerText : candidate.textContent;
+          const value = cleanText(role === 'assistant' ? stripAssistantHiddenPrefix(candidate, raw) : raw);
           if (value) return value.slice(0, MAX_MESSAGE_TEXT);
         }
       }
       // The provider's semantic message container is a safe fallback. Do not count its
-      // edit/send controls as authored text when a partial page omits the content anchor.
+      // edit/send controls or screen-reader speaker labels as authored text.
       const clone = node?.cloneNode?.(true);
-      if (clone?.querySelectorAll) for (const control of clone.querySelectorAll('button')) control.remove();
+      if (clone?.querySelectorAll) {
+        const removeSelector = role === 'assistant' ? `button, ${HIDDEN_SPEAKER_LABEL_SELECTOR}` : 'button';
+        for (const control of safeQueryAll(clone, removeSelector)) control.remove?.();
+      }
       const source = clone || node;
-      return cleanText(typeof source?.innerText === 'string' ? source.innerText : source?.textContent).slice(0, MAX_MESSAGE_TEXT);
+      const rawFallback = typeof source?.innerText === 'string' ? source.innerText : source?.textContent;
+      const stripped = role === 'assistant' ? stripAssistantHiddenPrefix(node, rawFallback) : rawFallback;
+      return cleanText(stripped).slice(0, MAX_MESSAGE_TEXT);
     }, '');
     const assistantTaskBodyText = node => safe(() => {
       for (const body of safeRuleQueryAll(node, 'taskResultBody')) {
@@ -496,14 +516,39 @@ var CLF_DOM = (() => {
       turnIdOf(node);
       return messageIdFor(node);
     }, null);
+    const GEMINI_MCP_BOOTSTRAP_SUFFIX =
+      /(?:^|\s+)## Local CoS MCP tools \(cos-mcp v1\)\s+Use only the listed local tools when useful\.[\s\S]*Available tools \(JSON\):[\s\S]*$/;
+    const stripGeminiBootstrap = text => {
+      const next = text.replace(GEMINI_MCP_BOOTSTRAP_SUFFIX, '');
+      return next.length !== text.length ? { text: next, stripped: true } : { text, stripped: false };
+    };
     const userPromptText = value => {
       const source = String(value || '').replace(/\r\n?/g, '\n');
       const prefix = /^(?:\[\[CLF-(?:HANDOFF|RESUME):[A-Za-z0-9_-]{16,64}\]\]\n\n)?/.exec(source)?.[0] || '';
       const header = /^\[\[COS_CONTEXT:(\d{1,6})\]\]\n/.exec(source.slice(prefix.length));
-      if (!header) return null;
-      const end = prefix.length + header[0].length + Number(header[1]);
-      const boundary = '\n[[/COS_CONTEXT]]\n\n';
-      return source.startsWith(boundary, end) ? prefix + source.slice(end + boundary.length) : null;
+      if (header) {
+        const end = prefix.length + header[0].length + Number(header[1]);
+        const boundary = '\n[[/COS_CONTEXT]]\n\n';
+        if (source.startsWith(boundary, end)) {
+          return stripGeminiBootstrap(prefix + source.slice(end + boundary.length)).text;
+        }
+      }
+      const collapsedIdentity = /^(?:\[\[CLF-(?:HANDOFF|RESUME):[A-Za-z0-9_-]{16,64}\]\]\s+)?/.exec(source)?.[0] || '';
+      const remainder = source.slice(collapsedIdentity.length);
+      const collapsedHeader = /^\[\[COS_CONTEXT:(\d{1,6})\]\]\s+/.exec(remainder);
+      if (collapsedHeader) {
+        const declared = Number(collapsedHeader[1]);
+        const closeToken = '[[/COS_CONTEXT]]';
+        const closeIdx = remainder.indexOf(closeToken, collapsedHeader[0].length);
+        if (closeIdx >= collapsedHeader[0].length && closeIdx - collapsedHeader[0].length <= declared + 128) {
+          const after = remainder.slice(closeIdx + closeToken.length);
+          if (after.length === 0 || /^\s/.test(after)) {
+            return stripGeminiBootstrap(collapsedIdentity + after.replace(/^\s+/, '')).text;
+          }
+        }
+      }
+      const stripped = stripGeminiBootstrap(source);
+      return stripped.stripped ? stripped.text : null;
     };
     const messagesIn = (turn, index = 0, seen = new Set()) => safe(() => {
       if (!turn?.node || !['user', 'assistant'].includes(turn.role)) return [];
@@ -1580,10 +1625,27 @@ var CLF_DOM = (() => {
         // A click often closes and re-renders the Angular menu. Re-fetch nodes.
         report('model-reopening');
         if (!await openNativeModeMenu(current)) return refuse('mode_menu_reopen_failed');
-        const provenMode = await awaitNative(() => {
+        let provenMode = await awaitNative(() => {
           const selected = findTargetMode();
           return selected?.getAttribute('aria-checked') === 'true' ? selected : null;
-        }, current, 3000);
+        }, current, 1500);
+        if (!provenMode && current()) {
+          // Cold-hydrated Angular mode menus occasionally drop the first radio click; retry once while open.
+          const retryMode = findTargetMode();
+          if (retryMode && retryMode.getAttribute('aria-disabled') !== 'true' && retryMode.getAttribute('aria-checked') !== 'true') {
+            retryMode.click();
+            await awaitNative(() => {
+              if (findTargetMode()?.getAttribute('aria-checked') === 'true') return true;
+              return !findTargetMode() ? true : null;
+            }, current, 1200);
+            if (await openNativeModeMenu(current)) {
+              provenMode = await awaitNative(() => {
+                const selected = findTargetMode();
+                return selected?.getAttribute('aria-checked') === 'true' ? selected : null;
+              }, current, 2000);
+            }
+          }
+        }
         if (!provenMode) return refuse('native_mode_not_selected');
         if (effort) {
           report('thinking-opening');

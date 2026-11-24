@@ -5318,7 +5318,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
       // The send check can take seconds: an update allowed meanwhile closed the door behind it.
       if (extensionReloading(req)) return json(res, 200, { input: null }, origin);
-      const input = await claimBrowserInput(body.id, body.owner, target, body.requiresAuthorization === true);
+      const authGeminiSlot = mainGeminiRequestSlot(req);
+      const selectedGeminiSlot = authGeminiSlot?.slotId ?? mainGeminiBrowserOwner.selectedSlot() ?? null;
+      const activeGeminiTier = authGeminiSlot?.tier ?? mainGeminiRequestTier(req) ??
+        (selectedGeminiSlot ? mainGeminiBrowserOwner.slotTier(selectedGeminiSlot) : null);
+      const input = await claimBrowserInput(body.id, body.owner, target, body.requiresAuthorization === true, {
+        activeTier: activeGeminiTier,
+        slotId: selectedGeminiSlot
+      });
       // The first message for an existing chat after a new tunnel-client is what the hold learns from.
       if (input && target) noteRouteExistingChatSend(target);
       // The app's own unsent messages for this chat, so the page can replace one left in the composer (#1922).

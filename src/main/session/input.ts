@@ -8,8 +8,10 @@ import { noteAutomaticReply } from './automatic-replies.js';
 import { authoredTextOf, browserInputModel, manualInput, queuedFollowup, MAX_INPUT_IMAGES, type InputImage } from '../../shared/input.js';
 import type { SessionSummary } from '../../shared/session.js';
 import { CHAT_PROVIDERS, normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
+import type { GeminiAccountTier } from '../../shared/gemini-account-routing.js';
 import { normalizeGeminiSuccessorMap, resolveGeminiModel } from '../../shared/gemini-models.js';
 import { getGeminiModels } from '../gemini-models.js';
+import { mainGeminiBrowserOwner } from '../gemini-main-browser-owner.js';
 import { getConfig } from '../config.js';
 import { randomUUID } from 'node:crypto';
 import { userTitle } from './title.js';
@@ -2643,7 +2645,13 @@ export async function ownSentResidue(conversationId: string, now = Date.now()): 
     .filter((row, index, all) => !row.messageId.startsWith('input:') && all.findIndex(other => other.messageId === row.messageId) === index);
 }
 
-export function claimBrowserInput(id: string, owner: string, conversationId: string | null, requiresAuthorization = false): Promise<InputEntry | null> {
+export function claimBrowserInput(
+  id: string,
+  owner: string,
+  conversationId: string | null,
+  requiresAuthorization = false,
+  geminiContext?: { activeTier?: GeminiAccountTier | null; slotId?: string | null }
+): Promise<(InputEntry & { targetModeId?: string }) | null> {
   return serial(async () => {
     const current = await load();
     const entry = current.find((row) => row.id === id);
@@ -2703,12 +2711,19 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
          !inputArgs.shape.attachments.safeParse([...entry.attachments ?? [], ...companion.attachments ?? []]).success)) companion = undefined;
     const observed = session?.selectedModel?.conversationId === conversationId ? session?.selectedModel : null;
     const rawSelection = browserInputModel(entry);
+    let targetModeId: string | undefined;
     const selection = normalizeChatProvider(entry.provider) === 'gemini' && rawSelection.model
       ? (() => {
+          const fallbackSlot = mainGeminiBrowserOwner.selectedSlot();
+          const slotId = geminiContext?.slotId ?? fallbackSlot ?? null;
+          const activeTier = geminiContext?.activeTier ?? (slotId ? mainGeminiBrowserOwner.slotTier(slotId) : null);
           const resolved = resolveGeminiModel(rawSelection.model, getGeminiModels(), {
+            activeTier,
+            slotId,
             successorMap: normalizeGeminiSuccessorMap(getConfig().ui.geminiSuccessorMap)
           });
           if (!resolved) return rawSelection;
+          if (resolved.modeId) targetModeId = resolved.modeId;
           return {
             model: resolved.id,
             reasoningEffort: rawSelection.reasoningEffort && resolved.efforts.includes(rawSelection.reasoningEffort)
@@ -2754,6 +2769,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     const withoutMention = await imageRequestWithoutMention(entry, session, companion);
     if (withoutMention) logInfo(`input ${id}: asks for an image, so it goes out without the Core mention`);
     return { ...combinedInput(claimed, companion), ...selection, text: claimed.deliveryText ?? claimed.text,
+      ...(targetModeId ? { targetModeId } : {}),
       ...(withoutMention ? { coreMention: false as const } : {}) };
   });
 }

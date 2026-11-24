@@ -517,4 +517,114 @@ describe('Setup hybrid GemForge Core tunnel card & Composer Gemini wiring (Phase
     expect(localDom.window.document.getElementById('geminiComposerModelLabel')!.textContent).toContain('Gemini Flagship (4 Neon)');
     expect(localDom.window.document.getElementById('geminiComposerPowerModel')!.textContent).toBe('Gemini Flagship (4 Neon)');
   });
+
+  it('deduplicates concrete Gemini choices per active Ultra tier without repeating Pro seeded 4 Neon or 4 Hydrogen', async () => {
+    localDom = new JSDOM(await readFile('src/renderer/index.html', 'utf8'), { url: 'https://local.test/' });
+    vi.stubGlobal('window', localDom.window);
+    vi.stubGlobal('document', localDom.window.document);
+    const mixedCatalog: GeminiModelCatalog = {
+      state: 'ready',
+      requestedAt: 100,
+      observedAt: 200,
+      models: [
+        {
+          id: 'neon',
+          candidateId: 'g4-neon',
+          modeId: null,
+          label: '4 Neon',
+          generation: 4,
+          nativeName: 'Neon',
+          accountTier: 'pro',
+          supportsThinking: true,
+          efforts: ['low', 'medium', 'high'],
+          status: 'available',
+          seeded: true,
+          observedAt: null
+        },
+        {
+          id: 'hydrogen',
+          candidateId: 'g4-hydrogen',
+          modeId: null,
+          label: '4 Hydrogen',
+          generation: 4,
+          nativeName: 'Hydrogen',
+          accountTier: 'pro',
+          supportsThinking: true,
+          efforts: ['low', 'medium', 'high'],
+          status: 'available',
+          seeded: true,
+          observedAt: null
+        },
+        {
+          id: 'carbon',
+          candidateId: 'g4-carbon',
+          modeId: '95a4c0abcba24364',
+          label: '4 Carbon',
+          generation: 4,
+          nativeName: 'Carbon',
+          accountTier: 'ultra',
+          supportsThinking: true,
+          efforts: ['low', 'medium', 'high'],
+          status: 'available',
+          seeded: false,
+          observedAt: 200
+        },
+        {
+          id: 'ultra-g4-hydrogen',
+          candidateId: 'g4-hydrogen',
+          modeId: '56fdd199312815e2',
+          label: '4 Hydrogen',
+          generation: 4,
+          nativeName: 'Hydrogen',
+          accountTier: 'ultra',
+          supportsThinking: true,
+          efforts: ['low', 'medium', 'high'],
+          status: 'available',
+          seeded: false,
+          observedAt: 200
+        },
+        {
+          id: 'ultra-g4-neon',
+          candidateId: 'g4-neon',
+          modeId: '797f3d0293f288ad',
+          label: '4 Neon',
+          generation: 4,
+          nativeName: 'Neon',
+          accountTier: 'ultra',
+          supportsThinking: true,
+          efforts: ['low', 'medium', 'high'],
+          status: 'available',
+          seeded: false,
+          observedAt: 200
+        }
+      ]
+    };
+    Object.assign(localDom.window, {
+      api: {
+        getGeminiModels: vi.fn(async () => ({ ok: true, data: mixedCatalog })),
+        onGeminiModelsChanged: () => () => undefined
+      }
+    });
+    const mod = await import('../src/renderer/gemini-models.js');
+    mod.initGeminiModels();
+    mod.applyGeminiModels({ ui: {}, multiAgent: {}, goal: {} } as unknown as Config);
+    await waitFor(() => expect(mod.getGeminiCatalogSnapshot().state).toBe('ready'));
+
+    mod.setGeminiActiveSlot('slot-ultra-1', 'ultra');
+    const choices = mod.geminiModelChoices();
+    expect(choices.map(item => item.id)).toEqual([
+      'gemini-flagship',
+      'gemini-fast',
+      'carbon',
+      'ultra-g4-hydrogen',
+      'ultra-g4-neon'
+    ]);
+    expect(choices.map(item => item.label())).toEqual([
+      'Gemini Flagship (4 Carbon)',
+      'Gemini Fast (4 Hydrogen)',
+      '4 Carbon',
+      '4 Hydrogen',
+      '4 Neon'
+    ]);
+  });
 });

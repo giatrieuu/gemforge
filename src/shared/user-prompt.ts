@@ -27,6 +27,14 @@ function asTyped(text: string): string {
   return text.replace(/\\\n/g, '\n').replace(/\\([!-/:-@[-`{-~])/g, '$1').replace(/(^|\n)&#x20;/g, '$1 ');
 }
 
+const GEMINI_MCP_BOOTSTRAP_SUFFIX =
+  /(?:^|\s+)## Local CoS MCP tools \(cos-mcp v1\)\s+Use only the listed local tools when useful\.[\s\S]*Available tools \(JSON\):[\s\S]*$/;
+
+function stripGeminiMcpBootstrap(text: string): { text: string; stripped: boolean } {
+  const next = text.replace(GEMINI_MCP_BOOTSTRAP_SUFFIX, '');
+  return next.length !== text.length ? { text: next, stripped: true } : { text, stripped: false };
+}
+
 function readFrame(text: string): string | null {
   const identity = continuation(text);
   const header = /^\[\[COS_CONTEXT:(\d{1,6})\]\]\n/.exec(text.slice(identity.length));
@@ -36,14 +44,41 @@ function readFrame(text: string): string | null {
   return text.startsWith(boundary, end) ? identity + text.slice(end + boundary.length) : null;
 }
 
+/**
+ * Gemini Web's `<user-query>` collapses newlines into spaces on readback, changing both
+ * the boundary delimiters and the byte count inside `[[COS_CONTEXT:N]]`. Bound the
+ * collapsed closing search to the declared length so literal user text stays intact.
+ */
+function readCollapsedFrame(text: string): string | null {
+  const identityMatch = /^(?:\[\[CLF-(?:HANDOFF|RESUME):[A-Za-z0-9_-]{16,64}\]\]\s+)?/.exec(text);
+  const identity = identityMatch?.[0] ?? '';
+  const remainder = text.slice(identity.length);
+  const header = /^\[\[COS_CONTEXT:(\d{1,6})\]\]\s+/.exec(remainder);
+  if (!header) return null;
+  const declared = Number(header[1]);
+  const closeToken = '[[/COS_CONTEXT]]';
+  const closeIdx = remainder.indexOf(closeToken, header[0].length);
+  if (closeIdx < header[0].length) return null;
+  const bodyLength = closeIdx - header[0].length;
+  if (bodyLength > declared + 128) return null;
+  const after = remainder.slice(closeIdx + closeToken.length);
+  if (after.length > 0 && !/^\s/.test(after)) return null;
+  return identity + after.replace(/^\s+/, '');
+}
+
 export function userPromptText(text: string): string | null {
   text = text.replace(/\r\n?/g, '\n');
   // Exact first: authored text that happens to contain a backslash keeps it, and only a frame
   // that cannot be read as sent is read as one the page escaped.
   const exact = readFrame(text);
-  if (exact !== null) return exact;
+  if (exact !== null) return stripGeminiMcpBootstrap(exact).text;
   const typed = asTyped(text);
-  return typed === text ? null : readFrame(typed);
+  const unescaped = typed === text ? null : readFrame(typed);
+  if (unescaped !== null) return stripGeminiMcpBootstrap(unescaped).text;
+  const collapsed = readCollapsedFrame(text);
+  if (collapsed !== null) return stripGeminiMcpBootstrap(collapsed).text;
+  const stripped = stripGeminiMcpBootstrap(text);
+  return stripped.stripped ? stripped.text : null;
 }
 
 export function prependUserPrompt(text: string, instructions: string): string {

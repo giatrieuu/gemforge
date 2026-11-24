@@ -473,4 +473,45 @@ describe('getGeminiDomRules validation, overrides, size cap, and symlink/junctio
       'Gemini Flagship (4 Neon)'
     );
   });
+
+  it('strips Gemini space-collapsed COS_CONTEXT frames and MCP tool bootstrap suffixes via userPromptText', async () => {
+    const { userPromptText } = await import('../src/shared/user-prompt.js');
+    const instructions = '# Gemini Prime in GemForge  You are the prime orchestrator of this local session.';
+    const collapsed =
+      `[[COS_CONTEXT:${instructions.length}]]  ${instructions}  [[/COS_CONTEXT]]  hello  ` +
+      '## Local CoS MCP tools (cos-mcp v1)  Use only the listed local tools when useful.  ' +
+      'Available tools (JSON):  [{"surface":"core","name":"agents"}]';
+    expect(userPromptText(collapsed)).toBe('hello');
+    expect(userPromptText('hello')).toBeNull();
+
+    const exactWithBootstrap =
+      `[[COS_CONTEXT:5]]\n12345\n[[/COS_CONTEXT]]\n\ncheck repo\n\n` +
+      '## Local CoS MCP tools (cos-mcp v1)\nUse only the listed local tools when useful.\n' +
+      'Available tools (JSON):\n[{"surface":"core","name":"read"}]';
+    expect(userPromptText(exactWithBootstrap)).toBe('check repo');
+  });
+
+  it('resolves gemini-flagship to Ultra 4 Carbon modeId when activeTier is ultra', () => {
+    observeGeminiModels(
+      {
+        ok: true,
+        truncated: false,
+        modes: [
+          { modeId: '95a4c0abcba24364', label: '4 Carbon', enabled: true },
+          { modeId: '56fdd199312815e2', label: '4 Hydrogen', enabled: true },
+          { modeId: '797f3d0293f288ad', label: '4 Neon', enabled: true }
+        ]
+      },
+      { slotId: 'slot-ultra-live', accountTier: 'ultra', passive: true }
+    );
+    const resolved = resolveGeminiModel('gemini-flagship', getGeminiModels(), {
+      activeTier: 'ultra',
+      slotId: 'slot-ultra-live'
+    });
+    expect(resolved).toMatchObject({
+      id: 'carbon',
+      modeId: '95a4c0abcba24364',
+      label: '4 Carbon'
+    });
+  });
 });

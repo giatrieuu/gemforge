@@ -29,6 +29,8 @@
       <div class="app-topbar">
         <button class="btn" id="sidebarToggle" type="button" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="true" title="Toggle sidebar"><i class="ico ph ph-sidebar-simple" aria-hidden="true"></i></button>
         <button class="btn" id="viewMenu" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="View" title="View"><i class="ico ph ph-list" aria-hidden="true"></i></button>
+        <button class="btn ghost-browser-btn" id="ghostBrowserToggle" type="button" aria-pressed="false" title="Ghost Browser Mode: hide GemForge Chrome windows from screen, taskbar and Alt+Tab" hidden><i class="ico ph ph-ghost" aria-hidden="true"></i><span class="ghost-browser-label" id="ghostBrowserLabel">Ghost</span></button>
+        <button class="btn ghost-browser-peek" id="ghostBrowserPeek" type="button" title="Turn off Ghost Mode and restore Chrome to review approval, quota or sign-in" hidden><i class="ico ph ph-eye" aria-hidden="true"></i><span id="ghostBrowserPeekLabel">Show Chrome</span></button>
       </div>
       <aside class="sidebar" id="sidebar">
         <div class="sidebar-resize" id="sidebarResize" role="separator" tabindex="0" aria-label="Chat list width" aria-orientation="vertical" aria-controls="sidebar" title="Drag to resize · Double-click to reset"></div>
@@ -384,6 +386,10 @@
                   </div>
                 </div>
                 <p id="geminiEnrollStatus" role="status" aria-live="polite">Checking Gemini enrollment status…</p>
+                <label class="setting">
+                  <span class="setting-text"><b>Zero-stop Gemini quota autopilot</b><em>Automatically switch to a paired backup Gemini account and resume from local history when a session hits its usage limit.</em></span>
+                  <input id="geminiQuotaAutopilot" type="checkbox" checked />
+                </label>
                 <div class="setting">
                   <span class="setting-text"><b>Available Gemini models</b><em id="geminiModelStatus">Read model choices from your paired Gemini account.</em></span>
                   <button class="btn" id="refreshGeminiModels" type="button">Refresh</button>
@@ -1510,6 +1516,7 @@
                   <div class="setting"><span class="setting-text"><b>Browser extension</b><em>Disconnect the browser extension from this app.</em></span><button class="btn" id="bridgeUnpair" type="button">Disconnect browser</button></div>
                   <label class="setting"><span class="setting-text"><b>Browser bridge port</b><em id="browserBridgePortHint">Auto uses the first available port. A fixed port must be available.</em></span><select id="browserBridgePort"><option value="auto">Auto</option><option value="28765">28765</option><option value="28766">28766</option><option value="28767">28767</option><option value="28768">28768</option><option value="28769">28769</option></select></label>
                   <label class="setting"><span class="setting-text"><b>Background chats</b><em>Keep app-created ChatGPT tabs in the background.</em></span><input id="backgroundChats" type="checkbox" /></label>
+                  <label class="setting" id="ghostBrowserSettingRow" hidden><span class="setting-text"><b>Ghost browser mode</b><em>Hide GemForge's paired Chrome windows off-screen and out of the Windows taskbar and Alt+Tab while keeping full background rendering speed.</em></span><input id="ghostBrowserSetting" type="checkbox" /></label>
                   <label class="setting"><span class="setting-text"><b>Background tabs open in</b><em>A minimized window keeps app tabs out of your way. A tab group stays collapsed in the window you used last; if you close that window while app chats are open, Chrome may keep the group in its saved groups, where you can delete it. Browsers without tab groups use a window.</em></span><select id="backgroundPlacement"><option value="window">Their own minimized window</option><option value="group">A tab group in your browser window</option></select></label>
                   <label class="setting"><span class="setting-text"><b>Automatic plugin refresh</b><em>Let the browser extension refresh changed plugin tools in ChatGPT, so a permission change reaches it without a manual refresh.</em></span><input id="autoRefreshPlugins" type="checkbox" /></label>
                   <div id="pluginRefreshRecovery" class="setting" hidden>
@@ -1607,6 +1614,8 @@
                     <button type="button" role="radio" id="geminiChatModeTask" data-gemini-chat-mode="task" aria-checked="false">Task</button>
                   </div>
                   <select hidden id="geminiChatMode" aria-label="Gemini mode"><option value="chat">Chat</option><option value="task">Task</option></select>
+                  <button id="dualBrainToggle" class="dual-brain-toggle" type="button" aria-pressed="false" title="Dual-Brain Verify: ChatGPT reviews Gemini Prime's changes before finishing" hidden><i class="ico ph ph-sword" aria-hidden="true"></i><span id="dualBrainLabel">Dual-Brain</span></button>
+                  <input type="checkbox" id="dualBrainVerify" hidden />
                   <label id="geminiComposerAccountWrap" class="composer-account-choice" for="geminiComposerAccount" hidden>
                     <span class="sr-only">Gemini account and profile</span>
                     <select id="geminiComposerAccount" class="language-select" aria-label="Choose active Gemini account"><option value="">Gemini account</option></select>

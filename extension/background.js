@@ -2516,6 +2516,8 @@ const BACKGROUND_WINDOW_MIRROR = 'chatBackgroundWindowMirror';
 async function rememberBackgroundWindow(id) {
   await chrome.storage.session.set({ chatBackgroundWindow: id });
   await chrome.storage.local.set({ [BACKGROUND_WINDOW_MIRROR]: id });
+  if (typeof ghostBrowserModeActive !== 'undefined' && ghostBrowserModeActive && typeof maintain === 'function')
+    void Promise.resolve().then(() => maintain(true)).catch(() => undefined);
 }
 async function forgetBackgroundWindow() {
   await chrome.storage.session.remove('chatBackgroundWindow');
@@ -2584,7 +2586,9 @@ async function storedBackgroundGroup() {
  */
 async function groupTargetWindow() {
   const excluded = (await storedBackgroundWindow())?.id;
-  const eligible = window => Number.isInteger(window?.id) && window.type === 'normal' && window.incognito !== true && window.id !== excluded;
+  // A ghosted window is invisible: a chat for the person never lands there.
+  const eligible = window => Number.isInteger(window?.id) && window.type === 'normal' && window.incognito !== true && window.id !== excluded &&
+    !(typeof ghostedWindowIds !== 'undefined' && ghostedWindowIds.has(window.id));
   let fallbackLastId = null;
   try {
     const last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
@@ -2661,7 +2665,7 @@ async function moveToBackgroundWindow(tab) {
   const window = await chrome.windows.create({ tabId: tab.id, type: 'normal', ...backgroundWindowBounds, focused: false });
   if (!Number.isInteger(window?.id)) throw new Error('background_window_not_ready');
   await rememberBackgroundWindow(window.id);
-  await chrome.windows.update(window.id, { state: 'minimized', focused: false });
+  if (typeof ghostBrowserModeActive === 'undefined' || !ghostBrowserModeActive) await chrome.windows.update(window.id, { state: 'minimized', focused: false });
   return { ...tab, windowId: window.id };
 }
 /** Reconstruct ownership from the app's existing tab policy after extension reload or
@@ -2740,6 +2744,123 @@ async function inAppGroup(tab) {
   if (!groupsAvailable() || !Number.isInteger(tab?.groupId) || tab.groupId < 0) return false;
   return (await storedBackgroundGroup())?.id === tab.groupId;
 }
+/**
+ * Ghost Browser Mode (Windows). The app hides GemForge-owned windows natively; this extension only
+ * names which windows are owned and proves each one with a single-use title marker. Only two
+ * windows can ever be owned: the verified dedicated Gemini window, and the app's own background
+ * ChatGPT window while every tab in it is ChatGPT (or blank). A window of the person's own is never
+ * named, whatever tabs it holds.
+ */
+let ghostBrowserModeActive = false;
+let ghostStampFlight = false;
+/** This browser's windows the app has ghosted right now (from /status). */
+let ghostedWindowIds = new Set();
+function ghostBlankTabUrl(raw) {
+  const url = String(raw || '');
+  return url === 'about:blank' || /^(?:chrome|edge|brave):\/\/(?:newtab|new-tab-page)\/?$/i.test(url);
+}
+async function collectOwnedGhostWindows(dedicated) {
+  if (typeof chrome.windows?.get !== 'function') return [];
+  const owned = [];
+  const add = (window, role) => {
+    if (!window || !Number.isInteger(window.id) || window.incognito === true || window.type !== 'normal' ||
+        owned.some(entry => entry.windowId === window.id)) return;
+    owned.push({ windowId: window.id, role, state: typeof window.state === 'string' ? window.state : 'normal',
+      ...(window.focused === true ? { focused: true } : {}) });
+  };
+  if (dedicated) {
+    // Adoption (a side effect) only while the app actually wants windows ghosted.
+    const gemini = await verifiedGeminiOwnedWindow().catch(() => null) ??
+      (ghostBrowserModeActive ? await autoAdoptCleanMainGeminiWindow().catch(() => null) : null);
+    add(gemini, 'gemini');
+    return owned;
+  }
+  const background = await storedBackgroundWindow().catch(() => null);
+  if (!Number.isInteger(background?.id)) return owned;
+  const window = await chrome.windows.get(background.id, { populate: true }).catch(() => null);
+  const tabUrl = tab => tab?.pendingUrl || tab?.url || '';
+  if (window && Array.isArray(window.tabs) && window.tabs.length > 0 &&
+      window.tabs.every(tab => tab.incognito !== true && (isChatGptUrl(tabUrl(tab)) || ghostBlankTabUrl(tabUrl(tab)))))
+    add(window, 'chatgpt-bg');
+  return owned;
+}
+/** Before a ghosted window is shown to the person (Show chat), ask the app to bring it back now. */
+async function unghostWindow(windowId) {
+  if (!Number.isInteger(windowId) || !ghostedWindowIds.has(windowId)) return;
+  const reply = await call('/ghost/restore-window', { method: 'POST', body: JSON.stringify({ windowId }) }).catch(() => null);
+  if (reply?.ok) ghostedWindowIds.delete(windowId);
+}
+/** A tab created in or moved into a ghosted window may be the person's: let the app re-check ownership now. */
+function ghostWindowTabArrived(windowId) {
+  if (!ghostBrowserModeActive || !Number.isInteger(windowId) || !ghostedWindowIds.has(windowId)) return;
+  if (typeof maintain === 'function') void Promise.resolve().then(() => maintain(true)).catch(() => undefined);
+}
+globalThis.chrome?.tabs?.onCreated?.addListener?.(tab => ghostWindowTabArrived(tab?.windowId));
+globalThis.chrome?.tabs?.onAttached?.addListener?.((_tabId, attachInfo) => ghostWindowTabArrived(attachInfo?.newWindowId));
+/**
+ * The app asked for proof of these exact windows: prefix each one's provider tab title with
+ * `[GF-GHOST:<nonce>:<windowId>] `, report it, and always take the prefix off again (and give back
+ * the tab that was active). A background window the app could not ghost goes back to minimized.
+ */
+async function stampGhostWindows(request) {
+  if (ghostStampFlight || !request || typeof request.nonce !== 'string' || !/^[a-f0-9]{32,64}$/.test(request.nonce) ||
+      !Array.isArray(request.windows) || typeof chrome.scripting?.executeScript !== 'function') return;
+  ghostStampFlight = true;
+  const stamped = [];
+  const reactivate = [];
+  const roles = new Map();
+  let ghosted = new Set();
+  try {
+    const windowIds = [];
+    const providerTab = tab => tab && Number.isInteger(tab.id) && !tab.discarded && !tab.pendingUrl &&
+      (isChatGptUrl(tab.url || '') || isGeminiUrl(tab.url || ''));
+    for (const entry of request.windows.slice(0, 32)) {
+      const windowId = entry?.windowId;
+      if (!Number.isInteger(windowId)) continue;
+      const window = await chrome.windows.get(windowId, { populate: true }).catch(() => null);
+      if (!window || window.id !== windowId || window.incognito === true || window.type !== 'normal' || !Array.isArray(window.tabs)) continue;
+      roles.set(windowId, entry.role);
+      let tab = window.tabs.find(item => item.active);
+      if (!providerTab(tab)) {
+        // The native title follows the active tab; switching tabs inside an unfocused window takes no focus.
+        const previous = tab;
+        tab = window.tabs.find(providerTab);
+        if (!tab || !(await chrome.tabs.update(tab.id, { active: true }).catch(() => null))) continue;
+        if (Number.isInteger(previous?.id)) reactivate.push(previous.id);
+      }
+      if (window.state === 'minimized') await chrome.windows.update(windowId, { state: 'normal', focused: false }).catch(() => null);
+      const marker = `[GF-GHOST:${request.nonce}:${windowId}] `;
+      const [result] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: prefix => { const original = document.title; document.title = prefix + original; return original; },
+        args: [marker]
+      }).catch(() => []);
+      if (typeof result?.result !== 'string') continue;
+      stamped.push({ tabId: tab.id, marker });
+      windowIds.push(windowId);
+    }
+    if (windowIds.length) {
+      const reply = await call('/ghost/stamp', { method: 'POST', body: JSON.stringify({ nonce: request.nonce, windows: windowIds }) });
+      ghosted = new Set(Array.isArray(reply?.data?.ghosted) ? reply.data.ghosted.filter(Number.isInteger) : []);
+      for (const windowId of ghosted) ghostedWindowIds.add(windowId);
+    }
+  } finally {
+    for (const { tabId, marker } of stamped) {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        func: prefix => { if (document.title.startsWith(prefix)) document.title = document.title.slice(prefix.length); },
+        args: [marker]
+      }).catch(() => undefined);
+    }
+    for (const tabId of reactivate) await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
+    // Not ghosted (native refused, title rewritten, …): the background window is minimized as without Ghost Mode.
+    for (const [windowId, role] of roles) {
+      if (role === 'chatgpt-bg' && !ghosted.has(windowId))
+        await chrome.windows.update(windowId, { state: 'minimized', focused: false }).catch(() => undefined);
+    }
+    ghostStampFlight = false;
+  }
+}
 /** Only app-owned windows are sized; no tab placement changes window focus/state. */
 async function createChatTab(url, background = false, active = !background) {
   if (!background) return createUserWindowTab(url, active);
@@ -2758,7 +2879,8 @@ async function createChatTab(url, background = false, active = !background) {
     const window = await chrome.windows.create({ url, type: 'normal', ...backgroundWindowBounds, focused: false });
     if (!Number.isInteger(window?.id) || !window.tabs?.[0]) throw new Error('background_window_not_ready');
     await rememberBackgroundWindow(window.id);
-    await chrome.windows.update(window.id, { state: 'minimized', focused: false });
+    // Ghost Browser Mode keeps this window `normal` (full rendering); the app hides it natively.
+    if (typeof ghostBrowserModeActive === 'undefined' || !ghostBrowserModeActive) await chrome.windows.update(window.id, { state: 'minimized', focused: false });
     return window.tabs[0];
   });
 }
@@ -4456,6 +4578,8 @@ async function revealChats(ids) {
         : await createUserWindowTab(`https://chatgpt.com/c/${conversationId}`, true);
       const windowId = shown?.windowId ?? tab?.windowId;
       if (!Number.isInteger(windowId)) throw new Error('no window');
+      // Ghost Browser Mode: the person asked to see it, so its hidden window comes back first.
+      if (typeof unghostWindow === 'function') await unghostWindow(windowId);
       // A worker tab can sit in the app's minimized background window; the user asked to see it.
       const window = await chrome.windows.get(windowId).catch(() => null);
       await chrome.windows.update(windowId, window?.state === 'minimized' ? { state: 'normal', focused: true } : { focused: true });
@@ -4612,8 +4736,13 @@ async function maintainOnce() {
   const chatgptAccess = typeof chrome.permissions?.contains === 'function'
     ? await chrome.permissions.contains({ origins: ['https://chatgpt.com/*'] }).catch(() => undefined) : undefined;
   if (intent !== connectionEpoch || !token || disconnected) return;
+  // Ghost Browser Mode: name this browser's GemForge-owned windows (only while the app has it on).
+  const ownedGhostWindows = ghostBrowserModeActive
+    ? await collectOwnedGhostWindows(mainGeminiGrantPresent()).catch(() => null) : null;
+  if (intent !== connectionEpoch || !token || disconnected) return;
   const reply = await call('/status', { method: 'POST', body: JSON.stringify({ openConversations, stalledConversations, canReveal: true, canExportImages: true,
     chatGptSignedIn: chatGptSignedInState, ...(typeof chatgptAccess === 'boolean' ? { chatgptAccess } : {}),
+    ...(Array.isArray(ownedGhostWindows) ? { ownedGhostWindows } : {}),
     ...(extensionUpdateHold ? { updateHold: extensionUpdateHold } : {}) }) });
   if (intent !== connectionEpoch || !token || disconnected) return;
   if (PORTS.length === 1 && PORTS[0] === 48765)
@@ -4626,6 +4755,13 @@ async function maintainOnce() {
     return;
   }
   stagingForegroundGeminiWorkers = PORTS.length === 1 && PORTS[0] === 48765 && reply.data.background === false;
+  const ghostTurnedOn = !ghostBrowserModeActive && reply.data.ghostBrowserMode === true;
+  ghostBrowserModeActive = reply.data.ghostBrowserMode === true;
+  // Just switched on: one more pass right away reports the owned windows, so Ghost engages in about a second.
+  if (ghostTurnedOn) maintenanceAgain = true;
+  ghostedWindowIds = new Set(ghostBrowserModeActive && Array.isArray(reply.data.ghostedWindows)
+    ? reply.data.ghostedWindows.filter(Number.isInteger) : []);
+  if (ghostBrowserModeActive && reply.data.ghostStampRequest) void stampGhostWindows(reply.data.ghostStampRequest).catch(() => undefined);
   // Worker placement has a short, unredeemed deadline. This response already
   // transferred its one-time placement authority to this authenticated browser.
   // Spend it before window layout, rendering leases, repairs or preference

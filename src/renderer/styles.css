@@ -568,6 +568,16 @@ code {
    same width, so the pair reads as one set. */
 #viewMenu[aria-expanded='true'] { background: var(--hover); color: var(--ink); }
 #viewMenu .ico { --glyph: 18.5px; }
+.ghost-browser-btn { -webkit-app-region: no-drag; height: 22px; padding: 0 8px; gap: 5px; border: 1px solid transparent; border-radius: var(--r-xs); background: transparent; color: var(--soft); font-size: calc(11.5px * var(--text-scale, 1)); font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.app-topbar > :is(.ghost-browser-btn, .ghost-browser-peek) { height: 22px; padding: 0 8px; }
+.ghost-browser-btn .ico, .ghost-browser-peek .ico { --ico: 14px; --glyph: 14.5px; }
+.ghost-browser-btn:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+.ghost-browser-btn[aria-pressed='true'] { border-color: var(--accent-edge); background: var(--accent-wash); color: var(--accent); font-weight: 600; }
+.ghost-browser-btn[aria-pressed='true']:hover:not(:disabled) { background: color-mix(in srgb, var(--accent-wash) 80%, var(--accent)); color: var(--accent); }
+.ghost-browser-btn.has-attention { border-color: var(--warn-line); background: var(--warn-wash); color: var(--warn-ink); }
+.ghost-browser-btn.has-attention:hover:not(:disabled) { background: color-mix(in srgb, var(--warn-wash) 80%, var(--warn-ink)); color: var(--warn-ink); }
+.ghost-browser-peek { -webkit-app-region: no-drag; height: 22px; padding: 0 8px; gap: 5px; border: 1px solid var(--warn-line); border-radius: var(--r-xs); background: var(--warn-wash); color: var(--warn-ink); font-size: calc(11.5px * var(--text-scale, 1)); font-weight: 600; white-space: nowrap; }
+.ghost-browser-peek:hover:not(:disabled) { background: color-mix(in srgb, var(--warn-wash) 80%, var(--warn-ink)); color: var(--warn-ink); }
 /* A sidebar row's menu and its submenus (row-menu.ts): fixed in the window, above the sidebar. */
 /* As wide as its longest label needs, so a translated one ("Geheimnisse vor ChatGPT verbergen") is not cut. */
 :is(.row-menu, .row-menu-leaving) { --row-menu-hover: color-mix(in srgb, var(--popover, var(--card)) 86%, var(--ink));
@@ -4356,7 +4366,12 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
 /* The continuation timing names a choice too long for the side-by-side row; it sits under its label. */
 #loopDeliveryRow { flex-direction: column; align-items: stretch; gap: 6px; }
 #loopDeliveryRow select { width: 100%; }
-.composer :is(#attachmentMenu > summary, #composerSettings > summary, #createPlan, #contextMeterButton, #modelMenu > summary, #geminiModelMenu > summary) { box-sizing: border-box; height: 36px; min-height: 36px; border-radius: 8px; padding: 0 8px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.composer :is(#attachmentMenu > summary, #composerSettings > summary, #createPlan, #dualBrainToggle, #contextMeterButton, #modelMenu > summary, #geminiModelMenu > summary) { box-sizing: border-box; height: 36px; min-height: 36px; border-radius: 8px; padding: 0 8px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.dual-brain-toggle { display: inline-flex; flex: none; align-items: center; justify-content: center; box-sizing: border-box; height: 36px; min-height: 36px; padding: 0 8px; gap: 6px; border: 1px solid transparent; border-radius: 8px; color: var(--soft); background: transparent; font: inherit; font-size: calc(12px * var(--text-scale, 1)); white-space: nowrap; cursor: pointer; transition: background 0.14s, color 0.14s, border-color 0.14s; }
+.dual-brain-toggle > .ico { --ico: 16px; --glyph: 16px; }
+.dual-brain-toggle:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+.dual-brain-toggle[aria-pressed='true'] { border-color: var(--accent-edge); color: var(--accent); background: var(--accent-wash); font-weight: 600; }
+.dual-brain-toggle[aria-pressed='true']:hover:not(:disabled) { color: var(--accent); background: color-mix(in srgb, var(--accent-wash) 80%, var(--accent)); }
 .gemini-chat-mode-switch { display: inline-flex; flex: none; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--edge); border-radius: 8px; background: var(--card); min-width: 0; }
 .gemini-chat-mode-switch[hidden] { display: none; }
 .gemini-chat-mode-switch > button { border: 0; border-radius: 6px; padding: 4px 8px; font: inherit; font-size: calc(11px * var(--text-scale, 1)); color: var(--soft); background: transparent; cursor: pointer; white-space: nowrap; }
@@ -4394,6 +4409,8 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
   .composer:has(#geminiChatModeSwitch:not([hidden])) #createPlan { width: 32px; padding: 0; }
   .composer:has(#geminiChatModeSwitch:not([hidden])) :is(#composerModeLabel, #composerSettings > summary .picker-chevron, #createPlan > span) { display: none; }
   .gemini-chat-mode-switch > button { padding: 4px 6px; }
+  .composer #dualBrainToggle { width: 32px; padding: 0; }
+  .composer #dualBrainLabel { display: none; }
   .composer-account-choice { max-width: 96px; }
   .composer #modelMenu { max-width: 112px; }
   .composer #geminiModelMenu { max-width: 112px; }
@@ -4411,6 +4428,8 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
   #contextMeterCompact { display: none; }
   .composer #contextMeterButton { width: 28px; padding: 0; }
   .gemini-chat-mode-switch > button { padding: 3px 5px; font-size: calc(10.5px * var(--text-scale, 1)); }
+  .composer #dualBrainToggle { width: 32px; padding: 0; }
+  .composer #dualBrainLabel { display: none; }
   .composer-account-choice { max-width: 76px; }
   .composer #modelMenu { width: 84px; max-width: 84px; }
   .composer #geminiModelMenu { width: 84px; max-width: 84px; }

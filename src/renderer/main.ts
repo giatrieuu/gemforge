@@ -73,7 +73,7 @@ import {
 } from '../shared/types.js';
 import type { SwarmState } from '../shared/session.js';
 import { $, ago, disclosureChevron, el, elapsedDurationText, icon, paintWhenShown, run, shortAgo, toast } from './dom.js';
-import { chatApply, chatSettingsPatch, chatVisible, initChat, openChatSearch, openChatView, openFeedback, openScheduledChat } from './chat.js';
+import { chatApply, chatGhostBrowserAttention, chatSettingsPatch, chatVisible, initChat, openChatSearch, openChatView, openFeedback, openScheduledChat } from './chat.js';
 import { setGeminiActiveSlot } from './gemini-models.js';
 import { publishStopNoticeTexts } from './stop-notices.js';
 import { publishMainTexts } from './main-texts.js';
@@ -86,6 +86,84 @@ declare global {
 }
 
 const api = window.api;
+let ghostBrowserBusy = false;
+
+function ghostBrowserSupported(next: AppState): boolean {
+  if (typeof next.ghostBrowser?.supported === 'boolean') return next.ghostBrowser.supported;
+  if (typeof api.ghostBrowserSupported === 'boolean') return api.ghostBrowserSupported;
+  return next.platform?.family === 'windows';
+}
+
+function ghostBrowserNeedsAttention(next: AppState): boolean {
+  const chatAttention = chatGhostBrowserAttention();
+  if (chatAttention.approvalWaiting || chatAttention.geminiQuotaWaiting) return true;
+  if ((next.config.ui.chatBrowser ?? 'chrome') === 'cos') return false;
+  const ext = next.bridge.externalExtension;
+  const signedIn = ext?.present === true && ext.signedIn !== undefined && ext.signedIn !== null
+    ? ext.signedIn
+    : ext?.proof?.signedIn ?? null;
+  return signedIn === false;
+}
+
+function paintGhostBrowser(next: AppState, previous?: AppState | null): void {
+  const supported = ghostBrowserSupported(next);
+  const enabled = next.ghostBrowser ? next.ghostBrowser.enabled : next.config.ui.ghostBrowserMode === true;
+  const previousEnabled = previous
+    ? (previous.ghostBrowser ? previous.ghostBrowser.enabled : previous.config.ui.ghostBrowserMode === true)
+    : undefined;
+  const ghostedCount = next.ghostBrowser?.ghostedCount ?? 0;
+  const attention = supported && enabled && ghostBrowserNeedsAttention(next);
+
+  const toggle = $<HTMLButtonElement>('ghostBrowserToggle');
+  const label = $('ghostBrowserLabel');
+  const peek = $<HTMLButtonElement>('ghostBrowserPeek');
+  const settingRow = $('ghostBrowserSettingRow');
+  const settingInput = $<HTMLInputElement>('ghostBrowserSetting');
+
+  toggle.hidden = !supported;
+  toggle.disabled = !supported || ghostBrowserBusy;
+  toggle.setAttribute('aria-pressed', String(enabled));
+  toggle.classList.toggle('has-attention', attention);
+  ui(label, 'textContent', () => !enabled
+    ? t('Ghost')
+    : ghostedCount > 0
+      ? t('Ghost · {0}', [ghostedCount])
+      : t('Ghost · On'));
+  ui(toggle, 'title', () => !enabled
+    ? t('Ghost Browser Mode: hide GemForge Chrome windows from screen, taskbar and Alt+Tab')
+    : attention
+      ? t('Ghost Browser Mode is on · a hidden browser window needs your attention')
+      : ghostedCount > 0
+        ? t('Ghost Browser Mode is on ({0} hidden) · click to restore Chrome windows', [ghostedCount])
+        : t('Ghost Browser Mode is on · Chrome windows will hide automatically'));
+
+  peek.hidden = !attention;
+  peek.disabled = ghostBrowserBusy;
+  ui(peek, 'title', () => t('Turn off Ghost Mode and restore Chrome to review approval, quota or sign-in'));
+
+  settingRow.hidden = !supported;
+  settingInput.disabled = !supported || ghostBrowserBusy;
+  if (!ghostBrowserBusy) applyChecked(settingInput, enabled, previousEnabled);
+}
+
+async function setGhostMode(enabled: boolean, activate = false): Promise<void> {
+  if (ghostBrowserBusy || !state || !ghostBrowserSupported(state)) return;
+  ghostBrowserBusy = true;
+  paintGhostBrowser(state);
+  try {
+    const result = await run(api.setGhostBrowserMode(enabled, activate));
+    if (result && typeof result === 'object' && 'enabled' in result && state) {
+      state = {
+        ...state,
+        ghostBrowser: result,
+        config: { ...state.config, ui: { ...state.config.ui, ghostBrowserMode: result.enabled } }
+      };
+    }
+  } finally {
+    ghostBrowserBusy = false;
+    if (state) paintGhostBrowser(state);
+  }
+}
 // A real native dialog — not a renderer boolean — confirms the dedicated
 // browser folder. The renderer never receives the pairing code or proof.
 const geminiEnrollStatus = $('geminiEnrollStatus');
@@ -1024,6 +1102,8 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
     ui: {
       ...previous.ui,
       ...(includeGeminiChatMode ? { geminiChatMode: nextGeminiChatMode } : {}),
+      dualBrainVerify: $<HTMLInputElement>('dualBrainVerify').checked,
+      geminiQuotaAutopilot: $<HTMLInputElement>('geminiQuotaAutopilot').checked,
       defaultChatModel: $<HTMLSelectElement>('defaultChatModel').value || undefined,
       newChatProvider: $<HTMLSelectElement>('newChatProvider').value as Config['ui']['newChatProvider'],
       defaultChatReasoning: ($<HTMLSelectElement>('defaultChatReasoning').value || undefined) as Config['ui']['defaultChatReasoning'],
@@ -1167,6 +1247,13 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']):
     // And the secrets shield: an unticked switch left by a refused save must not turn it off later.
     if (state && (!requestedSettings || requestedSettings.ui.secretsShield === patch.ui.secretsShield)) {
       $<HTMLInputElement>('secretsShield').checked = state.config.ui.secretsShield !== false;
+    }
+    if (state && (!requestedSettings || requestedSettings.ui.geminiQuotaAutopilot === patch.ui.geminiQuotaAutopilot)) {
+      $<HTMLInputElement>('geminiQuotaAutopilot').checked = state.config.ui.geminiQuotaAutopilot !== false;
+    }
+    if (state && (!requestedSettings || requestedSettings.ui.dualBrainVerify === patch.ui.dualBrainVerify)) {
+      $<HTMLInputElement>('dualBrainVerify').checked = state.config.ui.dualBrainVerify === true;
+      chatApply(state, state.config);
     }
     return false;
   }
@@ -2127,6 +2214,17 @@ function apply(next: AppState): void {
     config.ui.secretsShield !== false,
     previousState ? previousState.config.ui.secretsShield !== false : undefined
   );
+  applyChecked(
+    $<HTMLInputElement>('geminiQuotaAutopilot'),
+    config.ui.geminiQuotaAutopilot !== false,
+    previousState ? previousState.config.ui.geminiQuotaAutopilot !== false : undefined
+  );
+  applyChecked(
+    $<HTMLInputElement>('dualBrainVerify'),
+    config.ui.dualBrainVerify === true,
+    previousState ? previousState.config.ui.dualBrainVerify === true : undefined
+  );
+  paintGhostBrowser(next, previousState);
   // Only macOS screenshots can show the whole screen; on Windows every capture is one window
   // already, so the switch would change nothing there.
   $('privacyScreenshotsSetting').hidden = !(next.platform?.desktopAutomation ?? true) || next.platform?.family !== 'macos';
@@ -3291,6 +3389,8 @@ for (const id of [
   'phonePushDetails',
   'telegramSteer',
   'secretsShield',
+  'geminiQuotaAutopilot',
+  'dualBrainVerify',
   'tunnelKind',
   'tunnelId',
   'desktopTunnelId',
@@ -3299,6 +3399,14 @@ for (const id of [
 ]) {
   $(id).addEventListener('change', () => void save());
 }
+$('ghostBrowserToggle').addEventListener('click', () => {
+  if (!state) return;
+  const enabled = state.ghostBrowser ? state.ghostBrowser.enabled : state.config.ui.ghostBrowserMode === true;
+  void setGhostMode(!enabled, false);
+});
+$('ghostBrowserPeek').addEventListener('click', () => {
+  void setGhostMode(false, true);
+});
 $('sendCheckUrl').addEventListener('input', () => { sendCheckValid(); });
 $('connectorSuffix').addEventListener('input', () => { connectorSuffixValid(); });
 // #1802: turning sounds on plays one, so the person hears what they chose.
@@ -3376,7 +3484,7 @@ initPlugins(apply);
 initPets(api, pet);
 openSkillsLibrary = initSkillsLibrary(api);
 initBrowserPreferences();
-initChat({ save: () => save(), state: () => state, palette: {
+initChat({ save: () => save(), state: () => state, setGhostBrowserMode: enabled => { void setGhostMode(enabled, false); }, onBrowserAttentionChange: () => { if (state) paintGhostBrowser(state); }, palette: {
   showChat: () => showTab('chat'),
   actions: () => [
     { label: () => t('Keyboard shortcuts'), keys: () => paletteKeys('Keyboard shortcuts'), run: () => shortcutsDialog.open() },

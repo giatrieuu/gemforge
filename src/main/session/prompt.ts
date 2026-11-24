@@ -11,7 +11,11 @@ import { selectedSkillInstructions, type SelectedSkill } from './skill-prompt.js
 import { listSkillLibrary } from '../skill-library.js';
 import type { RoutedSkillSelection } from '../../shared/skill-routing.js';
 import { geminiWorkerCoreInstructions } from './gemini-worker-instructions.js';
-import { geminiPrimeCoreInstructions } from './gemini-prime-instructions.js';
+import {
+  geminiDualBrainVerifyActive,
+  geminiDualBrainVerifyDirective,
+  geminiPrimeCoreInstructions
+} from './gemini-prime-instructions.js';
 import { pluginManager } from '../plugins/manager.js';
 import { normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
 import type { GeminiChatMode } from '../../shared/session.js';
@@ -23,10 +27,20 @@ type PromptScope = { sessionId?: string | null; projectId?: string | null; autoS
   subAgent?: boolean;
   /** Only for provider-verified Gemini workers. Never change ChatGPT prime/worker prompts. */
   geminiWorker?: boolean;
+  /** Existing helper's source session; helpers are never top-level Gemini Prime sessions. */
+  decisionSourceSessionId?: string;
   /** The provider chosen at admission. A top-level Gemini opening gets the compact Gemini Prime protocol. */
   provider?: ChatProvider;
   /** Top-level Gemini composer pill (`chat` | `task`). Clamped to `chat` for workers; `task` omits local MCP setup. */
   geminiChatMode?: GeminiChatMode;
+  /** Automated InputEntry fields: automated follow-ups never re-inject the Dual-Brain directive. */
+  recovery?: unknown;
+  afterStop?: boolean;
+  scheduled?: unknown;
+  finishOwner?: unknown;
+  purpose?: 'user' | 'decision' | 'rotation';
+  continuedFrom?: 'recovery';
+  authoredSource?: 'text' | 'objective' | 'none';
 };
 export type PromptLimits = { maxChars: number; maxBytes: number };
 type ProjectInstructions = { directory: string; text: string; truncated: boolean;
@@ -158,11 +172,30 @@ function activePluginToolsCount(): number {
   try { return pluginManager.tools().length; } catch { return 0; }
 }
 
+async function isTopLevelGeminiPrime(scope: PromptScope): Promise<boolean> {
+  if (scope.geminiWorker || scope.subAgent || scope.decisionSourceSessionId) return false;
+  if (normalizeChatProvider(scope.provider) !== 'gemini') return false;
+  if (!scope.sessionId) return true;
+  const kind = (await getSession(scope.sessionId))?.origin?.kind;
+  return kind !== 'worker' && kind !== 'helper';
+}
+
+function isHumanFollowup(scope: PromptScope): boolean {
+  return !scope.recovery &&
+    !scope.afterStop &&
+    !scope.scheduled &&
+    !scope.finishOwner &&
+    scope.purpose !== 'rotation' &&
+    scope.purpose !== 'decision' &&
+    scope.continuedFrom !== 'recovery' &&
+    scope.authoredSource !== 'none';
+}
+
 /** Opening normal/worker messages only. Callers own first-message eligibility;
  * follow-ups, helpers, handoff requests and resumed bootstraps never call this. */
 export async function prepareSessionPrompt(text: string, scope: PromptScope = {}, budget = limits, authored = text): Promise<string> {
   if (scope.geminiWorker && !scope.subAgent) throw new Error('Gemini worker prompt requires a sub-agent assignment');
-  const geminiPrime = !scope.geminiWorker && !scope.subAgent && normalizeChatProvider(scope.provider) === 'gemini';
+  const geminiPrime = await isTopLevelGeminiPrime(scope);
   if (geminiPrime && scope.geminiChatMode === 'task') {
     const normalized = text.replace(/\r\n?/g, '\n');
     if (normalized.length > Math.min(MAX_CHATGPT_MESSAGE_CHARS, budget.maxChars) ||
@@ -177,17 +210,21 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
   // admission, so those Skills come from that catalog: only the selected body is read below. Every
   // other Skill the chat can use is still listed, exactly as without routing.
   const library = await listSkillLibrary(scope.autoSkills !== undefined ? { ...skillScope, managedFromCatalog: true } : skillScope);
-  const standing = String(getConfig().mcp?.instructions || '').slice(0, MAX_MCP_INSTRUCTIONS_CHARS);
+  const config = getConfig();
+  const standing = String(config.mcp?.instructions || '').slice(0, MAX_MCP_INSTRUCTIONS_CHARS);
   // Gemini Web has no native connector: a top-level Gemini chat requests tools through the
   // marked cos-mcp fence, so it gets the compact Prime protocol naming only enabled surfaces.
   const core = scope.geminiWorker
     ? geminiWorkerCoreInstructions(standing)
     : geminiPrime
       ? geminiPrimeCoreInstructions({
-        capabilities: effectiveCapabilities(getConfig()),
-        multiAgentEnabled: getConfig().multiAgent.enabled === true,
+        capabilities: effectiveCapabilities(config),
+        multiAgentEnabled: config.multiAgent.enabled === true,
         activePluginToolsCount: activePluginToolsCount(),
-        standingInstructions: standing
+        standingInstructions: standing,
+        dualBrainVerify: config.ui.dualBrainVerify === true,
+        defaultReviewerModel: config.multiAgent.defaultModel,
+        defaultReviewerEffort: config.multiAgent.defaultReasoning
       })
       : await currentCoreInstructions(library);
   const skills = await selectedSkillInstructions(authored, skillScope, library, scope.autoSkills);
@@ -206,12 +243,24 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
  * project's folder line once, the same line a new chat there starts with.
  */
 export async function prepareSkillFollowup(text: string, authored: string, budget = limits, scope: PromptScope = {}, projectNote = false): Promise<string> {
-  if (!scope.geminiWorker && !scope.subAgent && normalizeChatProvider(scope.provider) === 'gemini' && scope.geminiChatMode === 'task') {
+  const geminiPrime = await isTopLevelGeminiPrime(scope);
+  if (geminiPrime && scope.geminiChatMode === 'task') {
     return text.replace(/\r\n?/g, '\n');
   }
   const folder = await promptFolder(scope);
   const skills = await selectedSkillInstructions(authored, { projectPath: localProjectPath(folder) }, undefined, scope.autoSkills);
   const note = projectNote && folder ? { directory: folder.virtual, text: '', truncated: false, related: await relatedFolders(scope), relatedNote: true } : null;
   if ((await promptFolder(scope))?.real !== folder?.real) throw new Error('The selected project changed during Skill preparation');
-  return skills.length || note ? fitSessionPrompt(text, '', note, budget, skills) : text;
+  const config = getConfig();
+  const core = geminiPrime && isHumanFollowup(scope) && geminiDualBrainVerifyActive(
+    effectiveCapabilities(config),
+    config.multiAgent.enabled === true,
+    config.ui.dualBrainVerify === true
+  )
+    ? geminiDualBrainVerifyDirective({
+      defaultReviewerModel: config.multiAgent.defaultModel,
+      defaultReviewerEffort: config.multiAgent.defaultReasoning
+    })
+    : '';
+  return core || skills.length || note ? fitSessionPrompt(text, core, note, budget, skills) : text;
 }

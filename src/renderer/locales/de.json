@@ -4137,5 +4137,22 @@
   "Read and search files. Agents can't change anything or run commands.": "Dateien lesen und durchsuchen. Agenten können nichts ändern und keine Befehle ausführen.",
   "Optional — only needed for hybrid ChatGPT workers (GemForge Core & Desktop). Gemini already runs Core, Desktop and Plugins locally.": "Optional — nur für hybride ChatGPT-Worker (GemForge Core & Desktop) erforderlich. Gemini führt Core, Desktop und Plugins bereits lokal aus.",
   "Optional — create GemForge Core (and optional GemForge Desktop; GemForge Plugins is in the Plugins tab) in ChatGPT to enable hybrid GPT-6 workers.": "Optional — erstelle GemForge Core (und optional GemForge Desktop; GemForge Plugins findest du im Tab „Plugins“) in ChatGPT, um hybride GPT-6-Worker zu aktivieren.",
-  "Access is limited, so Gemini can't edit files or run commands. If you change your mind, choose Full access in Setup's Access step, or turn permissions on in Workspace.": "Der Zugriff ist eingeschränkt, Gemini kann also keine Dateien bearbeiten und keine Befehle ausführen. Wenn du es dir anders überlegst, wähle im Schritt Zugriff der Einrichtung Voller Zugriff oder schalte die Berechtigungen unter Arbeitsbereich ein."
+  "Access is limited, so Gemini can't edit files or run commands. If you change your mind, choose Full access in Setup's Access step, or turn permissions on in Workspace.": "Der Zugriff ist eingeschränkt, Gemini kann also keine Dateien bearbeiten und keine Befehle ausführen. Wenn du es dir anders überlegst, wähle im Schritt Zugriff der Einrichtung Voller Zugriff oder schalte die Berechtigungen unter Arbeitsbereich ein.",
+  "Ghost": "Ghost",
+  "Ghost · On": "Ghost · An",
+  "Ghost · {0}": "Ghost · {0}",
+  "Ghost Browser Mode: hide GemForge Chrome windows from screen, taskbar and Alt+Tab": "Ghost-Browser-Modus: Chrome-Fenster von GemForge vom Bildschirm, aus der Taskleiste und aus Alt+Tab ausblenden",
+  "Ghost Browser Mode is on · Chrome windows will hide automatically": "Ghost-Browser-Modus ist an · Chrome-Fenster werden automatisch ausgeblendet",
+  "Ghost Browser Mode is on ({0} hidden) · click to restore Chrome windows": "Ghost-Browser-Modus ist an ({0} ausgeblendet) · klicken, um Chrome-Fenster wieder einzublenden",
+  "Ghost Browser Mode is on · a hidden browser window needs your attention": "Ghost-Browser-Modus ist an · ein ausgeblendetes Browserfenster braucht deine Aufmerksamkeit",
+  "Show Chrome": "Chrome zeigen",
+  "Show Chrome window waiting for approval or sign-in": "Chrome-Fenster zeigen, das auf Freigabe oder Anmeldung wartet",
+  "Dual-Brain": "Dual-Brain",
+  "Dual-Brain Verify: ChatGPT reviews Gemini Prime's changes before finishing": "Dual-Brain-Prüfung: ChatGPT prüft die Änderungen von Gemini Prime vor dem Abschluss",
+  "Dual-Brain Verify is on: ChatGPT reviews Gemini Prime's changes before finishing": "Dual-Brain-Prüfung ist an: ChatGPT prüft die Änderungen von Gemini Prime vor dem Abschluss",
+  "Zero-stop Gemini quota autopilot": "Unterbrechungsfreier Gemini-Kontingent-Autopilot",
+  "Automatically switch to a paired backup Gemini account and resume from local history when a session hits its usage limit.": "Wechselt automatisch zu einem gekoppelten Gemini-Ersatzkonto und macht aus dem lokalen Verlauf weiter, wenn eine Sitzung das Nutzungslimit erreicht.",
+  "Ghost browser mode": "Ghost-Browser-Modus",
+  "Hide GemForge's paired Chrome windows off-screen and out of the Windows taskbar and Alt+Tab while keeping full background rendering speed.": "Blendet gekoppelte Chrome-Fenster von GemForge außerhalb des Bildschirms sowie aus der Windows-Taskleiste und Alt+Tab aus, bei voller Geschwindigkeit im Hintergrund.",
+  "Turn off Ghost Mode and restore Chrome to review approval, quota or sign-in": "Ghost-Modus ausschalten und Chrome einblenden, um Freigabe, Kontingent oder Anmeldung zu prüfen"
 }

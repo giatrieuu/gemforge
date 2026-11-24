@@ -171,6 +171,8 @@ interface Deps {
   /** The renderer's single save path — reads every control, including ours. */
   save: () => Promise<boolean>;
   state: () => AppState | null;
+  onBrowserAttentionChange?: () => void;
+  setGhostBrowserMode?: (enabled: boolean) => void;
   /** #1884: what ⌘K offers besides chats that main.ts owns (Settings, Keyboard shortcuts, settings search). */
   palette?: { actions(): PaletteAction[]; settings(query: string): PaletteSetting[]; showChat?(): void };
 }
@@ -1795,7 +1797,9 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   // Whole-set replacement on every page, older pages included: a block belongs to a
   // conversation, not to whichever page happened to carry its row.
   blockedChats = new Set(list.blocked);
+  const hadApproval = approvalChats.size > 0;
   approvalChats = new Set(list.approval);
+  if ((approvalChats.size > 0) !== hadApproval) deps?.onBrowserAttentionChange?.();
   stoppedChats = new Set(list.recoveryStopped);
   trustedChats = new Set(list.trusted ?? []);
   if (loadedOlderSessions) {
@@ -1855,7 +1859,9 @@ async function loadMoreSessions(): Promise<void> {
     sessionTotal = page.total;
     sessionPageCursor = page.nextCursor;
     blockedChats = new Set(page.blocked);
+    const hadApproval = approvalChats.size > 0;
     approvalChats = new Set(page.approval);
+    if ((approvalChats.size > 0) !== hadApproval) deps?.onBrowserAttentionChange?.();
     stoppedChats = new Set(page.recoveryStopped);
     trustedChats = new Set(page.trusted ?? []);
     for (const entry of page.pressure) pressure.set(entry.id, entry);
@@ -3789,13 +3795,23 @@ function paintGeminiComposerControls(): void {
     geminiMenu.hidden = !isGemini;
     if (!isGemini) geminiMenu.open = false;
   }
+  const mode = currentGeminiChatMode();
   const modeSwitch = document.getElementById('geminiChatModeSwitch');
   if (modeSwitch) {
     modeSwitch.hidden = !isTopLevelGemini;
-    const mode = currentGeminiChatMode();
     for (const button of modeSwitch.querySelectorAll<HTMLButtonElement>('[data-gemini-chat-mode]')) {
       button.setAttribute('aria-checked', String(button.dataset.geminiChatMode === mode));
     }
+  }
+  const dualBrainToggle = document.getElementById('dualBrainToggle') as HTMLButtonElement | null;
+  const dualBrainVerify = document.getElementById('dualBrainVerify') as HTMLInputElement | null;
+  if (dualBrainToggle) {
+    const active = dualBrainVerify?.checked === true;
+    dualBrainToggle.hidden = !(isTopLevelGemini && mode === 'chat');
+    dualBrainToggle.setAttribute('aria-pressed', String(active));
+    ui(dualBrainToggle, 'title', () => t(active
+      ? "Dual-Brain Verify is on: ChatGPT reviews Gemini Prime's changes before finishing"
+      : "Dual-Brain Verify: ChatGPT reviews Gemini Prime's changes before finishing"));
   }
 }
 
@@ -3805,11 +3821,24 @@ type GeminiControlsProjection = {
   geminiFailoverTargets?: GeminiFailoverTarget[];
 };
 let geminiFailoverBusy = false;
+let selectedGeminiQuotaManualCheck = false;
+
+export function chatGhostBrowserAttention(): { approvalWaiting: boolean; geminiQuotaWaiting: boolean } {
+  return {
+    approvalWaiting: approvalChats.size > 0,
+    geminiQuotaWaiting: selectedGeminiQuotaManualCheck
+  };
+}
 
 function paintGeminiFailover(sessionId: string | null, controls: GeminiControlsProjection | null): void {
+  const quotaExhausted = Boolean(sessionId && controls?.geminiQuotaExhausted === true);
+  if (quotaExhausted !== selectedGeminiQuotaManualCheck) {
+    selectedGeminiQuotaManualCheck = quotaExhausted;
+    deps?.onBrowserAttentionChange?.();
+  }
   const host = document.getElementById('geminiFailover');
   if (!host) return;
-  const targets = sessionId && controls?.geminiQuotaExhausted === true ? (controls.geminiFailoverTargets ?? []) : [];
+  const targets = quotaExhausted ? (controls?.geminiFailoverTargets ?? []) : [];
   if (!sessionId || !targets.length) {
     host.hidden = true;
     delete host.dataset.signature;
@@ -9061,7 +9090,7 @@ const CHAT_INPUTS = [
   'chatBrowser', 'cosBrowserMinimize', 'browserBridgePort', 'newChatProvider',
   'goalIncludeToolCalls',
   'planBackend',
-  'finishTool', 'finishHoldOnStop', 'finishLeadMinutes', 'rotateTurnMinutes', 'rotateStopFallback', 'localAppUsage', 'defaultChatModel', 'defaultChatReasoning', 'workerModel', 'workerReasoning', 'autoSelectSkills', 'backgroundChats', 'backgroundPlacement', 'browserOnly', 'autoRefreshPlugins',
+  'finishTool', 'finishHoldOnStop', 'finishLeadMinutes', 'rotateTurnMinutes', 'rotateStopFallback', 'localAppUsage', 'defaultChatModel', 'defaultChatReasoning', 'workerModel', 'workerReasoning', 'autoSelectSkills', 'backgroundChats', 'ghostBrowserSetting', 'backgroundPlacement', 'browserOnly', 'autoRefreshPlugins',
   'goalBackend',
   'loopBackend',
   'helperModel', 'helperReasoning',
@@ -10364,6 +10393,13 @@ export function initChat(next: Deps): void {
     paintGeminiComposerControls();
     void deps.save();
   });
+  document.getElementById('dualBrainToggle')?.addEventListener('click', () => {
+    const checkbox = document.getElementById('dualBrainVerify') as HTMLInputElement | null;
+    if (!checkbox) return;
+    checkbox.checked = !checkbox.checked;
+    paintGeminiComposerControls();
+    void deps.save();
+  });
   $('queueAtFinish').addEventListener('click', () => {
     if ($('queueAtFinish').hidden) return;
     $<HTMLSelectElement>('sendMode').value = 'after-turn';
@@ -11153,7 +11189,10 @@ export function initChat(next: Deps): void {
   });
 
   for (const id of CHAT_INPUTS) {
-    $(id).addEventListener('change', () => void deps.save());
+    $(id).addEventListener('change', () => {
+      if (id === 'ghostBrowserSetting') deps.setGhostBrowserMode?.($<HTMLInputElement>(id).checked);
+      else void deps.save();
+    });
   }
 
   wireGoal(() => deps.save());

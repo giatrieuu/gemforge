@@ -73,6 +73,7 @@
 .ph.ph-folder::before { content: '\e24a'; }
 .ph.ph-folder-simple::before { content: '\e25a'; }
 .ph.ph-gear-six::before { content: '\e272'; }
+.ph.ph-ghost::before { content: '\e62a'; }
 .ph.ph-git-branch::before { content: '\e278'; }
 .ph.ph-git-diff::before { content: '\e27c'; }
 .ph.ph-globe-hemisphere-west::before { content: '\e28c'; }
@@ -80,6 +81,7 @@
 .ph.ph-image::before { content: '\e2ca'; }
 .ph.ph-keyboard::before { content: '\e2d8'; }
 .ph.ph-lightning::before { content: '\e2de'; }
+.ph.ph-link::before { content: '\e2e2'; }
 .ph.ph-link-break::before { content: '\e2e4'; }
 .ph.ph-link-simple::before { content: '\e2e6'; }
 .ph.ph-arrows-left-right::before { content: '\e0a0'; }
@@ -113,6 +115,7 @@
 .ph.ph-sign-in::before { content: '\e428'; }
 .ph.ph-sign-out::before { content: '\e42a'; }
 .ph.ph-sun::before { content: '\e472'; }
+.ph.ph-sword::before { content: '\e5ba'; }
 .ph.ph-target::before { content: '\e47c'; }
 .ph.ph-terminal-window::before { content: '\eae8'; }
 .ph.ph-trash::before { content: '\e4a6'; }

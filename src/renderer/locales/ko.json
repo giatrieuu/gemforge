@@ -4053,5 +4053,22 @@
   "Read and search files. Agents can't change anything or run commands.": "파일 읽기와 검색. 에이전트는 아무것도 바꾸거나 명령을 실행할 수 없습니다.",
   "Optional — only needed for hybrid ChatGPT workers (GemForge Core & Desktop). Gemini already runs Core, Desktop and Plugins locally.": "선택 사항 — 하이브리드 ChatGPT 워커(GemForge Core 및 Desktop)를 사용할 때만 필요합니다. Gemini는 이미 Core, Desktop, Plugins를 로컬에서 실행합니다.",
   "Optional — create GemForge Core (and optional GemForge Desktop; GemForge Plugins is in the Plugins tab) in ChatGPT to enable hybrid GPT-6 workers.": "선택 사항 — 하이브리드 GPT-6 워커를 사용하려면 ChatGPT에서 GemForge Core(선택적으로 GemForge Desktop; GemForge Plugins는 플러그인 탭에 있음)를 만드세요.",
-  "Access is limited, so Gemini can't edit files or run commands. If you change your mind, choose Full access in Setup's Access step, or turn permissions on in Workspace.": "접근 권한이 제한되어 Gemini가 파일을 편집하거나 명령을 실행할 수 없습니다. 마음이 바뀌면 설정의 접근 권한 단계에서 전체 접근을 고르거나 워크스페이스에서 권한을 켜세요."
+  "Access is limited, so Gemini can't edit files or run commands. If you change your mind, choose Full access in Setup's Access step, or turn permissions on in Workspace.": "접근 권한이 제한되어 Gemini가 파일을 편집하거나 명령을 실행할 수 없습니다. 마음이 바뀌면 설정의 접근 권한 단계에서 전체 접근을 고르거나 워크스페이스에서 권한을 켜세요.",
+  "Ghost": "고스트",
+  "Ghost · On": "고스트 · 켜짐",
+  "Ghost · {0}": "고스트 · {0}",
+  "Ghost Browser Mode: hide GemForge Chrome windows from screen, taskbar and Alt+Tab": "고스트 브라우저 모드: 화면, 작업 표시줄 및 Alt+Tab에서 GemForge Chrome 창 숨기기",
+  "Ghost Browser Mode is on · Chrome windows will hide automatically": "고스트 브라우저 모드 켜짐 · Chrome 창이 자동으로 숨겨집니다",
+  "Ghost Browser Mode is on ({0} hidden) · click to restore Chrome windows": "고스트 브라우저 모드 켜짐({0}개 숨김) · 클릭하여 Chrome 창 복원",
+  "Ghost Browser Mode is on · a hidden browser window needs your attention": "고스트 브라우저 모드 켜짐 · 숨겨진 브라우저 창에서 확인이 필요합니다",
+  "Show Chrome": "Chrome 표시",
+  "Show Chrome window waiting for approval or sign-in": "승인 또는 로그인을 기다리는 Chrome 창 표시",
+  "Dual-Brain": "듀얼 브레인",
+  "Dual-Brain Verify: ChatGPT reviews Gemini Prime's changes before finishing": "듀얼 브레인 검증: 완료하기 전에 ChatGPT가 Gemini Prime의 변경 사항을 검토합니다",
+  "Dual-Brain Verify is on: ChatGPT reviews Gemini Prime's changes before finishing": "듀얼 브레인 검증 켜짐: 완료하기 전에 ChatGPT가 Gemini Prime의 변경 사항을 검토합니다",
+  "Zero-stop Gemini quota autopilot": "무중단 Gemini 한도 자동 전환",
+  "Automatically switch to a paired backup Gemini account and resume from local history when a session hits its usage limit.": "세션이 사용 한도에 도달하면 연결된 예비 Gemini 계정으로 자동 전환하고 로컬 기록에서 이어서 진행합니다.",
+  "Ghost browser mode": "고스트 브라우저 모드",
+  "Hide GemForge's paired Chrome windows off-screen and out of the Windows taskbar and Alt+Tab while keeping full background rendering speed.": "백그라운드 렌더링 속도를 그대로 유지하면서 GemForge와 연결된 Chrome 창을 화면 밖으로 옮기고 Windows 작업 표시줄과 Alt+Tab에서 숨깁니다.",
+  "Turn off Ghost Mode and restore Chrome to review approval, quota or sign-in": "고스트 모드를 끄고 Chrome을 복원하여 승인, 한도 또는 로그인 확인"
 }

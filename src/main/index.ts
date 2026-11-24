@@ -47,7 +47,7 @@ import { mainText, mainTextTranslations, onMainTextsChange, restoreMainTextTrans
 import { isMainText } from '../shared/main-texts.js';
 import { executableFingerprint, initKeychainNotice } from './keychain-notice.js';
 import { pluginManager } from './plugins/manager.js';
-import { onSessionAutomationChange, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, startBridge, stopSessionTurn } from './bridge.js';
+import { onSessionAutomationChange, recoverGhostBrowserOnStartup, repositionGhostBrowser, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, shutdownGhostBrowser, startBridge, stopSessionTurn } from './bridge.js';
 import { setStuckNotifier } from './stuck-notice.js';
 import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
 import { runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
@@ -503,6 +503,14 @@ void app.whenReady().then(async () => {
   await restoreGeminiModels();
   if (windowActivation.isDisabled()) return;
   await loadConfig();
+  // Win32 Ghost Browser Mode: a crash may have left GemForge-owned browser windows hidden.
+  await recoverGhostBrowserOnStartup().catch(error =>
+    logWarn(`Ghost Browser Mode startup recovery failed: ${error instanceof Error ? error.message : String(error)}`));
+  // A monitor plugged in to the right must not reveal a ghost: keep them past the new edge.
+  const repositionGhosts = (): void => { void repositionGhostBrowser().catch(() => undefined); };
+  screen.on('display-added', repositionGhosts);
+  screen.on('display-removed', repositionGhosts);
+  screen.on('display-metrics-changed', repositionGhosts);
   // Recover only previously native-approved, OS-encrypted browser grants.
   // An absent/unreadable keychain or changed profile marker fails closed.
   // Never restore a staging enrollment into the main app.
@@ -983,7 +991,7 @@ app.on('will-quit', (event) => {
       {
         name: 'admission/drain',
         budgetMs: 40_000,
-        run: () => [shutdownConnection(), shutdownBridge(), shutdownControlApi(), stopAgentRuntimeGc()]
+        run: () => [shutdownGhostBrowser(), shutdownConnection(), shutdownBridge(), shutdownControlApi(), stopAgentRuntimeGc()]
       },
       // Phase 2: only after request handlers are done may their owned child processes go.
       {

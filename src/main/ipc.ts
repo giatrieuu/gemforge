@@ -144,6 +144,8 @@ import {
   selectGeminiEnrollment,
   revokeGeminiEnrollment,
   switchGeminiAndResume,
+  getGhostBrowserStatus,
+  setGhostBrowserMode,
   followChatInBackground,
   browserPickupContext,
   notifyBrowserActivity
@@ -333,6 +335,9 @@ const settingsPatch = z.object({
     // Normalized again by the config schema: tier crossing and cycles are dropped there.
     geminiSuccessorMap: z.record(z.string().max(80), z.string().max(80)).optional(),
     geminiChatMode: z.enum(GEMINI_CHAT_MODES).optional(),
+    dualBrainVerify: z.boolean().optional(),
+    geminiQuotaAutopilot: z.boolean().optional(),
+    ghostBrowserMode: z.boolean().optional(),
     theme: z.enum(['light', 'dark', 'system'])
   }),
   sessions: z.object({
@@ -510,6 +515,13 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       newChatProvider: pick(current.ui.newChatProvider, base.ui.newChatProvider, wanted.ui.newChatProvider),
       geminiChatMode: wanted.ui.geminiChatMode === undefined ? current.ui.geminiChatMode
         : pick(current.ui.geminiChatMode ?? 'chat', base.ui.geminiChatMode ?? 'chat', wanted.ui.geminiChatMode),
+      // A form from before these switches sends nothing: it changes nothing about them.
+      dualBrainVerify: wanted.ui.dualBrainVerify === undefined ? current.ui.dualBrainVerify
+        : pick(current.ui.dualBrainVerify === true, base.ui.dualBrainVerify === true, wanted.ui.dualBrainVerify),
+      geminiQuotaAutopilot: wanted.ui.geminiQuotaAutopilot === undefined ? current.ui.geminiQuotaAutopilot
+        : pick(current.ui.geminiQuotaAutopilot !== false, base.ui.geminiQuotaAutopilot !== false, wanted.ui.geminiQuotaAutopilot),
+      // Owned by `browser:ghostMode`, which also restores hidden windows; a settings save carries it through.
+      ghostBrowserMode: current.ui.ghostBrowserMode,
       geminiSuccessorMap: wanted.ui.geminiSuccessorMap === undefined ? current.ui.geminiSuccessorMap
         : JSON.stringify(normalizeGeminiSuccessorMap(base.ui.geminiSuccessorMap)) === JSON.stringify(normalizeGeminiSuccessorMap(wanted.ui.geminiSuccessorMap))
           ? current.ui.geminiSuccessorMap
@@ -744,6 +756,7 @@ async function buildState(): Promise<AppState> {
     resolvedBinary: resolvedBinary(config),
     bundledTunnelVersion: bundledVersion(),
     bridge: await bridgeStatus(),
+    ghostBrowser: getGhostBrowserStatus(),
     cosBrowserSignedIn: cosBrowserSignedIn(),
     update: updateStatus(),
     desktopAccess: getMacOSDesktopAccess(),
@@ -2202,6 +2215,12 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     await clipboard.writeText(`${browser}://extensions`);
     await openInPreferredBrowser('about:blank', { browser, reveal: true });
     return true;
+  });
+
+  // Win32 Ghost Browser Mode: hide/restore GemForge-owned browser windows (taskbar + Alt+Tab).
+  handle('browser:ghostMode', async payload => {
+    const { enabled, activate } = z.object({ enabled: z.boolean(), activate: z.boolean().optional() }).strict().parse(payload);
+    return setGhostBrowserMode(enabled, { activateOnRestore: activate === true });
   });
 
   // Setup's first step: the CoS browser on screen, on ChatGPT's login when signed out.

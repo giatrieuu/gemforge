@@ -146,6 +146,15 @@ export interface TunnelSettings {
 export const CHAT_BROWSERS = ['chrome', 'edge', 'brave', 'firefox', 'cos'] as const;
 export type ChatBrowser = (typeof CHAT_BROWSERS)[number];
 
+export type GhostWindowRole = 'gemini' | 'chatgpt-bg' | 'chatgpt-main';
+export interface GhostBrowserStatus {
+  supported: boolean;
+  enabled: boolean;
+  ghostedCount: number;
+  ownedCount: number;
+  windows: Array<{ browserId: string; windowId: number; role: GhostWindowRole; ghosted: boolean }>;
+}
+
 export interface UiPrefs {
   /** Recover an unfinished silent executor turn only while Goal and Loop are both off. */
   autoContinue?: boolean;
@@ -164,6 +173,12 @@ export interface UiPrefs {
   geminiSuccessorMap?: Record<string, string>;
   /** The Composer's last Gemini Chat/Task pill choice; only top-level Gemini chats use `task`. */
   geminiChatMode?: import('./session.js').GeminiChatMode;
+  /** Hide GemForge-owned Chrome/Edge/Brave windows off-screen and out of the taskbar and Alt+Tab. */
+  ghostBrowserMode?: boolean;
+  /** Require Gemini Prime to run an adversarial ChatGPT reviewer worker before concluding code/plan work. */
+  dualBrainVerify?: boolean;
+  /** Automatically switch to a paired backup Gemini account and resume from local history on quota limit. */
+  geminiQuotaAutopilot?: boolean;
   /** Maintenance may reuse existing tabs but cannot open helpers or missing chats. */
   browserOnly?: boolean;
   backgroundChats?: boolean;
@@ -959,6 +974,8 @@ export interface AppState {
   bridge: BridgeStatus;
   /** Whether the CoS browser holds a ChatGPT sign-in; null while it is not the running browser. */
   cosBrowserSignedIn?: boolean | null;
+  /** Live Win32 Ghost Browser Mode ownership and hidden-window state. */
+  ghostBrowser?: GhostBrowserStatus;
   update: UpdateStatus;
   /** Present only on macOS once the in-process native backend has reported its live TCC state. */
   desktopAccess?: MacOSDesktopAccessStatus | null;

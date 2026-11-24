@@ -28,7 +28,8 @@ import { injectedUserMessage, recordedRequestTurn, responseTurnId, type Timeline
 import type { GeminiChatMode, SessionSummary } from '../shared/session.js';
 import { CHAT_PROVIDERS, normalizeChatProvider, conversationUrl, newChatUrl, type ChatProvider } from '../shared/chat-provider.js';
 import { geminiForegroundPermitted } from '../shared/gemini-foreground-policy.js';
-import { GEMINI_SLOT_PATTERN, mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
+import { GEMINI_SLOT_PATTERN, mainGeminiBrowserOwner, type GeminiSlotInfo } from './gemini-main-browser-owner.js';
+import { GhostBrowserController, currentGhostDisplays, parseOwnedGhostWindows } from './ghost-browser.js';
 import { geminiWorkerModel, requiredGeminiAccount, type GeminiAccountTier } from '../shared/gemini-account-routing.js';
 import { STUCK_SUMMARY_MS } from '../shared/session.js';
 import { messageReferences } from '../shared/session.js';
@@ -74,7 +75,7 @@ import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSend
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
-import type { BridgeStatus, CompanionDiagnostics, CompanionEnvironment, CompanionPageDiagnostics, CompanionTabDiagnostics, CompanionTraceEntry } from '../shared/types.js';
+import type { BridgeStatus, CompanionDiagnostics, CompanionEnvironment, CompanionPageDiagnostics, CompanionTabDiagnostics, CompanionTraceEntry, GhostBrowserStatus } from '../shared/types.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_BACKOFF_MS, BROWSER_PICKUP_MAX_ATTEMPTS, BROWSER_PICKUP_SLOW_MS, browserPickupDelay, recoveryBusyMs } from '../shared/recovery.js';
 import { CHAT_ACTIVE_MS, CHAT_SILENCE_MS, continuationMarkerOf, isReasoningEffort, normalizedToolOutcome, toolCallSummary, unescapeMarkdown,
   type ReasoningEffort, type SessionEvent, type SessionOrigin, type StoredText, type ToolCallRecord } from '../shared/session.js';
@@ -3533,6 +3534,127 @@ export function sessionHoldsTurn(session: SessionSummary): boolean {
   if (!id || !session.activeTurnId || session.browserRecoveryDismissedAt !== undefined || isChatBlocked(id)) return false;
   return liveConversations().find(entry => entry.conversationId === id && entry.sessionId === session.id)?.activeTurnId === session.activeTurnId;
 }
+/** The Gemini account slot (and tier) a top-level Gemini chat is running on right now. */
+function geminiSessionSource(session: SessionSummary, conversationId: string): { sourceSlotId: string | null; sourceTier: GeminiAccountTier | null } {
+  const holderSlotId = chatHolders(conversationId)
+    .map(browser => mainGeminiBrowserOwner.slotIdForBrowserId(browser))
+    .find((slotId): slotId is string => slotId !== null) ?? null;
+  const catalog = getGeminiModels();
+  const observedModel = session.selectedModel?.conversationId === conversationId ? session.selectedModel.model : null;
+  const observedTier = observedModel && geminiWorkerModel(observedModel, catalog)
+    ? requiredGeminiAccount(observedModel, catalog)
+    : null;
+  const activeByTier = mainGeminiBrowserOwner.selectedSlots();
+  const sourceSlotId = holderSlotId ?? (observedTier ? activeByTier[observedTier] : mainGeminiBrowserOwner.selectedSlot());
+  const sourceTier = observedTier ?? (sourceSlotId ? mainGeminiBrowserOwner.listSlots().find(slot => slot.id === sourceSlotId)?.tier ?? null : null);
+  return { sourceSlotId, sourceTier };
+}
+
+/** Exhausted Gemini account slots stay out of automatic failover for this long. */
+export const GEMINI_QUOTA_EXHAUSTED_TTL_MS = 30 * 60_000;
+
+/**
+ * Zero-stop quota autopilot target: a different verified slot of the SAME account tier that is not
+ * known to be exhausted (Pro #1 -> Pro #2, Ultra -> Ultra #2), the tier's active slot first.
+ * Never crosses Pro <-> Ultra on its own (AGENTS §4): that stays an explicit banner click. Pure:
+ * the caller owns exhaustion TTLs and in-flight deduplication.
+ */
+export function selectGeminiQuotaAutopilotTarget<T extends Pick<GeminiSlotInfo, 'id' | 'tier' | 'valid'> & { active?: boolean }>(
+  slots: readonly T[],
+  sourceSlotId: string | null,
+  sourceTier: GeminiAccountTier | null,
+  exhaustedSlotIds: Iterable<string>
+): T | null {
+  if (!sourceTier) return null;
+  const exhausted = new Set(exhaustedSlotIds);
+  if (sourceSlotId) exhausted.add(sourceSlotId);
+  const candidates = slots.filter(slot => slot.valid && slot.tier === sourceTier && !exhausted.has(slot.id));
+  return candidates.find(slot => slot.active) ?? candidates[0] ?? null;
+}
+
+const geminiExhaustedSlots = new Map<string, number>();
+const geminiAutopilotHandled = new Set<string>();
+
+/** A recorded `gemini_quota_exhausted` error: switch to a same-tier backup account and resume, once per chat. */
+async function runGeminiQuotaAutopilot(sessionId: string, conversationId: string): Promise<void> {
+  if (getConfig().ui.geminiQuotaAutopilot === false) return;
+  // Claimed synchronously: replayed or concurrent error batches for this chat never start a second switch.
+  if (geminiAutopilotHandled.has(conversationId)) return;
+  geminiAutopilotHandled.add(conversationId);
+  try {
+    if (await conversationWasSuperseded(conversationId) || isChatBlocked(conversationId) || goalWorkerChat(conversationId)) return;
+    const session = await getSession(sessionId);
+    if (!session || session.conversationId !== conversationId || normalizeChatProvider(session.provider) !== 'gemini' ||
+        session.origin?.kind === 'worker' || session.origin?.kind === 'helper') return;
+    const now = Date.now();
+    for (const [slotId, until] of geminiExhaustedSlots) if (until <= now) geminiExhaustedSlots.delete(slotId);
+    const { sourceSlotId, sourceTier } = geminiSessionSource(session, conversationId);
+    if (sourceSlotId) geminiExhaustedSlots.set(sourceSlotId, now + GEMINI_QUOTA_EXHAUSTED_TTL_MS);
+    const target = selectGeminiQuotaAutopilotTarget(mainGeminiBrowserOwner.listSlots(), sourceSlotId, sourceTier, geminiExhaustedSlots.keys());
+    if (!target) {
+      logWarn(`bridge: Gemini quota autopilot found no unexhausted same-tier backup account for ${sessionId}; Compact & Resume stays manual`);
+      return;
+    }
+    logInfo(`bridge: Gemini quota autopilot moves ${sessionId} from ${sourceSlotId ?? 'unknown'} to ${target.id} (${target.tier}) from local history`);
+    await switchGeminiAndResume(sessionId, target.id);
+  } catch (err) {
+    logWarn(`bridge: Gemini quota autopilot could not switch ${sessionId} — ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** Test-only reset of the autopilot's process-local exhaustion state. */
+export function resetGeminiQuotaAutopilotForTests(): void {
+  geminiExhaustedSlots.clear();
+  geminiAutopilotHandled.clear();
+  geminiSwitchInFlight.clear();
+}
+
+/** Win32 Ghost Browser Mode: the one owner of hidden GemForge-owned browser windows. */
+const ghostBrowser = new GhostBrowserController({ onChanged: () => changed() });
+
+export function getGhostBrowserStatus(): GhostBrowserStatus {
+  return ghostBrowser.status();
+}
+
+async function applyGhostBrowserMode(enabled: boolean, activate: boolean): Promise<void> {
+  ghostBrowser.setEnabled(enabled);
+  if (enabled) return;
+  const restored = await ghostBrowser.restoreAll(await currentGhostDisplays(), { activate });
+  if (restored) logInfo(`bridge: Ghost Browser Mode restored ${restored} browser window(s)`);
+}
+
+export async function setGhostBrowserMode(enabled: boolean, options: { activateOnRestore?: boolean } = {}): Promise<GhostBrowserStatus> {
+  if (enabled && (!ghostBrowser.supported || !await ghostBrowser.nativeAvailable()))
+    throw new Error('Ghost Browser Mode is available on Windows only');
+  if ((getConfig().ui.ghostBrowserMode === true) !== enabled)
+    await updateConfig(latest => ({ ...latest, ui: { ...latest.ui, ghostBrowserMode: enabled } }));
+  await applyGhostBrowserMode(enabled, options.activateOnRestore === true);
+  changed();
+  // The extension learns the mode on its next /status: ask for that pass now, not in ~30s.
+  if (enabled) wakeBrowserWork();
+  return ghostBrowser.status();
+}
+
+/** Monitors were added/removed/rescaled: keep every ghost right of the new rightmost edge. */
+export async function repositionGhostBrowser(): Promise<void> {
+  if (!ghostBrowser.supported || !ghostBrowser.ghostRecords().length) return;
+  await ghostBrowser.reposition(await currentGhostDisplays());
+}
+
+/** After loadConfig: a crash may have left ghosts hidden; adopt them (mode on) or restore them (mode off). */
+export async function recoverGhostBrowserOnStartup(): Promise<void> {
+  if (!ghostBrowser.supported) return;
+  const result = await ghostBrowser.recoverOrphanedOnStartup(getConfig().ui.ghostBrowserMode === true, await currentGhostDisplays());
+  if (result.restored || result.adopted || result.dropped)
+    logInfo(`bridge: Ghost Browser Mode startup recovery restored ${result.restored}, adopted ${result.adopted}, dropped ${result.dropped}`);
+}
+
+/** Quitting never leaves a browser window invisible: every ghost returns to a visible monitor. */
+export async function shutdownGhostBrowser(): Promise<void> {
+  if (!ghostBrowser.supported || !ghostBrowser.ghostRecords().length) return;
+  await ghostBrowser.restoreAll(await currentGhostDisplays(), { activate: false }).catch(() => 0);
+}
+
 async function geminiFailoverControls(
   sessionId: string,
   session: SessionSummary,
@@ -3561,16 +3683,7 @@ async function geminiFailoverControls(
     }
   }
   const validSlots = mainGeminiBrowserOwner.listSlots().filter(slot => slot.valid);
-  const holderSlotId = chatHolders(conversationId)
-    .map(browser => mainGeminiBrowserOwner.slotIdForBrowserId(browser))
-    .find((slotId): slotId is string => slotId !== null) ?? null;
-  const catalog = getGeminiModels();
-  const observedModel = session.selectedModel?.conversationId === conversationId ? session.selectedModel.model : null;
-  const sourceTier = observedModel && geminiWorkerModel(observedModel, catalog)
-    ? requiredGeminiAccount(observedModel, catalog)
-    : null;
-  const activeByTier = mainGeminiBrowserOwner.selectedSlots();
-  const sourceSlotId = holderSlotId ?? (sourceTier ? activeByTier[sourceTier] : mainGeminiBrowserOwner.selectedSlot());
+  const { sourceSlotId } = geminiSessionSource(session, conversationId);
   const targets = validSlots
     .filter(slot => slot.id !== sourceSlotId)
     .map(slot => ({ slotId: slot.id, label: slot.label, tier: slot.tier, active: slot.active }));
@@ -4123,6 +4236,9 @@ export async function cancelSessionCompaction(sessionId: string): Promise<Sessio
   return sessionControlsFor(sessionId);
 }
 
+/** Sessions whose account switch is running: a banner click and the autopilot can never race. */
+const geminiSwitchInFlight = new Set<string>();
+
 /**
  * Cross-account Gemini quota failover: switches to a paired backup Gemini account slot,
  * synthesizes the handoff brief strictly from GemForge's local session record (without asking
@@ -4130,6 +4246,17 @@ export async function cancelSessionCompaction(sessionId: string): Promise<Sessio
  * preserving the same local session id, project, saved plan and sub-agent fleet.
  */
 export async function switchGeminiAndResume(sessionId: string, targetSlotId: string): Promise<SessionControlsView> {
+  if (geminiSwitchInFlight.has(sessionId)) throw new Error('gemini_switch_in_progress');
+  geminiSwitchInFlight.add(sessionId);
+  try {
+    await switchGeminiAndResumeNow(sessionId, targetSlotId);
+  } finally {
+    geminiSwitchInFlight.delete(sessionId);
+  }
+  return sessionControlsFor(sessionId);
+}
+
+async function switchGeminiAndResumeNow(sessionId: string, targetSlotId: string): Promise<void> {
   const id = await controlledConversation(sessionId);
   if (goalWorkerChat(id)) throw new Error('worker_compaction_disabled');
   if (isChatBlocked(id)) throw new Error('chat_blocked');
@@ -4179,7 +4306,6 @@ export async function switchGeminiAndResume(sessionId: string, targetSlotId: str
   queueResumeCommand(sessionId, opened.token, slot.id);
   await deliver();
   changed();
-  return sessionControlsFor(sessionId);
 }
 
 /** A chat the loop may not drive — by role, or by the user's block. */
@@ -4938,8 +5064,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     let stalledConversations: string[] = [];
     let revealRequested = false;
     let imageExportRequested = false;
+    let ownedGhostRaw: unknown;
     if (req.method === 'POST') {
-      const body = await readBody(req) as { openConversations?: unknown; stalledConversations?: unknown; updateHold?: unknown; canReveal?: unknown; canExportImages?: unknown; chatGptSignedIn?: unknown; chatgptAccess?: unknown };
+      const body = await readBody(req) as { openConversations?: unknown; stalledConversations?: unknown; updateHold?: unknown; canReveal?: unknown; canExportImages?: unknown; chatGptSignedIn?: unknown; chatgptAccess?: unknown; ownedGhostWindows?: unknown };
+      ownedGhostRaw = body?.ownedGhostWindows;
       if (!Array.isArray(body?.openConversations) || body.openConversations.length > 10_000 || body.openConversations.some(id => !conversationId(id))) {
         return json(res, 400, { error: 'invalid_open_conversations' }, origin);
       }
@@ -5019,6 +5147,21 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const pendingIds = new Set(eligibleInputs.map(input => input.id));
     for (const id of openingCustody.keys()) if (!pendingIds.has(id)) openingCustody.delete(id);
     const geminiPendingRequest = pendingGeminiModelRequest();
+    // Ghost Browser Mode: the extension names its GemForge-owned windows; a dedicated Gemini
+    // companion may only own its verified Gemini window, an ordinary companion only the app's
+    // own background window. Off unless the Win32 window API actually loaded.
+    const ghostEnabled = getConfig().ui.ghostBrowserMode === true && ghostBrowser.supported && await ghostBrowser.nativeAvailable();
+    if (ghostEnabled !== ghostBrowser.enabled) await applyGhostBrowserMode(ghostEnabled, false);
+    if (browser && req.method === 'POST' && ownedGhostRaw !== undefined) {
+      const owned = parseOwnedGhostWindows(ownedGhostRaw, dedicated ? ['gemini'] : ['chatgpt-bg']);
+      if (owned) {
+        const displays = await currentGhostDisplays();
+        void ghostBrowser.noteBrowserOwnedWindows(browser, otherBrowser || refusedAsStale ? [] : owned, displays).catch(() => undefined);
+      }
+    }
+    const ghostStampRequest = browser && ghostEnabled && !otherBrowser && !refusedAsStale
+      ? ghostBrowser.pendingGhostStampRequest(browser) : null;
+    const ghostedWindows = browser && ghostEnabled ? ghostBrowser.ghostedWindowIds(browser) : [];
     const geminiModelCatalogRequest =
       takesWork && (authSlot !== null || process.env.COS_GEMINI_STAGING === '1') && geminiPendingRequest &&
       (geminiPendingRequest.slotId === null || geminiPendingRequest.slotId === authSlot?.slotId)
@@ -5094,10 +5237,46 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         language: getConfig().ui.language ?? null,
         // And its popup in the app's colors and theme (extension-appearance.ts).
         appearance: extensionAppearance(),
-        browserPreferences: getConfig().ui.browserPreferences ?? null
+        browserPreferences: getConfig().ui.browserPreferences ?? null,
+        ghostBrowserMode: ghostEnabled,
+        ghostedWindows,
+        ...(ghostStampRequest ? { ghostStampRequest } : {})
       },
       origin
     );
+  }
+
+  // The person asked to see a chat whose tab sits in a ghosted window: show that one window now.
+  if (route === '/ghost/restore-window' && req.method === 'POST') {
+    let body: Record<string, unknown>;
+    try {
+      body = (await readBody(req)) as Record<string, unknown>;
+    } catch (err) {
+      if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
+      return json(res, 400, { error: 'bad_request' }, origin);
+    }
+    const browser = browserOf(req);
+    if (!browser || !body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'bad_request' }, origin);
+    const restored = await ghostBrowser.restoreWindow(browser, body['windowId'], await currentGhostDisplays());
+    return json(res, 200, { ok: true, restored }, origin);
+  }
+
+  // The extension stamped `[GF-GHOST:<nonce>:<windowId>]` into its own provider tabs' titles for
+  // the one request this browser was handed; only those exact native windows may be ghosted. The
+  // extension restores the titles after this reply, so matching happens before it returns.
+  if (route === '/ghost/stamp' && req.method === 'POST') {
+    let body: Record<string, unknown>;
+    try {
+      body = (await readBody(req)) as Record<string, unknown>;
+    } catch (err) {
+      if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
+      return json(res, 400, { error: 'bad_request' }, origin);
+    }
+    const browser = browserOf(req);
+    if (!browser || !body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'bad_request' }, origin);
+    const result = await ghostBrowser.applyStampedGhostWindows(browser, body['nonce'], body['windows'], await currentGhostDisplays());
+    if (result.ghosted.length) logInfo(`bridge: Ghost Browser Mode hid ${result.ghosted.length} GemForge-owned browser window(s)`);
+    return json(res, result.ok ? 200 : 409, result, origin);
   }
 
   // ChatGPT's own plugin list names the Core plugin: it is created in this account. The id is only
@@ -5637,6 +5816,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         logWarn(`projects: chat ${recordedSession} stays outside the project linked to ${chatgptProject}: ${error instanceof Error ? error.message : String(error)}`));
     }
     if (committed?.wake) wakeBrowserWork();
+    // Zero-stop quota autopilot: the durable error is committed; switch accounts off the request path.
+    if (provider === 'gemini' && committed?.sessionId &&
+        observations.some(item => item.kind === 'chat_error' && item.reason === 'gemini_quota_exhausted')) {
+      void runGeminiQuotaAutopilot(committed.sessionId, id);
+    }
     return json(res, 200, { sessionId: committed!.sessionId, stored: committed!.stored }, origin);
   }
 

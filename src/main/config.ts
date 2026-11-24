@@ -369,6 +369,12 @@ const configSchema = z.object({
     geminiSuccessorMap: z.unknown().optional().transform(value => normalizeGeminiSuccessorMap(value)).catch({}),
     /** The Composer's last Gemini Chat/Task pill choice for top-level Gemini chats. */
     geminiChatMode: z.enum(GEMINI_CHAT_MODES).optional().default('chat').catch('chat'),
+    /** Hide GemForge-owned browser windows off-screen and out of the taskbar/Alt+Tab. */
+    ghostBrowserMode: z.boolean().optional().default(false).catch(false),
+    /** Require Gemini Prime to verify code/plan edits with an adversarial ChatGPT reviewer worker. */
+    dualBrainVerify: z.boolean().optional().default(false).catch(false),
+    /** Automatically failover to a backup paired Gemini account on quota exhaustion. */
+    geminiQuotaAutopilot: z.boolean().optional().default(true).catch(true),
     defaultChatReasoning: z.enum(REASONING_EFFORTS).optional().catch(undefined),
     chatBrowser: z.enum(CHAT_BROWSERS).optional().default('chrome'),
     /** Where a minimized built-in browser window goes. */
@@ -720,7 +726,7 @@ export function defaultConfig(platform: NodeJS.Platform = process.platform, rele
     // Fresh installs refresh changed connector tools on their own: a permission chosen in Setup
     // changes the tool list, and nothing else tells a new user to refresh the plugin in ChatGPT.
     // Older configs keep the schema default (off).
-    ui: { minimizeToTray: true, autoConnect: false, startAtLogin: false, newChatProvider: 'gemini', geminiSuccessorMap: {}, geminiChatMode: 'chat', keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, localAppUsage: true, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', followUp: 'steer', enterSends: true, browserBridgePort: 'auto', autoContinue: true, followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
+    ui: { minimizeToTray: true, autoConnect: false, startAtLogin: false, newChatProvider: 'gemini', geminiSuccessorMap: {}, geminiChatMode: 'chat', ghostBrowserMode: false, dualBrainVerify: false, geminiQuotaAutopilot: true, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, localAppUsage: true, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', followUp: 'steer', enterSends: true, browserBridgePort: 'auto', autoContinue: true, followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
       // The built-in browser is opt-in: Chrome with the companion stays the default for new and
       // existing installs alike, and the built-in one runs only once someone chooses it.
       chatBrowser: 'chrome' },

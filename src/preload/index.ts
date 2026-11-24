@@ -32,7 +32,7 @@ import type { PluginSnapshot, PluginInstallRequest, PluginConfigPatch } from '..
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { TurnFileChange } from '../main/session/turn-changes.js';
-import type { AppState, Capabilities, CommitFlow, CompanionDiagnostics, Config, Diagnosis, LogEntry, SettingsBackupChoice } from '../shared/types.js';
+import type { AppState, Capabilities, CommitFlow, CompanionDiagnostics, Config, Diagnosis, GhostBrowserStatus, LogEntry, SettingsBackupChoice } from '../shared/types.js';
 import type { SoundCue } from '../shared/sound-cues.js';
 import type { CommitState } from '../shared/project-git.js';
 import type { ScheduledRun } from '../main/scheduled-runs.js';
@@ -127,6 +127,11 @@ export interface SessionDetail {
 const api = {
   /** System.Speech is available only through Windows PowerShell. */
   dictationSupported: process.platform === 'win32',
+  /** Win32 Ghost Browser Mode hides GemForge-owned browser windows from screen, taskbar and Alt+Tab. */
+  ghostBrowserSupported: process.platform === 'win32',
+  /** Turn Ghost Browser Mode on/off; off restores every hidden window (`activate` focuses the first). */
+  setGhostBrowserMode: (enabled: boolean, activate?: boolean) =>
+    call<GhostBrowserStatus>('browser:ghostMode', { enabled, ...(activate === undefined ? {} : { activate }) }),
   /** Start microphone access only on explicit user action; audio stays in Windows recognizer. */
   startDictation: () => call<{ status: 'starting' }>('dictation:start'),
   stopDictation: () => call<void>('dictation:stop'),

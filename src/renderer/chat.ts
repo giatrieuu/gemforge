@@ -32,7 +32,7 @@ import { initCommitDialog } from './commit-dialog.js';
 import { renderAgentPlan } from './agent-plan.js';
 import { keepStepFocus, renderUserRequestsDock, userRequestCard, type UserRequestActions } from './user-requests.js';
 import { USER_REQUEST_ID, type UserRequestView } from '../shared/user-requests.js';
-import { userPromptText } from '../shared/user-prompt.js';
+import { isInternalMcpResultPrompt, stripDisplayedMcpToolBlocks, userPromptText } from '../shared/user-prompt.js';
 import { messageReaction, withoutMessageReaction } from '../shared/message-reaction.js';
 import { goalErrorMessage } from '../shared/goal-errors.js';
 import type { GoalModel } from '../shared/goal-reasoning.js';
@@ -5951,7 +5951,14 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
     case 'assistant_message': {
       const box = el('div', 'said');
       box.append(el('b', '', () => event.final ? 'ChatGPT' : t("ChatGPT (partial)")));
-      box.append(renderedMarkdown(event.message.text, event.renderedHtml, event.references));
+      const stripped = stripDisplayedMcpToolBlocks(event.message.text);
+      box.append(
+        renderedMarkdown(
+          stripped.stripped ? stripped.text : event.message.text,
+          stripped.stripped ? undefined : event.renderedHtml,
+          event.references
+        )
+      );
       return box;
     }
     case 'native_image': {
@@ -6454,6 +6461,11 @@ function timelineItems(source: SessionEvent[]): TimelineItem[] {
   };
   for (const event of source) {
     if (folds.hidden.has(event.seq)) continue;
+    if (event.kind === 'user_message' && !event.inputId && isInternalMcpResultPrompt(event.message.text)) continue;
+    if (event.kind === 'assistant_message') {
+      const stripped = stripDisplayedMcpToolBlocks(event.message.text);
+      if (stripped.stripped && stripped.text === '') continue;
+    }
     const marker = continuationMarker(event);
     if (marker && event.kind === 'user_message') {
       const block = blockFor(marker.token, event);
@@ -10317,6 +10329,11 @@ export function initChat(next: Deps): void {
     render: (source, id, current, outlines) => {
       const rows = foldAgentCommunication(source).flatMap(event => {
         if (!['user_message', 'assistant_message', 'native_image', 'tool_call', 'page_tool', 'agent_message', 'chat_error'].includes(event.kind)) return [];
+        if (event.kind === 'user_message' && !event.inputId && isInternalMcpResultPrompt(event.message.text)) return [];
+        if (event.kind === 'assistant_message') {
+          const stripped = stripDisplayedMcpToolBlocks(event.message.text);
+          if (stripped.stripped && stripped.text === '') return [];
+        }
         const row = el('div', `ev ev-${event.kind}`); const body = el('div', 'ev-body');
         tagImageRow(row, event);
         row.dataset.timelineKey = `pane:${id}:event:${event.seq}`; rowEvents.set(row, event);

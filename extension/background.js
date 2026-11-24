@@ -5868,6 +5868,12 @@ const HANDLERS = {
   gemini_mcp_result_intent(message, _sender, source) {
     return armGeminiMcpResultIntent(message, source);
   },
+  async settle_wake(message, _sender, source) {
+    if (!ownsDocument(source)) return { ok: false };
+    const ms = Number.isFinite(message?.ms) ? Math.max(250, Math.min(18_000, Math.floor(message.ms))) : 4100;
+    await new Promise(resolve => setTimeout(resolve, ms));
+    return { ok: ownsDocument(source) };
+  },
   // A page read ChatGPT's own `conversation_deleted` answer for this chat (usage.js).
   // A new chat's tab for a linked Project found that Project gone (#1759): ChatGPT now keeps such a
   // page on "loading" instead of sending it home, which the outbox loop above reports. Only the tab
@@ -6951,6 +6957,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     'mcp_bridge_tools',
     'mcp_bridge_call',
     'gemini_mcp_result_intent',
+    'settle_wake',
     'gemini_worker_visibility',
     'load_failure',
     'conversation_deleted',

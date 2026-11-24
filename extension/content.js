@@ -2788,20 +2788,24 @@
     let rendered = CLF_DOM.messages();
     if (isGeminiProvider() && generating && openedGeminiUserSnapshot &&
         openedGeminiUserSnapshot.id === openedUserMessageId &&
-        openedGeminiUserSnapshot.conversationId === conversationId &&
-        openedGeminiUserSnapshot.epoch === epoch) {
+        (openedGeminiUserSnapshot.conversationId === conversationId ||
+          (!openedGeminiUserSnapshot.conversationId && Boolean(conversationId))) &&
+        (openedGeminiUserSnapshot.epoch === epoch ||
+          (!openedGeminiUserSnapshot.conversationId && Boolean(conversationId) && openedGeminiUserSnapshot.epoch + 1 === epoch))) {
       const liveUsers = rendered.filter(message => message.role === 'user' && message.id &&
         message.node?.isConnected && !isStale(message.node));
       const lastUser = liveUsers.at(-1);
-      // Angular replaces the optimistic <user-query> node 1-for-1 when the server hydrates the turn,
-      // dropping our synthetic data-clf-gemini-message-id / data-turn-key. Re-bind that exact replaced
-      // node so the same user turn is not re-emitted as a duplicate or marked interrupted.
+      // Angular replaces the optimistic <user-query> node 1-for-1 when the server hydrates the turn
+      // (including during /app -> /app/<id> opening promotion), dropping our synthetic attributes.
+      // Re-bind that exact replaced node so the same user turn is not re-emitted or marked interrupted.
       if (liveUsers.length === openedGeminiUserSnapshot.userCount &&
           !liveUsers.some(message => message.id === openedGeminiUserSnapshot.id) &&
           lastUser && lastUser.id !== openedGeminiUserSnapshot.id &&
           sendText(lastUser.text) === openedGeminiUserSnapshot.text) {
         if (openedGeminiUserSnapshot.turnId) lastUser.node.setAttribute?.('data-turn-key', openedGeminiUserSnapshot.turnId);
         lastUser.node.setAttribute?.('data-clf-gemini-message-id', openedGeminiUserSnapshot.id);
+        openedGeminiUserSnapshot.conversationId = conversationId;
+        openedGeminiUserSnapshot.epoch = epoch;
         rendered = CLF_DOM.messages();
       }
     }
@@ -3020,6 +3024,17 @@
   // When this document reached its current path: load for the first one, else the first look at
   // a new one. Every DOM change looks, so a page that left and came back starts again (#1759).
   let routeArrival = { path: location.pathname, at: 0 };
+  let settleWakePending = false;
+  function requestUnthrottledObserve(ms) {
+    if (!alive || settleWakePending) return;
+    settleWakePending = true;
+    void ask({ type: 'settle_wake', ms })
+      .then(reply => {
+        settleWakePending = false;
+        if (alive && reply?.ok === true) observe();
+      })
+      .catch(() => { settleWakePending = false; });
+  }
   function routeAge() {
     if (routeArrival.path !== location.pathname) routeArrival = { path: location.pathname, at: performance.now() };
     return performance.now() - routeArrival.at;
@@ -3517,6 +3532,7 @@
         quietSince = Date.now();
         quietTurn = turn || null;
         quietOutcome = endOutcome(turn);
+        requestUnthrottledObserve(TURN_SETTLE_MS + 150);
       }
       const freshOutcome = endOutcome(quietTurn || turn);
       // An error discovered after an earlier quiet/unknown observation starts its
@@ -3630,6 +3646,7 @@
     // fences can run only after this document's own exact broker-authorized
     // native worker Send, never by opening/reloading historical conversations.
     if (isGeminiProvider()) {
+      if (generating && nowGenerating && !CLF_DOM.stopButton?.()) requestUnthrottledObserve(17_200);
       void dispatchGeminiNativeMcpIfSettled();
       maybeReportPassiveGeminiModels();
     }
@@ -3769,11 +3786,15 @@
     let idlePresentationPending = false;
     const observer = new MutationObserver((records) => {
       if (!recorderHandle.healthy() || !sameChat()) return;
-      // Attribute-only native updates matter when React reuses the submit button.
+      // Attribute-only native updates matter when React reuses the submit button or toggles aria-busy.
       // Ignore unrelated styling/Fiber stamps; they cannot change composer readiness.
       if (records.every(record => record.type === 'attributes')) {
         const composer = CLF_DOM.composerBox();
-        if (!composer || !records.some(record => composer.contains(record.target) || record.target.contains?.(composer))) return;
+        const composerChanged = Boolean(composer && records.some(record =>
+          composer.contains(record.target) || record.target.contains?.(composer)));
+        const busyChanged = records.some(record =>
+          record.attributeName === 'aria-busy' && record.target?.closest?.(TURN_SECTION));
+        if (!composerChanged && !busyChanged) return;
       }
       // Stop is mounted under the composer, outside TURN_SECTION. In a background tab the final
       // prose can arrive while Stop still exists (scheduling the throttled debounce below), and
@@ -3878,9 +3899,12 @@
           renderStreams();
         });
       }, TRANSCRIPT_OBSERVE_MS);
+      if (isGeminiProvider() && generating && document.visibilityState === 'hidden') {
+        requestUnthrottledObserve(400);
+      }
     });
     observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true,
-      attributeFilter: ['data-testid', 'aria-label', 'hidden', 'aria-hidden', 'inert', 'style', 'class'] });
+      attributeFilter: ['data-testid', 'aria-label', 'aria-busy', 'disabled', 'aria-disabled', 'hidden', 'aria-hidden', 'inert', 'style', 'class'] });
     rememberCleanup(() => {
       observer.disconnect();
       if (timer !== null) clearTimeout(timer);

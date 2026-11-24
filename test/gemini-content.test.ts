@@ -3047,3 +3047,64 @@ it('re-proves a Gemini Prime follow-up after Angular remounts user-query and dis
   expect(interruptedTurns).toHaveLength(0);
   fixture.win.__CLF_CONTENT_RECORDER__?.stop();
 });
+
+it('dedupes an opening /app -> /app/<id> Angular user-query remount and strips Weather widget chrome + citations in real DOM', async () => {
+  const fixture = startContentPage('/app', `
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+    <button class="send-button" aria-label="Send"></button>`, {
+    opening: true
+  });
+  const editor = fixture.win.document.querySelector('.ql-editor');
+  const send = fixture.win.document.querySelector('.send-button');
+  let submitted = '';
+  send.addEventListener('click', () => {
+    submitted = editor.textContent;
+    fixture.win.setTimeout(() => {
+      fixture.win.history.replaceState({}, '', `/app/${CONVERSATION}`);
+      const user = fixture.win.document.createElement('user-query');
+      const text = fixture.win.document.createElement('div');
+      text.className = 'query-text';
+      text.textContent = submitted;
+      user.append(text);
+      fixture.win.document.querySelector('main').append(user);
+      editor.textContent = '';
+      editor.dispatchEvent(new fixture.win.InputEvent('input', { bubbles: true }));
+    }, 0);
+  });
+
+  await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+  expect(await fixture.runtime({ type: 'clf-prepare-desktop-input', id: INPUT_ID, provider: 'gemini' })).toMatchObject({ ready: true });
+  expect(await fixture.runtime({ type: 'clf-desktop-input', id: INPUT_ID, provider: 'gemini', conversationId: null })).toEqual({ ok: true });
+  fixture.hook().observe();
+
+  // Angular replaces the optimistic opening <user-query> after /app -> /app/<id> route promotion.
+  const optimistic = fixture.win.document.querySelector('user-query')!;
+  const hydrated = fixture.win.document.createElement('user-query');
+  const hydratedText = fixture.win.document.createElement('div');
+  hydratedText.className = 'query-text';
+  hydratedText.textContent = submitted;
+  hydrated.append(hydratedText);
+  optimistic.replaceWith(hydrated);
+
+  const response = fixture.win.document.createElement('model-response');
+  response.innerHTML =
+    '<message-content>' +
+      '<weather-card>Thứ Ba • Thành phố Hồ Chí Minh<div>Nhiệt độ Lượng mưa 1 CH 20% 92°</div></weather-card>' +
+      '<div class="markdown"><p>Hiện tại ở TP.HCM trời nhiều mây, nhiệt độ 33°C.</p><source-footnote>Znews</source-footnote></div>' +
+    '</message-content>';
+  fixture.win.document.querySelector('main').append(response);
+
+  fixture.hook().observe();
+  const assistantMsg = fixture.win.CLF_DOM.messages().find((row: any) => row.role === 'assistant');
+  expect(assistantMsg?.text).toBe('Hiện tại ở TP.HCM trời nhiều mây, nhiệt độ 33°C.');
+
+  await vi.waitFor(() => {
+    const userMessages = fixture.events().filter((event: any) => event.kind === 'user_message');
+    expect(userMessages).toHaveLength(1);
+  });
+  const interruptedTurns = fixture.events().filter((event: any) =>
+    event.kind === 'turn_end' && event.outcome === 'interrupted'
+  );
+  expect(interruptedTurns).toHaveLength(0);
+  fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});

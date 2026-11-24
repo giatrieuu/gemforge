@@ -514,4 +514,33 @@ describe('getGeminiDomRules validation, overrides, size cap, and symlink/junctio
       label: '4 Carbon'
     });
   });
+
+  it('detects internal cos-mcp-result user turns and strips cos_mcp blocks from displayed assistant prose', async () => {
+    const { isInternalMcpResultPrompt, stripDisplayedMcpToolBlocks } = await import('../src/shared/user-prompt.js');
+
+    expect(isInternalMcpResultPrompt('```cos-mcp-result\n{"callId":"gemini-1","surface":"core","name":"agents","ok":true,"result":"ok"}\n```')).toBe(true);
+    expect(isInternalMcpResultPrompt('```cos-mcp-result  {"callId":"gemini-1","surface":"core","name":"agents","ok":true,"result":"ok"}  ```')).toBe(true);
+    expect(isInternalMcpResultPrompt('Please inspect `cos-mcp-result` logs')).toBe(false);
+
+    expect(stripDisplayedMcpToolBlocks('JSON\n{"cos_mcp":true,"surface":"core","name":"agents","arguments":{"action":"status"}}')).toEqual({
+      text: '',
+      stripped: true
+    });
+    expect(stripDisplayedMcpToolBlocks(
+      'Để mình kiểm tra trạng thái sub-agent ngay nhé.\n\nJSON\n{"cos_mcp":true,"surface":"core","name":"agents","arguments":{"action":"status"}}'
+    )).toEqual({
+      text: 'Để mình kiểm tra trạng thái sub-agent ngay nhé.',
+      stripped: true
+    });
+    expect(stripDisplayedMcpToolBlocks(
+      'Running tool:\n\n```json\n{"cos_mcp":true,"surface":"core","name":"read","arguments":{"paths":["README.md"]}}\n```'
+    )).toEqual({
+      text: 'Running tool:',
+      stripped: true
+    });
+    expect(stripDisplayedMcpToolBlocks('Normal snippet:\n\n```json\n{"hello":"world"}\n```')).toEqual({
+      text: 'Normal snippet:\n\n```json\n{"hello":"world"}\n```',
+      stripped: false
+    });
+  });
 });

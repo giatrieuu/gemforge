@@ -70,7 +70,7 @@ const TURN_SELECTOR = 'user-query, [data-test-id="user-query"], model-response, 
 const COMPOSER_SELECTOR = 'rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"][role="textbox"], rich-textarea [contenteditable="true"]';
 const SEND_SELECTOR = 'button[aria-label="Gửi tin nhắn"], button[aria-label="Send message"], ' +
   'button.send-button, button[aria-label*="Send" i], button[aria-label*="Enviar" i], .send-button-container button:not([disabled])';
-const STOP_SELECTOR = 'button.stop, button[aria-label*="Stop" i], button[aria-label*="Detener" i], .send-button.stop';
+const STOP_SELECTOR = 'button.stop, button[aria-label*="Stop" i], button[aria-label*="Dừng" i], button[aria-label*="Detener" i], .send-button.stop';
 
 type NativePickerOptions = {
   language?: 'vi' | 'en';
@@ -386,6 +386,7 @@ function loadGeminiDom(options: {
     document,
     location: pageLocation,
     window: windowObject,
+    Date,
     URL,
     Event: class { type: string; constructor(type: string) { this.type = type; } },
     InputEvent: class { type: string; constructor(type: string) { this.type = type; } },
@@ -1458,5 +1459,37 @@ describe('Gemini DOM adapter', () => {
       'Available tools (JSON):  [{"surface":"core","name":"agents"}]';
     expect(dom.userPromptText(collapsedPrompt)).toBe('hello');
     expect(dom.userPromptText('plain hello')).toBeNull();
+  });
+
+  it('prefers clean .markdown prose over sibling Google Weather/Search widget chrome and ages out stale aria-busy after 17s', () => {
+    const response = new GeminiNode('model-response', '');
+    const widgetAndMarkdown = new GeminiNode('message-content', 'Thứ Ba • Thành phố Hồ Chí Minh\nNhiệt độ\n1 CH\n20%\n92°\nHiện tại trời nhiều mây, 33°C.');
+    const markdownOnly = new GeminiNode('div', 'Hiện tại ở Thành phố Hồ Chí Minh trời nhiều mây, nhiệt độ 33°C.', { class: 'markdown' });
+    const busyNode = new GeminiNode('div', 'Working...', { 'aria-busy': 'true' });
+    response.children.set('.markdown', [markdownOnly]);
+    response.children.set('message-content', [widgetAndMarkdown]);
+    response.children.set('[aria-busy="true"], .result-streaming', [busyNode]);
+
+    const { dom } = loadGeminiDom({
+      pathname: '/app/a7f702e7942c7519',
+      turns: [userQuery('thời tiết hôm nay'), response],
+      composer: pickerEditor()
+    });
+
+    const assistant = dom.messages().find((row: any) => row.role === 'assistant');
+    expect(assistant?.text).toBe('Hiện tại ở Thành phố Hồ Chí Minh trời nhiều mây, nhiệt độ 33°C.');
+
+    const originalNow = Date.now;
+    let fakeNow = 1_000_000;
+    Date.now = () => fakeNow;
+    try {
+      expect(dom.generating()).toBe(true);
+      fakeNow = 1_016_000;
+      expect(dom.generating()).toBe(true);
+      fakeNow = 1_017_500;
+      expect(dom.generating()).toBe(false);
+    } finally {
+      Date.now = originalNow;
+    }
   });
 });

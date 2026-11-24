@@ -88,3 +88,60 @@ export function prependUserPrompt(text: string, instructions: string): string {
   const identity = continuation(authored);
   return `${identity}[[COS_CONTEXT:${instructions.length}]]\n${instructions}\n[[/COS_CONTEXT]]\n\n${authored.slice(identity.length)}`;
 }
+
+const INTERNAL_MCP_RESULT_PROMPT = /^(?:`{3,}\s*cos-mcp-result\b[\s\S]*?`{3,}\s*)+$/i;
+
+export function isInternalMcpResultPrompt(text: string): boolean {
+  const normalized = String(text || '').replace(/\r\n?/g, '\n').trim();
+  if (!normalized) return false;
+  const candidate = normalized.replace(/\s+\[truncated\]$/i, '').trim();
+  return INTERNAL_MCP_RESULT_PROMPT.test(candidate) && /"callId"\s*:/.test(candidate) && /"ok"\s*:/.test(candidate);
+}
+
+function isMcpCallPayload(raw: string, info: string): boolean {
+  const normalizedInfo = info.trim().toLowerCase();
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (normalizedInfo === 'cos-mcp') {
+    return /^\/\/\s*cos-mcp(?:\s|$)/i.test(trimmed) || trimmed.startsWith('{');
+  }
+  if (!/"cos_mcp"\s*:\s*true\b/i.test(trimmed)) return false;
+  const jsonText = trimmed.replace(/^\/\/\s*cos-mcp(?:\s|$)\s*/i, '').trim();
+  try {
+    const parsed = JSON.parse(jsonText) as Record<string, unknown> | null;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const inner = parsed['call'] && typeof parsed['call'] === 'object' && !Array.isArray(parsed['call'])
+        ? (parsed['call'] as Record<string, unknown>)
+        : parsed;
+      return parsed['cos_mcp'] === true || inner['cos_mcp'] === true;
+    }
+  } catch {
+    return /"surface"\s*:\s*"(?:core|desktop|plugins)"/i.test(jsonText);
+  }
+  return false;
+}
+
+export function stripDisplayedMcpToolBlocks(text: string): { text: string; stripped: boolean } {
+  const source = String(text || '').replace(/\r\n?/g, '\n');
+  let stripped = false;
+  let cleaned = source.replace(
+    /^ {0,3}(`{3,}|~{3,})\s*(cos-mcp|json)\b[^\n]*\n([\s\S]*?)\n {0,3}\1[ \t]*(?=\n|$)/gim,
+    (full, _fence, info: string, body: string) => {
+      if (!isMcpCallPayload(body, info)) return full;
+      stripped = true;
+      return '';
+    }
+  );
+  cleaned = cleaned.replace(
+    /(?:^|\n{1,3})(?:JSON|cos-mcp)\s*\n[ \t]*(\{[\s\S]*?\})(?=[ \t]*(?:\n\n(?:JSON|cos-mcp)\s*\n|\s*$))/gi,
+    (full, body: string) => {
+      if (!isMcpCallPayload(body, 'json')) return full;
+      stripped = true;
+      return '';
+    }
+  );
+  return {
+    text: stripped ? cleaned.replace(/\n{3,}/g, '\n\n').trim() : source,
+    stripped
+  };
+}

@@ -90,7 +90,7 @@ var CLF_DOM = (() => {
     // provider's exact accessible control ahead of structural fallbacks.
     const SEND_SELECTOR = 'button[aria-label="Gửi tin nhắn"], button[aria-label="Send message"], ' +
       'button.send-button, button[aria-label*="Send" i], button[aria-label*="Enviar" i], .send-button-container button:not([disabled])';
-    const STOP_SELECTOR = 'button.stop, button[aria-label*="Stop" i], button[aria-label*="Detener" i], .send-button.stop';
+    const STOP_SELECTOR = 'button.stop, button[aria-label*="Stop" i], button[aria-label*="Dừng" i], button[aria-label*="Detener" i], .send-button.stop';
     const NEW_CHAT_SELECTOR = 'a[href="/app"], [data-test-id="new-chat-button"], button[aria-label*="New chat" i], button[aria-label*="Nuevo chat" i]';
     const THOUGHT_SELECTOR = 'model-thoughts';
     const DEFAULT_DOM_RULES = {
@@ -420,6 +420,14 @@ var CLF_DOM = (() => {
     }, []);
     const HIDDEN_SPEAKER_LABEL_SELECTOR =
       '.cdk-visually-hidden, .sr-only, [class*="visually-hidden"], [class*="screen-reader"], [data-test-id="model-response-screen-reader-label"]';
+    const ASSISTANT_CITATION_NOISE_SELECTOR =
+      'source-footnote, sources-carousel-inline, sources-carousel, fact-check-tooltip, [data-test-id="sources-carousel"], sup.citation';
+    const isDescendantOf = (el, ancestor) => {
+      if (!el || !ancestor) return false;
+      if (typeof ancestor.contains === 'function') return ancestor.contains(el);
+      for (let cur = el; cur; cur = cur.parentElement) if (cur === ancestor) return true;
+      return false;
+    };
     const stripAssistantHiddenPrefix = (container, rawText) => {
       let out = String(rawText ?? '');
       for (const hidden of safeQueryAll(container, HIDDEN_SPEAKER_LABEL_SELECTOR)) {
@@ -430,8 +438,36 @@ var CLF_DOM = (() => {
       }
       return out;
     };
+    const cleanAssistantCandidateText = candidate => {
+      const noiseSelector = `${HIDDEN_SPEAKER_LABEL_SELECTOR}, ${ASSISTANT_CITATION_NOISE_SELECTOR}`;
+      if (candidate?.cloneNode && safeQueryAll(candidate, noiseSelector).length > 0) {
+        const clone = candidate.cloneNode(true);
+        if (clone?.querySelectorAll) {
+          for (const noise of safeQueryAll(clone, noiseSelector)) noise.remove?.();
+        }
+        const rawClone = typeof clone?.innerText === 'string' ? clone.innerText : clone?.textContent;
+        const cleaned = stripAssistantHiddenPrefix(candidate, rawClone);
+        if (cleanText(cleaned)) return cleaned;
+      }
+      const raw = typeof candidate?.innerText === 'string' ? candidate.innerText : candidate?.textContent;
+      return stripAssistantHiddenPrefix(candidate, raw);
+    };
     const textIn = (node, selectors) => safe(() => {
       const role = roleOf(node);
+      if (role === 'assistant' && selectors === ASSISTANT_TEXT) {
+        const markdownBlocks = safeQueryAll(node, '.markdown');
+        if (markdownBlocks.length > 0) {
+          const allCodeInsideMarkdown = safeQueryAll(node, 'code-block')
+            .every(cb => cb.closest?.('.markdown') || markdownBlocks.some(md => isDescendantOf(cb, md)));
+          if (allCodeInsideMarkdown) {
+            const joined = markdownBlocks
+              .map(md => cleanText(cleanAssistantCandidateText(md)))
+              .filter(Boolean)
+              .join('\n\n');
+            if (joined) return joined.slice(0, MAX_MESSAGE_TEXT);
+          }
+        }
+      }
       for (const selector of selectors.split(', ')) {
         const candidate = node?.querySelector?.(selector);
         if (candidate) {
@@ -454,16 +490,19 @@ var CLF_DOM = (() => {
               return cleanText(all.slice(label.length)).slice(0, MAX_MESSAGE_TEXT);
             }
           }
-          const raw = typeof candidate.innerText === 'string' ? candidate.innerText : candidate.textContent;
-          const value = cleanText(role === 'assistant' ? stripAssistantHiddenPrefix(candidate, raw) : raw);
+          const value = cleanText(role === 'assistant'
+            ? cleanAssistantCandidateText(candidate)
+            : (typeof candidate.innerText === 'string' ? candidate.innerText : candidate.textContent));
           if (value) return value.slice(0, MAX_MESSAGE_TEXT);
         }
       }
       // The provider's semantic message container is a safe fallback. Do not count its
-      // edit/send controls or screen-reader speaker labels as authored text.
+      // edit/send controls, citation chips, or screen-reader speaker labels as authored text.
       const clone = node?.cloneNode?.(true);
       if (clone?.querySelectorAll) {
-        const removeSelector = role === 'assistant' ? `button, ${HIDDEN_SPEAKER_LABEL_SELECTOR}` : 'button';
+        const removeSelector = role === 'assistant'
+          ? `button, ${HIDDEN_SPEAKER_LABEL_SELECTOR}, ${ASSISTANT_CITATION_NOISE_SELECTOR}`
+          : 'button';
         for (const control of safeQueryAll(clone, removeSelector)) control.remove?.();
       }
       const source = clone || node;
@@ -685,11 +724,36 @@ var CLF_DOM = (() => {
           safeQueryAll(container, '[aria-busy="true"], .result-streaming').some(visible)
         ));
     }, false);
-    const generating = () => safe(() => Boolean(
-      stopButton() ||
-      safeQueryAll(latestAssistant(), '[aria-busy="true"], .result-streaming').some(visible) ||
-      taskBusyActive()
-    ), false);
+    let staleBusyState = { node: null, text: '', since: 0 };
+    const generating = () => safe(() => {
+      if (stopButton() || taskBusyActive()) {
+        staleBusyState = { node: null, text: '', since: 0 };
+        return true;
+      }
+      const latest = latestAssistant();
+      const busyDom = Boolean(latest && safeQueryAll(latest, '[aria-busy="true"], .result-streaming').some(visible));
+      if (!busyDom) {
+        staleBusyState = { node: null, text: '', since: 0 };
+        return false;
+      }
+      if (safeQueryAll(latest, '.result-streaming').some(visible) || !composerVisible() || !composerWritable()) {
+        staleBusyState = { node: null, text: '', since: 0 };
+        return true;
+      }
+      const text = messageText(latest);
+      if (!text) {
+        staleBusyState = { node: null, text: '', since: 0 };
+        return true;
+      }
+      const now = Date.now();
+      if (staleBusyState.node !== latest || staleBusyState.text !== text || now < staleBusyState.since) {
+        staleBusyState = { node: latest, text, since: now };
+        return true;
+      }
+      // Gemini Angular occasionally drops the Stop control while leaving aria-busy="true" stuck.
+      // Hold past the 15s stale-busy finish stability fence (17s), then age it out cleanly.
+      return now - staleBusyState.since < 17_000;
+    }, false);
     const sendButtonEnabled = button => Boolean(button && visible(button) && !button.disabled &&
       button.getAttribute?.('aria-disabled') !== 'true');
     const dispatchInput = (box, value, inputType = 'insertText') => {
@@ -1484,11 +1548,16 @@ var CLF_DOM = (() => {
     };
     const openNativeThinkingMenu = async current => {
       if (!await openNativeModeMenu(current)) return false;
-      const trigger = nativeThinkingTrigger();
-      if (!trigger || trigger.getAttribute('aria-disabled') === 'true') return false;
-      if (thinkingRoot() && nativeRadios(thinkingRoot()).length) return true;
-      trigger.click();
-      return !!await awaitNative(() => thinkingRoot() && nativeRadios(thinkingRoot()).length, current);
+      for (let attempt = 0; attempt < 2 && current(); attempt++) {
+        const trigger = nativeThinkingTrigger();
+        if (!trigger || trigger.getAttribute('aria-disabled') === 'true') return false;
+        if (thinkingRoot() && nativeRadios(thinkingRoot()).length) return true;
+        trigger.click();
+        if (await awaitNative(() => thinkingRoot() && nativeRadios(thinkingRoot()).length, current, 1500)) return true;
+        if (!current()) return false;
+        await new Promise(resolve => setTimeout(resolve, 150));
+      }
+      return false;
     };
     // A Thinking radio can commit its checked state *before* Angular finishes
     // closing the popup. Never mistake the old still-mounted submenu for a
@@ -1786,7 +1855,7 @@ var CLF_DOM = (() => {
       composerSubmitReady: () => Boolean(composerWritable() && !generating() && !composerAuthoredText()),
       clearRevivalResidue: no,
       composerWritable,
-      composerBox: () => safe(() => composer()?.closest?.('form') || composer()?.parentElement || null, null),
+      composerBox: () => safe(() => composer()?.closest?.('input-area-v2, .input-area, .input-area-container, form') || composer()?.parentElement?.parentElement || composer()?.parentElement || null, null),
       pageTheme: none,
       composerActions: () => ({ host: safe(() => composer()?.closest?.('form') || composer()?.parentElement || composer(), null) }),
       composerStack: () => safe(() => composer()?.parentElement || null, null),

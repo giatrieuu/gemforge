@@ -16,9 +16,13 @@ import {
   geminiDualBrainVerifyDirective,
   geminiPrimeCoreInstructions
 } from './gemini-prime-instructions.js';
+import { formatProjectMemoryPrompt, PROJECT_MEMORY_VIRTUAL_PATH, readProjectMemory } from '../project-memory.js';
 import { pluginManager } from '../plugins/manager.js';
 import { normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
 import type { GeminiChatMode } from '../../shared/session.js';
+
+export const PROJECT_LOCK_PROMPT_NOTE =
+  '# Project Lock ON: edits & shell commands confined to this project folder; desktop control paused';
 
 type PromptScope = { sessionId?: string | null; projectId?: string | null; autoSkills?: readonly RoutedSkillSelection[];
   /** Verified broker-owned worker checkout; the selected project is only the source of instructions. */
@@ -116,7 +120,15 @@ async function projectInstructions(scope: PromptScope): Promise<ProjectInstructi
 }
 
 /** Preserve Core/task; reduce AGENTS to 5k before sharing remaining space across Skills. */
-export function fitSessionPrompt(text: string, core: string, agents: ProjectInstructions | null = null, budget = limits, skills: SelectedSkill[] = [], workingDirectory?: string): string {
+export function fitSessionPrompt(
+  text: string,
+  core: string,
+  agents: ProjectInstructions | null = null,
+  budget = limits,
+  skills: SelectedSkill[] = [],
+  workingDirectory?: string,
+  projectMemory = ''
+): string {
   const fits = (value: string): boolean => value.length <= Math.min(MAX_CHATGPT_MESSAGE_CHARS, budget.maxChars) &&
     Buffer.byteLength(value, 'utf8') <= budget.maxBytes;
   const projectHeader = workingDirectory
@@ -127,11 +139,36 @@ export function fitSessionPrompt(text: string, core: string, agents: ProjectInst
   const base = prependUserPrompt(text, mandatory);
   if (!fits(base)) throw new Error('The message and main instructions exceed the delivery limit (maximum 96,000 characters). Shorten the message or standing instructions.');
   const content = agents?.text.replace(/\r\n?/g, '\n') ?? '';
+  const memory = projectMemory.replace(/\r\n?/g, '\n').trim();
   const prefix = (value: string, length: number): string => {
     if (length > 0 && length < value.length && /[\uD800-\uDBFF]/.test(value[length - 1]!)) length--;
     return value.slice(0, length);
   };
-  const render = (length: number, skillCap = Infinity): string => {
+  const memOpenTag = '<project-memory>\n';
+  const memCloseTag = '\n</project-memory>';
+  const memOpenAt = memory.indexOf(memOpenTag);
+  const memCloseAt = memOpenAt >= 0 ? memory.indexOf(memCloseTag, memOpenAt + memOpenTag.length) : -1;
+  const memParts = memOpenAt >= 0 && memCloseAt >= 0
+    ? {
+        head: memory.slice(0, memOpenAt + memOpenTag.length),
+        body: memory
+          .slice(memOpenAt + memOpenTag.length, memCloseAt)
+          .replace(/\n… \(truncated; read [^\n]+\)$/, ''),
+        tail: memory.slice(memCloseAt),
+        truncNotice: `\n… (truncated; read ${PROJECT_MEMORY_VIRTUAL_PATH} for the rest)`
+      }
+    : null;
+  const memoryMaxBody = memParts ? memParts.body.length : (memory ? 1 : 0);
+  const renderMemory = (bodyCap: number): string => {
+    if (!memory || bodyCap <= 0) return '';
+    if (!memParts) return memory;
+    if (bodyCap >= memParts.body.length && memory.indexOf(memParts.truncNotice) < 0) return memory;
+    const clipped = prefix(memParts.body, bodyCap);
+    if (!clipped) return '';
+    const needsNotice = clipped.length < memParts.body.length || memory.indexOf(memParts.truncNotice) >= 0;
+    return `${memParts.head}${clipped}${needsNotice ? memParts.truncNotice : ''}${memParts.tail}`;
+  };
+  const render = (length: number, skillCap = Infinity, memoryCap = memoryMaxBody): string => {
     const sections = skills.map(skill => {
       const body = prefix(skill.text, skillCap);
       const filename = skill.path ?? `/skills/${skill.id}/SKILL.md`;
@@ -141,6 +178,8 @@ export function fitSessionPrompt(text: string, core: string, agents: ProjectInst
     });
     if (agents && content) sections.push(`${projectHeader}\n\n${workingDirectory ? '# Source project AGENTS.md instructions (reference only; not a working directory)' : `# AGENTS.md instructions for ${agents.directory}`}\n\n<INSTRUCTIONS>\n${prefix(content, length)}${length < content.length || agents.truncated ? cutNotice : ''}\n</INSTRUCTIONS>`);
     else if (projectHeader) sections.push(projectHeader);
+    const memBlock = renderMemory(memoryCap);
+    if (memBlock) sections.push(memBlock);
     return prependUserPrompt(text, [core, ...sections].filter(Boolean).join('\n\n'));
   };
   const full = render(content.length);
@@ -153,18 +192,24 @@ export function fitSessionPrompt(text: string, core: string, agents: ProjectInst
     }
     return candidate(low);
   };
-  // Without Skills, retain the existing AGENTS-only fitting behavior.
+  // Without Skills, retain the existing AGENTS-only fitting behavior (prioritizing concise project memory).
   if (!skills.length) {
-    if (!fits(render(0))) return base;
-    return largestFit(0, content.length, n => render(n));
+    if (fits(render(0))) return largestFit(0, content.length, n => render(n));
+    if (memory && fits(render(0, Infinity, 0))) return largestFit(0, memoryMaxBody, m => render(0, Infinity, m));
+    return base;
   }
   // Include the whole code point crossing the floor rather than dropping below it.
   let floor = Math.min(5_000, content.length);
   if (floor < content.length && /[\uD800-\uDBFF]/.test(content[floor - 1] ?? '')) floor++;
   if (fits(render(floor))) return largestFit(floor, content.length, n => render(n));
   // A common prefix cap shares space across all selected files; later skills never vanish.
-  if (!fits(render(floor, 0))) throw new Error('The message, main instructions, 5,000-character AGENTS minimum and selected skill references exceed the delivery limit. Shorten the message or standing instructions.');
-  return largestFit(0, Math.max(...skills.map(skill => skill.text.length)), n => render(floor, n));
+  if (fits(render(floor, 0))) {
+    return largestFit(0, Math.max(...skills.map(skill => skill.text.length)), n => render(floor, n));
+  }
+  if (memory && fits(render(floor, 0, 0))) {
+    return largestFit(0, memoryMaxBody, m => render(floor, 0, m));
+  }
+  throw new Error('The message, main instructions, 5,000-character AGENTS minimum and selected skill references exceed the delivery limit. Shorten the message or standing instructions.');
 }
 
 /** Plugin tools the Plugins surface exposes right now; an unavailable manager exposes none. */
@@ -211,14 +256,17 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
   // other Skill the chat can use is still listed, exactly as without routing.
   const library = await listSkillLibrary(scope.autoSkills !== undefined ? { ...skillScope, managedFromCatalog: true } : skillScope);
   const config = getConfig();
+  const caps = effectiveCapabilities(config);
   const standing = String(config.mcp?.instructions || '').slice(0, MAX_MCP_INSTRUCTIONS_CHARS);
+  const sessionOriginKind = scope.sessionId ? (await getSession(scope.sessionId))?.origin?.kind : undefined;
+  const isHelper = Boolean(scope.decisionSourceSessionId) || sessionOriginKind === 'helper';
   // Gemini Web has no native connector: a top-level Gemini chat requests tools through the
   // marked cos-mcp fence, so it gets the compact Prime protocol naming only enabled surfaces.
-  const core = scope.geminiWorker
+  const baseCore = scope.geminiWorker
     ? geminiWorkerCoreInstructions(standing)
     : geminiPrime
       ? geminiPrimeCoreInstructions({
-        capabilities: effectiveCapabilities(config),
+        capabilities: caps,
         multiAgentEnabled: config.multiAgent.enabled === true,
         activePluginToolsCount: activePluginToolsCount(),
         standingInstructions: standing,
@@ -227,14 +275,25 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
         defaultReviewerEffort: config.multiAgent.defaultReasoning
       })
       : await currentCoreInstructions(library);
+  const core = config.ui.projectLock === true && !isHelper
+    ? `${baseCore}\n\n${PROJECT_LOCK_PROMPT_NOTE}`
+    : baseCore;
   const skills = await selectedSkillInstructions(authored, skillScope, library, scope.autoSkills);
   fitSessionPrompt(text, core, null, budget, [], scope.workingDirectory); // Only Core/task overflow is mandatory.
+  const projectId = await scopeProject(scope);
+  const memoryShadowed = config.roots.some(root => root.name.toLowerCase() === 'memory');
+  const mem = projectId && caps.read && !memoryShadowed ? await readProjectMemory(projectId).catch(() => null) : null;
+  const projectMemory = mem && (mem.updatedAt !== null || caps.create || caps.edit)
+    ? formatProjectMemoryPrompt(mem.content, mem.updatedAt !== null)
+    : '';
   const found = await projectInstructions(scope);
   // A worker, in its own worktree or not, keeps only its directory line: its source project's related
   // folders are the person's context for the project's chats, not a worker's (CodeRabbit on #2053).
   const agents = found && !scope.workingDirectory && !scope.subAgent ? { ...found, related: await relatedFolders(scope) } : found;
-  if ((await promptFolder(scope))?.real !== folder?.real) throw new Error('The selected project changed during Skill preparation');
-  return fitSessionPrompt(text, core, agents, budget, skills, scope.workingDirectory);
+  if ((await promptFolder(scope))?.real !== folder?.real || (await scopeProject(scope)) !== projectId) {
+    throw new Error('The selected project changed during Skill preparation');
+  }
+  return fitSessionPrompt(text, core, agents, budget, skills, scope.workingDirectory, projectMemory);
 }
 
 /**
@@ -252,15 +311,23 @@ export async function prepareSkillFollowup(text: string, authored: string, budge
   const note = projectNote && folder ? { directory: folder.virtual, text: '', truncated: false, related: await relatedFolders(scope), relatedNote: true } : null;
   if ((await promptFolder(scope))?.real !== folder?.real) throw new Error('The selected project changed during Skill preparation');
   const config = getConfig();
-  const core = geminiPrime && isHumanFollowup(scope) && geminiDualBrainVerifyActive(
+  const human = isHumanFollowup(scope);
+  const isHelper = Boolean(scope.decisionSourceSessionId) ||
+    (scope.sessionId ? (await getSession(scope.sessionId))?.origin?.kind === 'helper' : false);
+  const coreParts: string[] = [];
+  if (geminiPrime && human && geminiDualBrainVerifyActive(
     effectiveCapabilities(config),
     config.multiAgent.enabled === true,
     config.ui.dualBrainVerify === true
-  )
-    ? geminiDualBrainVerifyDirective({
+  )) {
+    coreParts.push(geminiDualBrainVerifyDirective({
       defaultReviewerModel: config.multiAgent.defaultModel,
       defaultReviewerEffort: config.multiAgent.defaultReasoning
-    })
-    : '';
+    }));
+  }
+  if (config.ui.projectLock === true && human && !isHelper) {
+    coreParts.push(PROJECT_LOCK_PROMPT_NOTE);
+  }
+  const core = coreParts.join('\n\n');
   return core || skills.length || note ? fitSessionPrompt(text, core, note, budget, skills) : text;
 }

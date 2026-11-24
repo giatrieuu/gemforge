@@ -117,7 +117,7 @@ import {
   MAX_GOAL_SYSTEM_PROMPT_CHARS
 } from '../shared/goal.js';
 import { DEFAULT_HANDOFF_LENGTH, DEFAULT_HANDOFF_PROMPT, HANDOFF_LENGTHS, MAX_HANDOFF_PROMPT_CHARS, type HandoffLength } from '../shared/handoff.js';
-import { browserExtensionRequired, type AppState, type Config } from '../shared/types.js';
+import { browserExtensionRequired, type AppState, type Config, type ProjectMemoryView, type SessionShiftBriefing } from '../shared/types.js';
 import { $, ago, clockTime, compactAgeText, compactNumber, disclosureChevron, el, elapsedDurationText, icon, rowTime, run, setIcon, toast } from './dom.js';
 import { APPROVAL_ANSWERED_TEXT, APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFERRED_TEXT, APPROVAL_WAITING_TEXT, type ApprovalCardView } from '../shared/approval-wait.js';
 import { STRICT_REFUSAL_PROGRESS_PREFIX, UNPROVEN_WORKER_NOTICE, UNTRUSTED_NOTICE, UNTRUSTED_WORKER_NOTICE } from '../shared/trust-notices.js';
@@ -136,6 +136,14 @@ import { nextRunAfter, sameLocalDay, type ScheduleRepeat } from '../shared/sched
 import { localToolDetail, localToolMetric, localToolTitle } from './tool-titles.js';
 
 const api = window.api;
+type NightShiftReply<T> = { ok: true; data: T } | { ok: false; error: string };
+type SessionBriefingPayload = { briefing: SessionShiftBriefing | null; markdown: string };
+type NightShiftBridge = {
+  getProjectMemory?: (projectId: string) => Promise<NightShiftReply<ProjectMemoryView>>;
+  saveProjectMemory?: (projectId: string, content: string) => Promise<NightShiftReply<ProjectMemoryView>>;
+  getSessionBriefing?: (sessionId: string) => Promise<NightShiftReply<SessionBriefingPayload | SessionShiftBriefing | null>>;
+};
+const nightShiftApi = api as typeof api & NightShiftBridge;
 let chatSearch: ChatSearch | null = null;
 let chatFind: ReturnType<typeof initChatFind> | null = null;
 let quoteSelection: QuoteSelection | null = null;
@@ -400,6 +408,14 @@ function projectMenuItems(id: string): RowMenuItem[] {
       }))
     },
     // #1689: context for this project's chats only; a link, not the groups' folder, so the two never look alike.
+    {
+      action: 'project-memory', icon: 'i-brain', label: () => t('Project memory'),
+      title: () => t('Shared notes and conventions remembered across chats in this project'),
+      run: () => {
+        const project = projects.find(row => row.id === id);
+        if (project) void openProjectMemoryDialog(project);
+      }
+    },
     {
       action: 'related-folders', icon: 'i-related', label: () => t('Related folders…'),
       title: () => t('Other approved folders this work also uses'),
@@ -1040,6 +1056,23 @@ let badgeKey = '';
 /** Handoff currently shown, and the id it was loaded for. */
 let handoff: Handoff | null = null;
 let handoffFor: string | null = null;
+
+/** Morning Shift Briefing state for the open session. */
+let currentBriefing: SessionShiftBriefing | null = null;
+let currentBriefingMarkdown = '';
+let briefingFor: string | null = null;
+let briefingLoadGeneration = 0;
+let briefingLoading = false;
+let briefingError: string | null = null;
+
+/** Project Memory Vault dialog state. */
+const MAX_PROJECT_MEMORY_UI_BYTES = 16_384;
+let projectMemoryTarget: LocalProject | null = null;
+let projectMemoryReadSeq = 0;
+let projectMemoryLoading = false;
+let projectMemorySaving = false;
+let projectMemoryUnreadable = false;
+let projectMemoryUpdatedAt: number | null = null;
 
 const LIST_RELOAD_MS = 400;
 const ACTIVE_DETAIL_COOLDOWN_MS = 100;
@@ -2738,6 +2771,8 @@ function syncSelectedWorkspace(): void {
   rightWorkspaceTerminal?.update(selectedLocalProject());
   badgeKey = badgeSignature();
   // Branch in new chat and Edit: the composer notices and the link back follow the selection in either layout.
+  paintComposerPills();
+  paintBriefingReviewAction();
   paintBranchNotices();
   paintEditNotice();
   syncBookmarks();
@@ -3809,10 +3844,24 @@ function paintGeminiComposerControls(): void {
     const active = dualBrainVerify?.checked === true;
     dualBrainToggle.hidden = !(isTopLevelGemini && mode === 'chat');
     dualBrainToggle.setAttribute('aria-pressed', String(active));
-    ui(dualBrainToggle, 'title', () => t(active
-      ? "Dual-Brain Verify is on: ChatGPT reviews Gemini Prime's changes before finishing"
-      : "Dual-Brain Verify: ChatGPT reviews Gemini Prime's changes before finishing"));
+    ui(dualBrainToggle, 'title', () => active
+      ? t("Dual-Brain Verify is on: ChatGPT reviews Gemini Prime's changes before finishing")
+      : t("Dual-Brain Verify: ChatGPT reviews Gemini Prime's changes before finishing"));
   }
+  paintComposerPills();
+}
+
+function paintComposerPills(): void {
+  const toggle = document.getElementById('projectLockToggle') as HTMLButtonElement | null;
+  const setting = document.getElementById('projectLockSetting') as HTMLInputElement | null;
+  if (!toggle) return;
+  const active = setting ? setting.checked === true : deps?.state()?.config.ui.projectLock === true;
+  const hasProject = selectedLocalProject() !== null;
+  toggle.hidden = !hasProject && !active;
+  toggle.setAttribute('aria-pressed', String(active));
+  ui(toggle, 'title', () => active
+    ? t('Project Lock is on: files and terminal commands stay inside this project and mouse/keyboard control is paused')
+    : t('Project Lock: confine files and terminal commands to this project and pause mouse/keyboard control'));
 }
 
 type GeminiFailoverTarget = { slotId: string; label: string; tier: 'pro' | 'ultra'; active: boolean };
@@ -7343,7 +7392,465 @@ function paintHandoff(): void {
     $('handoffHead').hidden = true;
     $('copyHandoff').hidden = true;
   }
+  syncChatViewNav();
   paintStateLine();
+}
+
+function activeChatView(): string {
+  for (const view of document.querySelectorAll<HTMLElement>('#chatBody > .view')) {
+    if (!view.hidden && view.dataset.view) return view.dataset.view;
+  }
+  return 'timeline';
+}
+
+function syncChatViewNav(): void {
+  const nav = document.getElementById('chatView');
+  if (!nav) return;
+  const hasBriefing = selectedId !== null;
+  const hasHandoff = handoff !== null;
+  const briefingTab = document.getElementById('chatBriefingTab') as HTMLButtonElement | null;
+  if (briefingTab) briefingTab.hidden = !hasBriefing;
+  const compactTab = nav.querySelector<HTMLButtonElement>('[data-view="compact"]');
+  if (compactTab) compactTab.hidden = !hasHandoff;
+  const current = activeChatView();
+  if ((current === 'briefing' && !hasBriefing) || (current === 'compact' && !hasHandoff)) {
+    showView('timeline');
+    return;
+  }
+  nav.hidden = current === 'settings' || (!hasBriefing && !hasHandoff);
+}
+
+function paintBriefingReviewAction(): void {
+  const openReview = document.getElementById('briefingOpenReview') as HTMLButtonElement | null;
+  if (!openReview) return;
+  const hasEdits = (currentBriefing?.files.length ?? 0) > 0;
+  const canReview = hasEdits && selectedLocalProject() !== null && (workspaceDocks?.canActivate('review') ?? true);
+  openReview.hidden = !canReview;
+}
+
+function fallbackBriefingMarkdown(briefing: SessionShiftBriefing, title?: string): string {
+  const heading = title?.trim() ? `# ${title.trim()}` : `# ${t('Shift briefing')}`;
+  const lines: string[] = [
+    heading,
+    '',
+    `- ${t('Turns')}: ${briefing.turnCount} (${tn('{0} finished', '{0} finished', briefing.completedTurns)}, ${tn('{0} failed', '{0} failed', briefing.failedTurns)})`,
+    `- ${t('Handoffs')}: ${briefing.handoffCount}`,
+    `- ${t('Changed files')}: ${briefing.files.length}`,
+    `- ${t('Commands')}: ${briefing.commands.length}`
+  ];
+  if (briefing.files.length > 0) {
+    lines.push('', `## ${t('Changed files')}`);
+    for (const file of briefing.files) lines.push(`- [${file.state}] ${file.path} (+${file.added} -${file.removed})`);
+  }
+  if (briefing.commands.length > 0) {
+    lines.push('', `## ${t('Commands')}`);
+    for (const cmd of briefing.commands) {
+      const status = cmd.timedOut ? 'timeout' : cmd.failed ? `exit ${cmd.exitCode ?? '?'}` : 'ok';
+      lines.push(`- [${status}] \`${cmd.command.replace(/`/g, "'")}\``);
+    }
+  }
+  if (briefing.errors.length > 0) {
+    lines.push('', `## ${t('Problems')}`);
+    for (const err of briefing.errors) lines.push(`- ${err}`);
+  }
+  return lines.join('\n');
+}
+
+function buildBriefingDom(briefing: SessionShiftBriefing): HTMLElement[] {
+  const nodes: HTMLElement[] = [];
+
+  const meta = el('p', 'briefing-meta');
+  ui(meta, 'textContent', () => {
+    const duration = briefing.activeDurationMs >= 1000
+      ? elapsedDurationText(Math.max(1, Math.round(briefing.activeDurationMs / 1000)), 2)
+      : t('Under 1s');
+    const parts = [
+      t('Active time: {0}', [duration]),
+      tn('{0} action', '{0} actions', briefing.toolCallCount),
+      t('Updated {0}', [ago(briefing.updatedAt)])
+    ];
+    if (briefing.workerCount > 0) parts.push(tn('{0} worker', '{0} workers', briefing.workerCount));
+    if (briefing.memoriesUpdated > 0) parts.push(t('Memory updates: {0}', [briefing.memoriesUpdated]));
+    return parts.join(' · ');
+  });
+  nodes.push(meta);
+
+  const stats = el('div', 'briefing-stats');
+  const totalAdded = briefing.files.reduce((sum, file) => sum + file.added, 0);
+  const totalRemoved = briefing.files.reduce((sum, file) => sum + file.removed, 0);
+  const failedCommands = briefing.commands.filter(cmd => cmd.failed || cmd.timedOut).length;
+
+  const turnsCard = el('div', 'briefing-stat');
+  const turnsSub = el('div', `briefing-stat-sub${briefing.failedTurns > 0 ? ' is-bad' : ''}`);
+  ui(turnsSub, 'textContent', () => briefing.failedTurns > 0
+    ? tn('{0} failed', '{0} failed', briefing.failedTurns)
+    : tn('{0} finished', '{0} finished', briefing.completedTurns));
+  turnsCard.append(el('span', 'briefing-stat-label', () => t('Turns')), el('strong', 'briefing-stat-value', String(briefing.turnCount)), turnsSub);
+
+  const handoffsCard = el('div', 'briefing-stat');
+  const handoffsSub = el('div', 'briefing-stat-sub');
+  ui(handoffsSub, 'textContent', () => briefing.workerCount > 0
+    ? tn('{0} worker', '{0} workers', briefing.workerCount)
+    : t('Context continuations'));
+  handoffsCard.append(el('span', 'briefing-stat-label', () => t('Handoffs')), el('strong', 'briefing-stat-value', String(briefing.handoffCount)), handoffsSub);
+
+  const filesCard = el('div', 'briefing-stat');
+  const filesSub = el('div', 'briefing-stat-sub');
+  if (briefing.files.length > 0) {
+    filesSub.append(el('span', 'metric-added', `+${totalAdded}`), el('span', 'metric-removed', `-${totalRemoved}`));
+  } else {
+    ui(filesSub, 'textContent', () => t('No file edits'));
+  }
+  filesCard.append(el('span', 'briefing-stat-label', () => t('Changed files')), el('strong', 'briefing-stat-value', String(briefing.files.length)), filesSub);
+
+  const commandsCard = el('div', 'briefing-stat');
+  const commandsSub = el('div', `briefing-stat-sub${failedCommands > 0 ? ' is-bad' : ''}`);
+  ui(commandsSub, 'textContent', () => briefing.commands.length === 0
+    ? t('No commands run')
+    : failedCommands > 0
+      ? tn('{0} failed', '{0} failed', failedCommands)
+      : t('All passed'));
+  commandsCard.append(el('span', 'briefing-stat-label', () => t('Commands')), el('strong', 'briefing-stat-value', String(briefing.commands.length)), commandsSub);
+
+  stats.append(turnsCard, handoffsCard, filesCard, commandsCard);
+  nodes.push(stats);
+
+  const isEmpty = briefing.turnCount === 0 && briefing.toolCallCount === 0 &&
+    briefing.files.length === 0 && briefing.commands.length === 0 &&
+    briefing.handoffs.length === 0 && briefing.errors.length === 0;
+  if (isEmpty) {
+    nodes.push(el('p', 'briefing-empty', () => t('No recorded shift activity in this chat yet.')));
+    return nodes;
+  }
+
+  if (briefing.files.length > 0) {
+    const section = el('section', 'briefing-section');
+    const head = el('h4', 'briefing-section-head');
+    head.append(el('span', '', () => t('Changed files')), el('span', 'briefing-section-count', String(briefing.files.length)));
+    const list = el('div', 'briefing-list');
+    for (const file of briefing.files) {
+      const row = el('div', 'briefing-row');
+      const tone = file.state === 'created' ? 'is-created' : file.state === 'deleted' ? 'is-deleted' : 'is-edited';
+      const badge = el('span', `briefing-badge ${tone}`, () => file.state === 'created'
+        ? t('Created')
+        : file.state === 'deleted'
+          ? t('Deleted')
+          : t('Edited'));
+      const pathNode = el('span', 'briefing-row-main briefing-code', file.path);
+      pathNode.setAttribute('dir', 'auto');
+      pathNode.setAttribute('translate', 'no');
+      pathNode.title = file.path;
+      const metric = el('span', 'briefing-metric');
+      metric.append(el('span', 'metric-added', `+${file.added}`), el('span', 'metric-removed', `-${file.removed}`));
+      row.append(badge, pathNode, metric);
+      list.append(row);
+    }
+    section.append(head, list);
+    nodes.push(section);
+  }
+
+  if (briefing.commands.length > 0) {
+    const section = el('section', 'briefing-section');
+    const head = el('h4', 'briefing-section-head');
+    head.append(el('span', '', () => t('Commands')), el('span', 'briefing-section-count', String(briefing.commands.length)));
+    const list = el('div', 'briefing-list');
+    for (const cmd of briefing.commands) {
+      const row = el('div', 'briefing-row');
+      const failed = cmd.failed || cmd.timedOut;
+      const badge = el('span', `briefing-badge ${failed ? 'is-failed' : 'is-passed'}`, () => cmd.timedOut
+        ? t('Timed out')
+        : cmd.failed
+          ? (cmd.exitCode !== null ? t('Exit {0}', [cmd.exitCode]) : t('Failed'))
+          : t('Passed'));
+      const commandNode = el('span', 'briefing-row-main briefing-code', cmd.command);
+      commandNode.setAttribute('translate', 'no');
+      commandNode.title = cmd.command;
+      const durationText = cmd.durationMs >= 1000
+        ? elapsedDurationText(Math.max(1, Math.round(cmd.durationMs / 1000)), 2)
+        : `${Math.max(0, Math.round(cmd.durationMs))}ms`;
+      const metric = el('span', 'briefing-metric', durationText);
+      row.append(badge, commandNode, metric);
+      list.append(row);
+    }
+    section.append(head, list);
+    nodes.push(section);
+  }
+
+  if (briefing.handoffs.length > 0) {
+    const section = el('section', 'briefing-section');
+    const head = el('h4', 'briefing-section-head');
+    head.append(el('span', '', () => t('Handoffs')), el('span', 'briefing-section-count', String(briefing.handoffs.length)));
+    const list = el('div', 'briefing-list');
+    for (const entry of briefing.handoffs) {
+      const row = el('div', 'briefing-row');
+      const summary = el('span', 'briefing-row-main');
+      ui(summary, 'textContent', () => `${tn('from {0} event', 'from {0} events', entry.sourceEvents)} ${tn('(~{0} token)', '(~{0} tokens)', entry.sourceTokens, [compactNumber(entry.sourceTokens)])}${entry.notes.length ? ` · ${entry.notes.join(' · ')}` : ''}`);
+      const when = el('span', 'briefing-metric');
+      ui(when, 'textContent', () => ago(entry.createdAt));
+      row.append(summary, when);
+      list.append(row);
+    }
+    section.append(head, list);
+    nodes.push(section);
+  }
+
+  if (briefing.errors.length > 0) {
+    const section = el('section', 'briefing-section');
+    const head = el('h4', 'briefing-section-head');
+    head.append(el('span', '', () => t('Problems')), el('span', 'briefing-section-count', String(briefing.errors.length)));
+    const list = el('div', 'briefing-list');
+    for (const err of briefing.errors) {
+      const row = el('div', 'briefing-row is-error');
+      row.append(el('span', 'briefing-badge is-failed', () => t('Failed')), el('span', 'briefing-row-main', err));
+      list.append(row);
+    }
+    section.append(head, list);
+    nodes.push(section);
+  }
+
+  return nodes;
+}
+
+function paintBriefing(): void {
+  const box = document.getElementById('briefingBox');
+  if (!box) return;
+  const refreshBtn = document.getElementById('briefingRefresh') as HTMLButtonElement | null;
+  const copyBtn = document.getElementById('copyBriefing') as HTMLButtonElement | null;
+  if (refreshBtn) refreshBtn.disabled = briefingLoading || selectedId === null;
+  if (copyBtn) copyBtn.disabled = briefingLoading || (!currentBriefing && !currentBriefingMarkdown);
+  paintBriefingReviewAction();
+
+  if (briefingLoading && !currentBriefing) {
+    box.replaceChildren(el('p', 'briefing-empty', () => t('Loading…')));
+    return;
+  }
+  if (briefingError) {
+    box.replaceChildren(el('p', 'briefing-empty', () => t(briefingError!)));
+    return;
+  }
+  if (!currentBriefing) {
+    box.replaceChildren(el('p', 'briefing-empty', () => t('No recorded shift activity in this chat yet.')));
+    return;
+  }
+  box.replaceChildren(...buildBriefingDom(currentBriefing));
+}
+
+async function loadBriefing(force = false): Promise<void> {
+  const sessionId = selectedId;
+  if (!sessionId) {
+    currentBriefing = null;
+    currentBriefingMarkdown = '';
+    briefingFor = null;
+    briefingError = null;
+    briefingLoading = false;
+    paintBriefing();
+    return;
+  }
+  if (!force && briefingFor === sessionId && currentBriefing) {
+    paintBriefing();
+    return;
+  }
+  const generation = ++briefingLoadGeneration;
+  briefingLoading = true;
+  briefingError = null;
+  paintBriefing();
+  if (typeof nightShiftApi.getSessionBriefing !== 'function') {
+    if (generation !== briefingLoadGeneration || selectedId !== sessionId) return;
+    briefingLoading = false;
+    briefingError = t('Shift briefing is unavailable.');
+    paintBriefing();
+    return;
+  }
+  try {
+    const reply = await nightShiftApi.getSessionBriefing(sessionId);
+    if (generation !== briefingLoadGeneration || selectedId !== sessionId) return;
+    briefingLoading = false;
+    if (!reply.ok) {
+      briefingError = t(reply.error);
+      paintBriefing();
+      return;
+    }
+    const payload = reply.data;
+    if (payload && typeof payload === 'object' && 'briefing' in payload) {
+      currentBriefing = payload.briefing;
+      const title = sessions.find(row => row.id === sessionId)?.title;
+      currentBriefingMarkdown = payload.markdown || (payload.briefing ? fallbackBriefingMarkdown(payload.briefing, title) : '');
+    } else {
+      currentBriefing = payload ?? null;
+      const title = sessions.find(row => row.id === sessionId)?.title;
+      currentBriefingMarkdown = currentBriefing ? fallbackBriefingMarkdown(currentBriefing, title) : '';
+    }
+    briefingFor = sessionId;
+    paintBriefing();
+  } catch (error) {
+    if (generation !== briefingLoadGeneration || selectedId !== sessionId) return;
+    briefingLoading = false;
+    briefingError = error instanceof Error ? t(error.message) : t('Shift briefing is unavailable.');
+    paintBriefing();
+  }
+}
+
+function paintProjectMemoryMeta(): void {
+  const meta = document.getElementById('projectMemoryMeta');
+  const textarea = document.getElementById('projectMemoryTextarea') as HTMLTextAreaElement | null;
+  if (!meta || !textarea || !projectMemoryTarget) return;
+  const name = projectMemoryTarget.name;
+  const bytes = new TextEncoder().encode(textarea.value).length;
+  ui(meta, 'textContent', () => {
+    if (projectMemoryLoading) return t('{0} · Loading…', [name]);
+    if (projectMemoryUnreadable) return name;
+    if (!textarea.value.trim() && projectMemoryUpdatedAt === null) return t('{0} · Empty', [name]);
+    if (projectMemoryUpdatedAt !== null) {
+      return t('{0} · {1} / {2} bytes · Updated {3}', [name, compactNumber(bytes), compactNumber(MAX_PROJECT_MEMORY_UI_BYTES), ago(projectMemoryUpdatedAt)]);
+    }
+    return t('{0} · {1} / {2} bytes', [name, compactNumber(bytes), compactNumber(MAX_PROJECT_MEMORY_UI_BYTES)]);
+  });
+}
+
+async function openProjectMemoryDialog(project: LocalProject): Promise<void> {
+  const dialog = document.getElementById('projectMemoryDialog') as HTMLDialogElement | null;
+  const textarea = document.getElementById('projectMemoryTextarea') as HTMLTextAreaElement | null;
+  const errorNode = document.getElementById('projectMemoryError');
+  const clearBtn = document.getElementById('projectMemoryClear') as HTMLButtonElement | null;
+  const saveBtn = document.getElementById('projectMemorySave') as HTMLButtonElement | null;
+  if (!dialog || !textarea || !errorNode || !clearBtn || !saveBtn) return;
+
+  const seq = ++projectMemoryReadSeq;
+  projectMemoryTarget = project;
+  projectMemoryLoading = true;
+  projectMemorySaving = false;
+  projectMemoryUnreadable = false;
+  projectMemoryUpdatedAt = null;
+  textarea.value = '';
+  textarea.disabled = true;
+  clearBtn.disabled = true;
+  saveBtn.disabled = true;
+  errorNode.hidden = true;
+  errorNode.textContent = '';
+  paintProjectMemoryMeta();
+
+  if (typeof dialog.showModal === 'function') dialog.showModal();
+  else dialog.setAttribute('open', '');
+
+  if (typeof nightShiftApi.getProjectMemory !== 'function') {
+    if (seq !== projectMemoryReadSeq) return;
+    projectMemoryLoading = false;
+    projectMemoryUnreadable = true;
+    errorNode.textContent = t('Project memory is unavailable.');
+    errorNode.hidden = false;
+    paintProjectMemoryMeta();
+    return;
+  }
+
+  try {
+    const reply = await nightShiftApi.getProjectMemory(project.id);
+    if (seq !== projectMemoryReadSeq) return;
+    projectMemoryLoading = false;
+    if (!reply.ok) {
+      projectMemoryUnreadable = true;
+      errorNode.textContent = t(reply.error);
+      errorNode.hidden = false;
+      paintProjectMemoryMeta();
+      return;
+    }
+    projectMemoryUpdatedAt = reply.data.updatedAt;
+    textarea.value = reply.data.content;
+    textarea.disabled = false;
+    clearBtn.disabled = false;
+    saveBtn.disabled = false;
+    paintProjectMemoryMeta();
+    textarea.focus();
+  } catch (error) {
+    if (seq !== projectMemoryReadSeq) return;
+    projectMemoryLoading = false;
+    projectMemoryUnreadable = true;
+    errorNode.textContent = t(error instanceof Error ? error.message : 'Project memory is unavailable.');
+    errorNode.hidden = false;
+    paintProjectMemoryMeta();
+  }
+}
+
+function initProjectMemoryDialog(): void {
+  const dialog = document.getElementById('projectMemoryDialog') as HTMLDialogElement | null;
+  const form = document.getElementById('projectMemoryForm') as HTMLFormElement | null;
+  const textarea = document.getElementById('projectMemoryTextarea') as HTMLTextAreaElement | null;
+  const errorNode = document.getElementById('projectMemoryError');
+  const clearBtn = document.getElementById('projectMemoryClear') as HTMLButtonElement | null;
+  const cancelBtn = document.getElementById('projectMemoryCancel') as HTMLButtonElement | null;
+  const closeBtn = document.getElementById('projectMemoryClose') as HTMLButtonElement | null;
+  const saveBtn = document.getElementById('projectMemorySave') as HTMLButtonElement | null;
+  if (!dialog || !form || !textarea || !errorNode || !clearBtn || !cancelBtn || !closeBtn || !saveBtn) return;
+
+  const closeDialog = () => {
+    const ownerId = projectMemoryTarget?.id;
+    if (typeof dialog.close === 'function') dialog.close();
+    else dialog.removeAttribute('open');
+    if (ownerId) rowMenuButton(`project:${ownerId}`)?.focus();
+  };
+
+  textarea.addEventListener('input', () => {
+    if (!errorNode.hidden) errorNode.hidden = true;
+    paintProjectMemoryMeta();
+  });
+
+  clearBtn.addEventListener('click', () => {
+    if (projectMemoryLoading || projectMemorySaving || projectMemoryUnreadable) return;
+    textarea.value = '';
+    errorNode.hidden = true;
+    paintProjectMemoryMeta();
+    textarea.focus();
+  });
+
+  for (const btn of [cancelBtn, closeBtn]) {
+    btn.addEventListener('click', () => {
+      if (projectMemorySaving) return;
+      closeDialog();
+    });
+  }
+
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!projectMemoryTarget || projectMemoryLoading || projectMemorySaving || projectMemoryUnreadable) return;
+    const bytes = new TextEncoder().encode(textarea.value).length;
+    if (bytes > MAX_PROJECT_MEMORY_UI_BYTES) {
+      errorNode.textContent = t('Project memory must be 16 KB or smaller.');
+      errorNode.hidden = false;
+      return;
+    }
+    if (typeof nightShiftApi.saveProjectMemory !== 'function') {
+      errorNode.textContent = t('Project memory is unavailable.');
+      errorNode.hidden = false;
+      return;
+    }
+    projectMemorySaving = true;
+    textarea.disabled = true;
+    clearBtn.disabled = true;
+    saveBtn.disabled = true;
+    errorNode.hidden = true;
+    try {
+      const reply = await nightShiftApi.saveProjectMemory(projectMemoryTarget.id, textarea.value);
+      if (!reply.ok) {
+        errorNode.textContent = reply.error.startsWith('PROJECT_MEMORY_TOO_LARGE')
+          ? t('Project memory must be 16 KB or smaller.')
+          : t(reply.error);
+        errorNode.hidden = false;
+        return;
+      }
+      projectMemoryUpdatedAt = reply.data.updatedAt;
+      closeDialog();
+      toast(reply.data.byteLength > 0 ? t('Project memory saved') : t('Project memory cleared'));
+    } catch (error) {
+      errorNode.textContent = t(error instanceof Error ? error.message : 'Project memory is unavailable.');
+      errorNode.hidden = false;
+    } finally {
+      projectMemorySaving = false;
+      if (!projectMemoryUnreadable) {
+        textarea.disabled = false;
+        clearBtn.disabled = false;
+        saveBtn.disabled = false;
+      }
+    }
+  });
 }
 
 /** What the person's Continue now / Try now did, in their language: fixed texts per outcome. */
@@ -8239,6 +8746,7 @@ function paintTurnStatus(status: ReturnType<typeof stateLine>): void {
 function paintStateLine(): void {
   window.clearTimeout(durationTimer);
   durationTimer = undefined;
+  syncChatViewNav();
   const note = $('chatState');
   const { tone, working, ticking } = stateLine();
   ui(note, 'textContent', () => stateLine().text);
@@ -9100,6 +9608,7 @@ const CHAT_INPUTS = [
   'maWorkers', 'globalMaWorkers', 'chatsAtOnce',
   'allowUnattributedCalls',
   'strictChatAllowlist',
+  'projectLockSetting',
   'recoverAgentTabs',
   'waitForSubAgents',
   'autoWorktrees',
@@ -10181,6 +10690,8 @@ function showView(name: string): void {
     view.hidden = view.dataset.view !== name;
   }
   $('chatSettingsBtn').classList.toggle('is-on', name === 'settings');
+  syncChatViewNav();
+  if (name === 'briefing') void loadBriefing(briefingFor !== selectedId);
   // Another view starts at its top; the chat comes back where its reader left it, or at its end
   // when it was following.
   if (leavingTimeline) pane.scrollTop = 0;
@@ -10233,11 +10744,19 @@ function selectSession(id: string): void {
     handoff = null;
     handoffFor = null;
     handoffLoadGeneration++;
+    currentBriefing = null;
+    currentBriefingMarkdown = '';
+    briefingFor = null;
+    briefingError = null;
+    briefingLoading = false;
+    briefingLoadGeneration++;
   }
   paintSessions();
   if (ownerChanged) {
     paintDetail(false);
     paintHandoff();
+    paintBriefing();
+    if (activeChatView() === 'briefing') void loadBriefing(true);
     // With Background chats on, the chat's tab becomes the selected one in that window (#1249).
     requestSelectedTabFollow(id);
   }
@@ -10400,6 +10919,14 @@ export function initChat(next: Deps): void {
     paintGeminiComposerControls();
     void deps.save();
   });
+  document.getElementById('projectLockToggle')?.addEventListener('click', () => {
+    const checkbox = document.getElementById('projectLockSetting') as HTMLInputElement | null;
+    if (!checkbox) return;
+    checkbox.checked = !checkbox.checked;
+    paintComposerPills();
+    void deps.save();
+  });
+  initProjectMemoryDialog();
   $('queueAtFinish').addEventListener('click', () => {
     if ($('queueAtFinish').hidden) return;
     $<HTMLSelectElement>('sendMode').value = 'after-turn';
@@ -11113,6 +11640,18 @@ export function initChat(next: Deps): void {
     const copied = await run(api.writeClipboard(handoff.text));
     if (copied) toast(t('Handoff copied'));
   });
+  document.getElementById('briefingRefresh')?.addEventListener('click', () => {
+    void loadBriefing(true);
+  });
+  document.getElementById('briefingOpenReview')?.addEventListener('click', () => {
+    workspaceDocks?.activate('review', { focus: true });
+  });
+  document.getElementById('copyBriefing')?.addEventListener('click', async () => {
+    const text = currentBriefingMarkdown || (currentBriefing ? fallbackBriefingMarkdown(currentBriefing, sessions.find(row => row.id === selectedId)?.title) : '');
+    if (!text) return;
+    const copied = await run(api.writeClipboard(text));
+    if (copied) toast(t('Briefing copied'));
+  });
 
   $('swarmReset').addEventListener('click', async () => {
     // Permanent, like removing recorded images: ask first. A misclick used to end running
@@ -11191,7 +11730,10 @@ export function initChat(next: Deps): void {
   for (const id of CHAT_INPUTS) {
     $(id).addEventListener('change', () => {
       if (id === 'ghostBrowserSetting') deps.setGhostBrowserMode?.($<HTMLInputElement>(id).checked);
-      else void deps.save();
+      else {
+        if (id === 'projectLockSetting') paintComposerPills();
+        void deps.save();
+      }
     });
   }
 

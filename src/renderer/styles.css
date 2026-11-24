@@ -485,7 +485,7 @@ html:lang(ja) body { font-family: var(--ui-font, -apple-system, BlinkMacSystemFo
 
 /* Keep authored content, chat history and settings selectable; chrome is not text content. */
 :is(input, textarea, [contenteditable='true'], .msg, #timeline,
-  #inputQueue, #handoffBox, .session-controls-menu),
+  #inputQueue, #handoffBox, #briefingBox, .session-controls-menu),
 .app[data-screen='settings'] main {
   user-select: text;
 }
@@ -4366,12 +4366,14 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
 /* The continuation timing names a choice too long for the side-by-side row; it sits under its label. */
 #loopDeliveryRow { flex-direction: column; align-items: stretch; gap: 6px; }
 #loopDeliveryRow select { width: 100%; }
-.composer :is(#attachmentMenu > summary, #composerSettings > summary, #createPlan, #dualBrainToggle, #contextMeterButton, #modelMenu > summary, #geminiModelMenu > summary) { box-sizing: border-box; height: 36px; min-height: 36px; border-radius: 8px; padding: 0 8px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
-.dual-brain-toggle { display: inline-flex; flex: none; align-items: center; justify-content: center; box-sizing: border-box; height: 36px; min-height: 36px; padding: 0 8px; gap: 6px; border: 1px solid transparent; border-radius: 8px; color: var(--soft); background: transparent; font: inherit; font-size: calc(12px * var(--text-scale, 1)); white-space: nowrap; cursor: pointer; transition: background 0.14s, color 0.14s, border-color 0.14s; }
-.dual-brain-toggle > .ico { --ico: 16px; --glyph: 16px; }
-.dual-brain-toggle:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+.composer :is(#attachmentMenu > summary, #composerSettings > summary, #createPlan, #dualBrainToggle, #projectLockToggle, #contextMeterButton, #modelMenu > summary, #geminiModelMenu > summary) { box-sizing: border-box; height: 36px; min-height: 36px; border-radius: 8px; padding: 0 8px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.dual-brain-toggle, .project-lock-toggle { display: inline-flex; flex: none; align-items: center; justify-content: center; box-sizing: border-box; height: 36px; min-height: 36px; padding: 0 8px; gap: 6px; border: 1px solid transparent; border-radius: 8px; color: var(--soft); background: transparent; font: inherit; font-size: calc(12px * var(--text-scale, 1)); white-space: nowrap; cursor: pointer; transition: background 0.14s, color 0.14s, border-color 0.14s; }
+.dual-brain-toggle > .ico, .project-lock-toggle > .ico { --ico: 16px; --glyph: 16px; }
+.dual-brain-toggle:hover:not(:disabled), .project-lock-toggle:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
 .dual-brain-toggle[aria-pressed='true'] { border-color: var(--accent-edge); color: var(--accent); background: var(--accent-wash); font-weight: 600; }
 .dual-brain-toggle[aria-pressed='true']:hover:not(:disabled) { color: var(--accent); background: color-mix(in srgb, var(--accent-wash) 80%, var(--accent)); }
+.project-lock-toggle[aria-pressed='true'] { border-color: var(--green-line); color: var(--green); background: var(--green-wash); font-weight: 600; }
+.project-lock-toggle[aria-pressed='true']:hover:not(:disabled) { color: var(--green); background: color-mix(in srgb, var(--green-wash) 80%, var(--green)); }
 .gemini-chat-mode-switch { display: inline-flex; flex: none; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--edge); border-radius: 8px; background: var(--card); min-width: 0; }
 .gemini-chat-mode-switch[hidden] { display: none; }
 .gemini-chat-mode-switch > button { border: 0; border-radius: 6px; padding: 4px 8px; font: inherit; font-size: calc(11px * var(--text-scale, 1)); color: var(--soft); background: transparent; cursor: pointer; white-space: nowrap; }
@@ -4409,8 +4411,8 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
   .composer:has(#geminiChatModeSwitch:not([hidden])) #createPlan { width: 32px; padding: 0; }
   .composer:has(#geminiChatModeSwitch:not([hidden])) :is(#composerModeLabel, #composerSettings > summary .picker-chevron, #createPlan > span) { display: none; }
   .gemini-chat-mode-switch > button { padding: 4px 6px; }
-  .composer #dualBrainToggle { width: 32px; padding: 0; }
-  .composer #dualBrainLabel { display: none; }
+  .composer #dualBrainToggle, .composer #projectLockToggle { width: 32px; padding: 0; }
+  .composer #dualBrainLabel, .composer #projectLockLabel { display: none; }
   .composer-account-choice { max-width: 96px; }
   .composer #modelMenu { max-width: 112px; }
   .composer #geminiModelMenu { max-width: 112px; }
@@ -4428,8 +4430,8 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
   #contextMeterCompact { display: none; }
   .composer #contextMeterButton { width: 28px; padding: 0; }
   .gemini-chat-mode-switch > button { padding: 3px 5px; font-size: calc(10.5px * var(--text-scale, 1)); }
-  .composer #dualBrainToggle { width: 32px; padding: 0; }
-  .composer #dualBrainLabel { display: none; }
+  .composer #dualBrainToggle, .composer #projectLockToggle { width: 32px; padding: 0; }
+  .composer #dualBrainLabel, .composer #projectLockLabel { display: none; }
   .composer-account-choice { max-width: 76px; }
   .composer #modelMenu { width: 84px; max-width: 84px; }
   .composer #geminiModelMenu { width: 84px; max-width: 84px; }
@@ -5761,3 +5763,54 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 .turn-change > .unified-diff > .meta { margin: 0; padding: 8px 10px; }
 .turn-changes-review { justify-self: start; }
 @media (prefers-reduced-motion: reduce) { .turn-changes-chevron { transition: none; } }
+
+/* Session view switcher (Timeline / Briefing / Handoff) stays visible in the subhead whenever a session or handoff is open. */
+.app:not([data-screen='settings']) .card.is-session > .subhead:has(> #chatView:not([hidden])) { display: flex; flex-wrap: wrap; visibility: visible; }
+.card.is-session > .subhead:has(> #chatView:not([hidden])) > #chatState.is-mirrored,
+.card.is-session > .subhead:has(> #chatView:not([hidden])) > #chatState:empty { display: none; }
+
+/* Morning Shift Briefing: local zero-token session report with KPI cards, changed files and command outcomes. */
+.briefing-pane { gap: 16px; }
+.briefing-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; }
+.briefing-head h3 { margin: 0; font-size: calc(16px * var(--text-scale, 1)); font-weight: 600; color: var(--ink); }
+.briefing-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.briefing-actions .btn { min-height: 30px; padding: 5px 10px; font-size: calc(12px * var(--text-scale, 1)); }
+#briefingBox { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; }
+.briefing-meta { margin: 0; color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); line-height: 1.5; font-variant-numeric: tabular-nums; }
+.briefing-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+@container chat-session (max-width: 620px) { .briefing-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.briefing-stat { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--card); }
+.briefing-stat-label { color: var(--soft); font-size: calc(11.5px * var(--text-scale, 1)); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.briefing-stat-value { color: var(--ink); font-size: calc(20px * var(--text-scale, 1)); font-weight: 650; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.briefing-stat-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--faint); font-size: calc(11.5px * var(--text-scale, 1)); font-variant-numeric: tabular-nums; min-height: 1.3em; }
+.briefing-stat-sub.is-bad { color: var(--red); }
+.briefing-stat-sub .metric-added { color: var(--green); font-family: var(--mono); }
+.briefing-stat-sub .metric-removed { color: var(--red); font-family: var(--mono); }
+.briefing-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
+.briefing-section-head { display: flex; align-items: center; gap: 8px; margin: 0; font-size: calc(12.5px * var(--text-scale, 1)); font-weight: 600; color: var(--soft); }
+.briefing-section-count { padding: 1px 7px; border-radius: var(--pill); background: var(--sunk); border: 1px solid var(--line); color: var(--faint); font-size: calc(11px * var(--text-scale, 1)); font-variant-numeric: tabular-nums; }
+.briefing-list { display: grid; grid-template-columns: minmax(0, 1fr); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--card); overflow: hidden; }
+.briefing-row { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 8px 12px; font-size: calc(12.5px * var(--text-scale, 1)); line-height: 1.45; }
+.briefing-row + .briefing-row { border-top: 1px solid var(--line); }
+.briefing-row-main { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.briefing-row.is-error .briefing-row-main { white-space: normal; overflow-wrap: anywhere; }
+.briefing-code { font-family: var(--mono); font-size: calc(11.5px * var(--text-scale, 1)); }
+.briefing-metric { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 6px; color: var(--faint); font-family: var(--mono); font-size: calc(11.5px * var(--text-scale, 1)); font-variant-numeric: tabular-nums; }
+.briefing-metric .metric-added { color: var(--green); }
+.briefing-metric .metric-removed { color: var(--red); }
+.briefing-badge { flex: none; display: inline-flex; align-items: center; padding: 2px 7px; border-radius: var(--pill); border: 1px solid var(--line); background: var(--sunk); color: var(--soft); font-size: calc(11px * var(--text-scale, 1)); font-weight: 600; line-height: 1.3; white-space: nowrap; }
+.briefing-badge.is-passed, .briefing-badge.is-created { border-color: var(--green-line); background: var(--green-wash); color: var(--green); }
+.briefing-badge.is-edited { border-color: var(--accent-edge); background: var(--accent-wash); color: var(--accent); }
+.briefing-badge.is-failed, .briefing-badge.is-deleted { border-color: var(--red-line); background: var(--red-wash); color: var(--red); }
+.briefing-empty { padding: 28px 16px; margin: 0; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--card); color: var(--soft); text-align: center; font-size: calc(13px * var(--text-scale, 1)); }
+
+/* Project memory vault dialog (/memory/MEMORY.md). */
+.project-memory-dialog { width: min(660px, calc(100vw - 40px)); }
+.project-memory-meta-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin: 0 0 10px; font-size: calc(12px * var(--text-scale, 1)); color: var(--soft); }
+.project-memory-meta-row code { padding: 2px 7px; border: 1px solid var(--line); border-radius: var(--r-xs); background: var(--sunk); color: var(--ink); font-family: var(--mono); font-size: calc(11.5px * var(--text-scale, 1)); }
+.project-memory-meta { font-variant-numeric: tabular-nums; color: var(--faint); }
+#projectMemoryTextarea { width: 100%; min-width: 0; min-height: 240px; max-height: 55dvh; padding: 12px 14px; border: 1px solid var(--edge); border-radius: var(--r-sm); background: var(--sunk); color: var(--ink); font: calc(12.5px * var(--text-scale, 1))/1.55 var(--mono); resize: vertical; }
+#projectMemoryTextarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#projectMemoryTextarea:disabled { opacity: .6; }
+.project-memory-dialog .plugin-error { margin: 12px 0 0; }
+.project-memory-clear { margin-right: auto; }

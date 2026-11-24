@@ -114,7 +114,8 @@ import type { WorkerWorktreeCleanupOffer } from '../shared/session.js';
 import { unifiedExecManager } from './codex/manager.js';
 import { inFlightToolCalls } from './mcp/call-context.js';
 import { RESERVED_ROOT_NAMES, uniqueRootName, validateNewRoot, SandboxError, resolvePath } from './sandbox.js';
-import { addProject, addRemoteProject, createChatgptProjectFor, linkChatgptProject, unlinkChatgptProject, expireArmedProjectCreates, getSessionProject, listProjects, localProjectPath, moveChatWithGroup, onProjectLinkChange, projectWorkspace, relatedFolderViews, removeProject, retryProjectCreate, setProjectColor, setProjectSecretsShieldOff, setRelatedFolders } from './projects.js';
+import { addProject, addRemoteProject, createChatgptProjectFor, linkChatgptProject, unlinkChatgptProject, expireArmedProjectCreates, getProject, getSessionProject, listProjects, localProjectPath, moveChatWithGroup, onProjectLinkChange, projectWorkspace, relatedFolderViews, removeProject, retryProjectCreate, setProjectColor, setProjectSecretsShieldOff, setRelatedFolders } from './projects.js';
+import { readProjectMemory, writeProjectMemory } from './project-memory.js';
 import { createProjectEntry, listProjectDirectory, previewProjectFile, projectFileTarget, renameProjectEntry, revalidateProjectFileTarget, saveProjectTextFile, serverFileSnapshot } from './project-files.js';
 import { ProjectFileWatchSet } from './project-file-watcher.js';
 import { ProjectGitWatchSet, readProjectGitDiff, readProjectGitSnapshot } from './project-git.js';
@@ -170,6 +171,7 @@ import {
   withSessionMutationFence
 } from './session/store.js';
 import { readChatEdits, reviewChatEditPath } from './session/chat-edits.js';
+import { buildSessionShiftBriefing, formatShiftBriefingMarkdown } from './session/shift-briefing.js';
 import { netTurnChanges, netTurnFileDiff, turnFileEdits, type EditAt } from './session/turn-changes.js';
 import { forgetSession, notifyChanged, onSessionChange } from './session/recorder.js';
 import { findInSession, locateMessage, locateSearchMatch, searchSessions } from './session/search.js';
@@ -338,6 +340,7 @@ const settingsPatch = z.object({
     dualBrainVerify: z.boolean().optional(),
     geminiQuotaAutopilot: z.boolean().optional(),
     ghostBrowserMode: z.boolean().optional(),
+    projectLock: z.boolean().optional(),
     theme: z.enum(['light', 'dark', 'system'])
   }),
   sessions: z.object({
@@ -520,6 +523,8 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
         : pick(current.ui.dualBrainVerify === true, base.ui.dualBrainVerify === true, wanted.ui.dualBrainVerify),
       geminiQuotaAutopilot: wanted.ui.geminiQuotaAutopilot === undefined ? current.ui.geminiQuotaAutopilot
         : pick(current.ui.geminiQuotaAutopilot !== false, base.ui.geminiQuotaAutopilot !== false, wanted.ui.geminiQuotaAutopilot),
+      projectLock: (base.ui.projectLock === true) === (wanted.ui.projectLock === true)
+        ? current.ui.projectLock : (wanted.ui.projectLock === true),
       // Owned by `browser:ghostMode`, which also restores hidden windows; a settings save carries it through.
       ghostBrowserMode: current.ui.ghostBrowserMode,
       geminiSuccessorMap: wanted.ui.geminiSuccessorMap === undefined ? current.ui.geminiSuccessorMap
@@ -2693,6 +2698,29 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     if (handoffId) return readHandoff(id, handoffId);
     const summary = await getSession(id);
     return summary?.lastHandoffId ? readHandoff(id, summary.lastHandoffId) : null;
+  });
+
+  handle('project:memoryGet', async (payload) => {
+    const { projectId } = z.object({ projectId: z.string().uuid() }).strict().parse(payload);
+    const project = await getProject(projectId);
+    if (!project) throw new Error('Project not found');
+    return readProjectMemory(projectId);
+  });
+
+  handle('project:memorySave', async (payload) => {
+    const { projectId, content } = z
+      .object({ projectId: z.string().uuid(), content: z.string().max(32_768) })
+      .strict()
+      .parse(payload);
+    const project = await getProject(projectId);
+    if (!project) throw new Error('Project not found');
+    return writeProjectMemory(projectId, content);
+  });
+
+  handle('session:shiftBriefing', async (payload) => {
+    const { id } = sessionIdArg.strict().parse(payload);
+    const [session, briefing] = await Promise.all([getSession(id), buildSessionShiftBriefing(id)]);
+    return { briefing, markdown: briefing ? formatShiftBriefingMarkdown(briefing, session?.title) : '' };
   });
 
   // ---------------------------------------------------------------- bridge

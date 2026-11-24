@@ -1104,6 +1104,7 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
       ...(includeGeminiChatMode ? { geminiChatMode: nextGeminiChatMode } : {}),
       dualBrainVerify: $<HTMLInputElement>('dualBrainVerify').checked,
       geminiQuotaAutopilot: $<HTMLInputElement>('geminiQuotaAutopilot').checked,
+      projectLock: $<HTMLInputElement>('projectLockSetting').checked,
       defaultChatModel: $<HTMLSelectElement>('defaultChatModel').value || undefined,
       newChatProvider: $<HTMLSelectElement>('newChatProvider').value as Config['ui']['newChatProvider'],
       defaultChatReasoning: ($<HTMLSelectElement>('defaultChatReasoning').value || undefined) as Config['ui']['defaultChatReasoning'],
@@ -1253,6 +1254,10 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']):
     }
     if (state && (!requestedSettings || requestedSettings.ui.dualBrainVerify === patch.ui.dualBrainVerify)) {
       $<HTMLInputElement>('dualBrainVerify').checked = state.config.ui.dualBrainVerify === true;
+      chatApply(state, state.config);
+    }
+    if (state && (!requestedSettings || requestedSettings.ui.projectLock === patch.ui.projectLock)) {
+      $<HTMLInputElement>('projectLockSetting').checked = state.config.ui.projectLock === true;
       chatApply(state, state.config);
     }
     return false;
@@ -2223,6 +2228,11 @@ function apply(next: AppState): void {
     $<HTMLInputElement>('dualBrainVerify'),
     config.ui.dualBrainVerify === true,
     previousState ? previousState.config.ui.dualBrainVerify === true : undefined
+  );
+  applyChecked(
+    $<HTMLInputElement>('projectLockSetting'),
+    config.ui.projectLock === true,
+    previousState ? previousState.config.ui.projectLock === true : undefined
   );
   paintGhostBrowser(next, previousState);
   // Only macOS screenshots can show the whole screen; on Windows every capture is one window

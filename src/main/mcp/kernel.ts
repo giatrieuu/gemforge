@@ -49,6 +49,8 @@ import { getSessionProject, sessionSecretsShieldOff } from '../projects.js';
 import { shieldToolResult } from '../secrets-shield.js';
 import { firstTaskRoot, resolveLinkedSkillAlias } from '../skill-access.js';
 import { isUserSkillVirtualPath, resolveUserSkillPath } from '../user-skills.js';
+import { isProjectMemoryNamespace, PROJECT_MEMORY_ROOT_NAME, resolveProjectMemoryForSession } from '../project-memory.js';
+import { isPathInsideDir, projectLockEnabled, resolveProjectLockScope, type ProjectLockScope } from '../project-lock.js';
 import { ExecError } from '../exec.js';
 import { ComputerError } from '../computer/index.js';
 import { getConfig } from '../config.js';
@@ -1424,6 +1426,14 @@ export async function resolveIn(
     if (options.access !== 'read') throw new SandboxError(`${requested} is a read-only Skill folder. Copy the Skill into an approved folder to change it.`);
     return (await resolveUserSkillPath(requested))!;
   }
+  // `/memory/MEMORY.md` is the calling chat's own project memory, outside every approved folder.
+  // Read tools and apply_patch both reach it; it is never learned as a workspace, and resolveCwd
+  // refuses it as a command folder. An approved folder the user named `memory` keeps its name.
+  if (isProjectMemoryNamespace(requested) && !roots.some(root => root.name.toLowerCase() === PROJECT_MEMORY_ROOT_NAME)) {
+    return resolveProjectMemoryForSession(requested, currentCall()?.caller.sessionId ?? null, {
+      allowMissing: options.access !== 'read' && options.allowMissing === true
+    });
+  }
   // An explicit adapter-supplied base beats the workspace; otherwise the workspace is the base.
   // Either way the joining happens inside `resolvePath`, ahead of validation,
   // so a `..` in the caller's text still meets `checkSegment` instead of being normalised
@@ -1431,18 +1441,46 @@ export async function resolveIn(
   // workspace: `posix.normalize('/root/a/../../elsewhere')` is a perfectly clean-looking
   // `/elsewhere`, and nothing downstream can tell it apart from a path that was always that.
   const workspace = await validatedWorkspace();
+  // Project Lock narrows the approved folders to this chat's project: writes inside it (or the
+  // worker's own checkout), reads there and in its related folders. Decided before resolving so a
+  // chat without a project hears why, whatever path it named.
+  const lock = projectLockEnabled() ? await projectLockFor(workspace) : null;
   const base = options.base !== undefined ? options.base : (workspace?.virtual ?? null);
   const resolveOptions = {
     ...(options.allowMissing === undefined ? {} : { allowMissing: options.allowMissing }),
     ...(options.remote === undefined ? {} : { remote: options.remote }),
     base
   };
-  const resolved = await resolveLinkedSkillAlias(roots, requested, resolveOptions) ??
-    await resolvePath(roots, requested, resolveOptions);
+  const alias = await resolveLinkedSkillAlias(roots, requested, resolveOptions);
+  const resolved = alias ?? await resolvePath(roots, requested, resolveOptions);
+  // A linked Skill alias is a read-only Skill folder, readable under the lock like /user-skills.
+  if (lock && !(alias && options.access === 'read')) {
+    const reading = options.access === 'read';
+    const allowed = reading ? lock.readRootsReal : [lock.writeRootReal];
+    if (!allowed.some(root => isPathInsideDir(resolved.real, root))) {
+      throw new SandboxError(
+        `PROJECT_LOCK_ACTIVE: ${resolved.virtual} is outside this chat's project ${lock.writeRootVirtual}${reading ? ' and its related folders' : ''}. ` +
+          `Project Lock is on, so ${reading ? 'reading' : 'changing'} it is refused.${reading ? '' : ' Related folders are read-only while the lock is on.'}`
+      );
+    }
+  }
   // Absolute only: a workspace learned from a relative path would let one loose resolution
   // decide where the next loose resolution points. See workspace.ts.
   if (isAbsoluteVirtualPath(requested) || isNativeWindowsPath(requested)) await learnWorkspace(resolved);
   return resolved;
+}
+
+/** This call's Project Lock scope. A managed worker is fenced to its own verified checkout. */
+async function projectLockFor(workspace: { virtual: string; real: string } | null): Promise<ProjectLockScope> {
+  const call = currentCall();
+  const worker = call && managedWorkerIsolationRequired(call.caller) ? workspace : null;
+  return resolveProjectLockScope(call?.caller.sessionId ?? null, worker);
+}
+
+/** The Project Lock scope for a tool that searches every readable folder; null while the lock is off. */
+export async function currentProjectLockScope(): Promise<ProjectLockScope | null> {
+  if (!projectLockEnabled()) return null;
+  return projectLockFor(await validatedWorkspace());
 }
 
 export interface ResolvedCwd {
@@ -1482,8 +1520,16 @@ export async function resolveCwd(ctx: ToolContext, virtualPath: string | undefin
         : 'WORKSPACE_REQUIRED: this multi-agent chat has no proven workspace. Supply an explicit approved workdir before running a command.'
     );
   }
+  if (provided && isProjectMemoryNamespace(virtualPath)) {
+    throw new SandboxError('/memory holds the project memory file and is not a folder commands can run in. Use the project folder as workdir.');
+  }
+  // Under Project Lock the project (or the worker's checkout) is the only fallback, never the
+  // first approved folder; resolveIn below refuses an explicit workdir outside it.
+  const lock = projectLockEnabled() ? await projectLockFor(workspace) : null;
   const fallback = firstTaskRoot(ctx.roots);
-  const target = provided ? virtualPath : (workspace?.virtual ?? (fallback ? `/${fallback.name}` : ''));
+  const target = provided
+    ? virtualPath
+    : (workspace?.virtual ?? lock?.writeRootVirtual ?? (fallback ? `/${fallback.name}` : ''));
   if (!target) throw new SandboxError('No folder is approved, so there is nowhere to run');
   const resolved = await resolveIn(ctx.roots, target, { remote: true });
   const { remote } = resolved.root;
@@ -1647,6 +1693,10 @@ export function createRegistrar(server: McpServer | null, ctx: ToolContext, surf
               ? `TOOL_DISABLED: ${name} is disabled because Read-only mode is on. Ask the user to turn Read-only off in the app, then retry.`
               : `TOOL_DISABLED: ${name} requires the "${CAPABILITY_LABELS[cap]}" permission. Ask the user to enable "${CAPABILITY_LABELS[cap]}" in the app, then retry.`
           );
+        }
+        // Project Lock pauses what reaches outside the project entirely: the mouse, keyboard and clipboard.
+        if ((cap === 'control' || cap === 'clipboardWrite') && projectLockEnabled()) {
+          return fail('PROJECT_LOCK_ACTIVE: Project Lock is on, so mouse, keyboard and clipboard control are paused for unattended safety. File and terminal tools inside this project remain available.');
         }
         return fn();
       });

@@ -335,7 +335,7 @@ describe('the session card header', () => {
     const views = [...document.getElementById('chatView')!.querySelectorAll('[data-view]')].map(
       (button) => (button as HTMLElement).dataset.view
     );
-    expect(views).toEqual(['timeline', 'compact']);
+    expect(views).toEqual(['timeline', 'briefing', 'compact']);
     // The view itself still exists — only its entry point moved.
     expect(document.querySelector('#chatBody > .view[data-view="settings"]')).not.toBeNull();
   });

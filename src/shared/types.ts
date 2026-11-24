@@ -155,6 +155,55 @@ export interface GhostBrowserStatus {
   windows: Array<{ browserId: string; windowId: number; role: GhostWindowRole; ghosted: boolean }>;
 }
 
+export interface ProjectMemoryView {
+  projectId: string;
+  content: string;
+  updatedAt: number | null;
+  byteLength: number;
+}
+
+export interface SessionBriefingFile {
+  path: string;
+  state: 'created' | 'edited' | 'deleted';
+  added: number;
+  removed: number;
+  edits: number;
+}
+
+export interface SessionBriefingCommand {
+  command: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  durationMs: number;
+  failed: boolean;
+}
+
+export interface SessionBriefingHandoff {
+  createdAt: number;
+  sourceEvents: number;
+  sourceTokens: number;
+  notes: string[];
+}
+
+export interface SessionShiftBriefing {
+  sessionId: string;
+  startedAt: number;
+  updatedAt: number;
+  activeDurationMs: number;
+  turnCount: number;
+  completedTurns: number;
+  failedTurns: number;
+  toolCallCount: number;
+  failedToolCalls: number;
+  workerCount: number;
+  handoffCount: number;
+  handoffs: SessionBriefingHandoff[];
+  files: SessionBriefingFile[];
+  commands: SessionBriefingCommand[];
+  errors: string[];
+  memoriesUpdated: number;
+}
+
 export interface UiPrefs {
   /** Recover an unfinished silent executor turn only while Goal and Loop are both off. */
   autoContinue?: boolean;
@@ -179,6 +228,8 @@ export interface UiPrefs {
   dualBrainVerify?: boolean;
   /** Automatically switch to a paired backup Gemini account and resume from local history on quota limit. */
   geminiQuotaAutopilot?: boolean;
+  /** Unattended safe mode: confine files and terminal commands to the chat's project and pause desktop control. */
+  projectLock?: boolean;
   /** Maintenance may reuse existing tabs but cannot open helpers or missing chats. */
   browserOnly?: boolean;
   backgroundChats?: boolean;

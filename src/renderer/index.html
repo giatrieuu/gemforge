@@ -1082,6 +1082,7 @@
             <div class="subhead">
               <span class="seg" id="chatView" hidden>
                 <button class="is-sel" data-view="timeline" type="button">Timeline</button>
+                <button data-view="briefing" id="chatBriefingTab" type="button" hidden>Briefing</button>
                 <button data-view="compact" type="button">Handoff</button>
               </span>
               <span class="subhead-note" id="chatState"></span>
@@ -1118,6 +1119,20 @@
                     </button>
                   </h3>
                   <div id="handoffBox"></div>
+                </div>
+              </div>
+
+              <div class="view" id="briefingView" data-view="briefing" hidden>
+                <div class="pane briefing-pane">
+                  <div class="briefing-head">
+                    <h3 id="briefingHeading">Shift briefing</h3>
+                    <div class="briefing-actions">
+                      <button class="btn" id="briefingRefresh" type="button"><i class="ico ph ph-arrow-clockwise" aria-hidden="true"></i><span id="briefingRefreshLabel">Refresh</span></button>
+                      <button class="btn" id="briefingOpenReview" type="button" hidden><i class="ico ph ph-git-diff" aria-hidden="true"></i><span id="briefingOpenReviewLabel">Open Review</span></button>
+                      <button class="btn" id="copyBriefing" type="button"><i class="ico ph ph-copy" aria-hidden="true"></i><span id="copyBriefingLabel">Copy report</span></button>
+                    </div>
+                  </div>
+                  <div id="briefingBox"></div>
                 </div>
               </div>
 
@@ -1464,6 +1479,7 @@
                     </span>
                     <input id="strictChatAllowlist" type="checkbox" />
                   </label>
+                  <label class="setting"><span class="setting-text"><b>Project Lock (unattended safe mode)</b><em>Confine file edits and terminal commands strictly to each chat's project folder, block destructive or outside-project paths, and pause native mouse and keyboard control.</em></span><input id="projectLockSetting" type="checkbox" /></label>
                 </div>
                 <header data-agents-page="tools" class="settings-section-head automation-section-head"><div><h2 class="settings-section-title">Skills</h2><p>Choose whether imported Skills can be matched to ordinary messages.</p></div></header>
                 <div data-agents-page="tools" class="settings-surface pane">
@@ -1616,6 +1632,7 @@
                   <select hidden id="geminiChatMode" aria-label="Gemini mode"><option value="chat">Chat</option><option value="task">Task</option></select>
                   <button id="dualBrainToggle" class="dual-brain-toggle" type="button" aria-pressed="false" title="Dual-Brain Verify: ChatGPT reviews Gemini Prime's changes before finishing" hidden><i class="ico ph ph-sword" aria-hidden="true"></i><span id="dualBrainLabel">Dual-Brain</span></button>
                   <input type="checkbox" id="dualBrainVerify" hidden />
+                  <button id="projectLockToggle" class="project-lock-toggle" type="button" aria-pressed="false" title="Project Lock: confine files and terminal commands to this project and pause mouse/keyboard control" hidden><i class="ico ph ph-lock-key" aria-hidden="true"></i><span id="projectLockLabel">Project Lock</span></button>
                   <label id="geminiComposerAccountWrap" class="composer-account-choice" for="geminiComposerAccount" hidden>
                     <span class="sr-only">Gemini account and profile</span>
                     <select id="geminiComposerAccount" class="language-select" aria-label="Choose active Gemini account"><option value="">Gemini account</option></select>
@@ -1777,6 +1794,16 @@
         <label class="plugin-field" for="sshProjectFolder"><span>Folder on the server</span><input id="sshProjectFolder" required autocomplete="off" spellcheck="false" placeholder="/srv/app or ~/app" /></label>
         <p id="sshProjectError" class="plugin-error" role="alert" hidden></p>
         <div class="pet-delete-actions"><button class="btn" id="sshProjectCancel" type="button">Cancel</button><button class="btn btn-solid" id="sshProjectSubmit" type="submit">Test and add</button></div>
+      </form>
+    </dialog>
+    <dialog class="plugin-dialog project-memory-dialog" id="projectMemoryDialog" aria-labelledby="projectMemoryTitle">
+      <div class="plugin-dialog-head"><h2 id="projectMemoryTitle">Project memory</h2><button class="btn" id="projectMemoryClose" type="button">Close</button></div>
+      <form id="projectMemoryForm" class="plugin-dialog-body">
+        <p>Notes saved at /memory/MEMORY.md persist conventions, commands and architecture rules across chats in this project.</p>
+        <div class="project-memory-meta-row"><code translate="no">/memory/MEMORY.md</code><span id="projectMemoryMeta" class="project-memory-meta" role="status"></span></div>
+        <label class="plugin-field" for="projectMemoryTextarea"><span class="sr-only">Project memory Markdown</span><textarea id="projectMemoryTextarea" rows="12" maxlength="16000" spellcheck="false" placeholder="Conventions, build commands and architecture notes for this project…"></textarea></label>
+        <p id="projectMemoryError" class="plugin-error" role="alert" hidden></p>
+        <div class="pet-delete-actions"><button class="btn btn-quiet project-memory-clear" id="projectMemoryClear" type="button">Clear</button><button class="btn" id="projectMemoryCancel" type="button">Cancel</button><button class="btn btn-solid" id="projectMemorySave" type="submit">Save</button></div>
       </form>
     </dialog>
     <!-- #1826 (Haz's review): one schedule per chat, set from its ⋯ menu. Missed runs are skipped unless caught up. -->

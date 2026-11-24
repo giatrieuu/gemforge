@@ -32,7 +32,7 @@ import type { PluginSnapshot, PluginInstallRequest, PluginConfigPatch } from '..
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { TurnFileChange } from '../main/session/turn-changes.js';
-import type { AppState, Capabilities, CommitFlow, CompanionDiagnostics, Config, Diagnosis, GhostBrowserStatus, LogEntry, SettingsBackupChoice } from '../shared/types.js';
+import type { AppState, Capabilities, CommitFlow, CompanionDiagnostics, Config, Diagnosis, GhostBrowserStatus, LogEntry, ProjectMemoryView, SessionShiftBriefing, SettingsBackupChoice } from '../shared/types.js';
 import type { SoundCue } from '../shared/sound-cues.js';
 import type { CommitState } from '../shared/project-git.js';
 import type { ScheduledRun } from '../main/scheduled-runs.js';
@@ -513,6 +513,9 @@ const api = {
   /** The chat's own name in the app; null clears it and ChatGPT's title shows again. */
   renameSession: (id: string, title: string | null) => call<boolean>('sessions:rename', { id, title }),
   getHandoff: (id: string, handoffId?: string) => call<Handoff | null>('handoff:get', { id, handoffId }),
+  getProjectMemory: (projectId: string) => call<ProjectMemoryView>('project:memoryGet', { projectId }),
+  saveProjectMemory: (projectId: string, content: string) => call<ProjectMemoryView>('project:memorySave', { projectId, content }),
+  getSessionBriefing: (id: string) => call<{ briefing: SessionShiftBriefing | null; markdown: string }>('session:shiftBriefing', { id }),
 
   unpairExtension: () => call<AppState>('bridge:unpair'),
   downloadExtension: () => call<boolean>('bridge:downloadExtension'),

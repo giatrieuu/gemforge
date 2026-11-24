@@ -43,6 +43,8 @@ import { currentWorkspace, primeWorkspace } from '../workspace.js';
 import { getSessionProject } from '../projects.js';
 import { acceptAgentMutation, measureSleepingWorkers, spawnAgentWorkers } from '../agent-admission.js';
 import { checkpointBeforePatch } from '../checkpoints/index.js';
+import { isProjectMemoryVirtualPath, PROJECT_MEMORY_VIRTUAL_PATH, sanitizeProjectMemoryFile } from '../project-memory.js';
+import { evaluateProjectLockCommands, projectLockEnabled } from '../project-lock.js';
 import type { Capabilities, Root } from '../../shared/types.js';
 import { commandHasSameArguments, evaluateCommandAllowlist } from '../../shared/command-allowlist.js';
 import type { FileChange } from '../../shared/session.js';
@@ -155,6 +157,7 @@ import { findSessionByConversation, readRecentEvents } from '../session/store.js
 import { requestCorrelation } from '../session/correlation.js';
 import {
   adoptAgent,
+  currentProjectLockScope,
   fail,
   failIdentity,
   validatedWorkspace,
@@ -647,6 +650,15 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             }
             if (!isDirectory) return fail(`${resolved.virtual} is not a regular file or folder`);
             scopes.push({ real: resolved.real, virtual: resolved.virtual, ...(server ? { server } : {}) });
+          } else if (projectLockEnabled()) {
+            // Project Lock: "every folder" means this project and its related folders only.
+            const lock = await currentProjectLockScope();
+            for (const root of lock?.readRoots ?? []) {
+              // The lock scope already validated these folders; resolvePath keeps this from learning a workspace.
+              const resolved = await resolvePath(ctx.roots, root.virtual, { remote: true }).catch(() => null);
+              if (!resolved) continue;
+              scopes.push({ real: resolved.real, virtual: resolved.virtual, ...(resolved.root.remote ? { server: fsForRoot(resolved.root) } : {}) });
+            }
           } else {
             for (const root of ctx.roots) {
               if (root.remote) {
@@ -763,7 +775,11 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             );
           }
           const fallback = firstTaskRoot(ctx.roots);
-          const baseVirtual = workspace?.virtual ?? (fallback ? `/${fallback.name}` : null);
+          // A patch that touches only the project memory file needs no approved folder: its base is
+          // the memory folder itself, so it works in a project chat whose folders are not shared.
+          const memoryOnly = args.hunks.every(hunk =>
+            isProjectMemoryVirtualPath(hunk.path) && (hunk.kind !== 'update_file' || hunk.movePath === null || isProjectMemoryVirtualPath(hunk.movePath)));
+          const baseVirtual = memoryOnly ? '/memory' : workspace?.virtual ?? (fallback ? `/${fallback.name}` : null);
           if (baseVirtual === null) {
             return fail('No folder is approved, so there is nowhere to apply the patch.');
           }
@@ -959,6 +975,22 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               }
             }
 
+            // Project Lock: an intercepted apply_patch above is fenced by resolveIn; any command
+            // that reaches a shell is checked as written and as normalized, before a process exists.
+            if (projectLockEnabled()) {
+              const lock = await currentProjectLockScope();
+              const verdict = input.tty === true
+                ? { allowed: false as const, commandIndex: 0, reason: 'an interactive terminal (tty) cannot be checked command by command' }
+                : evaluateProjectLockCommands([...rawCommands, ...normalizedCommands], shell.shellType, lock?.writeRootReal ?? dir.real, dir.real);
+              if (!verdict.allowed) {
+                const index = verdict.commandIndex % rawCommands.length;
+                return fail(
+                  `PROJECT_LOCK_BLOCKED${isBatch ? ` in command ${index + 1}` : ''}: ${verdict.reason}. Project Lock is on, so commands stay inside ${dir.virtual} ` +
+                    'and may not change the computer itself. No command was run. Use a path inside the project, or ask the user to turn off Project Lock.'
+                );
+              }
+            }
+
             const owner = execPrincipal();
             const unread = backgroundExecObligations(owner).exitedUnread;
             if (unread.length >= MAX_UNREAD_EXEC_RESULTS_PER_CONVERSATION) {
@@ -1127,6 +1159,18 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
       })),
       async (input) =>
         reg.guarded('command', 'write_stdin', async () => {
+          // Project Lock: input to a running process is a command too, checked before anything
+          // else about the process. Empty polls stay allowed.
+          if (projectLockEnabled()) {
+            const lock = await currentProjectLockScope();
+            if (lock && typeof input.chars === 'string' && input.chars.trim().length > 0) {
+              const shellType = defaultUserShell()?.shellType ?? (process.platform === 'win32' ? 'powershell' : 'bash');
+              const verdict = evaluateProjectLockCommands([input.chars], shellType, lock.writeRootReal);
+              if (!verdict.allowed) {
+                return fail(`PROJECT_LOCK_BLOCKED: ${verdict.reason}. Project Lock is on, so input stays inside ${lock.writeRootVirtual}. No input was sent.`);
+              }
+            }
+          }
           // The ownership registry decides both admission and the reason for refusal.
           // A request-scoped caller can continue a process it opened before proof. Another
           // request must wait for exact correlation; a numeric process id is not custody.
@@ -1998,6 +2042,12 @@ async function runParsedPatch(
   }
 
   await checkpointBeforePatch([...resolution.virtualPaths.keys()]);
+  // Project memory is written by the patch runtime like any file, then held to its own rules
+  // (size, NUL, secrets) by the one owner of those rules. Keep what was there to put it back.
+  const memoryBefore = new Map<string, string | null>();
+  for (const [real, virtual] of resolution.virtualPaths) {
+    if (virtual === PROJECT_MEMORY_VIRTUAL_PATH) memoryBefore.set(real, await fs.readFile(real, 'utf8').catch(() => null));
+  }
   const execution = await executeApplyPatch({
     patch: effectiveArgs.patch,
     cwd: effectiveBase.real,
@@ -2029,9 +2079,19 @@ async function runParsedPatch(
   noteChanges(recordedChanges.map(entry => entry.change), execution.exitCode === 0 && execution.delta.exact
     ? recordedChanges.map(({ before, after }) => ({ before, after })) : undefined);
   logInfo(`tool apply_patch (${execution.delta.changes.length} file(s), exit ${execution.exitCode})`);
+  const memoryNotes: string[] = [];
+  for (const [real, previous] of memoryBefore) {
+    try {
+      if ((await sanitizeProjectMemoryFile(real, previous)).redacted) memoryNotes.push(`Secrets were redacted from ${PROJECT_MEMORY_VIRTUAL_PATH}.`);
+    } catch (error) {
+      const message = `${friendlyError(error)} ${PROJECT_MEMORY_VIRTUAL_PATH} was put back${resolution.virtualPaths.size > 1 ? '; the other files in this patch were applied' : ''}.`;
+      return { result: fail(`${content}\n${message}`), content: null, exitCode: execution.exitCode };
+    }
+  }
+  const finalContent = memoryNotes.length ? `${content}\n${memoryNotes.join('\n')}` : content;
   return {
-    result: execution.exitCode === 0 ? ok(content) : fail(content),
-    content,
+    result: execution.exitCode === 0 ? ok(finalContent) : fail(finalContent),
+    content: finalContent,
     exitCode: execution.exitCode
   };
 }

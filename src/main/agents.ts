@@ -3236,10 +3236,12 @@ export function acknowledgeOffersForCaller(
 /** Explicit local receipts retire only report ids the caller says it consumed. */
 export function acknowledgeLocalReports(caller: Caller, messageIds: readonly string[]): AgentMessage[] {
   requireEnabled();
-  if (!caller.localOwnerId || !hasCallerIdentity(caller)) throw new IdentityLostError();
+  const isAgyPrime = caller.provider === 'agy' && Boolean(caller.conversationId);
+  if ((!caller.localOwnerId && !isAgyPrime) || !hasCallerIdentity(caller)) throw new IdentityLostError();
   requireFamilySelection(caller);
   const ids = new Set(messageIds);
-  const acknowledged = familiesForCaller(caller).filter(owner => ownsPrime(caller, owner) && (!caller.runId || answersTo(owner, caller.runId)))
+  const acknowledged = familiesForCaller(caller)
+    .filter(owner => ownsPrime(caller, owner) && !owner.transfer && (!caller.runId || answersTo(owner, caller.runId)))
     .flatMap(owner => acknowledgeAgentOffers(owner.agents.get(PRIME_ID)!, false, Number.POSITIVE_INFINITY, ids));
   if (acknowledged.length) changed('critical');
   return acknowledged;
@@ -5068,18 +5070,20 @@ export function thawPrimeTransfer(fromConversationId: string): void {
  * Returns false, changing nothing, when there is no handover open from that exact
  * conversation, which is what stops a stray chat from inheriting a swarm.
  */
-export function commitPrimeTransfer(fromConversationId: string, toConversationId: string): boolean {
+export function commitPrimeTransfer(fromConversationId: string, toConversationId: string, toProvider?: ChatProvider): boolean {
   if (!fromConversationId || !toConversationId || fromConversationId === toConversationId) return false;
   const owned = allFamilies().filter(owner => owner.primeConversationId === fromConversationId);
   if (!owned.length || owned.some(owner => owner.transfer?.from !== fromConversationId ||
     !owner.agents.has(PRIME_ID) || conversationOwnedOutside(owner.agents, fromConversationId, toConversationId))) return false;
   for (const owner of owned) {
     owner.primeConversationId = toConversationId;
-    owner.agents.get(PRIME_ID)!.info.conversationId = toConversationId;
+    const prime = owner.agents.get(PRIME_ID)!;
+    prime.info.conversationId = toConversationId;
+    if (toProvider) prime.info.provider = normalizeChatProvider(toProvider);
     for (const agent of owner.agents.values()) agent.info.primeConversationId = toConversationId;
     owner.transfer = null;
   }
-  logInfo(`multi-agent: moved ${owned.length} prime fleet(s) from ${fromConversationId} to ${toConversationId}`);
+  logInfo(`multi-agent: moved ${owned.length} prime fleet(s) from ${fromConversationId} to ${toConversationId}${toProvider ? ` (${toProvider})` : ''}`);
   changed();
   return true;
 }
@@ -6255,7 +6259,8 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
       repaired = true;
       continue;
     }
-    if (entry.info.provider !== undefined && entry.info.provider !== 'chatgpt' && entry.info.provider !== 'gemini') {
+    const isAgyPrime = entry.info.provider === 'agy' && entry.info.role === 'prime' && entry.info.id === PRIME_ID;
+    if (entry.info.provider !== undefined && entry.info.provider !== 'chatgpt' && entry.info.provider !== 'gemini' && !isAgyPrime) {
       repaired = true;
       continue;
     }

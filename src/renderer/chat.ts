@@ -19,7 +19,9 @@ import { APP_COMMANDS, initSkills } from './skills.js';
 import { imageStorageButton } from './image-storage.js';
 import { applyChatModels, applyComposerSessionModel, initChatModels, confirmedComposerModel, composerSendModel, ensureComposerModel, chatModelName } from './chat-models.js';
 import { applyGeminiModels, applyGeminiComposerSessionModel, initGeminiModels, geminiComposerSendModel, geminiComposerConfirmedModel } from './gemini-models.js';
-import { normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
+import { normalizeChatProvider, providerDisplayName, type ChatProvider } from '../shared/chat-provider.js';
+import { agyModelRequiredEffort, normalizeAgyEffort, normalizeAgyMode, type AgyEffort, type PrimeRotationRequest } from '../shared/agy.js';
+import { getLastAgyStatus, onAgyStatusUpdated, paintAgyComposerMenu, paintAgySettingsStatus, paintRotatePrimeMenu, setLastAgyStatus, type GeminiSlotChoice } from './agy-ui.js';
 import { marked, Marked, type TokenizerAndRendererExtension } from 'marked';
 import { safeExternalLink } from '../shared/external-link.js';
 import { AGENT_STATE_WORDS, createAgentPanel, workerName, workerSlotLimit } from './agent-panel.js';
@@ -1584,7 +1586,8 @@ function runSlashCommand(name: string): void {
   // open popups after it has passed.
   const afterClick = (open: () => void): void => { window.setTimeout(open, 0); };
   if (name === 'model' || name === 'reasoning') afterClick(() => {
-    const menu = $<HTMLDetailsElement>(activeComposerProvider() === 'gemini' ? 'geminiModelMenu' : 'modelMenu');
+    const activeProv = activeComposerProvider();
+    const menu = $<HTMLDetailsElement>(activeProv === 'gemini' ? 'geminiModelMenu' : activeProv === 'agy' ? 'agyModelMenu' : 'modelMenu');
     menu.open = true;
     menu.querySelector<HTMLElement>('summary')?.focus();
   });
@@ -3817,19 +3820,136 @@ function currentGeminiChatMode(): 'chat' | 'task' {
   return select?.value === 'task' ? 'task' : 'chat';
 }
 
+let cachedRotateGeminiSlots: GeminiSlotChoice[] = [];
+let rotatePrimeBusy = false;
+
+async function refreshComposerAgyStatus(refreshFlag: boolean): Promise<void> {
+  const res = await run(api.agyStatus({ refresh: refreshFlag }));
+  if (!res) return;
+  setLastAgyStatus(res);
+  paintAgySettingsStatus(res);
+}
+
+async function refreshRotatePrimeData(refreshAgy: boolean): Promise<void> {
+  const tasks: Promise<unknown>[] = [];
+  tasks.push(
+    Promise.resolve(api.geminiEnrollmentStatus()).then(reply => {
+      if (reply?.ok && Array.isArray(reply.data?.slots)) {
+        cachedRotateGeminiSlots = reply.data.slots.map(slot => ({
+          id: slot.id,
+          label: slot.label,
+          tier: slot.tier,
+          valid: slot.valid,
+          active: slot.id === reply.data.selectedSlot
+        }));
+      }
+    }).catch(() => undefined)
+  );
+  if (refreshAgy || !getLastAgyStatus()) {
+    tasks.push(refreshComposerAgyStatus(refreshAgy));
+  }
+  await Promise.all(tasks);
+  paintGeminiComposerControls();
+}
+
+async function triggerPrimeRotation(target: PrimeRotationRequest): Promise<void> {
+  const id = selectedId;
+  if (!id || rotatePrimeBusy) return;
+  rotatePrimeBusy = true;
+  const statusNode = document.getElementById('rotatePrimeStatus');
+  if (statusNode) statusNode.textContent = `Rotating to ${providerDisplayName(target.provider)}…`;
+  paintGeminiComposerControls();
+  try {
+    const res = await run(api.rotateSessionPrime(id, target));
+    if (res) {
+      toast(t('Rotated Prime from {0} to {1}.', [providerDisplayName(res.fromProvider), providerDisplayName(res.toProvider)]));
+      await refreshSessionControls();
+    }
+  } finally {
+    rotatePrimeBusy = false;
+    paintGeminiComposerControls();
+  }
+}
+
+function agyComposerModelSettings(): { model: string | null; reasoningEffort: AgyEffort } {
+  const cfg = deps.state()?.config;
+  const model = String(cfg?.ui.agyModel ?? '').trim() || null;
+  const pinned = agyModelRequiredEffort(model);
+  const effort: AgyEffort = pinned === 'xhigh'
+    ? 'xhigh'
+    : pinned === 'high'
+      ? 'high'
+      : normalizeAgyEffort(cfg?.ui.agyEffort);
+  return { model, reasoningEffort: effort };
+}
+
 function paintGeminiComposerControls(): void {
-  const isGemini = activeComposerProvider() === 'gemini';
+  const provider = activeComposerProvider();
+  const isGemini = provider === 'gemini';
+  const isAgy = provider === 'agy';
   const isTopLevelGemini = isTopLevelGeminiComposer();
+  const summary = selectedId !== null ? sessions.find(row => row.id === selectedId) ?? null : null;
+  const isTopLevelAgy = isAgy && summary?.origin?.kind !== 'worker' && summary?.origin?.kind !== 'helper';
+
+  const providerSwitch = document.getElementById('primeProviderSwitch');
+  if (providerSwitch) {
+    providerSwitch.hidden = selectedId !== null || Boolean(newChatBranch);
+    for (const button of providerSwitch.querySelectorAll<HTMLButtonElement>('[data-prime-provider]')) {
+      button.setAttribute('aria-checked', String(button.dataset.primeProvider === provider));
+    }
+  }
+
   const gptMenu = document.getElementById('modelMenu') as HTMLDetailsElement | null;
   const geminiMenu = document.getElementById('geminiModelMenu') as HTMLDetailsElement | null;
+  const agyMenu = document.getElementById('agyModelMenu') as HTMLDetailsElement | null;
   if (gptMenu) {
-    gptMenu.hidden = isGemini;
-    if (isGemini) gptMenu.open = false;
+    gptMenu.hidden = isGemini || isAgy;
+    if (isGemini || isAgy) gptMenu.open = false;
   }
   if (geminiMenu) {
     geminiMenu.hidden = !isGemini;
     if (!isGemini) geminiMenu.open = false;
   }
+  if (agyMenu) {
+    agyMenu.hidden = !isAgy;
+    if (!isAgy) agyMenu.open = false;
+  }
+
+  const accWrap = document.getElementById('geminiComposerAccountWrap');
+  const accSelect = document.getElementById('geminiComposerAccount') as HTMLSelectElement | null;
+  if (accWrap && accSelect) {
+    accWrap.hidden = !isGemini || accSelect.disabled;
+  }
+  const agyModeSwitch = document.getElementById('agyModeSwitch');
+  const currentAgyMode = normalizeAgyMode(deps.state()?.config.ui.agyMode);
+  if (agyModeSwitch) {
+    agyModeSwitch.hidden = !isTopLevelAgy;
+    for (const button of agyModeSwitch.querySelectorAll<HTMLButtonElement>('[data-agy-mode]')) {
+      button.setAttribute('aria-checked', String(button.dataset.agyMode === currentAgyMode));
+    }
+  }
+
+  const cfg = deps.state()?.config;
+  if (cfg && isAgy) {
+    paintAgyComposerMenu(cfg, getLastAgyStatus(), (nextModel, nextEffort) => {
+      const modelEl = document.getElementById('agyModel') as HTMLSelectElement | null;
+      const effEl = document.getElementById('agyEffort') as HTMLSelectElement | null;
+      if (modelEl) modelEl.value = nextModel;
+      if (effEl) effEl.value = nextEffort;
+      if (agyMenu) agyMenu.open = false;
+      void deps.save();
+    });
+  }
+
+  paintRotatePrimeMenu(
+    summary,
+    deps.state() ?? null,
+    getLastAgyStatus(),
+    cachedRotateGeminiSlots,
+    rotatePrimeBusy,
+    target => { void triggerPrimeRotation(target); }
+  );
+
   const mode = currentGeminiChatMode();
   const modeSwitch = document.getElementById('geminiChatModeSwitch');
   if (modeSwitch) {
@@ -7190,7 +7310,8 @@ function paintDetail(followBottom = historyBefore === null): void {
   applyGeminiComposerSessionModel(selectedId ? `${selectedId}:${selectionGeneration}` : null, sessionSelection);
   paintGeminiComposerControls();
   const config = deps.state()?.config;
-  if (config) paintContextMeter(summary, config, activeComposerProvider() === 'gemini' ? geminiComposerSendModel() : confirmedComposerModel());
+  const composerProv = activeComposerProvider();
+  if (config) paintContextMeter(summary, config, composerProv === 'gemini' ? geminiComposerSendModel() : composerProv === 'chatgpt' ? confirmedComposerModel() : null);
   const project = selectedLocalProject();
   $('chatProjectContext').hidden = !project;
   $('chatProjectName').textContent = project?.name ?? '';
@@ -9723,7 +9844,8 @@ export function chatApply(state: AppState, previous?: Config): void {
   paintGeminiComposerControls();
   // After the picker took this state: the meter's Pro rule reads the picker, and before it could
   // still describe the previous model and fill a Pro chat toward a compaction point it never uses.
-  paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, activeComposerProvider() === 'gemini' ? geminiComposerSendModel() : confirmedComposerModel());
+  const currentComposerProv = activeComposerProvider();
+  paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, currentComposerProv === 'gemini' ? geminiComposerSendModel() : currentComposerProv === 'chatgpt' ? confirmedComposerModel() : null);
 
   applyChatChecked($<HTMLInputElement>('autoCompact'), config.compaction.auto, previous?.compaction.auto);
   applyChatValue(
@@ -10580,11 +10702,21 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
     }
     return;
   }
-  const sendingGemini = activeComposerProvider() === 'gemini';
+  const sendingProvider = activeComposerProvider();
+  const sendingGemini = sendingProvider === 'gemini';
+  const sendingAgy = sendingProvider === 'agy';
+  if (sendingAgy && deps.state()?.config.ui.agyEnabled !== true) {
+    toast(t('Enable Antigravity CLI (AGY) in Settings → Models first.'));
+    return false;
+  }
   const geminiChatMode = isTopLevelGeminiComposer() ? currentGeminiChatMode() : undefined;
   const discoveryGeneration = ++composerDiscoveryGeneration;
   const discoverySelection = selectionGeneration, discoverySession = selectedId, discoveryDraft = authoredComposerText();
-  const modelSettings = sendingGemini ? geminiComposerConfirmedModel() : (composerSendModel() ?? await ensureComposerModel());
+  const modelSettings = sendingAgy
+    ? agyComposerModelSettings()
+    : sendingGemini
+      ? geminiComposerConfirmedModel()
+      : (composerSendModel() ?? await ensureComposerModel());
   // Discovery can outlive navigation or draft edits. Only the latest unchanged
   // authored send may continue; a second click must never send the same text twice.
   if (discoveryGeneration !== composerDiscoveryGeneration || discoverySelection !== selectionGeneration || discoverySession !== selectedId ||
@@ -10636,7 +10768,7 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
     : reserved?.origin?.branchOf && reserved.origin.fromSessionId && !reserved.conversationId
       ? { sessionId: reserved.origin.fromSessionId, ...reserved.origin.branchOf } : undefined;
   const geminiFields = {
-    ...(sendingGemini ? { provider: 'gemini' as const } : {}),
+    ...(sendingGemini ? { provider: 'gemini' as const } : sendingAgy ? { provider: 'agy' as const } : {}),
     ...(geminiChatMode ? { geminiChatMode } : {})
   };
   setStartingInput(id, { id, sessionId, projectId, text, ...attachmentPayload, ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn',
@@ -10938,12 +11070,58 @@ export function initChat(next: Deps): void {
   initChatModels(() => {
     paintLoopDelivery();
     const config = deps.state()?.config;
-    if (config && activeComposerProvider() !== 'gemini') paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, confirmedComposerModel());
+    if (config && activeComposerProvider() === 'chatgpt') paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, confirmedComposerModel());
   });
   initGeminiModels(() => {
     const config = deps.state()?.config;
     if (config && activeComposerProvider() === 'gemini') paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, geminiComposerSendModel());
   });
+  document.getElementById('primeProviderSwitch')?.addEventListener('click', event => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-prime-provider]');
+    const select = document.getElementById('newChatProvider') as HTMLSelectElement | null;
+    if (!button || !select) return;
+    const nextProv = normalizeChatProvider(button.dataset.primeProvider);
+    if (nextProv === 'agy' && deps.state()?.config.ui.agyEnabled !== true) {
+      const enabledBox = document.getElementById('agyEnabled') as HTMLInputElement | null;
+      if (enabledBox) {
+        enabledBox.checked = true;
+        toast(t('Enabled Antigravity CLI (AGY) in Settings → Agents.'));
+      }
+    }
+    select.value = nextProv;
+    paintGeminiComposerControls();
+    void deps.save();
+    if (nextProv === 'agy' && !getLastAgyStatus()) {
+      void refreshComposerAgyStatus(false);
+    }
+  });
+  document.getElementById('agyModeSwitch')?.addEventListener('click', event => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-agy-mode]');
+    const select = document.getElementById('agyMode') as HTMLSelectElement | null;
+    if (!button || !select) return;
+    const nextMode = normalizeAgyMode(button.dataset.agyMode);
+    if (select.value === nextMode) return;
+    select.value = nextMode;
+    paintGeminiComposerControls();
+    void deps.save();
+  });
+  document.getElementById('agyModelMenu')?.addEventListener('toggle', event => {
+    if ((event.currentTarget as HTMLDetailsElement).open && !getLastAgyStatus()) {
+      void refreshComposerAgyStatus(false);
+    }
+  });
+  document.getElementById('refreshComposerAgyModels')?.addEventListener('click', () => {
+    void refreshComposerAgyStatus(true);
+  });
+  document.getElementById('rotatePrimeMenu')?.addEventListener('toggle', event => {
+    if ((event.currentTarget as HTMLDetailsElement).open) {
+      void refreshRotatePrimeData(false);
+    }
+  });
+  document.getElementById('refreshRotatePrime')?.addEventListener('click', () => {
+    void refreshRotatePrimeData(true);
+  });
+  onAgyStatusUpdated(() => paintGeminiComposerControls());
   document.getElementById('geminiChatModeSwitch')?.addEventListener('click', event => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-gemini-chat-mode]');
     const select = document.getElementById('geminiChatMode') as HTMLSelectElement | null;
@@ -11062,7 +11240,13 @@ export function initChat(next: Deps): void {
       if (!id) {
         const draft = objective.value, mode = $<HTMLSelectElement>('sessionObjectiveMode').value as 'goal' | 'loop';
         if (!draft.trim()) return;
-        const openingGemini = activeComposerProvider() === 'gemini';
+        const openingProv = activeComposerProvider();
+        const openingGemini = openingProv === 'gemini';
+        const openingAgy = openingProv === 'agy';
+        if (openingAgy) {
+          toast(t('Goal auto-drafting requires Gemini Web or ChatGPT Web. Send an AGY message directly or switch Prime.'));
+          return;
+        }
         const openingGeminiMode = isTopLevelGeminiComposer() ? currentGeminiChatMode() : undefined;
         const settings = openingGemini ? geminiComposerConfirmedModel() : confirmedComposerModel();
         if (!settings) { toast(t('Reload model choices and select an available model and thinking effort before sending.')); return; }

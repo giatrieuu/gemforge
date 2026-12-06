@@ -52,7 +52,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { isProModel } from '../../shared/chat-models.js';
-import { normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
+import { normalizeChatProvider, type BrowserProvider, type ChatProvider } from '../../shared/chat-provider.js';
 import { continuationMarkerOf, isReasoningEffort, type Handoff, type ReasoningEffort } from '../../shared/session.js';
 import { getConfig } from '../config.js';
 import { logInfo, logWarn } from '../logger.js';
@@ -212,7 +212,7 @@ function requestedModel(value: unknown): RequestedModel | null {
   return { model, reasoningEffort: isReasoningEffort(reasoningEffort) ? reasoningEffort : null };
 }
 
-export type ContinuationAutomaticTrigger = 'compaction' | 'quota_autopilot';
+export type ContinuationAutomaticTrigger = 'compaction' | 'quota_autopilot' | 'prime_rotation';
 
 interface Continuation {
   /** Frozen source selection intent; only the destination picker proves B's actual selection. */
@@ -321,6 +321,13 @@ export function continuationFenceReason(
     getConfig().ui.geminiQuotaAutopilot !== true
   ) {
     return 'automatic Gemini quota failover was turned off before the replacement committed';
+  }
+  if (
+    entry.automatic &&
+    entry.automaticTrigger === 'prime_rotation' &&
+    getConfig().ui.primeRotationAutopilot !== true
+  ) {
+    return 'automatic Prime rotation was turned off before the replacement committed';
   }
   return null;
 }
@@ -915,7 +922,7 @@ export async function openContinuationNow(
   fromConversationId: string,
   automatic = false,
   project: string | null = null,
-  options: { automaticTrigger?: ContinuationAutomaticTrigger } = {}
+  options: { automaticTrigger?: ContinuationAutomaticTrigger; targetProvider?: BrowserProvider } = {}
 ): Promise<ContinuationView> {
   sweep();
   const existing = [...byToken.values()].find((entry) => entry.sessionId === sessionId && isOpen(entry));
@@ -937,9 +944,13 @@ export async function openContinuationNow(
     );
     const source = await getSession(sessionId);
     entry.sourceTurnId = source?.activeTurnId ?? null;
-    if (normalizeChatProvider(source?.provider) === 'gemini') entry.provider = 'gemini';
-    if (source?.conversationId === fromConversationId && source.selectedModel?.conversationId === fromConversationId) {
-      entry.requestedModel = requestedModel(source.selectedModel);
+    const sourceProvider = normalizeChatProvider(source?.provider);
+    const resolvedTarget: BrowserProvider = options.targetProvider ?? (sourceProvider === 'gemini' ? 'gemini' : 'chatgpt');
+    if (resolvedTarget === 'gemini') entry.provider = 'gemini';
+    if (!options.targetProvider || options.targetProvider === sourceProvider) {
+      if (source?.conversationId === fromConversationId && source.selectedModel?.conversationId === fromConversationId) {
+        entry.requestedModel = requestedModel(source.selectedModel);
+      }
     }
     try {
       await writeDurableNow(
@@ -1358,6 +1369,7 @@ export async function openLocalHistoryResumeNow(
     reason?: LocalHandoffReason;
     maxChars?: number;
     requestedModel?: RequestedModel | null;
+    targetProvider?: BrowserProvider;
     automatic?: boolean;
     automaticTrigger?: ContinuationAutomaticTrigger;
   } = {}
@@ -1372,7 +1384,8 @@ export async function openLocalHistoryResumeNow(
       ? (options.automaticTrigger ?? (reason === 'quota_failover' ? 'quota_autopilot' : 'compaction'))
       : undefined;
   const opened = await openContinuationNow(sessionId, session.conversationId, options.automatic === true, null, {
-    automaticTrigger
+    automaticTrigger,
+    ...(options.targetProvider ? { targetProvider: options.targetProvider } : {})
   });
   const entry = byToken.get(opened.token);
   if (!entry || opened.state !== 'awaiting-summary') return null;
@@ -1562,8 +1575,9 @@ function publishCommittedProjection(
   moveGoalSwitch(entry.from, toConversationId);
   // A's final is superseded, never a completed turn in B. B earns its own debt.
   retireGoalDraftsFor(entry.from);
+  const committedProvider: BrowserProvider = entry.provider === 'gemini' ? 'gemini' : 'chatgpt';
   if (swarm === 'frozen' || swarm === 'absent') {
-    if (!commitPrimeTransfer(entry.from, toConversationId)) {
+    if (!commitPrimeTransfer(entry.from, toConversationId, committedProvider)) {
       // The frozen handover cannot expire. A miss here means the run ended outright while
       // the session write was in flight; there is no live prime left in A to split from.
       if (swarm === 'frozen') logWarn(`continuation ${entry.token.slice(0, 8)} committed after its run ended; no prime to move`);
@@ -1573,7 +1587,7 @@ function publishCommittedProjection(
     // restart that lock is gone, so only a recovery hook explicitly authorised by the durable
     // continuation WAL may repair the broker's derived A→B prime projection.
     const repaired = recoveryHooks.repairPrimeTransfer?.(entry.from, toConversationId) ?? false;
-    if (!repaired && !commitPrimeTransfer(entry.from, toConversationId)) {
+    if (!repaired && !commitPrimeTransfer(entry.from, toConversationId, committedProvider)) {
       // Every app start replays the committed handoffs it still keeps. A chat that never led
       // sub-agents has no fleet to move, and saying otherwise on each start was only noise.
       if (!recoveryHooks.repairPrimeTransfer) {
@@ -1762,12 +1776,13 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
 
   let moved = false;
   try {
+    const toProvider: BrowserProvider = entry.provider === 'gemini' ? 'gemini' : 'chatgpt';
     moved = await rebindSession(
       entry.sessionId,
       entry.from,
       toConversationId,
       entry.handoffId ?? undefined,
-      { shouldCommit: () => continuationFenceReason(entry) === null }
+      { shouldCommit: () => continuationFenceReason(entry) === null, toProvider }
     );
   } catch (err) {
     logWarn(`continuation ${entry.token.slice(0, 8)} rebind threw: ${err instanceof Error ? err.message : String(err)}`);
@@ -2073,7 +2088,11 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
         : 0;
     const automaticTrigger: ContinuationAutomaticTrigger | undefined =
       raw.automatic === true
-        ? (raw.automaticTrigger === 'quota_autopilot' ? 'quota_autopilot' : 'compaction')
+        ? (raw.automaticTrigger === 'quota_autopilot'
+            ? 'quota_autopilot'
+            : raw.automaticTrigger === 'prime_rotation'
+              ? 'prime_rotation'
+              : 'compaction')
         : undefined;
     intentRevisions.set(raw.sessionId, Math.max(intentRevisions.get(raw.sessionId) ?? 0, rawRevision));
     const entry: Continuation = {

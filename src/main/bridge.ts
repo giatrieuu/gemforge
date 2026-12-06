@@ -25,16 +25,63 @@ import { isPathInsideDir } from './project-lock.js';
 import { captureWorkerGitPorcelainSnapshot } from './agent-admission.js';
 import { nativePathIdentity } from './sandbox.js';
 import { NEW_CHAT, noteAutomaticReply } from './session/automatic-replies.js';
-import { pendingChatModelRequest, observeChatModels, requestChatModels } from './chat-models.js';
+import { pendingChatModelRequest, observeChatModels, requestChatModels, getChatModels } from './chat-models.js';
 import { getGeminiDomRules, getGeminiModels, observeGeminiModels, pendingGeminiModelRequest, requestGeminiModels } from './gemini-models.js';
 import { normalizeGeminiSuccessorMap, resolveGeminiModel } from '../shared/gemini-models.js';
 import { resumeModelSelection, wakeModelSelection } from './resume-model.js';
-import { isDeliberateEffort, isProModel } from '../shared/chat-models.js';
+import { isDeliberateEffort, isProModel, resolveChatModel } from '../shared/chat-models.js';
 import { supportsFinishAutomation } from '../shared/finish.js';
 import { injectedUserMessage, recordedRequestTurn, responseTurnId, type TimelineTurns } from '../shared/chronology.js';
 import type { GeminiChatMode, SessionSummary } from '../shared/session.js';
 import { browserInputModel } from '../shared/input.js';
-import { CHAT_PROVIDERS, normalizeChatProvider, conversationUrl, newChatUrl, type ChatProvider } from '../shared/chat-provider.js';
+import { CHAT_PROVIDERS, isBrowserProvider, normalizeChatProvider, normalizePrimeRotationOrder, providerDisplayName, conversationUrl, newChatUrl, type ChatProvider } from '../shared/chat-provider.js';
+import {
+  AGY_PENDING_CONVERSATION_PREFIX,
+  agyModelQuotaPool,
+  agyModelRequiredEffort,
+  isAgyEffort,
+  isAgyMode,
+  normalizeAgyEffort,
+  normalizeAgyMode,
+  type AgyEffort,
+  type PrimeRotationRequest,
+  type PrimeRotationResult
+} from '../shared/agy.js';
+import { probeAgyStatus, verifyAgyModelPreset } from './agy.js';
+import {
+  activeAgyTurnId,
+  clearAgyInputModeOverride,
+  clearPendingAgyHandoff,
+  isAgySessionRunning,
+  queuePendingAgyHandoff,
+  setAgyInputModeOverride,
+  stopAgySessionTurn
+} from './agy-session-runner.js';
+import {
+  CHATGPT_EXHAUSTION_KEY,
+  agyPoolExhaustionKey,
+  buildAgyResumePrompt,
+  claimAutopilotOnce,
+  exhaustedPrimeKeys,
+  geminiSlotExhaustionKey,
+  markPrimeTargetExhausted,
+  resetPrimeRotationForTests,
+  selectNextPrimeTarget
+} from './prime-rotation.js';
+import { synthesizeLocalHistoryBrief } from './session/local-handoff.js';
+import {
+  rebindConversation,
+  recordHandoff as recordSessionHandoff,
+  recordNote as recordSessionNote
+} from './session/recorder.js';
+import { rebindSession as rebindLocalSession } from './session/store.js';
+import {
+  beginPrimeTransfer as beginSwarmPrimeTransfer,
+  cancelPrimeTransfer as cancelSwarmPrimeTransfer,
+  commitPrimeTransfer as commitSwarmPrimeTransfer,
+  freezePrimeTransfer as freezeSwarmPrimeTransfer,
+  thawPrimeTransfer as thawSwarmPrimeTransfer
+} from './agents.js';
 import { geminiForegroundPermitted } from '../shared/gemini-foreground-policy.js';
 import { GEMINI_SLOT_PATTERN, mainGeminiBrowserOwner, type GeminiSlotInfo } from './gemini-main-browser-owner.js';
 import { GhostBrowserController, currentGhostDisplays, parseOwnedGhostWindows } from './ghost-browser.js';
@@ -81,7 +128,7 @@ import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSend
  * decide every tool call. It does not expose a second tool executor or permission bypass.
  */
 
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import http from 'node:http';
 import type { BridgeStatus, CompanionDiagnostics, CompanionEnvironment, CompanionPageDiagnostics, CompanionTabDiagnostics, CompanionTraceEntry, GhostBrowserStatus } from '../shared/types.js';
@@ -122,6 +169,8 @@ import {
   goalReplySourceTurn,
   consumeGoalReplyForInputNow,
   goalSwitchFor,
+  moveGoalObjective,
+  moveGoalSwitch,
   goalViewFor, goalOutcomeFor,
   pendingGoalReplies,
   recordGoalPickupAttemptNow,
@@ -298,7 +347,7 @@ import { conversationHasMcpCallSince, observeSessionModel, readHandoff, readHand
 import { sessionWorkingAt } from '../shared/session-activity.js';
 import { requestCorrelation } from './session/correlation.js';
 import { completeImageExport, IMAGE_EXPORT_BODY_BYTES, pendingImageExports } from './image-export.js';
-import { bindAgentWorkspace } from './workspace.js';
+import { bindAgentWorkspace, moveChatWorkspace } from './workspace.js';
 import { extensionUpdateOffer, materializedExtensionBuild, prepareExtensionUpdate, preservesSharedExtension, shippedExtensionBuild, splitGeminiExtensionBuild } from './extension-path.js';
 import { bridgeMcpEndpointUrl, bridgeMcpEndpointUrls, bridgeMcpPublication, localBridgeHeaders } from './mcp/bridge-endpoint.js';
 import { getGeminiPrimeExecGuard, registerGeminiPrimeExecGuard } from './mcp/gemini-prime-exec-guard.js';
@@ -985,8 +1034,11 @@ async function geminiPrimeCatalogPermitted(req: http.IncomingMessage, body: Reco
   if (typeof body['commandId'] === 'string' && typeof body['client'] === 'string' && body['client']) {
     const command = commands.find(entry => entry.id === body['commandId']);
     if (!command || command.spec.type !== 'resume' || command.claimedAt === null || command.owner !== body['client']) return false;
-    return sameGeminiBridgeDocument(command.geminiDocument, source) &&
-      normalizeChatProvider((await getSession(command.spec.sessionId))?.provider) === 'gemini';
+    const cont = continuationByToken(command.spec.token);
+    const targetProvider = cont
+      ? (cont.provider === 'gemini' ? 'gemini' : 'chatgpt')
+      : normalizeChatProvider((await getSession(command.spec.sessionId))?.provider);
+    return sameGeminiBridgeDocument(command.geminiDocument, source) && targetProvider === 'gemini';
   }
   return false;
 }
@@ -2629,7 +2681,9 @@ function mainGeminiRequestPermitted(req: http.IncomingMessage, model?: unknown, 
  * opt-in, account-bound and model-scoped. */
 function geminiInputPermitted(entry: Pick<import('./session/input.js').InputEntry, 'provider' | 'mode' | 'model' | 'reasoningEffort'>,
   conversation: string | null, authSlot: { slotId: string; tier: GeminiAccountTier } | null): boolean {
-  if (normalizeChatProvider(entry.provider) !== 'gemini' || process.env.COS_GEMINI_STAGING === '1') return true;
+  const provider = normalizeChatProvider(entry.provider);
+  if (!isBrowserProvider(provider)) return false;
+  if (provider !== 'gemini' || process.env.COS_GEMINI_STAGING === '1') return true;
   if (!authSlot) return false;
   const selection = browserInputModel(entry);
   const selected = mainGeminiBrowserOwner.selectedSlot();
@@ -3170,6 +3224,11 @@ export function onBridgeChange(listener: () => void): () => void {
 
 function changed(): void {
   for (const listener of listeners) listener();
+}
+
+/** Lets non-extension local runners (e.g. AGY CLI Prime) trigger live controls/status push. */
+export function notifyBridgeChanged(): void {
+  changed();
 }
 
 export async function bridgeStatus(): Promise<BridgeStatus> {
@@ -4769,9 +4828,10 @@ export function selectGeminiQuotaAutopilotTarget<T extends Pick<GeminiSlotInfo, 
 const geminiExhaustedSlots = new Map<string, number>();
 const geminiAutopilotHandled = new Set<string>();
 
-/** A recorded `gemini_quota_exhausted` error: switch to a same-tier backup account and resume, once per chat. */
+/** A recorded `gemini_quota_exhausted` error: switch to a same-tier backup account first, then optional cross-provider rotation. */
 async function runGeminiQuotaAutopilot(sessionId: string, conversationId: string): Promise<void> {
-  if (getConfig().ui.geminiQuotaAutopilot !== true) return;
+  const ui = getConfig().ui;
+  if (ui.geminiQuotaAutopilot !== true && ui.primeRotationAutopilot !== true) return;
   // Claimed synchronously: replayed or concurrent error batches for this chat never start a second switch.
   if (geminiAutopilotHandled.has(conversationId)) return;
   geminiAutopilotHandled.add(conversationId);
@@ -4783,16 +4843,97 @@ async function runGeminiQuotaAutopilot(sessionId: string, conversationId: string
     const now = Date.now();
     for (const [slotId, until] of geminiExhaustedSlots) if (until <= now) geminiExhaustedSlots.delete(slotId);
     const { sourceSlotId, sourceTier } = geminiSessionSource(session, conversationId);
-    if (sourceSlotId) geminiExhaustedSlots.set(sourceSlotId, now + GEMINI_QUOTA_EXHAUSTED_TTL_MS);
-    const target = selectGeminiQuotaAutopilotTarget(mainGeminiBrowserOwner.listSlots(), sourceSlotId, sourceTier, geminiExhaustedSlots.keys());
-    if (!target) {
-      logWarn(`bridge: Gemini quota autopilot found no unexhausted same-tier backup account for ${sessionId}; Compact & Resume stays manual`);
+    if (sourceSlotId) {
+      geminiExhaustedSlots.set(sourceSlotId, now + GEMINI_QUOTA_EXHAUSTED_TTL_MS);
+      markPrimeTargetExhausted(geminiSlotExhaustionKey(sourceSlotId), now, GEMINI_QUOTA_EXHAUSTED_TTL_MS);
+    }
+    const target = ui.geminiQuotaAutopilot === true
+      ? selectGeminiQuotaAutopilotTarget(mainGeminiBrowserOwner.listSlots(), sourceSlotId, sourceTier, geminiExhaustedSlots.keys())
+      : null;
+    if (target) {
+      logInfo(`bridge: Gemini quota autopilot moves ${sessionId} from ${sourceSlotId ?? 'unknown'} to ${target.id} (${target.tier}) from local history`);
+      await switchGeminiAndResume(sessionId, target.id, { automatic: true });
       return;
     }
-    logInfo(`bridge: Gemini quota autopilot moves ${sessionId} from ${sourceSlotId ?? 'unknown'} to ${target.id} (${target.tier}) from local history`);
-    await switchGeminiAndResume(sessionId, target.id, { automatic: true });
+    if (ui.primeRotationAutopilot === true) {
+      await runCrossProviderQuotaAutopilot(sessionId, conversationId, 'gemini', { sourceSlotId, sourceTier });
+      return;
+    }
+    logWarn(`bridge: Gemini quota autopilot found no unexhausted same-tier backup account for ${sessionId}; Compact & Resume stays manual`);
   } catch (err) {
     logWarn(`bridge: Gemini quota autopilot could not switch ${sessionId} — ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** Handles quota exhaustion reported by an AGY Prime subprocess turn. */
+export async function handleAgyQuotaExhausted(sessionId: string, conversationId: string, modelId: string | null): Promise<void> {
+  const pool = agyModelQuotaPool(modelId ?? getConfig().ui.agyModel ?? null);
+  markPrimeTargetExhausted(agyPoolExhaustionKey(pool));
+  if (getConfig().ui.primeRotationAutopilot !== true) return;
+  await runCrossProviderQuotaAutopilot(sessionId, conversationId, 'agy', { sourceAgyModel: modelId });
+}
+
+/** Handles cross-provider automatic Prime rotation when a Prime hits a usage limit. */
+async function runCrossProviderQuotaAutopilot(
+  sessionId: string,
+  conversationId: string,
+  sourceProvider: ChatProvider,
+  extra: { sourceSlotId?: string | null; sourceTier?: GeminiAccountTier | null; sourceAgyModel?: string | null } = {}
+): Promise<void> {
+  const ui = getConfig().ui;
+  if (ui.primeRotationAutopilot !== true) return;
+  if (!claimAutopilotOnce(conversationId)) return;
+  try {
+    if (sourceProvider !== 'agy' && (await conversationWasSuperseded(conversationId) || isChatBlocked(conversationId) || goalWorkerChat(conversationId))) {
+      return;
+    }
+    const session = await getSession(sessionId);
+    if (!session || session.conversationId !== conversationId || normalizeChatProvider(session.provider) !== sourceProvider ||
+        session.origin?.kind === 'worker' || session.origin?.kind === 'helper') {
+      return;
+    }
+    if (sourceProvider === 'chatgpt') {
+      markPrimeTargetExhausted(CHATGPT_EXHAUSTION_KEY);
+    } else if (sourceProvider === 'agy') {
+      markPrimeTargetExhausted(agyPoolExhaustionKey(agyModelQuotaPool(extra.sourceAgyModel ?? ui.agyModel ?? null)));
+    } else if (sourceProvider === 'gemini' && extra.sourceSlotId) {
+      markPrimeTargetExhausted(geminiSlotExhaustionKey(extra.sourceSlotId));
+    }
+    const agyStatus = ui.agyEnabled === true
+      ? await probeAgyStatus().catch(() => null)
+      : null;
+    const target = selectNextPrimeTarget({
+      sourceProvider,
+      sourceGeminiSlotId: extra.sourceSlotId ?? null,
+      sourceGeminiTier: extra.sourceTier ?? null,
+      sourceAgyModel: extra.sourceAgyModel ?? null,
+      order: normalizePrimeRotationOrder(ui.primeRotationOrder),
+      exhaustedKeys: exhaustedPrimeKeys(),
+      geminiSlots: mainGeminiBrowserOwner.listSlots(),
+      agyStatus,
+      chatgptReady: browserPresent(),
+      allowCrossProvider: true,
+      allowGeminiSameTier: ui.geminiQuotaAutopilot === true || ui.primeRotationAutopilot === true
+    });
+    if (!target) {
+      logWarn(`bridge: Prime rotation autopilot found no unexhausted fallback for ${sessionId} (${sourceProvider}); rotation stays manual`);
+      return;
+    }
+    logInfo(`bridge: Prime rotation autopilot moves ${sessionId} from ${sourceProvider} to ${target.reason} from local history`);
+    await rotateSessionPrime(
+      sessionId,
+      {
+        provider: target.provider,
+        geminiSlotId: target.geminiSlotId ?? null,
+        model: target.model ?? null,
+        reasoningEffort: target.reasoningEffort ?? null,
+        reason: 'quota_failover',
+        autoResume: true
+      },
+      { automatic: true }
+    );
+  } catch (err) {
+    logWarn(`bridge: Prime rotation autopilot could not rotate ${sessionId} — ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -4801,6 +4942,8 @@ export function resetGeminiQuotaAutopilotForTests(): void {
   geminiExhaustedSlots.clear();
   geminiAutopilotHandled.clear();
   geminiSwitchInFlight.clear();
+  primeRotationInFlight.clear();
+  resetPrimeRotationForTests();
 }
 
 /** Win32 Ghost Browser Mode: the one owner of hidden GemForge-owned browser windows. */
@@ -4898,10 +5041,13 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
   // tool) so opening old recordings after restart cannot resurrect Stop/Working.
   const live = liveConversations().find(entry => entry.conversationId === id && entry.sessionId === sessionId);
   const activityExpiry = sessionActivityExpiresAt(session);
+  const agyTurnId = normalizeChatProvider(session.provider) === 'agy' ? activeAgyTurnId(sessionId) : null;
   const stopping = commands.some(c => c.spec.type === 'stop' && c.spec.sessionId === sessionId && c.spec.turnId === session.activeTurnId);
-  const activeTurnId = session.browserRecoveryDismissedAt === undefined && session.activeTurnId &&
-    (stopping || runningToolCalls(id) > 0 || (activityExpiry !== undefined ? activityExpiry !== null && activityExpiry > Date.now() :
-      live?.activeTurnId === session.activeTurnId)) ? session.activeTurnId : null;
+  const activeTurnId = agyTurnId
+    ? agyTurnId
+    : (session.browserRecoveryDismissedAt === undefined && session.activeTurnId &&
+      (stopping || runningToolCalls(id) > 0 || (activityExpiry !== undefined ? activityExpiry !== null && activityExpiry > Date.now() :
+        live?.activeTurnId === session.activeTurnId)) ? session.activeTurnId : null);
   // A worker chat may still be stopped (CodeRabbit); only the person's own Block refuses it.
   const heldTurnId = !activeTurnId && sessionHoldsTurn(session) ? session.activeTurnId : null;
   const finishHeld = !blocked && await sessionFinishHeld(sessionId, activeTurnId, id);
@@ -5145,6 +5291,26 @@ export async function endOwnWorkAfterStop(sessionId: string, expectedTurnId: str
 export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   /** `from` names who sent a person's Stop (the app or the control API), for the log (#1882). */
   options: { rotation?: boolean; from?: string } = {}): Promise<SessionControlsView> {
+  const initialSession = await getSession(sessionId);
+  if (normalizeChatProvider(initialSession?.provider) === 'agy') {
+    if (!expectedTurnId || activeAgyTurnId(sessionId) !== expectedTurnId) {
+      throw new Error('active_turn_changed');
+    }
+    const stopped = await stopAgySessionTurn(sessionId, expectedTurnId);
+    if (!stopped && activeAgyTurnId(sessionId) !== expectedTurnId) throw new Error('active_turn_changed');
+    if (!options.rotation) {
+      await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${options.from ?? 'the app'}`).catch(err => {
+        if ((err as Error)?.message !== 'conversation_changed') throw err;
+      });
+      if (continuationForSession(sessionId)) {
+        await bumpSessionIntentRevisionNow(sessionId).catch(() => undefined);
+        await cancelResumeNow(sessionId);
+      }
+    }
+    logInfo(`bridge: desktop (sent by ${options.from ?? 'the app'}) Stop terminated AGY turn ${expectedTurnId} in session ${sessionId}`);
+    changed();
+    return sessionControlsFor(sessionId);
+  }
   const id = await controlledConversation(sessionId);
   const assertCurrent = async () => {
     const latest = await getSession(sessionId);
@@ -5185,6 +5351,9 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   // end while automation and the anchor are settled above (CodeRabbit).
   const sessionForStop = await getSession(sessionId);
   const sessionProvider = normalizeChatProvider(sessionForStop?.provider);
+  if (sessionProvider === 'agy') {
+    throw new Error('active_turn_changed');
+  }
   const atQueue = await sessionControlsFor(sessionId);
   // A pending Stop makes the turn read as active, so a repeated Stop keeps the first one's marker.
   const pendingHeld = commands.some(entry => entry.spec.type === 'stop' && entry.spec.sessionId === sessionId &&
@@ -5458,7 +5627,12 @@ async function compactGeminiSessionFromLocalHistory(
 export async function compactSession(sessionId: string): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
   const session = await getSession(sessionId);
-  if (normalizeChatProvider(session?.provider) === 'gemini') {
+  const provider = normalizeChatProvider(session?.provider);
+  if (provider === 'agy') {
+    await rotateSessionPrime(sessionId, { provider: 'agy', reason: 'manual', autoResume: true });
+    return sessionControlsFor(sessionId);
+  }
+  if (provider === 'gemini') {
     await compactGeminiSessionFromLocalHistory(sessionId, id, { reason: 'manual', automatic: false });
     return sessionControlsFor(sessionId);
   }
@@ -5477,7 +5651,11 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
   let session = await getSession(sessionId);
   // A summary that cannot be used ends nothing: the waiting Compact & Resume stays (CodeRabbit on #2019).
   if (!await savedSummaryUsable(sessionId, handoffId)) throw new Error('This summary can no longer be used. Start Compact & Resume again.');
-  const isGemini = normalizeChatProvider(session?.provider) === 'gemini';
+  const provider = normalizeChatProvider(session?.provider);
+  if (provider === 'agy') {
+    throw new Error('Use Rotate Prime or Compact & Resume to continue an AGY session from local history.');
+  }
+  const isGemini = provider === 'gemini';
   if (isGemini && bridgeMcpEndpointUrls() === null && geminiLocalMcpEnsurer) {
     await ensureGeminiLocalMcp();
     activeConversation = await controlledConversation(sessionId);
@@ -5519,9 +5697,353 @@ export async function cancelSessionCompaction(sessionId: string): Promise<Sessio
 
 /** Sessions whose account switch is running: a banner click and the autopilot can never race. */
 const geminiSwitchInFlight = new Set<string>();
+/** Sessions whose cross-provider Prime rotation is running: single-flight guard. */
+const primeRotationInFlight = new Set<string>();
+
+type AgyResumeDispatcher = (args: {
+  id: string;
+  sessionId: string;
+  text: string;
+  model?: string | null;
+  reasoningEffort?: AgyEffort | null;
+}) => Promise<unknown>;
+
+let agyResumeDispatcher: AgyResumeDispatcher | null = null;
+
+/** Injects `sendDesktopInput` from `index.ts` so `bridge.ts` can dispatch AGY resume turns cleanly. */
+export function setAgyResumeDispatcher(dispatcher: AgyResumeDispatcher | null): void {
+  agyResumeDispatcher = dispatcher;
+}
+
+/**
+ * Rotates a top-level local session between any pair of Prime providers
+ * (`gemini` ↔ `agy` ↔ `chatgpt`) using GemForge's deterministic local-history handoff brief,
+ * preserving the same local session id, project binding, saved plan, history lineage, and any
+ * active browser sub-agent fleet.
+ */
+export async function rotateSessionPrime(
+  sessionId: string,
+  request: PrimeRotationRequest,
+  options: { automatic?: boolean } = {}
+): Promise<PrimeRotationResult> {
+  if (primeRotationInFlight.has(sessionId) || geminiSwitchInFlight.has(sessionId)) {
+    throw new Error('prime_rotation_in_progress');
+  }
+  primeRotationInFlight.add(sessionId);
+  try {
+    return await rotateSessionPrimeNow(sessionId, request, options.automatic === true);
+  } finally {
+    primeRotationInFlight.delete(sessionId);
+  }
+}
+
+async function rotateSessionPrimeNow(
+  sessionId: string,
+  request: PrimeRotationRequest,
+  automatic: boolean
+): Promise<PrimeRotationResult> {
+  const targetProvider = request.provider;
+  if (!CHAT_PROVIDERS.includes(targetProvider)) throw new Error('invalid_target_provider');
+  const reason = request.reason ?? (automatic ? 'quota_failover' : 'manual');
+  const id = await controlledConversation(sessionId);
+  const session = await getSession(sessionId);
+  if (!session || session.conversationId !== id) throw new Error('conversation_changed');
+  if (session.origin?.kind === 'worker' || session.origin?.kind === 'helper' || goalWorkerChat(id)) {
+    throw new Error('worker_compaction_disabled');
+  }
+  if (isChatBlocked(id)) throw new Error('chat_blocked');
+  if (isAgySessionRunning(sessionId)) {
+    throw new Error(automatic ? 'turn_running' : 'Stop or wait for the running AGY turn before rotating Prime.');
+  }
+  if (runningToolCalls(id) > 0) {
+    throw new Error(automatic ? 'tools_running' : 'Wait for running tool calls to finish before rotating Prime.');
+  }
+  if (automatic && getConfig().ui.primeRotationAutopilot !== true) {
+    throw new Error('prime_rotation_autopilot_disabled');
+  }
+  const fromProvider = normalizeChatProvider(session.provider);
+  const assertStillRotatable = async (): Promise<void> => {
+    if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
+    const latest = await getSession(sessionId);
+    if (!latest || latest.conversationId !== id || normalizeChatProvider(latest.provider) !== fromProvider) {
+      throw new Error('conversation_changed');
+    }
+    if (latest.origin?.kind === 'worker' || latest.origin?.kind === 'helper' || goalWorkerChat(id)) {
+      throw new Error('worker_compaction_disabled');
+    }
+    if (isChatBlocked(id)) throw new Error('chat_blocked');
+    if (isAgySessionRunning(sessionId)) {
+      throw new Error(automatic ? 'turn_running' : 'Stop or wait for the running AGY turn before rotating Prime.');
+    }
+    if (runningToolCalls(id) > 0) {
+      throw new Error(automatic ? 'tools_running' : 'Wait for running tool calls to finish before rotating Prime.');
+    }
+    if (automatic && getConfig().ui.primeRotationAutopilot !== true) {
+      throw new Error('prime_rotation_autopilot_disabled');
+    }
+  };
+
+  // Target: AGY CLI (immediate local-history rebind + optional resume turn via `agy-session-runner`).
+  if (targetProvider === 'agy') {
+    const cfg = getConfig();
+    if (cfg.ui.agyEnabled !== true) throw new Error('Enable Antigravity CLI (AGY) in Settings before rotating to AGY.');
+    if (cfg.ui.projectLock === true && !session.projectId) {
+      throw new Error('Project Lock is active: bind this chat to a local project before rotating to AGY.');
+    }
+    const agyStatus = await probeAgyStatus();
+    await assertStillRotatable();
+    const freshCfg = getConfig();
+    if (freshCfg.ui.agyEnabled !== true) throw new Error('Enable Antigravity CLI (AGY) in Settings before rotating to AGY.');
+    if (!agyStatus.binaryFound) throw new Error(agyStatus.detail ?? 'Antigravity CLI (agy) was not found.');
+    if (agyStatus.state === 'auth_required' || agyStatus.authenticated === false) {
+      throw new Error(agyStatus.detail ?? 'Sign in to Antigravity CLI (agy) before rotating to AGY.');
+    }
+    if (agyStatus.state === 'error') throw new Error(agyStatus.detail ?? 'Antigravity CLI preflight failed.');
+
+    const rawModel = String(request.model ?? freshCfg.ui.agyModel ?? '').trim() || null;
+    const pinnedSuffix = agyModelRequiredEffort(rawModel);
+    const chosenEffort: AgyEffort = isAgyEffort(request.reasoningEffort)
+      ? request.reasoningEffort
+      : pinnedSuffix === 'xhigh'
+        ? 'xhigh'
+        : pinnedSuffix === 'high'
+          ? 'high'
+          : normalizeAgyEffort(freshCfg.ui.agyEffort);
+    const preset = verifyAgyModelPreset(rawModel, chosenEffort, agyStatus.models);
+    if (!preset.ok) throw new Error(preset.error);
+    const mode = isAgyMode(request.agyMode) ? request.agyMode : normalizeAgyMode(freshCfg.ui.agyMode);
+
+    const existingCont = continuationForSession(sessionId);
+    if (existingCont) {
+      if (resumeDispatchInFlight(existingCont)) throw new Error('resume_dispatch_in_flight');
+      await cancelResumeNow(sessionId);
+    }
+    await assertStillRotatable();
+
+    const brief = await synthesizeLocalHistoryBrief(sessionId, { reason });
+    await assertStillRotatable();
+    const nextConvId = `${AGY_PENDING_CONVERSATION_PREFIX}${randomUUID()}`.slice(0, 64);
+
+    geminiPrimeLeases.delete(id);
+    endActivity(id);
+    repairsInFlight.delete(id);
+
+    const startedTransfer = beginSwarmPrimeTransfer(id);
+    const frozen = startedTransfer ? freezeSwarmPrimeTransfer(id, nextConvId) : 'absent';
+    if (frozen === 'unavailable' || frozen === 'destination-taken') {
+      if (startedTransfer) cancelSwarmPrimeTransfer(id);
+      throw new Error('Could not freeze the active sub-agent fleet for Prime rotation.');
+    }
+
+    let moved = false;
+    try {
+      moved = await rebindLocalSession(sessionId, id, nextConvId, brief.handoffId, { toProvider: 'agy' });
+    } catch (err) {
+      if (frozen === 'frozen') thawSwarmPrimeTransfer(id);
+      if (startedTransfer) cancelSwarmPrimeTransfer(id);
+      throw err;
+    }
+    if (!moved) {
+      if (frozen === 'frozen') thawSwarmPrimeTransfer(id);
+      if (startedTransfer) cancelSwarmPrimeTransfer(id);
+      throw new Error('Could not move the local session to AGY.');
+    }
+    rebindConversation(sessionId, id, nextConvId);
+    moveChatWorkspace(id, nextConvId);
+    moveGoalObjective(id, nextConvId);
+    moveGoalSwitch(id, nextConvId);
+    retireGoalDraftsFor(id);
+    if (frozen === 'frozen') {
+      commitSwarmPrimeTransfer(id, nextConvId, 'agy');
+    }
+
+    clearPendingAgyHandoff(sessionId);
+    await recordSessionHandoff(sessionId, brief.handoffId, brief.summary.length, `prime rotation (${fromProvider} → agy)`).catch(() => undefined);
+    const targetDesc = preset.canonicalModel ? `AGY (${preset.canonicalModel}, ${chosenEffort}, ${mode})` : `AGY (${chosenEffort}, ${mode})`;
+    await recordSessionNote(sessionId, `Rotated Prime from ${providerDisplayName(fromProvider)} to ${targetDesc} from local history.`).catch(() => undefined);
+
+    const resumePrompt = buildAgyResumePrompt(brief.summary, fromProvider, reason);
+    let dispatched = false;
+    if (request.autoResume !== false && agyResumeDispatcher) {
+      const inputId = randomUUID().toLowerCase();
+      setAgyInputModeOverride(inputId, mode);
+      try {
+        await agyResumeDispatcher({
+          id: inputId,
+          sessionId,
+          text: resumePrompt,
+          model: preset.canonicalModel,
+          reasoningEffort: chosenEffort
+        });
+        dispatched = true;
+      } catch (err) {
+        clearAgyInputModeOverride(inputId);
+        queuePendingAgyHandoff(sessionId, brief.handoffId, resumePrompt);
+        logWarn(`bridge: AGY resume dispatch after Prime rotation failed for ${sessionId}; queued pending handoff instead (${err instanceof Error ? err.message : String(err)})`);
+      }
+    } else {
+      queuePendingAgyHandoff(sessionId, brief.handoffId, resumePrompt);
+    }
+
+    logInfo(`bridge: rotated Prime for ${sessionId} from ${fromProvider} to ${targetDesc} (handoff=${brief.handoffId}, dispatched=${dispatched})`);
+    changed();
+    return {
+      sessionId,
+      fromProvider,
+      toProvider: 'agy',
+      handoffId: brief.handoffId,
+      dispatched,
+      targetModel: preset.canonicalModel,
+      targetEffort: chosenEffort
+    };
+  }
+
+  // Target: Gemini Web (Profile 8 / paired Google slot).
+  if (targetProvider === 'gemini') {
+    const slots = mainGeminiBrowserOwner.listSlots().filter(entry => entry.valid);
+    const requestedSlot = request.geminiSlotId?.trim() || null;
+    const slot = requestedSlot
+      ? slots.find(entry => entry.id === requestedSlot)
+      : (slots.find(entry => entry.active) ?? slots[0]);
+    if (!slot) throw new Error('No verified Gemini browser account is paired. Pair one in Settings first.');
+    const explicitEffort = request.reasoningEffort && ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'pro'].includes(request.reasoningEffort)
+      ? (request.reasoningEffort as ReasoningEffort)
+      : undefined;
+
+    if (fromProvider === 'gemini') {
+      geminiSwitchInFlight.add(sessionId);
+      try {
+        await switchGeminiAndResumeNow(sessionId, slot.id, {
+          automatic,
+          ...(automatic ? { automaticTrigger: 'prime_rotation' as const } : {}),
+          ...(request.model ? { requestedModel: { model: request.model, reasoningEffort: explicitEffort ?? 'high' } } : {})
+        });
+      } finally {
+        geminiSwitchInFlight.delete(sessionId);
+      }
+      clearPendingAgyHandoff(sessionId);
+      const cont = continuationForSession(sessionId);
+      return {
+        sessionId,
+        fromProvider,
+        toProvider: 'gemini',
+        handoffId: cont?.handoffId ?? '',
+        dispatched: true,
+        targetSlotId: slot.id,
+        targetModel: request.model ?? null,
+        targetEffort: explicitEffort ?? 'high'
+      };
+    }
+
+    if (bridgeMcpEndpointUrls() === null && geminiLocalMcpEnsurer) {
+      await ensureGeminiLocalMcp();
+      await assertStillRotatable();
+    }
+    const freshSlot = mainGeminiBrowserOwner.listSlots().find(entry => entry.id === slot.id && entry.valid);
+    if (!freshSlot) throw new Error('Selected Gemini browser account slot is no longer verified.');
+    const catalog = getGeminiModels();
+    const successorMap = normalizeGeminiSuccessorMap(getConfig().ui.geminiSuccessorMap);
+    const resolveOpts = { activeTier: freshSlot.tier, availableTiers: [freshSlot.tier], slotId: freshSlot.id, successorMap };
+    const resolved = (request.model?.trim() ? resolveGeminiModel(request.model.trim(), catalog, resolveOpts) : null)
+      ?? resolveGeminiModel('gemini-flagship', catalog, resolveOpts);
+    if (!resolved) throw new Error('No Gemini model is available on the selected account slot.');
+    const wantedEffort: ReasoningEffort = explicitEffort && resolved.efforts.includes(explicitEffort)
+      ? explicitEffort
+      : (resolved.efforts.includes('high') ? 'high' : (resolved.efforts[0] ?? 'high'));
+
+    const existingCont = continuationForSession(sessionId);
+    if (existingCont) {
+      if (resumeDispatchInFlight(existingCont)) throw new Error('resume_dispatch_in_flight');
+      await cancelResumeNow(sessionId);
+      await assertStillRotatable();
+    }
+
+    clearPendingAgyHandoff(sessionId);
+    endActivity(id);
+    repairsInFlight.delete(id);
+    const opened = await openLocalHistoryResumeNow(sessionId, {
+      reason,
+      targetProvider: 'gemini',
+      automatic,
+      automaticTrigger: automatic ? 'prime_rotation' : undefined,
+      requestedModel: { model: resolved.id, reasoningEffort: wantedEffort }
+    });
+    if (!opened) throw new Error('Could not open local-history continuation to Gemini.');
+    if (isChatBlocked(id) || (automatic && getConfig().ui.primeRotationAutopilot !== true)) {
+      await cancelResumeNow(sessionId).catch(() => undefined);
+      throw new Error(isChatBlocked(id) ? 'chat_blocked' : 'prime_rotation_autopilot_disabled');
+    }
+    await recordSessionNote(sessionId, `Rotating Prime from ${providerDisplayName(fromProvider)} to Gemini (${resolved.label}, ${wantedEffort})…`, opened.token).catch(() => undefined);
+    await selectGeminiEnrollment(freshSlot.id);
+    queueResumeCommand(sessionId, opened.token, freshSlot.id, true);
+    await deliver();
+    changed();
+    return {
+      sessionId,
+      fromProvider,
+      toProvider: 'gemini',
+      handoffId: opened.handoffId ?? '',
+      dispatched: true,
+      targetSlotId: freshSlot.id,
+      targetModel: resolved.id,
+      targetEffort: wantedEffort
+    };
+  }
+
+  // Target: ChatGPT Web (Profile 2).
+  let requestedChatModel: { model: string; reasoningEffort: ReasoningEffort | null } | null = null;
+  if (request.model?.trim()) {
+    const catalog = getChatModels();
+    const resolved = catalog.models.length > 0 ? resolveChatModel(catalog.models, request.model.trim()) : null;
+    if (!resolved && catalog.state === 'ready' && catalog.models.length > 0) {
+      throw new Error(`ChatGPT model "${request.model.trim()}" is not in the observed catalog.`);
+    }
+    const effort = request.reasoningEffort && ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'pro'].includes(request.reasoningEffort)
+      ? (request.reasoningEffort as ReasoningEffort)
+      : (resolved?.efforts.includes('high') ? 'high' : resolved?.efforts[0] ?? null);
+    requestedChatModel = { model: resolved?.id ?? request.model.trim(), reasoningEffort: effort };
+  }
+
+  const existingCont = continuationForSession(sessionId);
+  if (existingCont) {
+    if (resumeDispatchInFlight(existingCont)) throw new Error('resume_dispatch_in_flight');
+    await cancelResumeNow(sessionId);
+    await assertStillRotatable();
+  }
+  clearPendingAgyHandoff(sessionId);
+  geminiPrimeLeases.delete(id);
+  endActivity(id);
+  repairsInFlight.delete(id);
+  const opened = await openLocalHistoryResumeNow(sessionId, {
+    reason,
+    targetProvider: 'chatgpt',
+    automatic,
+    automaticTrigger: automatic ? 'prime_rotation' : undefined,
+    ...(requestedChatModel ? { requestedModel: requestedChatModel } : {})
+  });
+  if (!opened) throw new Error('Could not open local-history continuation to ChatGPT.');
+  if (isChatBlocked(id) || (automatic && getConfig().ui.primeRotationAutopilot !== true)) {
+    await cancelResumeNow(sessionId).catch(() => undefined);
+    throw new Error(isChatBlocked(id) ? 'chat_blocked' : 'prime_rotation_autopilot_disabled');
+  }
+  await recordSessionNote(sessionId, `Rotating Prime from ${providerDisplayName(fromProvider)} to ChatGPT…`, opened.token).catch(() => undefined);
+  queueResumeCommand(sessionId, opened.token);
+  await deliver();
+  changed();
+  return {
+    sessionId,
+    fromProvider,
+    toProvider: 'chatgpt',
+    handoffId: opened.handoffId ?? '',
+    dispatched: true,
+    targetModel: requestedChatModel?.model ?? null,
+    targetEffort: requestedChatModel?.reasoningEffort ?? null
+  };
+}
 
 export interface SwitchGeminiOptions {
   automatic?: boolean;
+  automaticTrigger?: 'quota_autopilot' | 'prime_rotation';
   requestedModel?: {
     model: string;
     reasoningEffort?: ReasoningEffort | null;
@@ -5539,7 +6061,9 @@ export async function switchGeminiAndResume(
   targetSlotId: string,
   options: SwitchGeminiOptions = {}
 ): Promise<SessionControlsView> {
-  if (geminiSwitchInFlight.has(sessionId)) throw new Error('gemini_switch_in_progress');
+  if (geminiSwitchInFlight.has(sessionId) || primeRotationInFlight.has(sessionId)) {
+    throw new Error('gemini_switch_in_progress');
+  }
   geminiSwitchInFlight.add(sessionId);
   try {
     await switchGeminiAndResumeNow(sessionId, targetSlotId, options);
@@ -5555,14 +6079,22 @@ async function switchGeminiAndResumeNow(
   options: SwitchGeminiOptions = {}
 ): Promise<void> {
   const automatic = options.automatic === true;
+  const trigger: 'quota_autopilot' | 'prime_rotation' = options.automaticTrigger ?? 'quota_autopilot';
+  const autopilotEnabled = (): boolean =>
+    trigger === 'prime_rotation'
+      ? getConfig().ui.primeRotationAutopilot === true
+      : getConfig().ui.geminiQuotaAutopilot === true;
+  const autopilotDisabledError = trigger === 'prime_rotation'
+    ? 'prime_rotation_autopilot_disabled'
+    : 'gemini_quota_autopilot_disabled';
   const id = await controlledConversation(sessionId);
   if (goalWorkerChat(id)) throw new Error('worker_compaction_disabled');
   if (isChatBlocked(id)) throw new Error('chat_blocked');
   if (runningToolCalls(id) > 0) {
     throw new Error(automatic ? 'tools_running' : 'Wait for running tool calls to finish before switching Prime.');
   }
-  if (automatic && getConfig().ui.geminiQuotaAutopilot !== true) {
-    throw new Error('gemini_quota_autopilot_disabled');
+  if (automatic && !autopilotEnabled()) {
+    throw new Error(autopilotDisabledError);
   }
   let session = await getSession(sessionId);
   if (!session || session.conversationId !== id) throw new Error('conversation_changed');
@@ -5578,8 +6110,8 @@ async function switchGeminiAndResumeNow(
     if (runningToolCalls(id) > 0) {
       throw new Error(automatic ? 'tools_running' : 'Wait for running tool calls to finish before switching Prime.');
     }
-    if (automatic && getConfig().ui.geminiQuotaAutopilot !== true) {
-      throw new Error('gemini_quota_autopilot_disabled');
+    if (automatic && !autopilotEnabled()) {
+      throw new Error(autopilotDisabledError);
     }
     session = await getSession(sessionId);
     if (!session || session.conversationId !== id || normalizeChatProvider(session.provider) !== 'gemini') {
@@ -5629,8 +6161,8 @@ async function switchGeminiAndResumeNow(
   if (runningToolCalls(id) > 0) {
     throw new Error(automatic ? 'tools_running' : 'Wait for running tool calls to finish before switching Prime.');
   }
-  if (automatic && getConfig().ui.geminiQuotaAutopilot !== true) {
-    throw new Error('gemini_quota_autopilot_disabled');
+  if (automatic && !autopilotEnabled()) {
+    throw new Error(autopilotDisabledError);
   }
 
   // Preflight passed: freeze source Prime lease & activity before opening destination continuation.
@@ -5640,13 +6172,13 @@ async function switchGeminiAndResumeNow(
   const opened = await openLocalHistoryResumeNow(sessionId, {
     reason: 'quota_failover',
     automatic,
-    automaticTrigger: automatic ? 'quota_autopilot' : undefined,
+    automaticTrigger: automatic ? trigger : undefined,
     requestedModel: { model: resolved.id, reasoningEffort: wantedEffort }
   });
   if (!opened) throw new Error('Could not start local-history resume for this session');
-  if (isChatBlocked(id) || (automatic && getConfig().ui.geminiQuotaAutopilot !== true)) {
+  if (isChatBlocked(id) || (automatic && !autopilotEnabled())) {
     await cancelResumeNow(sessionId).catch(() => undefined);
-    throw new Error(isChatBlocked(id) ? 'chat_blocked' : 'gemini_quota_autopilot_disabled');
+    throw new Error(isChatBlocked(id) ? 'chat_blocked' : autopilotDisabledError);
   }
   await selectGeminiEnrollment(slot.id);
   queueResumeCommand(sessionId, opened.token, slot.id, true);
@@ -7365,10 +7897,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         logWarn(`projects: chat ${recordedSession} stays outside the project linked to ${chatgptProject}: ${error instanceof Error ? error.message : String(error)}`));
     }
     if (committed?.wake) wakeBrowserWork();
-    // Zero-stop quota autopilot: the durable error is committed; switch accounts off the request path.
+    // Zero-stop quota autopilot: the durable error is committed; switch accounts/providers off the request path.
     if (provider === 'gemini' && committed?.sessionId &&
         observations.some(item => item.kind === 'chat_error' && item.reason === 'gemini_quota_exhausted')) {
       void runGeminiQuotaAutopilot(committed.sessionId, id);
+    } else if (provider === 'chatgpt' && committed?.sessionId && getConfig().ui.primeRotationAutopilot === true &&
+        observations.some(item => item.kind === 'chat_error' && typeof item.text === 'string' &&
+          /\b(usage limit|reached (?:your|the) (?:current |hourly |daily |weekly )?(?:usage )?limit|limit resets|too many messages)\b/i.test(item.text))) {
+      void runCrossProviderQuotaAutopilot(committed.sessionId, id, 'chatgpt');
     }
     return json(res, 200, { sessionId: committed!.sessionId, stored: committed!.stored }, origin);
   }
@@ -10806,7 +11342,7 @@ function retryUnclaimedBrowserInputs(): Promise<void> {
       };
       try {
         const session = await getSession(row.sessionId);
-        if (!session || session.conversationId !== row.conversationId) continue;
+        if (!session || session.conversationId !== row.conversationId || !isBrowserProvider(normalizeChatProvider(session.provider))) continue;
         await wakeBrowserUrl(chatUrl(row.conversationId, normalizeChatProvider(session.provider)), false,
           getConfig().ui.backgroundChats === true, { current: stillOwned });
       } catch (error) {
@@ -11701,7 +12237,7 @@ export async function cancelAutomaticResumesNow(
     if (!entry.automatic) continue;
     if (options?.trigger && entry.automaticTrigger !== options.trigger) continue;
     if (sessionId && entry.sessionId !== sessionId) continue;
-    if (entry.automaticTrigger === 'quota_autopilot' &&
+    if ((entry.automaticTrigger === 'quota_autopilot' || entry.automaticTrigger === 'prime_rotation') &&
         (!sendUnattempted(entry.destinationSend) || entry.state === 'committing')) {
       await bumpSessionIntentRevisionNow(entry.sessionId);
       compactionWatch.delete(entry.from);
@@ -11898,8 +12434,11 @@ export function setBrowserOpener(open: ((url: string) => Promise<void>) | null):
   openInBrowser = open;
 }
 
-/** The one place this app writes a ChatGPT conversation URL. */
+/** The one place this app writes a ChatGPT or Gemini conversation URL. Refuses non-browser providers (`agy`). */
 export function chatUrl(conversationId: string, provider: ChatProvider = 'chatgpt'): string {
+  if (!isBrowserProvider(provider)) {
+    throw new Error(`Provider "${provider}" is not a browser surface and has no conversation URL`);
+  }
   return conversationUrl(provider, conversationId);
 }
 
@@ -11912,6 +12451,9 @@ export function commandUrl(
   sourceConversationId?: string | null,
   provider: ChatProvider = 'chatgpt'
 ): string {
+  if (!isBrowserProvider(provider)) {
+    throw new Error(`Provider "${provider}" is not a browser surface and has no command URL`);
+  }
   // Both a query and a fragment: ChatGPT is a single-page app that rewrites its own URL
   // during boot, and which of the two survives has changed between builds. The content
   // script accepts either, and redeeming still requires the extension's bearer token —
@@ -11972,15 +12514,18 @@ async function browserMayRouteRevival(spec: Extract<CommandSpec, { type: 'revive
   if (!owner || owner.id !== spec.agent) return false;
   if (spec.agent === PRIME_ID) {
     if (owner.role !== 'prime' || primeConversation(spec.runId) !== spec.conversationId) return false;
+    if (normalizeChatProvider(owner.provider) === 'agy') return false;
     const session = geminiPrimeLeases.has(spec.conversationId)
       ? null
       : await findSessionByConversation(spec.conversationId, { requireUnique: true });
+    if (session && normalizeChatProvider(session.provider) === 'agy') return false;
     const geminiPrime = geminiPrimeLeases.has(spec.conversationId) || normalizeChatProvider(session?.provider) === 'gemini';
     if (!geminiPrime || process.env.COS_GEMINI_STAGING === '1')
       return lane !== 'gemini-poll' && !dedicatedGeminiCompanion(req);
     return lane !== 'status' && !notChosenBrowser(req) && !staleCompanion(req) && mainGeminiRequestPermitted(req);
   }
   if (owner.role !== 'worker' || owner.runId !== spec.runId) return false;
+  if (!isBrowserProvider(normalizeChatProvider(owner.provider))) return false;
   if (normalizeChatProvider(owner.provider) !== 'gemini' || process.env.COS_GEMINI_STAGING === '1')
     return lane !== 'gemini-poll' && !dedicatedGeminiCompanion(req);
   // Revalidation checks custody of a previously received inert marker. It
@@ -12193,12 +12738,18 @@ async function captureRecordedBrief(
  */
 async function offerPlacement(command: Command): Promise<boolean> {
   const home = commandHomeConversation(command.spec);
-  const held = command.spec.type === 'resume' && home !== null && chatHolders(home).length > 0;
   let provider: ChatProvider;
   try { provider = await providerForCommand(command); } catch { return false; }
+  if (!isBrowserProvider(provider)) return false;
+  const sourceSession = command.spec.type === 'resume' ? await getSession(command.spec.sessionId) : null;
+  const crossProviderResume = command.spec.type === 'resume' && sourceSession !== null &&
+    normalizeChatProvider(sourceSession.provider) !== provider;
+  const held = command.spec.type === 'resume' && !crossProviderResume && home !== null && chatHolders(home).length > 0;
   const geminiCatalog = getGeminiModels();
   const mainGemini = isMainGeminiWorker(command) && provider === 'gemini';
   const mainGeminiResume = process.env.COS_GEMINI_STAGING !== '1' && command.spec.type === 'resume' && provider === 'gemini';
+  const crossProviderChatResume = command.spec.type === 'resume' && crossProviderResume && provider === 'chatgpt' &&
+    (browserWakeConnected() || needsOrdinaryChromeCompanion());
   // Only the native-approved model and profile may queue a main Gemini placement.
   // Browser wake presence can belong to another Chrome profile; an enrolled
   // Gemini browser can collect its own placement from its authenticated poll.
@@ -12216,14 +12767,15 @@ async function offerPlacement(command: Command): Promise<boolean> {
   }
   const worker = command.spec.type === 'worker' &&
     (browserWakeConnected() || mainGemini || (provider === 'chatgpt' && needsOrdinaryChromeCompanion()));
-  if (!worker && !mainGeminiResume && !held && (!home || home !== placementCollector)) return false;
+  if (!worker && !mainGeminiResume && !crossProviderChatResume && !held && (crossProviderResume || !home || home !== placementCollector)) return false;
   if (!commands.includes(command) || command.owner !== null) return false;
   // An enrolled MAIN Gemini worker or resume is always opened in its dedicated owned
   // window, even when ordinary ChatGPT chats use Background chats. The Gemini
   // placement remains proof-gated at handout; staging keeps its prior policy.
   const dedicatedMainGemini = (worker || command.spec.type === 'resume') && provider === 'gemini' && process.env.COS_GEMINI_STAGING !== '1';
   command.placement = {
-    conversationId: home,
+    // Cross-provider resumes never reuse a foreign provider's source conversation id as a home tab.
+    conversationId: crossProviderResume ? null : home,
     background: worker && getConfig().ui.backgroundChats === true && !dedicatedMainGemini,
     provider,
     ...(targetSlotId ? { targetSlotId } : {})
@@ -12233,7 +12785,7 @@ async function offerPlacement(command: Command): Promise<boolean> {
       offeredAt: Date.now(), eligiblePollWhileOfferedAt: null, handedOutAt: null
     });
   }
-  if (worker || mainGeminiResume || (held && home !== placementCollector)) wakeBrowserWork();
+  if (worker || mainGeminiResume || crossProviderChatResume || (held && home !== placementCollector)) wakeBrowserWork();
   return true;
 }
 
@@ -12261,13 +12813,17 @@ function pendingBrowserPlacement(
     if (geminiOnly && entry.placement.provider !== 'gemini') return false;
     const crossAccountGeminiResume = entry.spec.type === 'resume' && entry.placement.provider === 'gemini' &&
       Boolean(entry.spec.targetSlotId);
-    const routeMatches = entry.placement.conversationId === conversationId ||
+    const crossProviderChatResume = entry.spec.type === 'resume' && entry.placement.provider === 'chatgpt' &&
+      entry.placement.conversationId === null;
+    const routeMatches = (conversationId !== null && entry.placement.conversationId === conversationId) ||
       (conversationId === null && (
         entry.spec.type === 'worker' ||
+        (crossProviderChatResume && browser !== null) ||
         (entry.spec.type === 'resume' && crossAccountGeminiResume && browser !== null && authGeminiSlot?.slotId === entry.spec.targetSlotId) ||
-        (entry.spec.type === 'resume' && !crossAccountGeminiResume && browser !== null && entry.placement.conversationId !== null &&
-          (chatHolders(entry.placement.conversationId).includes(browser) ||
-            (entry.placement.provider === 'gemini' && process.env.COS_GEMINI_STAGING !== '1' && authGeminiSlot !== null)))
+        (entry.spec.type === 'resume' && !crossAccountGeminiResume && browser !== null && (
+          (entry.placement.conversationId !== null && chatHolders(entry.placement.conversationId).includes(browser)) ||
+          (entry.placement.provider === 'gemini' && process.env.COS_GEMINI_STAGING !== '1' && authGeminiSlot !== null)
+        ))
       ));
     if (!routeMatches) return false;
     if (entry.placement.provider !== 'gemini' || process.env.COS_GEMINI_STAGING === '1') return true;
@@ -13778,7 +14334,7 @@ function wakeProviderDeferredColdStart(conversationId: string, deferred: Provide
   if (Date.now() < repair.notBefore || providerHistoryBackoff(conversationId) !== null) return;
   const lifecycle = bridgeLifecycleEpoch;
   void getSession(repair.sessionId).then(session => {
-    if (session?.conversationId !== conversationId || !departureAllowsRepairFor(session, repair.reason, repair.episode)) return;
+    if (session?.conversationId !== conversationId || !isBrowserProvider(normalizeChatProvider(session.provider)) || !departureAllowsRepairFor(session, repair.reason, repair.episode)) return;
     const current = () => bridgeLifecycleEpoch === lifecycle && !bridgeShutdownRequested &&
       getConfig().ui.browserOnly !== true &&
       repairsInFlight.get(conversationId) === repair &&
@@ -13930,7 +14486,7 @@ function queueBrowserRecovery(
     const ticket = continuationForSession(sessionId);
     const lifecycle = bridgeLifecycleEpoch;
     void getSession(sessionId).then(session => {
-      if (session?.conversationId !== conversationId || !departureAllowsRepairFor(session, reason, episode)) return;
+      if (session?.conversationId !== conversationId || !isBrowserProvider(normalizeChatProvider(session.provider)) || !departureAllowsRepairFor(session, reason, episode)) return;
       const current = () => bridgeLifecycleEpoch === lifecycle && !bridgeShutdownRequested &&
         getConfig().ui.browserOnly !== true &&
         repairsInFlight.get(conversationId) === repair && repair.state === 'queued' &&
@@ -16679,10 +17235,13 @@ async function openFreshChatInBrowser(command: Command): Promise<void> {
     // difference, and the window it opens is only ever spent by a browser failing to appear.
     if (!browserPresent()) lastBrowserLaunchAt = Date.now();
     command.progress = { ...command.progress, opened: 'os' };
+    const sourceSession = command.spec.type === 'resume' ? await getSession(command.spec.sessionId) : null;
+    const crossProviderResume = command.spec.type === 'resume' && sourceSession !== null &&
+      normalizeChatProvider(sourceSession.provider) !== provider;
     await openInBrowser(
       command.spec.type === 'worker'
         ? commandUrl(command.id, command.spec.model, command.spec.reasoningEffort, null, null, provider)
-        : commandUrl(command.id, null, null, commandProject(command), commandHomeConversation(command.spec), provider)
+        : commandUrl(command.id, null, null, crossProviderResume ? null : commandProject(command), crossProviderResume ? null : commandHomeConversation(command.spec), provider)
     );
   } catch (err) {
     // One command is one browser-open attempt. A rejected opener can never produce an ACK,
@@ -16695,13 +17254,21 @@ async function openFreshChatInBrowser(command: Command): Promise<void> {
   }
 }
 
-/** Provider routing follows the exact parent session, never an opaque route id or selected tab. */
+/** Provider routing follows the continuation's declared destination provider, or the session for legacy resumes. */
 async function providerForCommand(command: Command): Promise<ChatProvider> {
   if (command.spec.type === 'resume') {
+    const continuation = continuationByToken(command.spec.token);
+    if (continuation) {
+      return continuation.provider === 'gemini' ? 'gemini' : 'chatgpt';
+    }
     const session = await getSession(command.spec.sessionId);
     // A pre-provider legacy resume has no setting to inherit; its documented migration
     // default is ChatGPT. Never derive this from the opaque conversation ID.
-    return normalizeChatProvider(session?.provider);
+    const fallback = normalizeChatProvider(session?.provider);
+    if (!isBrowserProvider(fallback)) {
+      throw new Error('Resume command has no browser target provider');
+    }
+    return fallback;
   }
   if (command.spec.type === 'worker') {
     const { runId, agent, provider } = command.spec;

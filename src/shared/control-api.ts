@@ -38,6 +38,7 @@ export const CONTROL_API_ACTION_ROUTES = [
   'POST /v1/workers/{ownerId}/ack',
   'POST /v1/sessions/{id}/stop',
   'POST /v1/sessions/{id}/compact',
+  'POST /v1/sessions/{id}/rotate',
   'POST /v1/app/quit',
   'POST /v1/agy/runs',
   'POST /v1/agy/runs/{id}/stop'
@@ -431,3 +432,4 @@ export interface ControlApiAgyRunResult {
 }
 
 export type ControlApiAgyStopResult = import('./agy.js').AgyStopResult;
+export type ControlApiRotateResult = import('./agy.js').PrimeRotationResult;

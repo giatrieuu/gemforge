@@ -394,18 +394,6 @@
                   <span class="setting-text"><b>Available Gemini models</b><em id="geminiModelStatus">Read model choices from your paired Gemini account.</em><em id="geminiContextStatus">Provider context and quota unknown.</em></span>
                   <button class="btn" id="refreshGeminiModels" type="button">Refresh</button>
                 </div>
-                <label class="setting">
-                  <span class="setting-text"><b>Antigravity CLI (AGY)</b><em>Enable the local Antigravity CLI adapter in read-only plan and sandbox mode with High reasoning.</em><em id="agyStatusText" translate="no">AGY: unchecked</em></span>
-                  <input id="agyEnabled" type="checkbox" />
-                </label>
-                <div class="setting">
-                  <span class="setting-text"><b>AGY model</b><em>Optional model override and reasoning effort for local Antigravity CLI runs.</em></span>
-                  <div class="setup-profile-controls">
-                    <select id="agyEffort" class="language-select" aria-label="AGY reasoning effort"><option value="high">High</option><option value="xhigh">Extra high</option></select>
-                    <input id="agyModel" type="text" maxlength="80" placeholder="Default AGY model" aria-label="AGY model" />
-                    <button class="btn" id="refreshAgyStatus" type="button">Check</button>
-                  </div>
-                </div>
               </div>
             </section>
           </div>
@@ -1295,11 +1283,45 @@
                 <div data-agents-page="models" class="settings-surface pane">
                   <div class="setting"><span class="setting-text"><b>Available ChatGPT models</b><em id="chatModelStatus">Read model choices from your account.</em></span><button class="btn" id="refreshChatModels" type="button">Refresh</button></div>
                   <div class="setting"><span class="setting-text"><b id="defaultChatModelTitle">Default new-chat model</b><em>Used when you start a new chat. A chat you continue keeps its own model.</em></span><select id="defaultChatModel" aria-labelledby="defaultChatModelTitle"><option value="">Automatic</option></select></div>
-                  <div class="setting"><span class="setting-text"><b id="newChatProviderTitle">New-chat provider</b><em>Choose the native chat surface for new sessions. Existing sessions keep their provider.</em></span><select id="newChatProvider" aria-labelledby="newChatProviderTitle"><option value="chatgpt">ChatGPT</option><option value="gemini" translate="no">Gemini</option></select></div>
+                  <div class="setting"><span class="setting-text"><b id="newChatProviderTitle">New-chat provider</b><em>Choose the default Prime provider for new sessions. Existing sessions can be rotated anytime with Rotate Prime.</em></span><select id="newChatProvider" aria-labelledby="newChatProviderTitle"><option value="gemini" translate="no">Gemini</option><option value="agy" translate="no">AGY CLI</option><option value="chatgpt">ChatGPT</option></select></div>
                   <div class="setting"><span class="setting-text"><b id="defaultChatReasoningTitle">Default new-chat reasoning</b><em>Used with the ordinary chat model above; workers and helpers keep their own defaults.</em></span><select id="defaultChatReasoning" aria-labelledby="defaultChatReasoningTitle"><option value="">Automatic</option></select></div>
                   <div class="setting"><span class="setting-text"><b id="workerModelTitle">Default sub-agent model</b><em>Used when a sub-agent starts. The app checks it in ChatGPT first.</em></span><select id="workerModel" aria-labelledby="workerModelTitle"><option value="" disabled>No observed choices</option></select></div>
                   <div class="setting"><span class="setting-text"><b id="workerReasoningTitle">Default sub-agent reasoning</b><em>Used with the sub-agent model above.</em></span><select id="workerReasoning" aria-labelledby="workerReasoningTitle"><option value="" disabled>No observed choices</option></select></div>
                   </div>
+                <header data-agents-page="models" class="settings-section-head automation-section-head"><div><h2 class="settings-section-title">Antigravity CLI (AGY) &amp; Prime Rotation</h2><p>Run local <code>agy</code> as a rotating Prime alongside Gemini Web and ChatGPT Web (with optional Chrome worker delegation and live quota view).</p></div></header>
+                <div data-agents-page="models" class="settings-surface pane">
+                  <label class="setting">
+                    <span class="setting-text"><b>Antigravity CLI (AGY)</b><em>Enable local <code>agy</code> CLI as a Prime provider and advisor. Uses its own OS keyring login (separate from Chrome profiles).</em><em id="agyStatusText" translate="no">AGY: unchecked</em><em id="agyUsageText" class="agy-usage-line" translate="no">Quota: click Check to read live usage from agy.</em></span>
+                    <input id="agyEnabled" type="checkbox" />
+                  </label>
+                  <div class="setting">
+                    <span class="setting-text"><b id="agyModeTitle">AGY execution mode</b><em><b>Auto</b> allows workspace edits, sandboxed commands, and Chrome worker spawning. <b>Plan</b> stays strictly read-only. Never uses skip-permissions.</em></span>
+                    <select id="agyMode" class="language-select" aria-labelledby="agyModeTitle"><option value="auto">Auto (edits + sandbox)</option><option value="plan">Plan (read-only)</option></select>
+                  </div>
+                  <div class="setting">
+                    <span class="setting-text"><b>AGY model &amp; effort</b><em>Choose from eligible High / Extra high models discovered by <code>agy models</code>. Models below High are blocked.</em></span>
+                    <div class="setup-profile-controls">
+                      <select id="agyEffort" class="language-select" aria-label="AGY reasoning effort"><option value="high">High</option><option value="xhigh">Extra high</option></select>
+                      <select id="agyModel" class="language-select" aria-label="AGY model" translate="no"><option value="">Default AGY model</option></select>
+                      <button class="btn" id="refreshAgyStatus" type="button">Check</button>
+                    </div>
+                  </div>
+                  <label class="setting">
+                    <span class="setting-text"><b>Auto-rotate Prime on quota limit</b><em>Automatically move a chat from local history across Gemini Web, AGY (Claude &amp; Gemini pools), and ChatGPT Web when the current Prime hits its usage limit.</em></span>
+                    <input id="primeRotationAutopilot" type="checkbox" />
+                  </label>
+                  <div class="setting">
+                    <span class="setting-text"><b id="primeRotationOrderTitle">Prime rotation priority</b><em>Fallback order used when automatic rotation runs. Same-tier Gemini backup accounts and sibling AGY quota pools are checked first.</em></span>
+                    <select id="primeRotationOrder" class="language-select" aria-labelledby="primeRotationOrderTitle" translate="no">
+                      <option value="gemini,agy,chatgpt">Gemini → AGY → ChatGPT</option>
+                      <option value="agy,gemini,chatgpt">AGY → Gemini → ChatGPT</option>
+                      <option value="gemini,chatgpt,agy">Gemini → ChatGPT → AGY</option>
+                      <option value="agy,chatgpt,gemini">AGY → ChatGPT → Gemini</option>
+                      <option value="chatgpt,gemini,agy">ChatGPT → Gemini → AGY</option>
+                      <option value="chatgpt,agy,gemini">ChatGPT → AGY → Gemini</option>
+                    </select>
+                  </div>
+                </div>
                 <header data-agents-page="models" class="settings-section-head automation-section-head"><div><h2 class="settings-section-title">API provider</h2><p>Set the provider, model, and credentials for API-based decisions.</p></div></header>
                 <div data-agents-page="models" class="settings-surface pane">
                   <div class="setting">
@@ -1645,6 +1667,15 @@
                     </div>
                   </details>
                   <button id="createPlan" type="button"><i class="ico ph ph-list-checks" aria-hidden="true"></i><span>Plan</span></button>
+                  <div id="primeProviderSwitch" class="gemini-chat-mode-switch" role="radiogroup" aria-label="New chat Prime provider" title="Choose Prime provider for this new chat">
+                    <button type="button" role="radio" data-prime-provider="gemini" aria-checked="true" translate="no">Gemini</button>
+                    <button type="button" role="radio" data-prime-provider="agy" aria-checked="false" translate="no">AGY</button>
+                    <button type="button" role="radio" data-prime-provider="chatgpt" aria-checked="false" translate="no">GPT</button>
+                  </div>
+                  <div id="agyModeSwitch" class="gemini-chat-mode-switch" role="radiogroup" aria-label="AGY mode" title="AGY execution mode: Auto (workspace edits + sandbox + workers) or Plan (read-only)" hidden>
+                    <button type="button" role="radio" data-agy-mode="auto" aria-checked="true">Auto</button>
+                    <button type="button" role="radio" data-agy-mode="plan" aria-checked="false">Plan</button>
+                  </div>
                   <div id="geminiChatModeSwitch" class="gemini-chat-mode-switch" role="radiogroup" aria-label="Gemini mode" hidden>
                     <button type="button" role="radio" id="geminiChatModeChat" data-gemini-chat-mode="chat" aria-checked="true">Chat</button>
                     <button type="button" role="radio" id="geminiChatModeTask" data-gemini-chat-mode="task" aria-checked="false">Task</button>
@@ -1659,6 +1690,20 @@
                   </label>
                   <button class="composer-dictation-button" id="dictationButton" type="button" aria-label="Start dictation" aria-pressed="false" aria-describedby="dictationStatus" data-state="idle" title="Start dictation" hidden disabled><i class="ico ph ph-microphone" aria-hidden="true"></i><span class="dictation-recording-dot" aria-hidden="true"></span></button>
                 </div>
+                <details class="composer-menu rotate-prime-menu" id="rotatePrimeMenu" hidden>
+                  <summary title="Rotate Prime provider (local-history handoff)"><i class="ico ph ph-arrows-left-right" aria-hidden="true"></i><span id="rotatePrimeLabel" translate="no">Gemini</span><svg class="disclosure-chevron dropdown-chevron picker-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg></summary>
+                  <div class="composer-popover rotate-prime-popover">
+                    <div class="power-header">
+                      <div class="power-caption">
+                        <strong>Rotate Prime</strong>
+                        <span>Switch mid-session from local history</span>
+                      </div>
+                      <button class="btn model-reload" id="refreshRotatePrime" data-keep-menu="true" type="button" title="Refresh AGY quota &amp; accounts" aria-label="Refresh quota"><i class="ico ph ph-arrow-clockwise" aria-hidden="true"></i></button>
+                    </div>
+                    <div id="rotatePrimeOptions" class="rotate-prime-list"></div>
+                    <p id="rotatePrimeStatus" class="muted rotate-prime-note" role="status"></p>
+                  </div>
+                </details>
                 <div class="context-meter" id="contextMeter">
                   <span id="contextMeterNotice" class="sr-only" role="status" aria-live="polite"></span>
                   <button type="button" id="contextMeterButton" aria-label="Estimated session context" aria-describedby="contextMeterNotice" aria-expanded="false" aria-controls="contextMeterInfo">
@@ -1708,6 +1753,22 @@
                     <div id="geminiComposerModelChoices" role="group" aria-label="Gemini model"><div class="model-list-clip"><div id="geminiComposerModelOptions"></div></div></div>
                     <label hidden>Gemini model<select id="geminiComposerModel" aria-label="Gemini model"></select></label>
                     <label hidden>Reasoning<select id="geminiComposerReasoning" aria-label="Reasoning effort"></select></label>
+                  </div>
+                </details>
+                <details class="composer-menu model-menu" id="agyModelMenu" hidden>
+                  <summary><span id="agyComposerModelLabel" translate="no">AGY · Default</span><svg class="disclosure-chevron dropdown-chevron picker-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg></summary>
+                  <div class="composer-popover rotate-prime-popover">
+                    <p id="agyComposerModelStatus" class="muted" role="status" hidden></p>
+                    <div class="power-header">
+                      <div class="power-caption">
+                        <strong>AGY reasoning &amp; model</strong>
+                        <span id="agyComposerPowerModel" translate="no">Default · auto+sandbox</span>
+                      </div>
+                      <button class="btn model-reload" id="refreshComposerAgyModels" data-keep-menu="true" type="button" title="Reload AGY models &amp; quota" aria-label="Reload AGY models"><i class="ico ph ph-arrow-clockwise" aria-hidden="true"></i></button>
+                    </div>
+                    <p id="agyComposerUsage" class="agy-usage-pill" translate="no" hidden></p>
+                    <div id="agyComposerEffortChoices" class="gemini-effort-choices" role="group" aria-label="AGY reasoning effort"></div>
+                    <div id="agyComposerModelOptions" class="rotate-prime-list" role="group" aria-label="AGY model"></div>
                   </div>
                 </details>
                 <button class="btn" id="generateFinishGoal" type="button" hidden>Generate Goal</button>

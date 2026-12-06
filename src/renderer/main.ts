@@ -33,6 +33,9 @@ import { initPet } from './pet.js';
 import { initPets } from './pets.js';
 import { initSkillsLibrary } from './skills-library.js';
 import { initScheduled } from './scheduled.js';
+import { agyModelRequiredEffort, normalizeAgyMode } from '../shared/agy.js';
+import { normalizePrimeRotationOrder } from '../shared/chat-provider.js';
+import { getLastAgyStatus, paintAgySettingsStatus, populateAgyModelSelect, setLastAgyStatus } from './agy-ui.js';
 import { initWhatsNew } from './whats-new.js';
 import { initTour } from './tour.js';
 import { playSoundCue } from './sound-cues.js';
@@ -264,7 +267,11 @@ void refreshGeminiEnrollment();
 /** Gemini Web uses a paired local MCP endpoint; the ChatGPT tunnel can remain connected. */
 const geminiBridgeReady = (next: AppState): boolean => next.status.localMcpReady === true;
 const selectedConnectionRunning = (next: AppState): boolean =>
-  next.config.ui.newChatProvider === 'gemini' ? geminiBridgeReady(next) : isRunning(next.status.state);
+  next.config.ui.newChatProvider === 'agy'
+    ? next.config.ui.agyEnabled === true
+    : next.config.ui.newChatProvider === 'gemini'
+      ? geminiBridgeReady(next)
+      : isRunning(next.status.state);
 const scheduled = initScheduled({
   list: () => api.listSchedules(),
   pause: (sessionId, paused) => api.pauseSchedule(sessionId, paused),
@@ -1133,7 +1140,10 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
       geminiQuotaAutopilot: $<HTMLInputElement>('geminiQuotaAutopilot').checked,
       agyEnabled: $<HTMLInputElement>('agyEnabled').checked,
       agyEffort: ($<HTMLSelectElement>('agyEffort').value === 'xhigh' ? 'xhigh' : 'high') as Config['ui']['agyEffort'],
-      agyModel: $<HTMLInputElement>('agyModel').value.trim() || undefined,
+      agyMode: normalizeAgyMode($<HTMLSelectElement>('agyMode').value),
+      agyModel: $<HTMLSelectElement>('agyModel').value.trim() || undefined,
+      primeRotationAutopilot: $<HTMLInputElement>('primeRotationAutopilot').checked,
+      primeRotationOrder: normalizePrimeRotationOrder($<HTMLSelectElement>('primeRotationOrder').value.split(',')),
       projectLock: $<HTMLInputElement>('projectLockSetting').checked,
       defaultChatModel: $<HTMLSelectElement>('defaultChatModel').value || undefined,
       newChatProvider: $<HTMLSelectElement>('newChatProvider').value as Config['ui']['newChatProvider'],
@@ -1288,8 +1298,18 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']):
     if (state && (!requestedSettings || requestedSettings.ui.agyEffort === patch.ui.agyEffort)) {
       $<HTMLSelectElement>('agyEffort').value = state.config.ui.agyEffort === 'xhigh' ? 'xhigh' : 'high';
     }
+    if (state && (!requestedSettings || requestedSettings.ui.agyMode === patch.ui.agyMode)) {
+      $<HTMLSelectElement>('agyMode').value = normalizeAgyMode(state.config.ui.agyMode);
+    }
     if (state && (!requestedSettings || requestedSettings.ui.agyModel === patch.ui.agyModel)) {
-      $<HTMLInputElement>('agyModel').value = state.config.ui.agyModel ?? '';
+      const sel = $<HTMLSelectElement>('agyModel');
+      populateAgyModelSelect(sel, getLastAgyStatus(), state.config.ui.agyModel ?? '');
+    }
+    if (state && (!requestedSettings || requestedSettings.ui.primeRotationAutopilot === patch.ui.primeRotationAutopilot)) {
+      $<HTMLInputElement>('primeRotationAutopilot').checked = state.config.ui.primeRotationAutopilot === true;
+    }
+    if (state && (!requestedSettings || JSON.stringify(requestedSettings.ui.primeRotationOrder) === JSON.stringify(patch.ui.primeRotationOrder))) {
+      $<HTMLSelectElement>('primeRotationOrder').value = normalizePrimeRotationOrder(state.config.ui.primeRotationOrder).join(',');
     }
     if (state && (!requestedSettings || requestedSettings.ui.dualBrainVerify === patch.ui.dualBrainVerify)) {
       $<HTMLInputElement>('dualBrainVerify').checked = state.config.ui.dualBrainVerify === true;
@@ -1375,7 +1395,7 @@ function missingStep(
   if (config.roots.length === 0 && requiresApprovedFilesystemRoot(config)) {
     return { step: 'folder', text: t("Choose a folder to share — step {0}.", [setupStepNumber('folder')]) };
   }
-  if (config.ui.newChatProvider === 'gemini') return null;
+  if (config.ui.newChatProvider === 'gemini' || config.ui.newChatProvider === 'agy') return null;
   if (config.tunnel.kind === 'openai') {
     if (!TUNNEL_ID_PATTERN.test(values.tunnelId)) {
       return { step: 'tunnel', text: t("Create a tunnel and paste its ID — step {0}.", [setupStepNumber('tunnel')]) };
@@ -1447,13 +1467,23 @@ function paintAccess(next: AppState): void {
   const macConsent = next.platform?.family === 'macos' && level === 'full' && !!access &&
     (access.screen !== 'granted' || access.accessibility !== 'granted');
   const note = $('accessNote');
-  const geminiSelected = next.config.ui.newChatProvider === 'gemini';
+  const selectedProvider = next.config.ui.newChatProvider;
+  const geminiSelected = selectedProvider === 'gemini';
+  const agySelected = selectedProvider === 'agy';
   const text = () => level === 'read'
-    ? t(geminiSelected ? "Gemini can only read files. Choose another option so it can edit files and run commands." : "ChatGPT can only read files. Choose another option so it can edit files and run commands.")
+    ? t(agySelected
+      ? "AGY can only read files (Plan mode). Choose another option so Auto mode can edit files and run commands."
+      : geminiSelected
+        ? "Gemini can only read files. Choose another option so it can edit files and run commands."
+        : "ChatGPT can only read files. Choose another option so it can edit files and run commands.")
     : level === 'custom'
       ? accessWorks(next)
         ? t("Custom permissions, set in Workspace.")
-        : t(geminiSelected ? "These permissions keep Gemini from editing files or running commands. Choose an option above, or change them in Workspace." : "These permissions keep ChatGPT from editing files or running commands. Choose an option above, or change them in Workspace.")
+        : t(agySelected
+          ? "These permissions keep AGY Auto mode from editing files or running commands. Choose an option above, or change them in Workspace."
+          : geminiSelected
+            ? "These permissions keep Gemini from editing files or running commands. Choose an option above, or change them in Workspace."
+            : "These permissions keep ChatGPT from editing files or running commands. Choose an option above, or change them in Workspace.")
       : macConsent
         ? t("On macOS, desktop control also needs Screen Recording and Accessibility in System Settings.")
         : '';
@@ -2283,10 +2313,40 @@ function apply(next: AppState): void {
     previousState ? (previousState.config.ui.agyEffort === 'xhigh' ? 'xhigh' : 'high') : undefined
   );
   applyValue(
-    $<HTMLInputElement>('agyModel'),
-    config.ui.agyModel ?? '',
-    previousState ? (previousState.config.ui.agyModel ?? '') : undefined
+    $<HTMLSelectElement>('agyMode'),
+    normalizeAgyMode(config.ui.agyMode),
+    previousState ? normalizeAgyMode(previousState.config.ui.agyMode) : undefined
   );
+  const agyModelEl = $<HTMLSelectElement>('agyModel');
+  const agyStatus = getLastAgyStatus();
+  const canonicalAgy = (raw: string | null | undefined): string => {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed) return '';
+    return agyStatus?.models.find(m => m.id === trimmed || m.label === trimmed)?.id ?? trimmed;
+  };
+  const nextAgyModel = canonicalAgy(config.ui.agyModel);
+  const prevAgyModel = previousState ? canonicalAgy(previousState.config.ui.agyModel) : undefined;
+  const modelChangedFromHost = prevAgyModel !== undefined && prevAgyModel !== nextAgyModel;
+  const agyModelDirty = agyModelEl.dataset.edited === 'true' && !modelChangedFromHost;
+  populateAgyModelSelect(agyModelEl, agyStatus, agyModelDirty ? agyModelEl.value : nextAgyModel);
+  if (!agyModelDirty) {
+    delete agyModelEl.dataset.edited;
+    applyValue(agyModelEl, nextAgyModel, prevAgyModel);
+  }
+  applyChecked(
+    $<HTMLInputElement>('primeRotationAutopilot'),
+    config.ui.primeRotationAutopilot === true,
+    previousState ? previousState.config.ui.primeRotationAutopilot === true : undefined
+  );
+  applyValue(
+    $<HTMLSelectElement>('primeRotationOrder'),
+    normalizePrimeRotationOrder(config.ui.primeRotationOrder).join(','),
+    previousState ? normalizePrimeRotationOrder(previousState.config.ui.primeRotationOrder).join(',') : undefined
+  );
+  if (config.ui.agyEnabled === true && !getLastAgyStatus() && !agyInitialProbeStarted) {
+    agyInitialProbeStarted = true;
+    void refreshAgyStatusView(false);
+  }
   applyChecked(
     $<HTMLInputElement>('dualBrainVerify'),
     config.ui.dualBrainVerify === true,
@@ -3495,7 +3555,9 @@ for (const id of [
   'geminiQuotaAutopilot',
   'agyEnabled',
   'agyEffort',
-  'agyModel',
+  'agyMode',
+  'primeRotationAutopilot',
+  'primeRotationOrder',
   'dualBrainVerify',
   'geminiWorkerFirst',
   'geminiContextMode',
@@ -3516,6 +3578,7 @@ $('ghostBrowserToggle').addEventListener('click', () => {
 $('ghostBrowserPeek').addEventListener('click', () => {
   void setGhostMode(false, true);
 });
+let agyInitialProbeStarted = false;
 async function refreshAgyStatusView(refreshFlag: boolean): Promise<void> {
   const statusNode = $('agyStatusText');
   if (!api.agyStatus) return;
@@ -3525,14 +3588,27 @@ async function refreshAgyStatusView(refreshFlag: boolean): Promise<void> {
     statusNode.textContent = 'AGY: check failed';
     return;
   }
-  const bits = [`AGY: ${res.state}`];
-  if (res.version) bits.push(`v${res.version}`);
-  if (res.authenticated === true) bits.push(`${res.models.length} models`);
-  else if (res.authenticated === false) bits.push('auth required');
-  bits.push(`plan+sandbox · ${res.configuredEffort}`);
-  if (res.detail && res.state !== 'ready') bits.push(res.detail);
-  statusNode.textContent = bits.join(' · ');
+  setLastAgyStatus(res);
+  paintAgySettingsStatus(res, state?.config.ui.agyModel ?? '');
 }
+$('agyModel').addEventListener('change', () => {
+  const select = $<HTMLSelectElement>('agyModel');
+  select.dataset.edited = 'true';
+  const chosen = select.value;
+  const pinned = agyModelRequiredEffort(chosen);
+  const effEl = $<HTMLSelectElement>('agyEffort');
+  if ((pinned === 'high' || pinned === 'xhigh') && effEl.value !== pinned) {
+    effEl.value = pinned;
+  }
+  void save().finally(() => {
+    delete select.dataset.edited;
+  });
+});
+$('agyEnabled').addEventListener('change', () => {
+  if ($<HTMLInputElement>('agyEnabled').checked && !getLastAgyStatus()) {
+    void refreshAgyStatusView(false);
+  }
+});
 $('refreshAgyStatus').addEventListener('click', () => {
   void refreshAgyStatusView(true);
 });

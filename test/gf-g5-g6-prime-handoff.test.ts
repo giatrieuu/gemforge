@@ -72,7 +72,7 @@ vi.mock('../src/main/mcp/persistent-paths.js', () => ({
   forgetSurfaceTokens: vi.fn(async () => undefined)
 }));
 
-const { CHAT_PROVIDERS } = await import('../src/shared/chat-provider.js');
+const { BROWSER_PROVIDERS, CHAT_PROVIDERS } = await import('../src/shared/chat-provider.js');
 const { resolveGeminiModel } = await import('../src/shared/gemini-models.js');
 const { defaultConfig, getConfig, initConfigPath, loadConfig, saveConfig } = await import('../src/main/config.js');
 const { flushDurable, initDurableStore, resetDurableForTests, writeDurableNow } = await import('../src/main/durable.js');
@@ -493,9 +493,11 @@ describe('Stage 2 Step 3.1 (G5 & G6 Multi-Backend / Preset Confirmation & Prime 
     await removeTempDir(dir);
   });
 
-  it('keeps ui.geminiQuotaAutopilot opt-in by default, keeps CHAT_PROVIDERS limited to chatgpt/gemini, and permits manual failover when unexhausted or disabled', async () => {
-    expect(CHAT_PROVIDERS).toEqual(['chatgpt', 'gemini']);
+  it('keeps ui.geminiQuotaAutopilot opt-in by default, keeps BROWSER_PROVIDERS limited to chatgpt/gemini, and permits manual failover when unexhausted or disabled', async () => {
+    expect(BROWSER_PROVIDERS).toEqual(['chatgpt', 'gemini']);
+    expect(CHAT_PROVIDERS).toEqual(['chatgpt', 'gemini', 'agy']);
     expect(defaultConfig().ui.geminiQuotaAutopilot).toBe(false);
+    expect(defaultConfig().ui.primeRotationAutopilot).toBe(false);
 
     // Omitted field parses to false on upgrade; explicit true stays opt-in.
     await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...defaultConfig(), ui: { theme: 'dark' } }), 'utf8');

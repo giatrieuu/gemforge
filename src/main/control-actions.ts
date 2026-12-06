@@ -1,25 +1,26 @@
 import { z } from 'zod';
 import { serveWorkerAction } from './control-workers.js';
 import { resolveChatModel } from '../shared/chat-models.js';
-import { CHAT_PROVIDERS, normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
+import { CHAT_PROVIDERS, normalizeChatProvider, providerDisplayName, type ChatProvider } from '../shared/chat-provider.js';
 import type {
   ControlApiAgyRunResult,
   ControlApiAgyStopResult,
   ControlApiCancelResult,
   ControlApiCompactResult,
   ControlApiQuitResult,
+  ControlApiRotateResult,
   ControlApiSendResult,
   ControlApiStopResult
 } from '../shared/control-api.js';
-import { AGY_EFFORTS } from '../shared/agy.js';
+import { AGY_EFFORTS, AGY_MODES, isAgyEffort } from '../shared/agy.js';
 import { admitAgyTurn, stopAgyTurn } from './agy.js';
 import { normalizeGeminiSuccessorMap, resolveGeminiModel } from '../shared/gemini-models.js';
 import { REASONING_EFFORTS } from '../shared/session.js';
 import type { ReasoningEffort } from '../shared/session.js';
 import { getChatModels } from './chat-models.js';
 import { getGeminiModels } from './gemini-models.js';
-import { mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
-import { compactSession, stopSessionTurn } from './bridge.js';
+import { GEMINI_SLOT_PATTERN, mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
+import { compactSession, rotateSessionPrime, stopSessionTurn } from './bridge.js';
 import type { SessionControlsView } from './bridge.js';
 import { getConfig } from './config.js';
 import { projectInput, projectLive, RequestError } from './control-reads.js';
@@ -98,7 +99,18 @@ const agyRunBody = z
     conversationId: z.string().regex(/^[0-9a-zA-Z_-]{8,128}$/).optional(),
     model: z.string().trim().min(1).max(80).optional(),
     effort: z.enum(AGY_EFFORTS).optional(),
+    mode: z.enum(AGY_MODES).optional(),
     timeoutMs: z.number().int().min(5_000).max(600_000).optional()
+  })
+  .strict();
+const rotateBody = z
+  .object({
+    provider: z.enum(CHAT_PROVIDERS),
+    geminiSlotId: z.string().regex(GEMINI_SLOT_PATTERN).nullable().optional(),
+    model: z.string().trim().min(1).max(80).nullable().optional(),
+    reasoningEffort: z.enum(REASONING_EFFORTS).nullable().optional(),
+    agyMode: z.enum(AGY_MODES).optional(),
+    autoResume: z.boolean().optional()
   })
   .strict();
 const agyStopBody = z.object({}).strict();
@@ -109,6 +121,7 @@ const stopBody = z.object({ turnId: z.string().min(1).max(256) }).strict();
 const CANCEL_ROUTE = /^\/v1\/inputs\/([0-9a-f-]{36})\/cancel$/;
 const STOP_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/stop$/;
 const COMPACT_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/compact$/;
+const ROTATE_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/rotate$/;
 const AGY_STOP_ROUTE = /^\/v1\/agy\/runs\/([0-9a-f-]{36})\/stop$/;
 
 /** Every path an action can arrive on, whatever the id, so one gate can refuse them all alike. */
@@ -119,7 +132,7 @@ export function isActionPath(route: string): boolean {
     /^\/v1\/agy\/runs\/[^/]+\/stop$/.test(route) ||
     /^\/v1\/inputs\/[^/]+\/cancel$/.test(route) ||
     /^\/v1\/workers\/[^/]+\/(spawn|message|resume-queued|ack)$/.test(route) ||
-    /^\/v1\/sessions\/[^/]+\/(stop|compact)$/.test(route);
+    /^\/v1\/sessions\/[^/]+\/(stop|compact|rotate)$/.test(route);
 }
 
 export interface ActionReply {
@@ -200,6 +213,13 @@ function chosenModelForProvider(
   model: string | undefined,
   effort: ReasoningEffort | undefined
 ): { model: string | null; reasoningEffort: ReasoningEffort | null } {
+  if (provider === 'agy') {
+    if (model === undefined || effort === undefined) return { model: null, reasoningEffort: null };
+    if (!isAgyEffort(effort)) {
+      throw new RequestError(409, 'effort_unavailable', 'AGY offers high, xhigh');
+    }
+    return { model: model.trim(), reasoningEffort: effort };
+  }
   return provider === 'gemini' ? chosenGeminiModel(model, effort) : chosenChatModel(model, effort);
 }
 
@@ -244,7 +264,7 @@ async function send(rawBody: unknown): Promise<ActionReply> {
     if (!session) throw new RequestError(404, 'session_not_found');
     await controllable(body.sessionId);
     if (!session.conversationId) {
-      throw new RequestError(409, 'no_chat', `this session has no ${effectiveProvider === 'gemini' ? 'Gemini' : 'ChatGPT'} chat to send to`);
+      throw new RequestError(409, 'no_chat', `this session has no ${providerDisplayName(effectiveProvider)} chat to send to`);
     }
 
     // A send into an answer being written ends that part of the turn: the provider continues with
@@ -425,6 +445,7 @@ async function agyRun(rawBody: unknown): Promise<ActionReply> {
     ...(data.conversationId ? { conversationId: data.conversationId } : {}),
     ...(data.model ? { model: data.model } : {}),
     ...(data.effort ? { effort: data.effort } : {}),
+    ...(data.mode ? { mode: data.mode } : {}),
     ...(data.timeoutMs !== undefined ? { timeoutMs: data.timeoutMs } : {})
   });
   if (!admitted.replayed && admitted.state === 'failed' && admitted.result) {
@@ -433,12 +454,13 @@ async function agyRun(rawBody: unknown): Promise<ActionReply> {
     if (reason === 'disabled') throw new RequestError(409, 'agy_disabled', detail);
     if (reason === 'missing_binary') throw new RequestError(503, 'agy_missing_binary', detail);
     if (reason === 'auth_required') throw new RequestError(409, 'agy_auth_required', detail);
+    if (reason === 'permission_denied') throw new RequestError(403, 'permission_denied', detail);
     if (reason === 'preset_unconfirmed') throw new RequestError(400, 'preset_unconfirmed', detail);
     if (reason === 'project_not_found') throw new RequestError(404, 'project_not_found', detail);
     if (reason === 'project_lock_active') throw new RequestError(409, 'project_lock_active', detail);
     throw new RequestError(502, reason ?? 'transport_error', detail);
   }
-  logInfo('control API: agy plan run ' + admitted.runId + (admitted.replayed ? ' (replayed)' : ' admitted'));
+  logInfo(`control API: agy ${data.mode ?? 'plan'} run ` + admitted.runId + (admitted.replayed ? ' (replayed)' : ' admitted'));
   const reply: ControlApiAgyRunResult = {
     runId: admitted.runId,
     replayed: admitted.replayed,
@@ -446,6 +468,32 @@ async function agyRun(rawBody: unknown): Promise<ActionReply> {
     result: admitted.result
   };
   return { status: admitted.state === 'running' ? 202 : 200, body: reply };
+}
+
+async function rotate(sessionId: string, rawBody: unknown): Promise<ActionReply> {
+  const data = parse(rotateBody, rawBody);
+  const session = await readSession(sessionId);
+  if (!session) throw new RequestError(404, 'session_not_found');
+  await controllable(sessionId);
+  if (!session.conversationId) throw new RequestError(409, 'no_chat', 'this session has no active conversation to rotate');
+  if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+  let result: ControlApiRotateResult;
+  try {
+    result = await rotateSessionPrime(sessionId, {
+      provider: data.provider,
+      ...(data.geminiSlotId !== undefined ? { geminiSlotId: data.geminiSlotId } : {}),
+      ...(data.model !== undefined ? { model: data.model } : {}),
+      ...(data.reasoningEffort !== undefined ? { reasoningEffort: data.reasoningEffort } : {}),
+      ...(data.agyMode !== undefined ? { agyMode: data.agyMode } : {}),
+      ...(data.autoResume !== undefined ? { autoResume: data.autoResume } : {}),
+      reason: 'manual'
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw compactRefusal(error) ?? new RequestError(409, 'rotate_refused', message);
+  }
+  logInfo(`control API: rotated session ${sessionId} Prime from ${result.fromProvider} to ${result.toProvider}`);
+  return { status: 202, body: result };
 }
 
 async function agyStop(runId: string, rawBody: unknown): Promise<ActionReply> {
@@ -475,5 +523,7 @@ export async function serveAction(method: string, route: string, body: unknown):
   if (stopMatch) return stop(stopMatch[1]!, body);
   const compactMatch = COMPACT_ROUTE.exec(route);
   if (compactMatch) return compact(compactMatch[1]!, body);
+  const rotateMatch = ROTATE_ROUTE.exec(route);
+  if (rotateMatch) return rotate(rotateMatch[1]!, body);
   return undefined;
 }

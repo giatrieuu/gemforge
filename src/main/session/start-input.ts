@@ -3,12 +3,14 @@ import { connect, getStatus, onStatusChange } from '../connection.js';
 import { startBridge } from '../bridge.js';
 import { wakeBrowserUrl, resetBrowserStartupForTests } from '../browser-startup.js';
 import { getConfig } from '../config.js';
-import { normalizeChatProvider, conversationUrl, newChatUrl } from '../../shared/chat-provider.js';
+import { normalizeChatProvider, isBrowserProvider, conversationUrl, newChatUrl } from '../../shared/chat-provider.js';
+import { executeAgySessionInput } from '../agy-session-runner.js';
 import { enqueueInput, cancelInput, listInputs, noteInputStartupError, retireRemovedOpening, type InputArgs, type InputEntry } from './input.js';
 
 function wakeBrowser(entry: InputEntry, retry = false): Promise<void> {
-  const marker = `cos-input=${encodeURIComponent(entry.id)}`;
   const provider = normalizeChatProvider(entry.provider);
+  if (!isBrowserProvider(provider)) return Promise.resolve();
+  const marker = `cos-input=${encodeURIComponent(entry.id)}`;
   const base = entry.conversationId ? conversationUrl(provider, entry.conversationId) : newChatUrl(provider);
   const url = entry.conversationId ? base : `${base}?${marker}#${marker}`;
   return wakeBrowserUrl(url, retry, getConfig().ui.backgroundChats === true);
@@ -147,6 +149,10 @@ export async function retireDesktopOpening(sessionId: string): Promise<void> {
 }
 async function startAcceptedInput(entry: InputEntry, controller: AbortController): Promise<void> {
   try {
+    if (normalizeChatProvider(entry.provider) === 'agy') {
+      await executeAgySessionInput(entry, controller.signal);
+      return;
+    }
     await ready(entry.provider, controller.signal);
     controller.signal.throwIfAborted();
     const current = (await listInputs()).find(row => row.id === entry.id);
@@ -185,14 +191,14 @@ export function stopInputStartup(): void {
 }
 export async function retryQueuedInputBrowser(id: string): Promise<InputEntry | null> {
   if (stopped || starting.has(id)) return null;
-  const eligible = (entry: InputEntry | undefined): entry is InputEntry => !!entry && entry.state === 'queued' && entry.purpose !== 'decision' && !!(entry.error?.startsWith(BROWSER_PREFIX) || entry.error?.startsWith(SETUP_PREFIX) || entry.error?.startsWith('Local chat setup failed:'));
+  const eligible = (entry: InputEntry | undefined): entry is InputEntry => !!entry && entry.state === 'queued' && entry.purpose !== 'decision' && isBrowserProvider(normalizeChatProvider(entry.provider)) && !!(entry.error?.startsWith(BROWSER_PREFIX) || entry.error?.startsWith(SETUP_PREFIX) || entry.error?.startsWith('Local chat setup failed:'));
   if (!eligible((await listInputs()).find(entry => entry.id === id)) || stopped || starting.has(id)) return null;
   const controller = new AbortController(); starting.set(id, controller);
   try {
     const repaired = await noteInputStartupError(id, null);
     if (repaired?.error?.startsWith('Local chat setup failed:')) return repaired;
     const entry = (await listInputs()).find(row => row.id === id);
-    if (!entry) return null;
+    if (!entry || !isBrowserProvider(normalizeChatProvider(entry.provider))) return null;
     await ready(entry.provider, controller.signal);
     controller.signal.throwIfAborted();
     return entry?.state === 'queued' ? await deliver(entry, true) : null;

@@ -984,7 +984,7 @@ export type GeminiChatMode = (typeof GEMINI_CHAT_MODES)[number];
  * Gemini's own usage-limit banner: that account cannot answer another turn, so the chat offers a
  * local-history resume on another paired account instead of a retry.
  */
-export type ChatErrorReason = 'thinking_failed' | 'stream_gone' | 'gemini_quota_exhausted';
+export type ChatErrorReason = 'thinking_failed' | 'stream_gone' | 'gemini_quota_exhausted' | 'agy_quota_exhausted';
 
 export interface AgentInfo {
   /** Native frontend fixed for the worker at spawn. Legacy workers are ChatGPT. */

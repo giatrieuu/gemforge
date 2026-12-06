@@ -16,7 +16,7 @@ vi.mock('electron', () => ({
   }
 }));
 
-const { CHAT_PROVIDERS } = await import('../src/shared/chat-provider.js');
+const { BROWSER_PROVIDERS, CHAT_PROVIDERS } = await import('../src/shared/chat-provider.js');
 const { defaultConfig, getConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
 const { initDurableStore, resetDurableForTests, flushDurable } = await import('../src/main/durable.js');
 const { addProject } = await import('../src/main/projects.js');
@@ -143,8 +143,9 @@ describe('AGY CLI adapter (G5 §11.2–11.6 containment & preset enforcement)', 
     await removeTempDir(dir);
   });
 
-  it('keeps CHAT_PROVIDERS restricted to browser surfaces and resolves binary dynamically', async () => {
-    expect(CHAT_PROVIDERS).toEqual(['chatgpt', 'gemini']);
+  it('keeps BROWSER_PROVIDERS restricted to browser surfaces while exposing agy as a rotating Prime', async () => {
+    expect(BROWSER_PROVIDERS).toEqual(['chatgpt', 'gemini']);
+    expect(CHAT_PROVIDERS).toEqual(['chatgpt', 'gemini', 'agy']);
     expect(resolveAgyBinaryPath('win32', { GF_AGY_BIN: fakeBinPath })).toBe(fakeBinPath);
     expect(resolveAgyBinaryPath('win32', { GF_AGY_BIN: path.join(dir, 'missing.exe') })).toBeNull();
 

@@ -5,7 +5,7 @@ import type { ApprovalCardView } from '../shared/approval-wait.js';
 import type { DictationEvent } from '../shared/dictation.js';
 import type { ChatModelCatalog } from '../shared/chat-models.js';
 import type { GeminiModelCatalog } from '../shared/gemini-models.js';
-import type { AgyRunRequest, AgyRunResult, AgyStatusView, AgyStopResult } from '../shared/agy.js';
+import type { AgyRunRequest, AgyRunResult, AgyStatusView, AgyStopResult, PrimeRotationRequest, PrimeRotationResult } from '../shared/agy.js';
 import type { GeminiAccountTier } from '../shared/gemini-account-routing.js';
 import type { GoalModel } from '../shared/goal-reasoning.js';
 import type { TaskProgress } from '../shared/task-progress.js';
@@ -472,6 +472,9 @@ const api = {
   /** Quota failover: continue this session on another paired Gemini account from local history. */
   switchGeminiAndResume: (id: string, targetSlotId: string) =>
     call<SessionControlsView>('session:switchGeminiAndResume', { id, targetSlotId }),
+  /** Tri-provider Prime rotation: move this local session across Gemini Web / AGY CLI / ChatGPT Web. */
+  rotateSessionPrime: (id: string, target: PrimeRotationRequest) =>
+    call<PrimeRotationResult>('sessions:rotatePrime', { id, ...target }),
   getSessionControls: (id: string) => call<SessionControlsView>('sessions:controls', { id }),
   resumeAutomaticSends: () => call<boolean>('automation:resumeNow'),
   answerUserRequest: (id: string, requestId: string, answer: 'done' | 'skipped') =>

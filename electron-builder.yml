@@ -52,6 +52,8 @@ extraResources:
       - '!**/*.map'
   - from: resources/gemini-dom-rules.json
     to: gemini-dom-rules.json
+  - from: resources/gf-workers.mjs
+    to: gf-workers.mjs
 
 npmRebuild: false
 

@@ -674,7 +674,8 @@ export async function createSession(options: {
     }
   }
   const provider = normalizeChatProvider(options.provider);
-  const summary = emptySummary(id, options.title?.trim() || (provider === 'gemini' ? 'Gemini session' : 'ChatGPT session'), options.conversationId ?? null);
+  const defaultTitle = provider === 'gemini' ? 'Gemini session' : provider === 'agy' ? 'AGY session' : 'ChatGPT session';
+  const summary = emptySummary(id, options.title?.trim() || defaultTitle, options.conversationId ?? null);
   summary.provider = provider;
   summary.origin = options.origin ?? null;
   if (options.titleSource) summary.titleSource = options.titleSource;
@@ -4543,7 +4544,7 @@ export async function rebindSession(
   fromConversationId: string | null,
   toConversationId: string,
   committedResumeHandoffId?: string,
-  options?: { shouldCommit?: () => boolean }
+  options?: { shouldCommit?: () => boolean; toProvider?: ChatProvider; preserveActiveTurn?: boolean }
 ): Promise<boolean> {
   if (!toConversationId || fromConversationId === toConversationId) return false;
   if (committedResumeHandoffId !== undefined && !/^[0-9a-z-]{8,64}$/i.test(committedResumeHandoffId)) return false;
@@ -4553,10 +4554,10 @@ export async function rebindSession(
   const entry = await ensureOpen(id);
   return enqueueSessionOperation(entry, 'rebind', async () => {
     if (entry.summary.conversationId !== fromConversationId) return false;
-    // Browser conversation ids are UUID-like. A handful of store unit tests deliberately
-    // use short symbolic ids and reuse them across retained temp sessions; ownership safety
-    // applies to the real identity domain rather than manufacturing a test-only collision.
-    if (/^[0-9a-f-]{8,64}$/i.test(toConversationId)) {
+    // Browser conversation ids are UUID-like (and AGY ids use the `agy-` prefix). A handful of
+    // store unit tests deliberately use short symbolic ids and reuse them across retained temp
+    // sessions; ownership safety applies to the real identity domain rather than test ids.
+    if (/^(?:agy-[0-9a-z-]{4,60}|[0-9a-f-]{8,64})$/i.test(toConversationId)) {
       // Any existing owner is a collision witness. A unique-only lookup also returns
       // null for duplicate owners and would incorrectly admit a third local session.
       const target = await findSessionByConversation(toConversationId);
@@ -4568,15 +4569,17 @@ export async function rebindSession(
     if (options?.shouldCommit && !options.shouldCommit()) {
       return false;
     }
+    const nextProvider = options?.toProvider ? normalizeChatProvider(options.toProvider) : entry.summary.provider;
     const staged: SessionSummary = {
       ...entry.summary,
+      provider: nextProvider,
       conversationId: toConversationId,
       retiredChatAt: fromConversationId ? { ...entry.summary.retiredChatAt, [fromConversationId]: Date.now() } : entry.summary.retiredChatAt,
       chatIds: entry.summary.chatIds.includes(toConversationId)
         ? [...entry.summary.chatIds]
         : [...entry.summary.chatIds, toConversationId],
       contextTokens: 0,
-      activeTurnId: null,
+      activeTurnId: options?.preserveActiveTurn === true ? entry.summary.activeTurnId : null,
       finishTurn: null,
       browserRecoveryDismissedAt: undefined,
       ...(committedResumeHandoffId !== undefined
@@ -4607,7 +4610,7 @@ export async function rebindSession(
     missingCurrentConversations.delete(toConversationId);
     publishAttachmentSummary(entry.summary);
     // A new chat gets its first id here; "moved from conversation null" read like a fault in Activity.
-    const providerLabel = staged.provider === 'gemini' ? 'Gemini' : 'ChatGPT';
+    const providerLabel = staged.provider === 'gemini' ? 'Gemini' : staged.provider === 'agy' ? 'AGY' : 'ChatGPT';
     logInfo(fromConversationId
       ? `session ${id} moved from ${providerLabel} conversation ${fromConversationId} to ${toConversationId}`
       : `session ${id} is now ${providerLabel} conversation ${toConversationId}`);

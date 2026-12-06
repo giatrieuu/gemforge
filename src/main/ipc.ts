@@ -26,8 +26,8 @@ import { noteChatOrigin } from './session/recorder.js';
 import { refreshAppProxy } from './app-proxy.js';
 import { committedResumeAncestorsFromSummary, DEFAULT_RECORDING_STORAGE_GIB, GEMINI_CHAT_MODES, REASONING_EFFORTS, RECORDING_STORAGE_LIMITS_GIB, type RecordingStorageLimitGiB, type SessionChange } from '../shared/session.js';
 import { safeExternalLink } from '../shared/external-link.js';
-import { CHAT_PROVIDERS, conversationUrl, newChatUrl, normalizeChatProvider } from '../shared/chat-provider.js';
-import { AGY_EFFORTS } from '../shared/agy.js';
+import { CHAT_PROVIDERS, conversationUrl, newChatUrl, normalizeBrowserProvider, normalizeChatProvider, normalizePrimeRotationOrder } from '../shared/chat-provider.js';
+import { AGY_EFFORTS, AGY_MODES } from '../shared/agy.js';
 import { probeAgyStatus, runAgyTurn, stopAgyTurn } from './agy.js';
 import { wakeBrowserWork } from './browser-wake.js';
 import { refreshKeepAwake } from './keep-awake.js';
@@ -149,6 +149,7 @@ import {
   selectGeminiEnrollment,
   revokeGeminiEnrollment,
   switchGeminiAndResume,
+  rotateSessionPrime,
   getGhostBrowserStatus,
   setGhostBrowserMode,
   followChatInBackground,
@@ -355,6 +356,9 @@ const settingsPatch = z.object({
     agyEnabled: z.boolean().optional(),
     agyModel: z.string().trim().max(80).optional(),
     agyEffort: z.enum(AGY_EFFORTS).optional(),
+    agyMode: z.enum(AGY_MODES).optional(),
+    primeRotationAutopilot: z.boolean().optional(),
+    primeRotationOrder: z.array(z.enum(CHAT_PROVIDERS)).min(1).max(3).optional(),
     ghostBrowserMode: z.boolean().optional(),
     projectLock: z.boolean().optional(),
     theme: z.enum(['light', 'dark', 'system'])
@@ -551,6 +555,14 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
         : pick(current.ui.agyModel, base.ui.agyModel, wanted.ui.agyModel.trim() || undefined),
       agyEffort: wanted.ui.agyEffort === undefined ? current.ui.agyEffort
         : pick(current.ui.agyEffort ?? 'high', base.ui.agyEffort ?? 'high', wanted.ui.agyEffort),
+      agyMode: wanted.ui.agyMode === undefined ? current.ui.agyMode
+        : pick(current.ui.agyMode ?? 'auto', base.ui.agyMode ?? 'auto', wanted.ui.agyMode),
+      primeRotationAutopilot: wanted.ui.primeRotationAutopilot === undefined ? current.ui.primeRotationAutopilot
+        : pick(current.ui.primeRotationAutopilot === true, base.ui.primeRotationAutopilot === true, wanted.ui.primeRotationAutopilot),
+      primeRotationOrder: wanted.ui.primeRotationOrder === undefined ? current.ui.primeRotationOrder
+        : JSON.stringify(normalizePrimeRotationOrder(base.ui.primeRotationOrder)) === JSON.stringify(normalizePrimeRotationOrder(wanted.ui.primeRotationOrder))
+          ? current.ui.primeRotationOrder
+          : normalizePrimeRotationOrder(wanted.ui.primeRotationOrder),
       projectLock: (base.ui.projectLock === true) === (wanted.ui.projectLock === true)
         ? current.ui.projectLock : (wanted.ui.projectLock === true),
       // Owned by `browser:ghostMode`, which also restores hidden windows; a settings save carries it through.
@@ -883,6 +895,9 @@ export async function openSessionChat(id: string): Promise<void> {
     throw new Error('This session has no valid provider conversation');
   }
   const provider = normalizeChatProvider(summary?.provider);
+  if (provider === 'agy') {
+    throw new Error('AGY CLI sessions run locally inside GemForge and have no browser tab.');
+  }
   const url = conversationUrl(provider, conversationId);
   // The selected browser owns this explicit action. In particular, a connected companion in
   // Chrome/Edge must not override the user's choice to open the chat in the CoS browser.
@@ -1206,6 +1221,9 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     };
     if (before.ui.geminiQuotaAutopilot === true && next.ui.geminiQuotaAutopilot !== true) {
       await step(() => cancelAutomaticResumesNow(undefined, { trigger: 'quota_autopilot' }));
+    }
+    if (before.ui.primeRotationAutopilot === true && next.ui.primeRotationAutopilot !== true) {
+      await step(() => cancelAutomaticResumesNow(undefined, { trigger: 'prime_rotation' }));
     }
     // Recording, workers and direct browser tools share the same extension transport.
     // Startup and settings saves use one eligibility rule.
@@ -2461,6 +2479,19 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     }).strict().parse(payload);
     return switchGeminiAndResume(id, targetSlotId);
   });
+  handle('sessions:rotatePrime', async (payload) => {
+    const parsed = sessionIdArg.extend({
+      provider: z.enum(CHAT_PROVIDERS),
+      geminiSlotId: z.string().regex(GEMINI_SLOT_PATTERN).nullable().optional(),
+      model: z.string().trim().max(80).nullable().optional(),
+      reasoningEffort: z.string().trim().max(32).nullable().optional(),
+      agyMode: z.enum(AGY_MODES).optional(),
+      autoResume: z.boolean().optional(),
+      reason: z.enum(['manual', 'quota_failover', 'auto_compaction']).optional()
+    }).strict().parse(payload);
+    const { id, ...request } = parsed;
+    return rotateSessionPrime(id, request);
+  });
   handle('sessions:controls', async (payload) => sessionControlsFor(sessionIdArg.parse(payload).id));
   // Resume now (#1694): the person ends ChatGPT's pause early, at the risk of the limit returning.
   handle('automation:resumeNow', async () => resumeAutomaticSends());
@@ -3075,12 +3106,17 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     activity: sessionInputActivity,
     wakeDecision: async (entry, signal) => {
       signal.throwIfAborted();
+      const source = entry.decisionSourceSessionId ? await getSession(entry.decisionSourceSessionId) : null;
+      const active = entry.conversationId ? await findSessionByConversation(entry.conversationId, { requireUnique: true }) : null;
+      const rawProvider = normalizeChatProvider(active?.provider ?? source?.provider ?? entry.provider);
+      if (rawProvider === 'agy') {
+        throw new Error('Browser decision prompts are not supported for AGY sessions.');
+      }
+      signal.throwIfAborted();
       if (!await startBridge()) throw new Error('The browser bridge could not start');
       signal.throwIfAborted();
       const marker = `cos-input=${encodeURIComponent(entry.id)}`;
-      const source = entry.decisionSourceSessionId ? await getSession(entry.decisionSourceSessionId) : null;
-      const active = entry.conversationId ? await findSessionByConversation(entry.conversationId, { requireUnique: true }) : null;
-      const provider = normalizeChatProvider(active?.provider ?? source?.provider);
+      const provider = normalizeBrowserProvider(rawProvider);
       const base = entry.conversationId ? conversationUrl(provider, entry.conversationId) : newChatUrl(provider);
       await wakeBrowserUrl(entry.conversationId ? base
         : `${base}?${entry.lifetime === 'temporary-planner' && provider === 'chatgpt' ? 'temporary-chat=true&' : ''}${marker}#${marker}`);

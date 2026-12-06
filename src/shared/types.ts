@@ -232,12 +232,18 @@ export interface UiPrefs {
   geminiCodeMode?: boolean;
   /** Automatically switch to a paired backup Gemini account and resume from local history on quota limit. */
   geminiQuotaAutopilot?: boolean;
-  /** Opt-in Antigravity CLI (`agy`) read-only plan & sandbox adapter (`G5 §11.2–11.6`). */
+  /** Opt-in Antigravity CLI (`agy`) Prime & advisory adapter. */
   agyEnabled?: boolean;
   /** Optional explicit AGY model id/label override; empty uses the signed-in account default. */
   agyModel?: string;
   /** Required AGY reasoning effort floor (`high` or `xhigh`); never silently downgraded. */
   agyEffort?: import('./agy.js').AgyEffort;
+  /** Default execution mode for AGY Prime sessions (`auto` edits+sandbox, or `plan` read-only). */
+  agyMode?: import('./agy.js').AgyMode;
+  /** Automatically rotate Prime across Gemini Web / AGY / ChatGPT Web on quota exhaustion. */
+  primeRotationAutopilot?: boolean;
+  /** Priority order when rotating Prime automatically across providers. */
+  primeRotationOrder?: import('./chat-provider.js').ChatProvider[];
   /** Unattended safe mode: confine files and terminal commands to the chat's project and pause desktop control. */
   projectLock?: boolean;
   /** Maintenance may reuse existing tabs but cannot open helpers or missing chats. */

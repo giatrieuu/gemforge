@@ -49,7 +49,9 @@ import { executableFingerprint, initKeychainNotice } from './keychain-notice.js'
 import { pluginManager } from './plugins/manager.js';
 import { disposeCodeModePool } from './mcp/code-mode-runtime.js';
 import { terminateAllAgyRuns } from './agy.js';
-import { onSessionAutomationChange, recoverGhostBrowserOnStartup, repositionGhostBrowser, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setGeminiLocalMcpEnsurer, setSessionAutomation, shutdownBridge, shutdownGhostBrowser, startBridge, stopSessionTurn } from './bridge.js';
+import { setAgySessionHooks } from './agy-session-runner.js';
+import { disposeAgyWorkerBroker, setAgyWorkerReadinessHook, sweepStaleAgyWorkerTickets } from './agy-worker-broker.js';
+import { handleAgyQuotaExhausted, notifyBridgeChanged, onSessionAutomationChange, recoverGhostBrowserOnStartup, repositionGhostBrowser, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setAgyResumeDispatcher, setBrowserOpener, setBrowserWorkArea, setGeminiLocalMcpEnsurer, setSessionAutomation, shutdownBridge, shutdownGhostBrowser, startBridge, stopSessionTurn } from './bridge.js';
 import { setStuckNotifier } from './stuck-notice.js';
 import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
 import { nextScheduleWakeDelayMs, onSchedulesChanged, runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
@@ -64,6 +66,7 @@ import { shownTheme, watchSystemTheme } from './theme.js';
 import { usageOverview } from './session/usage.js';
 import {
   flushRecorder,
+  notifyChanged as notifySessionsChanged,
   onSessionChange,
   queueDeterministicAttributionRepair,
   setAgentBinder,
@@ -822,6 +825,37 @@ void app.whenReady().then(async () => {
       : chatGptProfile ? { chromeProfileDirectory: chatGptProfile } : {});
   });
   setGeminiLocalMcpEnsurer(() => ensureGeminiLocalMcpReady());
+  setAgyResumeDispatcher(async (args) => {
+    await sendDesktopInput({
+      id: args.id,
+      sessionId: args.sessionId,
+      provider: 'agy',
+      text: args.text,
+      mode: 'auto',
+      dueAt: Date.now(),
+      model: args.model ?? null,
+      reasoningEffort: args.reasoningEffort ?? null
+    });
+  });
+  setAgySessionHooks({
+    onQuotaExhausted: (sessionId, conversationId, modelId) => {
+      void handleAgyQuotaExhausted(sessionId, conversationId, modelId);
+    },
+    onChanged: () => {
+      notifyBridgeChanged();
+      notifySessionsChanged();
+    }
+  });
+  setAgyWorkerReadinessHook(async (providers) => {
+    await startBridge().catch(() => undefined);
+    if (providers.includes('gemini')) {
+      await ensureGeminiLocalMcpReady(15_000).catch(() => undefined);
+    }
+    if (providers.includes('chatgpt')) {
+      await connect('chatgpt').catch(() => undefined);
+    }
+  });
+  void sweepStaleAgyWorkerTickets().catch(() => undefined);
 
   // Persistence is a process-lifetime dependency of the broker, not a feature-toggle
   // dependency. Multi-agent can be enabled from Settings without restarting the process;
@@ -967,10 +1001,14 @@ void app.whenReady().then(async () => {
   // exactly its previous ChatGPT autoConnect behaviour.
   if (getConfig().ui.autoConnect) {
     const tunnel = getConfig().tunnel;
-    // Gemini Prime needs only its local MCP endpoint; ChatGPT keeps its remote tunnel path.
-    const provider = getConfig().ui.newChatProvider === 'gemini' ? 'gemini' : 'chatgpt';
-    void (geminiStagingData && !stagingRemoteCoreAutoConnect(geminiStagingData, tunnel)
-      ? connect('gemini') : connect(provider));
+    const configured = getConfig().ui.newChatProvider;
+    // Gemini Prime needs only its local MCP endpoint; AGY runs strictly via local CLI with no
+    // remote tunnel required; ChatGPT keeps its remote tunnel path.
+    if (geminiStagingData && !stagingRemoteCoreAutoConnect(geminiStagingData, tunnel)) {
+      void connect('gemini');
+    } else if (configured === 'gemini' || configured === 'chatgpt') {
+      void connect(configured);
+    }
   }
   if (!geminiStagingData) void resumeUpdateRefresh().catch((error: Error) => logWarn(`update refresh did not resume: ${error.message}`));
 
@@ -1055,7 +1093,7 @@ app.on('will-quit', (event) => {
       {
         name: 'process cleanup',
         budgetMs: 15_000,
-        run: () => [unifiedExecManager.terminateAllProcesses(), terminateAllAgyRuns(), workspaceTerminalsExited(), stopComputerHelper(), shutdownPetOverlay(), pluginManager.close(),
+        run: () => [unifiedExecManager.terminateAllProcesses(), terminateAllAgyRuns(), disposeAgyWorkerBroker(), workspaceTerminalsExited(), stopComputerHelper(), shutdownPetOverlay(), pluginManager.close(),
           Promise.resolve().then(() => disposeCodeModePool()),
           // SFTP sessions of projects on a server (#1469): their ssh would outlive the app on Windows.
           Promise.resolve().then(() => closeRemoteSessions()),

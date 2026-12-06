@@ -26,6 +26,7 @@ import { isChatBlocked } from './blocked-chats.js';
 import { wakeBrowserWork } from '../browser-wake.js';
 import os from 'node:os';
 import { logInfo, logWarn } from '../logger.js';
+import { redactSecretText } from '../redaction.js';
 import { noteChatOrigin } from './recorder.js';
 import { seedBranchHistory } from './branch-history.js';
 import { DEFAULT_HELPER_CHAT_MODEL, isAstraModel, isProModel } from '../../shared/chat-models.js';
@@ -365,6 +366,8 @@ export async function sessionInputPolicy(sessionId: string, observedActivity?: I
 /** How late a page may report a deliberate tab close after the person closed it. */
 const CLOSE_REPORT_GRACE_MS = 5_000;
 async function browserInputAllowed(entry: InputEntry): Promise<boolean> {
+  // AGY CLI inputs run through `agy-session-runner.ts` and must never enter browser polling.
+  if (normalizeChatProvider(entry.provider) === 'agy') return false;
   if (entry.error?.startsWith('Local chat setup failed:')) return false;
   // Scheduled messages are always browser sends after the chat is idle. Refuse any
   // legacy or malformed row that still carries active-turn/tool custody.
@@ -580,8 +583,15 @@ async function load(): Promise<InputEntry[]> {
   const raw = await readDurable<unknown>(STATE, { strict: true });
   const parsed = z.array(entrySchema).safeParse(raw ?? []);
   if (!parsed.success) throw new Error('The message outbox could not be read safely');
-  let scheduledRoutingChanged = false, scheduledRepaired = 0;
+  let scheduledRoutingChanged = false, scheduledRepaired = 0, agyInterruptedRepaired = 0;
   const routed = parsed.data.map((row): InputEntry => {
+    // A local AGY CLI subprocess cannot survive an app restart; fail orphaned in-flight rows so
+    // the session outbox never deadlocks on restart.
+    if (row.owner === 'agy' && row.state === 'browser') {
+      scheduledRoutingChanged = true;
+      agyInterruptedRepaired++;
+      return { ...row, state: 'failed', error: 'Interrupted by app restart before AGY finished.' };
+    }
     // A live eligibility window cannot include time while the app was closed.
     // Keep only checkpointed eligible milliseconds across restart.
     if (row.scheduled && row.scheduledPickupSince !== undefined) row = { ...row, scheduledPickupSince: undefined };
@@ -613,7 +623,8 @@ async function load(): Promise<InputEntry[]> {
   });
   if (scheduledRoutingChanged) {
     await writeDurableNow(STATE, routed, { onPersisted: () => deliveryHooks?.changed() });
-    logInfo(`input: ${scheduledRepaired} scheduled message(s) moved to browser-only custody on load (legacy routing repaired)`);
+    if (scheduledRepaired > 0) logInfo(`input: ${scheduledRepaired} scheduled message(s) moved to browser-only custody on load (legacy routing repaired)`);
+    if (agyInterruptedRepaired > 0) logInfo(`input: marked ${agyInterruptedRepaired} interrupted AGY message(s) as failed on load`);
   }
   entries = routed;
   const legacyOpeningRepair = await migrateLegacyOpeningOwners(entries);
@@ -2258,6 +2269,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
       const pauseScheduledPickup = () => {
         if (entry.scheduled && entry.scheduledPickupSince !== undefined) scheduledPickupPauses.add(entry.id);
       };
+      if (normalizeChatProvider(entry.provider) === 'agy') continue;
       if (companionOf(current, entry)) { pauseScheduledPickup(); continue; }
       if (!preparable(entry) || entry.dueAt > Date.now() || heldBySendCheck(entry)) { pauseScheduledPickup(); continue; }
       if (entry.scheduled && entry.sessionId && hasPendingUserInput(current, entry.sessionId)) { pauseScheduledPickup(); continue; }
@@ -3363,11 +3375,15 @@ export async function requestBrowserDecision(text: string, signal: AbortSignal, 
           row.state === 'cancelled' && row.cancelledByUser === true && !row.conversationId && row.deliveredAt === undefined)) {
         throw new Error('goal_browser_send_unconfirmed');
       }
+      const decisionProvider = normalizeChatProvider(options.sourceSessionId ? (await getSession(options.sourceSessionId))?.provider : undefined);
+      if (decisionProvider === 'agy') {
+        throw new Error('Browser decision prompts are not supported for AGY sessions.');
+      }
       const entry = entrySchema.parse({ id, sessionId: null, text, mode: 'after-turn', dueAt: Date.now(),
         // null means ChatGPT's current selection; only an omitted value gets the historical default.
         model: options.model === undefined ? DEFAULT_HELPER_CHAT_MODEL : options.model,
         reasoningEffort: options.reasoningEffort === undefined ? 'high' : options.reasoningEffort,
-        provider: normalizeChatProvider(options.sourceSessionId ? (await getSession(options.sourceSessionId))?.provider : undefined),
+        provider: decisionProvider,
         decisionSourceSessionId: options.sourceSessionId, lifetime: options.lifetime, purpose: 'decision', state: 'queued', owner: null,
         createdAt: Date.now(), conversationId: options.conversationId ?? null });
       await commit(append(current, entry));
@@ -3429,4 +3445,74 @@ export async function collectRecordedBrowserDecision(conversationId: string): Pr
       final?.kind !== 'assistant_message' || !final.final || final.state !== 'final' || !final.messageId ||
       final.message.truncated || final.message.text.length > 16000) return;
   await completeBrowserDecision(row.id, row.owner!, final.message.text, conversationId);
+}
+
+/**
+ * Transitions a queued AGY CLI outbox row into active local execution without touching browser
+ * polling, returning `null` if the row was already claimed, cancelled, or belongs to a browser
+ * provider.
+ */
+export function claimLocalAgyInput(id: string, conversationId: string): Promise<InputEntry | null> {
+  return serial(async () => {
+    const current = await load();
+    const row = current.find(entry => entry.id === id);
+    if (!row || normalizeChatProvider(row.provider) !== 'agy' || row.state !== 'queued') return null;
+    if (row.opening) {
+      await materializeOpening(row);
+      const bound = await bindOpening(row, conversationId);
+      if (!bound) return null;
+    }
+    const latest = await load();
+    const targetRow = latest.find(entry => entry.id === id);
+    if (!targetRow || targetRow.state !== 'queued') return null;
+    const claimed: InputEntry = {
+      ...targetRow,
+      owner: 'agy',
+      state: 'browser',
+      conversationId,
+      offeredAt: targetRow.offeredAt ?? Date.now(),
+      error: undefined
+    };
+    await commit(latest.map(entry => entry === targetRow ? claimed : entry));
+    return claimed;
+  });
+}
+
+/** Marks an active AGY CLI outbox row as delivered once the subprocess has been spawned. */
+export function acknowledgeLocalAgyInput(id: string, conversationId: string, sessionId: string, messageId?: string): Promise<boolean> {
+  return serial(async () => {
+    const current = await load();
+    const row = current.find(entry => entry.id === id && entry.owner === 'agy');
+    if (!row || normalizeChatProvider(row.provider) !== 'agy') return false;
+    if (row.state === 'sent') return true;
+    if (row.state !== 'browser') return false;
+    const acked: InputEntry = {
+      ...row,
+      state: 'sent',
+      conversationId,
+      deliveredSessionId: sessionId,
+      ...(messageId ? { messageId } : {}),
+      deliveredAt: Date.now()
+    };
+    await commit(current.map(entry => entry === row ? acked : entry));
+    return true;
+  });
+}
+
+/** Marks a queued or active AGY CLI outbox row as failed before subprocess delivery completes. */
+export function failLocalAgyInput(id: string, error: string): Promise<boolean> {
+  return serial(async () => {
+    const current = await load();
+    const row = current.find(entry => entry.id === id);
+    if (!row || normalizeChatProvider(row.provider) !== 'agy') return false;
+    if (row.state === 'failed' || row.state === 'cancelled') return true;
+    if (row.state !== 'queued' && row.state !== 'browser') return false;
+    const failed: InputEntry = {
+      ...row,
+      state: 'failed',
+      error: redactSecretText(String(error || 'AGY run failed')).slice(0, 200)
+    };
+    await commit(current.map(entry => entry === row ? failed : entry));
+    return true;
+  });
 }

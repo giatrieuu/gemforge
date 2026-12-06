@@ -6,8 +6,8 @@ import { DEFAULT_RECORDING_STORAGE_GIB, GEMINI_CHAT_MODES, REASONING_EFFORTS, RE
 import { normalizeGeminiSuccessorMap } from '../shared/gemini-models.js';
 import { appearanceSchema } from './appearance-schema.js';
 import { BROWSER_BRIDGE_PORTS } from '../shared/browser-bridge.js';
-import { CHAT_PROVIDERS } from '../shared/chat-provider.js';
-import { AGY_EFFORTS } from '../shared/agy.js';
+import { CHAT_PROVIDERS, DEFAULT_PRIME_ROTATION_ORDER, normalizePrimeRotationOrder } from '../shared/chat-provider.js';
+import { AGY_EFFORTS, AGY_MODES } from '../shared/agy.js';
 import { CONNECTOR_SUFFIX_MAX, CONNECTOR_SUFFIX_PATTERN } from '../shared/connector-names.js';
 import { CUSTOM_CONTINUE_MAX_CHARS } from '../shared/recovery.js';
 /**
@@ -381,10 +381,14 @@ const configSchema = z.object({
     geminiCodeMode: z.boolean().optional().default(false).catch(false),
     /** Automatically failover to a backup paired Gemini account on quota exhaustion. */
     geminiQuotaAutopilot: z.boolean().optional().default(false).catch(false),
-    /** Opt-in local Antigravity CLI (`agy`) read-only plan & sandbox adapter (`G5 §11.2–11.6`). */
+    /** Opt-in local Antigravity CLI (`agy`) Prime & advisory adapter. */
     agyEnabled: z.boolean().optional().default(false).catch(false),
     agyModel: z.string().trim().max(80).transform(v => v || undefined).optional().catch(undefined),
     agyEffort: z.enum(AGY_EFFORTS).optional().default('high').catch('high'),
+    agyMode: z.enum(AGY_MODES).optional().default('auto').catch('auto'),
+    /** Automatically rotate Prime across providers (`gemini` / `agy` / `chatgpt`) on quota hit. */
+    primeRotationAutopilot: z.boolean().optional().default(false).catch(false),
+    primeRotationOrder: z.unknown().optional().transform(v => normalizePrimeRotationOrder(v)).catch([...DEFAULT_PRIME_ROTATION_ORDER]),
     /** Unattended safe mode: confine file edits & shell commands to the chat's project and pause desktop control. */
     projectLock: z.boolean().optional().default(false).catch(false),
     defaultChatReasoning: z.enum(REASONING_EFFORTS).optional().catch(undefined),
@@ -742,7 +746,7 @@ export function defaultConfig(platform: NodeJS.Platform = process.platform, rele
     // Fresh installs refresh changed connector tools on their own: a permission chosen in Setup
     // changes the tool list, and nothing else tells a new user to refresh the plugin in ChatGPT.
     // Older configs keep the schema default (off).
-    ui: { minimizeToTray: true, autoConnect: false, startAtLogin: false, newChatProvider: 'gemini', geminiSuccessorMap: {}, geminiChatMode: 'chat', ghostBrowserMode: false, dualBrainVerify: false, geminiQuotaAutopilot: false, agyEnabled: false, agyEffort: 'high', projectLock: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, localAppUsage: true, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', followUp: 'steer', enterSends: true, browserBridgePort: 'auto', autoContinue: true, followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
+    ui: { minimizeToTray: true, autoConnect: false, startAtLogin: false, newChatProvider: 'gemini', geminiSuccessorMap: {}, geminiChatMode: 'chat', ghostBrowserMode: false, dualBrainVerify: false, geminiQuotaAutopilot: false, agyEnabled: false, agyEffort: 'high', agyMode: 'auto', primeRotationAutopilot: false, primeRotationOrder: [...DEFAULT_PRIME_ROTATION_ORDER], projectLock: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, localAppUsage: true, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', followUp: 'steer', enterSends: true, browserBridgePort: 'auto', autoContinue: true, followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
       // The built-in browser is opt-in: Chrome with the companion stays the default for new and
       // existing installs alike, and the built-in one runs only once someone chooses it.
       chatBrowser: 'chrome', geminiWorkerFirst: false, geminiContextMode: false, geminiCodeMode: false },
@@ -861,7 +865,7 @@ export function initDisconnectedConfig(run: IsolationRun, guard: (file: string) 
       ...defaults.ui, newChatProvider: 'gemini', geminiChatMode: 'chat',
       projectLock: true, secretsShield: true, autoConnect: false, startAtLogin: false,
       autoContinue: false, autoRefreshPlugins: false, autoRefreshPluginsAsked: true,
-      autoSelectSkills: false, geminiQuotaAutopilot: false, agyEnabled: false, agyEffort: 'high', ghostBrowserMode: false,
+      autoSelectSkills: false, geminiQuotaAutopilot: false, agyEnabled: false, agyEffort: 'high', agyMode: 'auto', primeRotationAutopilot: false, primeRotationOrder: [...DEFAULT_PRIME_ROTATION_ORDER], ghostBrowserMode: false,
       backgroundChats: false, keepAwake: false, keepScreenAwake: false, minimizeToTray: false,
       turnNotifications: false, sounds: false, localAppUsage: false, rotateTurnMinutes: 0,
       rotateStopFallback: false, rotateStopFallbackAdopted: true, finishTool: false,

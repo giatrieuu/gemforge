@@ -269,6 +269,7 @@ describe('with actions switched off', () => {
         'POST /v1/workers/{ownerId}/ack',
         'POST /v1/sessions/{id}/stop',
         'POST /v1/sessions/{id}/compact',
+        'POST /v1/sessions/{id}/rotate',
         'POST /v1/app/quit',
         'POST /v1/agy/runs',
         'POST /v1/agy/runs/{id}/stop'

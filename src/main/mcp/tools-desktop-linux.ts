@@ -7,7 +7,7 @@ import { checkLinuxDesktopVersion, runLinuxDesktop, type LinuxDesktopEnvelope } 
 import { LINUX_DESKTOP_REF_PATTERN, MAX_LINUX_DESKTOP_REF_LENGTH, validLinuxDesktopRef } from '../computer/linux-desktop-ref.js';
 import { parseLinuxScreenshot, LinuxScreenshotError } from '../computer/linux-screenshot.js';
 import { MAX_VIEW_IMAGE_BYTES, validateImageBytes } from '../codex/view-image.js';
-import sharp from 'sharp';
+import { getSharp } from '../sharp-loader.js';
 import { askBeforeDesktopStep, desktopStepEnded } from '../desktop-ask-window.js';
 import { currentCaller } from './call-context.js';
 import { requestCorrelation } from '../session/correlation.js';
@@ -169,6 +169,7 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar): void {
         // The Desktop connector has the same 8 MiB *wire* budget as view_image,
         // not the backend's 8 MiB raw capture limit. On a large display shrink
         // the already-authorized PNG in memory; never repeat the portal request.
+        const sharp = await getSharp();
         if (png.length > MAX_VIEW_IMAGE_BYTES) {
           resized = true;
           for (const width of [2560, 1920, 1280]) {

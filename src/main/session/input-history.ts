@@ -4,7 +4,7 @@ import { committedResumeAncestorsFromSummary, estimateTokens, type SessionEvent,
 import { authoredTextOf, browserInputModel, GEMINI_LONG_TEXT_MAX_BYTES } from '../../shared/input.js';
 import { getSession, isSessionAssetAdmitted, isWellFormedUtf16, listSessionToolDocumentIds, observeSessionModel, readAsset, readEvents, readToolDocumentReference, statSessionAsset, statSessionEventsLog, upsertMessageEvent, writeAsset, writeToolDocument, type SessionFileStatSnapshot, type ToolDocumentContextScope, type ToolDocumentReference } from './store.js';
 import { validateInputImages } from './input-images.js';
-import sharp from 'sharp';
+import { getSharp } from '../sharp-loader.js';
 import { positionOf } from '../../shared/chronology.js';
 import { notifyChanged } from './recorder.js';
 import { archiveLongText, readArchivedLongText, readArchivedLongTextVerified } from './input-attachments.js';
@@ -485,6 +485,7 @@ export async function recordedInputImage(sessionId: string, assetId: string): Pr
   const data = await readAsset(sessionId, assetId, 16 * 1024 * 1024);
   if (!data) return null;
   try {
+    const sharp = await getSharp();
     const image = sharp(data, { limitInputPixels: 36000000 });
     const metadata = await image.metadata();
     if (!metadata.width || !metadata.height || `image/${metadata.format}` !== referenced.mimeType) return null;

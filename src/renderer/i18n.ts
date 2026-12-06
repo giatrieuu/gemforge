@@ -1,21 +1,83 @@
-import zhCN from './locales/zh-CN.json';
-import es from './locales/es.json';
-import zhTW from './locales/zh-TW.json';
-import ja from './locales/ja.json';
-import ko from './locales/ko.json';
-import tr from './locales/tr.json';
-import fr from './locales/fr.json';
-import ptPT from './locales/pt-PT.json';
-import ptBR from './locales/pt-BR.json';
-import de from './locales/de.json';
-import ru from './locales/ru.json';
-import vi from './locales/vi.json';
+declare global {
+  interface ImportMetaEnv {
+    readonly VITEST?: string;
+  }
+}
 
 export type Language = 'en' | 'es' | 'zh-CN' | 'zh-TW' | 'ja' | 'ko' | 'tr' | 'vi' | 'fr' | 'pt-PT' | 'pt-BR' | 'de' | 'ru';
+type NonEnglishLanguage = Exclude<Language, 'en'>;
 const STORAGE_KEY = 'cos.ui.language';
 type Catalog = Readonly<Record<string, string>>;
-const catalogs: Readonly<Record<Exclude<Language, 'en'>, Catalog>> = { es, 'zh-CN': zhCN, 'zh-TW': zhTW, ja, ko, tr, vi, fr, 'pt-PT': ptPT, 'pt-BR': ptBR, de, ru };
-const sourceKeys = new Set(Object.values(catalogs).flatMap(catalog => Object.keys(catalog)));
+
+const localeLoaders = import.meta.glob('./locales/*.json', { import: 'default' }) as Record<string, () => Promise<Catalog>>;
+const loadedCatalogs = new Map<NonEnglishLanguage, Catalog>();
+const inflightCatalogs = new Map<NonEnglishLanguage, Promise<Catalog | undefined>>();
+const HAS_LETTER = /\p{L}/u;
+
+let allowSyncVitestCatalog = true;
+let testLocaleLoader: ((locale: NonEnglishLanguage) => Promise<Catalog>) | null = null;
+
+/** Test-only hook: toggles Vitest's synchronous locale loader so async lazy-loading paths can be exercised. */
+export function setSyncLocaleLoadForTests(enabled: boolean): void {
+  if (import.meta.env.VITEST) allowSyncVitestCatalog = enabled;
+}
+
+/** Test-only hook: clears cached/in-flight catalogs between lazy-loading test cases. */
+export function clearLoadedCatalogsForTests(): void {
+  if (import.meta.env.VITEST) {
+    loadedCatalogs.clear();
+    inflightCatalogs.clear();
+  }
+}
+
+/** Test-only hook: overrides the async locale loader for deterministic out-of-order race tests. */
+export function setLocaleLoaderForTests(loader: ((locale: NonEnglishLanguage) => Promise<Catalog>) | null): void {
+  if (import.meta.env.VITEST) testLocaleLoader = loader;
+}
+
+function loadCatalogSyncForVitest(locale: NonEnglishLanguage): Catalog | undefined {
+  if (!import.meta.env.VITEST || !allowSyncVitestCatalog) return undefined;
+  const cached = loadedCatalogs.get(locale);
+  if (cached) return cached;
+  const getBuiltin = (globalThis as { process?: { getBuiltinModule?: (name: string) => unknown } }).process?.getBuiltinModule;
+  const fs = getBuiltin?.('fs') as { readFileSync(path: string, encoding: 'utf8'): string } | undefined;
+  const path = getBuiltin?.('path') as { dirname(value: string): string; join(...parts: string[]): string } | undefined;
+  const url = getBuiltin?.('url') as { fileURLToPath(value: string): string } | undefined;
+  if (!fs || !path || !url) return undefined;
+  const filePath = path.join(path.dirname(url.fileURLToPath(import.meta.url)), 'locales', `${locale}.json`);
+  const catalog = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Catalog;
+  loadedCatalogs.set(locale, catalog);
+  return catalog;
+}
+
+function catalogFor(locale: Language): Catalog | undefined {
+  if (locale === 'en') return undefined;
+  return loadedCatalogs.get(locale) ?? (import.meta.env.VITEST ? loadCatalogSyncForVitest(locale) : undefined);
+}
+
+/** Ensures the catalog for `locale` is loaded into memory. No-op for English or already-cached locales. */
+export async function ensureLanguage(locale: Language): Promise<void> {
+  if (locale === 'en' || loadedCatalogs.has(locale)) return;
+  const existing = inflightCatalogs.get(locale);
+  if (existing) {
+    await existing;
+    return;
+  }
+  const loader = (import.meta.env.VITEST && testLocaleLoader)
+    ? () => testLocaleLoader!(locale)
+    : localeLoaders[`./locales/${locale}.json`];
+  if (!loader) return;
+  const pending = loader()
+    .then(catalog => {
+      if (catalog) loadedCatalogs.set(locale, catalog);
+      return catalog;
+    })
+    .finally(() => {
+      if (inflightCatalogs.get(locale) === pending) inflightCatalogs.delete(locale);
+    });
+  inflightCatalogs.set(locale, pending);
+  await pending;
+}
 
 function parseLanguage(value: string | null | undefined): Language {
   return value === 'es' || value === 'zh-CN' || value === 'zh-TW' || value === 'ja' || value === 'ko' || value === 'tr' || value === 'vi' || value === 'fr' || value === 'pt-PT' || value === 'pt-BR' || value === 'de' || value === 'ru' ? value : 'en';
@@ -43,6 +105,7 @@ function systemPreferred(): readonly string[] {
 }
 
 let language: Language = 'en';
+let languageGeneration = 0;
 try {
   const saved = window.localStorage.getItem(STORAGE_KEY);
   language = saved === null ? systemLanguage(systemPreferred()) : parseLanguage(saved);
@@ -65,9 +128,10 @@ function fill(text: string, args: readonly unknown[]): string {
 
 /** Translate only app-authored copy at explicit call sites. Arguments remain verbatim. */
 export function t(source: string, args: readonly unknown[] = []): string {
-  const catalog = language === 'en' ? undefined : catalogs[language];
-  const key = catalog && Object.hasOwn(catalog, source) ? source : source.replace(/\s+/g, ' ').trim();
-  const translated = catalog && Object.hasOwn(catalog, key) ? catalog[key]! : source;
+  const catalog = catalogFor(language);
+  if (!catalog) return fill(source, args);
+  const key = Object.hasOwn(catalog, source) ? source : source.replace(/\s+/g, ' ').trim();
+  const translated = Object.hasOwn(catalog, key) ? catalog[key]! : source;
   return fill(translated, args);
 }
 
@@ -91,8 +155,8 @@ export function pluralForms(locale: Language): Intl.LDMLPluralRule[] {
  */
 export function tn(one: string, other: string, count: number, args: readonly unknown[] = [count]): string {
   const form = pluralOf(language, count);
-  if (language === 'en') return fill(form === 'one' ? one : other, args);
-  const catalog = catalogs[language];
+  const catalog = catalogFor(language);
+  if (!catalog) return fill(form === 'one' ? one : other, args);
   const translated = form !== 'other' && Object.hasOwn(catalog, `${other}|${form}`) ? catalog[`${other}|${form}`]!
     : Object.hasOwn(catalog, other) ? catalog[other]! : form === 'one' ? one : other;
   return fill(translated, args);
@@ -118,7 +182,7 @@ export function ui<T extends Node>(node: T, property: Property, value: () => str
   }
   const last = value();
   properties.set(property, { read: value, last });
-  write(node, property, last);
+  if (read(node, property) !== last) write(node, property, last);
   return node;
 }
 
@@ -126,7 +190,7 @@ export function uiText(value: () => string): Text {
   return ui(document.createTextNode(''), 'textContent', value);
 }
 
-export function setLanguage(next: Language): void {
+function applyLanguage(next: Language): void {
   language = next;
   try { window.localStorage.setItem(STORAGE_KEY, next); } catch { /* The current window can still change language. */ }
   document.documentElement.lang = next;
@@ -145,10 +209,28 @@ export function setLanguage(next: Language): void {
       // A renderer may replace a placeholder with an authored title or an error.
       // That newer value owns the node; a language change cannot overwrite it.
       if (read(node, property) !== binding.last) { bindings.get(node)?.delete(property); continue; }
-      binding.last = binding.read();
-      write(node, property, binding.last);
+      const nextValue = binding.read();
+      if (nextValue !== binding.last) {
+        binding.last = nextValue;
+        write(node, property, nextValue);
+      }
     }
   } while (walker.nextNode());
+}
+
+export function setLanguage(next: Language): void {
+  const normalized = parseLanguage(next);
+  const generation = ++languageGeneration;
+  if (normalized === 'en' || catalogFor(normalized) !== undefined) {
+    applyLanguage(normalized);
+    return;
+  }
+  void ensureLanguage(normalized).then(() => {
+    if (generation !== languageGeneration) return;
+    applyLanguage(normalized);
+  }).catch(() => {
+    if (generation === languageGeneration) syncLanguageControls();
+  });
 }
 
 /** Setup and settings project the same saved preference. */
@@ -169,13 +251,18 @@ export function initLanguage(): void {
     if (node.parentElement?.closest('script, style, svg, code, kbd, textarea, [translate="no"]')) continue;
     const source = node.data;
     const key = source.replace(/\s+/g, ' ').trim();
-    if (sourceKeys.has(key)) ui(node, 'textContent', () => source.replace(/\S[\s\S]*\S|\S/, t(key)));
+    if (key && HAS_LETTER.test(key)) {
+      ui(node, 'textContent', () => {
+        const translated = t(key);
+        return translated === key ? source : source.replace(/\S[\s\S]*\S|\S/, () => translated);
+      });
+    }
   }
   for (const node of document.querySelectorAll<HTMLElement>('[title], [placeholder], [aria-label]')) {
     if (node.closest('[translate="no"]')) continue;
     for (const property of ['title', 'placeholder', 'aria-label'] as const) {
       const source = node.getAttribute(property);
-      if (source && sourceKeys.has(source)) ui(node, property, () => t(source));
+      if (source && HAS_LETTER.test(source)) ui(node, property, () => t(source));
     }
   }
   document.documentElement.lang = language;

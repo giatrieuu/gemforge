@@ -674,9 +674,11 @@ async function assertOwnedWorktree(lease: WorkerWorktreeLease): Promise<Marker> 
       !isContained(worktreeReal, workspaceReal)) {
     throw new WorkerWorktreeError('WORKTREE_PATH_CHANGED', 'owned worker project path moved outside its allocated directory');
   }
-  const branch = await runGit(worktreeReal, ['symbolic-ref', '--quiet', 'HEAD'], 512);
+  const [branch, common] = await Promise.all([
+    runGit(worktreeReal, ['symbolic-ref', '--quiet', 'HEAD'], 512),
+    runGit(worktreeReal, ['rev-parse', '--git-common-dir'], 4096)
+  ]);
   if (branch.code !== 0 || text(branch).trim() !== marker.branchRef) throw new WorkerWorktreeError('WORKTREE_BRANCH_CHANGED', 'owned worktree no longer has its allocated branch');
-  const common = await runGit(worktreeReal, ['rev-parse', '--git-common-dir'], 4096);
   if (common.code !== 0) throw new WorkerWorktreeError('WORKTREE_REPOSITORY_CHANGED', common.stderr || 'owned worktree repository identity is unavailable');
   const commonReal = await fs.realpath(path.resolve(worktreeReal, text(common).trim()));
   if (path.resolve(commonReal) !== path.resolve(marker.commonDir)) throw new WorkerWorktreeError('WORKTREE_REPOSITORY_CHANGED', 'owned worktree repository identity changed');
@@ -1123,12 +1125,38 @@ export async function restoreManagedWorktrees(
   if (accepted.size === 0) return result;
   const roots = await rootsOf(approvedRoots);
   const candidates = new Map<string, Array<{ lease: WorkerWorktreeLease; markerPath: string }>>();
-  for (const approved of roots) {
-    const markerPaths = await candidateMarkerPaths(approved.real, result.rejected, accepted);
-    for (const markerPath of markerPaths) {
+  const sourceContextCache = new Map<string, Promise<RepoContext>>();
+  const sourceDirtyCache = new Map<string, Promise<boolean>>();
+  const sourceCacheKey = (sourceRepoRoot: string): string => path.resolve(sourceRepoRoot);
+  const cachedRepositoryContext = (sourceRepoRoot: string): Promise<RepoContext> => {
+    const key = sourceCacheKey(sourceRepoRoot);
+    let pending = sourceContextCache.get(key);
+    if (!pending) {
+      pending = repositoryContext(sourceRepoRoot, roots);
+      sourceContextCache.set(key, pending);
+    }
+    return pending;
+  };
+  const cachedSourceDirty = (sourceRepoRoot: string): Promise<boolean> => {
+    const key = sourceCacheKey(sourceRepoRoot);
+    let pending = sourceDirtyCache.get(key);
+    if (!pending) {
+      pending = statusOf(sourceRepoRoot).then(status => status.dirty, () => false);
+      sourceDirtyCache.set(key, pending);
+    }
+    return pending;
+  };
+  type MarkerOutcome =
+    | { kind: 'skip' }
+    | { kind: 'ok'; key: string; lease: WorkerWorktreeLease; markerPath: string }
+    | { kind: 'rejected'; markerPath: string; error: string };
+  const rootBatches = await Promise.all(roots.map(async (approved) => {
+    const discoveryRejected: Array<{ markerPath: string; error: string }> = [];
+    const markerPaths = await candidateMarkerPaths(approved.real, discoveryRejected, accepted);
+    const outcomes = await Promise.all(markerPaths.map(async (markerPath): Promise<MarkerOutcome> => {
       try {
         const marker = await readMarker(markerPath);
-        if (!marker) continue;
+        if (!marker) return { kind: 'skip' };
         const identity = checkedIdentity(marker.runId, marker.agentId);
         assertMarkerSlot(marker, markerPath);
         if (!sameApprovedRoot(approved, marker.approvedRoot)) {
@@ -1140,27 +1168,40 @@ export async function restoreManagedWorktrees(
             ![marker.sourceRepoRoot, marker.commonDir].every(value => containedByAny(roots, path.resolve(value)))) {
           throw new WorkerWorktreeError('WORKTREE_OUTSIDE_ROOT', 'restored worktree or repository metadata is outside current approved roots');
         }
-        const source = await repositoryContext(marker.sourceRepoRoot, roots);
+        const source = await cachedRepositoryContext(marker.sourceRepoRoot);
         if (path.resolve(source.root) !== path.resolve(marker.sourceRepoRoot) ||
             path.resolve(source.commonDir) !== path.resolve(marker.commonDir)) {
           throw new WorkerWorktreeError('WORKTREE_REPOSITORY_CHANGED', 'restored worker marker names the wrong source repository');
         }
-        const workspaceReal = await realDirectory(marker.workspace.real);
-        const worktreeReal = await realDirectory(marker.worktreePath);
+        const [workspaceReal, worktreeReal, sourceDirty] = await Promise.all([
+          realDirectory(marker.workspace.real),
+          realDirectory(marker.worktreePath),
+          cachedSourceDirty(marker.sourceRepoRoot)
+        ]);
         if (!isContained(worktreeReal, workspaceReal)) throw new WorkerWorktreeError('WORKTREE_PROJECT_ESCAPE', 'restored worker workspace escaped its owned worktree');
         if (marker.workspace.virtual !== virtualPath(approved.root, approved.real, workspaceReal)) {
           throw new WorkerWorktreeError('WORKTREE_OWNER_INVALID', 'restored worker virtual workspace does not match its approved root');
         }
-        let sourceDirty = false;
-        try { sourceDirty = (await statusOf(marker.sourceRepoRoot)).dirty; } catch { /* diagnostic only */ }
         const lease = leaseFromMarker(marker, sourceDirty);
         lease.approvedRoot = { ...approved.root };
         lease.workspace = { real: workspaceReal, virtual: virtualPath(approved.root, approved.real, workspaceReal) };
         await assertOwnedWorktree(lease);
-        const key = keyOf(identity.runId, identity.agentId);
-        candidates.set(key, [...(candidates.get(key) ?? []), { lease, markerPath }]);
+        return { kind: 'ok', key: keyOf(identity.runId, identity.agentId), lease, markerPath };
       } catch (error) {
-        result.rejected.push({ markerPath, error: error instanceof Error ? error.message : String(error) });
+        return { kind: 'rejected', markerPath, error: error instanceof Error ? error.message : String(error) };
+      }
+    }));
+    return { discoveryRejected, outcomes };
+  }));
+  for (const batch of rootBatches) {
+    result.rejected.push(...batch.discoveryRejected);
+    for (const outcome of batch.outcomes) {
+      if (outcome.kind === 'ok') {
+        const rows = candidates.get(outcome.key);
+        if (rows) rows.push({ lease: outcome.lease, markerPath: outcome.markerPath });
+        else candidates.set(outcome.key, [{ lease: outcome.lease, markerPath: outcome.markerPath }]);
+      } else if (outcome.kind === 'rejected') {
+        result.rejected.push({ markerPath: outcome.markerPath, error: outcome.error });
       }
     }
   }

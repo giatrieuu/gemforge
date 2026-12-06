@@ -2,7 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
-import sharp from 'sharp';
+import { getSharp } from './sharp-loader.js';
 import { imageMime } from './fsops.js';
 import { logInfo } from './logger.js';
 import { getConfig } from './config.js';
@@ -372,6 +372,7 @@ export async function previewProjectFile(projectId: string, relativePath: string
       let image: Buffer | null = null;
       if (hasRasterSignature(data)) {
         try {
+          const sharp = await getSharp();
           image = await sharp(data, { failOn: 'warning', limitInputPixels: 16 * 1024 * 1024, sequentialRead: true })
             .rotate().resize(1600, 1600, { fit: 'inside', withoutEnlargement: true }).png().toBuffer();
         } catch { image = null; }

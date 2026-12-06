@@ -175,6 +175,7 @@ export function initSessionStore(userDataDir: string): void {
   attachmentCatalog = null;
   attachmentCatalogLoading = null;
   attachmentEpoch = 0;
+  startIdleSessionEvictionTimer();
 }
 
 export function sessionsRoot(): string {
@@ -263,6 +264,12 @@ interface OpenSession {
   activityHydrated: boolean;
   /** Serialises appends so two events can never interleave inside one line. */
   queue: Promise<void>;
+  /** Count of queued or in-flight serialized operations (and initial creation) guarding idle eviction. */
+  pendingWrites: number;
+  /** Epoch ms when this live entry was last opened or accessed (for idle LRU eviction). */
+  lastAccessedAt: number;
+  /** Last validated serialized `meta.json` text written for this session (reused for `meta.backup.json`). */
+  lastWrittenMetaJson?: string;
   /** Canonical messages and background calls, replaced by stable message/call identity. */
   messages: Map<string, CanonicalEvent>;
   /** Latest positive observation watermark per assistant message key, for turn_messages fencing. */
@@ -304,6 +311,51 @@ function lineMatchesKindsBuffer(line: Buffer, needles: Buffer[]): boolean {
     if (line.indexOf(needles[i]!) !== -1) return true;
   }
   return false;
+}
+
+const DEFAULT_IDLE_SESSION_EVICT_MS = 10 * 60_000;
+const IDLE_SESSION_SWEEP_INTERVAL_MS = 5 * 60_000;
+let idleEvictTimer: NodeJS.Timeout | null = null;
+
+function startIdleSessionEvictionTimer(): void {
+  if (idleEvictTimer) return;
+  idleEvictTimer = setInterval(() => {
+    evictIdleOpenSessions();
+  }, IDLE_SESSION_SWEEP_INTERVAL_MS);
+  idleEvictTimer.unref?.();
+}
+
+function stopIdleSessionEvictionTimer(): void {
+  if (!idleEvictTimer) return;
+  clearInterval(idleEvictTimer);
+  idleEvictTimer = null;
+}
+
+/**
+ * Evicts idle, fully-flushed entries from the in-memory `open` map while keeping
+ * `attachmentCatalog` current so `ensureOpen()` re-hydrates transparently on next access.
+ */
+export function evictIdleOpenSessions(maxIdleMs = DEFAULT_IDLE_SESSION_EVICT_MS, now = Date.now()): number {
+  const cutoff = now - Math.max(0, maxIdleMs);
+  let evicted = 0;
+  for (const [id, entry] of open) {
+    if (opening.has(id) || reconciling.has(id)) continue;
+    if (entry.summary.activeTurnId) continue;
+    if (entry.metaDirty || entry.metaTimer !== null) continue;
+    if (entry.journalWriting || entry.tailHydration) continue;
+    if (entry.pendingWrites > 0) continue;
+    if (entry.lastAccessedAt > cutoff) continue;
+    publishCachedSummary(entry.summary, false);
+    open.delete(id);
+    latestQuestionCache.delete(id);
+    evicted += 1;
+  }
+  return evicted;
+}
+
+/** Number of currently hydrated entries in the in-memory `open` session map (diagnostics/tests). */
+export function openSessionCount(): number {
+  return open.size;
 }
 
 const open = new Map<string, OpenSession>();
@@ -531,24 +583,31 @@ async function writeFileDurably(file: string, contents: string): Promise<void> {
  * Split out so a *staged* summary can be written before it is published into memory. That
  * ordering is what makes the compaction rebind safe to fail: see rebindSession.
  */
-async function writeSummary(summary: SessionSummary, historySeq: number): Promise<void> {
+async function writeSummary(summary: SessionSummary, historySeq: number, cachedCurrentJson?: string): Promise<string> {
   const dir = sessionDir(summary.id);
   const target = path.join(dir, 'meta.json');
   const backup = path.join(dir, 'meta.backup.json');
   const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
   const persisted: PersistedSummary = { ...summary, [META_HISTORY_SEQ]: historySeq, [META_CANONICAL_PROJECTION]: 1, [META_TOKEN_ESTIMATE]: 1 };
+  const serialized = JSON.stringify(persisted, null, 2);
   await fs.mkdir(dir, { recursive: true });
   try {
-    await writeFileDurably(tmp, JSON.stringify(persisted, null, 2));
+    await writeFileDurably(tmp, serialized);
     // Preserve the last validated checkpoint. Never copy arbitrary corrupt bytes over the
-    // backup: parse/id validation is what makes this a recovery source rather than a second
-    // name for the same damage.
+    // backup: parse/id validation (or the last verified string serialized by this process)
+    // is what makes this a recovery source rather than a second name for the same damage.
     try {
-      const current = JSON.parse(await fs.readFile(target, 'utf8')) as SessionSummary;
-      if (current?.id === summary.id) {
+      let backupJson: string | null = cachedCurrentJson ?? null;
+      if (backupJson === null) {
+        const current = JSON.parse(await fs.readFile(target, 'utf8')) as SessionSummary;
+        if (current?.id === summary.id) {
+          backupJson = JSON.stringify(current, null, 2);
+        }
+      }
+      if (backupJson !== null) {
         const backupTmp = `${backup}.${process.pid}.${randomUUID()}.tmp`;
         try {
-          await writeFileDurably(backupTmp, JSON.stringify(current, null, 2));
+          await writeFileDurably(backupTmp, backupJson);
           await fs.rename(backupTmp, backup);
         } finally {
           await fs.rm(backupTmp, { force: true }).catch(() => undefined);
@@ -558,13 +617,16 @@ async function writeSummary(summary: SessionSummary, historySeq: number): Promis
       // First write, or an already damaged primary. Keep any existing valid backup.
     }
     await fs.rename(tmp, target);
+    const liveEntry = open.get(summary.id);
+    if (liveEntry) liveEntry.lastWrittenMetaJson = serialized;
+    return serialized;
   } finally {
     await fs.rm(tmp, { force: true }).catch(() => undefined);
   }
 }
 
 async function writeMeta(entry: OpenSession): Promise<void> {
-  await writeSummary(entry.summary, entry.historySeq);
+  entry.lastWrittenMetaJson = await writeSummary(entry.summary, entry.historySeq, entry.lastWrittenMetaJson);
   // The attachment catalog is also the process-lifetime summary index used by the paged UI.
   // Ordinary event ticks stay in `open` and are overlaid live, but once metadata is actually
   // written keep the cached durable projection current too. Do not rebuild attachment maps:
@@ -573,13 +635,65 @@ async function writeMeta(entry: OpenSession): Promise<void> {
   entry.metaDirty = false;
 }
 
-function enqueueSessionOperation<T>(entry: OpenSession, label: string, operation: () => Promise<T>): Promise<T> {
-  const work = entry.queue.then(operation);
-  entry.queue = work.then(
-    () => undefined,
-    (err: Error) => logError(`session ${label} failed: ${err.message}`)
+function enqueueSessionOperation<T>(
+  entry: OpenSession,
+  label: string,
+  operation: (context: { isQueueTail: () => boolean }) => Promise<T>,
+  onError?: () => void
+): Promise<T> {
+  entry.lastAccessedAt = Date.now();
+  entry.pendingWrites += 1;
+  let tail!: Promise<void>;
+  const work = entry.queue.then(() => operation({ isQueueTail: () => entry.queue === tail }));
+  const done = (): void => {
+    entry.pendingWrites = Math.max(0, entry.pendingWrites - 1);
+    entry.lastAccessedAt = Date.now();
+  };
+  tail = work.then(
+    () => { done(); },
+    (err: Error) => {
+      onError?.();
+      done();
+      logError(`session ${label} failed: ${err.message}`);
+    }
   );
+  entry.queue = tail;
   return work;
+}
+
+/**
+ * Acquires the live `OpenSession` and queues a serialized mutation without leaving an
+ * eviction window between lookup and `pendingWrites` increment (fast-path is synchronous
+ * when the session is already open; cold-open re-checks `open.get(id) === entry`).
+ */
+function withOpenSessionOperation<T>(
+  sessionId: string,
+  label: string,
+  operation: (entry: OpenSession, context: { isQueueTail: () => boolean }) => Promise<T>,
+  onError?: (entry: OpenSession) => void
+): Promise<T> {
+  const live = open.get(sessionId);
+  if (live) {
+    return enqueueSessionOperation(
+      live,
+      label,
+      context => operation(live, context),
+      onError ? () => onError(live) : undefined
+    );
+  }
+  return (async () => {
+    for (;;) {
+      const entry = await ensureOpen(sessionId);
+      if (open.get(sessionId) === entry) {
+        return enqueueSessionOperation(
+          entry,
+          label,
+          context => operation(entry, context),
+          onError ? () => onError(entry) : undefined
+        );
+      }
+    }
+  })();
 }
 
 /**
@@ -703,6 +817,8 @@ export async function createSession(options: {
     tailFrom: 1,
     activityHydrated: true,
     queue: Promise.resolve(),
+    pendingWrites: 1,
+    lastAccessedAt: Date.now(),
     messages: new Map(),
     metaDirty: false,
     metaTimer: null
@@ -729,6 +845,9 @@ export async function createSession(options: {
       latestQuestionCache.delete(id);
     }
     throw error;
+  } finally {
+    entry.pendingWrites = Math.max(0, entry.pendingWrites - 1);
+    entry.lastAccessedAt = Date.now();
   }
   return { ...summary };
 }
@@ -1199,7 +1318,10 @@ async function readAuthoritativeSummary(id: string): Promise<SessionSummary | nu
 async function ensureOpen(id: string): Promise<OpenSession> {
   assertSessionId(id);
   const existing = open.get(id);
-  if (existing) return existing;
+  if (existing) {
+    existing.lastAccessedAt = Date.now();
+    return existing;
+  }
   const inFlight = opening.get(id);
   if (inFlight) return inFlight;
   const reconstruction = (async () => {
@@ -1217,6 +1339,8 @@ async function ensureOpen(id: string): Promise<OpenSession> {
       tailFrom: snapshot.historySeq + 1,
       activityHydrated: false,
       queue: Promise.resolve(),
+      pendingWrites: 0,
+      lastAccessedAt: Date.now(),
       messages: snapshot.messages,
       metaDirty: false,
       metaTimer: null
@@ -1450,14 +1574,16 @@ export async function refuseAutomaticCompactionNow(id: string, conversationId: s
  * arrive out of order when the browser batches its observations.
  */
 export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<SessionEvent> {
-  return ensureOpen(sessionId).then((entry) => {
-    // Sequence assignment, durable append and projection update are one serial operation.
-    // The previous implementation incremented nextSeq and mutated the summary *before* the
-    // append succeeded. A disk failure therefore created a permanent seq gap and could even
-    // persist meta.json claiming events/tool calls/tokens that never existed in events.jsonl.
-    // Keep the append-only journal authoritative: nothing in memory advances until the line
-    // is on disk.
-    const write = entry.queue.then(async () => {
+  // Sequence assignment, durable append and projection update are one serial operation.
+  // The previous implementation incremented nextSeq and mutated the summary *before* the
+  // append succeeded. A disk failure therefore created a permanent seq gap and could even
+  // persist meta.json claiming events/tool calls/tokens that never existed in events.jsonl.
+  // Keep the append-only journal authoritative: nothing in memory advances until the line
+  // is on disk.
+  return withOpenSessionOperation(
+    sessionId,
+    'append',
+    async (entry) => {
       let admitted = event;
       if (event.kind === 'tool_call') {
         const denied = deniedAssetIds(sessionId, event.call.assets);
@@ -1537,16 +1663,9 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
       entry.historySeq = full.seq;
       scheduleMeta(entry);
       return full;
-    });
-    entry.queue = write.then(
-      () => undefined,
-      (err: Error) => {
-        entry.journalWriting = false;
-        logError(`session append failed: ${err.message}`);
-      }
-    );
-    return write;
-  });
+    },
+    (entry) => { entry.journalWriting = false; }
+  );
 }
 
 /**
@@ -1569,8 +1688,7 @@ export function upsertMessageEvent(
 ): Promise<{ event: MessageEvent; changed: boolean; contentChanged: boolean }> {
   const directKey = messageKey(event as MessageEvent);
   if (!directKey) throw new Error('Canonical message update requires ChatGPT messageId');
-  return ensureOpen(sessionId).then((entry) => {
-    const write = entry.queue.then(async () => {
+  return withOpenSessionOperation(sessionId, 'message upsert', async (entry) => {
       // Provider create_time can change after a tab reload while the actual message
       // UUID stays identical. Preserve the first canonical anchor on that exact
       // evidence; never collapse distinct authored segments by working-turn tuple
@@ -1866,12 +1984,6 @@ export function upsertMessageEvent(
       scheduleMeta(entry);
       return { event: full, changed: true, contentChanged: !sameMessage };
     });
-    entry.queue = write.then(
-      () => undefined,
-      (err: Error) => logError(`session message upsert failed: ${err.message}`)
-    );
-    return write;
-  });
 }
 
 /**
@@ -1967,8 +2079,7 @@ export function upsertNativeImageEvent(
 ): Promise<{ event: NativeImageEvent; changed: boolean; accepted: boolean }> {
   const key = messageKey(event);
   if (!key) throw new Error('Canonical native image requires provider message and asset ids');
-  return ensureOpen(sessionId).then((entry) => {
-    const write = entry.queue.then(async () => {
+  return withOpenSessionOperation(sessionId, 'native image upsert', async (entry) => {
       const candidate = entry.messages.get(key);
       const previous = candidate?.kind === 'native_image' ? candidate : undefined;
       if (candidate && !previous) throw new Error('Canonical native image identity collision');
@@ -2045,12 +2156,6 @@ export function upsertNativeImageEvent(
       scheduleMeta(entry);
       return { event: full, changed: true, accepted: true };
     });
-    entry.queue = write.then(
-      () => undefined,
-      (err: Error) => logError(`session native image upsert failed: ${err.message}`)
-    );
-    return write;
-  });
 }
 
 function retainedAssets(assets: readonly AssetRef[] | undefined, retired: readonly string[] | undefined): AssetRef[] | undefined {
@@ -3239,15 +3344,13 @@ export async function readToolEditReview(sessionId: string, callId: string, chan
  * same local session id. Re-sequencing is safe here because this bucket has no ChatGPT
  * conversation, canonical messages, or turn lifecycle: it is only a holding area for calls.
  */
-export async function rewriteUnattributedToolCalls(
+export function rewriteUnattributedToolCalls(
   sessionId: string,
   calls: readonly Extract<SessionEvent, { kind: 'tool_call' }>[],
   scannedThroughSeq: number,
   deleteEmpty = false
 ): Promise<{ retained: number; deleted: boolean }> {
-  assertSessionId(sessionId);
-  const entry = await ensureOpen(sessionId);
-  const rewrite = entry.queue.then(async () => {
+  return withOpenSessionOperation(sessionId, 'unattributed repair', async (entry, { isQueueTail }) => {
     if (entry.summary.conversationId !== null || entry.summary.title !== UNATTRIBUTED_SESSION_TITLE) {
       throw new Error(`Session ${sessionId} is not an Unattributed activity bucket`);
     }
@@ -3288,7 +3391,7 @@ export async function rewriteUnattributedToolCalls(
     // Only the recorder can prove this is not its writable bucket: a live call may hold
     // that bucket's id while preparing assets outside this queue. For inactive history,
     // the empty check and deletion share the same queue operation as concurrent-row capture.
-    if (deleteEmpty && retainedCalls.length === 0 && entry.queue === settled) {
+    if (deleteEmpty && retainedCalls.length === 0 && isQueueTail()) {
       if (entry.metaTimer) clearTimeout(entry.metaTimer);
       await fs.rm(sessionDir(sessionId), { recursive: true, force: true });
       if (open.get(sessionId) === entry) {
@@ -3338,7 +3441,7 @@ export async function rewriteUnattributedToolCalls(
     };
     for (const event of kept) applyToSummary(staged, event);
     const rewrittenHistorySeq = kept.at(-1)?.seq ?? 0;
-    await writeSummary(staged, rewrittenHistorySeq);
+    await writeSummary(staged, rewrittenHistorySeq, entry.lastWrittenMetaJson);
 
     Object.assign(entry.summary, staged);
     entry.nextSeq = kept.length + 1;
@@ -3355,12 +3458,6 @@ export async function rewriteUnattributedToolCalls(
     entry.metaDirty = false;
     return { retained: retainedCalls.length, deleted: false };
   });
-  const settled = rewrite.then(
-    () => undefined,
-    (err: Error) => logError(`session unattributed repair failed: ${err.message}`)
-  );
-  entry.queue = settled;
-  return rewrite;
 }
 
 function normalizeSummary(id: string, raw: string): MetaCheckpoint | null {
@@ -4306,16 +4403,39 @@ export async function readSessionUserRequests(id: string): Promise<UserRequest[]
  */
 const TRACE_TURN_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const MAX_TRACE_FILE_BYTES = 512 * 1024;
-const traceCache = new Map<string, { json: string; trace: TurnTrace } | null>();
+const MAX_TRACE_CACHE_ENTRIES = 512;
+const MAX_TRACE_CACHE_BYTES = 16 * 1024 * 1024;
+const traceCache = new Map<string, { json: string; trace: TurnTrace; bytes: number } | null>();
+let traceCacheBytes = 0;
 function traceCacheKey(id: string, turnId: string): string { return `${id}\u0000${turnId}`; }
-function rememberTrace(key: string, value: { json: string; trace: TurnTrace } | null): void {
+function deleteTraceCacheKey(key: string): void {
+  const existing = traceCache.get(key);
+  if (existing) traceCacheBytes = Math.max(0, traceCacheBytes - existing.bytes);
   traceCache.delete(key);
-  traceCache.set(key, value);
-  while (traceCache.size > 512) traceCache.delete(traceCache.keys().next().value!);
+}
+function clearTraceCache(): void {
+  traceCache.clear();
+  traceCacheBytes = 0;
+}
+function rememberTrace(key: string, value: { json: string; trace: TurnTrace } | null): void {
+  deleteTraceCacheKey(key);
+  const stored = value ? { ...value, bytes: Buffer.byteLength(value.json, 'utf8') } : null;
+  traceCache.set(key, stored);
+  if (stored) traceCacheBytes += stored.bytes;
+  while (traceCache.size > MAX_TRACE_CACHE_ENTRIES || traceCacheBytes > MAX_TRACE_CACHE_BYTES) {
+    const oldest = traceCache.keys().next().value;
+    if (oldest === undefined || (traceCache.size === 1 && stored && stored.bytes > MAX_TRACE_CACHE_BYTES)) break;
+    deleteTraceCacheKey(oldest);
+  }
 }
 async function readTraceFile(id: string, turnId: string): Promise<{ json: string; trace: TurnTrace } | null> {
   const key = traceCacheKey(id, turnId);
-  if (traceCache.has(key)) return traceCache.get(key)!;
+  if (traceCache.has(key)) {
+    const hit = traceCache.get(key)!;
+    traceCache.delete(key);
+    traceCache.set(key, hit);
+    return hit;
+  }
   let value: { json: string; trace: TurnTrace } | null = null;
   try {
     const json = await fs.readFile(path.join(sessionDir(id), 'traces', `${turnId}.json`), 'utf8');
@@ -4704,8 +4824,9 @@ export async function rebindSession(
       endedAt: null
     };
 
+    const prevProvider = entry.summary.provider;
     try {
-      await writeSummary(staged, entry.historySeq);
+      await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     } catch (err) {
       logWarn(`session ${id} could not be moved to ${toConversationId}: ${(err as Error).message}`);
       return false;
@@ -4717,10 +4838,14 @@ export async function rebindSession(
     missingCurrentConversations.delete(toConversationId);
     publishAttachmentSummary(entry.summary);
     // A new chat gets its first id here; "moved from conversation null" read like a fault in Activity.
-    const providerLabel = staged.provider === 'gemini' ? 'Gemini' : staged.provider === 'agy' ? 'AGY' : 'ChatGPT';
+    const labelFor = (p: ChatProvider | undefined): string => p === 'gemini' ? 'Gemini' : p === 'agy' ? 'AGY' : 'ChatGPT';
+    const fromLabel = labelFor(prevProvider);
+    const toLabel = labelFor(staged.provider);
     logInfo(fromConversationId
-      ? `session ${id} moved from ${providerLabel} conversation ${fromConversationId} to ${toConversationId}`
-      : `session ${id} is now ${providerLabel} conversation ${toConversationId}`);
+      ? (fromLabel === toLabel
+        ? `session ${id} moved from ${toLabel} conversation ${fromConversationId} to ${toConversationId}`
+        : `session ${id} moved from ${fromLabel} conversation ${fromConversationId} to ${toLabel} conversation ${toConversationId}`)
+      : `session ${id} is now ${toLabel} conversation ${toConversationId}`);
     return true;
   });
 }
@@ -5734,13 +5859,17 @@ export async function deleteSession(id: string): Promise<void> {
   }
   latestQuestionCache.delete(id);
   await fs.rm(sessionDir(id), { recursive: true, force: true });
-  for (const key of [...traceCache.keys()]) if (key.startsWith(`${id}\u0000`)) traceCache.delete(key);
+  const sessionKeyPrefix = `${id}\u0000`;
+  for (const key of [...traceCache.keys()]) if (key.startsWith(sessionKeyPrefix)) deleteTraceCacheKey(key);
+  for (const key of [...assetWrittenEpoch.keys()]) if (key.startsWith(sessionKeyPrefix)) assetWrittenEpoch.delete(key);
+  for (const key of [...removedAssetEpoch.keys()]) if (key.startsWith(sessionKeyPrefix)) removedAssetEpoch.delete(key);
   invalidateAssetUsage(id);
   publishAttachmentRemoval(id);
 }
 
 /** Test seam: forgets in-memory state without touching the files. */
 export function resetSessionStoreForTests(): void {
+  stopIdleSessionEvictionTimer();
   recentUnreadableWarned.clear();
   sessionOverflowQuotaWarned.clear();
   latestQuestionCache.clear();
@@ -5750,7 +5879,7 @@ export function resetSessionStoreForTests(): void {
   open.clear();
   opening.clear();
   reconciling.clear();
-  traceCache.clear();
+  clearTraceCache();
   sessionAssetUsage.clear();
   globalAssetUsage = null;
   recordingStoreFull = false;
@@ -5767,11 +5896,12 @@ export function resetSessionStoreForTests(): void {
 
 /** Test seam: puts the store back to never having been told where to write. */
 export function unsetSessionRootForTests(): void {
+  stopIdleSessionEvictionTimer();
   root = '';
   recentUnreadableWarned.clear();
   sessionOverflowQuotaWarned.clear();
   sessionAssetUsage.clear();
-  traceCache.clear();
+  clearTraceCache();
   globalAssetUsage = null;
   assetMutationEpoch = 0;
   assetWrittenEpoch.clear();

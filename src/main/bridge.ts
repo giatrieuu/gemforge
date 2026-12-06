@@ -450,7 +450,7 @@ const MCP_BRIDGE_CALLS_STATE = 'mcp-bridge-calls';
 const MCP_BRIDGE_MAX_CALLS = 10_000;
 const MCP_BRIDGE_MAX_RESULT_BYTES = 1024 * 1024;
 const MCP_BRIDGE_OVERFLOW_ARCHIVE_THRESHOLD = 10_000;
-const MCP_BRIDGE_SOFT_LEDGER_BYTES = 8 * 1024 * 1024;
+const MCP_BRIDGE_SOFT_LEDGER_BYTES = 2 * 1024 * 1024;
 const MCP_BRIDGE_MAX_LEDGER_BYTES = 32 * 1024 * 1024;
 const MCP_BRIDGE_MAX_ARGUMENT_BYTES = 1024 * 1024;
 const MCP_BRIDGE_MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -1418,9 +1418,10 @@ function persistMcpBridgeLedger(): Promise<void> {
   const write = mcpBridgeLedgerWrite.then(async () => {
     const snapshot = mcpBridgeLedgerSnapshot();
     if (snapshot.calls.length > MCP_BRIDGE_MAX_CALLS) throw new Error('MCP bridge call ledger exceeds its limit');
-    const bytes = Buffer.byteLength(JSON.stringify(snapshot));
+    const raw = JSON.stringify(snapshot);
+    const bytes = Buffer.byteLength(raw, 'utf8');
     if (bytes > MCP_BRIDGE_MAX_LEDGER_BYTES) throw new Error('MCP bridge call ledger exceeds its limit');
-    await writeDurableNow(MCP_BRIDGE_CALLS_STATE, snapshot);
+    await writeDurableNow(MCP_BRIDGE_CALLS_STATE, raw, { preSerialized: true });
   });
   mcpBridgeLedgerWrite = write.catch(() => undefined);
   return write;
@@ -2984,12 +2985,17 @@ function opensNewWork(req: http.IncomingMessage, route: string, conversationId: 
   const waiting = commands.some(entry => entry.owner === null && entry.placement?.conversationId === conversationId);
   const key = `${route}\0${browserOf(req) ?? ''}\0${reason}`;
   if (waiting && Date.now() - (withheldLoggedAt.get(key) ?? 0) >= WITHHELD_LOG_MS) {
+    withheldLoggedAt.delete(key);
     withheldLoggedAt.set(key, Date.now());
+    while (withheldLoggedAt.size > MAX_BRIDGE_BOOKKEEPING_ENTRIES) {
+      withheldLoggedAt.delete(withheldLoggedAt.keys().next().value!);
+    }
     logInfo(`bridge: ${route} withheld a tab to open from a page whose browser may not take new work (${reason})`);
   }
   return false;
 }
 const WITHHELD_LOG_MS = 60_000;
+const MAX_BRIDGE_BOOKKEEPING_ENTRIES = 512;
 const withheldLoggedAt = new Map<string, number>();
 function chosenBuiltInBrowser(req: http.IncomingMessage): boolean {
   return getConfig().ui.chatBrowser === 'cos' && req.headers['x-extension-host'] === 'cos';
@@ -3057,13 +3063,18 @@ function geminiInputPermitted(entry: Pick<import('./session/input.js').InputEntr
   return Boolean(resolved && selection.reasoningEffort && resolved.efforts.includes(selection.reasoningEffort));
 }
 
-function dedicatedGeminiCompanion(req: http.IncomingMessage, tier = mainGeminiRequestTier(req)): boolean {
+function dedicatedGeminiCompanion(
+  req: http.IncomingMessage,
+  tier = mainGeminiRequestTier(req),
+  slot?: { slotId: string; tier: GeminiAccountTier } | null
+): boolean {
   // On a browser restart, the session grant waits for disk-challenge renewal.
   // Any enrolled Gemini slot's browserId (active or backup) stays blocked from taking
   // ordinary ChatGPT work even before `x-extension-gemini-proof` arrives (never granting
   // Gemini work without the proof).
   const build = extensionBuildOf(req);
-  return tier !== null || mainGeminiRequestSlot(req) !== null ||
+  const resolvedSlot = tier !== null ? null : (slot !== undefined ? slot : mainGeminiRequestSlot(req));
+  return tier !== null || resolvedSlot !== null ||
     (process.env.COS_GEMINI_STAGING !== '1' && mainGeminiBrowserOwner.slotIdForBrowserId(browserOf(req)) !== null) ||
     (req.headers['x-extension-host'] === 'browser' &&
       build !== null && build === shippedExtensionBuild() && build === splitGeminiExtensionBuild());
@@ -3164,7 +3175,11 @@ const updateHoldLoggedAt = new Map<string, number>();
 function logUpdateHold(hold: string, line: string): void {
   const now = Date.now(), last = updateHoldLoggedAt.get(hold);
   if (last !== undefined && now - last < 60_000 && now >= last) return;
+  updateHoldLoggedAt.delete(hold);
   updateHoldLoggedAt.set(hold, now);
+  while (updateHoldLoggedAt.size > MAX_BRIDGE_BOOKKEEPING_ENTRIES) {
+    updateHoldLoggedAt.delete(updateHoldLoggedAt.keys().next().value!);
+  }
   logInfo(line);
 }
 
@@ -5194,6 +5209,9 @@ async function runGeminiQuotaAutopilot(sessionId: string, conversationId: string
   // Claimed synchronously: replayed or concurrent error batches for this chat never start a second switch.
   if (geminiAutopilotHandled.has(conversationId)) return;
   geminiAutopilotHandled.add(conversationId);
+  while (geminiAutopilotHandled.size > MAX_BRIDGE_BOOKKEEPING_ENTRIES) {
+    geminiAutopilotHandled.delete(geminiAutopilotHandled.values().next().value!);
+  }
   try {
     if (await conversationWasSuperseded(conversationId) || isChatBlocked(conversationId) || goalWorkerChat(conversationId)) return;
     const session = await getSession(sessionId);
@@ -5541,6 +5559,9 @@ async function noteSavedCopyBehind(conversationId: string, newestUser: string, d
   if (!saved || !await savedSummaryUsable(session.id, saved)) {
     logInfo(`bridge: ${conversationId}: ChatGPT's saved copy of this chat lacks the message the browser delivered, and the session has no usable saved summary to go on from`);
     savedCopyContinued.add(conversationId);
+    while (savedCopyContinued.size > MAX_BRIDGE_BOOKKEEPING_ENTRIES) {
+      savedCopyContinued.delete(savedCopyContinued.values().next().value!);
+    }
     return;
   }
   // Read the session first, then check every condition with no await before the call below: the person may have
@@ -5548,6 +5569,9 @@ async function noteSavedCopyBehind(conversationId: string, newestUser: string, d
   const current = await getSession(session.id);
   if (current?.conversationId !== conversationId || savedCopyContinued.has(conversationId) || savedCopyRecoveryBlocker(conversationId, current, Date.now())) return;
   savedCopyContinued.add(conversationId);
+  while (savedCopyContinued.size > MAX_BRIDGE_BOOKKEEPING_ENTRIES) {
+    savedCopyContinued.delete(savedCopyContinued.values().next().value!);
+  }
   try {
     await resumeFromSavedSummary(session.id, saved, { refuseIfCompacting: true });
     logWarn(`bridge: ${conversationId}: ChatGPT's saved copy of this chat lacks the message the browser delivered ` +
@@ -6149,7 +6173,7 @@ async function rotateSessionPrimeNow(
     if (cfg.ui.projectLock === true && !session.projectId) {
       throw new Error('Project Lock is active: bind this chat to a local project before rotating to AGY.');
     }
-    const agyStatus = await probeAgyStatus();
+    const agyStatus = await probeAgyStatus({ includeUsage: false });
     await assertStillRotatable();
     const freshCfg = getConfig();
     if (freshCfg.ui.agyEnabled !== true) throw new Error('Enable Antigravity CLI (AGY) in Settings before rotating to AGY.');
@@ -7459,13 +7483,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
     }
     const openSet = new Set(openConversations);
-    const tabPolicy = await browserTabPolicy(openSet);
+    const initialInputRows = await listInputs();
+    const tabPolicy = await browserTabPolicy(openSet, initialInputRows);
     // A discarded or frozen tab still answers the extension's tab query, so neither the close
     // path nor the silence sweep ever fires for it — while its page can neither record nor
     // receive. Each stalled report runs the missing-tab decision minus the close side effects,
     // before this same response hands the due repair out.
+    let recoveryMutated = false;
     for (const stalledId of stalledConversations) {
-      if (openSet.has(stalledId)) await queueStalledTabRecovery(stalledId);
+      if (openSet.has(stalledId)) {
+        await queueStalledTabRecovery(stalledId);
+        recoveryMutated = true;
+      }
     }
     // The extension's maintenance pass, and the whole conversation about repairs: `repaired`
     // reports the one handout it was last given and has now carried out, and `repairs` is every
@@ -7479,19 +7508,21 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       repairAction === 'preserved' || repairAction === 'present' ? repairAction : null;
     if (repaired) {
       await confirmRepair(repaired.slice(0, 64), action);
+      recoveryMutated = true;
     } else if (repairFailed) {
       await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
+      recoveryMutated = true;
     }
     const repairHeld = url.searchParams.get('repairHeld');
     if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
     const repairCleared = url.searchParams.get('repairCleared');
     if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
-    const tier = mainGeminiRequestTier(req);
     const authSlot = mainGeminiRequestSlot(req);
-    const dedicated = dedicatedGeminiCompanion(req, tier);
+    const tier = authSlot?.tier ?? null;
+    const dedicated = dedicatedGeminiCompanion(req, tier, authSlot);
     const revivals = await pendingBrowserRevivals(req);
     const revival = revivals[0] ?? null;
-    const inputRows = await listInputs();
+    const inputRows = recoveryMutated ? await listInputs() : initialInputRows;
     const inputById = new Map(inputRows.map(entry => [entry.id, entry]));
     const browser = browserOf(req);
     if (browser) browserSeenAt.set(browser, Date.now());
@@ -15345,7 +15376,10 @@ function noticeRefusal(key: string, message: string): void {
  * Two minutes gives follow-ups a warm page; five minutes releases an unused renderer.
  * The extension still proves the exact document has no draft or generation before closing.
  */
-async function browserTabPolicy(openConversations: Set<string>) {
+async function browserTabPolicy(
+  openConversations: Set<string>,
+  preloadedInputs?: Awaited<ReturnType<typeof listInputs>>
+) {
   // Existing cached metadata is the ownership index; never scan transcripts per browser poll.
   const summaries = await listUsageSessions();
   // A Compact & Resume destination is stamped `resume`, but it is the user's own chat moved to a
@@ -15360,7 +15394,7 @@ async function browserTabPolicy(openConversations: Set<string>) {
   // Recorder history can restore an unclosed old turn. Only the existing live-work grant,
   // running tools, automation/broker obligation and fresh page proof protect pruning.
   for (const [id, grant] of activeUntil) if (grant.until > Date.now()) protectedChats.add(id);
-  const inputs = await listInputs();
+  const inputs = preloadedInputs ?? await listInputs();
   // A cancelled send remains a tombstone, not a renderer lease. Only the durable
   // dedicated-helper role and exact claim permit retirement. Opening helpers have no
   // source yet; established helpers must still name a distinct existing source.
@@ -15390,9 +15424,12 @@ async function browserTabPolicy(openConversations: Set<string>) {
       ? (await getSession(row.sessionId))?.conversationId : row.conversationId;
     if (target) protectedChats.add(target);
   }
+  const trackedActivity = new Set<string>([...managed, ...openConversations]);
   const lastActivity = new Map<string, number>();
   const note = (id: string | null | undefined, at: number | null | undefined) => {
-    if (id && typeof at === 'number' && Number.isFinite(at) && at > 0) lastActivity.set(id, Math.max(lastActivity.get(id) ?? 0, at));
+    if (id && trackedActivity.has(id) && typeof at === 'number' && Number.isFinite(at) && at > 0) {
+      lastActivity.set(id, Math.max(lastActivity.get(id) ?? 0, at));
+    }
   };
   for (const row of summaries) {
     // Work timestamps survive page reloads; metadata/presence updates are not activity.
@@ -15432,12 +15469,19 @@ async function browserTabPolicy(openConversations: Set<string>) {
   // later authored follow-up supersedes that cancellation and retains the waiting chat.
   for (const [id, row] of latestDesktopReceipt)
     if ((row.opening || !row.sessionId) && row.state === 'cancelled' && managed.has(id)) terminal.add(id);
+  const terminalWorkers = new Set<string>();
   for (const id of managed) {
     const agent = agentInfoForOwnedConversation(id);
-    if (agent?.role === 'worker' && !agent.revivable && (agent.state === 'finished' || agent.state === 'failed')) terminal.add(id);
+    if (agent?.role === 'worker' && !agent.revivable && (agent.state === 'finished' || agent.state === 'failed')) {
+      terminal.add(id);
+      terminalWorkers.add(id);
+    }
   }
+  const now = Date.now();
+  // Terminal non-revivable workers free Chrome tab RAM faster (45s), while blocked chats and
+  // cancelled desktop sends retain their 120s grace window.
   const idle = [...terminal].filter(id => !protectedChats.has(id) &&
-    lastActivity.has(id) && Date.now() - lastActivity.get(id)! >= 120_000);
+    lastActivity.has(id) && now - lastActivity.get(id)! >= (terminalWorkers.has(id) ? 45_000 : 120_000));
   const summariesByChat = new Map(summaries.map(row => [row.conversationId, row]));
   const available = [...managed].filter(id => {
     if (protectedChats.has(id) || terminal.has(id) || isChatBlocked(id) || !lastActivity.has(id)) return false;
@@ -15448,25 +15492,127 @@ async function browserTabPolicy(openConversations: Set<string>) {
     // An old open turn or mere creation timestamp cannot establish a quiet chat.
     return row?.activeTurnId === null && Math.max(row.lastTurnEndAt ?? 0, row.lastAssistantFinalAt ?? 0) > 0;
   });
-  const quietFor = (id: string, ms: number) => Date.now() - lastActivity.get(id)! >= ms;
-  const idlePages = available.filter(id => quietFor(id, 300_000));
+  // Sleeping non-revivable workers without an unresolved silence-recovery turn or queued messages
+  // are not reusable for follow-ups, but their idle browser tab can safely be closed after grace.
+  const closableSleepingNonRevivable = [...managed].filter(id => {
+    if (protectedChats.has(id) || terminal.has(id) || isChatBlocked(id) || !lastActivity.has(id)) return false;
+    const agent = agentInfoForOwnedConversation(id);
+    return agent?.role === 'worker' && agent.state === 'sleeping' && !agent.revivable &&
+      !agent.silenceParked && !agent.silenceRecoveryTurnId && agent.pending === 0;
+  });
+  const quietFor = (id: string, ms: number) => now - lastActivity.get(id)! >= ms;
+  const idlePages = [...available, ...closableSleepingNonRevivable].filter(id => quietFor(id, 300_000));
+  const supersededList = supersededSourceConversations();
+  const supersededSet = new Set(supersededList);
+  const swarm = swarmState();
+  const swarmAgents = swarm.agents;
+  const retainedWorkers = swarm.retainedWorkers ?? [];
+  const workerSet = new Set<string>();
+  for (const agent of swarmAgents) {
+    if (agent.role === 'worker' && agent.conversationId) workerSet.add(agent.conversationId);
+  }
+  for (const worker of retainedWorkers) {
+    if (worker.conversationId) workerSet.add(worker.conversationId);
+  }
+  for (const id of closableWorkerConversations(0)) workerSet.add(id);
+  for (const row of summaries) {
+    if (!row.conversationId || !openConversations.has(row.conversationId)) continue;
+    if (row.origin?.kind === 'worker' || agentInfoForOwnedConversation(row.conversationId)?.role === 'worker') {
+      workerSet.add(row.conversationId);
+    }
+  }
+
+  const primeSet = new Set<string>();
+  const swarmGeminiPrimes: Array<{ id: string; score: number }> = [];
+  for (const agent of swarmAgents) {
+    if (agent.role === 'prime' && agent.conversationId &&
+        normalizeChatProvider(agent.provider) === 'gemini' &&
+        !supersededSet.has(agent.conversationId) &&
+        !workerSet.has(agent.conversationId)) {
+      primeSet.add(agent.conversationId);
+      swarmGeminiPrimes.push({
+        id: agent.conversationId,
+        score: Math.max(lastActivity.get(agent.conversationId) ?? 0, agent.lastSeenAt ?? 0)
+      });
+    }
+  }
+  // Also protect the Gemini Prime of a dormant run that still retains sleeping revivable workers.
+  for (const worker of retainedWorkers) {
+    const owner = worker.primeConversationId;
+    if (!owner || !worker.revivable || worker.state !== 'sleeping') continue;
+    if (supersededSet.has(owner) || workerSet.has(owner) || primeSet.has(owner)) continue;
+    const ownerSummary = summariesByChat.get(owner);
+    if (retainedGemini.has(owner) || (ownerSummary && normalizeChatProvider(ownerSummary.provider) === 'gemini')) {
+      primeSet.add(owner);
+      swarmGeminiPrimes.push({
+        id: owner,
+        score: Math.max(lastActivity.get(owner) ?? 0, worker.sleptAt ?? worker.lastSeenAt ?? 0)
+      });
+    }
+  }
+  const leasedGeminiPrimes: Array<{ id: string; score: number }> = [];
+  for (const [conv, lease] of geminiPrimeLeases) {
+    if (supersededSet.has(conv) || workerSet.has(conv)) continue;
+    if (openConversations.size > 0 && !openConversations.has(conv)) continue;
+    primeSet.add(conv);
+    leasedGeminiPrimes.push({ id: conv, score: lease.deliveredAt ?? 0 });
+  }
+  for (const id of retainedGemini) {
+    if (supersededSet.has(id) || workerSet.has(id)) continue;
+    const row = summariesByChat.get(id);
+    if (goalActiveFor(id) || runningToolCalls(id) > 0 || row?.activeTurnId) {
+      primeSet.add(id);
+    }
+  }
+  const pickBestPrime = (entries: Array<{ id: string; score: number }>): string | null => {
+    if (entries.length === 0) return null;
+    entries.sort((a, b) =>
+      Number(openConversations.has(b.id)) - Number(openConversations.has(a.id)) ||
+      b.score - a.score ||
+      a.id.localeCompare(b.id)
+    );
+    return entries[0]!.id;
+  };
+  const activeGeminiPrimes = [...primeSet]
+    .filter(id => goalActiveFor(id) || runningToolCalls(id) > 0 || Boolean(summariesByChat.get(id)?.activeTurnId))
+    .map(id => ({ id, score: lastActivity.get(id) ?? summariesByChat.get(id)?.updatedAt ?? 0 }));
+  let primeConversationId: string | null =
+    pickBestPrime(activeGeminiPrimes) ??
+    pickBestPrime(swarmGeminiPrimes) ??
+    pickBestPrime(leasedGeminiPrimes);
+  if (primeConversationId === null && retainedGemini.size > 0) {
+    const primaryCandidates = [...retainedGemini]
+      .filter(id => !supersededSet.has(id) && !workerSet.has(id) && !isChatBlocked(id))
+      .map(id => ({
+        id,
+        score: Math.max(lastActivity.get(id) ?? 0, summariesByChat.get(id)?.updatedAt ?? 0)
+      }));
+    primeConversationId = pickBestPrime(primaryCandidates);
+    if (primeConversationId) primeSet.add(primeConversationId);
+  }
+
   return {
     idleReuseAfterMs: 120_000,
     idleCloseAfterMs: 300_000,
     cancelledDecisionClaims: cancelledDecisionClaims.map(row => ({ id: row.id, owner: row.owner, conversationId: row.conversationId })),
     // Only terminal/blocked helpers and superseded sources grant close authority.
-    retiredConversations: [...new Set([...idle, ...supersededSourceConversations()])]
+    retiredConversations: [...new Set([...idle, ...supersededList])]
       .filter(id => openConversations.has(id) && !protectedChats.has(id) && !retainedGemini.has(id)).sort(),
     conversationActivityAt: Object.fromEntries(lastActivity),
     managedConversations: [...managed].sort(),
+    primeConversationId,
+    primeConversations: [...primeSet].sort(),
+    workerConversations: [...workerSet].sort(),
     reusableConversations: available.filter(id => quietFor(id, 120_000) && !isGoalDecisionChat(id) &&
-      !supersededSourceConversations().includes(id)).sort(),
+      !supersededSet.has(id)).sort(),
     nonDiscardableConversations: [...protectedChats].sort(),
     blockedConversations: blocked.sort(),
-    closableConversations: [...new Set([...idlePages, ...idle, ...supersededSourceConversations().filter(id => openConversations.has(id) && !protectedChats.has(id))])]
+    closableConversations: [...new Set([...idlePages, ...idle, ...supersededList.filter(id => openConversations.has(id) && !protectedChats.has(id))])]
       .filter(id => !retainedGemini.has(id)).sort()
   };
 }
+
+export { browserTabPolicy as browserTabPolicyForTests };
 
 /**
  * Whether silence or a missing tab may reopen or reload this chat at all.

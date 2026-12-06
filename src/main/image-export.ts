@@ -14,7 +14,8 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import path from 'node:path';
-import sharp from 'sharp';
+import type sharp from 'sharp';
+import { getSharp } from './sharp-loader.js';
 import { rawPromises as fs } from './rawfs.js';
 import { wakeBrowserWork } from './browser-wake.js';
 import { logInfo } from './logger.js';
@@ -134,9 +135,10 @@ async function save(bytes: Buffer, target: ImageExportTarget): Promise<ImageExpo
   if (bytes.length > MAX_IMAGE_EXPORT_BYTES) throw new ImageExportError(PAGE_ERRORS.too_large!);
   let metadata: Awaited<ReturnType<ReturnType<typeof sharp>["metadata"]>>;
   try {
-    metadata = await sharp(bytes, { limitInputPixels: 100_000_000 }).metadata();
+    const sharpFn = await getSharp();
+    metadata = await sharpFn(bytes, { limitInputPixels: 100_000_000 }).metadata();
     // Decoding the pixels, not only the header, proves the file is a whole image.
-    await sharp(bytes, { limitInputPixels: 100_000_000 }).stats();
+    await sharpFn(bytes, { limitInputPixels: 100_000_000 }).stats();
   } catch { throw new ImageExportError('ChatGPT handed out a file that is not a readable image.'); }
   const format = metadata.format ?? 'unknown';
   const file = exportFileName(target.real, format);

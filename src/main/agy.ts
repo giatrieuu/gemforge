@@ -54,13 +54,26 @@ const MAX_PROMPT_CHARS = 64_000;
 const MAX_STDERR_CHARS = 16_000;
 const MAX_RESPONSE_CHARS = 128_000;
 const MAX_TOOL_STEPS = 200;
-const MAX_RETAINED_RUNS = 64;
+const MAX_RETAINED_RUNS = 32;
+const COMPLETED_FULL_TTL_MS = 10 * 60_000;
+const COMPLETED_TRIM_RESPONSE_CHARS = 16_000;
 const STOP_WAIT_MS = 4_000;
 
 const AUTH_REQUIRED_RE = /\b(authentication required|not authenticated|not logged in|please sign in|sign in required|login required|run [`']?agy login[`']?|unauthorized|invalid credentials|no valid token)\b/i;
 const PERMISSION_DENIED_RE = /\b(permission denied|access denied|not authorized|forbidden|blocked by policy|disallowed by policy|sandbox denied)\b/i;
 const QUOTA_EXHAUSTED_RE = /\b(quota exceeded|usage limit|reached your (?:usage )?limit|out of credits|insufficient credits|rate limit exceeded|exhausted your quota)\b/i;
 const EFFORT_NOT_SUPPORTED_RE = /--effort is not supported for model|effort isn['’]t adjustable/i;
+const AUTO_MODE_UNAVAILABLE_RE = /--mode auto is not available|process security environments are not supported/i;
+const HEADLESS_TOOL_DENIED_RE = /no output produced\s+[—-]\s+a tool required|headless mode cannot prompt for/i;
+const FILE_EDIT_TOOLS = new Set([
+  'write_file',
+  'write_to_file',
+  'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'sed_file',
+  'notebook_edit'
+]);
 const PRESET_ERROR_RE = /\b(invalid model selection|invalid effort|has no ["']?[a-z]+["']? effort|effort isn['’]t adjustable|unknown model|model not found|model .* is not available|unsupported model)\b|--effort is not supported for model/i;
 const MODEL_SLUG_RE = /^[A-Za-z0-9._:-]{2,120}$/;
 const MODEL_EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
@@ -81,6 +94,8 @@ type Spawner = (command: string, args: readonly string[], options: SpawnOptions)
 interface CachedProbe {
   at: number;
   modelsAt: number;
+  /** Timestamp of the last completed `agy usage` probe (`0` when catalog was probed with `includeUsage: false`). */
+  usageAt: number;
   binaryPath: string | null;
   binaryFound: boolean;
   version: string | null;
@@ -116,13 +131,15 @@ interface ActiveRun {
 
 let customSpawner: Spawner | null = null;
 let cachedProbe: CachedProbe | null = null;
-let probeInFlight: { full: boolean; promise: Promise<CachedProbe> } | null = null;
+let probeInFlight: { full: boolean; includeUsage: boolean; promise: Promise<CachedProbe> } | null = null;
 let probeGeneration = 0;
 const activeRuns = new Map<string, ActiveRun>();
-const completedRuns = new Map<string, AgyRunResult>();
+const completedRuns = new Map<string, { result: AgyRunResult; at: number }>();
 const preflightRuns = new Set<string>();
 const preflightStopped = new Set<string>();
 const unsupportedEffortModels = new Set<string>();
+/** Remember when the host OS lacks `agy --mode auto` sandbox support (e.g. Windows < 24H2 Aug 2026) so `auto` uses `--mode accept-edits --sandbox` immediately. */
+let autoModeUnavailable = false;
 
 /** Test seam so unit tests can drive real child processes without shell wrappers. */
 export function setAgySpawnerForTests(spawner: Spawner | null): void {
@@ -139,6 +156,7 @@ export function resetAgyForTests(): void {
   preflightRuns.clear();
   preflightStopped.clear();
   unsupportedEffortModels.clear();
+  autoModeUnavailable = false;
 }
 
 export function scrubAgyText(text: string, maxChars = 400): string {
@@ -383,27 +401,86 @@ function projectStatus(probe: CachedProbe): AgyStatusView {
  * without writing to `~/.gemini/antigravity-cli/settings.json`.
  * Concurrent callers share one single-flight subprocess probe; models/version stay warm for
  * `MODELS_TTL_MS` (5 min) while quota usage refreshes on `PROBE_TTL_MS` (60 s) unless `refresh: true`.
+ * Passing `includeUsage: false` (used by `admitAgyTurn`) skips `agy usage` entirely and returns in
+ * `< 5 ms` when the model catalog is warm.
  */
-export async function probeAgyStatus(options?: { refresh?: boolean }): Promise<AgyStatusView> {
+export async function probeAgyStatus(options?: { refresh?: boolean; includeUsage?: boolean }): Promise<AgyStatusView> {
   const forceRefresh = options?.refresh === true;
+  const includeUsage = options?.includeUsage !== false;
   const now = Date.now();
-  if (!forceRefresh && cachedProbe && now - cachedProbe.at < PROBE_TTL_MS) {
-    return projectStatus(cachedProbe);
+  const resolvedBin = resolveAgyBinaryPath();
+
+  const warmCatalog = (probe: CachedProbe | null, at: number, bin: string | null): probe is CachedProbe =>
+    probe !== null &&
+    probe.rawState === 'ready' &&
+    probe.authenticated !== false &&
+    bin !== null &&
+    probe.binaryPath === bin &&
+    probe.models.length > 0 &&
+    probe.modelsAt > 0 &&
+    at - probe.modelsAt < MODELS_TTL_MS;
+
+  if (!forceRefresh && cachedProbe) {
+    if (cachedProbe.rawState !== 'ready' && cachedProbe.binaryPath === resolvedBin && now - cachedProbe.at < PROBE_TTL_MS) {
+      return projectStatus(cachedProbe);
+    }
+    if (warmCatalog(cachedProbe, now, resolvedBin)) {
+      if (!includeUsage) {
+        return projectStatus(cachedProbe);
+      }
+      if (cachedProbe.usageAt > 0 && now - cachedProbe.usageAt < PROBE_TTL_MS) {
+        return projectStatus(cachedProbe);
+      }
+    }
   }
-  if (probeInFlight && (!forceRefresh || probeInFlight.full)) {
-    return projectStatus(await probeInFlight.promise);
+
+  const startNow = now;
+  let reusedFreshCatalog: CachedProbe | null = null;
+  while (probeInFlight && (!forceRefresh || probeInFlight.full)) {
+    const flight = probeInFlight;
+    if (!includeUsage || flight.includeUsage) {
+      return projectStatus(await flight.promise);
+    }
+    // Wait for the in-flight catalog-only probe so we do not duplicate `--version` / `models`,
+    // then fetch `usage` if it is still needed (joining any concurrent usage flight on loop).
+    const waited = await flight.promise;
+    const afterWait = Date.now();
+    if (
+      waited.rawState !== 'ready' ||
+      (!forceRefresh && waited.usageAt > 0 && afterWait - waited.usageAt < PROBE_TTL_MS)
+    ) {
+      return projectStatus(waited);
+    }
+    if (waited.models.length > 0 && waited.modelsAt >= startNow) {
+      reusedFreshCatalog = waited;
+    }
+    if (probeInFlight === flight) break;
   }
 
   const gen = probeGeneration;
+  const checkNow = Date.now();
   const binaryPath = resolveAgyBinaryPath();
   const commit = (probe: CachedProbe): CachedProbe => {
-    if (gen === probeGeneration) cachedProbe = probe;
+    if (gen === probeGeneration) {
+      if (
+        probe.rawState === 'ready' &&
+        probe.usageAt === 0 &&
+        cachedProbe &&
+        cachedProbe.rawState === 'ready' &&
+        cachedProbe.binaryPath === probe.binaryPath &&
+        cachedProbe.usageAt > 0
+      ) {
+        probe = { ...probe, usage: cachedProbe.usage, usageAt: cachedProbe.usageAt };
+      }
+      cachedProbe = probe;
+    }
     return probe;
   };
   if (!binaryPath) {
     return projectStatus(commit({
-      at: now,
+      at: checkNow,
       modelsAt: 0,
+      usageAt: 0,
       binaryPath: null,
       binaryFound: false,
       version: null,
@@ -415,32 +492,46 @@ export async function probeAgyStatus(options?: { refresh?: boolean }): Promise<A
     }));
   }
 
+  const canReuseWaited =
+    reusedFreshCatalog !== null &&
+    reusedFreshCatalog.rawState === 'ready' &&
+    reusedFreshCatalog.authenticated !== false &&
+    reusedFreshCatalog.binaryPath === binaryPath &&
+    reusedFreshCatalog.models.length > 0;
   const canReuseCatalog =
-    !forceRefresh &&
-    cachedProbe !== null &&
-    cachedProbe.rawState === 'ready' &&
-    cachedProbe.binaryPath === binaryPath &&
-    cachedProbe.models.length > 0 &&
-    now - cachedProbe.modelsAt < MODELS_TTL_MS;
-  const prevCatalog = canReuseCatalog ? cachedProbe : null;
+    canReuseWaited ||
+    (!forceRefresh && warmCatalog(cachedProbe, checkNow, binaryPath));
+  const prevCatalog = canReuseWaited ? reusedFreshCatalog : (canReuseCatalog ? cachedProbe : null);
+  if (prevCatalog && !includeUsage) {
+    return projectStatus(prevCatalog);
+  }
 
-  const flight: { full: boolean; promise: Promise<CachedProbe> } = {
+  const flight: { full: boolean; includeUsage: boolean; promise: Promise<CachedProbe> } = {
     full: !prevCatalog,
+    includeUsage,
     promise: (async (): Promise<CachedProbe> => {
       if (prevCatalog) {
         const usageOut = await runQuickCli(binaryPath, ['usage'], Math.min(PROBE_TIMEOUT_MS, 6_000));
+        const doneAt = Date.now();
         const usage = !usageOut.spawnError && !usageOut.timedOut && usageOut.code === 0
           ? parseAgyUsageOutput(usageOut.stdout)
           : prevCatalog.usage;
-        return commit({ ...prevCatalog, at: Date.now(), usage });
+        return commit({ ...prevCatalog, at: doneAt, usageAt: doneAt, usage });
       }
 
-      const ver = await runQuickCli(binaryPath, ['--version']);
+      const [ver, mods, usageOut] = await Promise.all([
+        runQuickCli(binaryPath, ['--version']),
+        runQuickCli(binaryPath, ['models']),
+        includeUsage
+          ? runQuickCli(binaryPath, ['usage'], Math.min(PROBE_TIMEOUT_MS, 6_000))
+          : Promise.resolve(null)
+      ]);
       if (ver.spawnError || ver.timedOut || ver.code !== 0) {
         const errText = scrubAgyText(ver.spawnError || ver.stderr || ver.stdout || (ver.timedOut ? 'agy --version timed out' : `exit ${ver.code}`));
         return commit({
           at: Date.now(),
           modelsAt: 0,
+          usageAt: 0,
           binaryPath,
           binaryFound: true,
           version: null,
@@ -455,10 +546,6 @@ export async function probeAgyStatus(options?: { refresh?: boolean }): Promise<A
       const versionLine = ver.stdout.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? null;
       const version = versionLine ? scrubAgyText(versionLine, 80) : null;
 
-      const [mods, usageOut] = await Promise.all([
-        runQuickCli(binaryPath, ['models']),
-        runQuickCli(binaryPath, ['usage'], Math.min(PROBE_TIMEOUT_MS, 6_000))
-      ]);
       const combined = `${mods.stderr}\n${mods.stdout}`;
       if (mods.spawnError || mods.timedOut || mods.code !== 0) {
         const authMissing = AUTH_REQUIRED_RE.test(combined);
@@ -466,6 +553,7 @@ export async function probeAgyStatus(options?: { refresh?: boolean }): Promise<A
         return commit({
           at: Date.now(),
           modelsAt: 0,
+          usageAt: 0,
           binaryPath,
           binaryFound: true,
           version,
@@ -479,12 +567,13 @@ export async function probeAgyStatus(options?: { refresh?: boolean }): Promise<A
 
       const doneAt = Date.now();
       const models = parseAgyModelsOutput(mods.stdout);
-      const usage = !usageOut.spawnError && !usageOut.timedOut && usageOut.code === 0
+      const usage = usageOut && !usageOut.spawnError && !usageOut.timedOut && usageOut.code === 0
         ? parseAgyUsageOutput(usageOut.stdout)
         : [];
       return commit({
         at: doneAt,
         modelsAt: doneAt,
+        usageAt: usageOut ? doneAt : 0,
         binaryPath,
         binaryFound: true,
         version,
@@ -505,13 +594,38 @@ export async function probeAgyStatus(options?: { refresh?: boolean }): Promise<A
   }
 }
 
+function trimStaleCompletedRuns(now: number): void {
+  for (const [id, entry] of completedRuns) {
+    if (now - entry.at <= COMPLETED_FULL_TTL_MS) continue;
+    const res = entry.result;
+    if (res.response.length > COMPLETED_TRIM_RESPONSE_CHARS || res.toolSteps.length > 0) {
+      completedRuns.set(id, {
+        at: entry.at,
+        result: {
+          ...res,
+          response: res.response.length > COMPLETED_TRIM_RESPONSE_CHARS
+            ? res.response.slice(0, COMPLETED_TRIM_RESPONSE_CHARS - 1) + '…'
+            : res.response,
+          toolSteps: []
+        }
+      });
+    }
+  }
+}
+
 function rememberCompleted(result: AgyRunResult): void {
-  completedRuns.set(result.runId, result);
+  const now = Date.now();
+  trimStaleCompletedRuns(now);
+  completedRuns.set(result.runId, { result, at: now });
   while (completedRuns.size > MAX_RETAINED_RUNS) {
     const oldest = completedRuns.keys().next().value;
     if (oldest === undefined) break;
     completedRuns.delete(oldest);
   }
+}
+
+function normalizeModelComparable(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, '');
 }
 
 function failedResult(
@@ -588,6 +702,7 @@ export function verifyAgyModelPreset(
 export function buildAgyArgs(options: {
   prompt: string;
   mode: AgyMode;
+  cliMode?: AgyMode | 'accept-edits';
   effort: AgyEffort;
   model: string | null;
   conversationId: string | null;
@@ -597,7 +712,7 @@ export function buildAgyArgs(options: {
   const timeoutSec = Math.max(5, Math.ceil(options.timeoutMs / 1000));
   const omitEffort = options.omitEffort ?? !agyModelSupportsEffort(options.model);
   const args = [
-    '--mode', options.mode,
+    '--mode', options.cliMode ?? options.mode,
     '--sandbox',
     '--output-format', 'stream-json'
   ];
@@ -673,7 +788,7 @@ export async function admitAgyTurn(
   if (existingActive) {
     return { runId, replayed: true, state: 'running', result: null, promise: existingActive.promise };
   }
-  const existingDone = completedRuns.get(runId);
+  const existingDone = completedRuns.get(runId)?.result;
   if (existingDone) {
     return { runId, replayed: true, state: existingDone.status, result: existingDone, promise: Promise.resolve(existingDone) };
   }
@@ -733,6 +848,7 @@ export async function admitAgyTurn(
   let cwd = '';
   let binaryPath: string | null = null;
   let canonicalModel: string | null = null;
+  let canonicalModelLabel: string | null = null;
   try {
     const projectId = String(request.projectId ?? '').trim() || null;
     const cwdRes = await resolveWorkingDirectory(projectId);
@@ -742,7 +858,7 @@ export async function admitAgyTurn(
     }
     cwd = cwdRes.cwd;
 
-    const status = await probeAgyStatus();
+    const status = await probeAgyStatus({ includeUsage: false });
     if (abortedBeforeSpawn()) return fail('stopped', 'Stopped by user.', requestedModel, effort, mode);
     binaryPath = cachedProbe?.binaryPath ?? resolveAgyBinaryPath();
     if (!status.binaryFound || !binaryPath) {
@@ -760,6 +876,9 @@ export async function admitAgyTurn(
       return fail('preset_unconfirmed', presetCheck.error, requestedModel, effort, mode);
     }
     canonicalModel = presetCheck.canonicalModel;
+    if (canonicalModel) {
+      canonicalModelLabel = status.models.find(m => m.id === canonicalModel)?.label ?? null;
+    }
     if (abortedBeforeSpawn()) return fail('stopped', 'Stopped by user.', canonicalModel, effort, mode);
   } finally {
     preflightRuns.delete(runId);
@@ -777,18 +896,20 @@ export async function admitAgyTurn(
   const initialOmitEffort =
     !agyModelSupportsEffort(presetCheck.canonicalModel) ||
     (canonicalKey !== null && unsupportedEffortModels.has(canonicalKey));
-  const argsFor = (omitEffort: boolean) => buildAgyArgs({
+  const initialCliMode: AgyMode | 'accept-edits' = mode === 'auto' && autoModeUnavailable ? 'accept-edits' : mode;
+  const argsFor = (omitEffort: boolean, cliMode: AgyMode | 'accept-edits') => buildAgyArgs({
     prompt,
     mode,
+    cliMode,
     effort,
     model: presetCheck.canonicalModel,
     conversationId: conversationIdArg,
     timeoutMs,
     omitEffort
   });
-  const args = argsFor(initialOmitEffort);
+  const args = argsFor(initialOmitEffort, initialCliMode);
 
-  logInfo(`agy: starting ${mode} run ${runId} (model=${presetCheck.canonicalModel ?? 'default'}, effort=${initialOmitEffort ? 'auto' : effort})`);
+  logInfo(`agy: starting ${mode} run ${runId} (cliMode=${initialCliMode}, model=${presetCheck.canonicalModel ?? 'default'}, effort=${initialOmitEffort ? 'auto' : effort})`);
 
   let resolveClosed!: () => void;
   const closed = new Promise<void>(resolve => { resolveClosed = resolve; });
@@ -836,6 +957,8 @@ export async function admitAgyTurn(
     let finalResponse: string | null = null;
     let terminalStatus: string | null = null;
     let terminalError: string | null = null;
+    let deniedActions: string[] = [];
+    let sawAutoModeUnavailable = false;
     let usage: AgyUsage | null = null;
     const toolSteps = new Map<number, AgyToolStep>();
 
@@ -875,7 +998,16 @@ export async function admitAgyTurn(
           }
         }
         if (typeof init.model === 'string' && init.model.trim()) {
-          confirmedModel = init.model.trim();
+          const reportedModel = init.model.trim();
+          confirmedModel = reportedModel;
+          if (conversationIdArg && presetCheck.canonicalModel) {
+            const normReported = normalizeModelComparable(reportedModel);
+            const normExpected = normalizeModelComparable(presetCheck.canonicalModel);
+            const normLabel = canonicalModelLabel ? normalizeModelComparable(canonicalModelLabel) : null;
+            if (normReported && normReported !== normExpected && normReported !== normLabel) {
+              logWarn(`agy: resumed conversation ${conversationIdArg} reported model "${scrubAgyText(reportedModel, 80)}" instead of requested "${presetCheck.canonicalModel}"`);
+            }
+          }
         }
         if (!containmentViolation && runtimeOptions?.callbacks?.onInit) {
           try {
@@ -904,13 +1036,16 @@ export async function admitAgyTurn(
               } catch { /* never break stream parser */ }
             }
           }
-        } else if (step.step_type === 'tool' && toolSteps.size < MAX_TOOL_STEPS) {
+        } else if (step.step_type === 'tool') {
           const stepIndex = typeof step.step_index === 'number' ? step.step_index : toolSteps.size;
+          if (!toolSteps.has(stepIndex) && toolSteps.size >= MAX_TOOL_STEPS) return;
           const toolInfo = step.tool_info && typeof step.tool_info === 'object' ? (step.tool_info as Record<string, unknown>) : null;
           const name = typeof step.tool_name === 'string' ? step.tool_name : (typeof toolInfo?.name === 'string' ? toolInfo.name : 'tool');
-          const state = step.state === 'DONE' ? 'DONE' : 'ACTIVE';
+          const rawState = typeof step.state === 'string' ? step.state.toUpperCase() : '';
+          const failedState = rawState === 'ERROR' || rawState === 'FAILED' || rawState === 'CANCELLED';
+          const state = rawState === 'DONE' || failedState ? 'DONE' : 'ACTIVE';
           const durationSeconds = typeof step.duration_seconds === 'number' && Number.isFinite(step.duration_seconds) ? step.duration_seconds : null;
-          const hasError = Boolean(toolInfo?.error);
+          const hasError = Boolean(toolInfo?.error) || failedState;
           const rawParams = toolInfo?.parameters && typeof toolInfo.parameters === 'object'
             ? (toolInfo.parameters as Record<string, unknown>)
             : (toolInfo?.args && typeof toolInfo.args === 'object' ? (toolInfo.args as Record<string, unknown>) : toolInfo);
@@ -945,6 +1080,20 @@ export async function admitAgyTurn(
         if (typeof res.status === 'string') terminalStatus = res.status;
         if (typeof res.response === 'string') finalResponse = res.response.slice(0, MAX_RESPONSE_CHARS);
         if (typeof res.error === 'string' && res.error) terminalError = res.error;
+        if (Array.isArray(res.denied_actions)) {
+          deniedActions = res.denied_actions
+            .map(item => {
+              if (typeof item === 'string') return item.trim();
+              if (item && typeof item === 'object') {
+                const obj = item as Record<string, unknown>;
+                const name = obj.tool ?? obj.tool_name ?? obj.action ?? obj.name;
+                return typeof name === 'string' ? name.trim() : '';
+              }
+              return '';
+            })
+            .filter(Boolean)
+            .slice(0, 16);
+        }
         const parsedUsage = parseUsage(res.usage);
         if (parsedUsage) usage = parsedUsage;
       }
@@ -964,11 +1113,16 @@ export async function admitAgyTurn(
     };
     signal?.addEventListener('abort', onSignalAbort, { once: true });
 
+    let currentOmitEffort = initialOmitEffort;
+    let currentCliMode: AgyMode | 'accept-edits' = initialCliMode;
     let retriedWithoutEffort = initialOmitEffort;
+    let retriedWithAcceptEdits = mode !== 'auto' || initialCliMode === 'accept-edits';
+    let restartingForAcceptEdits = false;
     const wireChild = (proc: ChildProcess): void => {
       proc.stdout?.setEncoding('utf8');
       proc.stderr?.setEncoding('utf8');
       proc.stdout?.on('data', (chunk: string) => {
+        if (proc !== entry.child || restartingForAcceptEdits) return;
         stdoutBuf += chunk;
         let idx = stdoutBuf.indexOf('\n');
         while (idx >= 0) {
@@ -982,17 +1136,91 @@ export async function admitAgyTurn(
         }
       });
       proc.stderr?.on('data', (chunk: string) => {
+        if (proc !== entry.child) return;
         if (stderr.length < MAX_STDERR_CHARS) stderr += chunk.slice(0, MAX_STDERR_CHARS - stderr.length);
+        if (mode === 'auto' && !sawAutoModeUnavailable && AUTO_MODE_UNAVAILABLE_RE.test(stderr)) {
+          sawAutoModeUnavailable = true;
+          autoModeUnavailable = true;
+          if (
+            currentCliMode === 'auto' &&
+            !retriedWithAcceptEdits &&
+            !restartingForAcceptEdits &&
+            !containmentViolation &&
+            !entry.stopRequested &&
+            !timedOut &&
+            confirmedPermissionMode === null &&
+            toolSteps.size === 0 &&
+            streamedResponse.length === 0
+          ) {
+            restartingForAcceptEdits = true;
+            killProcessTree(proc);
+          }
+        }
       });
       proc.on('error', error => {
+        if (proc !== entry.child) return;
         spawnError = error.message;
       });
       proc.on('close', code => {
-        if (stdoutBuf.trim()) handleJsonLine(stdoutBuf);
+        if (proc !== entry.child) return;
+        if (!restartingForAcceptEdits && stdoutBuf.trim()) handleJsonLine(stdoutBuf);
+        if (mode === 'auto' && AUTO_MODE_UNAVAILABLE_RE.test(stderr)) {
+          sawAutoModeUnavailable = true;
+          autoModeUnavailable = true;
+        }
         const steps = [...toolSteps.values()].sort((a, b) => a.stepIndex - b.stepIndex);
         const textOut = redactSecretText((finalResponse ?? streamedResponse).trim());
         const diag = `${spawnError ?? ''}\n${terminalError ?? ''}\n${stderr}`;
         const succeeded = !spawnError && code === 0 && (terminalStatus === 'SUCCESS' || (terminalStatus === null && textOut.length > 0));
+        const hasMutatingSuccess = steps.some(
+          s => !s.hasError && (FILE_EDIT_TOOLS.has(s.name) || s.name === 'run_command')
+        );
+        const headlessDenied = deniedActions.length > 0 || HEADLESS_TOOL_DENIED_RE.test(stderr);
+
+        // Zero-side-effect fallback when the host OS lacks `agy --mode auto` sandboxing
+        // (e.g. Windows builds before Win 11 24H2 Aug 2026): switch to `--mode accept-edits --sandbox`
+        // (never `--dangerously-skip-permissions`) so workspace file edits work instead of silently denying.
+        if (
+          !retriedWithAcceptEdits &&
+          !containmentViolation &&
+          !entry.stopRequested &&
+          !timedOut &&
+          mode === 'auto' &&
+          sawAutoModeUnavailable &&
+          (restartingForAcceptEdits || (succeeded && textOut.length === 0 && headlessDenied && !hasMutatingSuccess))
+        ) {
+          retriedWithAcceptEdits = true;
+          restartingForAcceptEdits = false;
+          currentCliMode = 'accept-edits';
+          stdoutBuf = '';
+          stderr = '';
+          spawnError = null;
+          observedConversationId = conversationIdArg;
+          confirmedPermissionMode = null;
+          confirmedModel = presetCheck.canonicalModel;
+          streamedResponse = '';
+          finalResponse = null;
+          terminalStatus = null;
+          terminalError = null;
+          deniedActions = [];
+          usage = null;
+          toolSteps.clear();
+          logInfo(`agy: --mode auto unavailable on this OS build; retrying run ${runId} with --mode accept-edits --sandbox`);
+          try {
+            const retryProc = spawnChild(binaryPath!, argsFor(currentOmitEffort, currentCliMode), {
+              cwd: cwdRes.cwd,
+              windowsHide: true,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              ...(childEnv ? { env: childEnv } : {})
+            });
+            entry.child = retryProc;
+            wireChild(retryProc);
+            return;
+          } catch (error) {
+            spawnError = error instanceof Error ? error.message : String(error);
+          }
+        }
+        restartingForAcceptEdits = false;
 
         // Zero-side-effect fallback for future fixed-effort models without an explicit effort suffix:
         // if `agy` rejects `--effort` during flag validation before producing any output/tools/init,
@@ -1003,7 +1231,6 @@ export async function admitAgyTurn(
           !containmentViolation &&
           !entry.stopRequested &&
           !timedOut &&
-          canonicalKey !== null &&
           !agyModelRequiredEffort(presetCheck.canonicalModel) &&
           confirmedPermissionMode === null &&
           steps.length === 0 &&
@@ -1011,19 +1238,23 @@ export async function admitAgyTurn(
           EFFORT_NOT_SUPPORTED_RE.test(diag)
         ) {
           retriedWithoutEffort = true;
-          if (unsupportedEffortModels.size >= MAX_RETAINED_RUNS) {
-            const oldest = unsupportedEffortModels.values().next().value;
-            if (oldest !== undefined) unsupportedEffortModels.delete(oldest);
+          currentOmitEffort = true;
+          if (canonicalKey !== null) {
+            if (unsupportedEffortModels.size >= MAX_RETAINED_RUNS) {
+              const oldest = unsupportedEffortModels.values().next().value;
+              if (oldest !== undefined) unsupportedEffortModels.delete(oldest);
+            }
+            unsupportedEffortModels.add(canonicalKey);
           }
-          unsupportedEffortModels.add(canonicalKey);
           stdoutBuf = '';
           stderr = '';
           spawnError = null;
           terminalStatus = null;
           terminalError = null;
-          logInfo(`agy: model ${presetCheck.canonicalModel} rejected --effort; retrying run ${runId} without --effort`);
+          deniedActions = [];
+          logInfo(`agy: model ${presetCheck.canonicalModel ?? 'default'} rejected --effort; retrying run ${runId} without --effort`);
           try {
-            const retryProc = spawnChild(binaryPath!, argsFor(true), {
+            const retryProc = spawnChild(binaryPath!, argsFor(currentOmitEffort, currentCliMode), {
               cwd: cwdRes.cwd,
               windowsHide: true,
               stdio: ['ignore', 'pipe', 'pipe'],
@@ -1105,6 +1336,29 @@ export async function admitAgyTurn(
           return;
         }
 
+        if (textOut.length === 0 && headlessDenied) {
+          const deniedList = [...new Set(
+            deniedActions.length > 0 ? deniedActions : steps.filter(s => s.hasError).map(s => s.name)
+          )];
+          const summary = deniedList.length > 0
+            ? `AGY headless turn produced no reply because tool permission was auto-denied (${deniedList.join(', ')}).`
+            : 'AGY headless turn produced no reply because a tool permission was auto-denied.';
+          const hint = currentCliMode === 'accept-edits' || autoModeUnavailable
+            ? ' Windows --mode auto sandbox is unavailable on this OS build (using --mode accept-edits for workspace file edits). For shell commands, configure permissions.allow in AGY settings or rotate Prime to Gemini Web / ChatGPT Web.'
+            : ' Configure permissions.allow in AGY settings or rotate Prime to Gemini Web / ChatGPT Web.';
+          logWarn(`agy: run ${runId} ended empty after headless permission denial (${deniedList.join(', ') || 'unknown'})`);
+          resolve(failedResult(
+            runId,
+            'permission_denied',
+            `${summary}${hint}`,
+            presetCheck.canonicalModel,
+            effort,
+            startedAt,
+            { conversationId: observedConversationId, toolSteps: steps, usage, confirmedPreset }
+          ));
+          return;
+        }
+
         const okResult: AgyRunResult = {
           runId,
           ok: true,
@@ -1152,7 +1406,7 @@ export async function stopAgyTurn(runId: string): Promise<AgyStopResult> {
     active.stopRequested = true;
     killProcessTree(active.child);
     await Promise.race([active.closed, new Promise<void>(resolve => setTimeout(resolve, STOP_WAIT_MS))]);
-    const done = completedRuns.get(id);
+    const done = completedRuns.get(id)?.result;
     return {
       runId: id,
       found: true,
@@ -1164,7 +1418,7 @@ export async function stopAgyTurn(runId: string): Promise<AgyStopResult> {
     preflightStopped.add(id);
     return { runId: id, found: true, stopped: true, status: 'stopped' };
   }
-  const finished = completedRuns.get(id);
+  const finished = completedRuns.get(id)?.result;
   if (finished) {
     return { runId: id, found: true, stopped: finished.status === 'stopped', status: finished.status };
   }

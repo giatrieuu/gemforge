@@ -1,5 +1,5 @@
 /** Google sign-in card over a CoS browser tab. It only paints state from main and reports clicks. */
-import { currentLanguage, setLanguage, t, type Language } from './i18n.js';
+import { currentLanguage, ensureLanguage, onLanguageChange, setLanguage, t, type Language } from './i18n.js';
 
 type BrowserId = 'chrome' | 'edge' | 'brave';
 interface SignInState {
@@ -25,6 +25,18 @@ const api = (window as unknown as {
 const $ = (id: string) => document.getElementById(id)!;
 const button = (id: string) => document.getElementById(id) as HTMLButtonElement;
 let latest: SignInState | null = null;
+let painting = false;
+const ensuredLocales = new Set<string>();
+
+function ensureCurrentLocale(locale: Language): void {
+  if (locale === 'en' || ensuredLocales.has(locale)) return;
+  ensuredLocales.add(locale);
+  void ensureLanguage(locale).then(() => {
+    if (latest && !painting && currentLanguage() === locale && latest.language === locale) paint(latest);
+  }).catch(() => {
+    ensuredLocales.delete(locale);
+  });
+}
 
 function icon(source: string | null): HTMLElement {
   if (source) return Object.assign(document.createElement('img'), { src: source, alt: '', draggable: false });
@@ -50,9 +62,12 @@ function paintOptions(state: SignInState): void {
 
 function paint(state: SignInState): void {
   latest = state;
+  painting = true;
+  try {
   const root = document.documentElement;
   for (const [name, value] of Object.entries(state.tokens)) root.style.setProperty(name, value);
   if (state.language !== currentLanguage()) setLanguage(state.language as Language);
+  else if (state.language !== 'en') ensureCurrentLocale(state.language as Language);
   document.title = t('Sign in with Google');
 
   const waiting = state.phase === 'waiting';
@@ -98,8 +113,16 @@ function paint(state: SignInState): void {
   $('foot').hidden = done;
   for (const id of ['reopen', 'back', 'cancel']) button(id).disabled = state.launching;
   $('card').hidden = false;
+  } finally {
+    painting = false;
+  }
 }
 
+onLanguageChange(() => {
+  ensuredLocales.add(currentLanguage());
+  if (latest && !painting) paint(latest);
+});
+ensureCurrentLocale(currentLanguage());
 api.onState(paint);
 api.onLeave(() => document.body.classList.add('leaving'));
 button('reopen').addEventListener('click', () => api.act('reopen'));

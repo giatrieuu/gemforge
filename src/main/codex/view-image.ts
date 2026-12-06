@@ -21,7 +21,7 @@
  * envelope instead of pretending an 8 MiB source file is an 8 MiB response.
  */
 
-import sharp from 'sharp';
+import { getSharp } from '../sharp-loader.js';
 
 import { localFs, type ProjectFs } from '../remote/project-fs.js';
 import { imageMime, validateImageStructure, formatBytes, MAX_IMAGE_BYTES, type SupportedImageMime } from '../fsops.js';
@@ -96,6 +96,7 @@ export function dataUrlFromBytes(mime: string, base64: string): string {
  */
 async function decodesToPixels(data: Buffer): Promise<boolean> {
   try {
+    const sharp = await getSharp();
     const decoded = await sharp(data, {
       failOn: 'warning',
       limitInputPixels: MAX_DECODED_IMAGE_PIXELS,

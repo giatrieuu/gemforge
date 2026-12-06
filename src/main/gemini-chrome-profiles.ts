@@ -173,6 +173,82 @@ function chromeDataRoot(env: ChromeProfileEnvironment): string | null {
   return null;
 }
 
+const MAX_LOCAL_STATE_CACHE = 8;
+const MAX_LOCAL_STATE_BYTES = 8n * 1024n * 1024n;
+interface LocalStateStatKey {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+interface LocalStateCacheEntry extends LocalStateStatKey {
+  emails: Map<string, string>;
+}
+const localStateCache = new Map<string, LocalStateCacheEntry>();
+let localStateParseCount = 0;
+
+/** Test/diagnostic seam exposing how many times `Local State` was read and JSON-parsed. */
+export function localStateParseCountForTests(): number {
+  return localStateParseCount;
+}
+
+/** Test seam clearing the in-memory `Local State` stat-keyed cache. */
+export function resetLocalStateCacheForTests(): void {
+  localStateCache.clear();
+  localStateParseCount = 0;
+}
+
+function sameLocalStateStat(entry: LocalStateCacheEntry, key: LocalStateStatKey): boolean {
+  return entry.dev === key.dev &&
+    entry.ino === key.ino &&
+    entry.size === key.size &&
+    entry.mtimeNs === key.mtimeNs &&
+    entry.ctimeNs === key.ctimeNs;
+}
+
+function readLocalStateEmails(registryPath: string, statKey: LocalStateStatKey): Map<string, string> | null {
+  const cached = localStateCache.get(registryPath);
+  if (cached && sameLocalStateStat(cached, statKey)) {
+    localStateCache.delete(registryPath);
+    localStateCache.set(registryPath, cached);
+    return cached.emails;
+  }
+  let state: unknown;
+  try {
+    state = JSON.parse(readFileSync(registryPath, 'utf8'));
+  } catch (err) {
+    localStateCache.delete(registryPath);
+    throw err;
+  }
+  localStateParseCount += 1;
+  if (!state || typeof state !== 'object' || Array.isArray(state)) {
+    localStateCache.delete(registryPath);
+    return null;
+  }
+  const profiles = (state as { profile?: { info_cache?: Record<string, { user_name?: unknown }> } }).profile?.info_cache;
+  const emails = new Map<string, string>();
+  if (profiles && typeof profiles === 'object' && !Array.isArray(profiles)) {
+    for (const [dir, info] of Object.entries(profiles)) {
+      const email = info?.user_name;
+      if (typeof email === 'string') {
+        const trimmed = email.trim();
+        if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+          emails.set(dir, trimmed.toLowerCase());
+        }
+      }
+    }
+  }
+  localStateCache.delete(registryPath);
+  localStateCache.set(registryPath, { ...statKey, emails });
+  while (localStateCache.size > MAX_LOCAL_STATE_CACHE) {
+    const oldest = localStateCache.keys().next().value;
+    if (oldest === undefined) break;
+    localStateCache.delete(oldest);
+  }
+  return emails;
+}
+
 /** Only direct, registered Chrome profiles; protects the existing CoS Profile 3/7 identities. */
 export function verifiedApprovedChromeProfile(
   candidate: string,
@@ -191,16 +267,23 @@ export function verifiedApprovedChromeProfile(
     if (!samePath(path.dirname(resolved), root, platform) ||
         !checkedDirectory(root, platform) || !checkedDirectory(resolved, platform)) return null;
     const registryPath = path.join(root, 'Local State');
-    const stat = lstatSync(registryPath);
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 8 * 1024 * 1024) return null;
-    const state: unknown = JSON.parse(readFileSync(registryPath, 'utf8'));
-    if (!state || typeof state !== 'object') return null;
-    const profiles = (state as { profile?: { info_cache?: Record<string, { user_name?: unknown }> } }).profile?.info_cache;
-    const email = profiles?.[directory]?.user_name;
-    if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) return null;
+    const stat = lstatSync(registryPath, { bigint: true });
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size < 0n || stat.size > MAX_LOCAL_STATE_BYTES) {
+      localStateCache.delete(registryPath);
+      return null;
+    }
+    const emails = readLocalStateEmails(registryPath, {
+      dev: stat.dev,
+      ino: stat.ino,
+      size: stat.size,
+      mtimeNs: stat.mtimeNs,
+      ctimeNs: stat.ctimeNs
+    });
+    const normalizedEmail = emails?.get(directory);
+    if (!normalizedEmail) return null;
     const markerDigest = createHash('sha256').update(JSON.stringify([
       'gemforge-chrome-google-account-v1', platform === 'win32' ? resolved.toLowerCase() : resolved,
-      email.trim().toLowerCase()
+      normalizedEmail
     ])).digest();
     return { path: resolved, markerDigest, chromeProfile: true };
   } catch { return null; }

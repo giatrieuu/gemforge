@@ -433,7 +433,8 @@ var CLF_DOM = (() => {
     const stripAssistantHiddenPrefix = (container, rawText) => {
       let out = String(rawText ?? '');
       for (const hidden of safeQueryAll(container, HIDDEN_SPEAKER_LABEL_SELECTOR)) {
-        const label = cleanText(typeof hidden?.innerText === 'string' ? hidden.innerText : hidden?.textContent);
+        // Screen-reader-only clipped speaker labels never require layout via innerText.
+        const label = cleanText(hidden?.textContent);
         if (!label) continue;
         const trimmed = out.trimStart();
         if (trimmed.startsWith(label)) out = trimmed.slice(label.length);
@@ -444,11 +445,22 @@ var CLF_DOM = (() => {
       const noiseSelector = `${HIDDEN_SPEAKER_LABEL_SELECTOR}, ${ASSISTANT_CITATION_NOISE_SELECTOR}`;
       if (candidate?.cloneNode && safeQueryAll(candidate, noiseSelector).length > 0) {
         const clone = candidate.cloneNode(true);
+        let removedAny = false;
         if (clone?.querySelectorAll) {
-          for (const noise of safeQueryAll(clone, noiseSelector)) noise.remove?.();
+          for (const noise of safeQueryAll(clone, noiseSelector)) {
+            if (typeof noise?.remove === 'function') {
+              noise.remove();
+              removedAny = true;
+            }
+          }
         }
         const rawClone = typeof clone?.innerText === 'string' ? clone.innerText : clone?.textContent;
-        const cleaned = stripAssistantHiddenPrefix(candidate, rawClone);
+        const staticInnerText = Boolean(clone && Object.prototype.hasOwnProperty.call(clone, 'innerText'));
+        const cloneStrippedHidden = removedAny && !staticInnerText &&
+          safeQueryAll(clone, HIDDEN_SPEAKER_LABEL_SELECTOR).length === 0;
+        const cleaned = cloneStrippedHidden
+          ? String(rawClone ?? '')
+          : stripAssistantHiddenPrefix(candidate, rawClone);
         if (cleanText(cleaned)) return cleaned;
       }
       const raw = typeof candidate?.innerText === 'string' ? candidate.innerText : candidate?.textContent;
@@ -541,7 +553,7 @@ var CLF_DOM = (() => {
         cur = cur.parentElement;
       }
     };
-    const geminiTurnTextObserver = typeof MutationObserver === 'function' && document?.documentElement
+    let geminiTurnTextObserver = typeof MutationObserver === 'function' && document?.documentElement
       ? (() => {
           try {
             const obs = new MutationObserver(records => {
@@ -559,6 +571,13 @@ var CLF_DOM = (() => {
           }
         })()
       : null;
+    const disposeGeminiDom = () => {
+      if (geminiTurnTextObserver) {
+        try { geminiTurnTextObserver.disconnect(); } catch { /* ignore detached teardown */ }
+        geminiTurnTextObserver = null;
+      }
+      geminiTurnTextCache = new WeakMap();
+    };
     const drainGeminiTurnMutations = () => {
       if (!geminiTurnTextObserver) return;
       const pending = geminiTurnTextObserver.takeRecords();
@@ -599,6 +618,17 @@ var CLF_DOM = (() => {
         inner[inner.length - 1 - suffix] === text[text.length - 1 - suffix]) suffix++;
       return { innerLength: inner.length, textLength: text.length,
         sourcePrefix: prefix, sourceSuffix: suffix, sourceDifferent: inner !== text };
+    }, null);
+    const lastGeminiTurnNode = () => safe(() => {
+      const combined = [
+        ...safeQueryAll(document, TURN_SELECTOR),
+        ...safeRuleQueryAll(document, 'taskContainer').filter(node => !insideStandardTurn(node))
+      ];
+      for (let i = combined.length - 1; i >= 0; i--) {
+        const node = combined[i];
+        if (roleOf(node) && !insideStandardTurn(node)) return node;
+      }
+      return null;
     }, null);
     const currentTurns = () => turnNodes().map((node, index) => {
       const id = ensureTurnId(node, index);
@@ -2355,6 +2385,7 @@ var CLF_DOM = (() => {
       isNewChatPage: () => /^\/app\/?$/i.test(String(location.pathname || '')) && !conversationFromPath(location.pathname),
       conversationTitle: () => safe(() => String(document.title || '').replace(/\s*[-|·]\s*Gemini\s*$/i, '').trim().slice(0, 200), ''),
       turns: currentTurns,
+      lastTurnNode: lastGeminiTurnNode,
       presentationTurns: currentTurns,
       messages,
       nativeResponseFailure,
@@ -2404,7 +2435,8 @@ var CLF_DOM = (() => {
       replaceActivity: no,
       insertPrompt,
       clearPromptExact,
-      send
+      send,
+      dispose: disposeGeminiDom
     };
   }
 
@@ -2853,7 +2885,7 @@ var CLF_DOM = (() => {
    * synchronously before every cached read. Sections we never see mutate cost nothing after
    * their first read; the one being streamed into is re-read as it grows, as it always was.
    */
-  const sectionCache = new WeakMap();
+  let sectionCache = new WeakMap();
   let cacheObserver = null;
   let cacheObserverFailed = false;
   const CACHE_ATTRIBUTES = [
@@ -2900,6 +2932,15 @@ var CLF_DOM = (() => {
       cacheObserver = null;
       return false;
     }
+  }
+
+  function dispose() {
+    if (cacheObserver) {
+      try { cacheObserver.disconnect(); } catch { /* ignore detached teardown */ }
+      cacheObserver = null;
+    }
+    cacheObserverFailed = false;
+    sectionCache = new WeakMap();
   }
 
   /** The memo for one section, valid as of now. Null when caching is unavailable. */
@@ -3062,6 +3103,32 @@ var CLF_DOM = (() => {
       }
       return out;
     }, []);
+  }
+
+  function lastTurnNode() {
+    return safe(() => {
+      const nodes = document.querySelectorAll(TURN);
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const node = nodes[i];
+        if (node.closest?.(`${OWN_SURFACES},.markdown,[data-markdown-text-style],[data-content-search-unit-key],[contenteditable]`)) continue;
+        if (onKeptPage(node)) continue;
+        if (node.matches?.(SEARCH_TURN) && (node.closest?.(LEGACY_TURN) || node.closest?.(SHELL_TURN))) continue;
+        if (node.matches?.(SHELL_TURN)) {
+          const id = turnIdOf(node);
+          if (!id) continue;
+          const users = [...node.querySelectorAll('[data-content-search-unit-key$=":user"]')].filter(slot => slot.closest('[data-turn-key]') === node);
+          const answered = [...node.querySelectorAll(
+            '[data-chatgpt-agent-turn-start], [data-content-search-unit-key$=":assistant"], [class~="group/imagegen-image"], [class~="group/generated-image-preview"], [data-clf-fiber-image]'
+          )].find(el => el.closest('[data-turn-key]') === node && !el.closest('[data-content-search-unit-key$=":user"]') && !el.closest(OWN_SURFACES));
+          const keys = users.map(slot => slot.getAttribute('data-content-search-unit-key'));
+          const unrendered = users.length ? null : unrenderedUserIdOf(node);
+          if (new Set(keys).size !== keys.length || (!users.length && !answered && !unrendered)) continue;
+          return node;
+        }
+        return node;
+      }
+      return null;
+    }, null);
   }
 
   // Shell exchanges contain both sides. The normal presentation owner still
@@ -6768,6 +6835,7 @@ var CLF_DOM = (() => {
     isNewChatPage: () => !conversationId() && location.pathname === '/',
     conversationTitle,
     turns,
+    lastTurnNode,
     presentationTurns,
     messages,
     firstQuestionPending,
@@ -6815,6 +6883,7 @@ var CLF_DOM = (() => {
     replaceActivity,
     insertPrompt,
     clearPromptExact,
-    send
+    send,
+    dispose
   };
 })();

@@ -4050,8 +4050,8 @@
   let followOutput = true, readerAtEnd = true, scrollIntentAt = 0, followScroller = null, followFrame = 0;
   /** How far the newest turn reaches below what the reader can see, with its scroller. */
   function endBelowView() {
-    const last = CLF_DOM.turns().at(-1);
-    const node = last?.node?.closest?.('[data-turn-key]') || last?.node;
+    const lastNode = typeof CLF_DOM.lastTurnNode === 'function' ? CLF_DOM.lastTurnNode() : CLF_DOM.turns().at(-1)?.node;
+    const node = lastNode?.closest?.('[data-turn-key]') || lastNode;
     if (!node?.isConnected) return null;
     if (!(followScroller?.isConnected && followScroller.contains(node))) {
       followScroller = null;
@@ -4070,6 +4070,7 @@
   function followChatEnd() {
     followFrame = 0;
     if (!followOutput || !readerAtEnd || !alive || !sameChat()) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     const end = endBelowView();
     if (end && end.below > 2) end.scroller.scrollTop += end.below;
   }
@@ -4085,10 +4086,17 @@
     listen(window, 'pointerdown', (event) => { if (followScroller && event.target === followScroller) intent(); }, { capture: true, passive: true });
     listen(window, 'scroll', () => {
       if (Date.now() - scrollIntentAt >= 300) return;
+      if (document.visibilityState === 'hidden') return;
       const end = endBelowView();
       if (end) readerAtEnd = end.below <= 48;
     }, { capture: true, passive: true });
+    listen(document, 'visibilitychange', () => {
+      if (document.visibilityState === 'visible' && followOutput && readerAtEnd && !followFrame) {
+        followFrame = setTimeout(followChatEnd, 0);
+      }
+    });
     const observer = new MutationObserver(() => {
+      if (document.visibilityState === 'hidden') return;
       // Coalesced: a streaming answer mutates many times per frame.
       if (followOutput && readerAtEnd && !followFrame) followFrame = setTimeout(followChatEnd, 32);
     });
@@ -4134,9 +4142,27 @@
         }
         return;
       }
+      // When a debounced observe pass is already queued (and Stop-drop above did not fire),
+      // avoid scanning every streaming mutation record or allocating added/removed node arrays.
+      if (timer !== null && (generating || (idlePresentationPending && !fiberSettled?.localTurnId))) {
+        if (isGeminiProvider() && generating && document.visibilityState === 'hidden') {
+          requestUnthrottledObserve(400);
+        }
+        return;
+      }
       const ownStreamNode = (node) => {
         const element = node && node.nodeType === 1 ? node : node?.parentElement;
         return Boolean(element && (element.matches?.('.clf-stream') || element.closest?.('.clf-stream')));
+      };
+      const allOwnStreamNodes = (added, removed) => {
+        let count = 0;
+        if (added) {
+          for (const node of added) { count++; if (!ownStreamNode(node)) return false; }
+        }
+        if (removed) {
+          for (const node of removed) { count++; if (!ownStreamNode(node)) return false; }
+        }
+        return count > 0;
       };
       const relevant = records.some((record) => {
         const target = record.target && record.target.nodeType === 1 ? record.target : record.target.parentElement;
@@ -4144,8 +4170,7 @@
         // A chunk is inserted into a native parent, so checking only the mutation target
         // feeds our own paint back into this observer. Added/removed app roots and their
         // descendants are presentation, not new native transcript evidence.
-        const changed = [...(record.addedNodes || []), ...(record.removedNodes || [])];
-        if (changed.length > 0 && changed.every(ownStreamNode)) return false;
+        if (allOwnStreamNodes(record.addedNodes, record.removedNodes)) return false;
         if (target.closest && target.closest(TURN_SECTION)) return true;
         for (const node of record.addedNodes || []) {
           if (!node || node.nodeType !== 1) continue;
@@ -4154,16 +4179,30 @@
         return false;
       });
       if (!relevant) return;
-      const authoredSelector = CLF_DOM.AUTHORED_SELECTOR;
-      const nativeAuthoredNode = (node) => {
-        const element = node && node.nodeType === 1 ? node : node?.parentElement;
-        return Boolean(element && !ownStreamNode(element) &&
-          (element.matches?.(authoredSelector) || element.closest?.(authoredSelector) || element.querySelector?.(authoredSelector)));
-      };
-      idlePresentationPending ||= records.some(record =>
-        record.type === 'characterData'
-          ? nativeAuthoredNode(record.target)
-          : [...(record.addedNodes || []), ...(record.removedNodes || [])].some(nativeAuthoredNode));
+      if (!idlePresentationPending && !generating) {
+        const authoredSelector = CLF_DOM.AUTHORED_SELECTOR;
+        const nativeAuthoredNode = (node) => {
+          const element = node && node.nodeType === 1 ? node : node?.parentElement;
+          return Boolean(element && !ownStreamNode(element) &&
+            (element.matches?.(authoredSelector) || element.closest?.(authoredSelector) || element.querySelector?.(authoredSelector)));
+        };
+        for (const record of records) {
+          if (record.type === 'characterData') {
+            if (nativeAuthoredNode(record.target)) { idlePresentationPending = true; break; }
+            continue;
+          }
+          let found = false;
+          for (const node of record.addedNodes || []) {
+            if (nativeAuthoredNode(node)) { found = true; break; }
+          }
+          if (!found) {
+            for (const node of record.removedNodes || []) {
+              if (nativeAuthoredNode(node)) { found = true; break; }
+            }
+          }
+          if (found) { idlePresentationPending = true; break; }
+        }
+      }
       // end_turn closes execution, not the provider's final rendered revision.
       // A hidden tab may hydrate the remaining final text after the request-id
       // settle window has ended. Reuse this observer and its exact settled owner
@@ -10341,6 +10380,7 @@
   let themeNow = null;
 
   function syncTheme() {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     const theme = CLF_DOM.pageTheme();
     if (theme === themeNow) return;
     themeNow = theme;
@@ -14066,8 +14106,9 @@
     if (reply && 'geminiDomRules' in reply) applyGeminiDomRules(reply.geminiDomRules);
   }
 
+  let lastStatusSnapshotKey = null;
   async function checkStatus() {
-    const reply = await ask({ type: 'status' });
+    const reply = await ask({ type: 'status', source: 'content' });
     applyCoreIdentity(reply);
     if (reply) {
       status = {
@@ -14076,6 +14117,9 @@
         disconnected: reply.disconnected === true
       };
     }
+    const snapshotKey = `${reply ? 1 : 0}:${status.connected ? 1 : 0}:${status.paired ? 1 : 0}:${status.disconnected ? 1 : 0}`;
+    if (snapshotKey === lastStatusSnapshotKey) return;
+    lastStatusSnapshotKey = snapshotKey;
     renderStreams();
     renderControl();
   }
@@ -18153,6 +18197,7 @@
       if (startupCommandId && OPENED_CONVERSATION && !OPENED_PROJECT_ENTRY) void runCommand(startupCommandId);
     });
 
+  rememberCleanup(() => { CLF_DOM.dispose?.(); });
   syncTheme();
   wireTips();
   wireMenu();
@@ -18162,17 +18207,30 @@
     listen(globalThis, 'keydown', notePresentationScrollInput, true);
   }
   watchComposer();
-  watchToolRows();
+  if (!isGeminiProvider()) watchToolRows();
   watchTranscript();
   watchChatEnd();
-  every(PROJECT_LIST_MS, reportProjectList);
+  if (!isGeminiProvider()) every(PROJECT_LIST_MS, reportProjectList);
 
+  const THEME_SYNC_MS = 15_000;
+  const HIDDEN_VISUAL_MS = 5_000;
+  let lastThemeSyncAt = Date.now();
+  let lastHiddenVisualAt = 0;
   every(OBSERVE_MS, () => {
     recoverConversationLoad();
     observe();
-    syncTheme();
+    const now = Date.now();
+    const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    if (!hidden && now - lastThemeSyncAt >= THEME_SYNC_MS) {
+      lastThemeSyncAt = now;
+      syncTheme();
+    }
     injectControl();
     injectStage();
+    if (!generating && hidden) {
+      if (now - lastHiddenVisualAt < HIDDEN_VISUAL_MS) return;
+      lastHiddenVisualAt = now;
+    }
     // Relabelling on the observe tick as well as the activity tick: the calls are
     // already known here, and ChatGPT rendering a block a second after we heard about
     // its call used to mean waiting for the next poll to see the real label.
@@ -18186,13 +18244,30 @@
       if (document.visibilityState !== 'visible') return;
       // The transcript first: a tab brought back in front owes the app whatever settled while
       // it was hidden, and the pull that follows reports against that state.
+      lastHiddenVisualAt = 0;
+      lastThemeSyncAt = Date.now();
+      syncTheme();
       observe();
       resetActivityTimer();
       scheduleActivityPull(0);
     };
     listen(document, 'visibilitychange', visibilityChanged);
   }
-  every(STATUS_MS, checkStatus);
+  if (!TEST_MODE) {
+    const nextStatusDelay = () =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden' ? STATUS_MS * 2 : STATUS_MS;
+    const statusTick = () => {
+      if (!recorderHandle.healthy()) return;
+      try {
+        const result = checkStatus();
+        if (result && typeof result.catch === 'function') result.catch(() => undefined);
+      } catch {
+        // One bad tick must never stop the loop.
+      }
+      later(statusTick, nextStatusDelay());
+    };
+    later(statusTick, nextStatusDelay());
+  }
 
   // Only now, with every binding above initialised, does this recorder answer for itself.
   // `chrome.runtime.id` is the exact orphan test: an invalidated isolated world keeps its

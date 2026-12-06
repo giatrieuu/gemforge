@@ -22,7 +22,7 @@ import http from 'node:http';
 
 /** Canonical settled `AgentState` values from `src/shared/session.ts`. Unknown states remain unsettled. */
 const SETTLED_STATES = new Set(['sleeping', 'finished', 'failed']);
-const WAIT_CHUNK_MAX_MS = 30_000;
+const WAIT_CHUNK_MAX_MS = 60_000;
 const WAIT_CHUNK_MIN_MS = 1_000;
 const DEFAULT_WAIT_SECONDS = 30;
 

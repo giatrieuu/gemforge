@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import sharp from 'sharp';
+import { getSharp } from '../sharp-loader.js';
 import { readAsset, sessionsRoot, writeAsset } from './store.js';
 import { logInfo } from '../logger.js';
 import type { InputAttachment } from '../../shared/input.js';
@@ -100,6 +100,7 @@ async function stageOne(source: AttachmentSource, used: number): Promise<InputAt
         // libvips caches filename inputs after toBuffer() resolves, locking the
         // immutable original against retention on Windows. Own the bounded read
         // and close its handle before decoding, as image injection already does.
+        const sharp = await getSharp();
         const thumbnail = await sharp(await readImageBytes(attachment), { limitInputPixels: 30_000_000, animated: false }).rotate()
           .resize({ width: 160, height: 160, fit: 'inside', withoutEnlargement: true }).webp({ quality: 60 }).toBuffer();
         if (thumbnail.length <= 24000) attachment.preview = `data:image/webp;base64,${thumbnail.toString('base64')}`;

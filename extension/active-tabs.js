@@ -10,7 +10,7 @@ export function createActiveTabs(chrome) {
       .finally(() => clearTimeout(timer));
   };
   const scopes = new Map(), states = new Map(), retiring = new Set(), cancelled = new Map(), selfDetached = new Map();
-  let syncing = null, again = false;
+  let syncing = null, again = false, lastSavedJson = null;
   const valid = tab => {
     if (!Number.isInteger(tab?.id) || tab.id <= 0 || typeof tab.url !== 'string' || tab.url.length > 4096 || tab.pendingUrl) return false;
     try {
@@ -20,11 +20,22 @@ export function createActiveTabs(chrome) {
       return url.hostname === 'chatgpt.com' || url.hostname === 'chat.openai.com';
     } catch { return false; }
   };
-  const save = () => chrome.storage.session.set({ [KEY]: [...states.values(), ...retiring]
-    .filter(s => s.attached || s.failed).map(s => ({ id: s.id, url: s.url, attached: s.attached, failed: s.failed === true })) });
+  const save = () => {
+    const payload = [...states.values(), ...retiring]
+      .filter(s => s.attached || s.failed)
+      .map(s => ({ id: s.id, url: s.url, attached: s.attached, failed: s.failed === true }));
+    const json = JSON.stringify(payload);
+    if (json === lastSavedJson) return Promise.resolve();
+    lastSavedJson = json;
+    return Promise.resolve(chrome.storage.session.set({ [KEY]: payload })).catch(error => {
+      if (lastSavedJson === json) lastSavedJson = null;
+      throw error;
+    });
+  };
   const loaded = (async () => {
     // Persisted attachment custody permits cleanup only. Fresh policy must earn a new lease.
     const stored = (await chrome.storage.session.get(KEY))[KEY];
+    lastSavedJson = Array.isArray(stored) ? JSON.stringify(stored) : null;
     for (const tab of (Array.isArray(stored) ? stored : []).slice(0, 64)) {
       if (!valid(tab)) continue;
       if (tab.attached) retiring.add({ id: tab.id, url: tab.url, attached: true });

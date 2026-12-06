@@ -218,6 +218,8 @@ interface HelperRuntime {
   pending: PendingHelperRequest | null;
   /** True after the helper has produced its first valid protocol reply. */
   ready: boolean;
+  /** True after an explicit `warm` probe succeeded for this exact helper generation. */
+  warm: boolean;
   scriptDirectory: string | null;
   scriptCleanup: Promise<void> | null;
 }
@@ -231,7 +233,15 @@ interface MacOSAddonRuntime {
 
 let helperRuntime: HelperRuntime | null = null;
 let helperStarting: Promise<HelperRuntime> | null = null;
+let helperPrewarmInFlight: Promise<void> | null = null;
 let macOSAddonRuntime: MacOSAddonRuntime | null = null;
+
+function isHelperAlive(runtime: HelperRuntime | null): runtime is HelperRuntime {
+  return runtime !== null &&
+    runtime.child.exitCode === null &&
+    runtime.child.signalCode === null &&
+    !runtime.child.killed;
+}
 let macOSAddonStarting: Promise<MacOSAddonRuntime> | null = null;
 let helperQueue: Promise<void> = Promise.resolve();
 let helperGeneration = 0;
@@ -403,6 +413,7 @@ async function startHelper(): Promise<HelperRuntime> {
           stderrTail: '',
           pending: null,
           ready: false,
+          warm: false,
           scriptDirectory,
           scriptCleanup: null
         };
@@ -762,6 +773,7 @@ export async function stopComputerHelper(): Promise<void> {
   const addonRuntime = macOSAddonRuntime;
   helperRuntime = null;
   helperStarting = null;
+  helperPrewarmInFlight = null;
   macOSAddonRuntime = null;
   macOSAddonStarting = null;
   uiRefs.clear();
@@ -2046,11 +2058,27 @@ export async function refreshMacOSDesktopAccess(
 
 export async function prewarmComputerHelper(): Promise<void> {
   if (process.platform !== 'darwin') {
+    if (isHelperAlive(helperRuntime) && (helperRuntime.warm || helperRuntime.ready)) {
+      return;
+    }
+    if (helperPrewarmInFlight) return helperPrewarmInFlight;
+    const task = (async () => {
+      try {
+        const reply = await runHelper({ op: 'warm' });
+        const replyGen = helperReplyGeneration.get(reply);
+        if (isHelperAlive(helperRuntime) && replyGen !== undefined && helperRuntime.generation === replyGen) {
+          helperRuntime.warm = true;
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        logWarn(`computer use prewarm failed: ${message}`);
+      }
+    })();
+    helperPrewarmInFlight = task;
     try {
-      await runHelper({ op: 'warm' });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      logWarn(`computer use prewarm failed: ${message}`);
+      await task;
+    } finally {
+      if (helperPrewarmInFlight === task) helperPrewarmInFlight = null;
     }
     return;
   }

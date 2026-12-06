@@ -473,7 +473,7 @@ function paintDetails(status, info) {
 
 async function refresh() {
   const [status, info] = await Promise.all([
-    chrome.runtime.sendMessage({ type: 'status' }),
+    chrome.runtime.sendMessage({ type: 'status', source: 'popup' }),
     chrome.runtime.sendMessage({ type: 'tabStatus' }).catch(() => null)
   ]);
   latest = { status, tab: info };

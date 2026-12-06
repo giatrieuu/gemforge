@@ -329,6 +329,20 @@ export function paintAgyComposerMenu(
       }
       effortWrap.replaceChildren(frag);
     }
+    let hintEl = document.getElementById('agyComposerEffortHint') as HTMLParagraphElement | null;
+    if (!supportsEffort) {
+      if (!hintEl) {
+        hintEl = document.createElement('p');
+        hintEl.id = 'agyComposerEffortHint';
+        hintEl.className = 'agy-effort-hint';
+        effortWrap.after(hintEl);
+      }
+      const hintText = 'Auto effort — agy CLI rejects --effort on Orchestrator. Pick Carbon/Claude (High) or Neon/Hydrogen (High/XHigh) to set effort.';
+      if (hintEl.textContent !== hintText) hintEl.textContent = hintText;
+      hintEl.hidden = false;
+    } else if (hintEl) {
+      hintEl.hidden = true;
+    }
   }
 
   if (optionsWrap) {

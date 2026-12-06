@@ -28,7 +28,7 @@ import {
 } from './connection.js';
 import { setSystemProxyResolver } from './tunnel/index.js';
 import { configureAppProxy, refreshAppProxy } from './app-proxy.js';
-import { openSessionChat, registerIpc } from './ipc.js';
+import { disposeIpcTimers, openSessionChat, registerIpc } from './ipc.js';
 import { getChatModels, restoreChatModels, startChatModelDiscovery } from './chat-models.js';
 import { restoreGeminiModels } from './gemini-models.js';
 import { flushLogBeforeExit, initLogFile, logError, logInfo, logWarn, onLog, snapshotLogOnCrash } from './logger.js';
@@ -308,7 +308,14 @@ function createWindow(): void {
 }
 
 /** When a Session-finish or stuck notice last went out per chat, so a turn-done notice does not repeat it. */
+const CHAT_NOTICE_TTL_MS = 120_000;
 const chatNoticeAt = new Map<string, number>();
+function noteChatNotice(sessionId: string, now = Date.now()): void {
+  for (const [id, at] of chatNoticeAt) {
+    if (now - at >= CHAT_NOTICE_TTL_MS) chatNoticeAt.delete(id);
+  }
+  chatNoticeAt.set(sessionId, now);
+}
 /** A chat that waits for the person, for the phone: its own rules decide whether it goes out. */
 const phoneNeedsYou = (sessionId: string): void => {
   soundCue('needs-you', sessionId);
@@ -338,7 +345,7 @@ function showWindow(): void {
 setFinishNotifier((title, body, sessionId, turnId) => {
   phoneNeedsYou(sessionId);
   if (window?.isFocused() || !Notification.isSupported()) return false;
-  chatNoticeAt.set(sessionId, Date.now());
+  noteChatNotice(sessionId);
   const write = (): void => {
     showWindow();
     if (!window) return;
@@ -363,7 +370,7 @@ setStuckNotifier((title, body, sessionId, opens = 'app') => {
   // A person looking at the app already has the timeline note this accompanies; interrupting
   // them with the same sentence is noise, exactly as the finish notice treats a focused window.
   if (window?.isFocused() || !Notification.isSupported()) return false;
-  chatNoticeAt.set(sessionId, Date.now());
+  noteChatNotice(sessionId);
   const notice = new Notification({ title, body });
   notice.on('click', () => {
     if (opens === 'browser') {
@@ -736,7 +743,7 @@ void app.whenReady().then(async () => {
     ...(getConfig().goal.provider.kind === 'custom' ? [getConfig().goal.provider.baseUrl] : []),
     ...pluginManager.remoteEndpoints()
   ]);
-  await Promise.race([
+  const initialProxyRefresh = Promise.race([
     refreshAppProxy(),
     new Promise<void>(resolve => setTimeout(resolve, 1_500).unref())
   ]).catch(error => logWarn(`proxy refresh failed: ${error instanceof Error ? error.message : String(error)}`));
@@ -775,20 +782,15 @@ void app.whenReady().then(async () => {
   restoreGoalOutcomes(savedGoalOutcomes);
   restoreGoalReplies(savedGoalReplies);
   restoreGoalHelperSize(savedGoalHelperSize);
-  // Request ownership must exist before either side of the bridge can race in. A request id
-  // that was proved yesterday remains the same workflow today even if its ChatGPT tab closed.
-  await restoreRequestCorrelations();
+  // Request ownership, blocked/trusted chat policies, and learned tunnel route holds are independent
+  // durable ledgers that must all finish before the bridge or any tunnel starts; load them in parallel.
+  await Promise.all([
+    restoreRequestCorrelations(),
+    restoreBlockedChats(),
+    restoreTrustedChats(),
+    restoreRouteHold()
+  ]);
   if (windowActivation.isDisabled()) return;
-  // And the user's blocks, for the same reason: a chat blocked yesterday is still the rogue
-  // turn today, and a block that loads after the first call is a tool the turn already got.
-  await restoreBlockedChats();
-  if (windowActivation.isDisabled()) return;
-  // Strict allowlisting is fail-closed: restore the exact trust set before model-facing
-  // endpoints can accept work, just as blocked-chat policy is restored above.
-  await restoreTrustedChats();
-  if (windowActivation.isDisabled()) return;
-  // This computer's learned hold after a new tunnel-client (#1788), before any tunnel starts.
-  await restoreRouteHold();
   setAgentConversationLookup(agentConversation);
   // The prime's chat is the user's own, so no extension report can name it. It is bound
   // when the recorder manages to place the prime's first call. See recordToolCall.
@@ -843,6 +845,9 @@ void app.whenReady().then(async () => {
     },
     onChanged: () => {
       notifyBridgeChanged();
+      notifySessionsChanged();
+    },
+    onTranscriptChanged: () => {
       notifySessionsChanged();
     }
   });
@@ -1010,13 +1015,17 @@ void app.whenReady().then(async () => {
       void connect(configured);
     }
   }
-  if (!geminiStagingData) void resumeUpdateRefresh().catch((error: Error) => logWarn(`update refresh did not resume: ${error.message}`));
-
-  // Never awaited: an unreachable GitHub, a slow download or a broken release must not delay a
-  // window that is already on screen. Everything it learns arrives through the ordinary state
-  // push, every failure ends inside it, and its own timer keeps it running for a tray app that
-  // is never restarted.
-  if (!geminiStagingData) startUpdateChecks();
+  if (!geminiStagingData) {
+    void initialProxyRefresh.then(() => {
+      if (quitting) return;
+      void resumeUpdateRefresh().catch((error: Error) => logWarn(`update refresh did not resume: ${error.message}`));
+      // Never awaited: an unreachable GitHub, a slow download or a broken release must not delay a
+      // window that is already on screen. Everything it learns arrives through the ordinary state
+      // push, every failure ends inside it, and its own timer keeps it running for a tray app that
+      // is never restarted.
+      startUpdateChecks();
+    });
+  }
   // Warm the existing derived cache once, after startup, without delaying the UI.
   // A visit to Usage joins this same calculation; unchanged recordings cost no reads.
   void usageOverview(usageWarmup.signal).catch((error: Error) => {
@@ -1031,6 +1040,7 @@ app.on('before-quit', () => {
   quitting = true;
   disposeScheduleRunner?.();
   disposeScheduleRunner = null;
+  disposeIpcTimers();
   // From this point `will-quit` owns a bounded teardown. A Dock click/relaunch arriving while
   // that sequence drains must not recreate or reveal a window after the tray has disappeared.
   windowActivation.disable();

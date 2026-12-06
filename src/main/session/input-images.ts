@@ -1,4 +1,4 @@
-import sharp from 'sharp';
+import { getSharp } from '../sharp-loader.js';
 import { createHash } from 'node:crypto';
 import type { InputImage } from '../../shared/input.js';
 // Outbox history retries reuse immutable normalized bytes. In particular, a full
@@ -9,6 +9,7 @@ const MAX_VALIDATION_ENTRIES = 64;
 /** One normalized representation for tool injection and its recorded assets. */
 export async function normalizeInputImage(data: Buffer, name: string): Promise<InputImage> {
   if (data.length > 12 * 1024 * 1024) throw new Error('Images for injection must be 12 MB or smaller');
+  const sharp = await getSharp();
   const decoder = sharp(data, { limitInputPixels: 30_000_000, animated: false });
   const metadata = await decoder.metadata();
   if (!['png', 'jpeg', 'webp', 'gif'].includes(metadata.format ?? '')) throw new Error('Inject PNG, JPEG, WebP or GIF images');
@@ -34,6 +35,7 @@ export async function validateInputImages(images: InputImage[]): Promise<void> {
 }
 async function validateImagePixels(dataUrl: string): Promise<void> {
   const data = Buffer.from(dataUrl.slice(dataUrl.indexOf(',') + 1), 'base64');
+  const sharp = await getSharp();
   const decoded = sharp(data, { limitInputPixels: 2_560_000, animated: false });
   const metadata = await decoded.metadata();
   if (metadata.format !== 'webp' || !metadata.width || !metadata.height || metadata.width > 1600 || metadata.height > 1600) throw new Error('Invalid image attachment');

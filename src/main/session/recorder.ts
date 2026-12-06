@@ -16,7 +16,7 @@
 import { randomUUID } from 'node:crypto';
 import { normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
 import { isGeminiToolRequest } from '../../shared/user-prompt.js';
-import sharp from 'sharp';
+import { getSharp } from '../sharp-loader.js';
 import { userTitle } from './title.js';
 import type {
   ActivitySummary,
@@ -2195,6 +2195,7 @@ const WEBP_MIN_SAVING_BYTES = 1024;
  */
 async function losslessWebp(png: Buffer): Promise<Buffer | null> {
   try {
+    const sharp = await getSharp();
     const image = sharp(png, { limitInputPixels: 40_000_000, animated: false });
     // WebP holds 8 bits a channel: a deeper PNG would lose precision, so it stays as it came (CodeRabbit).
     const { depth } = await image.metadata();
@@ -2381,6 +2382,7 @@ async function recordNativeImage(
     }
     const data = Buffer.from(item.previewDataUrl.slice(item.previewDataUrl.indexOf(',') + 1), 'base64');
     if (data.length === 0 || data.length > 384_000) throw new Error('invalid native image preview');
+    const sharp = await getSharp();
     const decoded = sharp(data, { limitInputPixels: 2_560_000, animated: false });
     const info = await decoded.metadata();
     if (info.format !== 'webp' || !info.width || !info.height || info.width > 1600 || info.height > 1600 ||

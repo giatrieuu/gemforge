@@ -68,6 +68,7 @@ export interface SelectNextPrimeInput {
   allowGeminiSameTier: boolean;
 }
 
+const MAX_AUTOPILOT_HANDLED = 512;
 const exhaustedUntil = new Map<string, number>();
 const autopilotHandledConversations = new Set<string>();
 
@@ -104,6 +105,11 @@ export function exhaustedPrimeKeys(now = Date.now()): string[] {
 export function claimAutopilotOnce(conversationId: string): boolean {
   if (!conversationId || autopilotHandledConversations.has(conversationId)) return false;
   autopilotHandledConversations.add(conversationId);
+  while (autopilotHandledConversations.size > MAX_AUTOPILOT_HANDLED) {
+    const oldest = autopilotHandledConversations.values().next().value;
+    if (oldest === undefined) break;
+    autopilotHandledConversations.delete(oldest);
+  }
   return true;
 }
 

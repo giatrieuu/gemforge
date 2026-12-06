@@ -16,6 +16,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   AGY_PENDING_CONVERSATION_PREFIX,
+  agyModelRequiredEffort,
+  agyModelSupportsEffort,
   fromAgyConversationId,
   isAgyEffort,
   normalizeAgyEffort,
@@ -106,6 +108,8 @@ type QuotaExhaustedHook = (sessionId: string, conversationId: string, modelId: s
 type StateChangedHook = () => void;
 
 const MAX_DIRECTIVE_CACHE = 256;
+const MAX_PENDING_HANDOFFS = 64;
+const MAX_MODE_OVERRIDES = 64;
 const activeBySession = new Map<string, ActiveAgySession>();
 const pendingHandoffs = new Map<string, PendingAgyHandoff>();
 const modeOverrides = new Map<string, AgyMode>();
@@ -113,14 +117,20 @@ const lastDeliveredDirectiveByConv = new Map<string, string>();
 const deliveredBrokerNoteByConv = new Set<string>();
 let quotaHook: QuotaExhaustedHook | null = null;
 let changedHook: StateChangedHook | null = null;
+let transcriptChangedHook: StateChangedHook | null = null;
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
+  if (map.has(key)) map.delete(key);
+  while (map.size >= limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(key, value);
+}
 
 function rememberDirectiveHash(key: string, hash: string): void {
-  if (lastDeliveredDirectiveByConv.has(key)) lastDeliveredDirectiveByConv.delete(key);
-  else if (lastDeliveredDirectiveByConv.size >= MAX_DIRECTIVE_CACHE) {
-    const oldest = lastDeliveredDirectiveByConv.keys().next().value;
-    if (oldest !== undefined) lastDeliveredDirectiveByConv.delete(oldest);
-  }
-  lastDeliveredDirectiveByConv.set(key, hash);
+  setBoundedMap(lastDeliveredDirectiveByConv, key, hash, MAX_DIRECTIVE_CACHE);
 }
 
 function moveDirectiveCacheKey(sessionId: string, fromConvId: string, toConvId: string): void {
@@ -139,9 +149,11 @@ function moveDirectiveCacheKey(sessionId: string, fromConvId: string, toConvId: 
 export function setAgySessionHooks(hooks: {
   onQuotaExhausted?: QuotaExhaustedHook | null;
   onChanged?: StateChangedHook | null;
+  onTranscriptChanged?: StateChangedHook | null;
 }): void {
   if (hooks.onQuotaExhausted !== undefined) quotaHook = hooks.onQuotaExhausted;
   if (hooks.onChanged !== undefined) changedHook = hooks.onChanged;
+  if (hooks.onTranscriptChanged !== undefined) transcriptChangedHook = hooks.onTranscriptChanged;
 }
 
 export function activeAgyTurnId(sessionId: string): string | null {
@@ -154,7 +166,7 @@ export function isAgySessionRunning(sessionId: string): boolean {
 
 /** Saves a local-history handoff brief to prepend on the next user turn when rotating with `autoResume: false`. */
 export function queuePendingAgyHandoff(sessionId: string, handoffId: string, text: string): void {
-  pendingHandoffs.set(sessionId, { handoffId, text });
+  setBoundedMap(pendingHandoffs, sessionId, { handoffId, text }, MAX_PENDING_HANDOFFS);
 }
 
 export function clearPendingAgyHandoff(sessionId: string): void {
@@ -163,12 +175,18 @@ export function clearPendingAgyHandoff(sessionId: string): void {
 
 /** Optional one-shot mode override for an input id (e.g. set during Prime rotation). */
 export function setAgyInputModeOverride(inputId: string, mode: AgyMode): void {
-  modeOverrides.set(inputId, mode);
+  setBoundedMap(modeOverrides, inputId, mode, MAX_MODE_OVERRIDES);
 }
 
 /** Clears an unused mode override when AGY resume dispatch fails before execution. */
 export function clearAgyInputModeOverride(inputId: string): void {
   modeOverrides.delete(inputId);
+}
+
+/** Clears both one-shot handoff and mode-override entries when a session is discarded. */
+export function clearAgySessionPendingState(sessionId: string, inputId?: string): void {
+  pendingHandoffs.delete(sessionId);
+  if (inputId) modeOverrides.delete(inputId);
 }
 
 function toStoredText(raw: string, cap = MAX_INLINE_TEXT, scrub?: (text: string) => string): StoredText {
@@ -337,7 +355,9 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
   const claimed = await claimLocalAgyInput(entry.id, initialConvId);
   if (!claimed) return;
 
-  existing = await getSession(sessionId);
+  if (!existing || claimed.opening) {
+    existing = await getSession(sessionId);
+  }
   if (!existing) {
     existing = await createSession({
       reservedId: sessionId,
@@ -361,9 +381,12 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
   const resumeRawConvId = fromAgyConversationId(currentConvId);
   const mode: AgyMode = modeOverride ?? normalizeAgyMode(cfg.ui.agyMode);
   const requestedModel = String(entry.model ?? cfg.ui.agyModel ?? '').trim() || null;
+  const pinnedEffort = agyModelRequiredEffort(requestedModel);
   const requestedEffort: AgyEffort = isAgyEffort(entry.reasoningEffort)
     ? entry.reasoningEffort
-    : normalizeAgyEffort(cfg.ui.agyEffort);
+    : pinnedEffort === 'high' || pinnedEffort === 'xhigh'
+      ? pinnedEffort
+      : normalizeAgyEffort(cfg.ui.agyEffort);
 
   const runId = entry.id;
   const turnId = `agy-${runId}`;
@@ -387,8 +410,11 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
   let pendingDeltaText: string | null = null;
   let rebindChain = Promise.resolve();
   const recordedToolSteps = new Set<number>();
-  let streamSeqChain = Promise.resolve();
+  let releaseTurnStartGate!: () => void;
+  const turnStartGate = new Promise<void>(resolve => { releaseTurnStartGate = resolve; });
+  let streamSeqChain = turnStartGate;
   let turnStarted = false;
+  const notifyTranscript = () => { (transcriptChangedHook ?? changedHook)?.(); };
   const scrubText = (text: string): string => (lease ? lease.scrub(text) : text);
   const stoppedBeforeSpawn = (): boolean => activeState.stopRequested || abortController.signal.aborted || signal?.aborted === true;
 
@@ -401,6 +427,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
       pendingDeltaText = null;
       if (!snapshot) return;
       streamSeqChain = streamSeqChain.then(async () => {
+        if (!turnStarted) return;
         await upsertMessageEvent(sessionId, {
           time: Date.now(),
           source: 'app',
@@ -411,7 +438,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
           state: 'streaming',
           final: false
         }).catch(() => undefined);
-        changedHook?.();
+        notifyTranscript();
       });
     }, STREAM_FLUSH_MS);
     flushTimer.unref();
@@ -509,8 +536,9 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
             }
             if (info.model) {
               const observedModel = info.model;
+              const observedEffort = agyModelSupportsEffort(observedModel) ? requestedEffort : undefined;
               rebindChain = rebindChain.then(async () => {
-                await observeSessionModel(sessionId, currentConvId, observedModel, Date.now(), requestedEffort).catch(() => undefined);
+                await observeSessionModel(sessionId, currentConvId, observedModel, Date.now(), observedEffort).catch(() => undefined);
               });
             }
           },
@@ -521,6 +549,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
             if (step.state !== 'DONE' || recordedToolSteps.has(step.stepIndex)) return;
             recordedToolSteps.add(step.stepIndex);
             streamSeqChain = streamSeqChain.then(async () => {
+              if (!turnStarted) return;
               await appendEvent(sessionId, {
                 time: Date.now(),
                 source: 'app',
@@ -528,7 +557,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
                 kind: 'tool_call',
                 call: buildToolCallRecord(runId, currentConvId, step, scrubText)
               }).catch(() => undefined);
-              changedHook?.();
+              notifyTranscript();
             });
           }
         }
@@ -539,7 +568,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
     if (!admitted.replayed && (admitted.state === 'failed' || admitted.state === 'stopped') && admitted.result) {
       const reasonText = scrubText(admitted.result.error || `AGY could not start (${admitted.result.reason ?? 'error'}).`);
       await failLocalAgyInput(entry.id, reasonText);
-      if (pendingHandoff) pendingHandoffs.set(sessionId, pendingHandoff);
+      if (pendingHandoff) setBoundedMap(pendingHandoffs, sessionId, pendingHandoff, MAX_PENDING_HANDOFFS);
       changedHook?.();
       return;
     }
@@ -567,6 +596,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
     // mid-turn injected messages in chronology.ts). When `acknowledgeLocalAgyInput`'s async
     // `recordDeliveredInput` listener later runs `upsertMessageEvent` for the same
     // `userMessageId`, it updates this shard in place preserving `origin < turn_start.seq`.
+    const includeUserEffort = agyModelSupportsEffort(requestedModel);
     await upsertMessageEvent(sessionId, {
       time: now,
       source: 'app',
@@ -578,7 +608,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
       authoredText: entry.text,
       message: toStoredText(entry.text),
       ...(requestedModel ? { model: requestedModel } : {}),
-      reasoningEffort: requestedEffort
+      ...(includeUserEffort ? { reasoningEffort: requestedEffort } : {})
     });
     await appendEvent(sessionId, {
       time: now + 1,
@@ -587,6 +617,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
       kind: 'turn_start'
     });
     turnStarted = true;
+    releaseTurnStartGate();
     changedHook?.();
 
     const result = await admitted.promise;
@@ -619,8 +650,9 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
     }
 
     const finalModel = result.confirmedPreset.model ?? requestedModel;
+    const includeFinalEffort = agyModelSupportsEffort(finalModel);
     if (finalModel) {
-      await observeSessionModel(sessionId, currentConvId, finalModel, Date.now(), requestedEffort).catch(() => undefined);
+      await observeSessionModel(sessionId, currentConvId, finalModel, Date.now(), includeFinalEffort ? requestedEffort : undefined).catch(() => undefined);
     }
 
     if (result.response) {
@@ -634,7 +666,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
         state: 'final',
         final: true,
         ...(finalModel ? { model: finalModel, resolvedModel: finalModel } : {}),
-        reasoningEffort: requestedEffort
+        ...(includeFinalEffort ? { reasoningEffort: requestedEffort } : {})
       });
     }
 
@@ -705,6 +737,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
       }).catch(() => undefined);
     }
   } finally {
+    releaseTurnStartGate();
     signal?.removeEventListener('abort', onAbort);
     if (flushTimer) clearTimeout(flushTimer);
     if (activeBySession.get(sessionId)?.runId === runId) {

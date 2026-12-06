@@ -127,30 +127,32 @@ export async function listBrokerWorkers(
   await measureSleepingWorkers(caller);
   assertCurrent();
   const current = statusForCaller(caller);
-  const workers = [];
-  for (const worker of current.state.agents.filter(agent => agent.role === 'worker')) {
-    const session = worker.conversationId
-      ? await findSessionByConversation(worker.conversationId, { requireUnique: true })
-      : null;
-    assertCurrent();
-    workers.push({
-      id: worker.id,
-      runId: worker.runId ?? null,
-      label: worker.label,
-      ...(opts.includeWorkerMeta ? {
-        provider: worker.provider,
-        model: worker.model,
-        reasoningEffort: worker.reasoningEffort
-      } : {}),
-      state: worker.state,
-      conversationId: worker.conversationId,
-      sessionId: session?.id ?? null,
-      revivable: worker.revivable,
-      pending: worker.pending,
-      awaitingAck: worker.awaitingAck,
-      contextTokens: worker.contextTokens
-    });
-  }
+  const workerAgents = current.state.agents.filter(agent => agent.role === 'worker');
+  const sessions = await Promise.all(
+    workerAgents.map(worker =>
+      worker.conversationId
+        ? findSessionByConversation(worker.conversationId, { requireUnique: true })
+        : Promise.resolve(null)
+    )
+  );
+  assertCurrent();
+  const workers = workerAgents.map((worker, index) => ({
+    id: worker.id,
+    runId: worker.runId ?? null,
+    label: worker.label,
+    ...(opts.includeWorkerMeta ? {
+      provider: worker.provider,
+      model: worker.model,
+      reasoningEffort: worker.reasoningEffort
+    } : {}),
+    state: worker.state,
+    conversationId: worker.conversationId,
+    sessionId: sessions[index]?.id ?? null,
+    revivable: worker.revivable,
+    pending: worker.pending,
+    awaitingAck: worker.awaitingAck,
+    contextTokens: worker.contextTokens
+  }));
   return {
     runId: current.runId,
     freeWorkerSlots: current.freeWorkerSlots,

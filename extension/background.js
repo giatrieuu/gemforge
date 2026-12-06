@@ -4475,13 +4475,46 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
   const keeper = new Map();
   for (const tab of ordered) if (owned(tab) && !keeper.has(conversationForTab(tab))) keeper.set(conversationForTab(tab), tab.id);
   const activity = policy.conversationActivityAt || {};
+  const bgWindow = typeof storedBackgroundWindow === 'function'
+    ? await storedBackgroundWindow().catch(() => null)
+    : null;
+  const bgWindowId = Number.isInteger(bgWindow?.id) ? bgWindow.id : null;
+  const geminiBgWindowId = typeof geminiOwnedWindowId !== 'undefined' && Number.isInteger(geminiOwnedWindowId)
+    ? geminiOwnedWindowId
+    : null;
+  const windowCache = new Map();
+  const windowInfo = async (windowId, fresh = false) => {
+    if (!Number.isInteger(windowId) || typeof chrome?.windows?.get !== 'function') return null;
+    if (!fresh && windowCache.has(windowId)) return windowCache.get(windowId);
+    const win = await chrome.windows.get(windowId).catch(() => null);
+    windowCache.set(windowId, win);
+    return win;
+  };
   // Order by model work. Recent user access separately vetoes ordinary idle closure;
   // reading an old chat must not make its model work look active or change reuse policy.
-  const reading = tab => {
-    if (tab.active) return true;
+  const recentlyAccessed = tab => {
     const age = Date.now() - tab.lastAccessed;
     return Number.isFinite(tab.lastAccessed) && tab.lastAccessed > 0 && age >= 0 &&
       Number.isFinite(policy.idleCloseAfterMs) && policy.idleCloseAfterMs > 0 && age < policy.idleCloseAfterMs;
+  };
+  const reading = async (tab, fresh = false) => {
+    if (recentlyAccessed(tab)) return true;
+    if (!tab.active) return false;
+    if (tab.audible === true) return true;
+    // Ignore tab.active only when the window is explicitly confirmed minimized or a
+    // non-focused app-owned background window AND the tab has exceeded idle grace.
+    const graceMs = policy.idleCloseAfterMs;
+    if (!Number.isFinite(graceMs) || graceMs <= 0) return true;
+    const lastAt = Number.isFinite(tab.lastAccessed) && tab.lastAccessed > 0
+      ? tab.lastAccessed
+      : (activity[conversationForTab(tab)] || 0);
+    if (!Number.isFinite(lastAt) || lastAt <= 0 || Date.now() - lastAt < graceMs) return true;
+    const win = await windowInfo(tab.windowId, fresh);
+    if (!win) return true;
+    if (win.state === 'minimized') return false;
+    const ownedBgWindow = (bgWindowId !== null && tab.windowId === bgWindowId) ||
+      (geminiBgWindowId !== null && tab.windowId === geminiBgWindowId);
+    return !(ownedBgWindow && win.focused === false);
   };
   const candidates = ordered.filter(owned).sort((a, b) =>
     Number(keeper.get(conversationForTab(b)) !== b.id) - Number(keeper.get(conversationForTab(a)) !== a.id) ||
@@ -4490,6 +4523,9 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
   for (const tab of candidates) {
     const conversationId = conversationForTab(tab);
     if (!Number.isInteger(tab.id) || tab.pinned) continue;
+    // Never close the last remaining tab in the enrolled dedicated Gemini window.
+    if (isGeminiUrl(tab.url) && geminiBgWindowId !== null && tab.windowId === geminiBgWindowId &&
+        remaining.filter(other => other.windowId === geminiBgWindowId).length <= 1) continue;
     const duplicate = keeper.get(conversationId) !== tab.id && remaining.some(other => other.id !== tab.id && conversationForTab(other) === conversationId);
     // Gemini's /app/<id> identifies a conversation, NOT the unique browser document
     // holding the worker's authenticated MCP/native Send lease. A user-opened duplicate
@@ -4506,7 +4542,7 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
     // Keep a selected or recently read page; terminal/duplicate cleanup keeps its own rules.
     if (!duplicate && !retired.has(conversationId) && !closable.has(conversationId)) continue;
     const idlePage = !duplicate && !retired.has(conversationId);
-    if (idlePage && reading(tab)) continue;
+    if (idlePage && await reading(tab)) continue;
     const source = { tab: tab.id, documentId: tabDocuments[String(tab.id)], navigationEpoch: tabEpochs[String(tab.id)] };
     if (!ownsDocument(source) || journalCountForConversation(conversationId) > 0) continue;
     const cancelledClaims = (Array.isArray(policy.cancelledDecisionClaims) ? policy.cancelledDecisionClaims : [])
@@ -4516,7 +4552,7 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
     if (cancelledClaims.length && !cancelledDecisions.length) continue;
     try {
       const current = await chrome.tabs.get(tab.id);
-      if (current.pinned || (idlePage && reading(current)) || conversationFromUrl(current.url) !== conversationId || current.pendingUrl) continue;
+      if (current.pinned || (idlePage && await reading(current)) || conversationFromUrl(current.url) !== conversationId || current.pendingUrl) continue;
 
       const proof = await tabReply(tab.id, { type: 'clf-tab-close-check', conversationId,
         ...(cancelledDecisions.length ? { cancelledDecisions } : {}) }, { documentId: source.documentId });
@@ -4529,7 +4565,9 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
       // before remove resolves). An attempted/rejected removal is not origin proof.
       const removed = await serializeTab(tab.id, async () => {
         const latest = await chrome.tabs.get(tab.id);
-        if (latest.pinned || (idlePage && reading(latest)) || latest.pendingUrl || conversationFromUrl(latest.url) !== conversationId || !ownsDocument(source) || journalCountForConversation(conversationId) > 0) return false;
+        if (latest.pinned || (idlePage && await reading(latest, true)) || latest.pendingUrl || conversationFromUrl(latest.url) !== conversationId || !ownsDocument(source) || journalCountForConversation(conversationId) > 0) return false;
+        if (isGeminiUrl(latest.url) && geminiBgWindowId !== null && latest.windowId === geminiBgWindowId &&
+            remaining.filter(other => other.windowId === geminiBgWindowId).length <= 1) return false;
         await chrome.tabs.remove(tab.id);
         tabRemovals[String(tab.id)] = { ...source, conversationId };
         tabRemovals = Object.fromEntries(Object.entries(tabRemovals).slice(-1000));
@@ -4540,6 +4578,176 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
     } catch { /* Missing document, navigation or unreadable draft state is not close permission. */ }
   }
   return remaining;
+}
+
+const GEMINI_IDLE_DISCARD_MS = 10 * 60_000;
+const GEMINI_KEEP_LOADED_RECENT = 2;
+
+/**
+ * Safely discards old, idle, non-worker Gemini `/app/<id>` tabs beyond the active Prime plus
+ * the 2 most recently active/accessed Gemini tabs, releasing renderer RAM without closing tabs
+ * or disrupting the enrolled dedicated Gemini window.
+ */
+async function discardIdleGeminiTabs(tabs, policy = {}) {
+  if (typeof chrome?.tabs?.discard !== 'function' || !Array.isArray(tabs) || tabs.length === 0) return [];
+  const idleMs = Number.isFinite(policy?.geminiIdleDiscardAfterMs) && policy.geminiIdleDiscardAfterMs > 0
+    ? policy.geminiIdleDiscardAfterMs
+    : GEMINI_IDLE_DISCARD_MS;
+  const keepRecent = GEMINI_KEEP_LOADED_RECENT;
+  const nonDiscardable = new Set(
+    (Array.isArray(policy?.nonDiscardableConversations) ? policy.nonDiscardableConversations : [])
+      .map(cleanConversationId)
+      .filter(Boolean)
+  );
+  const workerChats = new Set(
+    (Array.isArray(policy?.workerConversations) ? policy.workerConversations : [])
+      .map(cleanConversationId)
+      .filter(Boolean)
+  );
+  const primeChats = new Set(
+    [
+      ...(Array.isArray(policy?.primeConversations) ? policy.primeConversations : []),
+      ...(policy?.primeConversationId ? [policy.primeConversationId] : [])
+    ].map(cleanConversationId).filter(Boolean)
+  );
+  const activity = policy?.conversationActivityAt && typeof policy.conversationActivityAt === 'object'
+    ? policy.conversationActivityAt
+    : {};
+  const openingMarker = rawUrl => /[?&#](?:clf|cos-input)=/.test(String(rawUrl || ''));
+  const hasActiveCommand = tabId => {
+    if (typeof inputOpenings !== 'undefined' && inputOpenings &&
+        Object.values(inputOpenings).some(row => row?.tab === tabId)) return true;
+    if (typeof stopOpenings !== 'undefined' && stopOpenings &&
+        Object.values(stopOpenings).some(row => row?.tab === tabId && (!Number.isFinite(row.expiresAt) || row.expiresAt > Date.now()))) return true;
+    return false;
+  };
+  const isProtected = tabId =>
+    (typeof activeTabs !== 'undefined' && Boolean(activeTabs?.owns?.(tabId))) ||
+    (typeof discardProtectedTabs !== 'undefined' && Boolean(discardProtectedTabs?.[String(tabId)]));
+
+  const windowCache = new Map();
+  const isWindowFocused = async (windowId, fresh = false) => {
+    if (!Number.isInteger(windowId) || typeof chrome?.windows?.get !== 'function') return true;
+    if (!fresh && windowCache.has(windowId)) return windowCache.get(windowId);
+    const win = await chrome.windows.get(windowId).catch(() => null);
+    // Fail-closed: treat an unreadable window as focused so active tabs stay loaded.
+    const focused = !win || win.focused !== false;
+    windowCache.set(windowId, focused);
+    return focused;
+  };
+
+  const enrolledWindowId = typeof geminiOwnedWindowId !== 'undefined' && Number.isInteger(geminiOwnedWindowId)
+    ? geminiOwnedWindowId
+    : null;
+  let loadedInEnrolled = enrolledWindowId === null
+    ? 0
+    : tabs.filter(tab => tab && !tab.discarded && tab.windowId === enrolledWindowId).length;
+
+  const conversationCounts = new Map();
+  const loadedGemini = [];
+  for (const tab of tabs) {
+    if (!tab || !Number.isInteger(tab.id) || tab.discarded === true) continue;
+    if (!isGeminiUrl(tab.url)) continue;
+    const convId = conversationFromUrl(tab.url);
+    if (convId) conversationCounts.set(convId, (conversationCounts.get(convId) || 0) + 1);
+    if (!convId || !/^[0-9a-f]{16}$/i.test(convId)) continue;
+    loadedGemini.push({ tab, convId });
+  }
+  if (loadedGemini.length <= keepRecent) return [];
+
+  const recencyOf = (tab, convId) => {
+    const tabAt = Number.isFinite(tab.lastAccessed) && tab.lastAccessed > 0 ? tab.lastAccessed : 0;
+    const convAt = Number.isFinite(activity[convId]) && activity[convId] > 0 ? activity[convId] : 0;
+    return Math.max(tabAt, convAt);
+  };
+
+  // Separate active Prime tabs (always kept) from ordinary non-worker Gemini chats,
+  // then reserve the 2 most recently active/accessed Gemini tabs beyond active Prime.
+  const nonPrime = [];
+  for (const entry of loadedGemini) {
+    const { tab, convId } = entry;
+    if (workerChats.has(convId)) continue;
+    const activeFocused = tab.active === true && await isWindowFocused(tab.windowId);
+    const isActivePrime = nonDiscardable.has(convId) || primeChats.has(convId) || activeFocused;
+    if (isActivePrime) continue;
+    nonPrime.push({ ...entry, recency: recencyOf(tab, convId) });
+  }
+  if (nonPrime.length <= keepRecent) return [];
+
+  nonPrime.sort((a, b) => b.recency - a.recency || b.tab.id - a.tab.id);
+  const candidates = nonPrime.slice(keepRecent).reverse(); // oldest first
+
+  const discardedIds = [];
+  for (const { tab, convId } of candidates) {
+    // Chrome refuses discarding active tabs regardless of window focus — skip early to avoid wasted RPCs.
+    if (tab.active === true) continue;
+    if (tab.pinned || tab.incognito || tab.audible === true || tab.pendingUrl || tab.status === 'loading') continue;
+    if (tab.autoDiscardable === false) continue;
+    if (openingMarker(tab.pendingUrl || tab.url)) continue;
+    if ((conversationCounts.get(convId) || 0) > 1) continue;
+    if (nonDiscardable.has(convId) || primeChats.has(convId) || workerChats.has(convId)) continue;
+    if (isProtected(tab.id) || hasActiveCommand(tab.id)) continue;
+    if (enrolledWindowId !== null && tab.windowId === enrolledWindowId && loadedInEnrolled <= 1) continue;
+
+    const now = Date.now();
+    const lastAt = recencyOf(tab, convId);
+    if (lastAt <= 0 || now < lastAt || now - lastAt < idleMs) continue;
+
+    const source = { tab: tab.id, documentId: tabDocuments[String(tab.id)], navigationEpoch: tabEpochs[String(tab.id)] };
+    if (!ownsDocument(source) || journalCountForConversation(convId) > 0) continue;
+
+    try {
+      const current = await chrome.tabs.get(tab.id);
+      if (!current || current.discarded === true || current.active === true || current.pinned || current.incognito ||
+          current.audible === true || current.pendingUrl || current.status === 'loading' ||
+          current.autoDiscardable === false || !isGeminiUrl(current.url) ||
+          openingMarker(current.url) || conversationFromUrl(current.url) !== convId) continue;
+      const currentLastAt = recencyOf(current, convId);
+      const checkNow = Date.now();
+      if (currentLastAt <= 0 || checkNow < currentLastAt || checkNow - currentLastAt < idleMs) continue;
+
+      const proof = await tabReply(tab.id, { type: 'clf-tab-close-check', conversationId: convId }, { documentId: source.documentId });
+      if (proof?.safe !== true || proof.conversationId !== convId || proof.navigationEpoch !== source.navigationEpoch || !ownsDocument(source)) continue;
+
+      const didDiscard = await serializeTab(tab.id, async () => {
+        const latest = await chrome.tabs.get(tab.id);
+        if (!latest || latest.discarded === true || latest.pinned || latest.incognito ||
+            latest.audible === true || latest.pendingUrl || latest.status === 'loading' ||
+            latest.autoDiscardable === false || !isGeminiUrl(latest.url) ||
+            openingMarker(latest.url) || conversationFromUrl(latest.url) !== convId) return false;
+        if (latest.active === true && await isWindowFocused(latest.windowId, true)) return false;
+        if (latest.active === true) return false;
+        if (nonDiscardable.has(convId) || primeChats.has(convId) || workerChats.has(convId) ||
+            isProtected(tab.id) || hasActiveCommand(tab.id)) return false;
+        if (!ownsDocument(source) || journalCountForConversation(convId) > 0) return false;
+        const latestLastAt = recencyOf(latest, convId);
+        const discardNow = Date.now();
+        if (latestLastAt <= 0 || discardNow < latestLastAt || discardNow - latestLastAt < idleMs) return false;
+        if (enrolledWindowId !== null && latest.windowId === enrolledWindowId) {
+          if (typeof chrome?.tabs?.query === 'function') {
+            const windowTabs = await chrome.tabs.query({ windowId: enrolledWindowId }).catch(() => null);
+            if (!Array.isArray(windowTabs)) return false;
+            loadedInEnrolled = windowTabs.filter(t => t && t.discarded !== true).length;
+          }
+          if (loadedInEnrolled <= 1) return false;
+        }
+        const discardedTab = await chrome.tabs.discard(tab.id);
+        if (!discardedTab || discardedTab.discarded === false) return false;
+        if (Number.isInteger(discardedTab.id) && discardedTab.id !== tab.id &&
+            enrolledWindowId !== null && latest.windowId === enrolledWindowId &&
+            typeof syncGeminiOwnedTab === 'function') {
+          await syncGeminiOwnedTab(discardedTab.id, discardedTab.windowId ?? latest.windowId, true);
+          await syncGeminiOwnedTab(tab.id, latest.windowId, false);
+        }
+        return true;
+      });
+      if (didDiscard) {
+        discardedIds.push(tab.id);
+        if (enrolledWindowId !== null && tab.windowId === enrolledWindowId) loadedInEnrolled--;
+      }
+    } catch { /* Unreadable draft state, navigation or discard refusal leaves the tab loaded. */ }
+  }
+  return discardedIds;
 }
 
 /**
@@ -4803,7 +5011,23 @@ async function noteKeepAwake(tabId, documentId, on) {
   else delete told[String(tabId)];
   await chrome.storage.session.set({ keepAwakeTabs: told });
 }
-async function syncKeepAwake(tabs, everyTab = true) {
+function tabNeedsKeepAwake(tab, liveChats) {
+  // Without an authoritative nonDiscardableConversations set (e.g. a pre-status group move
+  // or legacy server response), keep the grouped tab awake until the next status pass decides.
+  if (!liveChats || typeof liveChats.has !== 'function') return true;
+  const convId = conversationForTab(tab);
+  if (convId && liveChats.has(convId)) return true;
+  if (convId && typeof journalCountForConversation === 'function' && journalCountForConversation(convId) > 0) return true;
+  if (/[?&#](?:clf|cos-input)=/.test(tab.pendingUrl || tab.url || '')) return true;
+  if (typeof activeTabs !== 'undefined' && activeTabs?.owns?.(tab.id)) return true;
+  if (Boolean(discardProtectedTabs[String(tab.id)])) return true;
+  if (typeof inputOpenings !== 'undefined' && inputOpenings &&
+      Object.values(inputOpenings).some(row => row?.tab === tab.id)) return true;
+  if (typeof stopOpenings !== 'undefined' && stopOpenings &&
+      Object.values(stopOpenings).some(row => row?.tab === tab.id && (!Number.isFinite(row.expiresAt) || row.expiresAt > Date.now()))) return true;
+  return false;
+}
+async function syncKeepAwake(tabs, everyTab = true, liveChats = null) {
   const told = await keepAwakeState();
   const group = groupsAvailable() ? await storedBackgroundGroup() : null;
   let waiting = false;
@@ -4811,7 +5035,7 @@ async function syncKeepAwake(tabs, everyTab = true) {
     if (!Number.isInteger(tab?.id)) continue;
     const key = String(tab.id);
     const documentId = tabDocuments[key];
-    const want = Boolean(group) && tab.groupId === group.id;
+    const want = Boolean(group) && tab.groupId === group.id && tabNeedsKeepAwake(tab, liveChats);
     if (want && (!documentId || told[key] !== documentId)) {
       if (tab.frozen === true || !documentId) {
         waiting = true;
@@ -5039,7 +5263,7 @@ async function maintainOnce() {
   const loginEpoch = loginTab ? tabEpochs[String(loginTab.id)] : undefined;
   const loginDocument = loginTab ? tabDocuments[String(loginTab.id)] : undefined;
   const loginResult = !globalThis.__cosBrowserWorker && loginTab
-    ? await chatGptSignedIn(loginTab.id).catch(() => null) : null;
+    ? await chatGptSignedIn(loginTab.id, { background: true }).catch(() => null) : null;
   const chatGptSignedInState = loginTab && loginDocument && tabDocuments[String(loginTab.id)] === loginDocument &&
     tabEpochs[String(loginTab.id)] === loginEpoch ? loginResult : null;
   if (intent !== connectionEpoch || !token || disconnected) return;
@@ -5176,6 +5400,12 @@ async function maintainOnce() {
   };
   // Reuse the app's current work policy. Old history, pins and tab presence do not qualify.
   await refreshRendering(observedTabs);
+  const tabsRenderingKey = list => list
+    .map(tab => `${tab?.id ?? ''}:${tab?.pendingUrl || tab?.url || ''}:${tab?.status || ''}`)
+    .sort()
+    .join('|');
+  const initialRenderingKey = tabsRenderingKey(observedTabs);
+  const initialOpeningsJson = JSON.stringify(inputOpenings);
   const liveRenderScopes = Array.isArray(reply.data.commandIds) ? new Set([
     ...liveCommands,
     ...liveOpenings,
@@ -5226,7 +5456,8 @@ async function maintainOnce() {
       ...(Number.isInteger(bounds.left) && Number.isInteger(bounds.top) ? { left: bounds.left, top: bounds.top } : {}) };
   }
   const backgroundReady = dedicatedGemini ? true : await reconcileBackgroundWindow(reply.data);
-  await syncKeepAwake(observedTabs).catch(() => undefined);
+  const keepAwakeLiveChats = Array.isArray(reply.data.nonDiscardableConversations) ? liveChats : null;
+  await syncKeepAwake(observedTabs, true, keepAwakeLiveChats).catch(() => undefined);
   // The placement was already consumed immediately after the authenticated
   // /status response; the later rendering pass observes its created tab.
   if (!dedicatedGemini) inspectRequestedModels(reply.data.modelCatalogRequest);
@@ -5269,17 +5500,22 @@ async function maintainOnce() {
       .filter((conversationId) => conversationId && !nonDiscardable.has(conversationId))
   );
   const managedWork = Array.isArray(reply.data.managedConversations) && reply.data.managedConversations.length > 0;
-  if (!protectionWork && !managedWork && closable.size === 0 && repairs.length === 0) return clearRetryIfIdle();
+  const geminiDiscardWork = typeof chrome?.tabs?.discard === 'function' &&
+    observedTabs.filter(tab => tab && tab.discarded !== true && isGeminiUrl(tab.url)).length > GEMINI_KEEP_LOADED_RECENT;
+  if (!protectionWork && !managedWork && closable.size === 0 && repairs.length === 0 && !geminiDiscardWork) return clearRetryIfIdle();
   let tabs = [];
   try {
     tabs = await chrome.tabs.query({ url: statusTabUrls });
   } catch {
     return;
   }
-  // Include this pass's newly elected input tab. The outbox projection, not its old marker,
-  // keeps the opening eligible until the conversation's normal activity grant takes over.
-  await refreshRendering(tabs);
+  // Include this pass's newly elected input tab only when an input tab was opened/elected
+  // or the tab set/URLs changed since the initial refreshRendering(observedTabs) pass.
+  if (JSON.stringify(inputOpenings) !== initialOpeningsJson || tabsRenderingKey(tabs) !== initialRenderingKey) {
+    await refreshRendering(tabs);
+  }
   tabs = await pruneManagedTabs(tabs, reply.data, nonDiscardable, closable);
+  let releasedProtection = false;
   if (protectionWork) {
     let changed = false;
     for (const tab of tabs) {
@@ -5320,12 +5556,19 @@ async function maintainOnce() {
           await chrome.tabs.update(tab.id, { autoDiscardable: true });
           delete discardProtectedTabs[key];
           changed = true;
+          releasedProtection = true;
         } catch {
           // Keep ownership so a transient failure cannot leave the tab protected forever.
         }
       }
     }
     if (changed) await persistLive().catch(() => undefined);
+  }
+  if (releasedProtection && keepAwakeLiveChats && typeof keepAwakeLiveChats.has === 'function') {
+    await syncKeepAwake(tabs, true, keepAwakeLiveChats).catch(() => undefined);
+  }
+  if (geminiDiscardWork) {
+    await discardIdleGeminiTabs(tabs, reply.data).catch(() => undefined);
   }
   if (repairs.length === 0) return clearRetryIfIdle();
 }
@@ -6661,8 +6904,9 @@ const HANDLERS = {
       return { ok: true, imported: true };
     } catch { return { ok: false, error: 'transfer_failed' }; }
   },
-  async status() {
+  async status(message) {
     await load();
+    const fromContent = message?.source === 'content';
     const found = await discover();
     // Provisioning here as well as in call() is what makes the popup show "Connected"
     // the first time it is opened, rather than a truthful but useless "not paired".
@@ -6675,15 +6919,16 @@ const HANDLERS = {
         void collectWakePlacement().catch(() => undefined);
       }
     }
-    if (found && token) {
+    if (!fromContent && found && token) {
       void drainCommandAcks()
         .then(() => drain())
         .then(() => drainCloses())
         .catch(() => undefined);
     }
-    // This read runs only while a person has the popup open, never in maintenance. The app owns
-    // the expiring offer, so suspension/restart cannot restore an old transfer grant.
-    const signIn = found && token && !disconnected && !globalThis.__cosBrowserWorker
+    // This read runs only while a person has the popup open, never in maintenance or
+    // per-tab content-script status polling. The app owns the expiring offer, so
+    // suspension/restart cannot restore an old transfer grant.
+    const signIn = !fromContent && found && token && !disconnected && !globalThis.__cosBrowserWorker
       ? await call('/cos-browser/sign-in') : null;
     // The transfer button is for a finished login only: the active tab must be ChatGPT, and
     // ChatGPT itself must confirm an account there. An offer alone does not show it.
@@ -7578,15 +7823,30 @@ function publishCompanionDiagnostics(changed = false) {
   if (companionDiagnosticsFlight && changed) companionDiagnosticsDirty = true;
   if (companionDiagnosticsFlight || !token || disconnected) return companionDiagnosticsFlight;
   const intent = connectionEpoch, credential = token, endpoint = port;
+  const scopeKey = `${intent}:${credential}:${endpoint}`;
+  const state = publishCompanionDiagnostics._throttle || (publishCompanionDiagnostics._throttle = { at: 0, key: '', sig: '' });
+  const now = Date.now();
+  if (!changed && state.key === scopeKey && state.at > 0 && now >= state.at && now - state.at < 60_000) {
+    return null;
+  }
   const work = (async () => {
     const found = await discover();
     if (!found) return;
     const snapshot = await companionDiagnosticSnapshot(found);
     if (intent !== connectionEpoch || credential !== token || endpoint !== port || disconnected) return;
+    let sig = '';
+    try {
+      const { capturedAt: _capturedAt, ...rest } = snapshot && typeof snapshot === 'object' ? snapshot : {};
+      sig = JSON.stringify(rest);
+    } catch { /* Fall back to time-based throttling if snapshot is non-serializable. */ }
+    if (!changed && state.key === scopeKey && state.at > 0 && Date.now() - state.at < 60_000 && sig && sig === state.sig) return;
     await call('/diagnostics', { method: 'POST', body: JSON.stringify(snapshot) });
+    state.at = Date.now();
+    state.key = scopeKey;
+    state.sig = sig;
   })().catch(() => undefined).finally(() => {
     if (companionDiagnosticsFlight === work) companionDiagnosticsFlight = null;
-    if (companionDiagnosticsDirty) { companionDiagnosticsDirty = false; void publishCompanionDiagnostics(); }
+    if (companionDiagnosticsDirty) { companionDiagnosticsDirty = false; void publishCompanionDiagnostics(true); }
   });
   companionDiagnosticsFlight = work;
   return work;
@@ -8658,16 +8918,48 @@ function signInStage(url) {
  * that load, for a few seconds at most; the popup passes fresh, because a person is looking.
  */
 const SESSION_ANSWER_MS = 5000;
+const SESSION_POSITIVE_MS = 120_000;
 const sessionAnswers = new Map();
-function chatGptSignedIn(tabId, { fresh = false } = {}) {
+function chatGptSignedIn(tabId, { fresh = false, background = false } = {}) {
+  const now = Date.now();
   const held = sessionAnswers.get(tabId);
-  if (!fresh && held && Date.now() - held.at < SESSION_ANSWER_MS) return held.answer;
+  if (!fresh && held) {
+    const ttl = held.value === true ? SESSION_POSITIVE_MS : SESSION_ANSWER_MS;
+    if (now - held.at < ttl) return held.answer;
+    if (background && held.settled && typeof held.value === 'boolean') {
+      if (!held.refreshing) {
+        held.refreshing = true;
+        const refresh = askChatGptSignedIn(tabId);
+        const next = { at: now, answer: refresh, settled: false, value: null, refreshing: false };
+        refresh.then(result => {
+          if (sessionAnswers.get(tabId) !== held) return;
+          if (typeof result === 'boolean') {
+            next.at = Date.now();
+            next.settled = true;
+            next.value = result;
+            sessionAnswers.set(tabId, next);
+          } else {
+            // Unknown/null after expiry must evict the stale cached answer so logout or auth faults cannot stick at true.
+            sessionAnswers.delete(tabId);
+          }
+        }, () => {
+          if (sessionAnswers.get(tabId) === held) sessionAnswers.delete(tabId);
+        });
+      }
+      return held.answer;
+    }
+  }
   const answer = askChatGptSignedIn(tabId);
-  const entry = { at: Date.now(), answer };
+  const entry = { at: now, answer, settled: false, value: null, refreshing: false };
   sessionAnswers.set(tabId, entry);
   // Unknown is not an answer to share: the next caller asks again.
-  answer.then(result => { if (result === null && sessionAnswers.get(tabId) === entry) sessionAnswers.delete(tabId); },
-    () => { if (sessionAnswers.get(tabId) === entry) sessionAnswers.delete(tabId); });
+  answer.then(result => {
+    if (sessionAnswers.get(tabId) !== entry) return;
+    if (result === null) { sessionAnswers.delete(tabId); return; }
+    entry.settled = true;
+    entry.value = result;
+    entry.at = Date.now();
+  }, () => { if (sessionAnswers.get(tabId) === entry) sessionAnswers.delete(tabId); });
   return answer;
 }
 

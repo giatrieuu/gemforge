@@ -32,6 +32,7 @@ export function durableRevision(name: string): number {
 interface PendingWrite {
   generation: number;
   value: unknown;
+  preSerialized?: boolean;
   snapshot?: () => unknown;
   background?: boolean;
   work?: Promise<void>;
@@ -41,6 +42,8 @@ interface PendingWrite {
 export interface DurableWriteOptions {
   /** Called exactly once when this generation (or its retained retry) reaches disk. */
   onPersisted?: () => void;
+  /** When true and `value` is a string, writes that UTF-8 JSON string verbatim without calling `JSON.stringify` again. */
+  preSerialized?: boolean;
 }
 
 const pending = new Map<string, PendingWrite>();
@@ -206,7 +209,10 @@ async function flushOne(name: string, slot: PendingWrite): Promise<void> {
     if (slot.value === null) {
       await fs.rm(target, { force: true });
     } else {
-      await fs.writeFile(tmp, JSON.stringify(slot.value), 'utf8');
+      const payload = slot.preSerialized && typeof slot.value === 'string'
+        ? slot.value
+        : JSON.stringify(slot.value);
+      await fs.writeFile(tmp, payload, 'utf8');
       await fs.rename(tmp, target);
     }
   } catch (err) {
@@ -259,7 +265,11 @@ export async function writeDurableNow(name: string, value: unknown, options: Dur
     clearTimeout(timer);
     timers.delete(name);
   }
-  const slot = { ...nextWrite(value), ...(options.onPersisted ? { onPersisted: options.onPersisted } : {}) };
+  const slot: PendingWrite = {
+    ...nextWrite(value),
+    ...(options.preSerialized ? { preSerialized: true } : {}),
+    ...(options.onPersisted ? { onPersisted: options.onPersisted } : {})
+  };
   pending.set(name, slot);
   try {
     // Flush this exact generation even if a newer debounced value arrives while it waits in

@@ -2,7 +2,7 @@ import { DEFAULT_CHAT_PERSONALITY, DEFAULT_CHAT_WRITING_STYLE } from '../shared/
 import { sendCheckUrl } from '../shared/send-check.js';
 import { applyPhonePush, initPhonePushSettings, readPhonePush } from './phone-push-settings.js';
 import { initBrowserSetup } from './setup-browser.js';
-import { currentLanguage, ui, uiText, t, tn, initLanguage, onLanguageChange, setLanguage, type Language } from './i18n.js';
+import { currentLanguage, ensureLanguage, ui, uiText, t, tn, initLanguage, onLanguageChange, setLanguage, type Language } from './i18n.js';
 import { initSettingsBackup } from './settings-backup-dialog.js';
 import { initLayoutPreviews } from './layout-previews.js';
 import { workerName } from './agent-panel.js';
@@ -272,6 +272,10 @@ const selectedConnectionRunning = (next: AppState): boolean =>
     : next.config.ui.newChatProvider === 'gemini'
       ? geminiBridgeReady(next)
       : isRunning(next.status.state);
+// First: main announces a Keychain read before it starts and may not get through again until it ends.
+initKeychainNotice(api);
+initDesktopAskNotice(api);
+if (currentLanguage() !== 'en') await ensureLanguage(currentLanguage()).catch(() => undefined);
 const scheduled = initScheduled({
   list: () => api.listSchedules(),
   pause: (sessionId, paused) => api.pauseSchedule(sessionId, paused),
@@ -282,11 +286,7 @@ const scheduled = initScheduled({
 api.onSessionChanged(() => {
   if (document.querySelector('.panel[data-panel="scheduled"]')?.classList.contains('is-active')) void scheduled.refresh();
 });
-// First: main announces a Keychain read before it starts and may not get through again until it ends.
-initKeychainNotice(api);
-initDesktopAskNotice(api);
 initLanguage();
-initLayoutPreviews();
 // Composer key hints name this computer's keys only: a Windows user never reads ⌘ first.
 ui($('followUpHint'), 'textContent', () => t('What a message you send while ChatGPT works does by default. {0} sends it the other way.', [primaryShiftShortcut(t('Enter'))]));
 ui($('enterSendsHint'), 'textContent', () => t('Which key sends what you type. With {0}, Enter starts a new line.', [primaryShortcut(t('Enter'))]));
@@ -482,6 +482,7 @@ function showTab(requested: string): void {
   $('sidebarPrimary').hidden = settings;
   $('workspaceSettings').hidden = false;
   $('workspaceSettings').classList.toggle('is-sel', settings);
+  if (name === 'appearance') initLayoutPreviews();
   if (name === 'usage') void refreshUsage();
   if (name === 'scheduled') void scheduled.refresh();
   if (agentPage) void paintRecordingStorageUsage();
@@ -500,6 +501,7 @@ function showTab(requested: string): void {
   for (const panel of document.querySelectorAll<HTMLElement>('.panel')) {
     panel.classList.toggle('is-active', panel.dataset.panel === (agentPage ? 'chat' : name));
   }
+  if (name === 'home') paintClock();
   // After the panel shows: the chat and the Agents pages share its scroll pane, and a hidden
   // pane cannot be scrolled to where each view starts.
   if (agentPage) {
@@ -2825,8 +2827,9 @@ function facts(next: AppState): HTMLElement[] {
  * Repaints only what ages: the two numbers and status tooltips. Runs every second so
  * "verified 8s ago" keeps counting between reports instead of freezing.
  */
+let lastSidebarTriggerKey = '';
 function paintClock(): void {
-  if (!state) return;
+  if (!state || document.hidden) return;
   const current = state;
   const { bridge } = current;
   const status = shownStatus(current.status);
@@ -2835,47 +2838,62 @@ function paintClock(): void {
   const connected = status.state === 'connected';
   const disconnecting = status.state === 'disconnecting';
 
-  const handshake = $('bigHandshake');
-  handshake.textContent = shortAgo(status.handshakeAt);
-  handshake.className = connected ? '' : status.state === 'offline' ? 'is-bad' : 'is-cold';
+  const homeActive = document.querySelector('.panel[data-panel="home"]')?.classList.contains('is-active') === true;
+  if (homeActive) {
+    const handshake = $('bigHandshake');
+    const handshakeText = shortAgo(status.handshakeAt);
+    const handshakeClass = connected ? '' : status.state === 'offline' ? 'is-bad' : 'is-cold';
+    if (handshake.textContent !== handshakeText) handshake.textContent = handshakeText;
+    if (handshake.className !== handshakeClass) handshake.className = handshakeClass;
 
-  const request = $('bigRequest');
-  request.textContent = shortAgo(status.lastRequestAt);
-  request.className = status.lastRequestAt === null ? 'is-cold' : '';
+    const request = $('bigRequest');
+    const requestText = shortAgo(status.lastRequestAt);
+    const requestClass = status.lastRequestAt === null ? 'is-cold' : '';
+    if (request.textContent !== requestText) request.textContent = requestText;
+    if (request.className !== requestClass) request.className = requestClass;
+  }
 
-  const core = status.surfaces.find((surface) => surface.id === 'core');
-  ui($('connectionPopoverConnector'), 'textContent', () => disconnecting ? t('Disconnecting…') : !running
-    ? t("Not connected")
-    : localBridgeReady
-      ? t('Local MCP bridge ready')
-    : core?.lastRequestAt
-      ? t("Reached")
-      : connected
-        ? t("waiting")
-        : t(statusText(status)));
-  ui($('connectionPopoverBrowser'), 'textContent', () => bridge.present
-    ? t("Connected")
-    : bridge.paired ? t("Paired · not active") : t("Not connected"));
+  if (!$('connectionPopover').hidden) {
+    const core = status.surfaces.find((surface) => surface.id === 'core');
+    ui($('connectionPopoverConnector'), 'textContent', () => disconnecting ? t('Disconnecting…') : !running
+      ? t("Not connected")
+      : localBridgeReady
+        ? t('Local MCP bridge ready')
+      : core?.lastRequestAt
+        ? t("Reached")
+        : connected
+          ? t("waiting")
+          : t(statusText(status)));
+    ui($('connectionPopoverBrowser'), 'textContent', () => bridge.present
+      ? t("Connected")
+      : bridge.paired ? t("Paired · not active") : t("Not connected"));
 
-  const connectorRow = $('connectionPopoverConnector').parentElement!;
-  const browserRow = $('connectionPopoverBrowser').parentElement!;
-  connectorRow.dataset.tone = connected || localBridgeReady ? 'ok' : disconnecting ? 'closing' : status.state === 'starting-server' || status.state === 'connecting-tunnel' ? 'wait' : 'bad';
-  browserRow.dataset.tone = bridge.present ? 'ok' : bridge.paired ? 'wait' : 'bad';
-  ui(connectorRow, 'title', () => localBridgeReady
-    ? t('Local MCP bridge is ready; no remote tunnel or native ChatGPT plugin is active.')
-    : core?.lastRequestAt ? t("Reached {0}", [ago(core.lastRequestAt)]) : $('connectionPopoverConnector').textContent ?? '');
-  ui(browserRow, 'title', () => bridge.lastSeenAt ? t("Seen {0}", [ago(bridge.lastSeenAt)]) : $('connectionPopoverBrowser').textContent ?? '');
-  ui($('connectionPopoverTitle'), 'title', () => localBridgeReady
-    ? t('Local MCP bridge ready. Remote tunnel is not connected.')
-    : disconnecting ? t('Closing connection…') : status.handshakeAt !== null ? t("verified {0}", [ago(status.handshakeAt)]) : t("no handshake yet"));
+    const connectorRow = $('connectionPopoverConnector').parentElement!;
+    const browserRow = $('connectionPopoverBrowser').parentElement!;
+    connectorRow.dataset.tone = connected || localBridgeReady ? 'ok' : disconnecting ? 'closing' : status.state === 'starting-server' || status.state === 'connecting-tunnel' ? 'wait' : 'bad';
+    browserRow.dataset.tone = bridge.present ? 'ok' : bridge.paired ? 'wait' : 'bad';
+    ui(connectorRow, 'title', () => localBridgeReady
+      ? t('Local MCP bridge is ready; no remote tunnel or native ChatGPT plugin is active.')
+      : core?.lastRequestAt ? t("Reached {0}", [ago(core.lastRequestAt)]) : $('connectionPopoverConnector').textContent ?? '');
+    ui(browserRow, 'title', () => bridge.lastSeenAt ? t("Seen {0}", [ago(bridge.lastSeenAt)]) : $('connectionPopoverBrowser').textContent ?? '');
+    ui($('connectionPopoverTitle'), 'title', () => localBridgeReady
+      ? t('Local MCP bridge ready. Remote tunnel is not connected.')
+      : disconnecting ? t('Closing connection…') : status.handshakeAt !== null ? t("verified {0}", [ago(status.handshakeAt)]) : t("no handshake yet"));
+  }
 
   const triggerText = status.handshakeAt !== null && running
     ? `${t(statusText(status))} · ${t("verified {0}", [ago(status.handshakeAt)])}`
     : t(statusText(status));
-  ui($('sidebarConnection'), 'aria-label', () => triggerText);
-  ui($('sidebarConnection'), 'title', () => triggerText);
+  const triggerKey = `${currentLanguage()}\0${triggerText}`;
+  if (triggerKey !== lastSidebarTriggerKey) {
+    lastSidebarTriggerKey = triggerKey;
+    const trigger = $('sidebarConnection');
+    ui(trigger, 'aria-label', () => triggerText);
+    ui(trigger, 'title', () => triggerText);
+  }
 }
 
+document.addEventListener('visibilitychange', () => { if (!document.hidden) paintClock(); });
 window.setInterval(paintClock, 1000);
 
 function step(name: string): HTMLElement {
@@ -3097,37 +3115,103 @@ for (const id of FEEDS) {
   });
 }
 
+type FeedCounts = { total: number; visibleAll: number; visibleBad: number };
+const feedCounts = new Map<string, FeedCounts>(FEEDS.map(id => [id, { total: 0, visibleAll: 0, visibleBad: 0 }]));
+
+function trackFeedRow(counts: FeedCounts, row: Element, delta: 1 | -1): void {
+  counts.total += delta;
+  if (!(row as HTMLElement).hidden) {
+    counts.visibleAll += delta;
+    if (row.classList.contains('bad')) counts.visibleBad += delta;
+  }
+}
+
+function recountFeed(id: string): FeedCounts {
+  const counts = feedCounts.get(id)!;
+  counts.total = 0;
+  counts.visibleAll = 0;
+  counts.visibleBad = 0;
+  const view = $(id);
+  for (let child = view.firstElementChild; child; child = child.nextElementSibling) {
+    if (child.tagName === 'P') trackFeedRow(counts, child, 1);
+  }
+  return counts;
+}
+
+function applyFeedEmpty(id: string): void {
+  const view = $(id);
+  const counts = feedCounts.get(id)!;
+  const onlyBad = view.classList.contains('only-bad');
+  const visible = onlyBad ? counts.visibleBad > 0 : counts.visibleAll > 0;
+  view.classList.toggle('is-empty', !visible);
+  const hasRows = counts.total > 0;
+  const emptyKind = hasRows ? 'filtered' : 'none';
+  if (view.dataset.emptyKind !== emptyKind) {
+    view.dataset.emptyKind = emptyKind;
+    ui(view, 'data-empty', () => hasRows ? t('Nothing matches this filter.') : t('Nothing has happened yet.'));
+  }
+}
+
 /** A feed with no row to show says why, instead of an empty box. */
 function paintFeedEmpty(): void {
+  for (const id of FEEDS) applyFeedEmpty(id);
+}
+
+function addLogLines(entries: readonly LogEntry[]): void {
+  if (!entries.length) return;
+  let hasNonInfo = false;
+  let evicted = false;
   for (const id of FEEDS) {
     const view = $(id);
-    const rows = [...view.querySelectorAll<HTMLElement>('p')];
-    const onlyBad = view.classList.contains('only-bad');
-    const visible = rows.some(row => !row.hidden && (!onlyBad || row.classList.contains('bad')));
-    view.classList.toggle('is-empty', !visible);
-    ui(view, 'data-empty', () => rows.length ? t('Nothing matches this filter.') : t('Nothing has happened yet.'));
+    const counts = feedCounts.get(id)!;
+    const slice = view.childElementCount === 0 && entries.length > 500 ? entries.slice(-500) : entries;
+    const fragment = document.createDocumentFragment();
+    for (const entry of slice) {
+      if (id === 'fullFeed' && entry.level !== 'info') hasNonInfo = true;
+      const row = logRow(entry);
+      // Home always shows everything; only the Activity panel has the agent filter.
+      if (id === 'fullFeed' && agentFilter !== null) row.hidden = entry.agent !== agentFilter;
+      trackFeedRow(counts, row, 1);
+      fragment.append(row);
+    }
+    view.append(fragment);
+    while (view.childElementCount > 500) {
+      const first = view.firstElementChild;
+      if (!first) break;
+      if (id === 'fullFeed' && first.classList.contains('bad')) evicted = true;
+      trackFeedRow(counts, first, -1);
+      first.remove();
+    }
+    stickToNewest(id);
   }
+  if (hasNonInfo || evicted) paintProblems();
+  paintFeedEmpty();
 }
 
 function addLogLine(entry: LogEntry): void {
   let evicted = false;
   for (const id of FEEDS) {
     const view = $(id);
+    const counts = feedCounts.get(id)!;
     const row = logRow(entry);
     // Home always shows everything; only the Activity panel has the agent filter.
     if (id === 'fullFeed' && agentFilter !== null) row.hidden = entry.agent !== agentFilter;
     view.append(row);
+    trackFeedRow(counts, row, 1);
     while (view.childElementCount > 500) {
-      if (id === 'fullFeed' && view.firstElementChild?.classList.contains('bad')) evicted = true;
-      view.firstElementChild?.remove();
+      const first = view.firstElementChild;
+      if (!first) break;
+      if (id === 'fullFeed' && first.classList.contains('bad')) evicted = true;
+      trackFeedRow(counts, first, -1);
+      first.remove();
     }
     stickToNewest(id);
+    applyFeedEmpty(id);
   }
   // After the eviction above, so the badge counts what is there rather than what arrived.
   // A quiet run of 500 info lines retires old problems just as surely as a new one adds
   // to them, so both directions have to repaint.
   if (entry.level !== 'info' || evicted) paintProblems();
-  paintFeedEmpty();
 }
 
 $('logFilter').addEventListener('click', (event) => {
@@ -3155,7 +3239,8 @@ function applyAgentFilter(): void {
   for (const row of $('fullFeed').querySelectorAll<HTMLElement>('p')) {
     row.hidden = agentFilter !== null && (row.dataset.agent ?? null) !== agentFilter;
   }
-  paintFeedEmpty();
+  recountFeed('fullFeed');
+  applyFeedEmpty('fullFeed');
 }
 
 function paintAgentFilter(swarm: SwarmState): void {
@@ -3763,14 +3848,19 @@ void (async () => {
   const entries = await run(api.getLog());
   const key = (entry: LogEntry): string => `${entry.time}\0${entry.level}\0${entry.agent ?? ''}\0${entry.message}`;
   const shown = new Map<string, number>();
-  for (const entry of entries ?? []) { addLogLine(entry); shown.set(key(entry), (shown.get(key(entry)) ?? 0) + 1); }
+  const batch: LogEntry[] = [];
+  for (const entry of entries ?? []) {
+    batch.push(entry);
+    shown.set(key(entry), (shown.get(key(entry)) ?? 0) + 1);
+  }
   const held = heldLogLines ?? [];
   heldLogLines = null;
   for (const entry of held) {
     const left = shown.get(key(entry)) ?? 0;
-    if (left > 0) shown.set(key(entry), left - 1); else addLogLine(entry);
+    if (left > 0) shown.set(key(entry), left - 1); else batch.push(entry);
   }
-  paintFeedEmpty();
+  if (batch.length) addLogLines(batch);
+  else paintFeedEmpty();
   const swarm = await run(api.getSwarm());
   if (swarm) paintAgentFilter(swarm);
   // Only the isolated preload exposes this channel. Report that the actual

@@ -5,7 +5,7 @@
  * height, scale_factor } INSIDE the outer envelope's data. No screenshot data,
  * even a malformed one, may be written to disk or echoed in an error.
  */
-import sharp from 'sharp';
+import { getSharp } from '../sharp-loader.js';
 import { imageMime, validateImageStructure } from '../fsops.js';
 import { MAX_DECODED_IMAGE_BYTES, MAX_DECODED_IMAGE_PIXELS } from '../codex/view-image.js';
 import type { LinuxDesktopEnvelope } from './linux-screenshot-backend.js';
@@ -53,6 +53,7 @@ export async function parseLinuxScreenshot(result: LinuxDesktopEnvelope): Promis
   try { validateImageStructure(png, 'image/png'); }
   catch { throw new LinuxScreenshotError('INVALID_PNG'); }
   try {
+    const sharp = await getSharp();
     const decoded = await sharp(png, {
       failOn: 'warning',
       limitInputPixels: MAX_DECODED_IMAGE_PIXELS,

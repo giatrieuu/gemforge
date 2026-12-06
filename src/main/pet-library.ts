@@ -59,30 +59,41 @@ function persist(): void {
 
 /** Read-only pet packages that ship with the app (pets/<id> in the app resources). */
 let bundledDirectory: string | null = null;
+let cachedBundled: { dir: string; ids: string[]; set: Set<string> } | null = null;
 
-function bundledIds(): string[] {
-  if (!bundledDirectory) return [];
+function bundledCatalog(): { ids: string[]; set: Set<string> } {
+  if (!bundledDirectory) return { ids: [], set: new Set() };
+  if (cachedBundled && cachedBundled.dir === bundledDirectory) return cachedBundled;
   try {
-    return fs.readdirSync(bundledDirectory, { withFileTypes: true })
+    const ids = fs.readdirSync(bundledDirectory, { withFileTypes: true })
       .filter(entry => entry.isDirectory() && !entry.isSymbolicLink() && PET_ID_PATTERN.test(entry.name) && entry.name !== BUILTIN_PET_ID)
       .map(entry => entry.name).slice(0, MAX_PACKAGES);
-  } catch { return []; }
+    cachedBundled = { dir: bundledDirectory, ids, set: new Set(ids) };
+    return cachedBundled;
+  } catch {
+    return { ids: [], set: new Set() };
+  }
 }
 
-function isBundled(id: string): boolean { return bundledIds().includes(id); }
+function isBundled(id: string): boolean { return bundledCatalog().set.has(id); }
+
+export function hasEnabledPets(): boolean {
+  return stored.enabled.length > 0;
+}
 
 export async function initPetLibrary(userData: string, bundled: string | null = null): Promise<void> {
   bundledDirectory = bundled;
+  cachedBundled = null;
   directory = path.join(userData, 'pets');
   fs.mkdirSync(directory, { recursive: true });
   const restored = await readDurable<Partial<StoredPetLibraryState>>(STATE_KEY);
-  if (restored?.version === STATE_VERSION) {
-    stored = {
-      version: STATE_VERSION,
-      enabled: validPreferenceIds(restored.enabled),
-      favorites: validPreferenceIds(restored.favorites)
-    };
-  }
+  stored = restored?.version === STATE_VERSION
+    ? {
+        version: STATE_VERSION,
+        enabled: validPreferenceIds(restored.enabled),
+        favorites: validPreferenceIds(restored.favorites)
+      }
+    : { version: STATE_VERSION, enabled: [], favorites: [] };
 }
 
 export function onPetLibraryChange(listener: (state: PetLibraryState) => void): () => void {
@@ -254,16 +265,17 @@ function preference(record: Omit<PetRecord, 'enabled' | 'favorite'>): PetRecord 
   };
 }
 
-export function petLibraryState(): PetLibraryState {
+export function petLibraryState(options?: { onlyIfEnabled?: boolean }): PetLibraryState {
+  if (options?.onlyIfEnabled && stored.enabled.length === 0) return { pets: [] };
   const root = ensureReady();
   const pets: PetRecord[] = [preference(builtin)];
-  const bundled = bundledIds();
+  const { ids: bundled, set: bundledSet } = bundledCatalog();
   for (const id of bundled) {
     try { pets.push(preference(installedPet(id).record)); } catch { /* A damaged bundled package stays unavailable. */ }
   }
   let count = 0;
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-    if (count >= MAX_PACKAGES || entry.name === BUILTIN_PET_ID || bundled.includes(entry.name) || !entry.isDirectory() || !PET_ID_PATTERN.test(entry.name)) continue;
+    if (count >= MAX_PACKAGES || entry.name === BUILTIN_PET_ID || bundledSet.has(entry.name) || !entry.isDirectory() || !PET_ID_PATTERN.test(entry.name)) continue;
     count += 1;
     try { pets.push(preference(installedPet(entry.name).record)); } catch { /* Invalid packages remain unavailable. */ }
   }

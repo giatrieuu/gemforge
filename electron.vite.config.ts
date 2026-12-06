@@ -2,8 +2,8 @@ import { defineConfig, externalizeDepsPlugin } from 'electron-vite';
 import { resolve } from 'node:path';
 import { RENDERER_CONTENT_SECURITY_POLICY } from './src/main/renderer-csp.js';
 
-/** Fonts always ship as files; anything else keeps Vite's default inlining. */
-export const rendererAssetsInlineLimit = (file: string): boolean | undefined => /\.(?:woff2?|ttf|otf|eot)$/i.test(file) ? false : undefined;
+/** Fonts and WebP screenshots always ship as files; other small assets keep Vite's default inlining. */
+export const rendererAssetsInlineLimit = (file: string): boolean | undefined => /\.(?:woff2?|ttf|otf|eot|webp)$/i.test(file) ? false : undefined;
 
 const nixNodeModules = process.env.npmDeps ? resolve(process.env.npmDeps, 'node_modules') : null;
 // Acceptance artifacts have separate build-selected, fail-closed entries.
@@ -88,6 +88,7 @@ export default defineConfig({
       }]
     }] } : {}),
     root: resolve(__dirname, trackPBuild ? 'src/renderer/track-p-connected' : 'src/renderer'),
+    ...(discoveryBuild ? {} : { json: { namedExports: false, stringify: true }, esbuild: { charset: 'utf8' as const } }),
     // nixpkgs' development hook links dependencies from its immutable node_modules
     // derivation. Vite resolves those symlinks before its filesystem check, so allow
     // that exact derivation when `nix develop` exports it as npmDeps.
@@ -99,6 +100,7 @@ export default defineConfig({
         }
       : undefined,
     build: {
+      ...(discoveryBuild ? {} : { minify: 'esbuild' as const, cssMinify: true }),
       // The window's policy allows fonts from the app only (font-src 'self'). Vite inlines small
       // assets as data: URLs, which that policy blocks, so a few KaTeX fonts never loaded.
       assetsInlineLimit: discoveryBuild ? 0 : rendererAssetsInlineLimit,

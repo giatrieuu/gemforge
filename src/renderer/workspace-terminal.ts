@@ -1,18 +1,47 @@
-import { Terminal } from '@xterm/xterm';
-import { FitAddon } from '@xterm/addon-fit';
-import '@xterm/xterm/css/xterm.css';
+import type { Terminal } from '@xterm/xterm';
+import type { FitAddon } from '@xterm/addon-fit';
 import { el, icon, toast } from './dom.js';
 import { t, ui } from './i18n.js';
-import { onAppearanceChanged } from './appearance.js';
+import { onAppearanceChanged } from './appearance-apply.js';
 import { enableTabReorder, reorderKey } from './tab-reorder.js';
 import { rememberedTerminals, rememberTerminals, type RememberedTerminal } from './terminal-memory.js';
 import { isMac, primaryShiftShortcut } from './shortcuts.js';
 import type { LocalProject } from '../shared/projects.js';
 
-type Tab = { id: string; projectId: string | null; cwd: string; title: string; node: HTMLElement; term: Terminal; fit: FitAddon;
-  ready: boolean; exited: boolean; previous: boolean; queued: number; writes: Promise<void>;
+type XtermBundle = { Terminal: typeof Terminal; FitAddon: typeof FitAddon };
+let xtermBundle: XtermBundle | null = null;
+let xtermPromise: Promise<XtermBundle> | null = null;
+
+function loadXterm(): Promise<XtermBundle> {
+  if (xtermBundle) return Promise.resolve(xtermBundle);
+  if (!xtermPromise) {
+    xtermPromise = Promise.all([
+      import('@xterm/xterm'),
+      import('@xterm/addon-fit'),
+      import('@xterm/xterm/css/xterm.css')
+    ]).then(([xterm, fit]) => {
+      xtermBundle = { Terminal: xterm.Terminal, FitAddon: fit.FitAddon };
+      return xtermBundle;
+    }).catch(error => {
+      xtermPromise = null;
+      throw error;
+    });
+  }
+  return xtermPromise;
+}
+
+if (import.meta.env.VITEST) {
+  await loadXterm();
+}
+
+type PendingWrite = { data: string; ackLength?: number };
+type Tab = {
+  id: string; projectId: string | null; cwd: string; title: string; node: HTMLElement;
+  term: Terminal | null; fit: FitAddon | null; pendingWrites: PendingWrite[];
+  ready: boolean; exited: boolean; previous: boolean; disposed: boolean; queued: number; writes: Promise<void>;
   /** An agent's running command, shown read-only (#1920): never a shell of the person's. */
-  agent?: AgentCommand };
+  agent?: AgentCommand;
+};
 /** A command an agent started, as the running-command row knows it. */
 export type AgentCommand = { sessionId: string; processId: number; incarnation: number; command: string };
 export type WorkspaceTerminalTab = { id: string; title: string; exited: boolean; previous: boolean };
@@ -51,6 +80,7 @@ export function createWorkspaceTerminal(onToggleBottom: () => void, initialMount
   if (!options.dockedTabs) panel.append(bar);
   panel.append(body); initialMount.append(panel);
   const tabs = new Map<string, Tab>();
+  let dockDisposed = false;
   /** The person's own shells, which the eight-tab limit counts; agents' tabs have their own eight. */
   const shells = (): number => [...tabs.values()].filter(tab => !tab.agent).length;
   /** Agents' tabs after the person's own, so the two never mix (#1920). */
@@ -66,10 +96,10 @@ export function createWorkspaceTerminal(onToggleBottom: () => void, initialMount
   if (options.onSendSelection) body.append(send);
   const paintSend = (): void => {
     const tab = selected ? tabs.get(selected) : null;
-    send.hidden = !options.onSendSelection || !tab || !tab.term.hasSelection();
+    send.hidden = !options.onSendSelection || !tab?.term || !tab.term.hasSelection();
   };
   const sendSelection = (tab: Tab): void => {
-    if (options.onSendSelection?.(tab.term.getSelection())) { tab.term.clearSelection(); paintSend(); }
+    if (tab.term && options.onSendSelection?.(tab.term.getSelection())) { tab.term.clearSelection(); paintSend(); }
   };
   send.addEventListener('click', () => { const tab = selected ? tabs.get(selected) : null; if (tab) sendSelection(tab); });
   const terminalTheme = () => {
@@ -78,24 +108,28 @@ export function createWorkspaceTerminal(onToggleBottom: () => void, initialMount
     return { background, foreground, cursor: foreground, cursorAccent: background };
   };
   const stopAppearance = onAppearanceChanged(() => {
+    if (!tabs.size) return;
     const theme = terminalTheme(), colors = JSON.stringify(theme);
     // The same colors again would only make xterm clear its width cache and measure every character.
-    for (const tab of tabs.values()) if (JSON.stringify(tab.term.options.theme) !== colors) tab.term.options.theme = theme;
+    for (const tab of tabs.values()) if (tab.term && JSON.stringify(tab.term.options.theme) !== colors) tab.term.options.theme = theme;
   });
   let project: LocalProject | null = null, selected: string | null = null, open = false;
   const fit = (): void => {
     const tab = selected ? tabs.get(selected) : null;
-    if (!tab || !open || !tab.node.getBoundingClientRect().height) return;
+    if (!tab?.term || !tab.fit || !open || !tab.node.getBoundingClientRect().height) return;
     tab.fit.fit();
     if (tab.ready && !tab.exited && !tab.agent) void window.api.terminalResize(tab.id, Math.min(500, tab.term.cols), Math.min(200, tab.term.rows));
   };
   // xterm keeps Tab as shell input, so a previous-session tab focuses its Start button instead.
   const focusTab = (tab: Tab | undefined): void => {
-    if (tab?.previous) tab.node.querySelector<HTMLButtonElement>('.terminal-previous .btn')?.focus(); else tab?.term.focus();
+    if (tab?.previous) tab.node.querySelector<HTMLButtonElement>('.terminal-previous .btn')?.focus(); else tab?.term?.focus();
   };
   const setOpen = (value: boolean): void => {
     open = value; panel.hidden = !value;
-    if (value) requestAnimationFrame(() => { fit(); if (selected) focusTab(tabs.get(selected)); });
+    if (value) {
+      if (!xtermBundle) void loadXterm().catch(() => undefined);
+      requestAnimationFrame(() => { fit(); if (selected) focusTab(tabs.get(selected)); });
+    }
   };
   // Started and previous-session tabs come back after a restart; an exited or failed shell does not,
   // and neither does an agent's command, which does not outlive the app.
@@ -104,7 +138,9 @@ export function createWorkspaceTerminal(onToggleBottom: () => void, initialMount
     .map(tab => ({ projectId: tab.projectId, title: tab.title, cwd: tab.cwd })));
   const closeTab = (id: string): void => {
     const tab = tabs.get(id); if (!tab) return;
-    tabs.delete(id); tab.term.dispose(); tab.node.remove();
+    tab.disposed = true;
+    tab.pendingWrites.length = 0;
+    tabs.delete(id); tab.term?.dispose(); tab.node.remove();
     // Closing an agent's tab only stops watching; the command goes on (Stop is its own button).
     // An older preload may not offer agent output; closing its tab must still work (CodeRabbit on #2052).
     if (tab.agent) void window.api.agentOutputClose?.(id)?.catch(() => undefined); else void window.api.terminalClose(id);
@@ -155,19 +191,33 @@ export function createWorkspaceTerminal(onToggleBottom: () => void, initialMount
     empty.hidden = options.dockedTabs || tabs.size > 0; add.disabled = shells() >= 8; paintSend();
     ui(empty, 'textContent', () => project ? t('Open a terminal in this project') : t('New terminal'));
   };
-  /** A remembered tab opens inert: its shell starts only from "Start shell here", in its own project. */
-  const create = (restored?: RememberedTerminal): string | null => {
-    const scope = project; if (shells() >= 8) return null;
-    const id = crypto.randomUUID();
-    const node = el('div', 'terminal-screen'); body.append(node);
-    const term = new Terminal({ theme: terminalTheme(), cursorBlink: true, fontSize: 13, fontFamily: 'Cascadia Code, Consolas, monospace', scrollback: 5000, allowProposedApi: false });
-    const addon = new FitAddon(); term.loadAddon(addon); term.open(node);
-    const tab: Tab = { id, projectId: restored ? restored.projectId : scope?.id ?? null, cwd: restored?.cwd ?? '',
-      title: restored?.title ?? scope?.name ?? t('Terminal'), node, term, fit: addon, ready: false, exited: false,
-      previous: !!restored, queued: 0, writes: Promise.resolve() };
-    tabs.set(id, tab); selected = id; agentsLast();
-    if (!options.dockedTabs && !restored) setOpen(true);
-    paint(); fit();
+  const flushWrites = (tab: Tab, term: Terminal): void => {
+    for (const queued of tab.pendingWrites.splice(0)) {
+      if (queued.ackLength !== undefined) {
+        const ackLen = queued.ackLength;
+        term.write(queued.data, () => { void window.api.terminalAck(tab.id, ackLen); });
+      } else {
+        term.write(queued.data);
+      }
+    }
+  };
+  const writeToTab = (tab: Tab, data: string, ackLength?: number): void => {
+    if (!tab.term) {
+      tab.pendingWrites.push(ackLength !== undefined ? { data, ackLength } : { data });
+      return;
+    }
+    if (ackLength !== undefined) tab.term.write(data, () => { void window.api.terminalAck(tab.id, ackLength); });
+    else tab.term.write(data);
+  };
+  const mountShellTerm = (tab: Tab, bundle: XtermBundle): Terminal => {
+    if (tab.term) return tab.term;
+    const term = new bundle.Terminal({ theme: terminalTheme(), cursorBlink: true, fontSize: 13, fontFamily: 'Cascadia Code, Consolas, monospace', scrollback: 5000, allowProposedApi: false });
+    const addon = new bundle.FitAddon();
+    term.loadAddon(addon);
+    term.open(tab.node);
+    tab.term = term;
+    tab.fit = addon;
+    const id = tab.id;
     term.onSelectionChange(() => { if (selected === id) paintSend(); });
     term.onData(data => {
       if (tab.exited || !tab.ready) return;
@@ -196,7 +246,48 @@ export function createWorkspaceTerminal(onToggleBottom: () => void, initialMount
       }
       return true;
     });
-    const start = async (): Promise<void> => {
+    flushWrites(tab, term);
+    return term;
+  };
+  const mountAgentTerm = (tab: Tab, bundle: XtermBundle): Terminal => {
+    if (tab.term) return tab.term;
+    const term = new bundle.Terminal({ theme: terminalTheme(), cursorBlink: false, disableStdin: true, fontSize: 13,
+      fontFamily: 'Cascadia Code, Consolas, monospace', scrollback: 2000, allowProposedApi: false });
+    const addon = new bundle.FitAddon();
+    term.loadAddon(addon);
+    term.open(tab.node);
+    tab.term = term;
+    tab.fit = addon;
+    const id = tab.id;
+    // No cursor: nothing can be typed here, and a blinking block said otherwise (polish pass, 2.1.51).
+    term.write('\x1b[?25l');
+    term.writeln(`\x1b[2m${t("Read-only: the agent's command. Typing here does nothing.")}\x1b[0m`);
+    term.onSelectionChange(() => { if (selected === id) paintSend(); });
+    term.attachCustomKeyEventHandler(event => {
+      if (event.type === 'keydown' && event.ctrlKey && event.key === '`') { onToggleBottom(); return false; }
+      if (event.type === 'keydown' && (event.ctrlKey || event.metaKey) && event.code === 'KeyC' && term.hasSelection()) {
+        void window.api.writeClipboard(term.getSelection()); return false;
+      }
+      if (event.type === 'keydown' && event.key === 'Enter' && event.shiftKey && (event.ctrlKey || event.metaKey)
+        && !event.isComposing && options.onSendSelection && term.hasSelection()) { event.preventDefault(); sendSelection(tab); return false; }
+      return true;
+    });
+    flushWrites(tab, term);
+    return term;
+  };
+  /** A remembered tab opens inert: its shell starts only from "Start shell here", in its own project. */
+  const create = (restored?: RememberedTerminal): string | null => {
+    const scope = project; if (shells() >= 8) return null;
+    const id = crypto.randomUUID();
+    const node = el('div', 'terminal-screen'); body.append(node);
+    const tab: Tab = { id, projectId: restored ? restored.projectId : scope?.id ?? null, cwd: restored?.cwd ?? '',
+      title: restored?.title ?? scope?.name ?? t('Terminal'), node, term: null, fit: null, pendingWrites: [],
+      ready: false, exited: false, previous: !!restored, disposed: false, queued: 0, writes: Promise.resolve() };
+    if (xtermBundle) mountShellTerm(tab, xtermBundle);
+    tabs.set(id, tab); selected = id; agentsLast();
+    if (!options.dockedTabs && !restored) setOpen(true);
+    paint(); fit();
+    const startWithTerm = async (term: Terminal): Promise<void> => {
       const result = await window.api.terminalCreate(id, tab.projectId, Math.min(500, term.cols), Math.min(200, term.rows));
       if (!tabs.has(id)) { void window.api.terminalClose(id); return; }
       if (!result.ok) { tab.exited = true; term.writeln(`\r\n${t(result.error)}`); }
@@ -205,6 +296,20 @@ export function createWorkspaceTerminal(onToggleBottom: () => void, initialMount
         if (!restored) tab.title = scope ? `${scope.name} · ${result.data.shell}` : result.data.shell;
       }
       remember(); paint(); fit(); options.onTabsChanged?.(); if (open && selected === id) term.focus();
+    };
+    const start = async (): Promise<void> => {
+      if (tab.term) { await startWithTerm(tab.term); return; }
+      try {
+        const bundle = await loadXterm();
+        if (dockDisposed || tab.disposed || !tabs.has(id)) return;
+        const term = mountShellTerm(tab, bundle);
+        fit();
+        await startWithTerm(term);
+      } catch (error) {
+        tab.pendingWrites.length = 0;
+        if (!tabs.has(id)) return;
+        tab.exited = true; remember(); paint(); options.onTabsChanged?.(); toast(String(error));
+      }
     };
     if (!restored) { void start(); return id; }
     node.title = restored.cwd;
@@ -230,52 +335,55 @@ export function createWorkspaceTerminal(onToggleBottom: () => void, initialMount
     if (tabs.size - shells() >= 8) { toast(t('Close an agent output tab first')); return null; }
     const id = crypto.randomUUID();
     const node = el('div', 'terminal-screen is-agent'); body.append(node);
-    const term = new Terminal({ theme: terminalTheme(), cursorBlink: false, disableStdin: true, fontSize: 13,
-      fontFamily: 'Cascadia Code, Consolas, monospace', scrollback: 2000, allowProposedApi: false });
-    const addon = new FitAddon(); term.loadAddon(addon); term.open(node);
     const label = agent.command.replace(/\s+/g, ' ').trim();
-    const tab: Tab = { id, projectId: null, cwd: '', title: label.length > 48 ? `${label.slice(0, 47)}…` : label, node, term, fit: addon,
-      ready: true, exited: false, previous: false, queued: 0, writes: Promise.resolve(), agent };
+    const tab: Tab = { id, projectId: null, cwd: '', title: label.length > 48 ? `${label.slice(0, 47)}…` : label, node,
+      term: null, fit: null, pendingWrites: [], ready: true, exited: false, previous: false, disposed: false, queued: 0,
+      writes: Promise.resolve(), agent };
     tabs.set(id, tab); selected = id; agentsLast();
-    // No cursor: nothing can be typed here, and a blinking block said otherwise (polish pass, 2.1.51).
-    term.write('\x1b[?25l');
-    term.writeln(`\x1b[2m${t("Read-only: the agent's command. Typing here does nothing.")}\x1b[0m`);
-    term.onSelectionChange(() => { if (selected === id) paintSend(); });
-    term.attachCustomKeyEventHandler(event => {
-      if (event.type === 'keydown' && event.ctrlKey && event.key === '`') { onToggleBottom(); return false; }
-      if (event.type === 'keydown' && (event.ctrlKey || event.metaKey) && event.code === 'KeyC' && term.hasSelection()) {
-        void window.api.writeClipboard(term.getSelection()); return false;
-      }
-      if (event.type === 'keydown' && event.key === 'Enter' && event.shiftKey && (event.ctrlKey || event.metaKey)
-        && !event.isComposing && options.onSendSelection && term.hasSelection()) { event.preventDefault(); sendSelection(tab); return false; }
-      return true;
-    });
     if (!options.dockedTabs) setOpen(true);
-    paint(); fit(); options.onTabsChanged?.();
-    const failed = (message: string): void => {
-      if (!tabs.has(id)) return;
-      tab.exited = true; term.writeln(message); paint(); options.onTabsChanged?.();
+    const startAgent = (term: Terminal): void => {
+      const failed = (message: string): void => {
+        if (!tabs.has(id)) return;
+        tab.exited = true; term.writeln(message); paint(); options.onTabsChanged?.();
+      };
+      void window.api.agentOutputOpen(id, agent.sessionId, agent.processId, agent.incarnation).then(
+        reply => { if (!reply.ok) failed(t(reply.error)); },
+        // A rejected call says so in its tab instead of leaving it empty (CodeRabbit on #2052).
+        () => failed(t('The window is unavailable')));
     };
-    void window.api.agentOutputOpen(id, agent.sessionId, agent.processId, agent.incarnation).then(
-      reply => { if (!reply.ok) failed(t(reply.error)); },
-      // A rejected call says so in its tab instead of leaving it empty (CodeRabbit on #2052).
-      () => failed(t('The window is unavailable')));
+    if (xtermBundle) {
+      const term = mountAgentTerm(tab, xtermBundle);
+      paint(); fit(); options.onTabsChanged?.();
+      startAgent(term);
+    } else {
+      paint(); options.onTabsChanged?.();
+      void loadXterm().then(bundle => {
+        if (dockDisposed || tab.disposed || !tabs.has(id)) return;
+        const term = mountAgentTerm(tab, bundle);
+        paint(); fit();
+        startAgent(term);
+      }).catch(error => {
+        tab.pendingWrites.length = 0;
+        if (!tabs.has(id)) return;
+        tab.exited = true; paint(); options.onTabsChanged?.(); toast(String(error));
+      });
+    }
     return id;
   };
   // An older preload, or a fixture, may not offer agent output: the person's own shells still work.
   const stopAgentEvents = window.api.onAgentOutput?.(event => {
     const tab = tabs.get(event.id); if (!tab?.agent) return;
-    if ('data' in event) { tab.term.write(event.data.replace(/\r?\n/g, '\r\n')); return; }
+    if ('data' in event) { writeToTab(tab, event.data.replace(/\r?\n/g, '\r\n')); return; }
     tab.exited = true;
     const minutes = Math.floor(event.exit.seconds / 60), seconds = event.exit.seconds % 60;
     const after = minutes ? `${t('{0}m', [minutes])} ${t('{0}s', [seconds])}` : t('{0}s', [seconds]);
-    tab.term.write(`\r\n\x1b[2m${event.exit.exitCode === null ? t('Ended after {0}', [after]) : t('Exited with {0} after {1}', [event.exit.exitCode, after])}\x1b[0m\r\n`);
+    writeToTab(tab, `\r\n\x1b[2m${event.exit.exitCode === null ? t('Ended after {0}', [after]) : t('Exited with {0} after {1}', [event.exit.exitCode, after])}\x1b[0m\r\n`);
     paint(); options.onTabsChanged?.();
   }) ?? (() => undefined);
   const stopEvents = window.api.onTerminalEvent(event => {
     const tab = tabs.get(event.id); if (!tab) return;
-    if ('data' in event) tab.term.write(event.data, () => { void window.api.terminalAck(event.id, event.data.length); });
-    else { tab.exited = true; tab.term.write(`\r\n[${t('Process exited: {0}', [event.exitCode])}]\r\n`); remember(); paint(); options.onTabsChanged?.(); }
+    if ('data' in event) writeToTab(tab, event.data, event.data.length);
+    else { tab.exited = true; writeToTab(tab, `\r\n[${t('Process exited: {0}', [event.exitCode])}]\r\n`); remember(); paint(); options.onTabsChanged?.(); }
   });
   // Tab order is the map's insertion order; moving a tab rebuilds it in the new order.
   const moveTab = (id: string, index: number): void => {
@@ -297,7 +405,11 @@ export function createWorkspaceTerminal(onToggleBottom: () => void, initialMount
   addMenu.addEventListener('keydown', event => { if (event.key === 'Escape') { addMenu.open = false; addTrigger.focus(); } });
   document.addEventListener('click', event => { if (addMenu.open && !addMenu.contains(event.target as Node)) addMenu.open = false; });
   const observer = new ResizeObserver(fit); observer.observe(body);
-  window.addEventListener('beforeunload', () => { observer.disconnect(); stopEvents(); stopAgentEvents(); stopAppearance(); for (const tab of tabs.values()) tab.term.dispose(); }, { once: true });
+  window.addEventListener('beforeunload', () => {
+    dockDisposed = true;
+    observer.disconnect(); stopEvents(); stopAgentEvents(); stopAppearance();
+    for (const tab of tabs.values()) { tab.disposed = true; tab.pendingWrites.length = 0; tab.term?.dispose(); }
+  }, { once: true });
   for (const saved of rememberedTerminals(panel.id)) create(saved);
   paint();
   return {

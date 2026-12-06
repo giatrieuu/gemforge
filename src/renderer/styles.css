@@ -687,7 +687,7 @@ code {
 /* Let the scrollbar reach the divider; keep a small gap on the row side of its track. Its room
    stays reserved, so rows and the Inbox toolbar keep their width when a filter or a collapsed
    section makes the list short enough to need no scrollbar. */
-.sidebar-sessions > .scroll { flex: 1; margin-right: -12px; padding-right: 4px; scrollbar-gutter: stable; }
+.sidebar-sessions > .scroll { flex: 1; margin-right: -12px; padding-top: 4px; padding-right: 4px; scroll-padding-top: 8px; scrollbar-gutter: stable; }
 /* Chat search dialog (#1117): recent chats, then matches with the passage that matched. */
 /* One fixed size while typing: the results scroll inside it, the box never grows or shrinks. */
 .search-dialog { width: min(580px, calc(100vw - 40px)); height: min(460px, calc(100dvh - 140px)); max-height: none; margin: 12vh auto auto; padding: 0; overflow: hidden; color: var(--ink);
@@ -4432,6 +4432,8 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
 .composer-popover .gemini-effort-choices > .btn:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
 .composer-popover .gemini-effort-choices > .btn[aria-pressed="true"] { border-color: var(--accent-edge); background: var(--accent-wash); color: var(--ink); font-weight: 600; }
 .composer-popover .gemini-effort-choices > .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.agy-effort-hint { margin: -2px 2px 8px; font-size: calc(11px * var(--text-scale, 1)); line-height: 1.4; color: var(--soft); }
+.agy-effort-hint[hidden] { display: none; }
 .setting-text .agy-meta-line { display: block; margin-top: 4px; color: var(--soft); font-size: calc(11.5px * var(--text-scale, 1)); line-height: 1.4; overflow-wrap: anywhere; }
 .automation-content .setting-text .agy-usage-line, .agy-usage-line { color: var(--soft); font-size: calc(11.5px * var(--text-scale, 1)); font-variant-numeric: tabular-nums; }
 .agy-model-controls { flex-wrap: wrap; max-width: 100%; gap: 8px; }

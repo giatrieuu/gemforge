@@ -429,7 +429,8 @@ export function refreshPetOverlayAppearance(): void { sendSnapshot(); }
 
 export async function startPetOverlay(getOwner: () => BrowserWindow | null, requestOwner: () => void): Promise<void> {
   if (started) return;
-  library = petLibraryState();
+  // Skip reading/decoding bundled PNG atlases at startup when no pet is enabled.
+  library = petLibraryState({ onlyIfEnabled: true });
   started = true; ownerWindow = getOwner; activateOwner = requestOwner;
   registerOverlayIpc();
   stopLibrary = onPetLibraryChange(state => {

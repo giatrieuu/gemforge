@@ -923,7 +923,17 @@ export function personsMessage(entry: InputEntry): boolean {
     (entry.authoredSource ?? 'text') !== 'none';
 }
 
+let activeStatePushTimer: NodeJS.Timeout | null = null;
+
+/** Clears any pending coalesced `state:changed` timer during app shutdown or test teardown. */
+export function disposeIpcTimers(): void {
+  if (!activeStatePushTimer) return;
+  clearTimeout(activeStatePushTimer);
+  activeStatePushTimer = null;
+}
+
 export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void): void {
+  disposeIpcTimers();
   registerWorkspaceTerminalIpc(getWindow);
   registerAgentOutputIpc(getWindow);
   registerDictationIpc(getWindow);
@@ -3182,13 +3192,38 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     }
   });
 
+  const STATE_PUSH_COALESCE_MS = 50;
   let statePushGeneration = 0;
-  const pushState = (): void => {
+  let statePushLastAt = -STATE_PUSH_COALESCE_MS;
+  const emitStatePush = (): void => {
+    const target = getWindow();
+    if (!target || target.isDestroyed()) return;
+    statePushLastAt = performance.now();
     const generation = ++statePushGeneration;
     void buildState().then((state) => {
       if (generation !== statePushGeneration) return;
       push('state:changed', state);
     });
+  };
+  const pushState = (): void => {
+    const target = getWindow();
+    if (!target || target.isDestroyed()) {
+      disposeIpcTimers();
+      return;
+    }
+    const elapsed = performance.now() - statePushLastAt;
+    if ((elapsed < 0 || elapsed >= STATE_PUSH_COALESCE_MS) && !activeStatePushTimer) {
+      emitStatePush();
+      return;
+    }
+    if (activeStatePushTimer) return;
+    const waitMs = Math.max(0, Math.ceil(STATE_PUSH_COALESCE_MS - elapsed));
+    const timer = setTimeout(() => {
+      if (activeStatePushTimer === timer) activeStatePushTimer = null;
+      emitStatePush();
+    }, waitMs);
+    timer.unref?.();
+    activeStatePushTimer = timer;
   };
   onStatusChange(pushState);
   onChatsAtOnceChange(pushState);

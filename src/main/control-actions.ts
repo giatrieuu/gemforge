@@ -86,7 +86,7 @@ const sendBody = z
   })
   .strict()
   .refine((body) => body.sessionId === undefined || body.projectId === undefined, { path: ['projectId'], message: 'a project belongs to a new chat' })
-  .refine((body) => (body.model === undefined) === (body.reasoningEffort === undefined), { path: ['reasoningEffort'], message: 'model and reasoningEffort go together' });
+  .refine((body) => !(body.model === undefined && body.reasoningEffort !== undefined), { path: ['reasoningEffort'], message: 'model and reasoningEffort go together' });
 
 const cancelBody = z.object({}).strict();
 const compactBody = z.object({}).strict();
@@ -214,11 +214,19 @@ function chosenModelForProvider(
   effort: ReasoningEffort | undefined
 ): { model: string | null; reasoningEffort: ReasoningEffort | null } {
   if (provider === 'agy') {
-    if (model === undefined || effort === undefined) return { model: null, reasoningEffort: null };
+    if (model === undefined) return { model: null, reasoningEffort: null };
+    const trimmed = model.trim();
+    if (!trimmed) {
+      throw new RequestError(400, 'invalid_body', 'model is not valid');
+    }
+    if (effort === undefined) return { model: trimmed, reasoningEffort: null };
     if (!isAgyEffort(effort)) {
       throw new RequestError(409, 'effort_unavailable', 'AGY offers high, xhigh');
     }
-    return { model: model.trim(), reasoningEffort: effort };
+    return { model: trimmed, reasoningEffort: effort };
+  }
+  if (model !== undefined && effort === undefined) {
+    throw new RequestError(400, 'invalid_body', 'reasoningEffort is not valid');
   }
   return provider === 'gemini' ? chosenGeminiModel(model, effort) : chosenChatModel(model, effort);
 }

@@ -5881,6 +5881,7 @@ export function snapshotSwarm(): SwarmSnapshot | null {
 }
 
 /** What each worker conversation's archive last received, so unchanged workers skip the store. */
+const MAX_ARCHIVED_ASSIGNMENTS = 512;
 const archivedAssignments = new Map<string, string>();
 
 /**
@@ -5902,7 +5903,13 @@ export async function archiveWorkerAssignments(snapshot: SwarmSnapshot | null): 
     try {
       await recordWorkerAssignment({ conversationId: info.conversationId, agentId: info.id,
         label: info.label, task: info.task, recordedAt: snapshot.savedAt });
+      archivedAssignments.delete(info.conversationId);
       archivedAssignments.set(info.conversationId, key);
+      while (archivedAssignments.size > MAX_ARCHIVED_ASSIGNMENTS) {
+        const oldest = archivedAssignments.keys().next().value;
+        if (oldest === undefined) break;
+        archivedAssignments.delete(oldest);
+      }
     } catch (err) {
       logWarn(`could not archive worker presentation: ${err instanceof Error ? err.message : String(err)}`);
     }

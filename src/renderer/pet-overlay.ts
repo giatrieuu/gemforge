@@ -8,7 +8,7 @@ import type {
   PetRecord
 } from '../shared/pets.js';
 import type { PetOverlayApi } from '../preload/pet-overlay.js';
-import { applyAppearance } from './appearance.js';
+import { applyAppearance } from './appearance-apply.js';
 import { carriedText, thrownText, throwRelease } from './pet-choreography.js';
 import { PetMachine } from './pet-machine.js';
 import bundledManifestJson from './pet-assets/animations.json';

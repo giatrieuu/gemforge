@@ -33,7 +33,7 @@ import { createFilePanel } from './file-panel.js';
 import { initCommitDialog } from './commit-dialog.js';
 import { renderAgentPlan } from './agent-plan.js';
 import { keepStepFocus, renderUserRequestsDock, userRequestCard, type UserRequestActions } from './user-requests.js';
-import { USER_REQUEST_ID, type UserRequestView } from '../shared/user-requests.js';
+import { USER_REQUEST_ID, type UserRequestView } from '../shared/user-request-types.js';
 import { authoredUserMessageText, isInternalMcpResultMessage, stripDisplayedMcpToolBlocks, userPromptText } from '../shared/user-prompt.js';
 import { messageReaction, withoutMessageReaction } from '../shared/message-reaction.js';
 import { goalErrorMessage } from '../shared/goal-errors.js';
@@ -128,7 +128,7 @@ import { createSearchPopup } from './search-popup.js';
 import { holdToTalkShortcut, holdToTalkSupported, primaryShortcut } from './shortcuts.js';
 import { initSshProjectDialog } from './ssh-project-dialog.js';
 import { keyBelongsElsewhere, nextOwnMessage } from './message-jumps.js';
-import { firstTurnStart, renderTurnChanges, turnEditCount, turnFinished, turnFrom } from './turn-changes.js';
+import { indexTurnEvents, renderTurnChanges } from './turn-changes.js';
 import { initSharePage } from './share-page.js';
 import { initFeedbackDialog } from './feedback-dialog.js';
 import { createChatgptProjectPicker } from './chatgpt-project-picker.js';
@@ -190,7 +190,26 @@ interface Deps {
 let deps: Deps;
 let visible = false;
 
+const MAX_TRACKED_UI_ENTRIES = 200;
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_TRACKED_UI_ENTRIES): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 let sessions: SessionSummary[] = [];
+let sessionsById = new Map<string, SessionSummary>();
+function setSessions(next: SessionSummary[]): void {
+  sessions = next;
+  sessionsById = new Map(next.map(entry => [entry.id, entry]));
+}
+function sessionById(id: string | null | undefined): SessionSummary | undefined {
+  return id ? sessionsById.get(id) : undefined;
+}
 let pressure = new Map<string, TokenPressure>();
 let sessionTotal = 0;
 let sessionPageCursor: { updatedAt: number; id: string } | null = null;
@@ -218,6 +237,14 @@ let editingQuestion: { sessionId: string; messageId: string; later: number; prev
 /** ChatGPT's own conversation and message ids; a synthetic interim id is never a branch point. */
 const NATIVE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 let projects: LocalProject[] = [];
+let projectsById = new Map<string, LocalProject>();
+function setProjects(next: LocalProject[]): void {
+  projects = next;
+  projectsById = new Map(next.map(entry => [entry.id, entry]));
+}
+function projectById(id: string | null | undefined): LocalProject | undefined {
+  return id ? projectsById.get(id) : undefined;
+}
 /** Window-local disclosure intent. Project groups start closed until the user or selection opens one. */
 const expandedProjects = new Set<string>();
 /** Chat groups inside projects (#1038): loaded once, replaced by every change's reply. */
@@ -241,10 +268,17 @@ function chatSortList(entry: SessionSummary): string {
   return group && projectGroup(entry.projectId) === group.projectId ? chatGroupScope(group.id) : projectGroup(entry.projectId) ?? '';
 }
 
+function setChatGroups(next: ChatGroupsState): void {
+  chatGroups = next;
+  if (!groupVisibleCounts.size) return;
+  const active = new Set(next.groups.map(group => group.id));
+  for (const id of groupVisibleCounts.keys()) if (!active.has(id)) groupVisibleCounts.delete(id);
+}
+
 async function applyChatGroups(reply: Promise<{ ok: true; data: ChatGroupsState } | { ok: false; error: string }>): Promise<boolean> {
   const next = await run(reply);
   if (!next) return false;
-  chatGroups = next;
+  setChatGroups(next);
   paintSessions();
   return true;
 }
@@ -262,7 +296,7 @@ async function newChatGroup(projectId: string, sessionId: string | null = null):
   if (!name) return;
   const created = await run(api.createChatGroup(projectId, name));
   if (!created) return;
-  chatGroups = created.state;
+  setChatGroups(created.state);
   expandedProjects.add(projectId);
   collapsedGroups.delete(created.group.id);
   if (sessionId) await applyChatGroups(api.assignChatGroup(sessionId, created.group.id));
@@ -286,12 +320,12 @@ async function deleteChatGroup(group: ChatGroup): Promise<void> {
 async function moveChatToProject(sessionId: string, projectId: string | null, groupId?: string | null, undo = false): Promise<void> {
   const moved = await run(api.moveChatProject(sessionId, projectId, groupId));
   if (!moved) return;
-  chatGroups = moved.groups;
+  setChatGroups(moved.groups);
   if (projectId) expandedProjects.add(projectId);
   if (groupId) collapsedGroups.delete(groupId);
   await loadSessions();
   // Rows the sidebar already shows take the moved chats' new summaries, also from older history.
-  const shown = (moved.summaries ?? []).filter(summary => sessions.some(row => row.id === summary.id));
+  const shown = (moved.summaries ?? []).filter(summary => sessionsById.has(summary.id));
   if (shown.length) { mergeSessionRows(shown); paintSessions(); }
   if (undo) { toast(t('Move undone')); return; }
   const project = projectId ? projects.find(row => row.id === projectId) : undefined;
@@ -347,7 +381,7 @@ function chatGroupMenuItems(summary: SessionSummary): RowMenuItem[] {
 }
 const projectVisibleCounts = new Map<string, number>();
 function projectGroup(id: string | null | undefined): string | null {
-  return id && !projects.find(project => project.id === id)?.ungrouped ? id : null;
+  return id && !projectById(id)?.ungrouped ? id : null;
 }
 /** The row's "⋯" button as the sidebar holds it now; repaints replace it. */
 function rowMenuButton(owner: string): HTMLElement | null {
@@ -360,9 +394,10 @@ const removingProject = new Set<string>();
 
 /** A project's menu: its color (a submenu) and taking it off the sidebar. A new chat has its own button on the row. */
 function projectMenuItems(id: string): RowMenuItem[] {
-  const color = projects.find(row => row.id === id)?.color ?? null;
-  const link = projects.find(row => row.id === id)?.chatgpt;
-  const shieldOff = projects.find(row => row.id === id)?.secretsShieldOff === true;
+  const projectRow = projectById(id);
+  const color = projectRow?.color ?? null;
+  const link = projectRow?.chatgpt;
+  const shieldOff = projectRow?.secretsShieldOff === true;
   const shieldEverywhere = deps.state()?.config.ui.secretsShield !== false;
   return [
     // The row's + button, here too, as a context menu holds every action (#1919).
@@ -450,7 +485,7 @@ const chatgptProjectPicker = createChatgptProjectPicker({
   anchor: id => rowMenuButton(`project:${id}`),
   onUpdated: updated => {
     ++sessionsLoadGeneration;
-    projects = projects.map(row => row.id === updated.id ? updated : row);
+    setProjects(projects.map(row => row.id === updated.id ? updated : row));
     paintSessions();
     void refreshInputQueue();
   },
@@ -462,7 +497,7 @@ async function unlinkChatgptProjectOf(id: string): Promise<void> {
   const updated = await run(api.unlinkChatgptProject(id));
   if (!updated) return;
   ++sessionsLoadGeneration;
-  projects = projects.map(row => row.id === updated.id ? updated : row);
+  setProjects(projects.map(row => row.id === updated.id ? updated : row));
   paintSessions();
   toast(t('Unlinked. The ChatGPT Project stays in ChatGPT.'));
 }
@@ -475,7 +510,7 @@ async function retryChatgptProject(id: string): Promise<void> {
     const updated = await run(api.retryChatgptProject(id));
     if (!updated) return;
     ++sessionsLoadGeneration;
-    projects = projects.map(row => row.id === id ? updated : row);
+    setProjects(projects.map(row => row.id === id ? updated : row));
     paintSessions();
     void refreshInputQueue();
   } finally { retryingChatgptProject.delete(id); }
@@ -487,8 +522,8 @@ async function retryChatgptProject(id: string): Promise<void> {
  */
 function chatgptProjectWait(entry: InputEntry): 'chatgpt-project' | 'chatgpt-project-failed' | 'project-removed' | null {
   if (!entry.projectId) return null;
-  if (entry.sessionId && sessions.find(session => session.id === entry.sessionId)?.conversationId) return null;
-  const project = projects.find(row => row.id === entry.projectId);
+  if (sessionById(entry.sessionId)?.conversationId) return null;
+  const project = projectById(entry.projectId);
   const link = project?.chatgpt;
   if (!link || link.state === 'linked') return null;
   // Removed from the sidebar: nothing creates its ChatGPT Project any more and it has no menu to
@@ -498,7 +533,7 @@ function chatgptProjectWait(entry: InputEntry): 'chatgpt-project' | 'chatgpt-pro
 }
 
 async function saveProjectColor(id: string, choice: ProjectColor | null): Promise<void> {
-  const project = projects.find(row => row.id === id);
+  const project = projectById(id);
   if (!project || savingProjectColor.has(id) || (project.color ?? null) === choice) return;
   savingProjectColor.add(id);
   try {
@@ -506,7 +541,7 @@ async function saveProjectColor(id: string, choice: ProjectColor | null): Promis
     if (!updated) return;
     // Reject list snapshots captured before this newer catalog commit.
     ++sessionsLoadGeneration;
-    projects = projects.map(row => row.id === id ? updated : row);
+    setProjects(projects.map(row => row.id === id ? updated : row));
     paintSessions();
   } finally { savingProjectColor.delete(id); }
 }
@@ -519,7 +554,7 @@ async function saveProjectShield(id: string, off: boolean): Promise<void> {
     const updated = await run(api.setProjectSecretsShieldOff(id, off));
     if (!updated) return;
     ++sessionsLoadGeneration;
-    projects = projects.map(row => row.id === id ? updated : row);
+    setProjects(projects.map(row => row.id === id ? updated : row));
     paintSessions();
   } finally { savingProjectShield.delete(id); }
 }
@@ -532,7 +567,7 @@ async function removeProjectFromSidebar(id: string): Promise<void> {
     if (!removed) return;
     // Reject list snapshots captured before this newer catalog commit.
     ++sessionsLoadGeneration;
-    projects = projects.map(row => row.id === id ? removed : row);
+    setProjects(projects.map(row => row.id === id ? removed : row));
     expandedProjects.delete(id); projectVisibleCounts.delete(id); projectHistory.delete(id);
     if (inboxProject === id) inboxProject = null;
     if (selectedProjectId === id) {
@@ -567,11 +602,11 @@ let workspaceDocks: ReturnType<typeof createWorkspaceDocks> | null = null;
 
 function selectedLocalProject(): LocalProject | null {
   if (selectedId) {
-    const selected = sessions.find(row => row.id === selectedId);
+    const selected = sessionById(selectedId);
     const inherited = selected?.origin?.kind === 'worker' && selected.origin.fromSessionId
-      ? sessions.find(row => row.id === selected.origin?.fromSessionId)?.projectId : undefined;
+      ? sessionById(selected.origin.fromSessionId)?.projectId : undefined;
     const id = selected?.projectId ?? inherited;
-    return id ? projects.find(project => project.id === id) ?? null : null;
+    return projectById(id) ?? null;
   }
   return newChatSelected && selectedProjectId
     ? projects.find(project => project.id === selectedProjectId && !project.ungrouped) ?? null : null;
@@ -1710,13 +1745,20 @@ async function toggleSessionTrust(id: string, expectedConversationId: string, tr
   paintSessions();
 }
 
+function pruneSessionUiState(id: string): void {
+  dismissedRecoveryNotices.delete(id);
+  const verdictPrefix = `${id}\u0000`;
+  for (const key of verdictAnswerChars.keys()) if (key.startsWith(verdictPrefix)) verdictAnswerChars.delete(key);
+}
+
 async function deleteSession(id: string): Promise<void> {
   const done = await run(api.deleteSession(id));
   if (done === null) return;
-  sessions = sessions.filter((entry) => entry.id !== id);
+  setSessions(sessions.filter((entry) => entry.id !== id));
   // Its saved draft goes with the chat; text still on screen stays in the composer.
   inputDrafts.delete(id);
   deleteDraftAttachments(id);
+  pruneSessionUiState(id);
   pressure.delete(id);
   sessionTotal = Math.max(0, sessionTotal - 1);
   if (selectedId === id) {
@@ -1745,15 +1787,15 @@ function sortSessionRows(rows: SessionSummary[]): SessionSummary[] {
 }
 
 function mergeSessionRows(rows: SessionSummary[]): void {
-  const merged = new Map(sessions.map((entry) => [entry.id, entry]));
+  const merged = new Map(sessionsById);
   for (const entry of rows) merged.set(entry.id, entry);
-  sessions = sortSessionRows([...merged.values()]);
+  setSessions(sortSessionRows([...merged.values()]));
   selectedTabFollow?.observe(selectedId === null ? undefined : merged.get(selectedId));
 }
 
 let selectedTabFollow: ReturnType<typeof createSelectedTabFollow> | null = null;
 function requestSelectedTabFollow(id: string | null): void {
-  selectedTabFollow?.select(id === null ? null : sessions.find(row => row.id === id) ?? { id, conversationId: null, origin: null });
+  selectedTabFollow?.select(id === null ? null : sessionById(id) ?? { id, conversationId: null, origin: null });
 }
 
 /**
@@ -1766,7 +1808,7 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   const generation = ++sessionsLoadGeneration;
   const [list, catalog] = await Promise.all([run(api.listSessions({ limit: SESSION_PAGE_SIZE })), run(api.listProjects())]);
   if (!list || generation !== sessionsLoadGeneration) return;
-  if (catalog) projects = catalog;
+  if (catalog) setProjects(catalog);
   let fallbackId = selectedCatalogFallback?.id === selectedId ? selectedId : null;
   let fallbackToKeep = fallbackId ? selectedCatalogFallback : null;
   const present = new Set(list.sessions.map(row => row.id));
@@ -1812,21 +1854,37 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
     // This page is authoritative for its covered range, including withdrawn openings.
     // Keep older pages, but do not merge a deleted newest row back into the sidebar.
     const oldest = list.sessions.at(-1);
-    sessions = sessions.filter(row => {
+    setSessions(sessions.filter(row => {
       if (row.id === fallbackId && fallbackWasDropped) return false;
       if (row.id === fallbackToKeep?.id) return true;
       return present.has(row.id) || (!!list.nextCursor && !!oldest &&
         (row.updatedAt < oldest.updatedAt || (row.updatedAt === oldest.updatedAt && row.id < oldest.id)));
-    });
+    }));
     mergeSessionRows(list.sessions);
     if (fallbackToKeep && !present.has(fallbackToKeep.id)) mergeSessionRows([fallbackToKeep]);
   }
   else {
-    sessions = list.sessions;
+    setSessions(list.sessions);
     sessionPageCursor = list.nextCursor ?? null;
     // A selected chat opened from a global surface can sit outside this newest page. Keep that
     // exact fetched summary mounted without pretending the user paged older history.
     if (fallbackToKeep && !present.has(fallbackToKeep.id)) mergeSessionRows([fallbackToKeep]);
+  }
+  if (fallbackWasDropped && fallbackId) {
+    inputDrafts.delete(fallbackId);
+    deleteDraftAttachments(fallbackId);
+    pruneSessionUiState(fallbackId);
+  }
+  if (!loadedOlderSessions && !list.nextCursor) {
+    for (const id of dismissedRecoveryNotices.keys()) if (!sessionsById.has(id)) dismissedRecoveryNotices.delete(id);
+    let droppedImageDraft = false;
+    for (const key of imageDrafts.keys()) {
+      if (key !== 'new' && !key.startsWith('project:') && key !== selectedId && !sessionsById.has(key)) {
+        imageDrafts.delete(key);
+        droppedImageDraft = true;
+      }
+    }
+    if (droppedImageDraft) publishDraftAttachments();
   }
   sessionTotal = typeof list.total === 'number' ? list.total : list.sessions.length;
   activeId = list.activeId;
@@ -1843,7 +1901,7 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   } else {
     pressure = new Map(list.pressure.map((entry) => [entry.id, entry]));
   }
-  if (selectedId !== null && !sessions.some((s) => s.id === selectedId)) {
+  if (selectedId !== null && !sessionsById.has(selectedId)) {
     resetActiveDetailRefresh();
     selectedId = null;
     detailFor = null;
@@ -1852,7 +1910,7 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   }
   paintSessions();
   chatSearch?.refresh();
-  const row = selectedId === null ? undefined : sessions.find(entry => entry.id === selectedId);
+  const row = sessionById(selectedId);
   if (selectedId && (changed.all || changed.ids.has(selectedId))) void reviewPanel?.refreshChatEdits();
   selectedTabFollow?.observe(row);
   if (detail === 'changed' && selectedId !== null && activeDetailInFlight?.sessionId === selectedId) {
@@ -2489,7 +2547,7 @@ function chatGroupSection(group: ChatGroup, tasks: ProjectTask[]): HTMLElement {
   if (shown.length < ordered.length) {
     const showMore = el('button', 'btn project-show-more chat-group-show-more', () => t("Show more")) as HTMLButtonElement;
     showMore.type = 'button'; ui(showMore, 'aria-label', () => t("Show more chats in {0}", [group.name]));
-    showMore.addEventListener('click', () => { groupVisibleCounts.set(group.id, limit + PROJECT_TASK_PAGE_INCREMENT); paintSessions(); });
+    showMore.addEventListener('click', () => { setBoundedMap(groupVisibleCounts, group.id, limit + PROJECT_TASK_PAGE_INCREMENT); paintSessions(); });
     section.append(showMore);
   }
   return section;
@@ -2865,14 +2923,20 @@ function endEditing(restore: boolean): void {
 }
 
 /** Your question in this chat, as ChatGPT can edit it: its newest version, in a chat ChatGPT knows. */
-function editableQuestion(event: SessionEvent, history: readonly SessionEvent[]): event is Extract<SessionEvent, { kind: 'user_message' }> {
+function editableQuestion(
+  event: SessionEvent,
+  history: readonly SessionEvent[],
+  chat: SessionSummary | null = sessionById(selectedId) ?? null,
+  replacedIds?: ReadonlySet<string>,
+  retiredBefore?: number
+): event is Extract<SessionEvent, { kind: 'user_message' }> {
   if (event.kind !== 'user_message' || !event.messageId || !NATIVE_ID.test(event.messageId)) return false;
-  const chat = sessions.find(row => row.id === selectedId);
   if (!chat?.conversationId || !NATIVE_ID.test(chat.conversationId) || chat.origin?.kind === 'worker' || chat.origin?.kind === 'helper') return false;
   if (continuationMarkerOf(event.message.text)) return false;
   // A chat Compact & Resume left has its own messages; only the current one can be edited.
-  if (event.time < Math.max(0, ...Object.values(chat.retiredChatAt ?? {}))) return false;
-  return !history.some(other => other.kind === 'user_message' && other.replaces === event.messageId);
+  const cutoff = retiredBefore ?? Math.max(0, ...Object.values(chat.retiredChatAt ?? {}));
+  if (event.time < cutoff) return false;
+  return replacedIds ? !replacedIds.has(event.messageId) : !history.some(other => other.kind === 'user_message' && other.replaces === event.messageId);
 }
 
 /**
@@ -6545,8 +6609,9 @@ function answerActions(turnId: string | null, messageId?: string, answer?: { tex
  * Late work can reopen the turn (recorder.ts); that end then stops being the last word, and the
  * next stopped end, after the late work, says it again.
  */
-function stoppedTurnEnd(event: SessionEvent, history: readonly SessionEvent[]): boolean {
+function stoppedTurnEnd(event: SessionEvent, history: readonly SessionEvent[], latestBoundarySeq?: number): boolean {
   if (event.kind !== 'turn_end' || event.outcome !== 'stopped' || !event.turnId) return false;
+  if (latestBoundarySeq !== undefined) return latestBoundarySeq <= event.seq;
   return !history.some(later => later.seq > event.seq && later.turnId === event.turnId &&
     (later.kind === 'turn_start' || later.kind === 'turn_end'));
 }
@@ -6566,7 +6631,7 @@ function eventRow(event: SessionEvent): HTMLElement {
   const authored = authoredTimeOf(event);
   const time = rowTime(authored !== undefined && event.time - authored > AUTHORED_TIME_GAP_MS ? authored : event.time);
   const body = el('div', 'ev-body');
-  const currentWorker = sessions.find(session => session.id === selectedId)?.origin;
+  const currentWorker = sessionById(selectedId)?.origin;
   if (event.agent && event.agent !== 'prime' && !(currentWorker?.kind === 'worker' && currentWorker.agentId === event.agent)) {
     body.append(el('span', 'chip', event.agent));
   }
@@ -7429,7 +7494,7 @@ function messageBeingWritten(): { seq: number; shown: string } | null {
 function paintDetail(followBottom = historyBefore === null): void {
   paintStateLine();
   paintBackgroundProcesses();
-  const summary = sessions.find((s) => s.id === selectedId) ?? null;
+  const summary = sessionById(selectedId) ?? null;
   const sessionSelection = composerSessionSelection(summary) ?? null;
   applyComposerSessionModel(selectedId ? `${selectedId}:${selectionGeneration}` : null, sessionSelection);
   applyGeminiComposerSessionModel(selectedId ? `${selectedId}:${selectionGeneration}` : null, sessionSelection);
@@ -7442,12 +7507,12 @@ function paintDetail(followBottom = historyBefore === null): void {
   $('chatProjectName').textContent = project?.name ?? '';
   ui($('chatTitle'), 'textContent', () => summary ? shownSessionTitle(summary) : t("New chat"));
 
-  paintDeliveryControls();
   paintAgentFilter();
   // Selection retires data/control ownership immediately, but the last painted rows
   // remain inert until the destination arrives. Queue/status repaints must not turn
   // this short loading interval into the New Chat welcome screen.
   if (selectedId !== null && detailFor !== selectedId) {
+    paintDeliveryControls();
     $('inputQueue').setAttribute('inert', '');
     $('timelineEmpty').hidden = true;
     $('chatFoot').hidden = true;
@@ -7471,8 +7536,13 @@ function paintDetail(followBottom = historyBefore === null): void {
   const timelineRows: HTMLElement[] = [];
   const keep = new Set<string>();
   paintRecoveryStatus();
-  const oldest = shown.length ? Math.min(...shown.map(event => event.time)) : 0;
-  const newest = shown.length ? Math.max(...shown.map(event => event.time)) : 0;
+  let oldest = shown.length ? shown[0]!.time : 0;
+  let newest = oldest;
+  for (let i = 1; i < shown.length; i++) {
+    const time = shown[i]!.time;
+    if (time < oldest) oldest = time;
+    if (time > newest) newest = time;
+  }
   const retiredInputs = pendingComposerInputs.filter(entry => historicalAutomaticInput(entry) &&
     (entry.sessionId ?? entry.deliveredSessionId) === selectedId && !dismissedInputNotices.has(entry.id) &&
     agentFilter === null && entry.createdAt >= oldest && (historyBefore === null || entry.createdAt <= newest))
@@ -7501,6 +7571,13 @@ function paintDetail(followBottom = historyBefore === null): void {
   const looseAnchors = messageAnswerAnchors(events);
   const steeredAsks = steeredUserMessages(events);
   const workedSegments = exchangeSegments(events, steeredAsks);
+  const turnIndex = indexTurnEvents(events);
+  const replacedQuestionIds = new Set<string>();
+  for (const event of events) {
+    if (event.kind === 'user_message' && event.replaces) replacedQuestionIds.add(event.replaces);
+  }
+  const retiredBefore = summary ? Math.max(0, ...Object.values(summary.retiredChatAt ?? {})) : 0;
+  const devMode = config?.ui.developerMode === true;
   const workers = sessions.filter(entry => entry.origin?.kind === 'worker' && entry.origin.fromSessionId === selectedId && selectedId !== null);
   const items = timelineItems(shown);
   const latestCompaction = items.filter(item => item.kind === 'compaction').at(-1);
@@ -7510,9 +7587,12 @@ function paintDetail(followBottom = historyBefore === null): void {
   for (const item of items) {
     if (item.kind === 'event' && duplicateErrors.has(item.event.seq)) continue;
     appendRetiredInputs(item.kind === 'event' ? item.event.time : item.kind === 'earlier' ? item.fold.time : item.block.time);
-    if (!deps.state()?.config.ui.developerMode && item.kind === 'event' && item.event.source === 'app' && item.event.kind === 'progress' && item.event.progressId?.startsWith('browser-repair:')) continue;
-    if (!deps.state()?.config.ui.developerMode && item.kind === 'event' && ['session_start', 'session_end', 'turn_start', 'turn_end', 'note'].includes(item.event.kind) &&
-        !stoppedTurnEnd(item.event, events)) continue;
+    if (!devMode && item.kind === 'event' && item.event.source === 'app' && item.event.kind === 'progress' && item.event.progressId?.startsWith('browser-repair:')) continue;
+    const stopped = item.kind === 'event' && item.event.kind === 'turn_end' && !!item.event.turnId
+      ? stoppedTurnEnd(item.event, events, turnIndex.latestBoundarySeq(item.event.turnId))
+      : false;
+    if (!devMode && item.kind === 'event' && ['session_start', 'session_end', 'turn_start', 'turn_end', 'note'].includes(item.event.kind) &&
+        !stopped) continue;
     const key = itemKey(item);
     const answerTurn = item.kind === 'event' && item.event.kind === 'assistant_message' && item.event.turnId &&
       anchors.get(item.event.turnId) === item.event.seq ? item.event.turnId : null;
@@ -7522,9 +7602,10 @@ function paintDetail(followBottom = historyBefore === null): void {
     // #1827: what a finished answer changed, once its turn is over, so the card never changes under the reader.
     // A long turn's early edits can be outside the loaded page: an answer whose turn start is not
     // loaded asks too, and its card stays hidden when the turn edited nothing. A new edit refreshes it.
-    const loadedEdits = answerTurn ? turnEditCount(events, answerTurn) : 0;
-    const changedFiles = !!answerTurn && item.kind === 'event' && turnFinished(events, answerTurn, item.event.seq) &&
-      (loadedEdits > 0 || !firstTurnStart(events, answerTurn));
+    const loadedEdits = answerTurn ? turnIndex.editCount(answerTurn) : 0;
+    const changedFiles = !!answerTurn && item.kind === 'event' && turnIndex.finished(answerTurn, item.event.seq) &&
+      (loadedEdits > 0 || !turnIndex.hasFirstStart(answerTurn));
+    const editable = item.kind === 'event' && editableQuestion(item.event, events, summary, replacedQuestionIds, retiredBefore);
     const held = item.kind === 'event' && item.event.kind === 'assistant_message' && writing && item.event.seq === writing.seq
       ? { ...item.event, message: { ...item.event.message, text: writing.shown, chars: writing.shown.length } } : null;
     // A held message is drawn again only when a block finishes or its sources change: each chunk
@@ -7533,10 +7614,10 @@ function paintDetail(followBottom = historyBefore === null): void {
     // Its final text is not held. The shown text itself is compared: a revision can rewrite it to the same length.
     const sig = (held ? `${itemSignature({ kind: 'event', event: { ...held, seq: 0, time: 0, renderedHtml: undefined } })}\u0000held${JSON.stringify(held.references ?? [])}\u0000${held.message.text}`
       : itemSignature(item)) + (item.kind === 'event' && item.event.kind === 'chat_error'
-      ? JSON.stringify(chatErrorPresentation(item.event, events, sessions.find(session => session.id === selectedId)?.provider)) : '') + (answerTurn || looseAnswer ? '\u0000answer' : '') + (changedFiles ? `\u0000changes:${loadedEdits}` : '') +
-      (item.kind === 'event' && stoppedTurnEnd(item.event, events) ? '\u0000stopped' : '') +
+      ? JSON.stringify(chatErrorPresentation(item.event, events, summary?.provider)) : '') + (answerTurn || looseAnswer ? '\u0000answer' : '') + (changedFiles ? `\u0000changes:${loadedEdits}` : '') +
+      (stopped ? '\u0000stopped' : '') +
       (item.kind === 'compaction' && item !== latestCompaction ? '\u0000superseded' : '') +
-      (item.kind === 'event' && editableQuestion(item.event, events) ? `\u0000edit:${laterMessages.get(item.event.seq) ?? 0}` : '');
+      (editable ? `\u0000edit:${laterMessages.get(item.event.seq) ?? 0}` : '');
     keep.add(key);
     const cached = rowCache.get(key);
     const workerIds = JSON.stringify(item.kind === 'event' ? participatingWorkers(item.event, workers).map(worker => worker.id) : []);
@@ -7559,10 +7640,10 @@ function paintDetail(followBottom = historyBefore === null): void {
       item.kind === 'event' && item.event.kind === 'assistant_message' ? { text: item.event.message.text, time: item.event.time } : undefined));
     if (changedFiles && answerTurn && selectedId) {
       const sessionId = selectedId;
-      built.querySelector('.said')?.append(renderTurnChanges({ sessionId, turnId: answerTurn, from: turnFrom(events, answerTurn),
-        current: () => selectedId === sessionId, openReview: selectedLocalProject() ? () => void reviewPanel?.show() : null }));
+      built.querySelector('.said')?.append(renderTurnChanges({ sessionId, turnId: answerTurn, from: turnIndex.from(answerTurn),
+        current: () => selectedId === sessionId, openReview: project ? () => void reviewPanel?.show() : null }));
     }
-    if (item.kind === 'event' && editableQuestion(item.event, events)) {
+    if (editable && item.kind === 'event' && item.event.kind === 'user_message') {
       built.querySelector('.ev-body')?.append(questionActions(item.event, laterMessages.get(item.event.seq) ?? 0));
       built.dataset.questionId = item.event.messageId;
       built.classList.toggle('is-being-edited', editingQuestion?.sessionId === selectedId && editingQuestion?.messageId === item.event.messageId);
@@ -8212,7 +8293,7 @@ function paintRecoveryStatus(): boolean {
       const row = el('div', 'recovery-notice');
       row.append(icon(live.stopped ? 'i-warning' : 'i-pulse'), el('span', 'queue-label', episodeItemText(last)),
         dockAction(() => t('Dismiss recovery notice'), 'i-x', () => {
-          dismissedRecoveryNotices.set(sessionId, revision);
+          setBoundedMap(dismissedRecoveryNotices, sessionId, revision);
           host.hidden = true; host.replaceChildren();
         }));
       host.replaceChildren(row);
@@ -8288,7 +8369,7 @@ function paintRecoveryRows(): boolean {
     const row = el('div', 'recovery-notice');
     row.append(icon('i-pulse'), el('span', 'queue-label', () => repairRowText(recovery.message.text)),
       dockAction(() => t('Dismiss recovery notice'), 'i-x', () => {
-        if (sessionId) dismissedRecoveryNotices.set(sessionId, revision);
+        if (sessionId) setBoundedMap(dismissedRecoveryNotices, sessionId, revision);
         host.hidden = true; host.replaceChildren();
       }));
     host.append(row);
@@ -8316,7 +8397,7 @@ function paintRecoveryVerdict(host: HTMLElement, sessionId: string | null): bool
   const answer = [...events].reverse().find(event => event.kind === 'assistant_message' && event.source === 'extension');
   const answerChars = answer?.kind === 'assistant_message' ? answer.message.chars ?? answer.message.text.length : 0;
   const key = `${sessionId ?? ''}\u0000${revision}`;
-  if (!verdictAnswerChars.has(key)) verdictAnswerChars.set(key, answerChars);
+  if (!verdictAnswerChars.has(key)) setBoundedMap(verdictAnswerChars, key, answerChars);
   const grew = answerChars > verdictAnswerChars.get(key)!;
   // The chat moved on after the note the way the episode counts it (#1883): a new turn or message, an
   // answer from the page, or a tool call (CodeRabbit on #2062).
@@ -8327,7 +8408,7 @@ function paintRecoveryVerdict(host: HTMLElement, sessionId: string | null): bool
   const row = el('div', 'recovery-notice');
   row.append(icon('i-pulse'), el('span', 'queue-label', verdict.message.text),
     dockAction(() => t('Dismiss recovery notice'), 'i-x', () => {
-      if (sessionId) dismissedRecoveryNotices.set(sessionId, revision);
+      if (sessionId) setBoundedMap(dismissedRecoveryNotices, sessionId, revision);
       host.hidden = true; host.replaceChildren();
     }));
   host.append(row);
@@ -11149,7 +11230,7 @@ export function initChat(next: Deps): void {
       void moveChatToProject(id, projectId, groupId);
     }
   });
-  void run(api.chatGroups()).then(state => { if (state) { chatGroups = state; paintSessions(); } });
+  void run(api.chatGroups()).then(state => { if (state) { setChatGroups(state); paintSessions(); } });
   deps = next;
   initComposerDictation();
   const stopComposerHeightMotion = installComposerHeightMotion($('composer'));
@@ -11643,7 +11724,7 @@ export function initChat(next: Deps): void {
   // before it may still return an empty catalog and otherwise erase this sidebar group.
   const showAddedProject = (project: LocalProject, generation: number) => {
     ++sessionsLoadGeneration;
-    projects = [...projects.filter(row => row.id !== project.id), project];
+    setProjects([...projects.filter(row => row.id !== project.id), project]);
     expandedProjects.add(project.id);
     if (generation === selectionGeneration) selectNewChat(project.id); else paintSessions();
   };

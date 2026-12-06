@@ -14,7 +14,7 @@ import { DEFAULT_PLUGIN_LONGEST_CALL_SECONDS, MAX_PLUGIN_LONGEST_CALL_SECONDS } 
 import { installSource, pluginEnvironment, resolveGithub, stopInstallers, type InstalledLaunch } from './installer.js';
 import { terminateProcessTree } from '../exec.js';
 import { pluginCatalog, reviewedPluginLicense } from './catalog.js';
-import sharp from 'sharp';
+import { getSharp } from '../sharp-loader.js';
 import { pluginExposure } from './exposure.js';
 import { logInfo, logWarn } from '../logger.js';
 import { SURFACES, surfaceDefinition } from '../mcp/surfaces.js';
@@ -1075,6 +1075,7 @@ export class PluginManager {
       for (const block of result.content)
         if (block.type === 'image') {
           const data = Buffer.from(block.data, 'base64');
+          const sharp = await getSharp();
           const info = await sharp(data, { limitInputPixels: 36000000 }).metadata();
           if (!info.width || !info.height || info.width * info.height > 36000000)
             return errorResult('PLUGIN_IMAGE_TOO_LARGE: Image exceeds the decoded-pixel limit.');

@@ -15,6 +15,58 @@ import { t, tn, ui } from './i18n.js';
 
 const WORKER = /^worker-\d+$/;
 
+/** Single-pass index of turn edit counts, start boundaries and finish status for O(N) timeline paints. */
+export interface TurnEventIndex {
+  editCount(turnId: string): number;
+  finished(turnId: string, anchorSeq: number): boolean;
+  from(turnId: string): number;
+  hasFirstStart(turnId: string): boolean;
+  latestBoundarySeq(turnId: string): number | undefined;
+}
+
+export function indexTurnEvents(events: readonly SessionEvent[]): TurnEventIndex {
+  const editCounts = new Map<string, number>();
+  const firstStarts = new Map<string, number>();
+  const latestBoundary = new Map<string, { seq: number; kind: 'turn_start' | 'turn_end' }>();
+  let maxStart1: { seq: number; turnId: string | undefined } | null = null;
+  let maxStart2: { seq: number; turnId: string | undefined } | null = null;
+  for (const event of events) {
+    if (event.kind === 'tool_call' && event.turnId && !(event.agent && WORKER.test(event.agent)) &&
+      event.call.outcome === 'ok' && (event.call.changes?.length ?? 0) > 0) {
+      editCounts.set(event.turnId, (editCounts.get(event.turnId) ?? 0) + 1);
+    } else if (event.kind === 'turn_start' || event.kind === 'turn_end') {
+      if (event.turnId) {
+        const prev = latestBoundary.get(event.turnId);
+        if (!prev || event.seq > prev.seq) latestBoundary.set(event.turnId, { seq: event.seq, kind: event.kind });
+        if (event.kind === 'turn_start' && !event.detail && !firstStarts.has(event.turnId)) {
+          firstStarts.set(event.turnId, event.seq);
+        }
+      }
+      if (event.kind === 'turn_start') {
+        if (!maxStart1 || event.seq > maxStart1.seq) {
+          if (maxStart1 && maxStart1.turnId !== event.turnId) maxStart2 = maxStart1;
+          maxStart1 = { seq: event.seq, turnId: event.turnId };
+        } else if (event.turnId !== maxStart1.turnId && (!maxStart2 || event.seq > maxStart2.seq)) {
+          maxStart2 = { seq: event.seq, turnId: event.turnId };
+        }
+      }
+    }
+  }
+  return {
+    editCount: turnId => editCounts.get(turnId) ?? 0,
+    hasFirstStart: turnId => firstStarts.has(turnId),
+    from: turnId => firstStarts.get(turnId) ?? 0,
+    latestBoundarySeq: turnId => latestBoundary.get(turnId)?.seq,
+    finished: (turnId, anchorSeq) => {
+      const latest = latestBoundary.get(turnId);
+      if (latest?.kind === 'turn_end') return true;
+      const after = Math.max(anchorSeq, latest?.seq ?? anchorSeq);
+      const otherStart = maxStart1 && maxStart1.turnId !== turnId ? maxStart1 : maxStart2;
+      return otherStart !== null && otherStart.seq > after;
+    }
+  };
+}
+
 /** How many of the chat's own calls in this turn recorded a successful edit, as loaded; a worker's do not count. */
 export function turnEditCount(events: readonly SessionEvent[], turnId: string): number {
   return events.filter(event => event.kind === 'tool_call' && event.turnId === turnId && !(event.agent && WORKER.test(event.agent)) &&

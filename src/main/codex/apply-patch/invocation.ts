@@ -7,9 +7,9 @@
  * regex.
  */
 
+import { createRequire } from 'node:module';
 import nodePath from 'node:path';
-import Parser from 'tree-sitter';
-import Bash from 'tree-sitter-bash';
+import type Parser from 'tree-sitter';
 
 import { ApplyPatchError, PatchParseError } from './errors.js';
 import { parsePatch, type ApplyPatchArgs } from './parser.js';
@@ -111,16 +111,28 @@ const APPLY_PATCH_QUERY = String.raw`
     .)
 `;
 
-const bashLanguage = Bash as unknown as Parser.Language;
-const query = new Parser.Query(bashLanguage, APPLY_PATCH_QUERY);
-const bashParser = (() => {
-  const parser = new Parser();
+let cachedBashMatcher: { parser: Parser; query: Parser.Query } | null = null;
+
+/** Lazily loads native `tree-sitter` and `tree-sitter-bash` on first apply_patch script check. */
+function getBashMatcher(): { parser: Parser; query: Parser.Query } {
+  if (cachedBashMatcher) return cachedBashMatcher;
+  const requireNative = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);
+  const loadedParser = requireNative('tree-sitter') as typeof Parser & { default?: typeof Parser };
+  const ParserCtor = loadedParser.default ?? loadedParser;
+  const loadedBash = requireNative('tree-sitter-bash') as unknown as { default?: unknown };
+  const bashLanguage = (loadedBash.default ?? loadedBash) as unknown as Parser.Language;
+  const query = new ParserCtor.Query(bashLanguage, APPLY_PATCH_QUERY);
+  const parser = new ParserCtor();
   parser.setLanguage(bashLanguage);
-  return parser;
-})();
+  cachedBashMatcher = { parser, query };
+  return cachedBashMatcher;
+}
 
 function extractApplyPatchFromBash(script: string): { body: string; workdir: string | null } | null {
+  // Fast prefilter: APPLY_PATCH_QUERY only matches an unquoted literal `apply_patch` or `applypatch` command word.
+  if (!script.includes('apply_patch') && !script.includes('applypatch')) return null;
   try {
+    const { parser: bashParser, query } = getBashMatcher();
     const tree = bashParser.parse(script);
     try {
       for (const match of query.matches(tree.rootNode)) {

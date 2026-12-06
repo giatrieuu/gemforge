@@ -3,9 +3,13 @@ import { browserPage, boundedBrowserValue, browserFramePoint } from './browser-c
 /** One browser-lifetime tab custodian. No selected-tab fallback and no action replay. */
 export function createBrowserControl(chrome, transport, protectedTab = () => false) {
   const KEY = 'cosBrowserControl';
+  const IDLE_DETACH_MS = 15 * 60_000;
+  const TOUCH_SAVE_MS = 30_000;
+  const IDLE_ALARM = 'cos-browser-control-idle';
   const tabs = new Map();
   const STREAM_BYTES = 4 * 1024 * 1024, STREAM_PAGE_BYTES = 256 * 1024;
   let browserId, epoch = null, receipt = null, loading, readySettled = false, pumping, again = false, saving = Promise.resolve();
+  let idleTimer = null;
   let policy = { read: false, write: false };
   const id = () => crypto.randomUUID();
   const cut = (s, n = 1000) => String(s ?? '').slice(0,n);
@@ -36,14 +40,85 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
     } catch { return false; }
   };
   function save() {
-    const work = saving.catch(() => {}).then(() => chrome.storage.session.set({ [KEY]: {
-      browserId, epoch, receipt,
-      tabs: [...tabs.values()].map(s => ({ tabId: s.tabId, owner: s.owner, lease: s.lease }))
-    } }));
+    const work = saving.catch(() => {}).then(() => {
+      const entries = [...tabs.values()].map(s => ({
+        state: s,
+        lastUsedAt: s.lastUsedAt,
+        row: { tabId: s.tabId, owner: s.owner, lease: s.lease, lastUsedAt: s.lastUsedAt }
+      }));
+      return Promise.resolve(chrome.storage.session.set({ [KEY]: {
+        browserId, epoch, receipt,
+        tabs: entries.map(entry => entry.row)
+      } })).then(result => {
+        for (const entry of entries) entry.state.savedAt = entry.lastUsedAt;
+        return result;
+      });
+    });
     saving = work; return work;
   }
-  function newState(tabId, owner, lease = id()) {
-    return { tabId, owner, lease, pageId: id(), contexts: new Map(), frames: new Map(), sessions: new Set(),
+  function clearIdleTimer() {
+    if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
+  }
+  function clearIdleAlarm() {
+    if (typeof chrome.alarms?.clear === 'function') {
+      try { void Promise.resolve(chrome.alarms.clear(IDLE_ALARM)).catch(() => undefined); } catch { /* ignore */ }
+    }
+  }
+  function scheduleIdleSweep() {
+    clearIdleTimer();
+    if (tabs.size === 0) {
+      clearIdleAlarm();
+      return;
+    }
+    let earliest = Infinity;
+    for (const state of tabs.values()) {
+      if ((state.inFlight || 0) > 0) continue;
+      const due = (Number.isFinite(state.lastUsedAt) ? state.lastUsedAt : Date.now()) + IDLE_DETACH_MS;
+      if (due < earliest) earliest = due;
+    }
+    if (!Number.isFinite(earliest)) {
+      clearIdleAlarm();
+      return;
+    }
+    const delay = Math.max(0, earliest - Date.now());
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      void sweepIdle().catch(() => undefined);
+    }, delay);
+    if (typeof chrome.alarms?.create === 'function') {
+      try { chrome.alarms.create(IDLE_ALARM, { when: Date.now() + Math.max(1000, delay) }); } catch { /* ignore */ }
+    }
+  }
+  function touch(state) {
+    if (!state || tabs.get(state.tabId) !== state) return;
+    const now = Date.now();
+    state.lastUsedAt = now;
+    scheduleIdleSweep();
+    if (now - (state.savedAt ?? 0) >= TOUCH_SAVE_MS && !state.touchSaving) {
+      state.touchSaving = true;
+      void save().catch(() => undefined).finally(() => { state.touchSaving = false; });
+    }
+  }
+  async function sweepIdle(now = Date.now()) {
+    await ready();
+    const expired = [];
+    for (const state of tabs.values()) {
+      if ((state.inFlight || 0) > 0) continue;
+      if (Number.isFinite(state.lastUsedAt) && now - state.lastUsedAt >= IDLE_DETACH_MS) expired.push(state);
+    }
+    if (expired.length > 0) {
+      await Promise.all(expired.map(state => release(state).catch(() => undefined)));
+    }
+    scheduleIdleSweep();
+    return expired.map(state => state.tabId);
+  }
+  if (typeof chrome.alarms?.onAlarm?.addListener === 'function') {
+    chrome.alarms.onAlarm.addListener(alarm => {
+      if (alarm?.name === IDLE_ALARM) void sweepIdle().catch(() => undefined);
+    });
+  }
+  function newState(tabId, owner, lease = id(), lastUsedAt = Date.now()) {
+    return { tabId, owner, lease, lastUsedAt, savedAt: lastUsedAt, touchSaving: false, inFlight: 0, pageId: id(), contexts: new Map(), frames: new Map(), sessions: new Set(),
       console: [], network: new Map(), streams: new Map(), streamBytes: 0, seq: 0, consoleDropped: 0, networkDropped: 0, screenshot: null, dialog: null, initialized: false,
       networkProtected: false, topUrl: null, networkEpoch: 0, sessionUrls: new Map(),
       sessionEpochs: new Map(), sessionReady: new Set(), sessionTokens: new Map() };
@@ -79,7 +154,8 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
       epoch = data?.epoch || null; receipt = data?.receipt || null;
       for (const entry of (Array.isArray(data?.tabs) ? data.tabs : []).slice(0,32)) {
         if (Number.isSafeInteger(entry.tabId) && typeof entry.owner === 'string' && typeof entry.lease === 'string') {
-          const state = newState(entry.tabId, entry.owner, entry.lease);state.restored = true;tabs.set(entry.tabId,state);
+          const restoredAt = Number.isFinite(entry.lastUsedAt) && entry.lastUsedAt > 0 ? entry.lastUsedAt : Date.now();
+          const state = newState(entry.tabId, entry.owner, entry.lease, restoredAt);state.restored = true;tabs.set(entry.tabId,state);
         }
       }
       // A restored attachment may never receive another Page.frameNavigated event.
@@ -95,6 +171,7 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
       }));
       await save();
       readySettled = true;
+      if (tabs.size > 0) scheduleIdleSweep();
     })();
     return loading;
   }
@@ -119,6 +196,7 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
           if (tabs.get(state.tabId) === state) {
             clearNetwork(state);
             tabs.delete(state.tabId);
+            scheduleIdleSweep();
             void cleanup(removeIndicator(state));
             if (method === 'Runtime.evaluate') void chrome.debugger.sendCommand({tabId:state.tabId,...(sessionId ? {sessionId}: {})},'Runtime.terminateExecution').catch(() => {});
             void chrome.debugger.detach({tabId:state.tabId}).catch(() => {});
@@ -305,6 +383,7 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
     // Revoke first: no in-flight continuation can send more input while detach yields.
     clearNetwork(state);
     tabs.delete(state.tabId);
+    scheduleIdleSweep();
     await Promise.all([cleanup(removeIndicator(state)),cleanup(chrome.debugger.detach({tabId:state.tabId}))]);
     await save();
   }
@@ -320,6 +399,8 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
     if (previous && !owns(previous, command)) error('BROWSER_TAB_OWNED: another conversation owns this attachment. browser_snapshot can inspect this same tab without attach; opening a duplicate is unnecessary for DOM review.');
     const state = previous || newState(tabId,command.owner);
     if (!previous) tabs.set(tabId,state);
+    state.inFlight = (state.inFlight || 0) + 1;
+    touch(state);
     let acquired = false;
     try {
       await currentTab(state,command);
@@ -342,9 +423,13 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
         // A preflight/attach refusal owns no debugger to detach. In particular, the
         // active-tab renderer may already own it; cleanup must not cancel that work.
         if (acquired) await release(state);
-        else { if (tabs.get(tabId) === state) tabs.delete(tabId); await save(); }
+        else { if (tabs.get(tabId) === state) tabs.delete(tabId); scheduleIdleSweep(); await save(); }
       }
       throw cause;
+    } finally {
+      state.inFlight = Math.max(0, (state.inFlight || 0) - 1);
+      if (tabs.get(tabId) === state) touch(state);
+      else scheduleIdleSweep();
     }
   }
   async function waitForCreatedDocument(tabId,url,command) {
@@ -378,11 +463,37 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
     // Releasing only revokes this caller's existing lease. Do not inspect or
     // reinitialize a page that became protected, navigated, or closed meanwhile.
     if (command.tool === 'browser_tabs' && command.args.action === 'release') { alive(state,command); return state; }
-    await currentTab(state,command);
-    if (!state.initialized) {
-      try { await initialize(state); } catch { await release(state); error('BROWSER_DETACHED: Chrome ended this debugger attachment. Attach again deliberately.'); }
+    if ((state.inFlight || 0) === 0 && Number.isFinite(state.lastUsedAt) && Date.now() - state.lastUsedAt >= IDLE_DETACH_MS) {
+      await release(state);
+      error('BROWSER_DETACHED: tab ownership was released after inactivity. Attach again deliberately.');
     }
-    return state;
+    state.inFlight = (state.inFlight || 0) + 1;
+    touch(state);
+    try {
+      await currentTab(state,command);
+      if (!state.initialized) {
+        try { await initialize(state); } catch { await release(state); error('BROWSER_DETACHED: Chrome ended this debugger attachment. Attach again deliberately.'); }
+      }
+      return state;
+    } catch (cause) {
+      state.inFlight = Math.max(0, (state.inFlight || 0) - 1);
+      if (tabs.get(state.tabId) === state) touch(state);
+      else scheduleIdleSweep();
+      throw cause;
+    }
+  }
+  async function withOwned(command, fn) {
+    const state = await owned(command);
+    const isRelease = command.tool === 'browser_tabs' && command.args.action === 'release';
+    try {
+      return await fn(state);
+    } finally {
+      if (!isRelease) {
+        state.inFlight = Math.max(0, (state.inFlight || 0) - 1);
+        if (tabs.get(state.tabId) === state) touch(state);
+        else scheduleIdleSweep();
+      }
+    }
   }
   async function point(state,args,command) {
     await authorize(command);
@@ -762,51 +873,53 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
             message:'The tab was created and its requested navigation started; attachment did not complete. Do not repeat new. Inspect this tab if it still exists; attach the same tab only when interaction is needed and available.'}};
         }
       }
-      const state = await owned(command);
-      if (args.action === 'release') { await release(state); return {value:{tabId:handle(state.tabId),released:true}}; }
-      if (args.action === 'close') { await authorize(command); await currentTab(state,command); await chrome.tabs.remove(state.tabId); await release(state); return {value:{tabId:handle(state.tabId),closed:true}}; }
-      error('BROWSER_TABS_ACTION_UNKNOWN');
+      return withOwned(command, async state => {
+        if (args.action === 'release') { await release(state); return {value:{tabId:handle(state.tabId),released:true}}; }
+        if (args.action === 'close') { await authorize(command); await currentTab(state,command); await chrome.tabs.remove(state.tabId); await release(state); return {value:{tabId:handle(state.tabId),closed:true}}; }
+        error('BROWSER_TABS_ACTION_UNKNOWN');
+      });
     }
     const existing = tabs.get(args.tabId);
     if (tool === 'browser_snapshot' && (args.mode === 'inspect' || !owns(existing, command))) return inspect(command);
-    const state = await owned(command);
-    if (tool === 'browser_snapshot') {
-      if (state.dialog) return {value:{tabId:handle(state.tabId),pageId:state.pageId,dialog:state.dialog,text:'A JavaScript dialog is open. Use browser_action dialog before inspecting the DOM.'}};
-      const frames = await frameList(state),frameId = args.frameId || frames[0]?.frameId;
-      const {refs,...value} = await page(state,'snapshot',{...args,frameId});
-      // Each snapshot replaces refs only in its own frame; other inspected frames remain valid.
-      state.refFrames ||= new Map();
-      for (const [ref,frame] of state.refFrames) if (frame === frameId || !ref.startsWith(`${state.pageId}:`)) state.refFrames.delete(ref);
-      for (const ref of refs) state.refFrames.set(ref,frameId);
-      return {value:{...value,tabId:handle(state.tabId),pageId:state.pageId,frameId,frames,dialog:state.dialog}};
-    }
-    if (tool === 'browser_screenshot') return screenshot(state,args,command);
-    if (tool === 'browser_action') return {value:await action(state,args,command)};
-    if (tool === 'browser_navigate') {
-      if (args.action === 'url') {
-        const url = pageURL(args.url);
-        const result = await input(state,'Page.navigate',{url},command);
-        if (result.errorText) error(`BROWSER_NAVIGATION_FAILED: ${cut(result.errorText)}`);
-      } else if (args.action === 'reload') await input(state,'Page.reload',{},command);
-      else {
-        const history = await send(state,'Page.getNavigationHistory');
-        const next = history.entries[history.currentIndex + (args.action === 'back' ? -1 : 1)];
-        if (!next) error('BROWSER_HISTORY_EMPTY');
-        pageURL(next.url);
-        await input(state,'Page.navigateToHistoryEntry',{entryId:next.id},command);
+    return withOwned(command, async state => {
+      if (tool === 'browser_snapshot') {
+        if (state.dialog) return {value:{tabId:handle(state.tabId),pageId:state.pageId,dialog:state.dialog,text:'A JavaScript dialog is open. Use browser_action dialog before inspecting the DOM.'}};
+        const frames = await frameList(state),frameId = args.frameId || frames[0]?.frameId;
+        const {refs,...value} = await page(state,'snapshot',{...args,frameId});
+        // Each snapshot replaces refs only in its own frame; other inspected frames remain valid.
+        state.refFrames ||= new Map();
+        for (const [ref,frame] of state.refFrames) if (frame === frameId || !ref.startsWith(`${state.pageId}:`)) state.refFrames.delete(ref);
+        for (const ref of refs) state.refFrames.set(ref,frameId);
+        return {value:{...value,tabId:handle(state.tabId),pageId:state.pageId,frameId,frames,dialog:state.dialog}};
       }
-      invalidate(state);
-      return {value:{tabId:handle(state.tabId),accepted:true,message:'Navigation requested. Snapshot again when the destination loads.'}};
-    }
-    if (tool === 'browser_evaluate') {
-      const ctx = await context(state,args.frameId,true);
-      await authorize(command); await currentTab(state,command);
-      const value = await evaluate(state,`(async()=>{const value=await (${args.expression});return (${boundedBrowserValue.toString()})(value);})()`,ctx,command);
-      state.screenshot = null;
-      return {value:{tabId:handle(state.tabId),pageId:state.pageId,...value}};
-    }
-    if (tool === 'browser_console' || tool === 'browser_network') return {value:await diagnostics(state,tool,args,command)};
-    error('BROWSER_TOOL_UNKNOWN');
+      if (tool === 'browser_screenshot') return screenshot(state,args,command);
+      if (tool === 'browser_action') return {value:await action(state,args,command)};
+      if (tool === 'browser_navigate') {
+        if (args.action === 'url') {
+          const url = pageURL(args.url);
+          const result = await input(state,'Page.navigate',{url},command);
+          if (result.errorText) error(`BROWSER_NAVIGATION_FAILED: ${cut(result.errorText)}`);
+        } else if (args.action === 'reload') await input(state,'Page.reload',{},command);
+        else {
+          const history = await send(state,'Page.getNavigationHistory');
+          const next = history.entries[history.currentIndex + (args.action === 'back' ? -1 : 1)];
+          if (!next) error('BROWSER_HISTORY_EMPTY');
+          pageURL(next.url);
+          await input(state,'Page.navigateToHistoryEntry',{entryId:next.id},command);
+        }
+        invalidate(state);
+        return {value:{tabId:handle(state.tabId),accepted:true,message:'Navigation requested. Snapshot again when the destination loads.'}};
+      }
+      if (tool === 'browser_evaluate') {
+        const ctx = await context(state,args.frameId,true);
+        await authorize(command); await currentTab(state,command);
+        const value = await evaluate(state,`(async()=>{const value=await (${args.expression});return (${boundedBrowserValue.toString()})(value);})()`,ctx,command);
+        state.screenshot = null;
+        return {value:{tabId:handle(state.tabId),pageId:state.pageId,...value}};
+      }
+      if (tool === 'browser_console' || tool === 'browser_network') return {value:await diagnostics(state,tool,args,command)};
+      error('BROWSER_TOOL_UNKNOWN');
+    });
   }
   const headers = value => {
     const result = {}; let size = 0;
@@ -951,11 +1064,12 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
   async function detached(source) {
     await ready(); const state = tabs.get(source.tabId); if (!state) return;
     clearNetwork(state);
-    tabs.delete(source.tabId); await save();
+    tabs.delete(source.tabId); scheduleIdleSweep(); await save();
     await cleanup(removeIndicator(state));
   }
   async function pumpOnce() {
     await ready();
+    await sweepIdle();
     const enabled = await chrome.permissions.contains({permissions:['debugger','tabs']});
     if (receipt) {
       const ack = await transport('/browser-control',{method:'POST',body:JSON.stringify({action:'result',browserId,...receipt})});
@@ -986,5 +1100,5 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
     pumping = (async () => { do {again = false;await pumpOnce();} while (again); })().finally(() => {pumping = null;});
     return pumping;
   }
-  return {pump,event,detached,revoke,execute,ready};
+  return {pump,event,detached,revoke,execute,ready,sweepIdle,IDLE_DETACH_MS};
 }

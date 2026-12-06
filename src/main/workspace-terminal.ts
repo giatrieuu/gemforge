@@ -1,10 +1,27 @@
-import { spawn, type IPty } from 'node-pty';
+import type { IPty } from 'node-pty';
 import { defaultUserShell } from './codex/shell.js';
 import { normalizeEnvironment, deleteEnvValue } from './env.js';
 import { getProject, projectWorkspace } from './projects.js';
 import { remoteIdentity, remoteLoginShell, sshArgs, sshProgram } from './remote/ssh.js';
 import { getConfig, effectiveCapabilities } from './config.js';
 import type { WorkspaceTerminalEvent, WorkspaceTerminalInfo } from '../shared/workspace-terminal.js';
+
+type PtySpawn = (typeof import('node-pty'))['spawn'];
+let ptySpawnPromise: Promise<PtySpawn> | null = null;
+function getPtySpawn(): Promise<PtySpawn> {
+  ptySpawnPromise ??= import('node-pty')
+    .then(mod => {
+      if (typeof mod.spawn === 'function') return mod.spawn;
+      const def = (mod as { default?: { spawn?: PtySpawn } }).default;
+      if (typeof def?.spawn === 'function') return def.spawn;
+      throw new Error('node-pty spawn is unavailable');
+    })
+    .catch(err => {
+      ptySpawnPromise = null;
+      throw err;
+    });
+  return ptySpawnPromise;
+}
 
 type Entry = { projectId: string | null; cwd: string; remote?: string; pty: IPty; unacked: number; paused: boolean; exited: Promise<void> };
 
@@ -46,6 +63,8 @@ export class WorkspaceTerminals {
       if (this.pending.get(id) !== ticket) throw new Error('Terminal opening was cancelled');
       const shell = remote ? { shellType: 'sh' as const, shellPath: sshProgram() } : defaultUserShell();
       const env = normalizeEnvironment(); deleteEnvValue(env, 'ELECTRON_RUN_AS_NODE');
+      const spawn = await getPtySpawn();
+      if (this.pending.get(id) !== ticket) throw new Error('Terminal opening was cancelled');
       const pty = remote
         ? spawn(shell.shellPath, sshArgs(remote, ['-tt'], [remoteLoginShell(cwd)]), { name: 'xterm-256color', cols, rows, cwd: this.homeCwd, env, useConpty: true })
         : spawn(shell.shellPath, shell.shellType === 'powershell' ? ['-NoLogo'] : [], {

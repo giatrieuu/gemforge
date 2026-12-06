@@ -26,6 +26,7 @@ const INDEX_READ_BYTES = 64 * 1024;
 const MAX_CACHED_INDEX_CHARS = 1_000_000;
 /** Lowercased indexes kept in memory between queries. */
 const CACHE_CHARS = 24_000_000;
+const CACHE_IDLE_CLEAR_MS = 10 * 60_000;
 const SNIPPET_CHARS = 140;
 export const MAX_SEARCH_RESULTS = 50;
 // Version 1 indexes may have silently omitted everything after the first million characters.
@@ -38,23 +39,50 @@ const stampOf = (summary: SessionSummary): string => `${INDEX_VERSION}:${summary
 
 const cache = new Map<string, { stamp: string; text: string; lower: string }>();
 let cachedChars = 0;
+let cacheIdleTimer: NodeJS.Timeout | null = null;
 const current = new Map<string, string>();
 /** One cooldown and warning per failed chat revision; success or deletion retires it. */
 const failures = new Map<string, { stamp: string; retryAt: number }>();
 let indexing: Promise<void> | null = null;
 let indexingWanted = false;
 
+function entryChars(entry: { text: string; lower: string }): number {
+  return entry.text.length + entry.lower.length;
+}
+
+function clearSearchCache(): void {
+  cache.clear();
+  cachedChars = 0;
+  if (cacheIdleTimer) {
+    clearTimeout(cacheIdleTimer);
+    cacheIdleTimer = null;
+  }
+}
+
+function touchCacheIdleTimer(): void {
+  if (cacheIdleTimer) clearTimeout(cacheIdleTimer);
+  if (cache.size === 0) { cacheIdleTimer = null; return; }
+  cacheIdleTimer = setTimeout(clearSearchCache, CACHE_IDLE_CLEAR_MS);
+  cacheIdleTimer.unref?.();
+}
+
 function remember(id: string, stamp: string, text: string): { stamp: string; text: string; lower: string } {
   const previous = cache.get(id);
-  if (previous) { cachedChars -= previous.text.length; cache.delete(id); }
+  if (previous) { cachedChars -= entryChars(previous); cache.delete(id); }
   const entry = { stamp, text, lower: foldCase(text) };
   cache.set(id, entry);
-  cachedChars += text.length;
+  cachedChars += entryChars(entry);
   for (const [key, value] of cache) {
     if (cachedChars <= CACHE_CHARS) break;
-    cache.delete(key); cachedChars -= value.text.length;
+    cache.delete(key); cachedChars -= entryChars(value);
   }
+  touchCacheIdleTimer();
   return entry;
+}
+
+/** Exposes current search index cache size (diagnostics/tests). */
+export function sessionSearchCacheStats(): { entries: number; chars: number } {
+  return { entries: cache.size, chars: cachedChars };
 }
 
 function searchable(summary: SessionSummary): boolean {
@@ -140,7 +168,7 @@ function startIndexing(): void {
       indexingWanted = false;
       const summaries = (await indexedSessions()).filter(searchable).sort((a, b) => b.updatedAt - a.updatedAt);
       const live = new Set(summaries.map(summary => summary.id));
-      for (const id of [...current.keys()]) if (!live.has(id)) { current.delete(id); const old = cache.get(id); if (old) { cachedChars -= old.text.length; cache.delete(id); } }
+      for (const id of [...current.keys()]) if (!live.has(id)) { current.delete(id); const old = cache.get(id); if (old) { cachedChars -= entryChars(old); cache.delete(id); } }
       for (const id of failures.keys()) if (!live.has(id)) failures.delete(id);
       for (const summary of summaries) {
         const stamp = stampOf(summary), failure = failures.get(summary.id);
@@ -217,6 +245,9 @@ function indexMatcher(title: string, terms: string[]) {
 async function matchIndex(id: string, stamp: string, title: string, terms: string[]): Promise<{ snippet: SessionSearchResult['snippet'] } | null> {
   const cached = cache.get(id);
   if (cached?.stamp === stamp) {
+    cache.delete(id);
+    cache.set(id, cached);
+    touchCacheIdleTimer();
     if (!terms.every(term => title.includes(term) || cached.lower.includes(term))) return null;
     return { snippet: snippetFor(cached.text, cached.lower, terms.filter(term => cached.lower.includes(term))) };
   }
@@ -292,7 +323,7 @@ export async function searchIndexingSettled(): Promise<void> {
 }
 
 export function resetSessionSearchForTests(): void {
-  cache.clear(); cachedChars = 0; current.clear(); failures.clear(); indexingWanted = false;
+  clearSearchCache(); current.clear(); failures.clear(); indexingWanted = false;
 }
 
 /** Most matches one find returns; a chat with more is searched with a longer phrase. */

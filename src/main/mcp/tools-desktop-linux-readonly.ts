@@ -1,6 +1,6 @@
 /** The first native Linux Desktop surface is deliberately screenshots ONLY. */
 import { z } from 'zod';
-import sharp from 'sharp';
+import { getSharp } from '../sharp-loader.js';
 import { getConfig, effectiveCapabilities } from '../config.js';
 import { runLinuxScreenshot, checkLinuxScreenshotVersion } from '../computer/linux-screenshot-backend.js';
 import { LinuxScreenshotError, parseLinuxScreenshot } from '../computer/linux-screenshot.js';
@@ -48,6 +48,7 @@ export function registerLinuxScreenshotTool(reg: SurfaceRegistrar): void {
       const original = await parseLinuxScreenshot(result);
       let png = original.png;
       let resized = false;
+      const sharp = await getSharp();
       if (png.length > MAX_VIEW_IMAGE_BYTES) {
         resized = true;
         for (const width of [2560, 1920, 1280]) {

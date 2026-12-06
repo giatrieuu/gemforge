@@ -76,11 +76,23 @@ export async function isPreferredBrowserRunning(
       return result.stdout.split('\n').some(name => family.test(path.posix.basename(name.trim())));
     }
     // Probe only the selected family; another browser cannot prove its presence or absence.
-    // Enumerate names only, never user command lines or profile data. Both names are constants.
+    // Enumerate names only, never user command lines or profile data. All names are constants.
     const processName = browser === 'edge' ? 'msedge' : browser === 'brave' ? 'brave' : browser === 'firefox' ? 'firefox' : 'chrome';
-    const result = await powershell(`$ErrorActionPreference='Stop'; if (@(Get-Process | Where-Object ProcessName -eq '${processName}').Count) { 'running' } else { 'absent' }`, os.tmpdir(), 5000);
-    if (result.timedOut || result.truncated || result.exitCode !== 0) return null;
-    return result.stdout.trim() === 'absent' ? false : result.stdout.trim() === 'running' ? true : null;
+    // Preserve explicit PowerShell test-seam overrides; production Windows calls use fast `tasklist`
+    // (~30-60 ms) instead of spawning `powershell.exe` (~300-600 ms).
+    if (powershell !== runPowerShell) {
+      const result = await powershell(`$ErrorActionPreference='Stop'; if (@(Get-Process | Where-Object ProcessName -eq '${processName}').Count) { 'running' } else { 'absent' }`, os.tmpdir(), 5000);
+      if (result.timedOut || result.truncated || result.exitCode !== 0) return null;
+      return result.stdout.trim() === 'absent' ? false : result.stdout.trim() === 'running' ? true : null;
+    }
+    const exeName = `${processName}.exe`;
+    const result = await command('tasklist', ['/FI', `IMAGENAME eq ${exeName}`, '/FO', 'CSV', '/NH'], os.tmpdir(), 5000);
+    if (result.timedOut || result.truncated || result.exitCode !== 0 || !result.stdout.trim()) return null;
+    const expectedPrefix = `"${exeName}",`;
+    return result.stdout.split(/\r?\n/).some(line => {
+      const trimmed = line.trim();
+      return /^"[^"]+","\d+",/.test(trimmed) && trimmed.toLowerCase().startsWith(expectedPrefix);
+    });
   } catch { return null; }
 }
 

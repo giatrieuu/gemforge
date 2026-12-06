@@ -6,6 +6,7 @@ import { currentLanguage, onLanguageChange } from './i18n.js';
  * (`scripts/capture-layout-previews.cjs`). A language without its own set shows the English one.
  */
 const files = import.meta.glob('./layout-previews/*.webp', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
+let initialized = false;
 
 export function layoutPreviewSrc(picture: string, language: string = currentLanguage()): string | null {
   return files[`./layout-previews/${picture}-${language}.webp`] ?? files[`./layout-previews/${picture}-en.webp`] ?? null;
@@ -13,6 +14,8 @@ export function layoutPreviewSrc(picture: string, language: string = currentLang
 
 function paint(): void {
   for (const image of document.querySelectorAll<HTMLImageElement>('img[data-layout-preview]')) {
+    image.loading = 'lazy';
+    image.decoding = 'async';
     const src = layoutPreviewSrc(image.dataset.layoutPreview!);
     if (src && image.getAttribute('src') !== src) image.src = src;
   }
@@ -20,5 +23,7 @@ function paint(): void {
 
 export function initLayoutPreviews(): void {
   paint();
+  if (initialized) return;
+  initialized = true;
   onLanguageChange(paint);
 }

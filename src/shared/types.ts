@@ -232,6 +232,12 @@ export interface UiPrefs {
   geminiCodeMode?: boolean;
   /** Automatically switch to a paired backup Gemini account and resume from local history on quota limit. */
   geminiQuotaAutopilot?: boolean;
+  /** Opt-in Antigravity CLI (`agy`) read-only plan & sandbox adapter (`G5 §11.2–11.6`). */
+  agyEnabled?: boolean;
+  /** Optional explicit AGY model id/label override; empty uses the signed-in account default. */
+  agyModel?: string;
+  /** Required AGY reasoning effort floor (`high` or `xhigh`); never silently downgraded. */
+  agyEffort?: import('./agy.js').AgyEffort;
   /** Unattended safe mode: confine files and terminal commands to the chat's project and pause desktop control. */
   projectLock?: boolean;
   /** Maintenance may reuse existing tabs but cannot open helpers or missing chats. */

@@ -5,6 +5,7 @@ import type { ApprovalCardView } from '../shared/approval-wait.js';
 import type { DictationEvent } from '../shared/dictation.js';
 import type { ChatModelCatalog } from '../shared/chat-models.js';
 import type { GeminiModelCatalog } from '../shared/gemini-models.js';
+import type { AgyRunRequest, AgyRunResult, AgyStatusView, AgyStopResult } from '../shared/agy.js';
 import type { GeminiAccountTier } from '../shared/gemini-account-routing.js';
 import type { GoalModel } from '../shared/goal-reasoning.js';
 import type { TaskProgress } from '../shared/task-progress.js';
@@ -140,6 +141,13 @@ const api = {
   /** Turn Ghost Browser Mode on/off; off restores every hidden window (`activate` focuses the first). */
   setGhostBrowserMode: (enabled: boolean, activate?: boolean) =>
     call<GhostBrowserStatus>('browser:ghostMode', { enabled, ...(activate === undefined ? {} : { activate }) }),
+  /** Local Antigravity CLI (`agy`) adapter (read-only plan + sandbox mode, `G5 §11.2–11.6`). */
+  agyStatus: (options?: { refresh?: boolean }) =>
+    call<AgyStatusView>('agy:status', options ?? {}),
+  agyRun: (request: AgyRunRequest) =>
+    call<AgyRunResult>('agy:run', request),
+  agyStop: (runId: string) =>
+    call<AgyStopResult>('agy:stop', { runId }),
   /** Start microphone access only on explicit user action; audio stays in Windows recognizer. */
   startDictation: () => call<{ status: 'starting' }>('dictation:start'),
   stopDictation: () => call<void>('dictation:stop'),

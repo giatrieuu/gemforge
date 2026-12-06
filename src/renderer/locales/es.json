@@ -4295,5 +4295,12 @@
   "{0} · Empty": "{0} · Vacío",
   "{0} · Loading…": "{0} · Cargando…",
   "{0} · {1} / {2} bytes": "{0} · {1} / {2} bytes",
-  "{0} · {1} / {2} bytes · Updated {3}": "{0} · {1} / {2} bytes · Actualizado {3}"
+  "{0} · {1} / {2} bytes · Updated {3}": "{0} · {1} / {2} bytes · Actualizado {3}",
+  "Antigravity CLI (AGY)": "Antigravity CLI (AGY)",
+  "Enable the local Antigravity CLI adapter in read-only plan and sandbox mode with High reasoning.": "Activa el adaptador local de Antigravity CLI en modo de plan de solo lectura y sandbox con razonamiento alto.",
+  "AGY model": "Modelo AGY",
+  "Optional model override and reasoning effort for local Antigravity CLI runs.": "Anulación opcional de modelo y nivel de razonamiento para ejecuciones locales de Antigravity CLI.",
+  "AGY reasoning effort": "Nivel de razonamiento de AGY",
+  "Default AGY model": "Modelo AGY predeterminado",
+  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "Consulta Antigravity CLI en modo de plan de solo lectura y sandbox con razonamiento alto para una segunda opinión sobre arquitectura o código."
 }

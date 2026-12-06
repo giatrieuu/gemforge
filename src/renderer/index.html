@@ -394,6 +394,18 @@
                   <span class="setting-text"><b>Available Gemini models</b><em id="geminiModelStatus">Read model choices from your paired Gemini account.</em><em id="geminiContextStatus">Provider context and quota unknown.</em></span>
                   <button class="btn" id="refreshGeminiModels" type="button">Refresh</button>
                 </div>
+                <label class="setting">
+                  <span class="setting-text"><b>Antigravity CLI (AGY)</b><em>Enable the local Antigravity CLI adapter in read-only plan and sandbox mode with High reasoning.</em><em id="agyStatusText" translate="no">AGY: unchecked</em></span>
+                  <input id="agyEnabled" type="checkbox" />
+                </label>
+                <div class="setting">
+                  <span class="setting-text"><b>AGY model</b><em>Optional model override and reasoning effort for local Antigravity CLI runs.</em></span>
+                  <div class="setup-profile-controls">
+                    <select id="agyEffort" class="language-select" aria-label="AGY reasoning effort"><option value="high">High</option><option value="xhigh">Extra high</option></select>
+                    <input id="agyModel" type="text" maxlength="80" placeholder="Default AGY model" aria-label="AGY model" />
+                    <button class="btn" id="refreshAgyStatus" type="button">Check</button>
+                  </div>
+                </div>
               </div>
             </section>
           </div>

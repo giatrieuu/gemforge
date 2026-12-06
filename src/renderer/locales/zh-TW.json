@@ -4127,5 +4127,12 @@
   "{0} · Empty": "{0} · 空白",
   "{0} · Loading…": "{0} · 載入中…",
   "{0} · {1} / {2} bytes": "{0} · {1} / {2} 位元組",
-  "{0} · {1} / {2} bytes · Updated {3}": "{0} · {1} / {2} 位元組 · 更新於 {3}"
+  "{0} · {1} / {2} bytes · Updated {3}": "{0} · {1} / {2} 位元組 · 更新於 {3}",
+  "Antigravity CLI (AGY)": "Antigravity CLI (AGY)",
+  "Enable the local Antigravity CLI adapter in read-only plan and sandbox mode with High reasoning.": "以唯讀計畫和沙盒模式（高推理）啟用本機 Antigravity CLI 介面卡。",
+  "AGY model": "AGY 模型",
+  "Optional model override and reasoning effort for local Antigravity CLI runs.": "本機 Antigravity CLI 執行的選用模型覆寫與推理強度。",
+  "AGY reasoning effort": "AGY 推理强度",
+  "Default AGY model": "預設 AGY 模型",
+  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "以唯讀計畫和沙盒模式（高推理）諮詢 Antigravity CLI，取得架構或程式碼的獨立複核意見。"
 }

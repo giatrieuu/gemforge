@@ -27,6 +27,8 @@ import { refreshAppProxy } from './app-proxy.js';
 import { committedResumeAncestorsFromSummary, DEFAULT_RECORDING_STORAGE_GIB, GEMINI_CHAT_MODES, REASONING_EFFORTS, RECORDING_STORAGE_LIMITS_GIB, type RecordingStorageLimitGiB, type SessionChange } from '../shared/session.js';
 import { safeExternalLink } from '../shared/external-link.js';
 import { CHAT_PROVIDERS, conversationUrl, newChatUrl, normalizeChatProvider } from '../shared/chat-provider.js';
+import { AGY_EFFORTS } from '../shared/agy.js';
+import { probeAgyStatus, runAgyTurn, stopAgyTurn } from './agy.js';
 import { wakeBrowserWork } from './browser-wake.js';
 import { refreshKeepAwake } from './keep-awake.js';
 import { getChatModels, startChatModelDiscovery, configureChatModelDiscovery } from './chat-models.js';
@@ -344,6 +346,9 @@ const settingsPatch = z.object({
     geminiContextMode: z.boolean().optional(),
     geminiCodeMode: z.boolean().optional(),
     geminiQuotaAutopilot: z.boolean().optional(),
+    agyEnabled: z.boolean().optional(),
+    agyModel: z.string().trim().max(80).optional(),
+    agyEffort: z.enum(AGY_EFFORTS).optional(),
     ghostBrowserMode: z.boolean().optional(),
     projectLock: z.boolean().optional(),
     theme: z.enum(['light', 'dark', 'system'])
@@ -534,6 +539,12 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
         : pick(current.ui.geminiCodeMode === true, base.ui.geminiCodeMode === true, wanted.ui.geminiCodeMode),
       geminiQuotaAutopilot: wanted.ui.geminiQuotaAutopilot === undefined ? current.ui.geminiQuotaAutopilot
         : pick(current.ui.geminiQuotaAutopilot === true, base.ui.geminiQuotaAutopilot === true, wanted.ui.geminiQuotaAutopilot),
+      agyEnabled: wanted.ui.agyEnabled === undefined ? current.ui.agyEnabled
+        : pick(current.ui.agyEnabled === true, base.ui.agyEnabled === true, wanted.ui.agyEnabled),
+      agyModel: wanted.ui.agyModel === undefined ? (base.ui.agyModel ? undefined : current.ui.agyModel)
+        : pick(current.ui.agyModel, base.ui.agyModel, wanted.ui.agyModel.trim() || undefined),
+      agyEffort: wanted.ui.agyEffort === undefined ? current.ui.agyEffort
+        : pick(current.ui.agyEffort ?? 'high', base.ui.agyEffort ?? 'high', wanted.ui.agyEffort),
       projectLock: (base.ui.projectLock === true) === (wanted.ui.projectLock === true)
         ? current.ui.projectLock : (wanted.ui.projectLock === true),
       // Owned by `browser:ghostMode`, which also restores hidden windows; a settings save carries it through.
@@ -2252,6 +2263,28 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('browser:ghostMode', async payload => {
     const { enabled, activate } = z.object({ enabled: z.boolean(), activate: z.boolean().optional() }).strict().parse(payload);
     return setGhostBrowserMode(enabled, { activateOnRestore: activate === true });
+  });
+
+  // Local Antigravity CLI (`agy`) read-only plan & sandbox adapter (`G5 §11.2–11.6`).
+  handle('agy:status', async payload => {
+    const { refresh } = z.object({ refresh: z.boolean().optional() }).strict().parse(payload ?? {});
+    return probeAgyStatus({ refresh: refresh === true });
+  });
+  handle('agy:run', async payload => {
+    const req = z.object({
+      id: z.string().uuid().optional(),
+      prompt: z.string().min(1).max(64_000),
+      projectId: z.string().uuid().nullable().optional(),
+      conversationId: z.string().regex(/^[0-9a-zA-Z_-]{8,128}$/).nullable().optional(),
+      model: z.string().trim().max(80).nullable().optional(),
+      effort: z.enum(AGY_EFFORTS).optional(),
+      timeoutMs: z.number().int().min(5_000).max(600_000).optional()
+    }).strict().parse(payload);
+    return runAgyTurn(req);
+  });
+  handle('agy:stop', async payload => {
+    const { runId } = z.object({ runId: z.string().min(1).max(128) }).strict().parse(payload);
+    return stopAgyTurn(runId);
   });
 
   // Setup's first step: the CoS browser on screen, on ChatGPT's login when signed out.

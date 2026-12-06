@@ -21,7 +21,8 @@ export const CONTROL_API_ROUTES = [
   '/v1/workers/{ownerId}',
   '/v1/workers/{ownerId}/reports',
   '/v1/log',
-  '/v1/models'
+  '/v1/models',
+  '/v1/agy/status'
 ] as const;
 
 /**
@@ -37,7 +38,9 @@ export const CONTROL_API_ACTION_ROUTES = [
   'POST /v1/workers/{ownerId}/ack',
   'POST /v1/sessions/{id}/stop',
   'POST /v1/sessions/{id}/compact',
-  'POST /v1/app/quit'
+  'POST /v1/app/quit',
+  'POST /v1/agy/runs',
+  'POST /v1/agy/runs/{id}/stop'
 ] as const;
 
 /** Written to `userData/control-api/endpoint.json` while the listener is up. */
@@ -417,3 +420,14 @@ export interface ControlApiQuitResult {
   ok: true;
   quitting: true;
 }
+
+export type ControlApiAgyStatus = import('./agy.js').AgyStatusView;
+
+export interface ControlApiAgyRunResult {
+  runId: string;
+  replayed: boolean;
+  state: 'running' | 'completed' | 'stopped' | 'failed';
+  result: import('./agy.js').AgyRunResult | null;
+}
+
+export type ControlApiAgyStopResult = import('./agy.js').AgyStopResult;

@@ -4132,5 +4132,12 @@
   "{0} · Empty": "{0} · Trống",
   "{0} · Loading…": "{0} · Đang tải…",
   "{0} · {1} / {2} bytes": "{0} · {1} / {2} byte",
-  "{0} · {1} / {2} bytes · Updated {3}": "{0} · {1} / {2} byte · Cập nhật {3}"
+  "{0} · {1} / {2} bytes · Updated {3}": "{0} · {1} / {2} byte · Cập nhật {3}",
+  "Antigravity CLI (AGY)": "Antigravity CLI (AGY)",
+  "Enable the local Antigravity CLI adapter in read-only plan and sandbox mode with High reasoning.": "Bật bộ chuyển đổi Antigravity CLI cục bộ ở chế độ lập kế hoạch chỉ đọc và sandbox với mức suy luận Cao.",
+  "AGY model": "Mô hình AGY",
+  "Optional model override and reasoning effort for local Antigravity CLI runs.": "Tùy chọn ghi đè mô hình và mức suy luận cho các lượt chạy Antigravity CLI cục bộ.",
+  "AGY reasoning effort": "Mức suy luận AGY",
+  "Default AGY model": "Mô hình AGY mặc định",
+  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "Tham vấn Antigravity CLI ở chế độ lập kế hoạch chỉ đọc và sandbox với mức suy luận Cao để phản biện kiến trúc hoặc mã nguồn."
 }

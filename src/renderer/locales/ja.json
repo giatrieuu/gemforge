@@ -4127,5 +4127,12 @@
   "{0} · Empty": "{0} · 空",
   "{0} · Loading…": "{0} · 読み込み中…",
   "{0} · {1} / {2} bytes": "{0} · {1} / {2} バイト",
-  "{0} · {1} / {2} bytes · Updated {3}": "{0} · {1} / {2} バイト · {3}に更新"
+  "{0} · {1} / {2} bytes · Updated {3}": "{0} · {1} / {2} バイト · {3}に更新",
+  "Antigravity CLI (AGY)": "Antigravity CLI (AGY)",
+  "Enable the local Antigravity CLI adapter in read-only plan and sandbox mode with High reasoning.": "ローカルの Antigravity CLI アダプターを、読み取り専用のプランおよびサンドボックスモード（高推論）で有効にします。",
+  "AGY model": "AGY モデル",
+  "Optional model override and reasoning effort for local Antigravity CLI runs.": "ローカルの Antigravity CLI 実行用のオプションのモデル指定と推論レベル。",
+  "AGY reasoning effort": "AGY 推論レベル",
+  "Default AGY model": "デフォルトの AGY モデル",
+  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "アーキテクチャやコードのセカンドオピニオンを得るため、読み取り専用のプランおよびサンドボックスモード（高推論）で Antigravity CLI を参照します。"
 }

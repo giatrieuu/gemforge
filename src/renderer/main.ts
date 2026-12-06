@@ -1131,6 +1131,9 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
       geminiContextMode: $<HTMLInputElement>('geminiContextMode').checked,
       geminiCodeMode: $<HTMLInputElement>('geminiCodeMode').checked,
       geminiQuotaAutopilot: $<HTMLInputElement>('geminiQuotaAutopilot').checked,
+      agyEnabled: $<HTMLInputElement>('agyEnabled').checked,
+      agyEffort: ($<HTMLSelectElement>('agyEffort').value === 'xhigh' ? 'xhigh' : 'high') as Config['ui']['agyEffort'],
+      agyModel: $<HTMLInputElement>('agyModel').value.trim() || undefined,
       projectLock: $<HTMLInputElement>('projectLockSetting').checked,
       defaultChatModel: $<HTMLSelectElement>('defaultChatModel').value || undefined,
       newChatProvider: $<HTMLSelectElement>('newChatProvider').value as Config['ui']['newChatProvider'],
@@ -1278,6 +1281,15 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']):
     }
     if (state && (!requestedSettings || requestedSettings.ui.geminiQuotaAutopilot === patch.ui.geminiQuotaAutopilot)) {
       $<HTMLInputElement>('geminiQuotaAutopilot').checked = state.config.ui.geminiQuotaAutopilot === true;
+    }
+    if (state && (!requestedSettings || requestedSettings.ui.agyEnabled === patch.ui.agyEnabled)) {
+      $<HTMLInputElement>('agyEnabled').checked = state.config.ui.agyEnabled === true;
+    }
+    if (state && (!requestedSettings || requestedSettings.ui.agyEffort === patch.ui.agyEffort)) {
+      $<HTMLSelectElement>('agyEffort').value = state.config.ui.agyEffort === 'xhigh' ? 'xhigh' : 'high';
+    }
+    if (state && (!requestedSettings || requestedSettings.ui.agyModel === patch.ui.agyModel)) {
+      $<HTMLInputElement>('agyModel').value = state.config.ui.agyModel ?? '';
     }
     if (state && (!requestedSettings || requestedSettings.ui.dualBrainVerify === patch.ui.dualBrainVerify)) {
       $<HTMLInputElement>('dualBrainVerify').checked = state.config.ui.dualBrainVerify === true;
@@ -2259,6 +2271,21 @@ function apply(next: AppState): void {
     $<HTMLInputElement>('geminiQuotaAutopilot'),
     config.ui.geminiQuotaAutopilot === true,
     previousState ? previousState.config.ui.geminiQuotaAutopilot === true : undefined
+  );
+  applyChecked(
+    $<HTMLInputElement>('agyEnabled'),
+    config.ui.agyEnabled === true,
+    previousState ? previousState.config.ui.agyEnabled === true : undefined
+  );
+  applyValue(
+    $<HTMLSelectElement>('agyEffort'),
+    config.ui.agyEffort === 'xhigh' ? 'xhigh' : 'high',
+    previousState ? (previousState.config.ui.agyEffort === 'xhigh' ? 'xhigh' : 'high') : undefined
+  );
+  applyValue(
+    $<HTMLInputElement>('agyModel'),
+    config.ui.agyModel ?? '',
+    previousState ? (previousState.config.ui.agyModel ?? '') : undefined
   );
   applyChecked(
     $<HTMLInputElement>('dualBrainVerify'),
@@ -3466,6 +3493,9 @@ for (const id of [
   'telegramSteer',
   'secretsShield',
   'geminiQuotaAutopilot',
+  'agyEnabled',
+  'agyEffort',
+  'agyModel',
   'dualBrainVerify',
   'geminiWorkerFirst',
   'geminiContextMode',
@@ -3485,6 +3515,26 @@ $('ghostBrowserToggle').addEventListener('click', () => {
 });
 $('ghostBrowserPeek').addEventListener('click', () => {
   void setGhostMode(false, true);
+});
+async function refreshAgyStatusView(refreshFlag: boolean): Promise<void> {
+  const statusNode = $('agyStatusText');
+  if (!api.agyStatus) return;
+  statusNode.textContent = 'AGY: checking…';
+  const res = await run(api.agyStatus({ refresh: refreshFlag }));
+  if (!res) {
+    statusNode.textContent = 'AGY: check failed';
+    return;
+  }
+  const bits = [`AGY: ${res.state}`];
+  if (res.version) bits.push(`v${res.version}`);
+  if (res.authenticated === true) bits.push(`${res.models.length} models`);
+  else if (res.authenticated === false) bits.push('auth required');
+  bits.push(`plan+sandbox · ${res.configuredEffort}`);
+  if (res.detail && res.state !== 'ready') bits.push(res.detail);
+  statusNode.textContent = bits.join(' · ');
+}
+$('refreshAgyStatus').addEventListener('click', () => {
+  void refreshAgyStatusView(true);
 });
 $('sendCheckUrl').addEventListener('input', () => { sendCheckValid(); });
 $('connectorSuffix').addEventListener('input', () => { connectorSuffixValid(); });

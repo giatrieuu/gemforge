@@ -301,6 +301,30 @@ For each problem: element, impact, fix.
 5. **List risks and assumptions** with a mitigation for each.
 6. **Estimate roughly** and add a buffer; name who does what if more than one person is involved.
 7. End with the **first concrete step** that can start right away.
+`),
+  skill('agy-plan-advisor', 'Antigravity CLI plan advisor',
+    'Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.',
+    `
+# Antigravity CLI plan advisor
+
+Use this when you want an independent read-only architecture review, root-cause check, or plan verification from the local Antigravity CLI (\`agy\`) without modifying files or changing global CLI settings.
+
+## Safety flags (always keep all three)
+
+- \`--mode plan\`: keeps the turn in read-only planning mode (do NOT combine with \`--disable-slash-commands\`, which neutralizes \`--mode plan\` in \`agy v1.5.25\`).
+- \`--sandbox\`: runs any inspection command inside OS terminal containment.
+- \`--effort high\` (or \`--effort xhigh\` if explicitly requested): preserves the reasoning floor for that single invocation without writing \`~/.gemini/antigravity-cli/settings.json\`.
+- Never start the prompt with \`/\` (avoid triggering competing \`/goal\`, \`/swarm\`, or \`/boost\` slash commands).
+
+## Invocation
+
+1. Check binary availability and discovered models first:
+   - \`agy --version\`
+   - \`agy models\` (on Windows default path: \`%LOCALAPPDATA%\\agy\\bin\\agy.exe\`)
+2. Run a focused, neutral read-only check inside the project folder:
+   - \`agy --mode plan --sandbox --effort high --output-format json -p "<focused question with exact paths and diff summary>"\`
+3. Continue an existing AGY thread only when needed with \`--conversation <conversation_id>\`.
+4. Never pass \`--dangerously-skip-permissions\` or treat an \`exit 0\` answer as proof that code was built or tested; verify real edits and commands independently.
 `)
 
 ];

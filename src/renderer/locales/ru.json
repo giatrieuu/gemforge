@@ -4379,5 +4379,12 @@
   "{0} · Empty": "{0} · Пусто",
   "{0} · Loading…": "{0} · Загрузка…",
   "{0} · {1} / {2} bytes": "{0} · {1} / {2} байт",
-  "{0} · {1} / {2} bytes · Updated {3}": "{0} · {1} / {2} байт · Обновлено {3}"
+  "{0} · {1} / {2} bytes · Updated {3}": "{0} · {1} / {2} байт · Обновлено {3}",
+  "Antigravity CLI (AGY)": "Antigravity CLI (AGY)",
+  "Enable the local Antigravity CLI adapter in read-only plan and sandbox mode with High reasoning.": "Включите локальный адаптер Antigravity CLI в режиме плана (только чтение) и песочницы с высоким уровнем рассуждений.",
+  "AGY model": "Модель AGY",
+  "Optional model override and reasoning effort for local Antigravity CLI runs.": "Необязательное переопределение модели и уровня рассуждений для локальных запусков Antigravity CLI.",
+  "AGY reasoning effort": "Уровень рассуждений AGY",
+  "Default AGY model": "Модель AGY по умолчанию",
+  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "Обратитесь к Antigravity CLI в режиме плана (только чтение) и песочницы с высоким уровнем рассуждений для независимой проверки архитектуры или кода."
 }

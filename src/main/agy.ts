@@ -1,0 +1,864 @@
+/**
+ * Local Antigravity CLI (`agy`) backend adapter (`G5 §11.2–11.6` & `G7`).
+ *
+ * Strictly isolated from browser `CHAT_PROVIDERS` (`['chatgpt', 'gemini']`):
+ * - Never mutates `~/.gemini/antigravity-cli/settings.json` (global CLI config stays untouched).
+ * - Resolves the `agy` binary dynamically across Windows/macOS/Linux (zero hardcoded user paths).
+ * - Enforces `--mode plan --sandbox --disable-slash-commands --output-format stream-json` until
+ *   AGY native write/shell/desktop tool paths are mediated by GemForge's approval ledger.
+ * - Requires explicit `high` or `xhigh` reasoning effort; refuses silent downgrades or mismatched
+ *   model suffixes (`preset_unconfirmed`).
+ * - Classifies auth, permission, preset, project-lock, quota, timeout, stop, and transport errors
+ *   distinctly so no failure is misreported as completed or quota exhaustion.
+ */
+
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  AGY_CONTAINMENT_POLICY,
+  isAgyEffort,
+  normalizeAgyEffort,
+  type AgyEffort,
+  type AgyFailureReason,
+  type AgyModelOption,
+  type AgyReadinessState,
+  type AgyRunRequest,
+  type AgyRunResult,
+  type AgyStatusView,
+  type AgyStopResult,
+  type AgyToolStep,
+  type AgyUsage
+} from '../shared/agy.js';
+import { getConfig } from './config.js';
+import { logInfo, logWarn } from './logger.js';
+import { getProject, projectWorkspace } from './projects.js';
+import { redactSecretText } from './redaction.js';
+
+const PROBE_TTL_MS = 15_000;
+const PROBE_TIMEOUT_MS = 10_000;
+const DEFAULT_RUN_TIMEOUT_MS = 180_000;
+const MIN_RUN_TIMEOUT_MS = 5_000;
+const MAX_RUN_TIMEOUT_MS = 600_000;
+const MAX_PROMPT_CHARS = 64_000;
+const MAX_STDERR_CHARS = 16_000;
+const MAX_RESPONSE_CHARS = 128_000;
+const MAX_TOOL_STEPS = 200;
+const MAX_RETAINED_RUNS = 64;
+const STOP_WAIT_MS = 4_000;
+
+const AUTH_REQUIRED_RE = /\b(authentication required|not authenticated|not logged in|please sign in|sign in required|login required|run [`']?agy login[`']?|unauthorized|invalid credentials|no valid token)\b/i;
+const PERMISSION_DENIED_RE = /\b(permission denied|access denied|not authorized|forbidden|blocked by policy|disallowed by policy|sandbox denied)\b/i;
+const QUOTA_EXHAUSTED_RE = /\b(quota exceeded|usage limit|reached your (?:usage )?limit|out of credits|insufficient credits|rate limit exceeded|exhausted your quota)\b/i;
+const PRESET_ERROR_RE = /\b(invalid effort|has no ["']?[a-z]+["']? effort|effort isn['’]t adjustable|unknown model|model not found|model .* is not available|unsupported model)\b/i;
+const MODEL_SLUG_RE = /^[A-Za-z0-9._:-]{2,120}$/;
+const MODEL_EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
+
+type Spawner = (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
+
+interface CachedProbe {
+  at: number;
+  binaryPath: string | null;
+  binaryFound: boolean;
+  version: string | null;
+  authenticated: boolean | null;
+  models: AgyModelOption[];
+  rawState: Exclude<AgyReadinessState, 'disabled'>;
+  detail: string | null;
+}
+
+interface ActiveRun {
+  runId: string;
+  child: ChildProcess;
+  stopRequested: boolean;
+  promise: Promise<AgyRunResult>;
+  closed: Promise<void>;
+}
+
+let customSpawner: Spawner | null = null;
+let cachedProbe: CachedProbe | null = null;
+const activeRuns = new Map<string, ActiveRun>();
+const completedRuns = new Map<string, AgyRunResult>();
+
+/** Test seam so unit tests can drive real child processes without shell wrappers. */
+export function setAgySpawnerForTests(spawner: Spawner | null): void {
+  customSpawner = spawner;
+}
+
+export function resetAgyForTests(): void {
+  customSpawner = null;
+  cachedProbe = null;
+  activeRuns.clear();
+  completedRuns.clear();
+}
+
+export function scrubAgyText(text: string, maxChars = 400): string {
+  const redacted = redactSecretText(String(text ?? ''))
+    .replace(/[A-Za-z]:\\Users\\[^\\\r\n\t"'`]+/gi, '<user>')
+    .replace(/[A-Za-z]:\/Users\/[^/\r\n\t"'`]+/gi, '<user>')
+    .replace(/(?:\/Users|\/home)\/[^/\r\n\t"'`]+/gi, '<user>')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (redacted.length <= maxChars) return redacted;
+  return redacted.slice(0, maxChars - 1) + '…';
+}
+
+function isExistingFile(candidate: string): boolean {
+  try {
+    return fs.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * OS-portable discovery for the standalone official `agy` binary.
+ * Resolution order: `GF_AGY_BIN` env override → platform default install folder → `PATH`.
+ */
+export function resolveAgyBinaryPath(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env
+): string | null {
+  const override = String(env.GF_AGY_BIN ?? '').trim();
+  if (override) return isExistingFile(override) ? override : null;
+
+  const candidates: string[] = [];
+  if (platform === 'win32') {
+    const localAppData = String(env.LOCALAPPDATA ?? '').trim() || path.join(os.homedir(), 'AppData', 'Local');
+    candidates.push(path.join(localAppData, 'agy', 'bin', 'agy.exe'));
+  } else {
+    candidates.push(path.join(os.homedir(), '.local', 'bin', 'agy'));
+    if (platform === 'darwin') candidates.push('/opt/homebrew/bin/agy');
+    candidates.push('/usr/local/bin/agy');
+  }
+
+  for (const candidate of candidates) {
+    if (isExistingFile(candidate)) return candidate;
+  }
+
+  const rawPath = String(env.PATH ?? env.Path ?? '');
+  if (!rawPath) return null;
+  const dirs = rawPath.split(path.delimiter).map(item => item.trim()).filter(Boolean);
+  const names = platform === 'win32' ? ['agy.exe', 'agy'] : ['agy'];
+  for (const dir of dirs) {
+    for (const name of names) {
+      const full = path.join(dir, name);
+      if (isExistingFile(full)) return full;
+    }
+  }
+  return null;
+}
+
+/** Parses `agy models` stdout (`<id>\t<label>` lines as printed by `agy v1.5+`). */
+export function parseAgyModelsOutput(stdout: string): AgyModelOption[] {
+  const seen = new Set<string>();
+  const models: AgyModelOption[] = [];
+  for (const rawLine of String(stdout ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || /^fetching\b/i.test(line)) continue;
+    const parts = line.includes('\t') ? line.split('\t') : line.split(/\s{2,}/);
+    const id = (parts[0] ?? '').trim();
+    if (!MODEL_SLUG_RE.test(id)) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const label = (parts.slice(1).join(' ').trim()) || id;
+    const suffix = MODEL_EFFORT_SUFFIX_RE.exec(id)?.[1]?.toLowerCase();
+    models.push({
+      id,
+      label,
+      ...(suffix ? { efforts: [suffix] } : {})
+    });
+  }
+  return models;
+}
+
+export function classifyAgyFailure(text: string): AgyFailureReason {
+  if (AUTH_REQUIRED_RE.test(text)) return 'auth_required';
+  if (PRESET_ERROR_RE.test(text)) return 'preset_unconfirmed';
+  if (PERMISSION_DENIED_RE.test(text)) return 'permission_denied';
+  if (QUOTA_EXHAUSTED_RE.test(text)) return 'quota_exhausted';
+  return 'transport_error';
+}
+
+function spawnChild(command: string, args: readonly string[], options: SpawnOptions): ChildProcess {
+  if (customSpawner) return customSpawner(command, args, options);
+  return spawn(command, [...args], { ...options, shell: false });
+}
+
+function killProcessTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (!pid || !Number.isSafeInteger(pid) || pid <= 0) {
+    try { child.kill(); } catch { /* already gone */ }
+    return;
+  }
+  if (process.platform === 'win32') {
+    try {
+      const killer = spawn('taskkill.exe', ['/T', '/F', '/PID', String(pid)], {
+        windowsHide: true,
+        stdio: 'ignore',
+        shell: false
+      });
+      killer.on('error', () => {
+        try { child.kill(); } catch { /* ignore */ }
+      });
+    } catch {
+      try { child.kill(); } catch { /* ignore */ }
+    }
+    return;
+  }
+  try { child.kill('SIGTERM'); } catch { /* ignore */ }
+  const forceTimer = setTimeout(() => {
+    try {
+      if (child.exitCode === null && !child.killed) child.kill('SIGKILL');
+    } catch { /* ignore */ }
+  }, 1_500);
+  forceTimer.unref();
+}
+
+function runQuickCli(
+  binaryPath: string,
+  args: readonly string[],
+  timeoutMs = PROBE_TIMEOUT_MS
+): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean; spawnError: string | null }> {
+  return new Promise(resolve => {
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    const finish = (result: { code: number | null; stdout: string; stderr: string; timedOut: boolean; spawnError: string | null }) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    let child: ChildProcess;
+    try {
+      child = spawnChild(binaryPath, args, {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+    } catch (error) {
+      finish({ code: null, stdout: '', stderr: '', timedOut: false, spawnError: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child);
+    }, timeoutMs);
+    timer.unref();
+
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      if (stdout.length < 64_000) stdout += chunk.slice(0, 64_000 - stdout.length);
+    });
+    child.stderr?.on('data', (chunk: string) => {
+      if (stderr.length < MAX_STDERR_CHARS) stderr += chunk.slice(0, MAX_STDERR_CHARS - stderr.length);
+    });
+    child.on('error', error => {
+      clearTimeout(timer);
+      finish({ code: null, stdout, stderr, timedOut, spawnError: error.message });
+    });
+    child.on('close', code => {
+      clearTimeout(timer);
+      finish({ code, stdout, stderr, timedOut, spawnError: null });
+    });
+  });
+}
+
+function projectStatus(probe: CachedProbe): AgyStatusView {
+  const ui = getConfig().ui;
+  const enabled = ui.agyEnabled === true;
+  const configuredModel = String(ui.agyModel ?? '').trim() || null;
+  const configuredEffort = normalizeAgyEffort(ui.agyEffort);
+  const state: AgyReadinessState = !enabled && probe.rawState === 'ready' ? 'disabled' : probe.rawState;
+  const detail = !enabled && probe.rawState === 'ready'
+    ? 'Installed and authenticated; enable AGY in Settings to run read-only plan turns.'
+    : probe.detail;
+  return {
+    enabled,
+    state,
+    binaryFound: probe.binaryFound,
+    version: probe.version,
+    authenticated: probe.authenticated,
+    models: probe.models.map(model => ({ ...model, ...(model.efforts ? { efforts: [...model.efforts] } : {}) })),
+    configuredModel,
+    configuredEffort,
+    containment: { ...AGY_CONTAINMENT_POLICY },
+    activeRuns: activeRuns.size,
+    checkedAt: probe.at,
+    detail
+  };
+}
+
+/**
+ * Inspects local `agy` binary presence, version, authentication readiness, and available models
+ * without writing to `~/.gemini/antigravity-cli/settings.json`.
+ */
+export async function probeAgyStatus(options?: { refresh?: boolean }): Promise<AgyStatusView> {
+  const now = Date.now();
+  if (!options?.refresh && cachedProbe && now - cachedProbe.at < PROBE_TTL_MS) {
+    return projectStatus(cachedProbe);
+  }
+
+  const binaryPath = resolveAgyBinaryPath();
+  if (!binaryPath) {
+    cachedProbe = {
+      at: now,
+      binaryPath: null,
+      binaryFound: false,
+      version: null,
+      authenticated: null,
+      models: [],
+      rawState: 'missing_binary',
+      detail: 'Antigravity CLI (agy) was not found. Install it with the official installer.'
+    };
+    return projectStatus(cachedProbe);
+  }
+
+  const ver = await runQuickCli(binaryPath, ['--version']);
+  if (ver.spawnError || ver.timedOut || ver.code !== 0) {
+    const errText = scrubAgyText(ver.spawnError || ver.stderr || ver.stdout || (ver.timedOut ? 'agy --version timed out' : `exit ${ver.code}`));
+    cachedProbe = {
+      at: Date.now(),
+      binaryPath,
+      binaryFound: true,
+      version: null,
+      authenticated: null,
+      models: [],
+      rawState: 'error',
+      detail: `agy --version failed: ${errText}`
+    };
+    return projectStatus(cachedProbe);
+  }
+
+  const versionLine = ver.stdout.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? null;
+  const version = versionLine ? scrubAgyText(versionLine, 80) : null;
+
+  const mods = await runQuickCli(binaryPath, ['models']);
+  const combined = `${mods.stderr}\n${mods.stdout}`;
+  if (mods.spawnError || mods.timedOut || mods.code !== 0) {
+    const authMissing = AUTH_REQUIRED_RE.test(combined);
+    const errText = scrubAgyText(mods.spawnError || mods.stderr || mods.stdout || (mods.timedOut ? 'agy models timed out' : `exit ${mods.code}`));
+    cachedProbe = {
+      at: Date.now(),
+      binaryPath,
+      binaryFound: true,
+      version,
+      authenticated: authMissing ? false : null,
+      models: [],
+      rawState: authMissing ? 'auth_required' : 'error',
+      detail: authMissing ? 'Sign in once with Antigravity App or interactive agy to authenticate.' : `agy models failed: ${errText}`
+    };
+    return projectStatus(cachedProbe);
+  }
+
+  const models = parseAgyModelsOutput(mods.stdout);
+  cachedProbe = {
+    at: Date.now(),
+    binaryPath,
+    binaryFound: true,
+    version,
+    authenticated: true,
+    models,
+    rawState: 'ready',
+    detail: null
+  };
+  return projectStatus(cachedProbe);
+}
+
+function rememberCompleted(result: AgyRunResult): void {
+  completedRuns.set(result.runId, result);
+  while (completedRuns.size > MAX_RETAINED_RUNS) {
+    const oldest = completedRuns.keys().next().value;
+    if (oldest === undefined) break;
+    completedRuns.delete(oldest);
+  }
+}
+
+function failedResult(
+  runId: string,
+  reason: AgyFailureReason,
+  error: string,
+  model: string | null,
+  effort: AgyEffort,
+  startedAt: number,
+  extra?: Partial<Pick<AgyRunResult, 'conversationId' | 'response' | 'toolSteps' | 'usage' | 'confirmedPreset'>>
+): AgyRunResult {
+  const result: AgyRunResult = {
+    runId,
+    ok: false,
+    status: reason === 'stopped' ? 'stopped' : 'failed',
+    reason,
+    conversationId: extra?.conversationId ?? null,
+    requestedPreset: { model, effort },
+    confirmedPreset: extra?.confirmedPreset ?? { permissionMode: null, model: null, effort },
+    response: extra?.response ?? '',
+    toolSteps: extra?.toolSteps ?? [],
+    usage: extra?.usage ?? null,
+    durationMs: Math.max(0, Date.now() - startedAt),
+    error: scrubAgyText(error, 500)
+  };
+  rememberCompleted(result);
+  return result;
+}
+
+function parseUsage(raw: unknown): AgyUsage | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const num = (key: string): number => (typeof obj[key] === 'number' && Number.isFinite(obj[key]) ? Math.max(0, Math.floor(obj[key])) : 0);
+  const inputTokens = num('input_tokens');
+  const outputTokens = num('output_tokens');
+  const thinkingTokens = num('thinking_tokens');
+  const cacheReadTokens = num('cache_read_tokens');
+  const totalTokens = num('total_tokens') || (inputTokens + outputTokens + thinkingTokens);
+  return { inputTokens, outputTokens, thinkingTokens, cacheReadTokens, totalTokens };
+}
+
+/** Validates requested model against discovered catalog and effort floor (`high` / `xhigh`). */
+export function verifyAgyModelPreset(
+  requestedModel: string | null,
+  effort: AgyEffort,
+  catalog: readonly AgyModelOption[]
+): { ok: true; canonicalModel: string | null } | { ok: false; error: string } {
+  if (!requestedModel) return { ok: true, canonicalModel: null };
+
+  let canonical = requestedModel;
+  if (catalog.length > 0) {
+    const matched = catalog.find(entry => entry.id === requestedModel || entry.label === requestedModel);
+    if (!matched) {
+      return { ok: false, error: `Requested AGY model "${requestedModel}" is not present in the discovered catalog.` };
+    }
+    canonical = matched.id;
+  }
+
+  const suffix = MODEL_EFFORT_SUFFIX_RE.exec(canonical)?.[1]?.toLowerCase();
+  if (suffix === 'low' || suffix === 'medium') {
+    return { ok: false, error: `Model "${canonical}" uses "${suffix}" effort, below the required "${effort}" floor.` };
+  }
+  if ((suffix === 'high' || suffix === 'xhigh' || suffix === 'max') && suffix !== effort) {
+    return { ok: false, error: `Model "${canonical}" pins "${suffix}" effort, which conflicts with requested "${effort}".` };
+  }
+  return { ok: true, canonicalModel: canonical };
+}
+
+/** Builds exact containment CLI arguments for a read-only `plan` + `sandbox` turn.
+ * Note: on `agy v1.5.25`, `--disable-slash-commands` neutralizes `--mode plan` (which expands the
+ * system `plan` command), so slash commands are blocked at the host prompt boundary and verified
+ * against `init.expanded_commands` instead. */
+export function buildAgyPlanArgs(options: {
+  prompt: string;
+  effort: AgyEffort;
+  model: string | null;
+  conversationId: string | null;
+  timeoutMs: number;
+}): string[] {
+  const timeoutSec = Math.max(5, Math.ceil(options.timeoutMs / 1000));
+  const args = [
+    '--mode', 'plan',
+    '--sandbox',
+    '--output-format', 'stream-json',
+    '--effort', options.effort,
+    '--print-timeout', `${timeoutSec}s`
+  ];
+  if (options.model) args.push('--model', options.model);
+  if (options.conversationId) args.push('--conversation', options.conversationId);
+  args.push('-p', options.prompt);
+  return args;
+}
+
+async function resolveWorkingDirectory(projectId: string | null): Promise<{ ok: true; cwd: string } | { ok: false; reason: AgyFailureReason; error: string }> {
+  const cfg = getConfig();
+  if (projectId) {
+    const project = await getProject(projectId);
+    if (!project) return { ok: false, reason: 'project_not_found', error: 'Project not found.' };
+    if (project.remote) return { ok: false, reason: 'project_lock_active', error: 'Remote SSH projects are not supported by local AGY CLI.' };
+    try {
+      const ws = await projectWorkspace(projectId);
+      return { ok: true, cwd: ws.real };
+    } catch (error) {
+      return { ok: false, reason: 'project_not_found', error: error instanceof Error ? error.message : 'Project folder is unavailable.' };
+    }
+  }
+
+  if (cfg.ui.projectLock === true) {
+    return { ok: false, reason: 'project_lock_active', error: 'Project Lock is active: select a local project before running AGY.' };
+  }
+
+  const localRoot = cfg.roots.find(root => !root.remote && isExistingDir(root.path));
+  if (localRoot) return { ok: true, cwd: localRoot.path };
+  return { ok: false, reason: 'project_lock_active', error: 'No approved local project or root folder is configured.' };
+}
+
+function isExistingDir(candidate: string): boolean {
+  try {
+    return fs.statSync(candidate).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates, preflights, and launches a single read-only `plan` + `sandbox` turn without blocking
+ * the caller until the model finishes (so loopback Control API actions stay responsive and
+ * `stopAgyTurn` is never queued behind a long-running turn).
+ */
+export async function admitAgyTurn(request: AgyRunRequest): Promise<{
+  runId: string;
+  replayed: boolean;
+  state: 'running' | 'completed' | 'stopped' | 'failed';
+  result: AgyRunResult | null;
+  promise: Promise<AgyRunResult>;
+}> {
+  const startedAt = Date.now();
+  const runId = String(request.id ?? '').trim() || randomUUID();
+
+  const existingActive = activeRuns.get(runId);
+  if (existingActive) {
+    return { runId, replayed: true, state: 'running', result: null, promise: existingActive.promise };
+  }
+  const existingDone = completedRuns.get(runId);
+  if (existingDone) {
+    return { runId, replayed: true, state: existingDone.status, result: existingDone, promise: Promise.resolve(existingDone) };
+  }
+
+  const fail = (reason: AgyFailureReason, error: string, model: string | null, effort: AgyEffort) => {
+    const res = failedResult(runId, reason, error, model, effort, startedAt);
+    return { runId, replayed: false, state: res.status, result: res, promise: Promise.resolve(res) };
+  };
+
+  const cfg = getConfig();
+  const requestedModel = String(request.model ?? cfg.ui.agyModel ?? '').trim() || null;
+
+  if (request.effort !== undefined && !isAgyEffort(request.effort)) {
+    return fail('preset_unconfirmed', 'AGY requires explicit "high" or "xhigh" reasoning effort.', requestedModel, 'high');
+  }
+  const effort: AgyEffort = request.effort ?? normalizeAgyEffort(cfg.ui.agyEffort);
+
+  if (cfg.ui.agyEnabled !== true) {
+    return fail('disabled', 'AGY CLI adapter is disabled in Settings.', requestedModel, effort);
+  }
+
+  const prompt = String(request.prompt ?? '');
+  if (!prompt.trim() || prompt.length > MAX_PROMPT_CHARS) {
+    return fail('transport_error', 'Prompt must be non-empty and within the 64,000-character limit.', requestedModel, effort);
+  }
+  if (prompt.trimStart().startsWith('/')) {
+    return fail('permission_denied', 'Leading slash commands (/goal, /swarm, /boost) are blocked in GemForge AGY plan runs.', requestedModel, effort);
+  }
+
+  const projectId = String(request.projectId ?? '').trim() || null;
+  const cwdRes = await resolveWorkingDirectory(projectId);
+  if (!cwdRes.ok) {
+    return fail(cwdRes.reason, cwdRes.error, requestedModel, effort);
+  }
+
+  const status = await probeAgyStatus();
+  const binaryPath = cachedProbe?.binaryPath ?? resolveAgyBinaryPath();
+  if (!status.binaryFound || !binaryPath) {
+    return fail('missing_binary', status.detail ?? 'Antigravity CLI (agy) is not installed.', requestedModel, effort);
+  }
+  if (status.state === 'auth_required' || status.authenticated === false) {
+    return fail('auth_required', status.detail ?? 'Antigravity CLI authentication is required.', requestedModel, effort);
+  }
+  if (status.state === 'error') {
+    return fail('transport_error', status.detail ?? 'Antigravity CLI preflight failed.', requestedModel, effort);
+  }
+
+  const presetCheck = verifyAgyModelPreset(requestedModel, effort, status.models);
+  if (!presetCheck.ok) {
+    return fail('preset_unconfirmed', presetCheck.error, requestedModel, effort);
+  }
+
+  const timeoutMs = typeof request.timeoutMs === 'number' && Number.isFinite(request.timeoutMs)
+    ? Math.min(MAX_RUN_TIMEOUT_MS, Math.max(MIN_RUN_TIMEOUT_MS, Math.floor(request.timeoutMs)))
+    : DEFAULT_RUN_TIMEOUT_MS;
+  const conversationIdArg = String(request.conversationId ?? '').trim() || null;
+  const args = buildAgyPlanArgs({
+    prompt,
+    effort,
+    model: presetCheck.canonicalModel,
+    conversationId: conversationIdArg,
+    timeoutMs
+  });
+
+  logInfo(`agy: starting plan run ${runId} (model=${presetCheck.canonicalModel ?? 'default'}, effort=${effort})`);
+
+  let resolveClosed!: () => void;
+  const closed = new Promise<void>(resolve => { resolveClosed = resolve; });
+
+  let child: ChildProcess;
+  try {
+    child = spawnChild(binaryPath, args, {
+      cwd: cwdRes.cwd,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+  } catch (error) {
+    resolveClosed();
+    return fail(
+      'transport_error',
+      `Failed to spawn agy: ${error instanceof Error ? error.message : String(error)}`,
+      presetCheck.canonicalModel,
+      effort
+    );
+  }
+
+  const entry: ActiveRun = {
+    runId,
+    child,
+    stopRequested: false,
+    closed,
+    promise: Promise.resolve(null as unknown as AgyRunResult)
+  };
+
+  entry.promise = new Promise<AgyRunResult>(resolve => {
+    let stdoutBuf = '';
+    let stderr = '';
+    let timedOut = false;
+    let spawnError: string | null = null;
+    let observedConversationId: string | null = conversationIdArg;
+    let confirmedPermissionMode: string | null = null;
+    let confirmedModel: string | null = presetCheck.canonicalModel;
+    let containmentViolation: string | null = null;
+    let streamedResponse = '';
+    let finalResponse: string | null = null;
+    let terminalStatus: string | null = null;
+    let terminalError: string | null = null;
+    let usage: AgyUsage | null = null;
+    const toolSteps = new Map<number, AgyToolStep>();
+
+    const handleJsonLine = (rawLine: string): void => {
+      const trimmed = rawLine.trim();
+      if (!trimmed || !trimmed.startsWith('{')) return;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (typeof parsed.conversation_id === 'string' && parsed.conversation_id) {
+        observedConversationId = parsed.conversation_id;
+      }
+
+      const eventType = parsed.event;
+      if (eventType === 'init' && parsed.init && typeof parsed.init === 'object') {
+        const init = parsed.init as Record<string, unknown>;
+        if (typeof init.permission_mode === 'string') {
+          confirmedPermissionMode = init.permission_mode;
+          if (init.permission_mode === 'always-proceed') {
+            containmentViolation = 'AGY reported permission_mode="always-proceed"; aborted to preserve plan/sandbox containment.';
+            killProcessTree(child);
+          }
+        }
+        if (!containmentViolation && Array.isArray(init.expanded_commands)) {
+          const disallowed = init.expanded_commands
+            .map(item => (item && typeof item === 'object' ? String((item as Record<string, unknown>).name ?? '').trim() : ''))
+            .filter(name => name && name !== 'plan');
+          if (disallowed.length > 0) {
+            containmentViolation = `AGY expanded disallowed slash command(s) (${disallowed.join(', ')}); aborted to preserve plan-only containment.`;
+            killProcessTree(child);
+          }
+        }
+        if (typeof init.model === 'string' && init.model.trim()) {
+          confirmedModel = init.model.trim();
+        }
+        return;
+      }
+
+      if (eventType === 'step_update' && parsed.step_update && typeof parsed.step_update === 'object') {
+        const step = parsed.step_update as Record<string, unknown>;
+        if (typeof step.conversation_id === 'string' && step.conversation_id) {
+          observedConversationId = step.conversation_id;
+        }
+        if (step.step_type === 'agent_response' && typeof step.text_delta === 'string') {
+          if (streamedResponse.length < MAX_RESPONSE_CHARS) {
+            streamedResponse += step.text_delta.slice(0, MAX_RESPONSE_CHARS - streamedResponse.length);
+          }
+        } else if (step.step_type === 'tool' && toolSteps.size < MAX_TOOL_STEPS) {
+          const stepIndex = typeof step.step_index === 'number' ? step.step_index : toolSteps.size;
+          const toolInfo = step.tool_info && typeof step.tool_info === 'object' ? (step.tool_info as Record<string, unknown>) : null;
+          const name = typeof step.tool_name === 'string' ? step.tool_name : (typeof toolInfo?.name === 'string' ? toolInfo.name : 'tool');
+          const state = step.state === 'DONE' ? 'DONE' : 'ACTIVE';
+          const durationSeconds = typeof step.duration_seconds === 'number' && Number.isFinite(step.duration_seconds) ? step.duration_seconds : null;
+          const hasError = Boolean(toolInfo?.error);
+          toolSteps.set(stepIndex, { stepIndex, name, state, durationSeconds, hasError });
+        }
+        return;
+      }
+
+      if (eventType === 'result' && parsed.result && typeof parsed.result === 'object') {
+        const res = parsed.result as Record<string, unknown>;
+        if (typeof res.conversation_id === 'string' && res.conversation_id) {
+          observedConversationId = res.conversation_id;
+        }
+        if (typeof res.status === 'string') terminalStatus = res.status;
+        if (typeof res.response === 'string') finalResponse = res.response.slice(0, MAX_RESPONSE_CHARS);
+        if (typeof res.error === 'string' && res.error) terminalError = res.error;
+        const parsedUsage = parseUsage(res.usage);
+        if (parsedUsage) usage = parsedUsage;
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      logWarn(`agy: run ${runId} timed out after ${timeoutMs}ms; terminating child`);
+      killProcessTree(child);
+    }, timeoutMs);
+    timer.unref();
+
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      stdoutBuf += chunk;
+      let idx = stdoutBuf.indexOf('\n');
+      while (idx >= 0) {
+        const line = stdoutBuf.slice(0, idx);
+        stdoutBuf = stdoutBuf.slice(idx + 1);
+        handleJsonLine(line);
+        idx = stdoutBuf.indexOf('\n');
+      }
+      if (stdoutBuf.length > MAX_RESPONSE_CHARS * 2) {
+        stdoutBuf = stdoutBuf.slice(-MAX_RESPONSE_CHARS);
+      }
+    });
+    child.stderr?.on('data', (chunk: string) => {
+      if (stderr.length < MAX_STDERR_CHARS) stderr += chunk.slice(0, MAX_STDERR_CHARS - stderr.length);
+    });
+    child.on('error', error => {
+      spawnError = error.message;
+    });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (stdoutBuf.trim()) handleJsonLine(stdoutBuf);
+      activeRuns.delete(runId);
+      resolveClosed();
+
+      const steps = [...toolSteps.values()].sort((a, b) => a.stepIndex - b.stepIndex);
+      const textOut = redactSecretText((finalResponse ?? streamedResponse).trim());
+      const confirmedPreset = { permissionMode: confirmedPermissionMode, model: confirmedModel, effort };
+
+      if (containmentViolation) {
+        resolve(failedResult(
+          runId,
+          'permission_denied',
+          containmentViolation,
+          presetCheck.canonicalModel,
+          effort,
+          startedAt,
+          { conversationId: observedConversationId, toolSteps: steps, usage, confirmedPreset }
+        ));
+        return;
+      }
+
+      if (entry.stopRequested) {
+        logInfo(`agy: run ${runId} stopped cleanly`);
+        resolve(failedResult(
+          runId,
+          'stopped',
+          'Stopped by user.',
+          presetCheck.canonicalModel,
+          effort,
+          startedAt,
+          { conversationId: observedConversationId, response: textOut, toolSteps: steps, usage, confirmedPreset }
+        ));
+        return;
+      }
+
+      if (timedOut) {
+        resolve(failedResult(
+          runId,
+          'timeout',
+          `AGY run timed out after ${timeoutMs}ms.`,
+          presetCheck.canonicalModel,
+          effort,
+          startedAt,
+          { conversationId: observedConversationId, response: textOut, toolSteps: steps, usage, confirmedPreset }
+        ));
+        return;
+      }
+
+      const diag = `${spawnError ?? ''}\n${terminalError ?? ''}\n${stderr}`;
+      const succeeded = !spawnError && code === 0 && (terminalStatus === 'SUCCESS' || (terminalStatus === null && textOut.length > 0));
+      if (!succeeded) {
+        const reason = classifyAgyFailure(diag);
+        const detail = spawnError || terminalError || stderr || (terminalStatus ? `AGY finished with status ${terminalStatus}` : `AGY exited with code ${code}`);
+        logWarn(`agy: run ${runId} failed (${reason}): ${scrubAgyText(detail, 200)}`);
+        resolve(failedResult(
+          runId,
+          reason,
+          detail,
+          presetCheck.canonicalModel,
+          effort,
+          startedAt,
+          { conversationId: observedConversationId, response: textOut, toolSteps: steps, usage, confirmedPreset }
+        ));
+        return;
+      }
+
+      const okResult: AgyRunResult = {
+        runId,
+        ok: true,
+        status: 'completed',
+        reason: null,
+        conversationId: observedConversationId,
+        requestedPreset: { model: presetCheck.canonicalModel, effort },
+        confirmedPreset,
+        response: textOut,
+        toolSteps: steps,
+        usage,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        error: null
+      };
+      rememberCompleted(okResult);
+      logInfo(`agy: run ${runId} completed in ${okResult.durationMs}ms (tools=${steps.length})`);
+      resolve(okResult);
+    });
+  });
+
+  activeRuns.set(runId, entry);
+  return { runId, replayed: false, state: 'running', result: null, promise: entry.promise };
+}
+
+/**
+ * Executes a single read-only `plan` + `sandbox` turn through `agy -p --output-format stream-json`
+ * and awaits completion. Never modifies global AGY configuration.
+ */
+export async function runAgyTurn(request: AgyRunRequest): Promise<AgyRunResult> {
+  const admitted = await admitAgyTurn(request);
+  return admitted.promise;
+}
+
+/** Stops a single active AGY child process spawned by this app and awaits confirmed exit. */
+export async function stopAgyTurn(runId: string): Promise<AgyStopResult> {
+  const id = String(runId ?? '').trim();
+  const active = activeRuns.get(id);
+  if (active) {
+    active.stopRequested = true;
+    killProcessTree(active.child);
+    await Promise.race([active.closed, new Promise<void>(resolve => setTimeout(resolve, STOP_WAIT_MS))]);
+    const done = completedRuns.get(id);
+    return {
+      runId: id,
+      found: true,
+      stopped: done ? done.status === 'stopped' : !activeRuns.has(id),
+      status: done?.status ?? 'stopped'
+    };
+  }
+  const finished = completedRuns.get(id);
+  if (finished) {
+    return { runId: id, found: true, stopped: finished.status === 'stopped', status: finished.status };
+  }
+  return { runId: id, found: false, stopped: false, status: 'not_found' };
+}
+
+/** Called during Electron `will-quit` Phase 2 process cleanup; never touches unrelated processes. */
+export async function terminateAllAgyRuns(): Promise<void> {
+  if (activeRuns.size === 0) return;
+  const ids = [...activeRuns.keys()];
+  await Promise.allSettled(ids.map(id => stopAgyTurn(id)));
+}

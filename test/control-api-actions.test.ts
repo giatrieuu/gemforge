@@ -269,7 +269,9 @@ describe('with actions switched off', () => {
         'POST /v1/workers/{ownerId}/ack',
         'POST /v1/sessions/{id}/stop',
         'POST /v1/sessions/{id}/compact',
-        'POST /v1/app/quit'
+        'POST /v1/app/quit',
+        'POST /v1/agy/runs',
+        'POST /v1/agy/runs/{id}/stop'
       ]
     });
   });
@@ -1361,6 +1363,47 @@ describe('Gemini provider inputs, compact & graceful quit', () => {
       expect(called).toHaveBeenCalledTimes(1);
     } finally {
       controlActions.setControlApiQuitHandler(null);
+    }
+  });
+
+  it('serves GET /v1/agy/status and gates POST /v1/agy/runs & stop behind actions + agyEnabled', async () => {
+    const agyMod = await import('../src/main/agy.js');
+    const savedBin = process.env.GF_AGY_BIN;
+    process.env.GF_AGY_BIN = path.join(dir, 'nonexistent-agy.exe');
+    agyMod.resetAgyForTests();
+    try {
+      const status = await call('GET', '/v1/agy/status');
+      expect(status.status).toBe(200);
+      expect(status.body).toMatchObject({
+        enabled: false,
+        binaryFound: false,
+        state: 'missing_binary',
+        containment: { mode: 'plan', sandbox: true, slashCommandsDisabled: true }
+      });
+
+      const badMethod = await call('GET', '/v1/agy/runs');
+      expect(badMethod.status).toBe(405);
+      expect(badMethod.headers.allow).toBe('POST');
+
+      const badEffort = await post('/v1/agy/runs', { prompt: 'hi', effort: 'low' });
+      expect(badEffort.status).toBe(400);
+      expect(badEffort.body.error).toBe('invalid_body');
+
+      const disabled = await post('/v1/agy/runs', { prompt: 'hi', effort: 'high' });
+      expect(disabled.status).toBe(409);
+      expect(disabled.body.error).toBe('agy_disabled');
+
+      const stopMissing = await post('/v1/agy/runs/44444444-4444-4444-8444-444444444444/stop', {});
+      expect(stopMissing.status).toBe(404);
+      expect(stopMissing.body.error).toBe('agy_run_not_found');
+
+      gate.actions = false;
+      expect((await post('/v1/agy/runs', { prompt: 'hi' })).status).toBe(403);
+      gate.actions = true;
+    } finally {
+      agyMod.resetAgyForTests();
+      if (savedBin === undefined) delete process.env.GF_AGY_BIN;
+      else process.env.GF_AGY_BIN = savedBin;
     }
   });
 });

@@ -3,12 +3,16 @@ import { serveWorkerAction } from './control-workers.js';
 import { resolveChatModel } from '../shared/chat-models.js';
 import { CHAT_PROVIDERS, normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
 import type {
+  ControlApiAgyRunResult,
+  ControlApiAgyStopResult,
   ControlApiCancelResult,
   ControlApiCompactResult,
   ControlApiQuitResult,
   ControlApiSendResult,
   ControlApiStopResult
 } from '../shared/control-api.js';
+import { AGY_EFFORTS } from '../shared/agy.js';
+import { admitAgyTurn, stopAgyTurn } from './agy.js';
 import { normalizeGeminiSuccessorMap, resolveGeminiModel } from '../shared/gemini-models.js';
 import { REASONING_EFFORTS } from '../shared/session.js';
 import type { ReasoningEffort } from '../shared/session.js';
@@ -86,6 +90,18 @@ const sendBody = z
 const cancelBody = z.object({}).strict();
 const compactBody = z.object({}).strict();
 const quitBody = z.object({}).strict();
+const agyRunBody = z
+  .object({
+    id: lowerUuid.optional(),
+    prompt: z.string().max(MAX_TEXT).refine((value) => value.trim().length > 0, 'prompt is empty'),
+    projectId: lowerUuid.optional(),
+    conversationId: z.string().regex(/^[0-9a-zA-Z_-]{8,128}$/).optional(),
+    model: z.string().trim().min(1).max(80).optional(),
+    effort: z.enum(AGY_EFFORTS).optional(),
+    timeoutMs: z.number().int().min(5_000).max(600_000).optional()
+  })
+  .strict();
+const agyStopBody = z.object({}).strict();
 
 // Stop names the exact answer it ends (`live.activeTurnId`), so a late request never stops a newer one.
 const stopBody = z.object({ turnId: z.string().min(1).max(256) }).strict();
@@ -93,11 +109,14 @@ const stopBody = z.object({ turnId: z.string().min(1).max(256) }).strict();
 const CANCEL_ROUTE = /^\/v1\/inputs\/([0-9a-f-]{36})\/cancel$/;
 const STOP_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/stop$/;
 const COMPACT_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/compact$/;
+const AGY_STOP_ROUTE = /^\/v1\/agy\/runs\/([0-9a-f-]{36})\/stop$/;
 
 /** Every path an action can arrive on, whatever the id, so one gate can refuse them all alike. */
 export function isActionPath(route: string): boolean {
   return route === '/v1/inputs' ||
     route === '/v1/app/quit' ||
+    route === '/v1/agy/runs' ||
+    /^\/v1\/agy\/runs\/[^/]+\/stop$/.test(route) ||
     /^\/v1\/inputs\/[^/]+\/cancel$/.test(route) ||
     /^\/v1\/workers\/[^/]+\/(spawn|message|resume-queued|ack)$/.test(route) ||
     /^\/v1\/sessions\/[^/]+\/(stop|compact)$/.test(route);
@@ -396,6 +415,48 @@ async function quit(rawBody: unknown): Promise<ActionReply> {
   return { status: 202, body: reply };
 }
 
+async function agyRun(rawBody: unknown): Promise<ActionReply> {
+  const data = parse(agyRunBody, rawBody);
+  if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+  const admitted = await admitAgyTurn({
+    ...(data.id ? { id: data.id } : {}),
+    prompt: data.prompt,
+    ...(data.projectId ? { projectId: data.projectId } : {}),
+    ...(data.conversationId ? { conversationId: data.conversationId } : {}),
+    ...(data.model ? { model: data.model } : {}),
+    ...(data.effort ? { effort: data.effort } : {}),
+    ...(data.timeoutMs !== undefined ? { timeoutMs: data.timeoutMs } : {})
+  });
+  if (!admitted.replayed && admitted.state === 'failed' && admitted.result) {
+    const reason = admitted.result.reason;
+    const detail = admitted.result.error ?? undefined;
+    if (reason === 'disabled') throw new RequestError(409, 'agy_disabled', detail);
+    if (reason === 'missing_binary') throw new RequestError(503, 'agy_missing_binary', detail);
+    if (reason === 'auth_required') throw new RequestError(409, 'agy_auth_required', detail);
+    if (reason === 'preset_unconfirmed') throw new RequestError(400, 'preset_unconfirmed', detail);
+    if (reason === 'project_not_found') throw new RequestError(404, 'project_not_found', detail);
+    if (reason === 'project_lock_active') throw new RequestError(409, 'project_lock_active', detail);
+    throw new RequestError(502, reason ?? 'transport_error', detail);
+  }
+  logInfo('control API: agy plan run ' + admitted.runId + (admitted.replayed ? ' (replayed)' : ' admitted'));
+  const reply: ControlApiAgyRunResult = {
+    runId: admitted.runId,
+    replayed: admitted.replayed,
+    state: admitted.state,
+    result: admitted.result
+  };
+  return { status: admitted.state === 'running' ? 202 : 200, body: reply };
+}
+
+async function agyStop(runId: string, rawBody: unknown): Promise<ActionReply> {
+  parse(agyStopBody, rawBody);
+  if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+  const stopped: ControlApiAgyStopResult = await stopAgyTurn(runId);
+  if (!stopped.found) throw new RequestError(404, 'agy_run_not_found');
+  logInfo('control API: agy stop requested for run ' + runId + ' (status=' + stopped.status + ')');
+  return { status: 200, body: stopped };
+}
+
 /** Undefined when the method and path are not an action. */
 export async function serveAction(method: string, route: string, body: unknown): Promise<ActionReply | undefined> {
   if (method !== 'POST') return undefined;
@@ -405,6 +466,9 @@ export async function serveAction(method: string, route: string, body: unknown):
   if (worker) return worker;
   if (route === '/v1/inputs') return send(body);
   if (route === '/v1/app/quit') return quit(body);
+  if (route === '/v1/agy/runs') return agyRun(body);
+  const agyStopMatch = AGY_STOP_ROUTE.exec(route);
+  if (agyStopMatch) return agyStop(agyStopMatch[1]!, body);
   const match = CANCEL_ROUTE.exec(route);
   if (match) return cancel(match[1]!, body);
   const stopMatch = STOP_ROUTE.exec(route);

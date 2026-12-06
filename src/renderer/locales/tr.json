@@ -4211,5 +4211,12 @@
   "{0} · Empty": "{0} · Boş",
   "{0} · Loading…": "{0} · Yükleniyor…",
   "{0} · {1} / {2} bytes": "{0} · {1} / {2} bayt",
-  "{0} · {1} / {2} bytes · Updated {3}": "{0} · {1} / {2} bayt · {3} güncellendi"
+  "{0} · {1} / {2} bytes · Updated {3}": "{0} · {1} / {2} bayt · {3} güncellendi",
+  "Antigravity CLI (AGY)": "Antigravity CLI (AGY)",
+  "Enable the local Antigravity CLI adapter in read-only plan and sandbox mode with High reasoning.": "Yerel Antigravity CLI bağdaştırıcısını yüksek akıl yürütmeyle salt okunur plan ve korumalı alan modunda etkinleştir.",
+  "AGY model": "AGY modeli",
+  "Optional model override and reasoning effort for local Antigravity CLI runs.": "Yerel Antigravity CLI çalıştırmaları için isteğe bağlı model geçersiz kılma ve akıl yürütme düzeyi.",
+  "AGY reasoning effort": "AGY akıl yürütme düzeyi",
+  "Default AGY model": "Varsayılan AGY modeli",
+  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "Mimari veya kod kontrollerinde ikinci bir görüş almak için yüksek akıl yürütmeyle salt okunur plan ve korumalı alan modunda Antigravity CLI’ye danış."
 }

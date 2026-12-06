@@ -5077,6 +5077,14 @@
     return tier === 'pro' || tier === 'ultra' ? GEMINI_PAID_DRAFT_BUDGET : GEMINI_NATIVE_DRAFT_BUDGET;
   }
   const GEMINI_MCP_MAX_CALLS = 16;
+  const GEMINI_MCP_PARALLEL_READ_LIMIT = 4;
+  const GEMINI_MCP_PURE_READ_CORE_TOOLS = new Set([
+    'read',
+    'view_image',
+    'find',
+    'read_session_document',
+    'inspect_session_document'
+  ]);
   // Gemini can leave aria-busy=true on a fully rendered final JSON code block
   // even after its native Stop control has disappeared. Only the *same* exact
   // broker-ACK-owned assistant's complete self-finish may outlive that stale
@@ -5946,7 +5954,7 @@
     const prefix = hasMainPrimeProtocol
       ? `${GEMINI_MCP_BOOTSTRAP_HEADER}\nAvailable tools (JSON):\n`
       : `${GEMINI_MCP_BOOTSTRAP_HEADER}\n` +
-        'Use only the listed local tools when useful. Every request MUST have an explicit CoS marker: either a `json` fenced code block with the literal top-level `"cos_mcp":true`, or a `cos-mcp` fenced block. Plain JSON, an unmarked code block, or prose mentioning a tool is NOT executed. After one complete marked tool request, CLOSE the fence and END your assistant response immediately. CoS will deliver the real `cos-mcp-result` in a NEW user turn; do not wait inside the same response or claim success beforehand.\n' +
+        `Use only the listed local tools when useful. Every request MUST have an explicit CoS marker: either a \`json\` fenced code block with the literal top-level \`"cos_mcp":true\`, or a \`cos-mcp\` fenced block. Plain JSON, an unmarked code block, or prose mentioning a tool is NOT executed. ${isPrimeScope ? 'After 1-4 complete marked tool requests (independent reads run in parallel; others in order)' : 'After one complete marked tool request'}, CLOSE the fence and END your assistant response immediately. CoS will deliver the real \`cos-mcp-result\` in a NEW user turn; do not wait inside the same response or claim success beforehand.\n` +
         'Preferred request format (copy the marker literally):\n```json\n{"cos_mcp":true,"surface":"core","name":"tool_name","arguments":{}}\n```\n' +
         'Alternative format:\n```cos-mcp\n{"surface":"core","name":"tool_name","arguments":{}}\n```\n' +
         'Available tools (JSON):\n';
@@ -6327,6 +6335,31 @@
     await dispatchGeminiNativeMcpIfSettled();
   }
 
+  function formatGeminiMcpFailure(callId, call, reply) {
+    const detail = String(reply?.data?.error || reply?.error || (reply?.status ? `HTTP ${reply.status}` : 'bridge_unavailable'))
+      .replace(/[\u0000-\u001f]/g, ' ').slice(0, 120);
+    const confirmedComplete = reply?.data?.completed === true;
+    const recoveryId = reply?.data?.recoveryReference?.attachmentId;
+    const safeRecoveryId = typeof recoveryId === 'string' &&
+      /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(recoveryId) ? recoveryId : null;
+    const outcome = confirmedComplete
+      ? `The local tool completed, but its result could not be delivered (${detail}). Do not rerun.`
+      : `The local tool outcome is unknown (${detail}). Do not replay without checking the GemForge ledger.`;
+    return {
+      detail,
+      confirmedComplete,
+      outcome,
+      entry: {
+        callId,
+        surface: call.surface,
+        name: call.name,
+        ok: false,
+        error: detail,
+        output: `${outcome}${safeRecoveryId ? ` Recovery attachment ID: ${safeRecoveryId}.` : ''}`
+      }
+    };
+  }
+
   async function dispatchGeminiMcpBlocks(proof, owner, found) {
     const { conversationId: ownerConversation, commandId, resultTurn } = proof;
     const { blocks } = found;
@@ -6358,19 +6391,75 @@
     const callIdFor = index => `gemini-${stableGeminiMcpHash(JSON.stringify([ownerConversation, commandId, resultTurn, index]))}`;
     const seenCalls = new Set();
     let refreshedMissingPrimeTool = false;
-    for (const block of blocks.slice(0, GEMINI_MCP_MAX_CALLS)) {
+    const capped = blocks.slice(0, GEMINI_MCP_MAX_CALLS);
+    const isListedTool = call => tools.some(tool => tool.surface === call.surface && tool.name === call.name);
+    const isParallelPureRead = call => !call.error && call.surface === 'core' &&
+      GEMINI_MCP_PURE_READ_CORE_TOOLS.has(call.name) && isListedTool(call);
+    const dispatchRequest = (call, callId, suppressInbox = false) => ask({
+      type: 'mcp_bridge_call',
+      surface: call.surface,
+      name: call.name,
+      arguments: call.arguments,
+      conversationId: ownerConversation,
+      callId,
+      agentCommandId: commandId,
+      ...(suppressInbox ? { suppressInbox: true } : {})
+    }, ready);
+    for (let i = 0; i < capped.length; ) {
       if (!ready()) return true;
+      const block = capped[i];
       const call = parseGeminiMcpCall(block);
       const callId = call.callId ?? callIdFor(block.index);
       if (seenCalls.has(callId)) return true;
+      if (primeScope && isParallelPureRead(call)) {
+        const batch = [{ call, callId }];
+        const batchIds = new Set([callId]);
+        for (let j = i + 1; j < capped.length && batch.length < GEMINI_MCP_PARALLEL_READ_LIMIT; j++) {
+          const nextBlock = capped[j];
+          const nextCall = parseGeminiMcpCall(nextBlock);
+          const nextCallId = nextCall.callId ?? callIdFor(nextBlock.index);
+          if (seenCalls.has(nextCallId) || batchIds.has(nextCallId) || !isParallelPureRead(nextCall)) break;
+          batchIds.add(nextCallId);
+          batch.push({ call: nextCall, callId: nextCallId });
+        }
+        if (batch.length >= 2) {
+          for (const item of batch) seenCalls.add(item.callId);
+          const replies = await Promise.all(batch.map((item, idx) => dispatchRequest(item.call, item.callId, idx > 0)));
+          if (!ready()) return true;
+          const settled = batch.map((item, idx) => {
+            const result = geminiMcpReplyText(replies[idx]);
+            return result
+              ? { item, ok: true, entry: { callId: item.callId, surface: item.call.surface, name: item.call.name, ...result } }
+              : { item, ok: false, failure: formatGeminiMcpFailure(item.callId, item.call, replies[idx]) };
+          });
+          if (!outputs.length && !settled.some(row => row.ok || row.failure.confirmedComplete)) {
+            const first = settled[0];
+            emit({ kind: 'chat_error', text: `Gemini local tool call (${first.item.call.surface}.${first.item.call.name}) has an unknown outcome: ${first.failure.detail}. Check GemForge before retrying.` });
+            return true;
+          }
+          let batchFailed = false;
+          for (const row of settled) {
+            if (row.ok) {
+              outputs.push(row.entry);
+            } else {
+              batchFailed = true;
+              outputs.push(row.failure.entry);
+              emit({ kind: 'chat_error', text: `Gemini local tool call (${row.item.call.surface}.${row.item.call.name}): ${row.failure.outcome} Preserving prior completed results.` });
+            }
+          }
+          i += batch.length;
+          if (batchFailed) break;
+          continue;
+        }
+      }
+      i += 1;
       seenCalls.add(callId);
       if (call.error) {
         outputs.push({ callId, ok: false, error: call.error,
           output: call.error.startsWith('Invalid JSON in cos-mcp block:') ? call.error : `The request was not executed: ${call.error}.` });
         continue;
       }
-      if (!tools.some(tool => tool.surface === call.surface && tool.name === call.name) &&
-          primeScope && !refreshedMissingPrimeTool) {
+      if (!isListedTool(call) && primeScope && !refreshedMissingPrimeTool) {
         // Context Mode can turn ON after this document's first Prime catalog
         // was cached. Refresh once when an actual requested Prime tool is
         // missing. MAIN still checks live permissions and document authority.
@@ -6379,35 +6468,25 @@
         if (!ready()) return true;
         if (fresh) tools = fresh;
       }
-      if (!tools.some(tool => tool.surface === call.surface && tool.name === call.name)) {
+      if (!isListedTool(call)) {
         outputs.push({ callId, surface: call.surface, name: call.name, ok: false,
           error: 'tool_not_listed', output: 'The requested tool is not in the current enabled tool catalog.' });
         continue;
       }
-      const reply = await ask({ type: 'mcp_bridge_call', surface: call.surface, name: call.name,
-        arguments: call.arguments, conversationId: ownerConversation, callId, agentCommandId: commandId }, ready);
+      const reply = await dispatchRequest(call, callId);
       if (!ready()) return true;
       const result = geminiMcpReplyText(reply);
       if (!result) {
-        const detail = String(reply?.data?.error || reply?.error || (reply?.status ? `HTTP ${reply.status}` : 'bridge_unavailable'))
-          .replace(/[\u0000-\u001f]/g, ' ').slice(0, 120);
-        const confirmedComplete = reply?.data?.completed === true;
-        const recoveryId = reply?.data?.recoveryReference?.attachmentId;
-        const safeRecoveryId = typeof recoveryId === 'string' &&
-          /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(recoveryId) ? recoveryId : null;
-        const outcome = confirmedComplete
-          ? `The local tool completed, but its result could not be delivered (${detail}). Do not rerun.`
-          : `The local tool outcome is unknown (${detail}). Do not replay without checking the GemForge ledger.`;
+        const failure = formatGeminiMcpFailure(callId, call, reply);
         // Preserve earlier completed results from this batch when a later
         // response is unavailable. Never classify the later call as success
         // or replay it from this native document.
-        if (!outputs.length && !confirmedComplete) {
-          emit({ kind: 'chat_error', text: `Gemini local tool call (${call.surface}.${call.name}) has an unknown outcome: ${detail}. Check GemForge before retrying.` });
+        if (!outputs.length && !failure.confirmedComplete) {
+          emit({ kind: 'chat_error', text: `Gemini local tool call (${call.surface}.${call.name}) has an unknown outcome: ${failure.detail}. Check GemForge before retrying.` });
           return true;
         }
-        outputs.push({ callId, surface: call.surface, name: call.name, ok: false,
-          error: detail, output: `${outcome}${safeRecoveryId ? ` Recovery attachment ID: ${safeRecoveryId}.` : ''}` });
-        emit({ kind: 'chat_error', text: `Gemini local tool call (${call.surface}.${call.name}): ${outcome} Preserving prior completed results.` });
+        outputs.push(failure.entry);
+        emit({ kind: 'chat_error', text: `Gemini local tool call (${call.surface}.${call.name}): ${failure.outcome} Preserving prior completed results.` });
         break;
       }
       outputs.push({ callId, surface: call.surface, name: call.name, ...result });

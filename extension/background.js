@@ -5923,6 +5923,56 @@ async function checkGeminiContextDelivery(message, source) {
     ? { ok: true, authorized: true } : { ok: false, error: 'gemini_context_delivery_revoked' };
 }
 
+const GEMINI_MCP_RESULT_INTENT_HASH = /^[a-f0-9]{64}$/;
+
+async function sha256Hex(value) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function validGeminiIntentHashArray(arr) {
+  if (!Array.isArray(arr) || arr.length > GEMINI_MCP_RESULT_INTENT_LIMIT) return false;
+  for (let i = 0; i < arr.length; i++) {
+    if (!Object.hasOwn(arr, i)) return false;
+    const value = arr[i];
+    if (typeof value !== 'string' || !GEMINI_MCP_RESULT_INTENT_HASH.test(value)) return false;
+  }
+  return true;
+}
+
+function parseGeminiMcpResultIntents(stored) {
+  if (stored === undefined) return { ok: true, commands: {}, legacy: [] };
+  if (Array.isArray(stored)) {
+    return validGeminiIntentHashArray(stored) ? { ok: true, commands: {}, legacy: stored } : { ok: false };
+  }
+  if (!stored || typeof stored !== 'object') return { ok: false };
+  const topKeys = Object.keys(stored);
+  if (topKeys.some(key => key !== 'version' && key !== 'commands' && key !== 'legacy') ||
+      !Object.hasOwn(stored, 'version') || stored.version !== 2 ||
+      !Object.hasOwn(stored, 'commands') || !stored.commands ||
+      typeof stored.commands !== 'object' || Array.isArray(stored.commands)) {
+    return { ok: false };
+  }
+  const commandEntries = Object.entries(stored.commands);
+  if (commandEntries.length > GEMINI_MCP_RESULT_INTENT_LIMIT) return { ok: false };
+  const commands = {};
+  for (let i = 0; i < commandEntries.length; i++) {
+    const [key, value] = commandEntries[i];
+    if (!GEMINI_MCP_RESULT_INTENT_HASH.test(key) || !Number.isSafeInteger(value) ||
+        value < 0 || value >= GEMINI_MCP_RESULT_INTENT_LIMIT) {
+      return { ok: false };
+    }
+    commands[key] = value;
+  }
+  let legacy = [];
+  if (Object.hasOwn(stored, 'legacy') && stored.legacy !== undefined) {
+    if (!validGeminiIntentHashArray(stored.legacy)) return { ok: false };
+    legacy = stored.legacy;
+  }
+  if (commandEntries.length + legacy.length > GEMINI_MCP_RESULT_INTENT_LIMIT) return { ok: false };
+  return { ok: true, commands, legacy };
+}
+
 function armGeminiMcpResultIntent(message, source) {
   const { conversationId, agentCommandId, resultTurn } = message;
   const contextCallIds = message.contextCallIds;
@@ -5949,20 +5999,35 @@ function armGeminiMcpResultIntent(message, source) {
   const operation = geminiMcpResultIntentWrites.then(async () => {
     try {
       if (!(await current())) return { ok: false, error: 'stale_document' };
-      const identity = JSON.stringify([conversationId, agentCommandId, resultTurn]);
-      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(identity));
-      const key = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
       const stored = (await chrome.storage.local.get(GEMINI_MCP_RESULT_INTENTS))[GEMINI_MCP_RESULT_INTENTS];
-      const intents = stored === undefined ? [] : stored;
-      if (!Array.isArray(intents) || intents.length > GEMINI_MCP_RESULT_INTENT_LIMIT ||
-          intents.some(value => typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value))) {
-        return { ok: false, error: 'gemini_result_intent_storage_invalid' };
+      const parsed = parseGeminiMcpResultIntents(stored);
+      if (!parsed.ok) return { ok: false, error: 'gemini_result_intent_storage_invalid' };
+      const cmdHash = await sha256Hex(JSON.stringify([conversationId, agentCommandId]));
+      if (parsed.legacy.length > 0) {
+        const legacyKey = await sha256Hex(JSON.stringify([conversationId, agentCommandId, resultTurn]));
+        if (parsed.legacy.includes(legacyKey)) return { ok: false, error: 'gemini_result_already_armed' };
       }
-      if (intents.includes(key)) return { ok: false, error: 'gemini_result_already_armed' };
-      // Eviction would reopen an earlier Send. Full storage refuses new grants.
-      if (intents.length === GEMINI_MCP_RESULT_INTENT_LIMIT) return { ok: false, error: 'gemini_result_intent_capacity' };
+      const nextCommands = parsed.commands;
+      if (Object.hasOwn(nextCommands, cmdHash) && resultTurn <= nextCommands[cmdHash]) {
+        return { ok: false, error: 'gemini_result_already_armed' };
+      }
+      delete nextCommands[cmdHash];
+      nextCommands[cmdHash] = resultTurn;
+      const commandKeys = Object.keys(nextCommands);
+      while (commandKeys.length > GEMINI_MCP_RESULT_INTENT_LIMIT) {
+        delete nextCommands[commandKeys.shift()];
+      }
+      // Preserve pre-upgrade legacy hashes; evict only the oldest hash(es) when total entries
+      // would exceed GEMINI_MCP_RESULT_INTENT_LIMIT so full legacy profiles never stay bricked.
+      const maxLegacy = Math.max(0, GEMINI_MCP_RESULT_INTENT_LIMIT - commandKeys.length);
+      const nextLegacy = parsed.legacy.length > maxLegacy
+        ? parsed.legacy.slice(parsed.legacy.length - maxLegacy)
+        : parsed.legacy;
+      const nextStored = nextLegacy.length > 0
+        ? { version: 2, commands: nextCommands, legacy: nextLegacy }
+        : { version: 2, commands: nextCommands };
       if (!(await current())) return { ok: false, error: 'stale_document' };
-      await chrome.storage.local.set({ [GEMINI_MCP_RESULT_INTENTS]: [...intents, key] });
+      await chrome.storage.local.set({ [GEMINI_MCP_RESULT_INTENTS]: nextStored });
       if (!(await current())) return { ok: false, error: 'stale_document' };
       if (typeof mainGeminiGrantPresent === 'function' && mainGeminiGrantPresent() &&
           typeof ensureMainGeminiTabRendering === 'function') {
@@ -6409,7 +6474,8 @@ const HANDLERS = {
     if (!serializedArguments || serializedArguments.length > 64_000) return { ok: false, error: 'mcp_arguments_too_large' };
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
     const body = JSON.stringify({ surface, name, arguments: args, conversationId, provider: 'gemini',
-      agentCommandId, callId, source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch } });
+      agentCommandId, callId, ...(message.suppressInbox === true ? { suppressInbox: true } : {}),
+      source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch } });
     const result = await call('/mcp-bridge/call', {
       method: 'POST', body, timeoutMs: GEMINI_MCP_REQUEST_TIMEOUT_MS
     });

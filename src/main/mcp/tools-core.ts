@@ -2555,13 +2555,17 @@ async function expandGlob(
 
   // `**` walks with Codex's bounded breadth-first walk; a single-level pattern needs one
   // directory read and nothing more.
+  const matcher = globToRegExp(rest, false);
+  const prefixLength = resolved.virtual.length + 1;
   let candidates: string[];
   let scanTruncated = false;
   if (rest.includes('**')) {
+    let seenMatches = 0;
     const walked = await walkFiles(resolved.real, resolved.virtual, {
       maxEntries: GLOB_SCAN_LIMIT,
       exclude: DEFAULT_EXCLUDES,
-      fs: projectFs
+      fs: projectFs,
+      shouldStop: (virtualFile) => matcher.test(virtualFile.slice(prefixLength)) && ++seenMatches > MAX_GLOB_MATCHES
     });
     candidates = walked.files;
     scanTruncated = walked.truncated;
@@ -2571,8 +2575,6 @@ async function expandGlob(
     scanTruncated = listed.truncated;
   }
 
-  const matcher = globToRegExp(rest, false);
-  const prefixLength = resolved.virtual.length + 1;
   const matches: string[] = [];
   for (const candidate of candidates) {
     if (!matcher.test(candidate.slice(prefixLength))) continue;

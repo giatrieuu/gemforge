@@ -248,6 +248,12 @@ interface OpenSession {
   journalStat: SessionFileStatSnapshot | null;
   /** Whether `journalStat` has been captured (`false` = never verified yet, `true` + `null` = confirmed absent/ENOENT). */
   journalStatKnown: boolean;
+  /** True while a serialized `appendEvent` is between `fs.appendFile` and `tail.push`. */
+  journalWriting?: boolean;
+  /** Monotonic counter bumped around local journal writes so concurrent tail hydration cannot commit stale snapshots. */
+  journalWriteGen?: number;
+  /** In-flight coalesced tail hydration promise for this live entry. */
+  tailHydration?: Promise<void>;
   /** Highest durable journal/message seq already reflected by `summary`. */
   historySeq: number;
   /** Recent durable events, so incremental /activity polls do not reread the whole JSONL. */
@@ -1159,10 +1165,26 @@ async function readDurableSnapshot(id: string): Promise<DurableSessionSnapshot |
 }
 
 async function readAuthoritativeSummary(id: string): Promise<SessionSummary | null> {
+  assertSessionId(id);
   const live = open.get(id);
   if (live) return live.summary;
   const becomingLive = opening.get(id);
   if (becomingLive) return (await becomingLive).summary;
+  if (!reconciling.has(id)) {
+    const fresh = await tryReadFreshCatalogSummary(id);
+    const nowOpen = open.get(id);
+    if (nowOpen) return { ...nowOpen.summary };
+    if (fresh) {
+      const diskLastSeq = await lastSeqOnDisk(id).catch(() => -1);
+      const openedDuringSeq = open.get(id);
+      if (openedDuringSeq) return { ...openedDuringSeq.summary };
+      const nowOpening = opening.get(id);
+      if (nowOpening) return { ...(await nowOpening).summary };
+      if (diskLastSeq >= 0 && diskLastSeq <= fresh.historySeq && (fresh.hasCanonical || diskLastSeq === fresh.historySeq)) {
+        return fresh.summary;
+      }
+    }
+  }
   const snapshot = await readDurableSnapshot(id);
   if (!snapshot) return null;
   // If a process-lifetime catalog already exists, or one is concurrently being built and may
@@ -1459,6 +1481,8 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
         throw new Error('Session event is too large to store');
       }
       const prevStat: EventsLogStat = entry.journalStatKnown ? entry.journalStat : 'error';
+      entry.journalWriting = true;
+      entry.journalWriteGen = (entry.journalWriteGen ?? 0) + 1;
       try {
         await fs.appendFile(path.join(sessionDir(sessionId), 'events.jsonl'), line, 'utf8');
       } catch (error) {
@@ -1476,6 +1500,7 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
         const durableSeq = await lastSeqOnDisk(sessionId).catch(() => 0);
         if (durableSeq < full.seq) {
           entry.nextSeq = Math.max(entry.nextSeq, durableSeq + 1);
+          entry.journalWriting = false;
           throw error;
         }
         logWarn(`session ${sessionId}: append reported an error after sequence ${full.seq} was already durable`);
@@ -1504,6 +1529,7 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
         const removed = entry.tail.splice(0, entry.tail.length - MAX_EVENT_TAIL);
         entry.tailFrom = removed[removed.length - 1]!.seq + 1;
       }
+      entry.journalWriting = false;
       applyToSummary(entry.summary, full);
       if (full.kind === 'user_message' || entry.summary.timelineTurns !== prevTurns) {
         entry.questionRevision = allocateQuestionRevision();
@@ -1515,6 +1541,7 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
     entry.queue = write.then(
       () => undefined,
       (err: Error) => {
+        entry.journalWriting = false;
         logError(`session append failed: ${err.message}`);
       }
     );
@@ -2087,6 +2114,8 @@ export async function reviseProvisionalCall(sessionId: string, callId: string,
       await fs.rm(path.join(sessionDir(sessionId), 'messages', name), { force: true });
       entry.messages.delete(key);
     }
+    entry.journalWriteGen = (entry.journalWriteGen ?? 0) + 1;
+    entry.questionRevision = allocateQuestionRevision();
     entry.summary = await rebuildSummaryFromHistory(sessionId, entry.messages, entry.summary, entry.historySeq, true);
     // Canonical calls are read from messages; an old incremental tail must not replay one.
     entry.tail = entry.tail.filter(event => event.kind !== 'tool_call' || event.call.callId !== callId);
@@ -2153,7 +2182,7 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
   // /activity is an incremental feed. Canonical messages use their latest revision seq for
   // the cursor while preserving their first-appearance time/origin for chronology.
   const active = open.get(sessionId);
-  const timeline = active?.summary ?? (await readDurableSnapshot(sessionId))?.summary;
+  const timeline = active?.summary ?? (await readAuthoritativeSummary(sessionId));
   const activeTailVerified = Boolean(
     sessionTailCacheEnabled &&
     options.from === undefined && active && active.activityHydrated && active.journalStatKnown &&
@@ -2381,10 +2410,7 @@ const latestQuestionScans = new Map<string, { revision: number; turns: unknown; 
 
 async function latestAuthoredQuestion(sessionId: string, turns: TimelineTurns | undefined): Promise<UserMessageEvent | undefined> {
   const active = open.get(sessionId);
-  const journalUnmodified = Boolean(
-    sessionTailCacheEnabled && active && active.journalStatKnown &&
-    sameFileStat(await statSessionEventsLogStrict(sessionId), active.journalStat)
-  );
+  const journalUnmodified = Boolean(active && await ensureVerifiedTail(sessionId, active));
   const revision = active && journalUnmodified ? active.questionRevision : undefined;
   const cached = latestQuestionCache.get(sessionId);
   if (revision !== undefined && cached && cached.revision === revision && cached.turns === turns) return cached.message;
@@ -2396,10 +2422,12 @@ async function latestAuthoredQuestion(sessionId: string, turns: TimelineTurns | 
     before: Number.POSITIVE_INFINITY,
     acceptEvent: (event: SessionEvent) => !isInternalMcpResultMessage(event) && !injectedUserMessage(event, turns)
   };
-  const fromTail = !shared && sessionTailCacheEnabled && active && active.activityHydrated && journalUnmodified
+  const fromTail = !shared && active && journalUnmodified
     ? selectRecentFromTail(active, 1, queryOpts)
     : null;
-  const scan = shared ?? (fromTail !== null ? Promise.resolve(fromTail) : readRecentEventsFromDisk(sessionId, 1, queryOpts));
+  const scan = shared ?? (fromTail !== null
+    ? Promise.resolve(fromTail)
+    : readRecentEventsFromDisk(sessionId, 1, { ...queryOpts, bypassTailCache: true }));
   if (!shared && fromTail === null && revision !== undefined) {
     const entry = { revision, turns, scan };
     latestQuestionScans.set(sessionId, entry);
@@ -2812,6 +2840,86 @@ export function setSessionTailCacheEnabledForTest(enabled: boolean): void {
   sessionTailCacheEnabled = enabled;
 }
 
+/** Coalesced bounded reverse-scan hydration of `entry.tail`, safe against concurrent local/external writes. */
+async function hydrateEntryTail(
+  sessionId: string,
+  entry: OpenSession,
+  options?: { populateOnUnstable?: boolean }
+): Promise<void> {
+  if (entry.tailHydration) {
+    await entry.tailHydration;
+    if (!options?.populateOnUnstable || (entry.activityHydrated && entry.journalStatKnown) || open.get(sessionId) !== entry) {
+      return;
+    }
+  }
+  if (entry.journalWriting) return;
+  const run = (async () => {
+    const seqBefore = entry.nextSeq;
+    const writeGenBefore = entry.journalWriteGen ?? 0;
+    const preCanonicalKeys = new Set(entry.messages.keys());
+    const statBefore = await statSessionEventsLogStrict(sessionId);
+    const recent = await readRecentEventsFromDisk(sessionId, MAX_EVENT_TAIL, { bypassTailCache: true });
+    const statAfter = await statSessionEventsLogStrict(sessionId);
+    if (open.get(sessionId) !== entry) return;
+    const statStable = statBefore !== 'error' && statAfter !== 'error' && sameFileStat(statBefore, statAfter);
+    const localUnchanged = entry.nextSeq === seqBefore && !entry.journalWriting && (entry.journalWriteGen ?? 0) === writeGenBefore;
+    if (!localUnchanged || (!statStable && !options?.populateOnUnstable)) {
+      entry.journalStat = null;
+      entry.journalStatKnown = false;
+      entry.questionRevision = allocateQuestionRevision();
+      return;
+    }
+    // `readRecentEventsFromDisk` returns projected chronology order; `selectRecentFromTail`
+    // relies on ascending `seq` for its backwards early-break. Exclude keys that were canonical
+    // before OR after the scan so a row deleted mid-hydration cannot resurrect into `entry.tail`.
+    entry.tail = recent
+      .filter((event) => {
+        const key = messageKey(event);
+        return !(key && (preCanonicalKeys.has(key) || entry.messages.has(key)));
+      })
+      .sort((a, b) => a.seq - b.seq);
+    // Old canonical messages do not prove that intervening journal rows fitted inside
+    // the byte budget. Only the retained journal suffix establishes cursor coverage.
+    entry.tailFrom = entry.tail.reduce((first, event) => Math.min(first, event.seq), entry.nextSeq);
+    if (statStable) {
+      entry.journalStat = statAfter;
+      entry.journalStatKnown = true;
+    } else {
+      entry.journalStat = null;
+      entry.journalStatKnown = false;
+    }
+    entry.activityHydrated = true;
+    // Invalidate any cached authored question from prior unverified/external disk state.
+    entry.questionRevision = allocateQuestionRevision();
+  })();
+  entry.tailHydration = run;
+  try {
+    await run;
+  } finally {
+    if (entry.tailHydration === run) entry.tailHydration = undefined;
+  }
+}
+
+/** Verifies `entry.tail` against `events.jsonl`, lazily hydrating cold or invalidated live entries. */
+async function ensureVerifiedTail(sessionId: string, entry: OpenSession): Promise<boolean> {
+  if (!sessionTailCacheEnabled) return false;
+  if (entry.tailHydration || !entry.activityHydrated || !entry.journalStatKnown) {
+    await hydrateEntryTail(sessionId, entry);
+  }
+  if (open.get(sessionId) !== entry || !entry.activityHydrated || !entry.journalStatKnown) return false;
+  const currentStat = await statSessionEventsLogStrict(sessionId);
+  if (open.get(sessionId) !== entry) return false;
+  if (sameFileStat(currentStat, entry.journalStat)) return true;
+  if (entry.journalWriting) return false;
+  entry.journalStat = null;
+  entry.journalStatKnown = false;
+  entry.questionRevision = allocateQuestionRevision();
+  if (currentStat === 'error') return false;
+  await hydrateEntryTail(sessionId, entry);
+  return open.get(sessionId) === entry && entry.activityHydrated && entry.journalStatKnown &&
+    sameFileStat(await statSessionEventsLogStrict(sessionId), entry.journalStat);
+}
+
 async function readRecentEventsFromDisk(
   sessionId: string,
   limit: number,
@@ -2821,9 +2929,7 @@ async function readRecentEventsFromDisk(
 ): Promise<SessionEvent[]> {
   const cap = Math.max(1, Math.min(MAX_EVENT_TAIL, Math.floor(limit)));
   const active = open.get(sessionId);
-  if (sessionTailCacheEnabled && !options.bypassTailCache &&
-      active && active.activityHydrated && active.journalStatKnown &&
-      sameFileStat(await statSessionEventsLogStrict(sessionId), active.journalStat)) {
+  if (sessionTailCacheEnabled && !options.bypassTailCache && active && await ensureVerifiedTail(sessionId, active)) {
     const fromTail = selectRecentFromTail(active, cap, options);
     if (fromTail !== null) return fromTail;
   }
@@ -2952,7 +3058,7 @@ async function readRecentEventsFromDisk(
   candidates.sort((left, right) => sequence(left) - sequence(right));
   const selected = forward ? candidates.slice(0, cap) : candidates.slice(Math.max(0, candidates.length - cap));
   reportUnreadableRecentEvents(sessionId, damaged, cursor === 0 && scanning());
-  const timeline = active?.summary ?? (await readDurableSnapshot(sessionId))?.summary;
+  const timeline = active?.summary ?? (await readAuthoritativeSummary(sessionId));
   return chronological(projectTimeline(selected, timeline?.timelineTurns, timeline?.requestTurns, messages.values()));
 }
 
@@ -2967,23 +3073,9 @@ export async function readActivityEvents(sessionId: string, since: number, limit
 }> {
   const entry = await ensureOpen(sessionId);
   return enqueueSessionOperation(entry, 'activity read', async () => {
-    if (!entry.activityHydrated) {
-      const statBefore = await statSessionEventsLogStrict(sessionId);
-      const recent = await readRecentEventsFromDisk(sessionId, MAX_EVENT_TAIL, { bypassTailCache: true });
-      const statAfter = await statSessionEventsLogStrict(sessionId);
-      // `readRecentEventsFromDisk` returns projected chronology order; `selectRecentFromTail`
-      // relies on ascending `seq` for its backwards early-break.
-      entry.tail = recent
-        .filter((event) => !(messageKey(event) && entry.messages.has(messageKey(event)!)))
-        .sort((a, b) => a.seq - b.seq);
-      // Old canonical messages do not prove that intervening journal rows fitted inside
-      // the byte budget. Only the retained journal suffix establishes cursor coverage.
-      entry.tailFrom = entry.tail.reduce((first, event) => Math.min(first, event.seq), entry.nextSeq);
-      if (statBefore !== 'error' && statAfter !== 'error' && sameFileStat(statBefore, statAfter)) {
-        entry.journalStat = statAfter;
-        entry.journalStatKnown = true;
-      }
-      entry.activityHydrated = true;
+    if (entry.tailHydration) await entry.tailHydration;
+    if (open.get(sessionId) === entry && (!entry.activityHydrated || !entry.journalStatKnown)) {
+      await hydrateEntryTail(sessionId, entry, { populateOnUnstable: true });
     }
     const cap = Math.max(1, Math.min(MAX_EVENT_TAIL, Math.floor(limit)));
     const cursor = Number.isFinite(since) ? Math.max(0, since) : 0;
@@ -3214,6 +3306,7 @@ export async function rewriteUnattributedToolCalls(
     await fs.writeFile(tmp, kept.map((event) => `${JSON.stringify(event)}\n`).join(''), 'utf8');
     entry.journalStat = null;
     entry.journalStatKnown = false;
+    entry.journalWriteGen = (entry.journalWriteGen ?? 0) + 1;
     entry.questionRevision = allocateQuestionRevision();
     await fs.rename(tmp, target);
 
@@ -3253,6 +3346,7 @@ export async function rewriteUnattributedToolCalls(
     entry.tail = kept.slice(-MAX_EVENT_TAIL);
     entry.tailFrom = entry.tail[0]?.seq ?? entry.nextSeq;
     entry.activityHydrated = true;
+    entry.journalWriteGen = (entry.journalWriteGen ?? 0) + 1;
     const rewrittenStat = await statSessionEventsLogStrict(sessionId);
     if (rewrittenStat !== 'error') {
       entry.journalStat = rewrittenStat;
@@ -3487,24 +3581,37 @@ async function readMeta(id: string): Promise<SessionSummary | null> {
  * Equal clocks, old schemas, unreadable metadata and any newer history keep the existing
  * full recovery path. No guessed summary is allowed to suppress crash reconciliation.
  */
-async function readCatalogSummary(id: string): Promise<SessionSummary | null> {
+async function tryReadFreshCatalogSummary(
+  id: string
+): Promise<{ summary: SessionSummary; historySeq: number; hasCanonical: boolean } | null> {
   const dir = sessionDir(id);
   try {
     const metadata = await fs.stat(path.join(dir, 'meta.json'));
     const checkpoint = normalizeSummary(id, await fs.readFile(path.join(dir, 'meta.json'), 'utf8'));
     if (checkpoint && checkpoint.historySeq !== null && checkpoint.canonicalProjectionCurrent && checkpoint.tokenEstimateCurrent &&
         !checkpoint.outcomeCountersMissing && !checkpoint.activityBoundaryMissing && !checkpoint.workerLineMissing &&
-        checkpoint.summary.finishTurn !== undefined && !legacyContextTitle(checkpoint.summary) &&
+        checkpoint.summary.timelineTurns !== undefined &&
+        checkpoint.summary.requestTurns !== undefined &&
+        checkpoint.summary.nativeQuestion !== undefined &&
+        checkpoint.summary.finishTurn !== undefined &&
+        !legacyContextTitle(checkpoint.summary) &&
         // Old Plan helpers and project page titles are repaired by the full read below, once.
         !legacyLabelPending(checkpoint.summary)) {
-      const mutations = await Promise.all(['events.jsonl', 'messages.json', 'messages'].map(async name => {
-        try { return (await fs.stat(path.join(dir, name))).mtimeMs; }
-        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0; throw error; }
+      const stats = await Promise.all(['events.jsonl', 'messages.json', 'messages'].map(async name => {
+        try { return await fs.stat(path.join(dir, name)); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
       }));
-      if (metadata.mtimeMs > 0 && mutations.every(at => at < metadata.mtimeMs)) return checkpoint.summary;
+      if (metadata.mtimeMs > 0 && stats.every(stat => (stat?.mtimeMs ?? 0) < metadata.mtimeMs)) {
+        const hasCanonical = (stats[1]?.size ?? 0) > 2 || stats[2] !== null;
+        return { summary: checkpoint.summary, historySeq: checkpoint.historySeq, hasCanonical };
+      }
     }
   } catch { /* Existing full reconstruction owns missing/corrupt/uncertain checkpoints. */ }
-  return (await readDurableSnapshot(id))?.summary ?? null;
+  return null;
+}
+
+async function readCatalogSummary(id: string): Promise<SessionSummary | null> {
+  return (await tryReadFreshCatalogSummary(id))?.summary ?? (await readDurableSnapshot(id))?.summary ?? null;
 }
 
 function addAttachment(map: Map<string, Set<string>>, conversationId: string, sessionId: string): void {

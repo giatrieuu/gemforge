@@ -196,10 +196,11 @@ function projectRelative(value: string, prefix: string): string | null {
   return safe.startsWith(`${prefix}/`) ? safe.slice(prefix.length + 1) : null;
 }
 
-export async function repositoryContext(projectId: string): Promise<RepositoryContext | null> {
+export async function repositoryContext(projectId: string, options?: { timeoutMs?: number }): Promise<RepositoryContext | null> {
   if ((await getProject(projectId))?.remote) throw new Error('Git changes of a project on a server are not shown in the app yet.');
   const project = await projectFileTarget(projectId, '', { allowRoot: true });
-  const result = await runGit(project.real, ['rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir']);
+  const runOptions = options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : undefined;
+  const result = await runGit(project.real, ['rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir'], undefined, runOptions);
   if (result.code !== 0) {
     if (/not a git repository/i.test(result.stderr)) return null;
     throw new Error(result.stderr || 'Git repository could not be inspected');

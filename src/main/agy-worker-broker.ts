@@ -2,9 +2,9 @@
  * Scoped, ephemeral loopback worker broker for GemForge AGY Prime sessions.
  *
  * Allows an AGY Prime subprocess (`--mode auto --sandbox`) to spawn, message, read reports from,
- * and acknowledge ChatGPT Web (`Profile 2`) and Gemini Web (`Profile 8`) sub-agent workers
- * without requiring the global Control API to be enabled and without mutating global
- * `~/.gemini/` configuration files.
+ * wait for changes on, and acknowledge ChatGPT Web (`Profile 2`) and Gemini Web (`Profile 8`)
+ * sub-agent workers without requiring the global Control API to be enabled and without mutating
+ * global `~/.gemini/` configuration files.
  *
  * Security invariants:
  * - Binds strictly to `127.0.0.1:0` (ephemeral loopback port).
@@ -24,62 +24,31 @@ import { promises as fsp } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { app } from 'electron';
-import { z } from 'zod';
 import type { BrowserProvider } from '../shared/chat-provider.js';
-import { geminiWorkerModel, requiredGeminiAccount } from '../shared/gemini-account-routing.js';
-import { acceptAgentMutation, measureSleepingWorkers, spawnAgentWorkers } from './agent-admission.js';
-import {
-  acknowledgeLocalReports,
-  offerMessagesForCaller,
-  persistCriticalSwarmNow,
-  requestWorkerBootstraps,
-  requestWorkerRevivals,
-  stageMessages,
-  stageQueuedWorkerRevivalForCaller,
-  statusForCaller,
-  type Caller
-} from './agents.js';
-import { effectiveCapabilities, getConfig } from './config.js';
+import { statusForCaller, type Caller } from './agents.js';
+import { getConfig } from './config.js';
 import { logInfo, logWarn } from './logger.js';
-import { projectWorkspace } from './projects.js';
 import { redactSecretText } from './redaction.js';
-import { findSessionByConversation } from './session/store.js';
+import {
+  ackBrokerReports,
+  checkQueuedGeminiRevivalEligible,
+  listBrokerWorkers,
+  messageBrokerWorkers,
+  offerBrokerReports,
+  parseStrictQueryParams,
+  resumeQueuedBrokerWorker,
+  spawnBrokerWorkers,
+  waitForBrokerWorkerChanges,
+  workerAckSchema,
+  workerMessageSchema,
+  workerResumeQueuedSchema,
+  workerRunFieldSchema,
+  workerSpawnSchema,
+  workerWaitQuerySchema
+} from './worker-broker-ops.js';
 
 const MAX_BODY_BYTES = 128 * 1024;
-const uuid = z.string().uuid().refine(value => value === value.toLowerCase());
-const runField = { runId: uuid.optional() };
-
-const spawnSchema = z.object({
-  ...runField,
-  projectId: uuid.optional(),
-  context: z.string().max(4000).optional(),
-  workers: z.array(z.object({
-    label: z.string().trim().min(1).max(60).optional(),
-    task: z.string().trim().min(1).max(4000),
-    provider: z.enum(['chatgpt', 'gemini']).optional(),
-    model: z.string().trim().max(80).optional(),
-    reasoning_effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'pro']).optional()
-  }).strict()).min(1).max(8)
-}).strict();
-
-const messageSchema = z.object({
-  ...runField,
-  messages: z.array(z.object({
-    to: z.string().regex(/^worker-[1-9][0-9]{0,5}$/),
-    text: z.string().trim().min(1).max(4000),
-    label: z.string().trim().min(1).max(60).optional()
-  }).strict()).min(1).max(16)
-}).strict();
-
-const ackSchema = z.object({
-  ...runField,
-  messageIds: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,100}$/)).min(1).max(128)
-}).strict();
-
-const resumeQueuedSchema = z.object({
-  ...runField,
-  workerId: z.string().regex(/^worker-[1-9][0-9]{0,5}$/)
-}).strict();
+const MAX_WAITERS_PER_LEASE = 4;
 
 interface WorkerLease {
   runId: string;
@@ -91,6 +60,8 @@ interface WorkerLease {
   ticketPath: string;
   closed: boolean;
   opChain: Promise<unknown>;
+  waitCancels: Set<() => void>;
+  scrub: (text: string) => string;
 }
 
 export interface AgyWorkerLeaseHandle {
@@ -120,6 +91,12 @@ function serializeLease<T>(lease: WorkerLease, fn: () => Promise<T>): Promise<T>
   const next = lease.opChain.then(fn, fn);
   lease.opChain = next.then(() => undefined, () => undefined);
   return next;
+}
+
+function cancelLeaseWaiters(lease: WorkerLease): void {
+  const cancels = [...lease.waitCancels];
+  lease.waitCancels.clear();
+  for (const cancel of cancels) cancel();
 }
 
 export function setAgyWorkerReadinessHook(hook: ProviderReadinessHook | null): void {
@@ -178,7 +155,7 @@ function authenticateLease(req: http.IncomingMessage): WorkerLease | null {
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
-  if (res.writableEnded) return;
+  if (res.writableEnded || res.destroyed) return;
   const buf = Buffer.from(JSON.stringify(body), 'utf8');
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -252,76 +229,72 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   const url = new URL(req.url ?? '/', 'http://127.0.0.1');
   const route = url.pathname;
   const method = (req.method ?? 'GET').toUpperCase();
+  const assertLease = () => assertEnabled(lease);
 
   try {
-    assertEnabled(lease);
+    assertLease();
 
     if (method === 'GET' && (route === '/workers' || route === '/workers/reports')) {
-      const rawRunId = url.searchParams.get('runId') ?? undefined;
-      const runParsed = z.object(runField).safeParse(rawRunId ? { runId: rawRunId } : {});
-      if (!runParsed.success) {
+      const query = parseStrictQueryParams(url.searchParams, workerRunFieldSchema);
+      if (!query.ok) {
         sendJson(res, 400, { error: 'invalid_query' });
         return;
       }
-      const caller = makeCaller(lease, runParsed.data.runId);
-      if (route === '/workers') {
-        await measureSleepingWorkers(caller);
-        assertEnabled(lease);
-        const current = statusForCaller(caller);
-        const workers = [];
-        for (const worker of current.state.agents.filter(agent => agent.role === 'worker')) {
-          const session = worker.conversationId
-            ? await findSessionByConversation(worker.conversationId, { requireUnique: true })
-            : null;
-          workers.push({
-            id: worker.id,
-            runId: worker.runId ?? null,
-            label: worker.label,
-            provider: worker.provider,
-            model: worker.model,
-            reasoningEffort: worker.reasoningEffort,
-            state: worker.state,
-            conversationId: worker.conversationId,
-            sessionId: session?.id ?? null,
-            revivable: worker.revivable,
-            pending: worker.pending,
-            awaitingAck: worker.awaitingAck,
-            contextTokens: worker.contextTokens
-          });
-        }
-        sendJson(res, 200, {
-          runId: current.runId,
-          freeWorkerSlots: current.freeWorkerSlots,
-          retainedHistory: current.state.retainedHistory === true,
-          workers
-        });
+      const caller = makeCaller(lease, query.data.runId);
+      const body = route === '/workers'
+        ? await listBrokerWorkers(caller, assertLease, { includeWorkerMeta: true })
+        : offerBrokerReports(caller, lease.scrub);
+      sendJson(res, 200, body);
+      return;
+    }
+
+    if (method === 'GET' && route === '/workers/wait') {
+      const query = parseStrictQueryParams(url.searchParams, workerWaitQuerySchema);
+      if (!query.ok) {
+        sendJson(res, 400, { error: 'invalid_query' });
         return;
       }
-      statusForCaller(caller);
-      const offered = offerMessagesForCaller(caller)?.messages ?? [];
-      sendJson(res, 200, {
-        messages: offered.map(message => ({
-          id: message.id,
-          runId: message.runId ?? caller.runId ?? null,
-          from: message.from,
-          time: message.time,
-          text: redactSecretText(message.text)
-        }))
+      if (lease.waitCancels.size >= MAX_WAITERS_PER_LEASE) {
+        sendJson(res, 503, { error: 'waiter_capacity_exceeded' });
+        return;
+      }
+      const isDisconnected = () => res.destroyed || res.writableEnded || (!req.complete && req.destroyed);
+      const result = await waitForBrokerWorkerChanges({
+        getCaller: () => makeCaller(lease, query.data.runId),
+        assertCurrent: assertLease,
+        ids: query.data.ids,
+        timeoutMs: query.data.timeoutMs,
+        sinceVersion: query.data.sinceVersion,
+        includeWorkerMeta: true,
+        scrub: lease.scrub,
+        isDisconnected,
+        registerCancel: (cancel) => {
+          const onReqClose = () => { if (!req.complete) cancel(); };
+          const onResClose = () => { if (!res.writableEnded) cancel(); };
+          lease.waitCancels.add(cancel);
+          req.on('close', onReqClose);
+          res.on('close', onResClose);
+          if (isDisconnected()) cancel();
+          return () => {
+            lease.waitCancels.delete(cancel);
+            req.off('close', onReqClose);
+            res.off('close', onResClose);
+          };
+        }
       });
+      if (result) sendJson(res, 200, result);
       return;
     }
 
     if (method === 'POST' && route === '/workers/spawn') {
-      const raw = await readJsonBody(req);
-      const parsed = spawnSchema.safeParse(raw);
+      const parsed = workerSpawnSchema.safeParse(await readJsonBody(req));
       if (!parsed.success) {
         sendJson(res, 400, { error: 'invalid_body', detail: parsed.error.issues[0]?.message });
         return;
       }
       const body = parsed.data;
-      const cfg = getConfig();
       // Confine spawned workers strictly to the owning AGY session's project when bound or locked.
-      if (cfg.ui.projectLock === true && !lease.projectId) {
+      if (getConfig().ui.projectLock === true && !lease.projectId) {
         sendJson(res, 409, { error: 'project_lock_active' });
         return;
       }
@@ -333,60 +306,33 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       const providers = [...new Set(body.workers.map(w => (w.provider === 'gemini' ? 'gemini' : 'chatgpt') as BrowserProvider))];
       if (readinessHook) {
         await readinessHook(providers);
-        assertEnabled(lease);
+        assertLease();
       }
-      const result = await serializeLease(lease, async () => {
-        assertEnabled(lease);
-        const roots = JSON.stringify(getConfig().roots);
-        const workspace = effectiveProjectId ? await projectWorkspace(effectiveProjectId) : null;
-        const caller = makeCaller(lease, body.runId);
-        const spawned = await spawnAgentWorkers(
-          { caller, projectId: effectiveProjectId, context: body.context, workers: body.workers },
-          async () => workspace,
-          () => {
-            const caps = effectiveCapabilities(getConfig());
-            return caps.command && caps.create && caps.edit;
-          },
-          {
-            workspace,
-            assertCurrent: () => {
-              assertEnabled(lease);
-              if (workspace && JSON.stringify(getConfig().roots) !== roots) {
-                throw Object.assign(new Error('project_roots_changed'), { status: 409 });
-              }
-            },
-            validate: async () => {
-              if (effectiveProjectId) await projectWorkspace(effectiveProjectId);
-            }
-          }
-        );
-        requestWorkerBootstraps(spawned.created.map(worker => worker.id), spawned.runId);
-        return spawned;
+      const spawned = await serializeLease(lease, async () => {
+        assertLease();
+        return spawnBrokerWorkers({
+          caller: makeCaller(lease, body.runId),
+          projectId: effectiveProjectId,
+          context: body.context,
+          workers: body.workers,
+          assertCurrent: assertLease,
+          includeWorkerMeta: true
+        });
       });
-      logInfo(`agy-broker: spawned ${result.created.length} worker(s) for session ${lease.sessionId} (run=${result.runId})`);
-      sendJson(res, 202, {
-        runId: result.runId,
-        workers: result.created.map(worker => ({
-          id: worker.id,
-          label: worker.label,
-          provider: worker.provider,
-          state: worker.state
-        })),
-        notes: [...(result.defaultNotes ?? []), ...result.isolationNotes]
-      });
+      logInfo(`agy-broker: spawned ${spawned.workers.length} worker(s) for session ${lease.sessionId} (run=${spawned.runId})`);
+      sendJson(res, 202, spawned);
       return;
     }
 
     if (method === 'POST' && route === '/workers/message') {
-      const raw = await readJsonBody(req);
-      const parsed = messageSchema.safeParse(raw);
+      const parsed = workerMessageSchema.safeParse(await readJsonBody(req));
       if (!parsed.success) {
         sendJson(res, 400, { error: 'invalid_body' });
         return;
       }
       const body = parsed.data;
       if (readinessHook) {
-        assertEnabled(lease);
+        assertLease();
         const targetProviders = await serializeLease(lease, async () => {
           const snapshot = statusForCaller(makeCaller(lease, body.runId));
           const wanted = new Set(body.messages.map(m => m.to));
@@ -398,102 +344,52 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         });
         if (targetProviders.length > 0) {
           await readinessHook(targetProviders);
-          assertEnabled(lease);
+          assertLease();
         }
       }
-      const staged = await serializeLease(lease, async () => {
-        await measureSleepingWorkers(makeCaller(lease, body.runId));
-        assertEnabled(lease);
-        const next = stageMessages(makeCaller(lease, body.runId), body.messages);
-        await acceptAgentMutation(next, 'Worker message admission failed.', undefined, {
-          validate: async () => undefined,
-          assertCurrent: () => assertEnabled(lease)
-        });
-        requestWorkerRevivals(next.waking, next.runId);
-        return next;
-      });
-      sendJson(res, 202, {
-        runId: staged.runId,
-        queued: staged.messages.map(message => ({ id: message.id, to: message.to })),
-        waking: staged.waking
-      });
+      const staged = await serializeLease(lease, () =>
+        messageBrokerWorkers(makeCaller(lease, body.runId), body.messages, assertLease)
+      );
+      sendJson(res, 202, staged);
       return;
     }
 
     if (method === 'POST' && route === '/workers/resume-queued') {
-      const raw = await readJsonBody(req);
-      const parsed = resumeQueuedSchema.safeParse(raw);
+      const parsed = workerResumeQueuedSchema.safeParse(await readJsonBody(req));
       if (!parsed.success) {
         sendJson(res, 400, { error: 'invalid_body' });
         return;
       }
       const body = parsed.data;
-      const checkEligible = async (): Promise<'ok' | 'queued_revival_not_eligible' | 'queued_revival_session_mismatch'> => {
-        await measureSleepingWorkers(makeCaller(lease, body.runId));
-        assertEnabled(lease);
-        const workerInfo = statusForCaller(makeCaller(lease, body.runId)).state.agents.find(info => info.id === body.workerId && info.role === 'worker');
-        if (!workerInfo?.conversationId || workerInfo.state !== 'sleeping' || !workerInfo.revivable || workerInfo.pending < 1) {
-          return 'queued_revival_not_eligible';
-        }
-        const native = await findSessionByConversation(workerInfo.conversationId, { requireUnique: true });
-        if (workerInfo.provider !== 'gemini' ||
-            !geminiWorkerModel(workerInfo.model) || requiredGeminiAccount(workerInfo.model) !== 'pro' ||
-            workerInfo.reasoningEffort !== 'high' ||
-            !native || native.provider !== 'gemini' ||
-            native.selectedModel?.conversationId !== workerInfo.conversationId ||
-            native.selectedModel?.model !== workerInfo.model ||
-            native.selectedModel?.reasoningEffort !== workerInfo.reasoningEffort) {
-          return 'queued_revival_session_mismatch';
-        }
-        return 'ok';
-      };
       if (readinessHook) {
-        const pre = await serializeLease(lease, checkEligible);
+        const pre = await serializeLease(lease, () =>
+          checkQueuedGeminiRevivalEligible(makeCaller(lease, body.runId), body.workerId, assertLease)
+        );
         if (pre !== 'ok') {
           sendJson(res, 409, { error: pre });
           return;
         }
         await readinessHook(['gemini']);
-        assertEnabled(lease);
+        assertLease();
       }
-      const outcome = await serializeLease(lease, async () => {
-        const verdict = await checkEligible();
-        if (verdict !== 'ok') return { error: verdict } as const;
-        const staged = stageQueuedWorkerRevivalForCaller(makeCaller(lease, body.runId), body.workerId);
-        await acceptAgentMutation(staged, 'Queued worker revival admission failed.', undefined, {
-          validate: async () => undefined,
-          assertCurrent: () => assertEnabled(lease)
-        });
-        requestWorkerRevivals(staged.waking, staged.runId);
-        return { runId: staged.runId, waking: staged.waking } as const;
-      });
-      if ('error' in outcome) {
-        sendJson(res, 409, { error: outcome.error });
-        return;
-      }
-      sendJson(res, 202, { runId: outcome.runId, waking: outcome.waking, queuedExistingOnly: true });
+      const outcome = await serializeLease(lease, () =>
+        resumeQueuedBrokerWorker(makeCaller(lease, body.runId), body.workerId, assertLease)
+      );
+      sendJson(res, 202, outcome);
       return;
     }
 
     if (method === 'POST' && route === '/workers/ack') {
-      const raw = await readJsonBody(req);
-      const parsed = ackSchema.safeParse(raw);
+      const parsed = workerAckSchema.safeParse(await readJsonBody(req));
       if (!parsed.success) {
         sendJson(res, 400, { error: 'invalid_body' });
         return;
       }
       const body = parsed.data;
-      const result = await serializeLease(lease, async () => {
-        assertEnabled(lease);
-        const acknowledged = acknowledgeLocalReports(makeCaller(lease, body.runId), body.messageIds);
-        const persisted = await persistCriticalSwarmNow();
-        return { acknowledged, persisted };
-      });
-      if (!result.persisted) {
-        sendJson(res, 503, { error: 'broker_persistence_failed' });
-        return;
-      }
-      sendJson(res, 200, { acknowledged: result.acknowledged.map(message => message.id) });
+      const acked = await serializeLease(lease, () =>
+        ackBrokerReports(makeCaller(lease, body.runId), body.messageIds, assertLease)
+      );
+      sendJson(res, 200, acked);
       return;
     }
 
@@ -503,8 +399,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       ? (error as { status: number }).status
       : 400;
     const closeAfter = (error as { closeAfter?: unknown })?.closeAfter === true;
-    const message = error instanceof Error ? redactSecretText(error.message) : 'request_failed';
-    if (closeAfter && !res.writableEnded) {
+    const message = error instanceof Error ? lease.scrub(redactSecretText(error.message)) : 'request_failed';
+    if (closeAfter && !res.writableEnded && !res.destroyed) {
       const buf = Buffer.from(JSON.stringify({ error: message }), 'utf8');
       res.writeHead(status, {
         'content-type': 'application/json; charset=utf-8',
@@ -632,6 +528,10 @@ export async function openAgyWorkerLease(options: {
     return null;
   }
 
+  const scrub = (text: string): string => {
+    if (!text || !token) return text;
+    return text.includes(token) ? text.split(token).join('[REDACTED]') : text;
+  };
   const lease: WorkerLease = {
     runId: options.runId,
     tokenDigest: sha256(token),
@@ -641,7 +541,9 @@ export async function openAgyWorkerLease(options: {
     setupProfileId: cfg.tunnel.profileId ?? 'default',
     ticketPath,
     closed: false,
-    opChain: Promise.resolve()
+    opChain: Promise.resolve(),
+    waitCancels: new Set(),
+    scrub
   };
   leases.set(options.runId, lease);
 
@@ -659,13 +561,11 @@ export async function openAgyWorkerLease(options: {
     withConversationLock<T>(fn: () => Promise<T>): Promise<T> {
       return serializeLease(lease, fn);
     },
-    scrub(text: string): string {
-      if (!text || !token) return text;
-      return text.includes(token) ? text.split(token).join('[REDACTED]') : text;
-    },
+    scrub,
     async close() {
       if (lease.closed) return;
       lease.closed = true;
+      cancelLeaseWaiters(lease);
       leases.delete(options.runId);
       await removeFileQuietly(ticketPath);
       await maybeStopIdleServer();
@@ -678,7 +578,10 @@ export async function disposeAgyWorkerBroker(): Promise<void> {
   brokerEpoch += 1;
   const active = [...leases.values()];
   leases.clear();
-  for (const lease of active) lease.closed = true;
+  for (const lease of active) {
+    lease.closed = true;
+    cancelLeaseWaiters(lease);
+  }
   await Promise.all(active.map(lease => removeFileQuietly(lease.ticketPath)));
   await sweepStaleAgyWorkerTickets();
   await maybeStopIdleServer();

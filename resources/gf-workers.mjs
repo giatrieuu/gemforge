@@ -8,10 +8,11 @@
  *
  * Usage:
  *   node gf-workers.mjs status
- *   node gf-workers.mjs spawn --spec <spec.json> [--wait <seconds>]
- *   node gf-workers.mjs spawn --json '{"workers":[...]}' [--wait <seconds>]
- *   node gf-workers.mjs message --to worker-1 --text "..." [--wait <seconds>]
- *   node gf-workers.mjs message --spec <msg.json> [--wait <seconds>]
+ *   node gf-workers.mjs spawn --spec <spec.json> [--wait <seconds>] [--ack|--no-ack]
+ *   node gf-workers.mjs spawn --json '{"workers":[...]}' [--wait <seconds>] [--ack|--no-ack]
+ *   node gf-workers.mjs message --to worker-1 --text "..." [--wait <seconds>] [--ack|--no-ack]
+ *   node gf-workers.mjs message --spec <msg.json> [--wait <seconds>] [--ack|--no-ack]
+ *   node gf-workers.mjs wait [--ids w1,w2] [--run-id <uuid>] [--wait <seconds>] [--ack]
  *   node gf-workers.mjs reports [--ack]
  *   node gf-workers.mjs ack --ids id1,id2
  *   node gf-workers.mjs resume-queued --worker worker-1 [--run-id <uuid>]
@@ -19,7 +20,11 @@
 import fs from 'node:fs';
 import http from 'node:http';
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Canonical settled `AgentState` values from `src/shared/session.ts`. Unknown states remain unsettled. */
+const SETTLED_STATES = new Set(['sleeping', 'finished', 'failed']);
+const WAIT_CHUNK_MAX_MS = 30_000;
+const WAIT_CHUNK_MIN_MS = 1_000;
+const DEFAULT_WAIT_SECONDS = 30;
 
 function die(message, details = null, code = 1) {
   const payload = details ? { ok: false, error: message, details } : { ok: false, error: message };
@@ -39,6 +44,15 @@ function readArg(args, flag) {
 
 function hasFlag(args, flag) {
   return args.includes(flag);
+}
+
+function resolveAutoAck(args, defaultValue) {
+  const ack = hasFlag(args, '--ack');
+  const noAck = hasFlag(args, '--no-ack');
+  if (ack && noAck) die('invalid_args', 'Cannot specify both --ack and --no-ack');
+  if (ack) return true;
+  if (noAck) return false;
+  return defaultValue;
 }
 
 function loadTicket() {
@@ -122,60 +136,64 @@ function readSpecBody(args) {
 }
 
 async function waitForReports(ticket, runId, expectedWorkers, waitSec, autoAck) {
-  const deadline = Date.now() + Math.max(5, Math.min(waitSec, 540)) * 1000;
+  const deadline = Date.now() + Math.max(1, Math.min(waitSec, 540)) * 1000;
   const collected = new Map();
-  const query = runId ? `?runId=${encodeURIComponent(runId)}` : '';
-  while (Date.now() < deadline) {
-    const rep = await requestJson(ticket, 'GET', `/workers/reports${query}`);
-    if (rep.status >= 200 && rep.status < 300 && Array.isArray(rep.body?.messages)) {
-      const ackIds = [];
-      for (const msg of rep.body.messages) {
-        if (msg?.id && !collected.has(msg.id)) {
-          collected.set(msg.id, msg);
-        }
-        if (autoAck && msg?.id) ackIds.push(msg.id);
-      }
-      if (autoAck && ackIds.length > 0) {
-        await requestJson(ticket, 'POST', '/workers/ack', { ...(runId ? { runId } : {}), messageIds: ackIds });
+  let sinceVersion;
+  let lastWorkers = null;
+
+  do {
+    const remainingMs = Math.max(0, deadline - Date.now());
+    const chunkTimeoutMs = Math.max(WAIT_CHUNK_MIN_MS, Math.min(WAIT_CHUNK_MAX_MS, remainingMs));
+    const params = new URLSearchParams();
+    params.set('timeoutMs', String(chunkTimeoutMs));
+    if (runId) params.set('runId', runId);
+    if (expectedWorkers.length > 0) params.set('ids', expectedWorkers.join(','));
+    if (sinceVersion !== undefined) params.set('sinceVersion', String(sinceVersion));
+
+    const res = await requestJson(ticket, 'GET', `/workers/wait?${params.toString()}`, null, chunkTimeoutMs + 10_000);
+    if (res.status < 200 || res.status >= 300) die(`http_${res.status}`, res.body);
+
+    if (typeof res.body?.version === 'number' && Number.isSafeInteger(res.body.version)) {
+      sinceVersion = res.body.version;
+    }
+    const messages = Array.isArray(res.body?.messages) ? res.body.messages : [];
+    const ackIds = [];
+    for (const msg of messages) {
+      if (msg?.id && !collected.has(msg.id)) collected.set(msg.id, msg);
+      if (autoAck && msg?.id) ackIds.push(msg.id);
+    }
+    if (autoAck && ackIds.length > 0) {
+      const ackRes = await requestJson(ticket, 'POST', '/workers/ack', { ...(runId ? { runId } : {}), messageIds: ackIds });
+      if (!ackRes || ackRes.status < 200 || ackRes.status >= 300) {
+        die('ack_failed', ackRes?.body ?? { status: ackRes?.status });
       }
     }
-    const st = await requestJson(ticket, 'GET', `/workers${query}`);
-    const workers = Array.isArray(st.body?.workers) ? st.body.workers : [];
+
+    const workers = Array.isArray(res.body?.workers) ? res.body.workers : (lastWorkers ?? []);
+    lastWorkers = workers;
     const tracked = expectedWorkers.length > 0
       ? workers.filter((w) => expectedWorkers.includes(w.id))
       : workers;
     const allSettled =
       tracked.length > 0 &&
-      tracked.every((w) => !['starting', 'running', 'working', 'queued', 'waking'].includes(String(w.state)));
+      tracked.every((w) => SETTLED_STATES.has(String(w.state)));
     const reporters = new Set([...collected.values()].map((m) => m.from));
     const allReported = expectedWorkers.length > 0 && expectedWorkers.every((id) => reporters.has(id));
-    if (allReported || (allSettled && collected.size > 0)) {
+    if (allReported || allSettled) {
       return { settled: true, timedOut: false, workers, reports: [...collected.values()] };
     }
-    if (allSettled) {
-      await sleep(2_500);
-      const finalRep = await requestJson(ticket, 'GET', `/workers/reports${query}`);
-      if (finalRep.status >= 200 && finalRep.status < 300 && Array.isArray(finalRep.body?.messages)) {
-        const finalAckIds = [];
-        for (const msg of finalRep.body.messages) {
-          if (msg?.id) {
-            collected.set(msg.id, msg);
-            if (autoAck) finalAckIds.push(msg.id);
-          }
-        }
-        if (autoAck && finalAckIds.length > 0) {
-          await requestJson(ticket, 'POST', '/workers/ack', { ...(runId ? { runId } : {}), messageIds: finalAckIds });
-        }
-      }
-      return { settled: true, timedOut: false, workers, reports: [...collected.values()] };
-    }
-    await sleep(3_000);
+    if (res.body?.timedOut && deadline - Date.now() < WAIT_CHUNK_MIN_MS) break;
+  } while (Date.now() < deadline);
+
+  if (lastWorkers === null) {
+    const query = runId ? `?runId=${encodeURIComponent(runId)}` : '';
+    const finalStatus = await requestJson(ticket, 'GET', `/workers${query}`).catch(() => ({ body: {} }));
+    lastWorkers = Array.isArray(finalStatus.body?.workers) ? finalStatus.body.workers : [];
   }
-  const finalStatus = await requestJson(ticket, 'GET', `/workers${query}`).catch(() => ({ body: {} }));
   return {
     settled: false,
     timedOut: true,
-    workers: Array.isArray(finalStatus.body?.workers) ? finalStatus.body.workers : [],
+    workers: lastWorkers,
     reports: [...collected.values()]
   };
 }
@@ -184,7 +202,7 @@ async function main() {
   const [command, ...rest] = process.argv.slice(2);
   if (!command || command === '--help' || command === '-h') {
     process.stdout.write(
-      'Commands: status | spawn --spec <file> | message --to <worker-N> --text <msg> | reports [--ack] | ack --ids <a,b> | resume-queued --worker <worker-N>\n'
+      'Commands: status | spawn --spec <file> | message --to <worker-N> --text <msg> | wait [--ids w1,w2] [--wait <sec>] [--ack] | reports [--ack] | ack --ids <a,b> | resume-queued --worker <worker-N>\n'
     );
     return;
   }
@@ -201,7 +219,19 @@ async function main() {
     return;
   }
 
+  if (command === 'wait') {
+    const autoAck = resolveAutoAck(rest, false);
+    const rawIds = readArg(rest, '--ids');
+    const ids = rawIds ? rawIds.split(',').map((s) => s.trim()).filter(Boolean) : [];
+    const seconds = waitRaw !== null ? waitSec : DEFAULT_WAIT_SECONDS;
+    if (!Number.isFinite(seconds) || seconds <= 0) die('invalid_args', 'Provide a positive number for --wait <seconds>.');
+    const waited = await waitForReports(ticket, runIdArg, ids, seconds, autoAck);
+    process.stdout.write(JSON.stringify({ ok: true, ...waited }, null, 2) + '\n');
+    return;
+  }
+
   if (command === 'spawn') {
+    const autoAck = resolveAutoAck(rest, true);
     const body = readSpecBody(rest);
     if (!body || typeof body !== 'object') die('invalid_args', 'Provide --spec <file.json> or --json <payload>.');
     if (runIdArg && !body.runId) body.runId = runIdArg;
@@ -209,7 +239,7 @@ async function main() {
     if (res.status < 200 || res.status >= 300) die(`http_${res.status}`, res.body);
     if (Number.isFinite(waitSec) && waitSec > 0) {
       const ids = Array.isArray(res.body?.workers) ? res.body.workers.map((w) => w.id) : [];
-      const waited = await waitForReports(ticket, res.body?.runId ?? body.runId, ids, waitSec, true);
+      const waited = await waitForReports(ticket, res.body?.runId ?? body.runId, ids, waitSec, autoAck);
       process.stdout.write(JSON.stringify({ ok: true, spawned: res.body, ...waited }, null, 2) + '\n');
       return;
     }
@@ -218,6 +248,7 @@ async function main() {
   }
 
   if (command === 'message') {
+    const autoAck = resolveAutoAck(rest, true);
     let body = readSpecBody(rest);
     if (!body) {
       const to = readArg(rest, '--to');
@@ -231,7 +262,7 @@ async function main() {
     if (res.status < 200 || res.status >= 300) die(`http_${res.status}`, res.body);
     if (Number.isFinite(waitSec) && waitSec > 0) {
       const ids = Array.isArray(body.messages) ? [...new Set(body.messages.map((m) => m.to))] : [];
-      const waited = await waitForReports(ticket, res.body?.runId ?? body.runId, ids, waitSec, true);
+      const waited = await waitForReports(ticket, res.body?.runId ?? body.runId, ids, waitSec, autoAck);
       process.stdout.write(JSON.stringify({ ok: true, sent: res.body, ...waited }, null, 2) + '\n');
       return;
     }

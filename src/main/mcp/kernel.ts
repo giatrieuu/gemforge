@@ -132,7 +132,7 @@ import {
   offerBackgroundExecOutput
 } from '../codex/ownership.js';
 import { DEFAULT_MAX_OUTPUT_TOKENS } from '../codex/unified-exec-constants.js';
-import { noteGeminiContextResult, unattributedRepairEta } from '../bridge.js';
+import { isLocalBridgeInboxSuppressed, noteGeminiContextResult, unattributedRepairEta } from '../bridge.js';
 import {
   conversationAttachment,
   replacementOf,
@@ -781,6 +781,7 @@ async function dispatchTracked(
   // Proof for connector identity: this exact request reached this surface's own endpoint.
   if (!nested) noteServedRequest(requestId, surface);
   const isFinish = isFinishCall(name, args);
+  const suppressInbox = !nested && inboundIsLocalBridge() && isLocalBridgeInboxSuppressed(requestId);
   const startedAt = context.startedAt;
   const allowUnattributed = context.allowUnattributed === true;
   // Cheap, non-blocking ingress identity. When the page has already reported this exact
@@ -1045,7 +1046,7 @@ async function dispatchTracked(
   // Refuse and let the model retry once page evidence is healthy instead.
   // The arrival of this exact call acknowledges earlier injected input before the
   // handler reads the queue. New queued input is still offered only with its result.
-  if (!nested && !workerConnectionProfileRefusal(context.caller)) await acknowledgeToolInput(context.caller.sessionId, context.caller.conversationId, requestId, startedAt)
+  if (!nested && !suppressInbox && !workerConnectionProfileRefusal(context.caller)) await acknowledgeToolInput(context.caller.sessionId, context.caller.conversationId, requestId, startedAt)
     .catch(() => logWarn('Prior user input receipt could not be saved; its existing claim is preserved'));
   // Permission can change while the liveness/recovery bookkeeping above awaits disk or browser
   // evidence. A prior refusal is monotonic, while a new revoke must take effect before any
@@ -1054,7 +1055,7 @@ async function dispatchTracked(
   if (!preAckPolicyRefusal && strictChatAllowlistEnabled()) {
     preAckPolicyRefusal = await conversationAccessRefusal(context.caller.conversationId);
   }
-  if (!nested && requestId && !preAckPolicyRefusal && !supersededConversation && !compacting) {
+  if (!nested && !suppressInbox && requestId && !preAckPolicyRefusal && !supersededConversation && !compacting) {
     const explicitPoll = name === 'write_stdin' && args && typeof args === 'object'
       ? (args as { session_id?: number }).session_id : undefined;
     const principal = executionPrincipal(requestId, context.caller.sessionId);
@@ -1189,7 +1190,7 @@ async function dispatchTracked(
   // retry after a lost result. The SDK exposes the JSON-RPC id, but a model-issued retry is
   // a new MCP request with a new id, so that id cannot prove the previous finish result was
   // seen. The broker therefore re-offers rather than assuming; see acknowledgeOffers.
-  const acknowledgedForConversation = deliveryFenced || nested
+  const acknowledgedForConversation = deliveryFenced || nested || suppressInbox
     ? null
     : acknowledgeOffersForCaller(
         context.caller,
@@ -1244,9 +1245,10 @@ async function dispatchTracked(
   // A tool that reads nothing belonging to a chat (usage) answers before the page's evidence
   // for its request arrives; the attribution notice would only add noise to every such answer.
   const identityFree = IDENTITY_FREE_TOOLS.has(name);
-  let delivered = nested ? baseResult : identityFree ? (deliveryFenced ? baseResult : withInbox(context.caller, context.agent, baseResult, isFinish)) : withUnattributedNotice(
+  const skipPiggyback = deliveryFenced || suppressInbox;
+  let delivered = nested ? baseResult : identityFree ? (skipPiggyback ? baseResult : withInbox(context.caller, context.agent, baseResult, isFinish)) : withUnattributedNotice(
     context.caller.conversationId,
-    deliveryFenced ? baseResult : withInbox(context.caller, context.agent, baseResult, isFinish),
+    skipPiggyback ? baseResult : withInbox(context.caller, context.agent, baseResult, isFinish),
     context.caller.requestId,
     context.allowUnattributed === true,
     recordingContextCurrent(context.recordingContext)
@@ -1259,7 +1261,7 @@ async function dispatchTracked(
   };
   // Ordinary tools carry direct user input, but only the explicit finish signal
   // advances a planned stage. Successful work is not evidence that a stage is done.
-  const userInput = nested || deliveryFenced ? { messages: [], reminder: '' } : await offerToolInput(context.caller.sessionId, context.caller.conversationId, context.caller.requestId, startedAt, name === 'session_finish' && !result.isError).catch(() => {
+  const userInput = nested || skipPiggyback ? { messages: [], reminder: '' } : await offerToolInput(context.caller.sessionId, context.caller.conversationId, context.caller.requestId, startedAt, name === 'session_finish' && !result.isError).catch(() => {
     logWarn('User input could not be attached; the completed tool result is preserved');
     return { messages: [], reminder: '' };
   });
@@ -1273,7 +1275,7 @@ async function dispatchTracked(
     delivered = { ...delivered, content: [...delivered.content, ...attachments] };
   }
   if (!nested && handlerRan && !deliveryFenced) {
-    delivered = await withBackgroundExecRecovery(context, delivered, name);
+    if (!suppressInbox) delivered = await withBackgroundExecRecovery(context, delivered, name);
     if (inboundIsLocalBridge() && context.contextShieldBypassed)
       noteGeminiContextResult(context.caller.requestId, context.caller.conversationId, context.caller.sessionId,
         surface, name, false);

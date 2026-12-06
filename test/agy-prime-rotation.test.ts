@@ -594,7 +594,10 @@ describe('Tri-Provider Rotating Prime (AGY ↔ Gemini Web ↔ ChatGPT Web)', () 
     const stopId = 'dddd0002-1111-4111-8111-111111111111';
     const stopRow = await enqueueInput({ id: stopId, sessionId: null, provider: 'agy', text: 'sleepy', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
     const runningPromise = executeAgySessionInput(stopRow);
-    await new Promise(r => setTimeout(r, 250));
+    await vi.waitFor(async () => {
+      const evs = await readEvents(stopId);
+      expect(evs.some(e => e.kind === 'turn_start')).toBe(true);
+    }, { timeout: 5_000 });
     const controls = await sessionControlsFor(stopId);
     expect(controls.activeTurnId).toBe(`agy-${stopId}`);
     await stopSessionTurn(stopId, controls.activeTurnId!, { from: 'test' });

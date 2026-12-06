@@ -93,11 +93,15 @@ export function sftpFs(remote: RemoteFolder): ProjectFs {
     return metadataOf(link, link.isSymbolicLink ? await client.stat(target) : link);
   });
   // Entries carry the link's own attributes: a link stays opaque, as in a local listing.
-  const readDirectory = (target: string) => withClient(async client => (await client.readdir(target)).map(entry => ({
-    fileName: entry.name,
-    isDirectory: !entry.isSymbolicLink && entry.isDirectory,
-    isFile: !entry.isSymbolicLink && entry.isFile
-  })));
+  const readDirectory = (target: string) => withClient(async client => (await client.readdir(target)).map(entry => {
+    const isSymlink = Boolean(entry.isSymbolicLink);
+    return {
+      fileName: entry.name,
+      isDirectory: !isSymlink && entry.isDirectory,
+      isFile: !isSymlink && entry.isFile,
+      isSymlink
+    };
+  }));
 
   const readFile = (target: string, maxBytes: number = local.MAX_READ_FILE_BYTES) => withClient(async client => {
     const limit = Number.isFinite(maxBytes) ? Math.max(1, Math.min(local.MAX_READ_FILE_BYTES, Math.floor(maxBytes))) : local.MAX_READ_FILE_BYTES;

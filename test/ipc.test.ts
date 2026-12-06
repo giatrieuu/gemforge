@@ -35,7 +35,7 @@ vi.mock('electron', () => ({
 // This suite owns IPC behavior, not Electron's packaged-vs-checkout path discovery.
 vi.mock('../src/main/extension-path.js', () => ({ extensionDir: () => process.cwd(), shippedExtensionBuild: () => null, extensionUpdateOffer: () => null, prepareExtensionUpdate: () => null,
   splitGeminiExtensionBuild: () => null }));
-vi.mock('../src/main/browser.js', () => ({ openInPreferredBrowser: vi.fn(async () => 'chrome.exe') }));
+vi.mock('../src/main/browser.js', () => ({ openInPreferredBrowser: vi.fn(async () => 'chrome.exe'), resolveProviderChromeProfile: () => null }));
 const surfacePaths = vi.hoisted(() => ({ forget: vi.fn(async () => undefined) }));
 vi.mock('../src/main/mcp/persistent-paths.js', () => ({
   loadSurfaceTokens: vi.fn(async () => ({})), rememberSurfaceTokens: vi.fn(async () => true), forgetSurfaceTokens: surfacePaths.forget
@@ -2885,10 +2885,10 @@ describe('session IPC contracts', () => {
           expect(reveal).not.toHaveBeenCalled();
           expect(openInPreferredBrowser).toHaveBeenCalledWith(url, { reveal: true });
         } else if (extensionClaimsChat) {
-          expect(reveal).toHaveBeenCalledWith(conversationId);
+          expect(reveal).toHaveBeenCalledWith(conversationId, 'chatgpt');
           expect(openInPreferredBrowser).not.toHaveBeenCalled();
         } else {
-          expect(reveal).toHaveBeenCalledWith(conversationId);
+          expect(reveal).toHaveBeenCalledWith(conversationId, 'chatgpt');
           expect(openInPreferredBrowser).toHaveBeenCalledWith(url, { reveal: true });
         }
       } finally {

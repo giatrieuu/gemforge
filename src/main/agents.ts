@@ -578,6 +578,12 @@ let failedRetirementFlight: Promise<{ cleared: number }> | null = null;
 
 // ------------------------------------------------------------------ listeners
 
+let swarmChangeSeq = 0;
+
+export function swarmChangeVersion(): number {
+  return swarmChangeSeq;
+}
+
 export function onSwarmChange(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
@@ -585,7 +591,8 @@ export function onSwarmChange(listener: () => void): () => void {
 
 type SwarmMutationDurability = 'critical' | 'telemetry';
 
-function changed(durability: SwarmMutationDurability = 'critical'): void {
+function changed(durability: SwarmMutationDurability = 'critical', options?: { bumpWaitSeq?: boolean }): void {
+  if (options?.bumpWaitSeq !== false) swarmChangeSeq += 1;
   if (durability === 'critical') criticalMutationRevision += 1;
   persist?.();
   for (const listener of listeners) listener();
@@ -3065,7 +3072,7 @@ export function offerMessages(id: string, onFinish = false, runId?: string): Age
   return offerAgentMessages(agent, onFinish);
 }
 
-function offerAgentMessages(agent: Agent, onFinish = false, maxChars = MAX_INBOX_OFFER_CHARS): AgentMessage[] {
+function collectOfferableMessages(agent: Agent, maxChars = MAX_INBOX_OFFER_CHARS): AgentMessage[] {
   // Once the browser owns a wake, its queued text has exactly one delivery path: the real user
   // message the content script is about to submit. Letting an MCP result carry the same inbox
   // while `waking` would duplicate that instruction before the browser ACK. And after the ACK,
@@ -3081,6 +3088,11 @@ function offerAgentMessages(agent: Agent, onFinish = false, maxChars = MAX_INBOX
     waiting.push(message);
     offeredChars += message.text.length;
   }
+  return waiting;
+}
+
+function offerAgentMessages(agent: Agent, onFinish = false, maxChars = MAX_INBOX_OFFER_CHARS): AgentMessage[] {
+  const waiting = collectOfferableMessages(agent, maxChars);
   if (waiting.length === 0) return [];
   const now = Date.now();
   for (const message of waiting) {
@@ -3089,8 +3101,41 @@ function offerAgentMessages(agent: Agent, onFinish = false, maxChars = MAX_INBOX
     message.offeredOnFinish = onFinish;
   }
   recount(agent);
-  changed('telemetry');
+  changed('telemetry', { bumpWaitSeq: false });
   return waiting.map((message) => ({ ...message }));
+}
+
+/**
+ * Read-only mirror of `offerMessagesForCaller`: true only when at least one message would actually
+ * be offered on this turn (respecting revival/expiry skips and `MAX_INBOX_OFFER_CHARS`).
+ * By default only counts never-offered rows (`offeredAt === null`) so unacked repeats never spin waiters.
+ */
+export function hasOfferableAgentMessages(input: Caller, includeAlreadyOffered = false): boolean {
+  const caller = exactCaller(input);
+  const owned = familiesForCaller(caller).filter(
+    owner => ownsPrime(caller, owner) && !owner.transfer && (!caller.runId || answersTo(owner, caller.runId))
+  );
+  const matches = (messages: readonly AgentMessage[]) =>
+    includeAlreadyOffered ? messages.length > 0 : messages.some(message => message.offeredAt === null);
+  if (owned.length) {
+    let budget = MAX_INBOX_OFFER_CHARS;
+    for (const owner of owned) {
+      const waiting = collectOfferableMessages(owner.agents.get(PRIME_ID)!, budget);
+      if (matches(waiting)) return true;
+      for (const message of waiting) budget -= message.text.length;
+    }
+    return false;
+  }
+  if (familiesForCaller(caller).some(owner => ownsPrime(caller, owner) && owner.transfer &&
+      (!caller.runId || answersTo(owner, caller.runId)))) return false;
+  if (caller.runId && !selectedFamily(caller)) return false;
+  if (!caller.conversationId) return false;
+  if (allFamilies().some(owner => owner.primeConversationId === caller.conversationId)) return false;
+  const active = boundAgent(caller.conversationId);
+  if (active) return matches(collectOfferableMessages(active));
+  const dormant = dormantAgentForConversation(caller.conversationId);
+  if (!dormant || dormant.agent.info.role === 'worker') return false;
+  return matches(collectOfferableMessages(dormant.agent));
 }
 
 /** Caller-scoped inbox offer that remains safe when another owner has an active worker-1. */
@@ -4552,7 +4597,7 @@ export function noteAgentContextTokens(conversationId: string | null | undefined
     changed('critical');
     return;
   }
-  changed('telemetry');
+  changed('telemetry', { bumpWaitSeq: false });
 }
 
 // -------------------------------------------------------- prime lifecycle

@@ -5993,3 +5993,213 @@ it.each([
       }
     } finally { win.__CLF_CONTENT_RECORDER__?.stop(); }
   });
+
+async function startParallelPureReadBatchFixture(options: {
+  blocks: Array<{ surface: string; name: string; arguments?: Record<string, unknown> }>;
+  catalog?: Array<{ surface: string; name: string }>;
+  role?: 'prime' | 'worker';
+  mcpReply: (message: any, index: number) => any;
+}) {
+  let callIndex = 0;
+  const catalog = options.catalog ?? Array.from(
+    new Map(options.blocks.map(b => [`${b.surface}:${b.name}`, { surface: b.surface, name: b.name }])).values()
+  );
+  const fixture = startContentPage('/app/' + CONVERSATION,
+    '<user-query><div class="query-text">Run tool batch.</div></user-query>' +
+    '<input-area-v2><rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>' +
+    '<button class="send-button" data-testid="send-button" aria-label="Send"></button></input-area-v2>', {
+      toolCatalog: () => ({
+        ok: true,
+        status: 200,
+        data: { tools: catalog.map(entry => ({ surface: entry.surface, tool: { name: entry.name, inputSchema: { type: 'object' } } })) }
+      }),
+      mcpReply: (message: any) => options.mcpReply(message, callIndex++),
+      resultIntent: async () => ({ ok: true, authorized: true })
+    });
+  const { win } = fixture;
+  win.TextEncoder = TextEncoder;
+  Object.defineProperty(win.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
+  const doc = win.document;
+  const host = doc.querySelector('input-area-v2')!;
+  const editor = doc.querySelector('.ql-editor')!;
+  let sentText = '';
+  let sends = 0;
+  host.querySelector('.send-button')!.addEventListener('click', () => {
+    sends++;
+    sentText = editor.textContent || '';
+    win.setTimeout(() => {
+      const user = doc.createElement('user-query');
+      const query = doc.createElement('div');
+      query.className = 'query-text';
+      query.textContent = sentText;
+      user.append(query);
+      doc.querySelector('main')!.append(user);
+      editor.textContent = '';
+      editor.innerText = '';
+      editor.dispatchEvent(new win.InputEvent('input', { bubbles: true }));
+    }, 0);
+  });
+  await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+  fixture.hook().observe();
+  const priorUser = win.CLF_DOM.messages().find((row: any) => row.role === 'user');
+  if (options.role === 'worker') {
+    expect(fixture.hook().armGeminiNativeMcpTurnForTest(CONVERSATION, 'aa11223344556677', priorUser.id)).toBe(true);
+  } else {
+    expect(fixture.hook().armGeminiPrimeMcpTurnForTest(CONVERSATION, INPUT_ID, priorUser.id)).toBe(true);
+  }
+  const assistant = doc.createElement('model-response');
+  const message = doc.createElement('message-content');
+  for (const block of options.blocks) {
+    const pre = doc.createElement('pre');
+    const code = doc.createElement('code');
+    code.className = 'language-json';
+    code.textContent = JSON.stringify({ cos_mcp: true, surface: block.surface, name: block.name, arguments: block.arguments ?? {} });
+    pre.append(code);
+    message.append(pre);
+  }
+  assistant.append(message);
+  doc.querySelector('main')!.append(assistant);
+  fixture.hook().observe();
+  return { fixture, sends: () => sends, text: () => sentText, stop: () => win.__CLF_CONTENT_RECORDER__?.stop() };
+}
+
+const parallelOkReply = (text: string) => ({ ok: true, status: 200, data: { ok: true, content: [{ type: 'text', text }] } });
+
+it('dispatches 4 contiguous Prime core pure reads concurrently and preserves strict fence order on out-of-order resolution', async () => {
+  const resolvers: Array<() => void> = [];
+  const run = await startParallelPureReadBatchFixture({
+    blocks: [
+      { surface: 'core', name: 'read', arguments: { paths: ['a.ts'] } },
+      { surface: 'core', name: 'find', arguments: { query: 'foo' } },
+      { surface: 'core', name: 'read', arguments: { paths: ['c.ts'] } },
+      { surface: 'core', name: 'read', arguments: { paths: ['d.ts'] } }
+    ],
+    mcpReply: (_msg, idx) => new Promise(resolve => {
+      resolvers[idx] = () => resolve(parallelOkReply(`OUT_${idx}`));
+    })
+  });
+  try {
+    await vi.waitFor(() => expect(resolvers.filter(Boolean)).toHaveLength(4), { timeout: 5000 });
+    resolvers[3]!();
+    resolvers[1]!();
+    resolvers[0]!();
+    resolvers[2]!();
+    await vi.waitFor(() => expect(run.sends()).toBe(1), { timeout: 5000 });
+    const body = run.text();
+    expect(body.indexOf('OUT_0')).toBeLessThan(body.indexOf('OUT_1'));
+    expect(body.indexOf('OUT_1')).toBeLessThan(body.indexOf('OUT_2'));
+    expect(body.indexOf('OUT_2')).toBeLessThan(body.indexOf('OUT_3'));
+  } finally { run.stop(); }
+});
+
+it('splits 5 contiguous Prime pure reads into 4 concurrent then 1 trailing call', async () => {
+  const resolvers: Array<() => void> = [];
+  const run = await startParallelPureReadBatchFixture({
+    blocks: Array.from({ length: 5 }, (_, i) => ({ surface: 'core', name: 'read', arguments: { paths: [`f${i}.ts`] } })),
+    mcpReply: (_msg, idx) => new Promise(resolve => {
+      resolvers[idx] = () => resolve(parallelOkReply(`FIVE_${idx}`));
+    })
+  });
+  try {
+    await vi.waitFor(() => expect(resolvers.filter(Boolean)).toHaveLength(4), { timeout: 5000 });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(resolvers[4]).toBeUndefined();
+    for (let i = 0; i < 4; i++) resolvers[i]!();
+    await vi.waitFor(() => expect(resolvers[4]).toBeDefined(), { timeout: 5000 });
+    resolvers[4]!();
+    await vi.waitFor(() => expect(run.sends()).toBe(1), { timeout: 5000 });
+    expect(run.fixture.bridgeCalls).toHaveLength(5);
+    expect(run.text()).toContain('FIVE_4');
+  } finally { run.stop(); }
+});
+
+it('runs [read, read] concurrently, waits before apply_patch, then executes trailing read', async () => {
+  const resolvers: Array<() => void> = [];
+  const run = await startParallelPureReadBatchFixture({
+    blocks: [
+      { surface: 'core', name: 'read', arguments: { paths: ['r1.ts'] } },
+      { surface: 'core', name: 'read', arguments: { paths: ['r2.ts'] } },
+      { surface: 'core', name: 'apply_patch', arguments: { patch: 'diff' } },
+      { surface: 'core', name: 'read', arguments: { paths: ['r3.ts'] } }
+    ],
+    mcpReply: (_msg, idx) => new Promise(resolve => {
+      resolvers[idx] = () => resolve(parallelOkReply(`STEP_${idx}`));
+    })
+  });
+  try {
+    await vi.waitFor(() => expect(resolvers.filter(Boolean)).toHaveLength(2), { timeout: 5000 });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(resolvers[2]).toBeUndefined();
+    resolvers[1]!();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(resolvers[2]).toBeUndefined();
+    resolvers[0]!();
+    await vi.waitFor(() => expect(resolvers[2]).toBeDefined(), { timeout: 5000 });
+    expect(resolvers[3]).toBeUndefined();
+    resolvers[2]!();
+    await vi.waitFor(() => expect(resolvers[3]).toBeDefined(), { timeout: 5000 });
+    resolvers[3]!();
+    await vi.waitFor(() => expect(run.sends()).toBe(1), { timeout: 5000 });
+    const body = run.text();
+    expect(body.indexOf('STEP_0')).toBeLessThan(body.indexOf('STEP_1'));
+    expect(body.indexOf('STEP_1')).toBeLessThan(body.indexOf('STEP_2'));
+    expect(body.indexOf('STEP_2')).toBeLessThan(body.indexOf('STEP_3'));
+  } finally { run.stop(); }
+});
+
+it.each([
+  ['core.exec', 'prime' as const, [{ surface: 'core', name: 'exec' }, { surface: 'core', name: 'read' }]],
+  ['core.agents', 'prime' as const, [{ surface: 'core', name: 'agents' }, { surface: 'core', name: 'read' }]],
+  ['desktop', 'prime' as const, [{ surface: 'desktop', name: 'browser_tabs' }, { surface: 'core', name: 'read' }]],
+  ['plugins', 'prime' as const, [{ surface: 'plugins', name: 'lookup' }, { surface: 'core', name: 'read' }]],
+  ['worker chat', 'worker' as const, [{ surface: 'core', name: 'read' }, { surface: 'core', name: 'read' }]]
+])('keeps %s strictly sequential in Gemini MCP dispatch', async (_label, role, blocks) => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const resolvers: Array<() => void> = [];
+  const run = await startParallelPureReadBatchFixture({
+    role,
+    blocks,
+    mcpReply: (_msg, idx) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      return new Promise(resolve => {
+        resolvers[idx] = () => {
+          inFlight--;
+          resolve(parallelOkReply(`SEQ_${idx}`));
+        };
+      });
+    }
+  });
+  try {
+    await vi.waitFor(() => expect(resolvers[0]).toBeDefined(), { timeout: 5000 });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(resolvers[1]).toBeUndefined();
+    resolvers[0]!();
+    await vi.waitFor(() => expect(resolvers[1]).toBeDefined(), { timeout: 5000 });
+    resolvers[1]!();
+    await vi.waitFor(() => expect(run.sends()).toBe(1), { timeout: 5000 });
+    expect(maxInFlight).toBe(1);
+  } finally { run.stop(); }
+});
+
+it('preserves sibling 200 result on partial 503 failure inside a parallel batch and stops later blocks', async () => {
+  const run = await startParallelPureReadBatchFixture({
+    blocks: [
+      { surface: 'core', name: 'read', arguments: { paths: ['fail.ts'] } },
+      { surface: 'core', name: 'read', arguments: { paths: ['ok.ts'] } },
+      { surface: 'core', name: 'apply_patch', arguments: { patch: 'must-not-run' } }
+    ],
+    mcpReply: (_msg, idx) => idx === 0
+      ? Promise.resolve({ ok: false, status: 503, data: { error: 'call_outcome_unknown' } })
+      : Promise.resolve(parallelOkReply('WORKER_INBOX_200'))
+  });
+  try {
+    await vi.waitFor(() => expect(run.sends()).toBe(1), { timeout: 5000 });
+    expect(run.fixture.bridgeCalls.map((call: any) => call.name)).toEqual(['read', 'read']);
+    const body = run.text();
+    expect(body).toContain('call_outcome_unknown');
+    expect(body).toContain('WORKER_INBOX_200');
+    expect(body.indexOf('call_outcome_unknown')).toBeLessThan(body.indexOf('WORKER_INBOX_200'));
+  } finally { run.stop(); }
+});

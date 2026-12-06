@@ -1,25 +1,26 @@
-import { z } from 'zod';
-import { acknowledgeLocalReports, localOwnerRunProject, offerMessagesForCaller, persistCriticalSwarmNow, requestWorkerBootstraps,
-  requestWorkerRevivals, stageMessages, stageQueuedWorkerRevivalForCaller, statusForCaller, type Caller } from './agents.js';
-import { acceptAgentMutation, measureSleepingWorkers, spawnAgentWorkers } from './agent-admission.js';
-import { effectiveCapabilities, getConfig } from './config.js';
+import type { z } from 'zod';
+import { localOwnerRunProject, type Caller } from './agents.js';
+import { getConfig } from './config.js';
 import { RequestError } from './control-reads.js';
 import { projectWorkspace } from './projects.js';
-import { redactSecretText } from './redaction.js';
-import { findSessionByConversation } from './session/store.js';
-import { geminiWorkerModel, requiredGeminiAccount } from '../shared/gemini-account-routing.js';
+import {
+  ackBrokerReports,
+  listBrokerWorkers,
+  messageBrokerWorkers,
+  offerBrokerReports,
+  parseStrictQueryParams,
+  resumeQueuedBrokerWorker,
+  spawnBrokerWorkers,
+  workerAckSchema,
+  workerMessageSchema,
+  workerResumeQueuedSchema,
+  workerRunFieldSchema,
+  workerSpawnSchema,
+  workerUuidSchema
+} from './worker-broker-ops.js';
 
-const uuid = z.string().uuid().refine(value => value === value.toLowerCase());
 const routePattern = /^\/v1\/workers\/([0-9a-f-]{36})(?:\/(spawn|message|resume-queued|reports|ack))?$/;
-const run = { runId: uuid.optional() };
-const spawnBody = z.object({ ...run, projectId: uuid.optional(), context: z.string().max(4000).optional(),
-  workers: z.array(z.object({ label: z.string().trim().min(1).max(60).optional(), task: z.string().trim().min(1).max(4000),
-    provider: z.enum(['chatgpt','gemini']).optional(), model: z.string().trim().max(80).optional(),
-    reasoning_effort: z.enum(['none','minimal','low','medium','high','xhigh','pro']).optional() }).strict()).min(1).max(8) }).strict();
-const messageBody = z.object({ ...run, messages: z.array(z.object({ to: z.string().regex(/^worker-[1-9][0-9]{0,5}$/),
-  text: z.string().trim().min(1).max(4000), label: z.string().trim().min(1).max(60).optional() }).strict()).min(1).max(16) }).strict();
-const ackBody = z.object({ ...run, messageIds: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,100}$/)).min(1).max(128) }).strict();
-const queuedBody = z.object({ ...run, workerId: z.string().regex(/^worker-[1-9][0-9]{0,5}$/) }).strict();
+const requestError = (status: number, code: string) => new RequestError(status, code);
 
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
@@ -30,7 +31,7 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
 function callerFor(route: string): { caller: Caller; action: string | undefined } | null {
   const match = routePattern.exec(route);
   if (!match) return null;
-  return { caller: { localOwnerId: parse(uuid, match[1]), setupProfileId: getConfig().tunnel.profileId ?? 'default' }, action: match[2] };
+  return { caller: { localOwnerId: parse(workerUuidSchema, match[1]), setupProfileId: getConfig().tunnel.profileId ?? 'default' }, action: match[2] };
 }
 
 function enabled(): void {
@@ -39,39 +40,16 @@ function enabled(): void {
   if (!config.multiAgent.enabled) throw new RequestError(403, 'workers_disabled');
 }
 
-async function status(caller: Caller) {
-  await measureSleepingWorkers(caller);
-  enabled();
-  const current = statusForCaller(caller);
-  const workers = [];
-  for (const worker of current.state.agents.filter(agent => agent.role === 'worker')) {
-    const session = worker.conversationId ? await findSessionByConversation(worker.conversationId, { requireUnique: true }) : null;
-    enabled();
-    workers.push({ id: worker.id, runId: worker.runId ?? null, label: worker.label, state: worker.state,
-      conversationId: worker.conversationId, sessionId: session?.id ?? null, revivable: worker.revivable,
-      pending: worker.pending, awaitingAck: worker.awaitingAck, contextTokens: worker.contextTokens });
-  }
-  return { runId: current.runId, freeWorkerSlots: current.freeWorkerSlots, retainedHistory: current.state.retainedHistory === true, workers };
-}
-
 /** Reads are owner-scoped broker projections, including parked history. Reports need explicit receipts. */
 export async function serveWorkerRead(route: string, params: URLSearchParams): Promise<unknown | undefined> {
   const selected = callerFor(route);
   if (!selected || (selected.action !== undefined && selected.action !== 'reports')) return undefined;
   enabled();
-  const query: Record<string, string> = Object.create(null);
-  for (const [key, value] of params) {
-    if (Object.hasOwn(query, key)) throw new RequestError(400, 'invalid_query');
-    query[key] = value;
-  }
-  const result = z.object(run).strict().safeParse(query);
-  if (!result.success) throw new RequestError(400, 'invalid_query');
-  const caller = { ...selected.caller, ...result.data };
-  if (!selected.action) return status(caller);
-  statusForCaller(caller); // Reject foreign/unknown run selection before any inbox offer.
-  const offered = offerMessagesForCaller(caller)?.messages ?? [];
-  return { messages: offered.map(message => ({ id: message.id, runId: message.runId ?? caller.runId ?? null,
-    from: message.from, time: message.time, text: redactSecretText(message.text) })) };
+  const query = parseStrictQueryParams(params, workerRunFieldSchema);
+  if (!query.ok) throw new RequestError(400, 'invalid_query');
+  const caller = { ...selected.caller, ...query.data };
+  if (!selected.action) return listBrokerWorkers(caller, enabled, { includeWorkerMeta: false });
+  return offerBrokerReports(caller);
 }
 
 export async function serveWorkerAction(method: string, route: string, raw: unknown, authorize: () => void) {
@@ -85,72 +63,26 @@ export async function serveWorkerAction(method: string, route: string, raw: unkn
   };
   authorizeCurrent();
   if (selected.action === 'spawn') {
-    const body = parse(spawnBody, raw);
+    const body = parse(workerSpawnSchema, raw);
     const caller = { ...selected.caller, runId: body.runId };
-    const roots = JSON.stringify(getConfig().roots);
+    const rootsSnapshot = JSON.stringify(getConfig().roots);
     if (body.projectId) await projectWorkspace(body.projectId);
     const existingRunProj = localOwnerRunProject(caller);
     const effectiveProjectId = existingRunProj.exists ? (existingRunProj.projectId ?? undefined) : body.projectId;
-    const workspace = effectiveProjectId ? await projectWorkspace(effectiveProjectId) : null;
-    const result = await spawnAgentWorkers(
-      { caller, projectId: effectiveProjectId, context: body.context, workers: body.workers }, async () => workspace,
-      () => {
-        const caps = effectiveCapabilities(getConfig());
-        return caps.command && caps.create && caps.edit;
-      }, {
-        workspace,
-        assertCurrent: () => {
-          authorizeCurrent();
-          if (workspace && JSON.stringify(getConfig().roots) !== roots) throw new RequestError(409, 'project_roots_changed');
-        },
-        validate: async () => { if (effectiveProjectId) await projectWorkspace(effectiveProjectId); }
-      });
-    requestWorkerBootstraps(result.created.map(worker => worker.id), result.runId);
-    return { status: 202, body: { runId: result.runId, workers: result.created.map(worker => ({ id: worker.id, label: worker.label, state: worker.state })),
-      notes: [...result.defaultNotes ?? [], ...result.isolationNotes] } };
+    const spawned = await spawnBrokerWorkers({
+      caller, projectId: effectiveProjectId, context: body.context, workers: body.workers,
+      assertCurrent: authorizeCurrent, includeWorkerMeta: false, makeError: requestError, rootsSnapshot
+    });
+    return { status: 202, body: spawned };
   }
   if (selected.action === 'message') {
-    const body = parse(messageBody, raw);
-    const caller = { ...selected.caller, runId: body.runId };
-    await measureSleepingWorkers(caller);
-    authorizeCurrent();
-    const staged = stageMessages(caller, body.messages);
-    await acceptAgentMutation(staged, 'Worker message admission failed.', undefined, { validate: async () => undefined, assertCurrent: authorizeCurrent });
-    requestWorkerRevivals(staged.waking, staged.runId);
-    return { status: 202, body: { runId: staged.runId, queued: staged.messages.map(message => ({ id: message.id, to: message.to })), waking: staged.waking } };
+    const body = parse(workerMessageSchema, raw);
+    return { status: 202, body: await messageBrokerWorkers({ ...selected.caller, runId: body.runId }, body.messages, authorizeCurrent) };
   }
   if (selected.action === 'resume-queued') {
-    const body = parse(queuedBody, raw);
-    const caller = { ...selected.caller, runId: body.runId };
-    await measureSleepingWorkers(caller);
-    authorizeCurrent();
-    const session = statusForCaller(caller).state.agents.find(info => info.id === body.workerId && info.role === 'worker');
-    if (!session?.conversationId || session.state !== 'sleeping' || !session.revivable || session.pending < 1) {
-      throw new RequestError(409, 'queued_revival_not_eligible');
-    }
-    const native = await findSessionByConversation(session.conversationId, { requireUnique: true });
-    // The saved broker model is the immutable requirement for this worker.
-    // Native UI proof must match the exact Neon/Hydrogen/legacy Argon High pair;
-    // never revive a worker under a substituted native model.
-    if (session.provider !== 'gemini' ||
-        !geminiWorkerModel(session.model) || requiredGeminiAccount(session.model) !== 'pro' ||
-        session.reasoningEffort !== 'high' ||
-        !native || native.provider !== 'gemini' ||
-        native.selectedModel?.conversationId !== session.conversationId ||
-        native.selectedModel?.model !== session.model ||
-        native.selectedModel?.reasoningEffort !== session.reasoningEffort) {
-      throw new RequestError(409, 'queued_revival_session_mismatch');
-    }
-    authorizeCurrent();
-    const staged = stageQueuedWorkerRevivalForCaller(caller, body.workerId);
-    await acceptAgentMutation(staged, 'Queued worker revival admission failed.', undefined,
-      { validate: async () => undefined, assertCurrent: authorizeCurrent });
-    requestWorkerRevivals(staged.waking, staged.runId);
-    return { status: 202, body: { runId: staged.runId, waking: staged.waking, queuedExistingOnly: true } };
+    const body = parse(workerResumeQueuedSchema, raw);
+    return { status: 202, body: await resumeQueuedBrokerWorker({ ...selected.caller, runId: body.runId }, body.workerId, authorizeCurrent, requestError) };
   }
-  const body = parse(ackBody, raw);
-  authorizeCurrent();
-  const acknowledged = acknowledgeLocalReports({ ...selected.caller, runId: body.runId }, body.messageIds);
-  if (!(await persistCriticalSwarmNow())) throw new RequestError(503, 'broker_persistence_failed');
-  return { status: 200, body: { acknowledged: acknowledged.map(message => message.id) } };
+  const body = parse(workerAckSchema, raw);
+  return { status: 200, body: await ackBrokerReports({ ...selected.caller, runId: body.runId }, body.messageIds, authorizeCurrent, requestError) };
 }

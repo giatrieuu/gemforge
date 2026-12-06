@@ -23,6 +23,8 @@ import { getSession, readEvents, readOverflowText, readRecentEvents, readSession
 import { listValidToolDocumentReferences, recordedLongTextFromEvents } from './input-history.js';
 import { effectiveCapabilities, getConfig } from '../config.js';
 import { swarmStateForCaller } from '../agents.js';
+import { repositoryContext, runGit } from '../project-git.js';
+import { redactSecretText } from '../redaction.js';
 
 export type LocalHandoffReason = 'quota_failover' | 'manual' | 'auto_compaction';
 
@@ -30,6 +32,8 @@ export interface LocalHandoffOptions {
   reason?: LocalHandoffReason;
   /** Bound for the synthesized brief itself. The saved plan and open user steps follow it. */
   maxChars?: number;
+  /** Include a bounded live `git status --short` snapshot when the session has a readable local Git project. Defaults to `true`. */
+  includeGitStatus?: boolean;
   /**
    * The Compact & Resume transaction this brief is written for. `continuation.ts` passes it from
    * inside its single-flight capture so the one handoff file carries the replacement framing and
@@ -55,6 +59,11 @@ const MAX_LOCAL_HANDOFF_CHARS = MAX_CHATGPT_MESSAGE_CHARS - 16_000;
 const RECENT_ASSISTANT_MESSAGES = 40;
 const RECENT_TOOL_CALLS = 300;
 const RECENT_AGENT_MESSAGES = 40;
+const GIT_STATUS_TIMEOUT_MS = 1_500;
+const GIT_STATUS_MAX_BYTES = 64 * 1024;
+const GIT_STATUS_MAX_LINES = 40;
+const GIT_STATUS_MAX_CHARS = 1_200;
+const GIT_STATUS_BUDGET_SHARE = 0.08;
 
 type UserMessage = Extract<SessionEvent, { kind: 'user_message' }>;
 type AssistantMessage = Extract<SessionEvent, { kind: 'assistant_message' }>;
@@ -63,6 +72,102 @@ type AgentMessage = Extract<SessionEvent, { kind: 'agent_message' }>;
 
 /** Section weights of the evidence budget; they sum to 1. */
 const WEIGHTS = { goal: 0.2, requests: 0.12, plan: 0.04, files: 0.1, tools: 0.17, agents: 0.09, conclusions: 0.28 } as const;
+type WeightedSection = keyof typeof WEIGHTS;
+const WEIGHT_ORDER: readonly WeightedSection[] = (Object.keys(WEIGHTS) as WeightedSection[]).sort(
+  (a, b) => WEIGHTS[b] - WEIGHTS[a] || a.localeCompare(b)
+);
+
+/** Proportional water-filling over active sections (`needs[k] > 0`), capped at each section's natural length. */
+function waterFill(needs: Record<WeightedSection, number>, budget: number): Record<WeightedSection, number> {
+  const alloc: Record<WeightedSection, number> = {
+    goal: 0, requests: 0, plan: 0, files: 0, tools: 0, agents: 0, conclusions: 0
+  };
+  let pool = Math.max(0, Math.floor(budget));
+  while (pool > 0) {
+    const unsatisfied = WEIGHT_ORDER.filter(key => alloc[key] < needs[key]);
+    if (!unsatisfied.length) break;
+    const totalWeight = unsatisfied.reduce((sum, key) => sum + WEIGHTS[key], 0);
+    let granted = 0;
+    for (const key of unsatisfied) {
+      const share = Math.floor((pool * WEIGHTS[key]) / totalWeight);
+      if (share <= 0) continue;
+      const add = Math.min(share, needs[key] - alloc[key], pool - granted);
+      alloc[key] += add;
+      granted += add;
+    }
+    pool -= granted;
+    if (granted === 0) {
+      for (const key of unsatisfied) {
+        if (pool <= 0) break;
+        if (alloc[key] < needs[key]) {
+          alloc[key] += 1;
+          pool -= 1;
+        }
+      }
+    }
+  }
+  return alloc;
+}
+
+function isUnsafeGitPath(segment: string): boolean {
+  const clean = segment.trim().replace(/^"|"$/g, '');
+  if (!clean || clean.startsWith('/') || clean.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(clean)) return true;
+  return clean.split(/[\\/]/).some(part => part === '..');
+}
+
+async function readGitStatusLines(projectId: string | null | undefined, includeGitStatus: boolean | undefined): Promise<string[]> {
+  if (includeGitStatus === false || !projectId || !effectiveCapabilities(getConfig()).read) return [];
+  try {
+    const deadline = Date.now() + GIT_STATUS_TIMEOUT_MS;
+    const ctx = await repositoryContext(projectId, { timeoutMs: GIT_STATUS_TIMEOUT_MS });
+    if (!ctx) return [];
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return [];
+    const result = await runGit(
+      ctx.projectReal,
+      ['-c', 'core.quotepath=false', 'status', '--short', '--untracked-files=normal', '--', '.'],
+      GIT_STATUS_MAX_BYTES,
+      { timeoutMs: remaining }
+    );
+    if (result.code !== 0) return [];
+    const caseInsensitive = process.platform === 'win32';
+    const normalizeCase = (value: string) => (caseInsensitive ? value.toLowerCase() : value);
+    const forbidden = [ctx.projectReal, ctx.root, ctx.projectReal.replaceAll('\\', '/'), ctx.root.replaceAll('\\', '/')]
+      .filter(Boolean)
+      .map(normalizeCase);
+    const lines: string[] = [];
+    for (const rawLine of result.stdout.toString('utf8').replaceAll('\r', '').split('\n')) {
+      const line = rawLine.trimEnd();
+      if (line.length < 4) continue;
+      if (line.slice(3).split(' -> ').some(isUnsafeGitPath)) continue;
+      const comparable = normalizeCase(line);
+      if (forbidden.some(prefix => comparable.includes(prefix))) continue;
+      lines.push(redactSecretText(line));
+    }
+    return lines;
+  } catch {
+    return [];
+  }
+}
+
+function formatGitStatus(rawLines: readonly string[], maxChars: number): string {
+  if (!rawLines.length || maxChars <= 0) return '';
+  const head = rawLines.slice(0, GIT_STATUS_MAX_LINES);
+  const kept: string[] = [];
+  let used = 0;
+  for (let index = 0; index < head.length; index++) {
+    const line = head[index]!;
+    const remaining = rawLines.length - (index + 1);
+    const footer = remaining > 0 ? `\n- (${remaining} more paths omitted)` : '';
+    const nextLen = (kept.length ? used + 1 : 0) + line.length;
+    if (nextLen + footer.length > maxChars) break;
+    kept.push(line);
+    used = nextLen;
+  }
+  if (!kept.length) return clip(head[0]!, maxChars);
+  const omittedCount = rawLines.length - kept.length;
+  return omittedCount > 0 ? `${kept.join('\n')}\n- (${omittedCount} more paths omitted)` : kept.join('\n');
+}
 
 const position = (event: SessionEvent): number =>
   'origin' in event && typeof event.origin === 'number' ? event.origin : event.seq;
@@ -94,14 +199,17 @@ function clip(text: string, max: number): string {
 /** Newest-first admission under `max`, presented oldest-first with an omission line. */
 function boundedList(lines: readonly string[], max: number, noun: string): string {
   if (!lines.length || max <= 0) return '';
+  const all = lines.join('\n');
+  if (all.length <= max) return all;
   const kept: string[] = [];
   let used = 0;
   for (let index = lines.length - 1; index >= 0; index--) {
-    const omittedReserve = index > 0 ? 48 : 0;
+    const omittedReserve = index > 0 ? `- (${index} earlier ${noun} omitted)\n`.length : 0;
     const line = lines[index]!;
-    if (used + line.length + 1 + omittedReserve > max) break;
+    const nextUsed = (kept.length ? used + 1 : 0) + line.length;
+    if (nextUsed + omittedReserve > max) break;
     kept.unshift(line);
-    used += line.length + 1;
+    used = nextUsed;
   }
   const omitted = lines.length - kept.length;
   if (!kept.length) return clip(lines[lines.length - 1]!, max);
@@ -235,22 +343,15 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
   ].join('\n');
   const headings = {
     goal: '## Original goal', requests: '## Later user requests (oldest first)', plan: '## Plan progress',
-    files: '## Files changed (successful edits)', tools: '## Recent tool outcomes (oldest first)',
-    agents: '## Sub-agent activity', conclusions: '## Latest assistant conclusions (oldest first)'
+    files: '## Files changed (successful edits)', git: '## Working tree status (git status --short)',
+    tools: '## Recent tool outcomes (oldest first)', agents: '## Sub-agent activity',
+    conclusions: '## Latest assistant conclusions (oldest first)'
   } as const;
-  const fixed = header.length + tail.length + Object.values(headings).reduce((sum, heading) => sum + heading.length + 3, 0) + 4;
-  if (documentSection.length + fixed + 200 > maxChars)
-    throw new Error('Cannot resume: the original document manifest exceeds the safe handoff budget');
-  const room = Math.max(0, maxChars - fixed - (documentSection ? documentSection.length + 2 : 0));
-  const cap = (section: keyof typeof WEIGHTS) => Math.floor(room * WEIGHTS[section]);
   const omitted: string[] = [];
 
-  const first = users[0];
-  const goal = first ? clip(authoredText(first, await fullText(sessionId, first.message, cap('goal'))), cap('goal')) : '';
-  const requestLines = users.slice(1).map(event => `- ${oneLine(authoredText(event, event.message.text))}`)
-    .map(line => clip(line, Math.max(120, Math.floor(cap('requests') / 3))));
-  const requests = boundedList(requestLines, cap('requests'), 'requests');
-  const files = boundedList(changedFiles(tools), cap('files'), 'files');
+  const rawRequestLines = users.slice(1).map(event => `- ${oneLine(authoredText(event, event.message.text))}`);
+  const rawPlan = planProgress(plan).trim();
+  const fileLines = changedFiles(tools);
   const ordinaryTools = tools.filter(event => event.call.tool !== 'agents');
   const toolDocLines: string[] = [];
   if (effectiveCapabilities(getConfig()).read && getConfig().sessions.record) {
@@ -260,11 +361,7 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
       toolDocLines.push(`- Archived tool output ${doc.attachmentId}${originLabel} — ${doc.chars} chars (core read_session_document)`);
     }
   }
-  const toolLines = boundedList(
-    [...ordinaryTools.map(event => toolLine(event.call)), ...toolDocLines],
-    cap('tools'),
-    'tool calls'
-  );
+  const allToolLines = [...ordinaryTools.map(event => toolLine(event.call)), ...toolDocLines];
   const rosterLines: string[] = [];
   const sourceConversationId = options.continuation?.sourceConversationId ?? session.conversationId;
   if (getConfig().multiAgent.enabled && sourceConversationId) {
@@ -283,33 +380,121 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
       // Caller has no active swarm family or swarm is unavailable.
     }
   }
-  const agentCap = cap('agents');
-  const rosterBlock = rosterLines.length
-    ? boundedList(rosterLines, Math.floor(agentCap * 0.5), 'workers')
-    : '';
-  const agentLines = [
+  const rawAgentLines = [
     ...tools.filter(event => event.call.tool === 'agents').map(event => ({ at: position(event), line: toolLine(event.call) })),
     ...agentMessages.map(event => ({ at: position(event), line: `- ${event.from} → ${event.to}: ${oneLine(event.message.text)}` }))
-  ].sort((a, b) => a.at - b.at).map(({ line }) => clip(line, Math.max(160, Math.floor(agentCap / 3))));
-  const agentHistoryBlock = boundedList(agentLines, Math.max(0, agentCap - (rosterBlock ? rosterBlock.length + 1 : 0)), 'agent events');
+  ].sort((a, b) => a.at - b.at).map(({ line }) => line);
+  const rawGitLines = await readGitStatusLines(session.projectId, options.includeGitStatus);
+
+  const activeHeadings: Array<keyof typeof headings> = ['goal'];
+  if (rawRequestLines.length) activeHeadings.push('requests');
+  if (rawPlan) activeHeadings.push('plan');
+  if (fileLines.length) activeHeadings.push('files');
+  if (rawGitLines.length) activeHeadings.push('git');
+  if (allToolLines.length) activeHeadings.push('tools');
+  if (rosterLines.length || rawAgentLines.length) activeHeadings.push('agents');
+  if (conclusions.length) activeHeadings.push('conclusions');
+
+  const fixed = header.length + tail.length + 2 +
+    activeHeadings.reduce((sum, key) => sum + headings[key].length + 3, 0);
+  if (documentSection.length + fixed + 200 > maxChars)
+    throw new Error('Cannot resume: the original document manifest exceeds the safe handoff budget');
+  const room = Math.max(0, maxChars - fixed - (documentSection ? documentSection.length + 2 : 0));
+
+  const first = users[0];
+  const latest = conclusions[conclusions.length - 1];
+  const [rawGoalFull, rawLatestFull] = await Promise.all([
+    first ? fullText(sessionId, first.message, room) : Promise.resolve(''),
+    latest ? fullText(sessionId, latest.message, room) : Promise.resolve('')
+  ]);
+  const goalSource = (first ? authoredText(first, rawGoalFull) : '').trim() || '(no user message was recorded)';
+  const rawLatest = rawLatestFull.trim();
+  const earlierLines = conclusions.slice(0, -1).map(event => `- ${clip(oneLine(event.message.text), 600)}`);
+
+  const gitNatural = rawGitLines.length ? formatGitStatus(rawGitLines, Number.MAX_SAFE_INTEGER) : '';
+  const gitCap = gitNatural ? Math.min(gitNatural.length, GIT_STATUS_MAX_CHARS, Math.floor(room * GIT_STATUS_BUDGET_SHARE)) : 0;
+  const gitText = gitCap > 0 ? formatGitStatus(rawGitLines, gitCap) : '';
+
+  const rosterNatural = rosterLines.length ? rosterLines.join('\n').length : 0;
+  const historyNatural = rawAgentLines.length ? rawAgentLines.join('\n').length : 0;
+  const earlierNatural = earlierLines.length ? earlierLines.join('\n').length : 0;
+  const latestNatural = rawLatest.length;
+  const needs: Record<WeightedSection, number> = {
+    goal: goalSource.length,
+    requests: rawRequestLines.length ? rawRequestLines.join('\n').length : 0,
+    plan: rawPlan.length,
+    files: fileLines.length ? fileLines.join('\n').length : 0,
+    tools: allToolLines.length ? allToolLines.join('\n').length : 0,
+    agents: rosterNatural + historyNatural + (rosterNatural > 0 && historyNatural > 0 ? 1 : 0),
+    conclusions: earlierNatural + latestNatural + (earlierNatural > 0 && latestNatural > 0 ? 2 : 0)
+  };
+  const alloc = waterFill(needs, Math.max(0, room - gitText.length));
+
+  const goal = clip(goalSource, alloc.goal);
+  const requestLines = needs.requests <= alloc.requests
+    ? rawRequestLines
+    : rawRequestLines.map(line => clip(line, Math.max(120, Math.floor(alloc.requests / 3))));
+  const requests = boundedList(requestLines, alloc.requests, 'requests');
+  const files = boundedList(fileLines, alloc.files, 'files');
+  const toolLines = boundedList(allToolLines, alloc.tools, 'tool calls');
+
+  const agentCap = alloc.agents;
+  let rosterBlock = '';
+  let agentHistoryBlock = '';
+  if (rosterLines.length && rawAgentLines.length) {
+    const usable = Math.max(0, agentCap - 1);
+    const rosterShare = Math.floor(usable * 0.5);
+    const historyShare = usable - rosterShare;
+    const historyLines = (budget: number) =>
+      historyNatural <= budget ? rawAgentLines : rawAgentLines.map(line => clip(line, Math.max(160, Math.floor(agentCap / 3))));
+    if (historyNatural < historyShare) {
+      agentHistoryBlock = boundedList(historyLines(historyShare), historyShare, 'agent events');
+      rosterBlock = boundedList(rosterLines, Math.max(0, agentCap - (agentHistoryBlock ? agentHistoryBlock.length + 1 : 0)), 'workers');
+    } else {
+      rosterBlock = boundedList(rosterLines, Math.min(rosterNatural, rosterShare), 'workers');
+      const historyBudget = Math.max(0, agentCap - (rosterBlock ? rosterBlock.length + 1 : 0));
+      agentHistoryBlock = boundedList(historyLines(historyBudget), historyBudget, 'agent events');
+    }
+  } else if (rosterLines.length) {
+    rosterBlock = boundedList(rosterLines, agentCap, 'workers');
+  } else if (rawAgentLines.length) {
+    const lines = historyNatural <= agentCap
+      ? rawAgentLines
+      : rawAgentLines.map(line => clip(line, Math.max(160, Math.floor(agentCap / 3))));
+    agentHistoryBlock = boundedList(lines, agentCap, 'agent events');
+  }
   const agents = [rosterBlock, agentHistoryBlock].filter(Boolean).join('\n');
 
-  // The newest conclusion is the most valuable: give it up to two thirds of its section.
-  const conclusionCap = cap('conclusions');
-  const latest = conclusions[conclusions.length - 1];
-  const latestText = latest ? clip(await fullText(sessionId, latest.message, conclusionCap), Math.floor(conclusionCap * 2 / 3)) : '';
-  const earlier = boundedList(conclusions.slice(0, -1).map(event => `- ${clip(oneLine(event.message.text), 600)}`),
-    conclusionCap - latestText.length - 2, 'answers');
+  // The newest conclusion is the most valuable: nominal 2/3 latest, 1/3 earlier, redistributing unused slack both ways.
+  const conclusionCap = alloc.conclusions;
+  let earlier = '';
+  let latestText = '';
+  if (earlierLines.length && rawLatest) {
+    const latestShare = Math.floor((conclusionCap * 2) / 3);
+    if (latestNatural <= latestShare) {
+      latestText = clip(rawLatest, conclusionCap);
+      earlier = boundedList(earlierLines, Math.max(0, conclusionCap - (latestText ? latestText.length + 2 : 0)), 'answers');
+    } else {
+      const earlierBudget = Math.min(Math.floor(conclusionCap / 3), Math.max(0, conclusionCap - 2));
+      earlier = boundedList(earlierLines, earlierBudget, 'answers');
+      latestText = clip(rawLatest, Math.max(0, conclusionCap - (earlier ? earlier.length + 2 : 0)));
+    }
+  } else if (rawLatest) {
+    latestText = clip(rawLatest, conclusionCap);
+  } else if (earlierLines.length) {
+    earlier = boundedList(earlierLines, conclusionCap, 'answers');
+  }
   const conclusionText = [earlier, latestText].filter(Boolean).join('\n\n');
 
   if (tools.length >= RECENT_TOOL_CALLS) omitted.push(`only the latest ${RECENT_TOOL_CALLS} tool calls were scanned`);
   if (assistantRows.length >= RECENT_ASSISTANT_MESSAGES) omitted.push(`only the latest ${RECENT_ASSISTANT_MESSAGES} assistant messages were scanned`);
 
   const body = ([
-    ['goal', goal || '(no user message was recorded)'],
+    ['goal', goal],
     ['requests', requests],
-    ['plan', clip(planProgress(plan), cap('plan'))],
+    ['plan', clip(rawPlan, alloc.plan)],
     ['files', files],
+    ['git', gitText],
     ['tools', toolLines],
     ['agents', agents],
     ['conclusions', conclusionText]

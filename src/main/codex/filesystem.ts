@@ -80,6 +80,8 @@ export interface ReadDirectoryEntry {
   fileName: string;
   isDirectory: boolean;
   isFile: boolean;
+  /** Set when the directory listing itself distinguishes symlinks without an extra `lstat`. */
+  isSymlink?: boolean;
 }
 
 /** `CreateDirectoryOptions`. */
@@ -114,6 +116,8 @@ export interface WalkOptions {
    * inside `node_modules` before reaching the files the caller asked for.
    */
   pruneDirectory?: (entry: ReadDirectoryEntry, path: string) => boolean;
+  /** Optional early-exit hook invoked after an entry is recorded (e.g. bounded glob expansion). */
+  shouldStop?: (entry: WalkEntry) => boolean;
 }
 
 export type WalkEntryKind = 'directory' | 'file';
@@ -291,7 +295,7 @@ export async function readDirectory(path: string): Promise<ReadDirectoryEntry[]>
     const isLink = dirent.isSymbolicLink();
     const isDirectory = !isLink && dirent.isDirectory();
     const isFile = !isLink && dirent.isFile();
-    entries.push({ fileName: dirent.name, isDirectory, isFile });
+    entries.push({ fileName: dirent.name, isDirectory, isFile, isSymlink: isLink });
   }
   return entries;
 }
@@ -413,22 +417,32 @@ export async function walkWith(fs: WalkPrimitives, root: string, options: WalkOp
       entryCount += 1;
 
       const path = fs.join(directory, entry.fileName);
-      let metadata: FileMetadata;
-      try {
-        metadata = await fs.getMetadata(path);
-      } catch (error) {
-        if (!pushWalkError(outcome, state, path, errorMessage(error))) return outcome;
-        continue;
-      }
-      if (metadata.isSymlink && (!options.followDirectorySymlinks || !metadata.isDirectory)) continue;
-
       let kind: WalkEntryKind;
-      if (metadata.isDirectory) kind = 'directory';
-      else if (metadata.isFile) kind = 'file';
-      else continue;
+      if (
+        !options.followDirectorySymlinks &&
+        typeof entry.isSymlink === 'boolean' &&
+        (entry.isSymlink || entry.isDirectory || entry.isFile)
+      ) {
+        if (entry.isSymlink) continue;
+        kind = entry.isDirectory ? 'directory' : 'file';
+      } else {
+        let metadata: FileMetadata;
+        try {
+          metadata = await fs.getMetadata(path);
+        } catch (error) {
+          if (!pushWalkError(outcome, state, path, errorMessage(error))) return outcome;
+          continue;
+        }
+        if (metadata.isSymlink && (!options.followDirectorySymlinks || !metadata.isDirectory)) continue;
+        if (metadata.isDirectory) kind = 'directory';
+        else if (metadata.isFile) kind = 'file';
+        else continue;
+      }
 
       if (!reserveWalkResponseBytes(outcome, state, pathByteLength(path))) return outcome;
-      outcome.entries.push({ path, kind });
+      const recorded: WalkEntry = { path, kind };
+      outcome.entries.push(recorded);
+      if (options.shouldStop?.(recorded) === true) return outcome;
 
       if (kind === 'directory') {
         if (options.pruneHiddenDirectories === true && entry.fileName.startsWith('.')) continue;

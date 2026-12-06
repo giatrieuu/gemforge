@@ -434,12 +434,12 @@ export function paintRotatePrimeMenu(
   }
 
   const validSlots = geminiSlots.filter(s => s.valid);
-  const chatReady = Boolean(appState?.bridge.present || appState?.status.state === 'connected');
-  const agyEnabled = appState?.config.ui.agyEnabled === true;
+  const chatReady = Boolean(appState?.bridge?.present || appState?.status?.state === 'connected');
+  const agyEnabled = appState?.config?.ui?.agyEnabled === true;
   const agyReady = agyEnabled && status?.state === 'ready' && status.authenticated === true;
   const claudeQuota = status ? formatPoolQuota(status.usage, 'claude') : '';
   const geminiQuota = status ? formatPoolQuota(status.usage, 'gemini') : '';
-  const agyMode: AgyMode = normalizeAgyMode(appState?.config.ui.agyMode);
+  const agyMode: AgyMode = normalizeAgyMode(appState?.config?.ui?.agyMode);
   const eligible = eligibleAgyModels(status);
 
   const rotateSig = JSON.stringify([

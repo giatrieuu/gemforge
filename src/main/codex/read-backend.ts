@@ -210,24 +210,37 @@ export class LongLineReadError extends FsOpError {}
 export async function walkFiles(
   realDir: string,
   virtualDir: string,
-  options: { maxEntries: number; exclude: readonly string[]; fs?: ProjectFs }
+  options: { maxEntries: number; exclude: readonly string[]; fs?: ProjectFs; shouldStop?: (virtualFile: string) => boolean }
 ): Promise<{ files: string[]; truncated: boolean }> {
   const fs = options.fs ?? localFs;
+  const prefix = realDir.endsWith(fs.path.sep) ? realDir : realDir + fs.path.sep;
+  const toVirtual = (realPath: string): string | null => {
+    if (!realPath.startsWith(prefix)) return null;
+    const relative = realPath.slice(prefix.length).split(fs.path.sep).join('/');
+    return `${virtualDir}/${relative}`;
+  };
   const outcome = await fs.walk(realDir, {
     maxDepth: MAX_WALK_DEPTH,
     maxDirectories: MAX_WALK_DIRECTORIES,
     maxEntries: clamp(options.maxEntries, 1, MAX_WALK_ENTRIES),
     followDirectorySymlinks: false,
-    pruneDirectory: (entry) => isExcludedFolderName(entry.fileName, options.exclude)
+    pruneDirectory: (entry) => isExcludedFolderName(entry.fileName, options.exclude),
+    ...(options.shouldStop
+      ? {
+          shouldStop: (entry) => {
+            if (entry.kind !== 'file') return false;
+            const virtualPath = toVirtual(entry.path);
+            return virtualPath !== null && options.shouldStop!(virtualPath);
+          }
+        }
+      : {})
   });
 
-  const prefix = realDir.endsWith(fs.path.sep) ? realDir : realDir + fs.path.sep;
   const files: string[] = [];
   for (const entry of outcome.entries) {
     if (entry.kind !== 'file') continue;
-    if (!entry.path.startsWith(prefix)) continue;
-    const relative = entry.path.slice(prefix.length).split(fs.path.sep).join('/');
-    files.push(`${virtualDir}/${relative}`);
+    const virtualPath = toVirtual(entry.path);
+    if (virtualPath !== null) files.push(virtualPath);
   }
   return { files, truncated: outcome.truncated };
 }

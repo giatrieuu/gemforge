@@ -6800,7 +6800,9 @@ describe('Gemini MCP document custody', () => {
     const intent = { type: 'gemini_mcp_result_intent', conversationId, agentCommandId: workerCommand,
       contextCallIds: ['g2-read-1'], resultTurn: 0 };
     expect(await worker.send(intent, 1, doc)).toEqual({ ok: false, error: 'gemini_context_delivery_revoked' });
-    expect(local.data.geminiMcpResultIntents).toEqual([expect.stringMatching(/^[a-f0-9]{64}$/)]);
+    const storedG2 = local.data.geminiMcpResultIntents as { version: number; commands: Record<string, number> };
+    expect(storedG2.version).toBe(2);
+    expect(Object.entries(storedG2.commands)).toEqual([[expect.stringMatching(/^[a-f0-9]{64}$/), 0]]);
     scopeAuthorized = true;
     const restarted = loadWorker({ local, session: new FakeStorageArea(), fetch,
       tabsGet: async id => ({ id, url: 'https://gemini.google.com/app/' + conversationId }) });
@@ -6818,7 +6820,11 @@ describe('Gemini MCP document custody', () => {
     const originalDocument = 'gemini-original-result-document';
     await original.registerTab(1, originalDocument);
     expect(await original.send(intent, 1, originalDocument)).toEqual({ ok: true, authorized: true });
-    expect(local.data.geminiMcpResultIntents).toEqual([expect.stringMatching(/^[a-f0-9]{64}$/)]);
+    const firstStored = local.data.geminiMcpResultIntents as { version: number; commands: Record<string, number> };
+    expect(firstStored.version).toBe(2);
+    expect(Object.entries(firstStored.commands)).toEqual([[expect.stringMatching(/^[a-f0-9]{64}$/), 0]]);
+    expect(JSON.stringify(firstStored)).not.toContain(conversationId);
+    expect(JSON.stringify(firstStored)).not.toContain(workerCommand);
     expect(session.data.geminiMcpResultIntents).toBeUndefined();
 
     // Discard the old grant and all worker memory. storage.session survives only MV3.
@@ -6831,8 +6837,12 @@ describe('Gemini MCP document custody', () => {
       .toMatchObject({ ok: false, error: 'gemini_result_already_armed' });
     expect(await browser.send({ ...intent, resultTurn: 1, navigationEpoch: 1 }, 2, replacementDocument))
       .toEqual({ ok: true, authorized: true });
+    expect(Object.keys((local.data.geminiMcpResultIntents as any).commands)).toHaveLength(1);
+    expect(await browser.send({ ...intent, resultTurn: 0, navigationEpoch: 1 }, 2, replacementDocument))
+      .toMatchObject({ ok: false, error: 'gemini_result_already_armed' });
     expect(await browser.send({ ...intent, agentCommandId: '727e81bf0c341e95', navigationEpoch: 1 }, 2, replacementDocument))
       .toEqual({ ok: true, authorized: true });
+    expect(Object.keys((local.data.geminiMcpResultIntents as any).commands)).toHaveLength(2);
     expect(browser.tabsCreate).not.toHaveBeenCalled();
   });
 
@@ -6854,12 +6864,16 @@ describe('Gemini MCP document custody', () => {
       if (values.geminiMcpResultIntents) url = 'https://gemini.google.com/app/0987654321abcdef';
     });
     expect(await worker.send(intent)).toEqual({ ok: false, error: 'stale_document' });
-    expect(local.data.geminiMcpResultIntents).toHaveLength(1);
+    expect(Object.keys((local.data.geminiMcpResultIntents as any).commands)).toHaveLength(1);
     url = `https://gemini.google.com/app/${conversationId}`;
     expect(await worker.send(intent)).toEqual({ ok: false, error: 'gemini_result_already_armed' });
   });
 
-  it('serializes competing Gemini result grants and refuses corrupt or full intent storage', async () => {
+  it('serializes competing Gemini result grants, compresses monotonic turns, migrates legacy arrays, evicts LRU, and fails closed on corruption', async () => {
+    const sha256 = async (value: string) => {
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+      return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    };
     const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
     const worker = loadWorker({ local, session: new FakeStorageArea(),
       tabsGet: async id => ({ id, url: `https://gemini.google.com/app/${conversationId}` }) });
@@ -6870,13 +6884,75 @@ describe('Gemini MCP document custody', () => {
     expect(replies).toEqual(expect.arrayContaining([
       { ok: true, authorized: true }, { ok: false, error: 'gemini_result_already_armed' }
     ]));
-    expect(local.data.geminiMcpResultIntents).toHaveLength(1);
-    local.data.geminiMcpResultIntents = ['malformed'];
-    expect(await worker.send(intent)).toEqual({ ok: false, error: 'gemini_result_intent_storage_invalid' });
+    expect(Object.keys((local.data.geminiMcpResultIntents as any).commands)).toHaveLength(1);
+
+    // 100 monotonic turns for one command compress into a single high-water-mark key.
+    for (let turn = 1; turn < 100; turn++) {
+      expect(await worker.send({ ...intent, resultTurn: turn }, 1)).toEqual({ ok: true, authorized: true });
+    }
+    const compressed = local.data.geminiMcpResultIntents as { version: number; commands: Record<string, number> };
+    expect(compressed.version).toBe(2);
+    expect(Object.values(compressed.commands)).toEqual([99]);
+    expect(await worker.send({ ...intent, resultTurn: 99 }, 1)).toEqual({ ok: false, error: 'gemini_result_already_armed' });
+    expect(await worker.send({ ...intent, resultTurn: 50 }, 1)).toEqual({ ok: false, error: 'gemini_result_already_armed' });
+
+    // Corrupt legacy and v2 shapes fail closed.
+    const validKey = 'a'.repeat(64);
+    for (const corrupt of [
+      ['malformed'],
+      'not-an-object',
+      { version: 1, commands: {} },
+      { version: 2, commands: [] },
+      { version: 2, commands: { bad: 0 } },
+      { version: 2, commands: { [validKey]: -1 } },
+      { version: 2, commands: { [validKey]: 10_000 } },
+      { version: 2, commands: { [validKey]: 1.5 } },
+      { version: 2, commands: {}, extra: true },
+      { version: 2, commands: {}, legacy: ['malformed'] }
+    ]) {
+      local.data.geminiMcpResultIntents = corrupt;
+      expect(await worker.send(intent)).toEqual({ ok: false, error: 'gemini_result_intent_storage_invalid' });
+    }
+
+    // Legacy string[] migration refuses prior hashed turn and upgrades cleanly on a new turn.
+    const legacyTurn0 = await sha256(JSON.stringify([conversationId, workerCommand, 0]));
+    const otherLegacy = 'b'.repeat(64);
+    local.data.geminiMcpResultIntents = [otherLegacy, legacyTurn0];
+    expect(await worker.send(intent)).toEqual({ ok: false, error: 'gemini_result_already_armed' });
+    expect(await worker.send({ ...intent, resultTurn: 1 })).toEqual({ ok: true, authorized: true });
+    const migrated = local.data.geminiMcpResultIntents as { version: number; commands: Record<string, number>; legacy: string[] };
+    expect(migrated.version).toBe(2);
+    expect(migrated.legacy).toEqual([otherLegacy, legacyTurn0]);
+    expect(Object.values(migrated.commands)).toEqual([1]);
+    expect(await worker.send(intent)).toEqual({ ok: false, error: 'gemini_result_already_armed' });
+
+    // Full 10,000-element legacy array rejects a stored turn, and upgrades a fresh turn by evicting oldest legacy hash.
     const full = Array.from({ length: 10_000 }, (_, index) => index.toString(16).padStart(64, '0'));
-    local.data.geminiMcpResultIntents = full;
-    expect(await worker.send(intent)).toEqual({ ok: false, error: 'gemini_result_intent_capacity' });
-    expect(local.data.geminiMcpResultIntents).toEqual(full);
+    full[9_999] = legacyTurn0;
+    local.data.geminiMcpResultIntents = [...full];
+    expect(await worker.send(intent)).toEqual({ ok: false, error: 'gemini_result_already_armed' });
+    expect(await worker.send({ ...intent, resultTurn: 2 })).toEqual({ ok: true, authorized: true });
+    const upgradedFull = local.data.geminiMcpResultIntents as { version: number; commands: Record<string, number>; legacy: string[] };
+    expect(upgradedFull.version).toBe(2);
+    expect(upgradedFull.legacy).toHaveLength(9_999);
+    expect(upgradedFull.legacy[0]).toBe(full[1]);
+    expect(Object.values(upgradedFull.commands)).toEqual([2]);
+
+    // LRU eviction at 10,000 distinct v2 commands drops the oldest command key only.
+    const fullCommands: Record<string, number> = {};
+    for (let index = 0; index < 10_000; index++) {
+      fullCommands[index.toString(16).padStart(64, '0')] = 0;
+    }
+    const oldestKey = (0).toString(16).padStart(64, '0');
+    const secondKey = (1).toString(16).padStart(64, '0');
+    local.data.geminiMcpResultIntents = { version: 2, commands: fullCommands };
+    expect(await worker.send({ ...intent, resultTurn: 0 })).toEqual({ ok: true, authorized: true });
+    const evicted = local.data.geminiMcpResultIntents as { version: number; commands: Record<string, number> };
+    const evictedKeys = Object.keys(evicted.commands);
+    expect(evictedKeys).toHaveLength(10_000);
+    expect(evicted.commands[oldestKey]).toBeUndefined();
+    expect(evicted.commands[secondKey]).toBe(0);
+    expect(evictedKeys.at(-1)).toBe(await sha256(JSON.stringify([conversationId, workerCommand])));
   });
 
   it('drains the exact durable Gemini sent ACK after MAIN recovers without redeeming again', async () => {

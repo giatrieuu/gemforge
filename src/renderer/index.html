@@ -1290,17 +1290,17 @@
                   </div>
                 <header data-agents-page="models" class="settings-section-head automation-section-head"><div><h2 class="settings-section-title">Antigravity CLI (AGY) &amp; Prime Rotation</h2><p>Run local <code>agy</code> as a rotating Prime alongside Gemini Web and ChatGPT Web (with optional Chrome worker delegation and live quota view).</p></div></header>
                 <div data-agents-page="models" class="settings-surface pane">
-                  <label class="setting">
-                    <span class="setting-text"><b>Antigravity CLI (AGY)</b><em>Enable local <code>agy</code> CLI as a Prime provider and advisor. Uses its own OS keyring login (separate from Chrome profiles).</em><em id="agyStatusText" translate="no">AGY: unchecked</em><em id="agyUsageText" class="agy-usage-line" translate="no">Quota: click Check to read live usage from agy.</em></span>
-                    <input id="agyEnabled" type="checkbox" />
-                  </label>
                   <div class="setting">
-                    <span class="setting-text"><b id="agyModeTitle">AGY execution mode</b><em><b>Auto</b> allows workspace edits, sandboxed commands, and Chrome worker spawning. <b>Plan</b> stays strictly read-only. Never uses skip-permissions.</em></span>
+                    <span class="setting-text"><b id="agyEnabledTitle">Antigravity CLI (AGY)</b><em>Enable local <code>agy</code> CLI as a Prime provider and advisor. Uses its own OS keyring login (separate from Chrome profiles).</em><span id="agyStatusText" class="agy-meta-line" translate="no">AGY: unchecked</span><span id="agyUsageText" class="agy-meta-line agy-usage-line" translate="no">Quota: click Check to read live usage from agy.</span></span>
+                    <input id="agyEnabled" type="checkbox" aria-labelledby="agyEnabledTitle" />
+                  </div>
+                  <div class="setting">
+                    <span class="setting-text"><b id="agyModeTitle">AGY execution mode</b><em><strong>Auto</strong> allows workspace edits, sandboxed commands, and Chrome worker spawning. <strong>Plan</strong> stays strictly read-only. Never uses skip-permissions.</em></span>
                     <select id="agyMode" class="language-select" aria-labelledby="agyModeTitle"><option value="auto">Auto (edits + sandbox)</option><option value="plan">Plan (read-only)</option></select>
                   </div>
                   <div class="setting">
                     <span class="setting-text"><b>AGY model &amp; effort</b><em>Choose from eligible High / Extra high models discovered by <code>agy models</code>. Models below High are blocked.</em></span>
-                    <div class="setup-profile-controls">
+                    <div class="setup-profile-controls agy-model-controls">
                       <select id="agyEffort" class="language-select" aria-label="AGY reasoning effort"><option value="high">High</option><option value="xhigh">Extra high</option></select>
                       <select id="agyModel" class="language-select" aria-label="AGY model" translate="no"><option value="">Default AGY model</option></select>
                       <button class="btn" id="refreshAgyStatus" type="button">Check</button>
@@ -1668,22 +1668,22 @@
                   </details>
                   <button id="createPlan" type="button"><i class="ico ph ph-list-checks" aria-hidden="true"></i><span>Plan</span></button>
                   <div id="primeProviderSwitch" class="gemini-chat-mode-switch" role="radiogroup" aria-label="New chat Prime provider" title="Choose Prime provider for this new chat">
-                    <button type="button" role="radio" data-prime-provider="gemini" aria-checked="true" translate="no">Gemini</button>
-                    <button type="button" role="radio" data-prime-provider="agy" aria-checked="false" translate="no">AGY</button>
-                    <button type="button" role="radio" data-prime-provider="chatgpt" aria-checked="false" translate="no">GPT</button>
+                    <button type="button" role="radio" data-prime-provider="gemini" aria-checked="true" tabindex="0" translate="no">Gemini</button>
+                    <button type="button" role="radio" data-prime-provider="agy" aria-checked="false" tabindex="-1" translate="no">AGY</button>
+                    <button type="button" role="radio" data-prime-provider="chatgpt" aria-checked="false" tabindex="-1" translate="no">GPT</button>
                   </div>
                   <div id="agyModeSwitch" class="gemini-chat-mode-switch" role="radiogroup" aria-label="AGY mode" title="AGY execution mode: Auto (workspace edits + sandbox + workers) or Plan (read-only)" hidden>
-                    <button type="button" role="radio" data-agy-mode="auto" aria-checked="true">Auto</button>
-                    <button type="button" role="radio" data-agy-mode="plan" aria-checked="false">Plan</button>
+                    <button type="button" role="radio" data-agy-mode="auto" aria-checked="true" tabindex="0">Auto</button>
+                    <button type="button" role="radio" data-agy-mode="plan" aria-checked="false" tabindex="-1">Plan</button>
                   </div>
                   <div id="geminiChatModeSwitch" class="gemini-chat-mode-switch" role="radiogroup" aria-label="Gemini mode" hidden>
-                    <button type="button" role="radio" id="geminiChatModeChat" data-gemini-chat-mode="chat" aria-checked="true">Chat</button>
-                    <button type="button" role="radio" id="geminiChatModeTask" data-gemini-chat-mode="task" aria-checked="false">Task</button>
+                    <button type="button" role="radio" id="geminiChatModeChat" data-gemini-chat-mode="chat" aria-checked="true" tabindex="0">Chat</button>
+                    <button type="button" role="radio" id="geminiChatModeTask" data-gemini-chat-mode="task" aria-checked="false" tabindex="-1">Task</button>
                   </div>
                   <select hidden id="geminiChatMode" aria-label="Gemini mode"><option value="chat">Chat</option><option value="task">Task</option></select>
-                  <button id="dualBrainToggle" class="dual-brain-toggle" type="button" aria-pressed="false" title="Dual-Brain Verify: ChatGPT reviews Gemini Prime's changes before finishing" hidden><i class="ico ph ph-sword" aria-hidden="true"></i><span id="dualBrainLabel">Dual-Brain</span></button>
+                  <button id="dualBrainToggle" class="dual-brain-toggle" type="button" aria-label="Dual-Brain Verify" aria-pressed="false" title="Dual-Brain Verify: cross-provider worker reviews Prime's changes before finishing" hidden><i class="ico ph ph-sword" aria-hidden="true"></i><span id="dualBrainLabel">Dual-Brain</span></button>
                   <input type="checkbox" id="dualBrainVerify" hidden />
-                  <button id="projectLockToggle" class="project-lock-toggle" type="button" aria-pressed="false" title="Project Lock: confine files and terminal commands to this project and pause mouse/keyboard control" hidden><i class="ico ph ph-lock-key" aria-hidden="true"></i><span id="projectLockLabel">Project Lock</span></button>
+                  <button id="projectLockToggle" class="project-lock-toggle" type="button" aria-label="Project Lock" aria-pressed="false" title="Project Lock: confine files and terminal commands to each chat's project and pause mouse/keyboard control" hidden><i class="ico ph ph-lock-key" aria-hidden="true"></i><span id="projectLockLabel">Project Lock</span></button>
                   <label id="geminiComposerAccountWrap" class="composer-account-choice" for="geminiComposerAccount" hidden>
                     <span class="sr-only">Gemini account and profile</span>
                     <select id="geminiComposerAccount" class="language-select" aria-label="Choose active Gemini account"><option value="">Gemini account</option></select>
@@ -1691,7 +1691,7 @@
                   <button class="composer-dictation-button" id="dictationButton" type="button" aria-label="Start dictation" aria-pressed="false" aria-describedby="dictationStatus" data-state="idle" title="Start dictation" hidden disabled><i class="ico ph ph-microphone" aria-hidden="true"></i><span class="dictation-recording-dot" aria-hidden="true"></span></button>
                 </div>
                 <details class="composer-menu rotate-prime-menu" id="rotatePrimeMenu" hidden>
-                  <summary title="Rotate Prime provider (local-history handoff)"><i class="ico ph ph-arrows-left-right" aria-hidden="true"></i><span id="rotatePrimeLabel" translate="no">Gemini</span><svg class="disclosure-chevron dropdown-chevron picker-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg></summary>
+                  <summary aria-label="Rotate Prime" title="Rotate Prime provider (local-history handoff)"><i class="ico ph ph-arrows-left-right" aria-hidden="true"></i><span id="rotatePrimeLabel" translate="no">Gemini</span><svg class="disclosure-chevron dropdown-chevron picker-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg></summary>
                   <div class="composer-popover rotate-prime-popover">
                     <div class="power-header">
                       <div class="power-caption">

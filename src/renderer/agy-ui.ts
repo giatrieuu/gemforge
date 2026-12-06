@@ -71,20 +71,64 @@ export function formatAgyUsageLine(usage: readonly AgyUsageWindow[]): string {
   const claude = formatPoolQuota(usage, 'claude');
   if (gem) parts.push(`Gemini: ${gem}`);
   if (claude) parts.push(`Claude/GPT: ${claude}`);
-  return parts.join('  |  ');
+  return parts.join(' | ');
 }
 
 export function eligibleAgyModels(status: AgyStatusView | null): AgyModelOption[] {
   return (status?.models ?? []).filter(isAgyModelEligible);
 }
 
-/** Friendly short display label for the composer model button. */
+/** Short display parts for the composer model summary button (matching Gemini/ChatGPT formatting). */
 export function agyShortModelLabel(modelId: string | null | undefined, status: AgyStatusView | null, effort: AgyEffort): string {
   const raw = String(modelId ?? '').trim();
-  if (!raw) return `AGY · Default (${effort === 'xhigh' ? 'XHigh' : 'High'})`;
+  const effortLabel = effort === 'xhigh' ? 'XHigh' : 'High';
+  if (!raw) return `AGY · Default · ${effortLabel}`;
   const found = status?.models.find(m => m.id === raw || m.label === raw);
   const label = found?.label ?? raw;
-  return `AGY · ${label}`;
+  const pinned = agyModelRequiredEffort(found?.id ?? raw);
+  if (pinned || /\((?:high|xhigh|extra high)\)$/i.test(label)) {
+    return `AGY · ${label}`;
+  }
+  return `AGY · ${label} · ${effortLabel}`;
+}
+
+function paintAgySummaryLabel(el: HTMLElement, modelId: string, status: AgyStatusView | null, effort: AgyEffort): void {
+  const full = agyShortModelLabel(modelId, status, effort);
+  el.title = full;
+  const found = modelId ? status?.models.find(m => m.id === modelId || m.label === modelId) : undefined;
+  const rawLabel = found?.label ?? (modelId || 'Default');
+  const compact = rawLabel
+    .replace(/^Gemini\s+/i, '')
+    .replace(/^Claude\s+/i, '')
+    .replace(/\s*\((High|XHigh|Extra high)\)\s*$/i, '')
+    .trim() || rawLabel;
+  const pinned = agyModelRequiredEffort(found?.id ?? modelId);
+  const effortText = (pinned === 'xhigh' || (!pinned && effort === 'xhigh')) ? 'XHigh' : 'High';
+  const strong = document.createElement('strong');
+  strong.textContent = compact;
+  el.replaceChildren(document.createTextNode('AGY · '), strong, document.createTextNode(` · ${effortText}`));
+}
+
+function makeCheckIcon(): HTMLElement {
+  const ico = document.createElement('i');
+  ico.className = 'ico ph ph-check rotate-prime-check';
+  ico.setAttribute('aria-hidden', 'true');
+  return ico;
+}
+
+function appendHeading(parent: DocumentFragment, title: string, quota = ''): void {
+  const h = document.createElement('div');
+  h.className = 'rotate-prime-heading';
+  const left = document.createElement('span');
+  left.textContent = title;
+  h.appendChild(left);
+  if (quota) {
+    const right = document.createElement('span');
+    right.className = 'rotate-prime-heading-quota';
+    right.textContent = quota;
+    h.appendChild(right);
+  }
+  parent.appendChild(h);
 }
 
 function modelGroupName(model: AgyModelOption): 'Claude / GPT' | 'Gemini' | 'Orchestrator' {
@@ -145,10 +189,30 @@ export function populateAgyModelSelect(
     frag.appendChild(custom);
   }
 
-  select.replaceChildren(frag);
   // Match canonical id when saved value was a human label.
   const canonical = eligible.find(m => m.id === wanted || m.label === wanted)?.id ?? wanted;
-  select.value = canonical;
+  const sigParts: string[] = [];
+  for (const child of frag.children) {
+    if (child.tagName === 'OPTGROUP') {
+      const og = child as HTMLOptGroupElement;
+      sigParts.push(`G:${og.label}`);
+      for (const opt of og.children) {
+        const o = opt as HTMLOptionElement;
+        sigParts.push(`O:${o.value}=${o.textContent ?? ''}`);
+      }
+    } else if (child.tagName === 'OPTION') {
+      const o = child as HTMLOptionElement;
+      sigParts.push(`O:${o.value}=${o.textContent ?? ''}`);
+    }
+  }
+  const nextSig = sigParts.join('\n');
+  if (select.dataset.optionsSig !== nextSig) {
+    select.dataset.optionsSig = nextSig;
+    select.replaceChildren(frag);
+  }
+  if (select.value !== canonical && !(document.activeElement === select && select.dataset.edited === 'true')) {
+    select.value = canonical;
+  }
 }
 
 /** Paints the Settings status + usage lines for AGY. */
@@ -187,7 +251,7 @@ export function paintAgySettingsStatus(status: AgyStatusView | null, configuredM
 export function paintAgyComposerMenu(
   config: Config,
   status: AgyStatusView | null,
-  onSelect: (model: string, effort: AgyEffort) => void
+  onSelect: (model: string, effort: AgyEffort, keepOpen: boolean) => void
 ): void {
   const labelEl = document.getElementById('agyComposerModelLabel');
   const powerModelEl = document.getElementById('agyComposerPowerModel');
@@ -199,10 +263,13 @@ export function paintAgyComposerMenu(
   const selectedModel = String(config.ui.agyModel ?? '').trim();
   const selectedEffort: AgyEffort = normalizeAgyEffort(config.ui.agyEffort);
   const selectedMode: AgyMode = normalizeAgyMode(config.ui.agyMode);
-  const shortLabel = agyShortModelLabel(selectedModel, status, selectedEffort);
 
-  if (labelEl) labelEl.textContent = shortLabel;
-  if (powerModelEl) powerModelEl.textContent = `${selectedModel || 'Default'} · ${selectedMode}+sandbox`;
+  if (labelEl) paintAgySummaryLabel(labelEl, selectedModel, status, selectedEffort);
+  if (powerModelEl) {
+    const desc = `${selectedModel || 'Default'} · ${selectedMode}+sandbox`;
+    powerModelEl.textContent = desc;
+    powerModelEl.title = desc;
+  }
 
   if (usageEl) {
     const line = status ? formatAgyUsageLine(status.usage) : '';
@@ -228,57 +295,92 @@ export function paintAgyComposerMenu(
 
   const pinned = agyModelRequiredEffort(selectedModel);
   if (effortWrap) {
-    const frag = document.createDocumentFragment();
-    for (const effort of ['high', 'xhigh'] as const) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn';
-      btn.dataset.keepMenu = 'true';
-      btn.textContent = effort === 'xhigh' ? 'Extra high' : 'High';
-      btn.setAttribute('aria-pressed', String(selectedEffort === effort));
-      if (pinned && pinned !== effort) {
-        btn.disabled = true;
-        btn.title = `${selectedModel} pins ${pinned} effort`;
+    const effortSig = JSON.stringify([selectedModel, selectedEffort, pinned]);
+    if (effortWrap.dataset.signature !== effortSig) {
+      effortWrap.dataset.signature = effortSig;
+      const frag = document.createDocumentFragment();
+      for (const effort of ['high', 'xhigh'] as const) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn';
+        btn.dataset.keepMenu = 'true';
+        btn.textContent = effort === 'xhigh' ? 'Extra high' : 'High';
+        btn.setAttribute('aria-pressed', String(selectedEffort === effort));
+        if (pinned && pinned !== effort) {
+          btn.disabled = true;
+          btn.title = `${selectedModel} pins ${pinned} effort`;
+        }
+        btn.addEventListener('click', event => {
+          event.stopPropagation();
+          onSelect(selectedModel, effort, true);
+        });
+        frag.appendChild(btn);
       }
-      btn.addEventListener('click', () => onSelect(selectedModel, effort));
-      frag.appendChild(btn);
+      effortWrap.replaceChildren(frag);
     }
-    effortWrap.replaceChildren(frag);
   }
 
   if (optionsWrap) {
-    const frag = document.createDocumentFragment();
     const eligible = eligibleAgyModels(status);
+    const geminiQuota = status ? formatPoolQuota(status.usage, 'gemini') : '';
+    const claudeQuota = status ? formatPoolQuota(status.usage, 'claude') : '';
+    const optSig = JSON.stringify([selectedModel, selectedEffort, geminiQuota, claudeQuota, eligible.map(m => [m.id, m.label])]);
+    if (optionsWrap.dataset.signature === optSig) return;
+    optionsWrap.dataset.signature = optSig;
 
-    const makeChoice = (id: string, title: string, meta: string, active: boolean) => {
+    const frag = document.createDocumentFragment();
+    const makeChoice = (id: string, title: string, badge: string, tooltip: string, active: boolean) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'rotate-prime-item';
       btn.setAttribute('aria-pressed', String(active));
+      btn.title = tooltip;
       const left = document.createElement('span');
       left.className = 'rotate-prime-name';
       left.textContent = title;
-      const right = document.createElement('small');
-      right.className = 'rotate-prime-meta';
-      right.textContent = meta;
-      btn.append(left, right);
+      const tail = document.createElement('span');
+      tail.className = 'rotate-prime-tail';
+      if (badge) {
+        const right = document.createElement('small');
+        right.className = 'rotate-prime-meta';
+        right.textContent = badge;
+        tail.appendChild(right);
+      }
+      tail.appendChild(makeCheckIcon());
+      btn.append(left, tail);
       btn.addEventListener('click', () => {
         const req = agyModelRequiredEffort(id);
         const nextEffort: AgyEffort = req === 'xhigh' ? 'xhigh' : req === 'high' ? 'high' : selectedEffort;
-        onSelect(id, nextEffort);
+        onSelect(id, nextEffort, false);
       });
       return btn;
     };
 
-    frag.appendChild(makeChoice('', 'Default AGY model', 'Account default', selectedModel === ''));
+    frag.appendChild(makeChoice('', 'Default AGY model', 'Default', 'Use default model configured in agy CLI', selectedModel === ''));
 
+    // Group models by quota pool so quota displays ONCE per heading and full model names stay readable.
+    const groups: Record<'Gemini' | 'Claude / GPT' | 'Orchestrator', AgyModelOption[]> = {
+      'Gemini': [],
+      'Claude / GPT': [],
+      'Orchestrator': []
+    };
     for (const model of eligible) {
-      const pool = agyModelQuotaPool(model.id);
-      const q = status ? formatPoolQuota(status.usage, pool) : '';
-      const poolTag = pool === 'claude' ? 'Claude' : 'Gemini';
-      const meta = q ? `${poolTag} · ${q}` : poolTag;
-      const active = selectedModel === model.id || selectedModel === model.label;
-      frag.appendChild(makeChoice(model.id, model.label, meta, active));
+      groups[modelGroupName(model)].push(model);
+    }
+    for (const groupLabel of ['Gemini', 'Claude / GPT', 'Orchestrator'] as const) {
+      const list = groups[groupLabel];
+      if (!list.length) continue;
+      const pool: AgyQuotaPool = groupLabel === 'Claude / GPT' ? 'claude' : 'gemini';
+      const quota = pool === 'claude' ? claudeQuota : geminiQuota;
+      appendHeading(frag, groupLabel, quota);
+      for (const model of list) {
+        const req = agyModelRequiredEffort(model.id);
+        const badge = req === 'xhigh' ? 'XHigh' : req === 'high' ? 'High' : '';
+        const poolName = pool === 'claude' ? 'Claude/GPT' : 'Gemini';
+        const tip = quota ? `${model.label} (${model.id}) — ${poolName}: ${quota}` : `${model.label} (${model.id})`;
+        const active = selectedModel === model.id || selectedModel === model.label;
+        frag.appendChild(makeChoice(model.id, model.label, badge, tip, active));
+      }
     }
 
     optionsWrap.replaceChildren(frag);
@@ -321,36 +423,76 @@ export function paintRotatePrimeMenu(
   }
 
   const currentProvider: ChatProvider = session.provider === 'gemini' ? 'gemini' : session.provider === 'agy' ? 'agy' : 'chatgpt';
+  const currentName = providerDisplayName(currentProvider);
+  const summaryEl = menu.querySelector('summary');
+  if (summaryEl) {
+    summaryEl.setAttribute('aria-label', busy ? 'Rotate Prime: rotating' : `Rotate Prime: ${currentName}`);
+  }
   if (labelEl) {
-    labelEl.textContent = busy ? 'Rotating…' : providerDisplayName(currentProvider);
+    labelEl.textContent = busy ? 'Rotating…' : currentName;
+    labelEl.title = `Rotate Prime (${currentName})`;
   }
 
+  const validSlots = geminiSlots.filter(s => s.valid);
+  const chatReady = Boolean(appState?.bridge.present || appState?.status.state === 'connected');
+  const agyEnabled = appState?.config.ui.agyEnabled === true;
+  const agyReady = agyEnabled && status?.state === 'ready' && status.authenticated === true;
+  const claudeQuota = status ? formatPoolQuota(status.usage, 'claude') : '';
+  const geminiQuota = status ? formatPoolQuota(status.usage, 'gemini') : '';
+  const agyMode: AgyMode = normalizeAgyMode(appState?.config.ui.agyMode);
+  const eligible = eligibleAgyModels(status);
+
+  const rotateSig = JSON.stringify([
+    session.id,
+    currentProvider,
+    session.selectedModel?.model ?? null,
+    busy,
+    chatReady,
+    agyEnabled,
+    status?.state ?? null,
+    status?.detail ?? null,
+    agyMode,
+    claudeQuota,
+    geminiQuota,
+    validSlots.map(s => [s.id, s.label ?? '', s.tier, Boolean(s.active)]),
+    eligible.map(m => [m.id, m.label])
+  ]);
+  if (optionsEl.dataset.signature === rotateSig) {
+    if (noteEl && !busy) {
+      noteEl.textContent = 'Moves via local-history handoff (keeps project, plan, history & workers).';
+    }
+    return;
+  }
+  optionsEl.dataset.signature = rotateSig;
+
   const frag = document.createDocumentFragment();
-  const addHeading = (text: string) => {
-    const h = document.createElement('div');
-    h.className = 'rotate-prime-heading';
-    h.textContent = text;
-    frag.appendChild(h);
-  };
   const addItem = (
     title: string,
     meta: string,
     disabled: boolean,
     isCurrent: boolean,
-    handler: () => void
+    handler: () => void,
+    isStatusRow = false
   ) => {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'rotate-prime-item';
+    btn.className = isStatusRow ? 'rotate-prime-item is-status' : 'rotate-prime-item';
     btn.disabled = busy || disabled;
+    btn.title = meta ? `${title} — ${meta}` : title;
     if (isCurrent) btn.setAttribute('aria-current', 'true');
     const left = document.createElement('span');
     left.className = 'rotate-prime-name';
     left.textContent = title;
-    const right = document.createElement('small');
-    right.className = 'rotate-prime-meta';
-    right.textContent = meta;
-    btn.append(left, right);
+    const tail = document.createElement('span');
+    tail.className = 'rotate-prime-tail';
+    if (meta) {
+      const right = document.createElement('small');
+      right.className = 'rotate-prime-meta';
+      right.textContent = meta;
+      tail.appendChild(right);
+    }
+    if (!isStatusRow) tail.appendChild(makeCheckIcon());
+    btn.append(left, tail);
     btn.addEventListener('click', () => {
       menu.open = false;
       handler();
@@ -359,18 +501,17 @@ export function paintRotatePrimeMenu(
   };
 
   // 1. Gemini Web paired slots
-  addHeading('Gemini Web (Chrome profile)');
-  const validSlots = geminiSlots.filter(s => s.valid);
+  appendHeading(frag, 'Gemini Web');
   if (validSlots.length === 0) {
-    addItem('No paired Gemini account', 'Pair in Settings', true, false, () => {});
+    addItem('No paired Gemini account', 'Pair in Settings → Browser', true, false, () => {}, true);
   } else {
     for (const slot of validSlots) {
       const name = slot.label?.trim() || slot.id;
-      const meta = `${slot.tier.toUpperCase()}${slot.active ? ' · active' : ''}`;
+      const tierTag = slot.tier.toUpperCase();
       const isCur = currentProvider === 'gemini' && Boolean(slot.active);
       addItem(
-        `Gemini · ${name}`,
-        isCur ? `${meta} (fresh chat)` : meta,
+        name,
+        isCur ? `${tierTag} · fresh chat` : tierTag,
         false,
         isCur,
         () => onRotate({ provider: 'gemini', geminiSlotId: slot.id, reason: 'manual' })
@@ -379,59 +520,46 @@ export function paintRotatePrimeMenu(
   }
 
   // 2. ChatGPT Web
-  addHeading('ChatGPT Web (Chrome profile)');
-  const chatReady = Boolean(appState?.bridge.present || appState?.status.state === 'connected');
+  appendHeading(frag, 'ChatGPT Web');
   addItem(
     'ChatGPT Web',
     currentProvider === 'chatgpt'
-      ? 'Current · fresh local handoff'
+      ? 'Fresh handoff'
       : (chatReady ? 'Ready' : 'Connect browser'),
     false,
     currentProvider === 'chatgpt',
     () => onRotate({ provider: 'chatgpt', reason: 'manual' })
   );
 
-  // 3. AGY CLI (split by independent quota pool: Claude/GPT vs Gemini)
-  const agyEnabled = appState?.config.ui.agyEnabled === true;
-  const agyReady = agyEnabled && status?.state === 'ready' && status.authenticated === true;
-  const claudeQuota = status ? formatPoolQuota(status.usage, 'claude') : '';
-  const geminiQuota = status ? formatPoolQuota(status.usage, 'gemini') : '';
-  const agyMode: AgyMode = normalizeAgyMode(appState?.config.ui.agyMode);
-
-  addHeading(`AGY CLI (${agyMode}+sandbox)`);
+  // 3. AGY CLI (split by independent quota pool; quota printed ONCE per heading)
   if (!agyEnabled) {
-    addItem('AGY is disabled', 'Enable in Settings → Models', true, false, () => {});
+    appendHeading(frag, `AGY CLI (${agyMode})`);
+    addItem('AGY is disabled', 'Enable in Settings → Models', true, false, () => {}, true);
   } else if (status && status.state !== 'ready') {
-    addItem(`AGY: ${status.state}`, status.detail || 'Check Settings → Models', true, false, () => {});
+    appendHeading(frag, `AGY CLI (${agyMode})`);
+    addItem(`AGY: ${status.state}`, status.detail || 'Check Settings → Models', true, false, () => {}, true);
   } else {
-    const eligible = eligibleAgyModels(status);
     const claudeModels = eligible.filter(m => agyModelQuotaPool(m.id) === 'claude');
     const geminiModels = eligible.filter(m => agyModelQuotaPool(m.id) === 'gemini');
 
     if (claudeModels.length > 0) {
+      appendHeading(frag, `AGY · Claude/GPT (${agyMode})`, claudeQuota);
       const topClaude = claudeModels.find(m => m.id === 'claude-opus-5-5-high') ?? claudeModels[0]!;
       const altClaude = claudeModels.find(m => m.id !== topClaude.id);
-      const effort: AgyEffort = agyModelRequiredEffort(topClaude.id) === 'xhigh' ? 'xhigh' : 'high';
-      addItem(
-        `AGY · ${topClaude.label}`,
-        claudeQuota ? `Claude · ${claudeQuota}` : 'Claude pool',
-        !agyReady && status !== null,
-        currentProvider === 'agy' && session.selectedModel?.model === topClaude.id,
-        () => onRotate({ provider: 'agy', model: topClaude.id, reasoningEffort: effort, agyMode, autoResume: true, reason: 'manual' })
-      );
-      if (altClaude) {
-        const altEff: AgyEffort = agyModelRequiredEffort(altClaude.id) === 'xhigh' ? 'xhigh' : 'high';
+      for (const cm of [topClaude, ...(altClaude ? [altClaude] : [])]) {
+        const eff: AgyEffort = agyModelRequiredEffort(cm.id) === 'xhigh' ? 'xhigh' : 'high';
         addItem(
-          `AGY · ${altClaude.label}`,
-          claudeQuota ? `Claude · ${claudeQuota}` : 'Claude pool',
+          cm.label,
+          eff === 'xhigh' ? 'XHigh' : 'High',
           !agyReady && status !== null,
-          currentProvider === 'agy' && session.selectedModel?.model === altClaude.id,
-          () => onRotate({ provider: 'agy', model: altClaude.id, reasoningEffort: altEff, agyMode, autoResume: true, reason: 'manual' })
+          currentProvider === 'agy' && session.selectedModel?.model === cm.id,
+          () => onRotate({ provider: 'agy', model: cm.id, reasoningEffort: eff, agyMode, autoResume: true, reason: 'manual' })
         );
       }
     }
 
     if (geminiModels.length > 0) {
+      appendHeading(frag, `AGY · Gemini (${agyMode})`, geminiQuota);
       const picks = [
         geminiModels.find(m => m.id === 'gemini-4-neon-xhigh'),
         geminiModels.find(m => m.id === 'gemini-4-neon-high'),
@@ -441,8 +569,8 @@ export function paintRotatePrimeMenu(
       for (const gm of list) {
         const eff: AgyEffort = agyModelRequiredEffort(gm.id) === 'xhigh' ? 'xhigh' : 'high';
         addItem(
-          `AGY · ${gm.label}`,
-          geminiQuota ? `Gemini · ${geminiQuota}` : 'Gemini pool',
+          gm.label,
+          eff === 'xhigh' ? 'XHigh' : 'High',
           !agyReady && status !== null,
           currentProvider === 'agy' && session.selectedModel?.model === gm.id,
           () => onRotate({ provider: 'agy', model: gm.id, reasoningEffort: eff, agyMode, autoResume: true, reason: 'manual' })
@@ -451,8 +579,9 @@ export function paintRotatePrimeMenu(
     }
 
     if (eligible.length === 0) {
+      appendHeading(frag, `AGY CLI (${agyMode})`);
       addItem(
-        'AGY · Default model',
+        'Default AGY model',
         status ? 'Ready' : 'Checking…',
         false,
         currentProvider === 'agy',

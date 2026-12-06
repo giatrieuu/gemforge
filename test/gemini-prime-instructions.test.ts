@@ -384,8 +384,19 @@ describe('Dual-Brain Verify prompt injection across openings and mid-session fol
     expect(taskTurn).toBe(authored);
     expect(taskTurn).not.toContain('# Dual-Brain Adversarial Verification');
 
+    // Top-level ChatGPT Prime receives symmetric Dual-Brain directive targeting a Gemini reviewer worker.
     const chatgptTurn = await prepareSessionPrompt(authored, { projectId: project.id, provider: 'chatgpt' });
-    expect(chatgptTurn).not.toContain('# Dual-Brain Adversarial Verification');
+    expect(chatgptTurn).toContain('# Dual-Brain Adversarial Verification');
+    expect(chatgptTurn).toContain('"provider":"gemini"');
+    expect(userPromptText(chatgptTurn)).toBe(authored);
+
+    // ChatGPT and Gemini sub-agent workers remain strictly excluded.
+    const chatgptWorker = await prepareSessionPrompt(authored, {
+      projectId: project.id,
+      provider: 'chatgpt',
+      subAgent: true
+    });
+    expect(chatgptWorker).not.toContain('# Dual-Brain Adversarial Verification');
 
     const geminiWorker = await prepareSessionPrompt(authored, {
       projectId: project.id,
@@ -454,9 +465,13 @@ describe('Dual-Brain Verify prompt injection across openings and mid-session fol
     expect(taskFollowup).toBe('Cloud task\nline two');
     expect(taskFollowup).not.toContain('COS_CONTEXT');
 
-    // Excluded for ChatGPT and omitted-provider follow-ups.
-    expect(await prepareSkillFollowup(authored, authored, undefined, { provider: 'chatgpt' })).toBe(authored);
-    expect(await prepareSkillFollowup(authored, authored, undefined, {})).toBe(authored);
+    // Included symmetrically for top-level ChatGPT human follow-ups (targets Gemini reviewer), excluded for ChatGPT workers and AGY.
+    const chatgptFollowup = await prepareSkillFollowup(authored, authored, undefined, { provider: 'chatgpt' });
+    expect(chatgptFollowup).toContain('# Dual-Brain Adversarial Verification');
+    expect(chatgptFollowup).toContain('"provider":"gemini"');
+    expect(userPromptText(chatgptFollowup)).toBe(authored);
+    expect(await prepareSkillFollowup(authored, authored, undefined, { provider: 'chatgpt', subAgent: true })).toBe(authored);
+    expect(await prepareSkillFollowup(authored, authored, undefined, { provider: 'agy' })).toBe(authored);
 
     // Excluded for Gemini workers (both explicit flags and worker-origin session entries) and helpers.
     expect(await prepareSkillFollowup(authored, authored, undefined, {

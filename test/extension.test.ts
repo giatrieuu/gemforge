@@ -7143,7 +7143,7 @@ describe('Gemini MCP document custody', () => {
     }
   });
 
-  it('bounds a still-unanswered Gemini MCP message at 30s and never replays its ambiguous mutation', async () => {
+  it('bounds a still-unanswered Gemini MCP message at 65s and never replays its ambiguous mutation', async () => {
     vi.useFakeTimers();
     try {
       let calls = 0;
@@ -7166,7 +7166,7 @@ describe('Gemini MCP document custody', () => {
       const pending = worker.send({ type: 'mcp_bridge_call', callId: 'gemini-message-ack-ambiguous', conversationId,
         agentCommandId: '727e81bf0c341e95', surface: 'core', name: 'agents',
         arguments: { action: 'message', to: 'prime', text: 'fixture' } });
-      await vi.advanceTimersByTimeAsync(29_000);
+      await vi.advanceTimersByTimeAsync(64_000);
       expect(calls).toBe(1);
       await vi.advanceTimersByTimeAsync(2_000);
       expect(await pending).toMatchObject({ ok: false, status: 0, retryable: true,
@@ -7179,7 +7179,7 @@ describe('Gemini MCP document custody', () => {
 
   it('keeps the extended budget exclusive to Gemini MCP calls', () => {
     expect(backgroundSource).toContain('const REQUEST_TIMEOUT_MS = 10_000;');
-    expect(backgroundSource).toContain('const GEMINI_MCP_REQUEST_TIMEOUT_MS = 30_000;');
+    expect(backgroundSource).toContain('const GEMINI_MCP_REQUEST_TIMEOUT_MS = 65_000;');
     expect(backgroundSource).toContain("call('/mcp-bridge/call', {\n      method: 'POST', body, timeoutMs: GEMINI_MCP_REQUEST_TIMEOUT_MS");
     expect(backgroundSource).toContain("call('/mcp-bridge/tools', { method: 'POST', body: JSON.stringify(prime ?? {}) })");
   });
@@ -9497,10 +9497,12 @@ it('hydrates a cold Pro session and performs the alarm poll even if unrelated ma
   } finally { release.current(); }
 });
 
-it('reconnects a closed staging wake socket without opening a different Chrome profile', () => {
+it('reconnects a closed wake socket with backoff without opening a different Chrome profile', () => {
   const source = readFileSync('extension/background.js', 'utf8');
   const wake = source.slice(source.indexOf('let wakeSocket = null;'), source.indexOf('async function applyRequestedBrowserPreferences('));
-  expect(wake).toContain('PORTS.length === 1 && PORTS[0] === 48765 && token && !disconnected');
+  const connectWake = source.slice(source.indexOf('function connectWakeSocket()'), source.indexOf('async function applyRequestedBrowserPreferences('));
+  expect(connectWake).toContain('if (token && !disconnected && stagingWakeReconnectTimer === null)');
+  expect(connectWake).not.toContain('PORTS.length === 1 && PORTS[0] === 48765');
   expect(wake).toContain('if (!wakeSocket && token && !disconnected) connectWakeSocket()');
   expect(wake).toContain('Math.min(30_000, 1000 * 2 ** Math.min(stagingWakeReconnectAttempts++, 5))');
   expect(wake).toContain('clearTimeout(stagingWakeReconnectTimer)');

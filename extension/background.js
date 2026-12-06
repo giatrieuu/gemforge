@@ -38,7 +38,7 @@ const REQUEST_TIMEOUT_MS = 10_000;
  * production V14; the ordinary 10s extension deadline discarded its successful HTTP 200.
  * Keep this budget specific to Gemini MCP, never globally extend ordinary polling/reads.
  */
-const GEMINI_MCP_REQUEST_TIMEOUT_MS = 30_000;
+const GEMINI_MCP_REQUEST_TIMEOUT_MS = 65_000;
 const GEMINI_COMMAND_ID = /^(?:[a-f0-9]{16}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/i;
 const GEMINI_MCP_RESULT_INTENTS = 'geminiMcpResultIntents';
 const GEMINI_MCP_RESULT_INTENT_LIMIT = 10_000;
@@ -4361,7 +4361,7 @@ function connectWakeSocket() {
   };
   connection.onmessage = (event) => {
     if (wakeSocket !== connection) return;
-    if (PORTS.length === 1 && PORTS[0] === 48765) stagingWakeReconnectAttempts = 0;
+    stagingWakeReconnectAttempts = 0;
     if (event.data === 'ping') connection.send('pong');
     else if (event.data === 'browser-control') void pumpBrowserControl().catch(() => undefined);
     else if (event.data === 'wake') {
@@ -4381,11 +4381,11 @@ function connectWakeSocket() {
       resetActivityWakeLimiter();
       commandRenderScopes.clear();
       void activeTabs?.revoke().catch(() => undefined);
-      // Staging only: the browser may close an authenticated MV3 socket between
-      // worker enqueue and delivery. The main broker then sees no browser and
-      // refuses an OS fallback (which can land in production Chrome). Reattach
-      // the *same* paired extension, never create a profile or extra browser.
-      if (PORTS.length === 1 && PORTS[0] === 48765 && token && !disconnected && stagingWakeReconnectTimer === null) {
+      // MV3 may close an authenticated wake socket between worker enqueue and delivery.
+      // Reattach the *same* paired extension with exponential backoff (1s -> 30s) so live
+      // wakes recover immediately without waiting up to 30s for the maintenance alarm,
+      // and without ever opening a new Chrome window or tab.
+      if (token && !disconnected && stagingWakeReconnectTimer === null) {
         const delay = Math.min(30_000, 1000 * 2 ** Math.min(stagingWakeReconnectAttempts++, 5));
         stagingWakeReconnectTimer = setTimeout(() => {
           stagingWakeReconnectTimer = null;
@@ -4394,7 +4394,6 @@ function connectWakeSocket() {
       }
     }
   };
-  // Production retains its existing startup/maintenance reconnect policy.
 }
 async function applyRequestedBrowserPreferences(request) {
   if (!request || !/^[a-f0-9-]{36}$/i.test(request.nonce) || !Number.isFinite(request.expiresAt) ||

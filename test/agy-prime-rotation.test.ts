@@ -28,7 +28,7 @@ const { initSessionStore, resetSessionStoreForTests, flushSessions, createSessio
 const { claimLocalAgyInput, enqueueInput, failLocalAgyInput, pendingBrowserInputs, listInputs, requestBrowserDecision, resetInputForTests } = await import('../src/main/session/input.js');
 const { restoreSwarm, resetAgentsForTests, statusForCaller, snapshotSwarm } = await import('../src/main/agents.js');
 const { admitAgyTurn, buildAgyArgs, parseAgyUsageOutput, probeAgyStatus, resetAgyForTests, setAgySpawnerForTests, terminateAllAgyRuns } = await import('../src/main/agy.js');
-const { executeAgySessionInput, queuePendingAgyHandoff, resetAgySessionRunnerForTests, setAgySessionHooks, stopAgySessionTurn } = await import('../src/main/agy-session-runner.js');
+const { clampAgyWirePrompt, executeAgySessionInput, queuePendingAgyHandoff, resetAgySessionRunnerForTests, setAgySessionHooks, stopAgySessionTurn } = await import('../src/main/agy-session-runner.js');
 const { disposeAgyWorkerBroker, openAgyWorkerLease, resolveAgyWorkerHelperPath } = await import('../src/main/agy-worker-broker.js');
 const {
   agyPoolExhaustionKey,
@@ -97,7 +97,8 @@ const convIdx = args.indexOf('--conversation');
 const convId = convIdx >= 0 ? args[convIdx + 1] : 'deadbeef-1111-4222-8333-abcdef123456';
 const hasTicket = Boolean(process.env.GF_WORKER_TICKET);
 process.stdout.write(JSON.stringify({ event: 'init', conversation_id: convId, init: { permission_mode: permMode, model } }) + '\\n');
-process.stdout.write(JSON.stringify({ event: 'step_update', step_update: { conversation_id: convId, step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'read_file', duration_seconds: 0.05, tool_info: { name: 'read_file' } } }) + '\\n');
+const toolParams = process.env.FAKE_AGY_TOOL_PATH ? { Path: process.env.FAKE_AGY_TOOL_PATH } : undefined;
+process.stdout.write(JSON.stringify({ event: 'step_update', step_update: { conversation_id: convId, step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'read_file', duration_seconds: 0.05, tool_info: { name: 'read_file', ...(toolParams ? { parameters: toolParams } : {}) } } }) + '\\n');
 process.stdout.write(JSON.stringify({ event: 'step_update', step_update: { conversation_id: convId, step_index: 2, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'Working...' } }) + '\\n');
 process.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id: convId, status: 'SUCCESS', response: 'AGY_REPLY model=' + model + ' ticket=' + hasTicket + ' args=' + args.join('|'), usage: { input_tokens: 120, output_tokens: 45, thinking_tokens: 30, cache_read_tokens: 0, total_tokens: 195 } } }) + '\\n');
 process.exit(0);
@@ -680,5 +681,102 @@ describe('Tri-Provider Rotating Prime (AGY ↔ Gemini Web ↔ ChatGPT Web)', () 
     setAgyResumeDispatcher(async () => { throw new Error('dispatch_boom'); });
     const fb = await rotateSessionPrime(dupSess.id, { provider: 'agy', model: 'claude-opus-5-5-high', autoResume: true });
     expect(fb.dispatched).toBe(false);
+  });
+
+  it('injects and deduplicates Dual-Brain and Project Lock directives in AGY auto and plan turns', async () => {
+    const project = await addProject(workspaceDir, { chatgpt: 'later' });
+    const baseCfg = getConfig();
+    await saveConfig({
+      ...baseCfg,
+      multiAgent: { ...baseCfg.multiAgent, enabled: true },
+      ui: { ...baseCfg.ui, agyEnabled: true, agyMode: 'auto', dualBrainVerify: true, projectLock: true }
+    });
+
+    const t1 = '91111111-1111-4111-8111-111111111111';
+    const r1 = await enqueueInput({ id: t1, sessionId: null, projectId: project.id, provider: 'agy', text: 'Fix bug', mode: 'auto', dueAt: Date.now(), model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+    await executeAgySessionInput(r1);
+    const fin1 = (await readEvents(t1)).filter(e => e.kind === 'assistant_message' && e.final).at(-1);
+    const txt1 = fin1?.kind === 'assistant_message' ? fin1.message.text : '';
+    expect(txt1).toContain('# Dual-Brain Adversarial Verification');
+    expect(txt1).toContain('Dual-Brain Reviewer');
+    expect(txt1).toContain('# Project Lock ON');
+
+    // Follow-up turn with unchanged directives deduplicates (does not repeat Dual-Brain / Project Lock).
+    const t2 = '92222222-2222-4222-8222-222222222222';
+    const r2 = await enqueueInput({ id: t2, sessionId: t1, projectId: project.id, provider: 'agy', text: 'Next check', mode: 'auto', dueAt: Date.now(), model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+    await executeAgySessionInput(r2);
+    const fin2 = (await readEvents(t1)).filter(e => e.kind === 'assistant_message' && e.final).at(-1);
+    const txt2 = fin2?.kind === 'assistant_message' ? fin2.message.text : '';
+    expect(txt2).not.toContain('# Dual-Brain Adversarial Verification');
+    expect(txt2).not.toContain('# Project Lock ON');
+
+    // Switching to AGY Plan mode with Dual-Brain ON reports honest read-only pending notice.
+    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, agyMode: 'plan', dualBrainVerify: true, projectLock: false } });
+    const t3 = '93333333-3333-4333-8333-333333333333';
+    const r3 = await enqueueInput({ id: t3, sessionId: t1, projectId: project.id, provider: 'agy', text: 'Draft plan', mode: 'auto', dueAt: Date.now(), model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+    await executeAgySessionInput(r3);
+    const fin3 = (await readEvents(t1)).filter(e => e.kind === 'assistant_message' && e.final).at(-1);
+    const txt3 = fin3?.kind === 'assistant_message' ? fin3.message.text : '';
+    expect(txt3).toContain('Plan mode is read-only');
+  });
+
+  it('coalesces concurrent AGY probes, caches models for 5m across usage refreshes, captures scrubbed tool targets, and clamps win32 wirePrompt <= 28,000 chars', async () => {
+    resetAgyForTests();
+    const spawnedArgs: string[][] = [];
+    setAgySpawnerForTests((command, args, options) => {
+      spawnedArgs.push([...args]);
+      return spawn(process.execPath, [command, ...args], { ...options, shell: false });
+    });
+
+    // 1. Two concurrent probes share a single --version/models/usage burst.
+    const [a, b] = await Promise.all([probeAgyStatus(), probeAgyStatus()]);
+    expect(a.state).toBe('ready');
+    expect(b.state).toBe('ready');
+    expect(spawnedArgs.filter(x => x[0] === '--version')).toHaveLength(1);
+    expect(spawnedArgs.filter(x => x[0] === 'models')).toHaveLength(1);
+    expect(spawnedArgs.filter(x => x[0] === 'usage')).toHaveLength(1);
+
+    // 2. Advancing past 60s PROBE_TTL_MS (but under 300s MODELS_TTL_MS) refreshes only `usage`.
+    const baseNow = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow + 65_000);
+    try {
+      const refreshed = await probeAgyStatus();
+      expect(refreshed.models.length).toBe(a.models.length);
+      expect(spawnedArgs.filter(x => x[0] === '--version')).toHaveLength(1);
+      expect(spawnedArgs.filter(x => x[0] === 'models')).toHaveLength(1);
+      expect(spawnedArgs.filter(x => x[0] === 'usage')).toHaveLength(2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // 3. Tool target from tool_info.parameters.Path is scrubbed and persisted in summary.detail & args.
+    process.env.FAKE_AGY_TOOL_PATH = 'C:\\Users\\Alice\\repo\\src\\main\\agy.ts';
+    try {
+      const tid = '94444444-1111-4111-8111-111111111111';
+      const row = await enqueueInput({ id: tid, sessionId: null, provider: 'agy', text: 'Inspect agy', mode: 'auto', dueAt: Date.now(), model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+      await executeAgySessionInput(row);
+      const tc = (await readEvents(tid)).find(e => e.kind === 'tool_call');
+      expect(tc?.kind).toBe('tool_call');
+      if (tc?.kind === 'tool_call') {
+        expect(tc.call.summary.kind).toBe('read');
+        expect(tc.call.summary.detail).toBe('<user>\\repo\\src\\main\\agy.ts');
+        expect(tc.call.args.text).toContain('<user>\\\\repo\\\\src\\\\main\\\\agy.ts');
+      }
+    } finally {
+      delete process.env.FAKE_AGY_TOOL_PATH;
+    }
+
+    // 4. Windows wirePrompt guard stays strictly <= 28,000 UTF-16 chars while keeping user request + freshest tail.
+    const hugeHandoff = 'OLD_SECTION_' + 'x'.repeat(40_000) + 'FRESH_DIRECTIVE_TAIL';
+    const userReq = 'Fix the failing build right now.';
+    const winWire = clampAgyWirePrompt([hugeHandoff, 'BROKER_NOTE_KEEP'], userReq, 'win32');
+    expect(winWire.length).toBeLessThanOrEqual(28_000);
+    expect(winWire.endsWith(userReq)).toBe(true);
+    expect(winWire).toContain('BROKER_NOTE_KEEP');
+    expect(winWire).toContain('FRESH_DIRECTIVE_TAIL');
+    expect(winWire).not.toContain('OLD_SECTION_');
+    const posixWire = clampAgyWirePrompt([hugeHandoff], userReq, 'linux');
+    expect(posixWire.length).toBeLessThanOrEqual(63_500);
+    expect(posixWire).toContain('OLD_SECTION_');
   });
 });

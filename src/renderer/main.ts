@@ -1292,18 +1292,36 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']):
     if (state && (!requestedSettings || requestedSettings.ui.geminiQuotaAutopilot === patch.ui.geminiQuotaAutopilot)) {
       $<HTMLInputElement>('geminiQuotaAutopilot').checked = state.config.ui.geminiQuotaAutopilot === true;
     }
+    let rolledBackComposer = false;
+    if (state && (!requestedSettings || requestedSettings.ui.newChatProvider === patch.ui.newChatProvider)) {
+      const provEl = $<HTMLSelectElement>('newChatProvider');
+      provEl.value = state.config.ui.newChatProvider ?? 'gemini';
+      delete provEl.dataset.edited;
+      rolledBackComposer = true;
+    }
     if (state && (!requestedSettings || requestedSettings.ui.agyEnabled === patch.ui.agyEnabled)) {
       $<HTMLInputElement>('agyEnabled').checked = state.config.ui.agyEnabled === true;
+      rolledBackComposer = true;
     }
     if (state && (!requestedSettings || requestedSettings.ui.agyEffort === patch.ui.agyEffort)) {
       $<HTMLSelectElement>('agyEffort').value = state.config.ui.agyEffort === 'xhigh' ? 'xhigh' : 'high';
+      rolledBackComposer = true;
     }
     if (state && (!requestedSettings || requestedSettings.ui.agyMode === patch.ui.agyMode)) {
-      $<HTMLSelectElement>('agyMode').value = normalizeAgyMode(state.config.ui.agyMode);
+      const modeEl = $<HTMLSelectElement>('agyMode');
+      modeEl.value = normalizeAgyMode(state.config.ui.agyMode);
+      delete modeEl.dataset.edited;
+      rolledBackComposer = true;
     }
     if (state && (!requestedSettings || requestedSettings.ui.agyModel === patch.ui.agyModel)) {
       const sel = $<HTMLSelectElement>('agyModel');
+      delete sel.dataset.edited;
       populateAgyModelSelect(sel, getLastAgyStatus(), state.config.ui.agyModel ?? '');
+      syncAgyEffortConstraints();
+      rolledBackComposer = true;
+    }
+    if (state && rolledBackComposer) {
+      chatApply(state, state.config);
     }
     if (state && (!requestedSettings || requestedSettings.ui.primeRotationAutopilot === patch.ui.primeRotationAutopilot)) {
       $<HTMLInputElement>('primeRotationAutopilot').checked = state.config.ui.primeRotationAutopilot === true;
@@ -2327,12 +2345,13 @@ function apply(next: AppState): void {
   const nextAgyModel = canonicalAgy(config.ui.agyModel);
   const prevAgyModel = previousState ? canonicalAgy(previousState.config.ui.agyModel) : undefined;
   const modelChangedFromHost = prevAgyModel !== undefined && prevAgyModel !== nextAgyModel;
-  const agyModelDirty = agyModelEl.dataset.edited === 'true' && !modelChangedFromHost;
+  const agyModelDirty = agyModelEl.dataset.edited === 'true' && (requestedSettings !== null || !modelChangedFromHost);
   populateAgyModelSelect(agyModelEl, agyStatus, agyModelDirty ? agyModelEl.value : nextAgyModel);
   if (!agyModelDirty) {
     delete agyModelEl.dataset.edited;
     applyValue(agyModelEl, nextAgyModel, prevAgyModel);
   }
+  syncAgyEffortConstraints();
   applyChecked(
     $<HTMLInputElement>('primeRotationAutopilot'),
     config.ui.primeRotationAutopilot === true,
@@ -3579,29 +3598,54 @@ $('ghostBrowserPeek').addEventListener('click', () => {
   void setGhostMode(false, true);
 });
 let agyInitialProbeStarted = false;
-async function refreshAgyStatusView(refreshFlag: boolean): Promise<void> {
-  const statusNode = $('agyStatusText');
-  if (!api.agyStatus) return;
-  statusNode.textContent = 'AGY: checking…';
-  const res = await run(api.agyStatus({ refresh: refreshFlag }));
-  if (!res) {
-    statusNode.textContent = 'AGY: check failed';
-    return;
+let agySettingsProbeBusy = false;
+let agyModelEditSeq = 0;
+
+function syncAgyEffortConstraints(): void {
+  const modelEl = document.getElementById('agyModel') as HTMLSelectElement | null;
+  const effEl = document.getElementById('agyEffort') as HTMLSelectElement | null;
+  if (!modelEl || !effEl) return;
+  const pinned = agyModelRequiredEffort(modelEl.value);
+  for (const opt of effEl.options) {
+    opt.disabled = pinned === 'high' || pinned === 'xhigh' ? opt.value !== pinned : false;
   }
-  setLastAgyStatus(res);
-  paintAgySettingsStatus(res, state?.config.ui.agyModel ?? '');
-}
-$('agyModel').addEventListener('change', () => {
-  const select = $<HTMLSelectElement>('agyModel');
-  select.dataset.edited = 'true';
-  const chosen = select.value;
-  const pinned = agyModelRequiredEffort(chosen);
-  const effEl = $<HTMLSelectElement>('agyEffort');
   if ((pinned === 'high' || pinned === 'xhigh') && effEl.value !== pinned) {
     effEl.value = pinned;
   }
+}
+
+async function refreshAgyStatusView(refreshFlag: boolean): Promise<void> {
+  const statusNode = $('agyStatusText');
+  const btn = document.getElementById('refreshAgyStatus') as HTMLButtonElement | null;
+  if (!api.agyStatus || agySettingsProbeBusy) return;
+  agySettingsProbeBusy = true;
+  if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
+  statusNode.textContent = 'AGY: checking…';
+  try {
+    const res = await run(api.agyStatus({ refresh: refreshFlag }));
+    if (!res) {
+      statusNode.textContent = 'AGY: check failed';
+      return;
+    }
+    setLastAgyStatus(res);
+    paintAgySettingsStatus(res, state?.config.ui.agyModel ?? '');
+    syncAgyEffortConstraints();
+  } finally {
+    agySettingsProbeBusy = false;
+    if (btn) { btn.disabled = false; btn.setAttribute('aria-busy', 'false'); }
+  }
+}
+$('agyModel').addEventListener('change', () => {
+  const select = $<HTMLSelectElement>('agyModel');
+  const token = String(++agyModelEditSeq);
+  select.dataset.edited = 'true';
+  select.dataset.editSeq = token;
+  syncAgyEffortConstraints();
   void save().finally(() => {
-    delete select.dataset.edited;
+    if (select.dataset.editSeq === token) {
+      delete select.dataset.edited;
+      delete select.dataset.editSeq;
+    }
   });
 });
 $('agyEnabled').addEventListener('change', () => {

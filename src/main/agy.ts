@@ -42,7 +42,8 @@ import { logInfo, logWarn } from './logger.js';
 import { getProject, projectWorkspace } from './projects.js';
 import { redactSecretText } from './redaction.js';
 
-const PROBE_TTL_MS = 15_000;
+const PROBE_TTL_MS = 60_000;
+const MODELS_TTL_MS = 300_000;
 const PROBE_TIMEOUT_MS = 10_000;
 const DEFAULT_RUN_TIMEOUT_MS = 180_000;
 const MIN_RUN_TIMEOUT_MS = 5_000;
@@ -76,6 +77,7 @@ type Spawner = (command: string, args: readonly string[], options: SpawnOptions)
 
 interface CachedProbe {
   at: number;
+  modelsAt: number;
   binaryPath: string | null;
   binaryFound: boolean;
   version: string | null;
@@ -111,6 +113,8 @@ interface ActiveRun {
 
 let customSpawner: Spawner | null = null;
 let cachedProbe: CachedProbe | null = null;
+let probeInFlight: { full: boolean; promise: Promise<CachedProbe> } | null = null;
+let probeGeneration = 0;
 const activeRuns = new Map<string, ActiveRun>();
 const completedRuns = new Map<string, AgyRunResult>();
 const preflightRuns = new Set<string>();
@@ -124,6 +128,8 @@ export function setAgySpawnerForTests(spawner: Spawner | null): void {
 export function resetAgyForTests(): void {
   customSpawner = null;
   cachedProbe = null;
+  probeInFlight = null;
+  probeGeneration += 1;
   activeRuns.clear();
   completedRuns.clear();
   preflightRuns.clear();
@@ -370,17 +376,29 @@ function projectStatus(probe: CachedProbe): AgyStatusView {
 /**
  * Inspects local `agy` binary presence, version, authentication readiness, and available models
  * without writing to `~/.gemini/antigravity-cli/settings.json`.
+ * Concurrent callers share one single-flight subprocess probe; models/version stay warm for
+ * `MODELS_TTL_MS` (5 min) while quota usage refreshes on `PROBE_TTL_MS` (60 s) unless `refresh: true`.
  */
 export async function probeAgyStatus(options?: { refresh?: boolean }): Promise<AgyStatusView> {
+  const forceRefresh = options?.refresh === true;
   const now = Date.now();
-  if (!options?.refresh && cachedProbe && now - cachedProbe.at < PROBE_TTL_MS) {
+  if (!forceRefresh && cachedProbe && now - cachedProbe.at < PROBE_TTL_MS) {
     return projectStatus(cachedProbe);
   }
+  if (probeInFlight && (!forceRefresh || probeInFlight.full)) {
+    return projectStatus(await probeInFlight.promise);
+  }
 
+  const gen = probeGeneration;
   const binaryPath = resolveAgyBinaryPath();
+  const commit = (probe: CachedProbe): CachedProbe => {
+    if (gen === probeGeneration) cachedProbe = probe;
+    return probe;
+  };
   if (!binaryPath) {
-    cachedProbe = {
+    return projectStatus(commit({
       at: now,
+      modelsAt: 0,
       binaryPath: null,
       binaryFound: false,
       version: null,
@@ -389,68 +407,97 @@ export async function probeAgyStatus(options?: { refresh?: boolean }): Promise<A
       usage: [],
       rawState: 'missing_binary',
       detail: 'Antigravity CLI (agy) was not found. Install it with the official installer.'
-    };
-    return projectStatus(cachedProbe);
+    }));
   }
 
-  const ver = await runQuickCli(binaryPath, ['--version']);
-  if (ver.spawnError || ver.timedOut || ver.code !== 0) {
-    const errText = scrubAgyText(ver.spawnError || ver.stderr || ver.stdout || (ver.timedOut ? 'agy --version timed out' : `exit ${ver.code}`));
-    cachedProbe = {
-      at: Date.now(),
-      binaryPath,
-      binaryFound: true,
-      version: null,
-      authenticated: null,
-      models: [],
-      usage: [],
-      rawState: 'error',
-      detail: `agy --version failed: ${errText}`
-    };
-    return projectStatus(cachedProbe);
-  }
+  const canReuseCatalog =
+    !forceRefresh &&
+    cachedProbe !== null &&
+    cachedProbe.rawState === 'ready' &&
+    cachedProbe.binaryPath === binaryPath &&
+    cachedProbe.models.length > 0 &&
+    now - cachedProbe.modelsAt < MODELS_TTL_MS;
+  const prevCatalog = canReuseCatalog ? cachedProbe : null;
 
-  const versionLine = ver.stdout.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? null;
-  const version = versionLine ? scrubAgyText(versionLine, 80) : null;
+  const flight: { full: boolean; promise: Promise<CachedProbe> } = {
+    full: !prevCatalog,
+    promise: (async (): Promise<CachedProbe> => {
+      if (prevCatalog) {
+        const usageOut = await runQuickCli(binaryPath, ['usage'], Math.min(PROBE_TIMEOUT_MS, 6_000));
+        const usage = !usageOut.spawnError && !usageOut.timedOut && usageOut.code === 0
+          ? parseAgyUsageOutput(usageOut.stdout)
+          : prevCatalog.usage;
+        return commit({ ...prevCatalog, at: Date.now(), usage });
+      }
 
-  const [mods, usageOut] = await Promise.all([
-    runQuickCli(binaryPath, ['models']),
-    runQuickCli(binaryPath, ['usage'], Math.min(PROBE_TIMEOUT_MS, 6_000))
-  ]);
-  const combined = `${mods.stderr}\n${mods.stdout}`;
-  if (mods.spawnError || mods.timedOut || mods.code !== 0) {
-    const authMissing = AUTH_REQUIRED_RE.test(combined);
-    const errText = scrubAgyText(mods.spawnError || mods.stderr || mods.stdout || (mods.timedOut ? 'agy models timed out' : `exit ${mods.code}`));
-    cachedProbe = {
-      at: Date.now(),
-      binaryPath,
-      binaryFound: true,
-      version,
-      authenticated: authMissing ? false : null,
-      models: [],
-      usage: [],
-      rawState: authMissing ? 'auth_required' : 'error',
-      detail: authMissing ? 'Sign in once with Antigravity App or interactive agy to authenticate.' : `agy models failed: ${errText}`
-    };
-    return projectStatus(cachedProbe);
-  }
+      const ver = await runQuickCli(binaryPath, ['--version']);
+      if (ver.spawnError || ver.timedOut || ver.code !== 0) {
+        const errText = scrubAgyText(ver.spawnError || ver.stderr || ver.stdout || (ver.timedOut ? 'agy --version timed out' : `exit ${ver.code}`));
+        return commit({
+          at: Date.now(),
+          modelsAt: 0,
+          binaryPath,
+          binaryFound: true,
+          version: null,
+          authenticated: null,
+          models: [],
+          usage: [],
+          rawState: 'error',
+          detail: `agy --version failed: ${errText}`
+        });
+      }
 
-  const models = parseAgyModelsOutput(mods.stdout);
-  const usage = !usageOut.spawnError && !usageOut.timedOut && usageOut.code === 0
-    ? parseAgyUsageOutput(usageOut.stdout)
-    : [];
-  cachedProbe = {
-    at: Date.now(),
-    binaryPath,
-    binaryFound: true,
-    version,
-    authenticated: true,
-    models,
-    usage,
-    rawState: 'ready',
-    detail: null
+      const versionLine = ver.stdout.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? null;
+      const version = versionLine ? scrubAgyText(versionLine, 80) : null;
+
+      const [mods, usageOut] = await Promise.all([
+        runQuickCli(binaryPath, ['models']),
+        runQuickCli(binaryPath, ['usage'], Math.min(PROBE_TIMEOUT_MS, 6_000))
+      ]);
+      const combined = `${mods.stderr}\n${mods.stdout}`;
+      if (mods.spawnError || mods.timedOut || mods.code !== 0) {
+        const authMissing = AUTH_REQUIRED_RE.test(combined);
+        const errText = scrubAgyText(mods.spawnError || mods.stderr || mods.stdout || (mods.timedOut ? 'agy models timed out' : `exit ${mods.code}`));
+        return commit({
+          at: Date.now(),
+          modelsAt: 0,
+          binaryPath,
+          binaryFound: true,
+          version,
+          authenticated: authMissing ? false : null,
+          models: [],
+          usage: [],
+          rawState: authMissing ? 'auth_required' : 'error',
+          detail: authMissing ? 'Sign in once with Antigravity App or interactive agy to authenticate.' : `agy models failed: ${errText}`
+        });
+      }
+
+      const doneAt = Date.now();
+      const models = parseAgyModelsOutput(mods.stdout);
+      const usage = !usageOut.spawnError && !usageOut.timedOut && usageOut.code === 0
+        ? parseAgyUsageOutput(usageOut.stdout)
+        : [];
+      return commit({
+        at: doneAt,
+        modelsAt: doneAt,
+        binaryPath,
+        binaryFound: true,
+        version,
+        authenticated: true,
+        models,
+        usage,
+        rawState: 'ready',
+        detail: null
+      });
+    })()
   };
-  return projectStatus(cachedProbe);
+
+  probeInFlight = flight;
+  try {
+    return projectStatus(await flight.promise);
+  } finally {
+    if (probeInFlight === flight) probeInFlight = null;
+  }
 }
 
 function rememberCompleted(result: AgyRunResult): void {
@@ -851,7 +898,22 @@ export async function admitAgyTurn(
           const state = step.state === 'DONE' ? 'DONE' : 'ACTIVE';
           const durationSeconds = typeof step.duration_seconds === 'number' && Number.isFinite(step.duration_seconds) ? step.duration_seconds : null;
           const hasError = Boolean(toolInfo?.error);
-          const recordedStep: AgyToolStep = { stepIndex, name, state, durationSeconds, hasError };
+          const rawParams = toolInfo?.parameters && typeof toolInfo.parameters === 'object'
+            ? (toolInfo.parameters as Record<string, unknown>)
+            : (toolInfo?.args && typeof toolInfo.args === 'object' ? (toolInfo.args as Record<string, unknown>) : toolInfo);
+          let detail: string | undefined;
+          if (rawParams) {
+            for (const key of ['Path', 'path', 'TargetFile', 'file', 'file_path', 'CommandLine', 'command', 'Query', 'query', 'Pattern', 'pattern', 'Url', 'url']) {
+              const candidate = rawParams[key];
+              if (typeof candidate === 'string' && candidate.trim()) {
+                detail = scrubAgyText(candidate, 160);
+                break;
+              }
+            }
+          }
+          const recordedStep: AgyToolStep = detail
+            ? { stepIndex, name, state, durationSeconds, hasError, detail }
+            : { stepIndex, name, state, durationSeconds, hasError };
           toolSteps.set(stepIndex, recordedStep);
           if (runtimeOptions?.callbacks?.onToolStep) {
             try {

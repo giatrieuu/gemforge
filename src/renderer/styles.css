@@ -100,7 +100,7 @@
 .pet-delete-copy h3 { margin: 0 0 4px; overflow: hidden; color: var(--ink); font-size: calc(15px * var(--text-scale, 1)); font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
 .pet-delete-copy p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; margin: 0; overflow: hidden; color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); line-height: 1.5; }
 .pet-delete-warning { margin: 20px 0 0; padding-top: 18px; border-top: 1px solid var(--line); color: var(--soft); }
-.pet-delete-actions { display: flex; justify-content: flex-end; gap: 10px; margin: 22px -24px -24px; padding: 16px 24px; border-top: 1px solid var(--line); }
+.pet-delete-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin: 22px -24px -24px; padding: 16px 24px; border-top: 1px solid var(--line); }
 .pet-delete-actions .btn { min-height: 38px; padding: 8px 14px; }
 /* Settings backup: the switch row's text starts on the dialog's text edge, its passphrase fields sit
    close under it, and the file line reads as a caption above the summary. */
@@ -559,7 +559,7 @@ code {
 :root[data-high-contrast='true'] .card.is-session:has(> .composer:focus-within, > .composer-dock:focus-within) { --composer-edge: var(--edge); }
 /* High contrast keeps the page one plain color: no wash behind the chat. */
 :root[data-high-contrast='true'] .app[data-screen='chat'] { background: var(--page); }
-.app-topbar { position: relative; z-index: 130; grid-column: 1 / -1; grid-row: 1; display: flex; align-items: center; gap: 6px; height: env(titlebar-area-height, 28px); padding: 0 10px; padding-left: max(10px, calc(env(titlebar-area-x, 0px) + 4px)); padding-right: max(10px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw))); background: var(--page); -webkit-app-region: drag; }
+.app-topbar { position: relative; z-index: 130; grid-column: 1 / -1; grid-row: 1; display: flex; align-items: center; gap: 6px; height: max(28px, env(titlebar-area-height, 28px)); min-height: 28px; overflow: hidden; padding: 0 10px; padding-left: max(10px, calc(env(titlebar-area-x, 0px) + 4px)); padding-right: max(10px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw))); background: var(--page); -webkit-app-region: drag; }
 
 .app-topbar > .btn { -webkit-app-region: no-drag; height: 100%; padding: 0 5px; }
 .app-topbar > .btn .ico { --ico: 14px; }
@@ -569,7 +569,11 @@ code {
 #viewMenu[aria-expanded='true'] { background: var(--hover); color: var(--ink); }
 #viewMenu .ico { --glyph: 18.5px; }
 .ghost-browser-btn { -webkit-app-region: no-drag; height: 22px; padding: 0 8px; gap: 5px; border: 1px solid transparent; border-radius: var(--r-xs); background: transparent; color: var(--soft); font-size: calc(11.5px * var(--text-scale, 1)); font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.app-topbar > :is(.ghost-browser-btn, .ghost-browser-peek) { height: 22px; padding: 0 8px; }
+.app-topbar > :is(.ghost-browser-btn, .ghost-browser-peek) { height: min(22px, calc(100% - 2px)); min-width: 0; padding: 0 8px; }
+@media (max-width: 560px) {
+  .ghost-browser-label, #ghostBrowserPeekLabel { display: none; }
+  .app-topbar > :is(.ghost-browser-btn, .ghost-browser-peek) { padding: 0 6px; }
+}
 .ghost-browser-btn .ico, .ghost-browser-peek .ico { --ico: 14px; --glyph: 14.5px; }
 .ghost-browser-btn:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
 .ghost-browser-btn[aria-pressed='true'] { border-color: var(--accent-edge); background: var(--accent-wash); color: var(--accent); font-weight: 600; }
@@ -657,7 +661,7 @@ code {
 .sidebar-brand .sidebar-brand-seen[hidden] { display: none; }
 .sidebar-brand .sidebar-brand-seen:not([hidden]) + .sidebar-brand-search { margin-left: -7px; }
 :is(.sidebar-brand-search, .sidebar-brand-seen) .ico { --ico: 16px; }
-.sidebar-brand strong { font-size: calc(15px * var(--text-scale, 1)); font-weight: 600; letter-spacing: -.025em; }
+.sidebar-brand strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: calc(15px * var(--text-scale, 1)); font-weight: 600; letter-spacing: -.025em; }
 .sidebar-brand strong span { display: block; color: var(--faint); font-size: calc(11px * var(--text-scale, 1)); font-weight: 400; letter-spacing: .01em; }
 .sidebar-brand .mark { display: none; }
 .sidebar .new-chat { padding: 10px 12px; justify-content: flex-start; background: transparent; border: 0; border-radius: 8px; margin-bottom: 10px; font-size: calc(13px * var(--text-scale, 1)); }
@@ -722,7 +726,7 @@ code {
  * app's own tile sealed with an accent sparkle; highlights that arrive one after another; and the
  * card's quiet centred actions.
  */
-.whats-new-dialog { width: min(540px, calc(100vw - 40px)); max-height: min(740px, calc(100dvh - 40px)); margin: auto; padding: 0; overflow: hidden;
+.whats-new-dialog { width: min(540px, calc(100vw - 40px)); max-height: min(740px, calc(100dvh - 32px)); margin: auto; padding: 0; overflow-x: hidden; overflow-y: auto;
   --whats-new-surface: var(--card); color: var(--ink); background: var(--whats-new-surface); border: 0; border-radius: 22px; text-align: center;
   box-shadow: 0 0 0 1px var(--edge), inset 0 1px 0 color-mix(in srgb, var(--ink) 7%, transparent), 0 2px 6px #0003, 0 28px 70px -18px #000b; }
 /* Raised like the sign-in card in dark; in light the card tone is the lighter one, as the search window uses. */
@@ -838,6 +842,14 @@ code {
 .sidebar-sessions h2 { font-size: calc(10px * var(--text-scale, 1)); padding: 10px 8px; }
 .sidebar-sessions .foot { border: 0; padding: 12px 8px; font-size: calc(10px * var(--text-scale, 1)); }
 .sidebar-bottom { border-top: 1px solid var(--line); padding-top: 10px; display: flex; align-items: center; gap: 4px; }
+@media (max-height: 540px) {
+  .sidebar { padding: 10px 10px 8px; }
+  .sidebar-brand { padding: 0 6px 10px; }
+  .sidebar-primary { flex: 0 1 auto; max-height: 45%; overflow-y: auto; scrollbar-width: thin; margin-bottom: 8px; }
+  .sidebar-primary .new-chat, .sidebar .sidebar-primary-link { min-height: 28px; padding: 5px 10px; }
+  .sidebar-bottom { padding-top: 6px; }
+  .sidebar-bottom > .btn { min-height: 30px; padding: 5px 8px; }
+}
 .sidebar-bottom > .btn { min-width: 0; min-height: 36px; flex: 1 1 auto; padding: 8px 10px; justify-content: flex-start; gap: 9px; border: 0; background: transparent; color: var(--soft); }
 /* Shrinks with an ellipsis when a long connection label needs the room (2026-10-15: German overlap). */
 .sidebar-bottom-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1577,7 +1589,7 @@ main {
      which is the sort of arithmetic that quietly stops matching the moment a number above
      changes. */
   display: grid;
-  grid-template-columns: 14px 1fr;
+  grid-template-columns: 14px minmax(0, 1fr);
   /* Centred on the row, not pinned to its first line. These rows are two lines — a name and
      a sentence explaining it — and a box parked against the top of the taller ones made the
      column of ticks read as ragged even though every row was the same width. */
@@ -1964,6 +1976,10 @@ main {
 .feed p:hover {
   background: var(--hover);
 }
+@container (max-width: 480px) {
+  .feed p { grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; }
+  .feed .rest { grid-column: 1 / -1; }
+}
 
 .feed time {
   color: var(--faint);
@@ -2102,7 +2118,7 @@ details.connector[open] > summary::before { rotate: 90deg; }
 }
 .step-lead { max-width: 52ch; margin: 6px 0 0; color: var(--soft); font-size: calc(14px * var(--text-scale, 1)); line-height: 1.5; }
 /* One browser setup step with a quiet progress line and one task per stage. */
-.browser-phases { display: flex; align-items: center; gap: 24px; margin: 0 0 20px; padding: 0; list-style: none; }
+.browser-phases { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; margin: 0 0 20px; padding: 0; list-style: none; }
 .browser-phases li { display: flex; align-items: center; gap: 8px; color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); }
 .browser-phases li + li::before { content: ''; width: 28px; height: 1px; background: var(--line); margin-right: 12px; }
 .browser-phases [aria-current="step"] { color: var(--ink); font-weight: 650; }
@@ -2122,7 +2138,7 @@ details.connector[open] > summary::before { rotate: 90deg; }
 .browser-setup:has(#browserExtensionStage[hidden]) .browser-picker,
 .browser-setup:has(#browserExtensionStage[hidden]) #browserExtensionTitle { display: none; }
 .browser-setup:has(#browserExtensionStage[hidden]) .browser-setup-header { margin-bottom: 20px; }
-@media (max-width: 760px) {
+@container (max-width: 680px) {
   .browser-setup-header { grid-template-columns: minmax(0, 1fr); }
   .browser-picker .step-lead { grid-column: 1; grid-row: 3; }
   .browser-picker .browser-segments { grid-column: 1; grid-row: 4; }
@@ -2243,6 +2259,13 @@ details.connector[open] > summary::before { rotate: 90deg; }
  */
 .setup-track { display: flex; align-items: center; gap: 18px; margin: 10px 0 20px; }
 .setup-rail { flex: 1; min-width: 0; }
+@container (max-width: 440px) {
+  .setup-track { gap: 8px; }
+  .setup-rail-mark { width: 24px; height: 24px; font-size: calc(11px * var(--text-scale, 1)); }
+  .setup-rail li:not(:first-child)::before { top: 12px; right: calc(50% + 14px); left: calc(-50% + 14px); }
+  .setup-rail-label { display: none; }
+  .setup-track .setup-progress { margin-bottom: 0; }
+}
 .setup-rail ol { display: flex; margin: 0; padding: 0; list-style: none; counter-reset: setup-rail; }
 .setup-rail li { position: relative; flex: 1 1 0; min-width: 0; counter-increment: setup-rail; }
 .setup-rail li[hidden] { display: none; }
@@ -2616,8 +2639,10 @@ input[readonly] {
 .card.is-session:has(> .composer:focus-within, > .composer-dock:focus-within) { --composer-edge: color-mix(in srgb, var(--ink) 8%, var(--card)); }
 .composer.is-file-drop { outline: 2px dashed var(--accent); outline-offset: -1px; }
 .composer { --hover: color-mix(in srgb, var(--card) 88%, var(--ink)); --control-selected: color-mix(in srgb, var(--card) 94%, var(--ink)); --control-pressed: color-mix(in srgb, var(--card) 82%, var(--ink)); position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto auto 36px; align-content: end; align-items: center; gap: 8px; width: calc(100% - 48px); max-width: 860px; margin: 14px auto 24px; border: 1px solid var(--composer-edge); border-radius: 22px; background: var(--card); padding: 14px 12px 10px; }
-/* Keep the upstream resting optical center independent of a growing draft. */
-#timelineEmpty { position: absolute; top: calc(50% - var(--welcome-resting-composer) / 2 + 1em + 8px - 5vh); left: 24px; right: 24px; min-height: 0; margin: 0; padding: 0; transform: translateY(-50%); pointer-events: none; }
+/* Keep the welcome prompt in normal flex flow inside #chatBody so short/zoomed viewports never collide with header or composer. */
+@media (max-height: 540px) {
+  #timelineEmpty { gap: 12px; padding: 12px 12px 16px; }
+}
 .composer.is-resizing { overflow: clip; will-change: height; }
 /* Skills library and selection design adapted from igorbelchior86's #260. */
 .composer-selected-skills { grid-column: 1 / -1; grid-row: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 2px 8px; min-width: 0; }
@@ -2650,22 +2675,27 @@ input[readonly] {
 .composer-toolbar { display: contents; }
 /* Keep overflow visible so #attachmentMenu (+) and #composerSettings (Normal/Goal/Loop)
    popovers can extend above the composer bar without being clipped. */
-.composer-primary-controls { grid-column: 1; grid-row: 2; display: flex; align-items: center; gap: 4px; min-width: 0; overflow: visible; }
+.composer-primary-controls { grid-column: 1; grid-row: 2; display: flex; flex-wrap: wrap; align-items: center; column-gap: 4px; row-gap: 4px; min-width: 0; overflow: visible; }
 .composer-account-choice { display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: min(132px, 34%); }
 .composer-account-choice[hidden] { display: none; }
 .composer-account-choice select { max-width: 100%; min-width: 0; height: 30px; align-items: center; gap: 4px; border: 1px solid var(--edge); border-radius: 8px; padding: 0 6px; font: inherit; font-size: calc(11px * var(--text-scale, 1)); line-height: 28px; color: var(--soft); background: var(--card); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
 .composer-account-choice select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .composer #contextMeter { grid-column: 2; grid-row: 2; }
-.composer #modelMenu, .composer #geminiModelMenu { grid-column: 3; grid-row: 2; }
-.composer :is(#modelMenu, #geminiModelMenu)[hidden] { display: none; }
+.composer #modelMenu, .composer #geminiModelMenu, .composer #agyModelMenu { grid-column: 3; grid-row: 2; }
+.composer :is(#modelMenu, #geminiModelMenu, #agyModelMenu, #rotatePrimeMenu)[hidden] { display: none; }
 .composer .send-control { grid-column: 4; grid-row: 2; }
+.composer:has(#rotatePrimeMenu:not([hidden])) { grid-template-columns: minmax(0, 1fr) auto auto auto 36px; }
+.composer:has(#rotatePrimeMenu:not([hidden])) #rotatePrimeMenu { grid-column: 2; grid-row: 2; }
+.composer:has(#rotatePrimeMenu:not([hidden])) #contextMeter { grid-column: 3; }
+.composer:has(#rotatePrimeMenu:not([hidden])) :is(#modelMenu, #geminiModelMenu, #agyModelMenu) { grid-column: 4; }
+.composer:has(#rotatePrimeMenu:not([hidden])) .send-control { grid-column: 5; }
 .composer:has(.composer-selected-skills:not([hidden])) textarea { grid-row: 2; }
-.composer:has(.composer-selected-skills:not([hidden]), #composerImages:not([hidden])) :is(.composer-primary-controls, #contextMeter, #modelMenu, #geminiModelMenu, .send-control) { grid-row: 3; }
+.composer:has(.composer-selected-skills:not([hidden]), #composerImages:not([hidden])) :is(.composer-primary-controls, #rotatePrimeMenu, #contextMeter, #modelMenu, #geminiModelMenu, #agyModelMenu, .send-control) { grid-row: 3; }
 .composer #composerImages, .composer #composerStatus { grid-column: 1 / -1; }
 .composer:has(#composerImages:not([hidden])) textarea { grid-row: 2; }
 .composer:has(.composer-selected-skills:not([hidden])):has(#composerImages:not([hidden])) #composerImages { grid-row: 2; }
 .composer:has(.composer-selected-skills:not([hidden])):has(#composerImages:not([hidden])) textarea { grid-row: 3; }
-.composer:has(.composer-selected-skills:not([hidden])):has(#composerImages:not([hidden])) :is(.composer-primary-controls, #contextMeter, #modelMenu, #geminiModelMenu, .send-control) { grid-row: 4; }
+.composer:has(.composer-selected-skills:not([hidden])):has(#composerImages:not([hidden])) :is(.composer-primary-controls, #rotatePrimeMenu, #contextMeter, #modelMenu, #geminiModelMenu, #agyModelMenu, .send-control) { grid-row: 4; }
 #generateFinishGoal { display: none; }
 .send-button { display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; width: 36px; height: 36px; background: var(--accent-fill, var(--ink)); color: var(--on-accent, var(--page)); cursor: pointer; }
 .send-button > .send-icon { font-size: 20px; }
@@ -2808,7 +2838,7 @@ input[readonly] {
   color: var(--faint); font: inherit; font-size: calc(13px * var(--text-scale, 1)); text-align: left; cursor: pointer; }
 .inbox-search:hover { border-color: color-mix(in srgb, var(--ink) 16%, transparent); color: var(--soft); }
 .inbox-search .ico { --ico: 14px; --glyph: 14px; }
-.inbox-search-label { flex: 1; min-width: 0; }
+.inbox-search-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .inbox-search kbd { font-family: var(--mono); font-size: calc(11px * var(--text-scale, 1)); color: var(--faint); }
 .inbox-icon-button { flex: none; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 1px solid var(--line); border-radius: 8px;
   background: transparent; color: var(--soft); }
@@ -4220,6 +4250,9 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
 
 /* The workspace shell follows the observed Codex chat/settings hierarchy. */
 .chat-head { min-height: 48px; border-bottom: 0; padding: 8px 24px; }
+@container chat-session (max-width: 480px) {
+  .chat-head { flex-wrap: wrap; row-gap: 6px; padding: 8px 14px; }
+}
 .chat-head > .mark, .chat-head > .title { display: none; }
 .app[data-screen='settings'] .sidebar-bottom { margin-top: auto; }
 .app[data-screen='settings'] #backToChat { justify-content: flex-start; align-self: start; width: auto; min-height: 36px; padding: 8px 10px; border: 0; border-radius: 8px; margin-bottom: 16px; animation: sidebar-content-in 170ms cubic-bezier(.16, 1, .3, 1); }
@@ -4356,49 +4389,70 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
 .composer { container-type: inline-size; }
 #attachmentMenu > .composer-popover { width: max-content; min-width: min(224px, calc(100cqi - 24px)); max-width: min(360px, calc(100cqi - 24px)); }
 #attachmentMenu > .composer-popover button { overflow-wrap: anywhere; }
-.model-menu .composer-popover { left: auto; right: 0; width: 300px; max-width: calc(100vw - 32px); max-height: 70vh; overflow-y: auto; padding: 8px; }
-.model-menu { width: max-content; max-width: 100%; min-width: 0; }
-.model-menu > summary { width: 100%; min-width: 0; justify-content: center; }
-#composerModelLabel, #geminiComposerModelLabel { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; }
-#composerModelLabel > strong, #geminiComposerModelLabel > strong { font-weight: 600; }
+.model-menu .composer-popover { left: auto; right: 0; width: min(300px, calc(100cqi - 16px), calc(100vw - 32px)); max-width: calc(100vw - 32px); max-height: min(520px, 70vh, calc(100vh - 140px)); overflow-y: auto; padding: 8px; }
+.model-menu { width: max-content; max-width: min(196px, 100%); min-width: 0; }
+.model-menu > summary { width: 100%; min-width: 0; justify-content: center; gap: 5px; }
+.rotate-prime-menu { width: max-content; max-width: 132px; min-width: 0; }
+.rotate-prime-menu > summary { gap: 5px; min-width: 0; }
+.rotate-prime-menu > summary > .ico { flex: none; --ico: 15px; --glyph: 15px; }
+#composerModelLabel, #geminiComposerModelLabel, #agyComposerModelLabel, #rotatePrimeLabel { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; }
+#composerModelLabel > strong, #geminiComposerModelLabel > strong, #agyComposerModelLabel > strong { font-weight: 600; }
 .composer-popover button { display: flex; width: 100%; gap: 10px; align-items: center; padding: 10px; border: 0; background: transparent; color: var(--ink); font: inherit; text-align: left; border-radius: 8px; cursor: pointer; }
-.composer-popover button:hover { background: var(--hover); }
+.composer-popover button:hover:not(:disabled) { background: var(--hover); }
 .composer-popover label { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 9px; color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); }
 .composer-popover select { width: 145px; color: var(--ink); background: var(--sunk); border: 1px solid var(--edge); padding: 6px; border-radius: 7px; }
 /* The continuation timing names a choice too long for the side-by-side row; it sits under its label. */
 #loopDeliveryRow { flex-direction: column; align-items: stretch; gap: 6px; }
 #loopDeliveryRow select { width: 100%; }
-.composer :is(#attachmentMenu > summary, #composerSettings > summary, #createPlan, #dualBrainToggle, #projectLockToggle, #contextMeterButton, #modelMenu > summary, #geminiModelMenu > summary) { box-sizing: border-box; height: 36px; min-height: 36px; border-radius: 8px; padding: 0 8px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.composer :where(#attachmentMenu > summary, #composerSettings > summary, #createPlan, #dualBrainToggle, #projectLockToggle, #contextMeterButton, #rotatePrimeMenu > summary, #modelMenu > summary, #geminiModelMenu > summary, #agyModelMenu > summary) { box-sizing: border-box; height: 36px; min-height: 36px; border-radius: 8px; padding: 0 8px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
 .dual-brain-toggle, .project-lock-toggle { display: inline-flex; flex: none; align-items: center; justify-content: center; box-sizing: border-box; height: 36px; min-height: 36px; padding: 0 8px; gap: 6px; border: 1px solid transparent; border-radius: 8px; color: var(--soft); background: transparent; font: inherit; font-size: calc(12px * var(--text-scale, 1)); white-space: nowrap; cursor: pointer; transition: background 0.14s, color 0.14s, border-color 0.14s; }
 .dual-brain-toggle > .ico, .project-lock-toggle > .ico { --ico: 16px; --glyph: 16px; }
+.dual-brain-toggle:disabled, .project-lock-toggle:disabled { opacity: 0.45; cursor: not-allowed; }
 .dual-brain-toggle:hover:not(:disabled), .project-lock-toggle:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
-.dual-brain-toggle[aria-pressed='true'] { border-color: var(--accent-edge); color: var(--accent); background: var(--accent-wash); font-weight: 600; }
-.dual-brain-toggle[aria-pressed='true']:hover:not(:disabled) { color: var(--accent); background: color-mix(in srgb, var(--accent-wash) 80%, var(--accent)); }
-.project-lock-toggle[aria-pressed='true'] { border-color: var(--green-line); color: var(--green); background: var(--green-wash); font-weight: 600; }
-.project-lock-toggle[aria-pressed='true']:hover:not(:disabled) { color: var(--green); background: color-mix(in srgb, var(--green-wash) 80%, var(--green)); }
-.gemini-chat-mode-switch { display: inline-flex; flex: none; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--edge); border-radius: 8px; background: var(--card); min-width: 0; }
+.dual-brain-toggle[aria-pressed='true'] { border-color: var(--accent-edge); color: var(--ink); background: var(--accent-wash); font-weight: 600; }
+.dual-brain-toggle[aria-pressed='true'] > .ico { color: var(--accent); }
+.dual-brain-toggle[aria-pressed='true']:hover:not(:disabled) { color: var(--ink); background: color-mix(in srgb, var(--accent-wash) 86%, var(--ink)); }
+.project-lock-toggle[aria-pressed='true'] { border-color: var(--green-line); color: var(--ink); background: var(--green-wash); font-weight: 600; }
+.project-lock-toggle[aria-pressed='true'] > .ico { color: var(--green); }
+.project-lock-toggle[aria-pressed='true']:hover:not(:disabled) { color: var(--ink); background: color-mix(in srgb, var(--green-wash) 86%, var(--ink)); }
+.gemini-chat-mode-switch { display: inline-flex; flex: none; align-items: center; box-sizing: border-box; height: 30px; gap: 2px; padding: 2px; border: 1px solid var(--edge); border-radius: 8px; background: var(--sunk); min-width: 0; }
 .gemini-chat-mode-switch[hidden] { display: none; }
-.gemini-chat-mode-switch > button { border: 0; border-radius: 6px; padding: 4px 8px; font: inherit; font-size: calc(11px * var(--text-scale, 1)); color: var(--soft); background: transparent; cursor: pointer; white-space: nowrap; }
-.gemini-chat-mode-switch > button[aria-checked="true"] { color: var(--ink); background: var(--hover); font-weight: 600; }
-.gemini-effort-choices { display: flex; gap: 4px; padding: 4px 0 8px; }
-.gemini-effort-choices > .btn { flex: 1 1 0; justify-content: center; height: 28px; font-size: calc(12px * var(--text-scale, 1)); }
-.gemini-effort-choices > .btn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
-.agy-usage-line { color: var(--soft); font-size: calc(11.5px * var(--text-scale, 1)); }
-.agy-usage-pill { margin: 2px 0 6px; padding: 4px 8px; border-radius: 6px; background: var(--hover); color: var(--soft); font-size: calc(11px * var(--text-scale, 1)); line-height: 1.35; }
-.rotate-prime-popover { min-width: 280px; max-width: 340px; }
-.rotate-prime-list { display: flex; flex-direction: column; gap: 2px; max-height: 260px; overflow-y: auto; padding: 2px 0; }
-.rotate-prime-heading { padding: 6px 8px 2px; font-size: calc(10.5px * var(--text-scale, 1)); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--soft); }
-.rotate-prime-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; border: 0; border-radius: 7px; padding: 6px 8px; background: transparent; color: var(--ink); font: inherit; font-size: calc(12px * var(--text-scale, 1)); text-align: left; cursor: pointer; }
-.rotate-prime-item:hover:not(:disabled) { background: var(--hover); }
-.rotate-prime-item[aria-pressed="true"], .rotate-prime-item[aria-current="true"] { background: var(--hover); color: var(--accent); font-weight: 600; }
-.rotate-prime-item:disabled { opacity: 0.5; cursor: not-allowed; }
-.rotate-prime-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.rotate-prime-meta { flex: none; font-size: calc(10.5px * var(--text-scale, 1)); color: var(--soft); white-space: nowrap; }
-.rotate-prime-note { margin: 6px 4px 0; font-size: calc(10.5px * var(--text-scale, 1)); line-height: 1.35; }
+.gemini-chat-mode-switch > button { border: 0; border-radius: 6px; height: 24px; padding: 0 8px; font: inherit; font-size: calc(11px * var(--text-scale, 1)); line-height: 24px; color: var(--soft); background: transparent; cursor: pointer; white-space: nowrap; transition: background 0.12s, color 0.12s; }
+.gemini-chat-mode-switch > button[aria-checked="true"] { color: var(--ink); background: var(--card); box-shadow: 0 1px 2px #0002; font-weight: 600; }
+.gemini-chat-mode-switch > button:disabled { opacity: 0.45; cursor: not-allowed; }
+.composer .gemini-chat-mode-switch > button:focus-visible { outline-offset: -1px; }
+.gemini-effort-choices { display: flex; gap: 6px; padding: 2px 0 8px; }
+.composer-popover .gemini-effort-choices > .btn { flex: 1 1 0; justify-content: center; height: 30px; min-height: 30px; padding: 0 10px; border: 1px solid var(--edge); border-radius: 8px; background: var(--sunk); color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); font-weight: 500; text-align: center; }
+.composer-popover .gemini-effort-choices > .btn:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+.composer-popover .gemini-effort-choices > .btn[aria-pressed="true"] { border-color: var(--accent-edge); background: var(--accent-wash); color: var(--ink); font-weight: 600; }
+.composer-popover .gemini-effort-choices > .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.setting-text .agy-meta-line { display: block; margin-top: 4px; color: var(--soft); font-size: calc(11.5px * var(--text-scale, 1)); line-height: 1.4; overflow-wrap: anywhere; }
+.automation-content .setting-text .agy-usage-line, .agy-usage-line { color: var(--soft); font-size: calc(11.5px * var(--text-scale, 1)); font-variant-numeric: tabular-nums; }
+.agy-model-controls { flex-wrap: wrap; max-width: 100%; gap: 8px; }
+.agy-model-controls > select { flex: 1 1 132px; min-width: 0; max-width: 100%; }
+.agy-usage-pill { margin: 0 0 8px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--sunk); color: var(--ink); font-size: calc(11.5px * var(--text-scale, 1)); line-height: 1.4; font-variant-numeric: tabular-nums; }
+.rotate-prime-menu > .composer-popover, .model-menu > .rotate-prime-popover { left: auto; right: 0; width: min(336px, calc(100cqi - 16px), calc(100vw - 32px)); min-width: 0; max-width: calc(100vw - 32px); max-height: min(540px, 70vh, calc(100vh - 140px)); overflow-y: auto; padding: 10px; }
+.rotate-prime-list { display: flex; flex-direction: column; gap: 2px; border-top: 1px solid var(--line); padding-top: 6px; }
+.rotate-prime-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 8px 8px 3px; font-size: calc(10.5px * var(--text-scale, 1)); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--soft); }
+.rotate-prime-heading:first-child { padding-top: 2px; }
+.rotate-prime-heading-quota { font-weight: 500; text-transform: none; letter-spacing: 0; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.composer-popover .rotate-prime-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 36px; border: 0; border-radius: 8px; padding: 7px 10px; background: transparent; color: var(--ink); font: inherit; font-size: calc(12.5px * var(--text-scale, 1)); text-align: left; cursor: pointer; }
+.composer-popover .rotate-prime-item:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+.composer-popover .rotate-prime-item[aria-pressed="true"], .composer-popover .rotate-prime-item[aria-current="true"] { background: var(--control-selected); color: var(--ink); font-weight: 600; }
+.composer-popover .rotate-prime-item:disabled { opacity: 0.55; cursor: not-allowed; }
+.composer-popover .rotate-prime-item.is-status { align-items: flex-start; flex-direction: column; gap: 2px; }
+.rotate-prime-name { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.rotate-prime-tail { display: inline-flex; flex: none; align-items: center; gap: 6px; max-width: 48%; min-width: 0; }
+.rotate-prime-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: calc(11px * var(--text-scale, 1)); font-weight: 400; color: var(--soft); font-variant-numeric: tabular-nums; }
+.rotate-prime-item.is-status .rotate-prime-tail { max-width: 100%; }
+.rotate-prime-item.is-status .rotate-prime-meta { white-space: normal; overflow-wrap: anywhere; }
+.rotate-prime-check { flex: none; --ico: 14px; --glyph: 14px; color: var(--accent); visibility: hidden; }
+.rotate-prime-item[aria-pressed="true"] .rotate-prime-check, .rotate-prime-item[aria-current="true"] .rotate-prime-check { visibility: visible; }
+.composer-popover .rotate-prime-note { margin: 8px 4px 2px; padding: 6px 2px 0; border-top: 1px solid var(--line); font-size: calc(11px * var(--text-scale, 1)); line-height: 1.4; color: var(--soft); }
 .gemini-failover { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--card); }
 .gemini-failover[hidden] { display: none; }
 .gemini-failover > .gemini-failover-label { font-size: calc(12px * var(--text-scale, 1)); color: var(--ink); font-weight: 500; }
-.gemini-failover > .btn { font-size: calc(12px * var(--text-scale, 1)); }
+.gemini-failover > .btn { flex: 0 1 auto; min-width: 0; max-width: 100%; white-space: normal; text-align: left; font-size: calc(12px * var(--text-scale, 1)); }
 .composer #attachmentMenu > summary { padding: 0; }
 .composer :is(#createPlan, #contextMeterButton):disabled { cursor: default; }
 .composer :is(button, summary):where(:not(.send-button):not(:disabled):not([aria-disabled=true])):hover { background: var(--hover); color: var(--ink); }
@@ -4420,56 +4474,80 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
 .composer:where(:has(#geminiChatModeSwitch:not([hidden])):has(#geminiComposerAccountWrap:not([hidden]))) button:is(#dualBrainToggle, #projectLockToggle) { width: 32px; padding: 0; }
 :where(.composer:has(#geminiChatModeSwitch:not([hidden])):has(#geminiComposerAccountWrap:not([hidden]))) :is(#dualBrainLabel, #projectLockLabel) { display: none; }
 :where(.composer:has(#geminiChatModeSwitch:not([hidden])):has(#geminiComposerAccountWrap:not([hidden]))) .composer-account-choice { min-width: 0; max-width: 112px; }
+/* Keep Dual-Brain and Project Lock crisp as 32px icon pills across Gemini, AGY, and GPT when
+   the Prime switcher, AGY mode switch, or Rotate Prime control shares the 860px bar. */
+.composer:where(:has(#primeProviderSwitch:not([hidden]), #agyModeSwitch:not([hidden]), #rotatePrimeMenu:not([hidden]))) button:is(#dualBrainToggle, #projectLockToggle) { width: 32px; padding: 0; }
+:where(.composer:has(#primeProviderSwitch:not([hidden]), #agyModeSwitch:not([hidden]), #rotatePrimeMenu:not([hidden]))) :is(#dualBrainLabel, #projectLockLabel) { display: none; }
+/* Prevent column-1 horizontal overflow inside the 860px composer when New Chat shows Prime
+   provider + Gemini mode + account picker simultaneously, or on active sessions with Rotate Prime. */
+.composer:where(:has(#primeProviderSwitch:not([hidden])):has(#geminiChatModeSwitch:not([hidden])):has(#geminiComposerAccountWrap:not([hidden]))) :is(#composerSettings > summary, #createPlan) { width: 32px; padding: 0; }
+:where(.composer:has(#primeProviderSwitch:not([hidden])):has(#geminiChatModeSwitch:not([hidden])):has(#geminiComposerAccountWrap:not([hidden]))) :is(#composerModeLabel, #composerSettings > summary .picker-chevron, #createPlan > span) { display: none; }
+.composer:where(:has(#primeProviderSwitch:not([hidden])):has(#geminiChatModeSwitch:not([hidden])):has(#geminiComposerAccountWrap:not([hidden]))) .composer-account-choice { max-width: 84px; }
 /* The composer action bar never stacks. Measure the chat card rather than the app viewport: the
    right work dock can make this column narrow even in a wide window. */
 @container chat-session (max-width: 900px) {
-  .composer:has(#geminiChatModeSwitch:not([hidden])) #dualBrainToggle,
-  .composer:has(#geminiChatModeSwitch:not([hidden])) #projectLockToggle { width: 32px; padding: 0; }
-  .composer:has(#geminiChatModeSwitch:not([hidden])) #dualBrainLabel,
-  .composer:has(#geminiChatModeSwitch:not([hidden])) #projectLockLabel { display: none; }
+  .composer:has(#geminiChatModeSwitch:not([hidden]), #primeProviderSwitch:not([hidden]), #agyModeSwitch:not([hidden]), #rotatePrimeMenu:not([hidden])) #dualBrainToggle,
+  .composer:has(#geminiChatModeSwitch:not([hidden]), #primeProviderSwitch:not([hidden]), #agyModeSwitch:not([hidden]), #rotatePrimeMenu:not([hidden])) #projectLockToggle { width: 32px; padding: 0; }
+  .composer:has(#geminiChatModeSwitch:not([hidden]), #primeProviderSwitch:not([hidden]), #agyModeSwitch:not([hidden]), #rotatePrimeMenu:not([hidden])) #dualBrainLabel,
+  .composer:has(#geminiChatModeSwitch:not([hidden]), #primeProviderSwitch:not([hidden]), #agyModeSwitch:not([hidden]), #rotatePrimeMenu:not([hidden])) #projectLockLabel { display: none; }
   .composer:has(#geminiChatModeSwitch:not([hidden])) .composer-account-choice { max-width: 88px; }
+  .composer:has(#rotatePrimeMenu:not([hidden])):has(#geminiChatModeSwitch:not([hidden])) :is(#composerSettings > summary, #createPlan) { width: 32px; padding: 0; }
+  .composer:has(#rotatePrimeMenu:not([hidden])):has(#geminiChatModeSwitch:not([hidden])) :is(#composerModeLabel, #composerSettings > summary .picker-chevron, #createPlan > span) { display: none; }
+  .composer:has(#primeProviderSwitch:not([hidden])):has(#agyModeSwitch:not([hidden])) :is(#composerSettings > summary, #createPlan) { width: 32px; padding: 0; }
+  .composer:has(#primeProviderSwitch:not([hidden])):has(#agyModeSwitch:not([hidden])) :is(#composerModeLabel, #composerSettings > summary .picker-chevron, #createPlan > span) { display: none; }
 }
-@container chat-session (max-width: 740px) {
-  .composer:has(#geminiChatModeSwitch:not([hidden])) #attachmentMenu > summary,
-  .composer:has(#geminiChatModeSwitch:not([hidden])) #composerSettings > summary,
-  .composer:has(#geminiChatModeSwitch:not([hidden])) #createPlan { width: 32px; padding: 0; }
-  .composer:has(#geminiChatModeSwitch:not([hidden])) :is(#composerModeLabel, #composerSettings > summary .picker-chevron, #createPlan > span) { display: none; }
+@container chat-session (max-width: 820px) {
+  .composer { gap: 6px; padding-inline: 10px; }
+  .composer-primary-controls { column-gap: 3px; }
+  .composer:has(#geminiChatModeSwitch:not([hidden]), #primeProviderSwitch:not([hidden]), #agyModeSwitch:not([hidden]), #rotatePrimeMenu:not([hidden])) #attachmentMenu > summary,
+  .composer:has(#geminiChatModeSwitch:not([hidden]), #primeProviderSwitch:not([hidden]), #agyModeSwitch:not([hidden]), #rotatePrimeMenu:not([hidden])) #composerSettings > summary,
+  .composer:has(#geminiChatModeSwitch:not([hidden]), #primeProviderSwitch:not([hidden]), #agyModeSwitch:not([hidden]), #rotatePrimeMenu:not([hidden])) #createPlan { width: 32px; padding: 0; }
+  .composer:has(#geminiChatModeSwitch:not([hidden]), #primeProviderSwitch:not([hidden]), #agyModeSwitch:not([hidden]), #rotatePrimeMenu:not([hidden])) :is(#composerModeLabel, #composerSettings > summary .picker-chevron, #createPlan > span) { display: none; }
+  .composer #modelMenu, .composer #geminiModelMenu, .composer #agyModelMenu { max-width: 148px; }
 }
-@container chat-session (max-width: 650px) {
-  .composer { gap: 4px; }
-  .composer-primary-controls { gap: 2px; }
-  .composer #composerSettings > summary { gap: 4px; padding-inline: 6px; }
-  .composer #createPlan { gap: 4px; padding-inline: 6px; }
-  .composer:has(#geminiChatModeSwitch:not([hidden])) #attachmentMenu > summary,
-  .composer:has(#geminiChatModeSwitch:not([hidden])) #composerSettings > summary,
-  .composer:has(#geminiChatModeSwitch:not([hidden])) #createPlan { width: 32px; padding: 0; }
-  .composer:has(#geminiChatModeSwitch:not([hidden])) :is(#composerModeLabel, #composerSettings > summary .picker-chevron, #createPlan > span) { display: none; }
-  .gemini-chat-mode-switch > button { padding: 4px 6px; }
+/* Narrow, split-screen, or zoomed chat panes (<= 680px): give toolbar controls a dedicated full-width
+   wrapping row above the right-aligned context/model/send strip so controls never overlap at any zoom. */
+@container chat-session (max-width: 680px) {
+  .composer { width: calc(100% - 24px); padding: 12px 10px 10px; gap: 6px 4px; grid-template-columns: minmax(0, 1fr) auto minmax(0, auto) 36px; }
+  .composer:has(#rotatePrimeMenu:not([hidden])) { grid-template-columns: minmax(0, 1fr) auto auto minmax(0, auto) 36px; }
+  .composer-primary-controls { grid-column: 1 / -1; grid-row: 2; column-gap: 3px; row-gap: 4px; }
+  .composer #contextMeter { grid-column: 2; grid-row: 3; }
+  .composer #modelMenu, .composer #geminiModelMenu, .composer #agyModelMenu { grid-column: 3; grid-row: 3; max-width: min(220px, 56cqi); }
+  .composer .send-control { grid-column: 4; grid-row: 3; }
+  .composer:has(#rotatePrimeMenu:not([hidden])) #rotatePrimeMenu { grid-column: 2; grid-row: 3; }
+  .composer:has(#rotatePrimeMenu:not([hidden])) #contextMeter { grid-column: 3; grid-row: 3; }
+  .composer:has(#rotatePrimeMenu:not([hidden])) :is(#modelMenu, #geminiModelMenu, #agyModelMenu) { grid-column: 4; grid-row: 3; max-width: min(190px, 48cqi); }
+  .composer:has(#rotatePrimeMenu:not([hidden])) .send-control { grid-column: 5; grid-row: 3; }
+  .composer:has(.composer-selected-skills:not([hidden]), #composerImages:not([hidden])) .composer-primary-controls { grid-row: 3; }
+  .composer:has(.composer-selected-skills:not([hidden]), #composerImages:not([hidden])) :is(#rotatePrimeMenu, #contextMeter, #modelMenu, #geminiModelMenu, #agyModelMenu, .send-control) { grid-row: 4; }
+  .composer:has(.composer-selected-skills:not([hidden])):has(#composerImages:not([hidden])) .composer-primary-controls { grid-row: 4; }
+  .composer:has(.composer-selected-skills:not([hidden])):has(#composerImages:not([hidden])) :is(#rotatePrimeMenu, #contextMeter, #modelMenu, #geminiModelMenu, #agyModelMenu, .send-control) { grid-row: 5; }
   .composer #dualBrainToggle, .composer #projectLockToggle { width: 32px; padding: 0; }
   .composer #dualBrainLabel, .composer #projectLockLabel { display: none; }
+  .gemini-chat-mode-switch > button { padding: 0 6px; }
   .composer-account-choice { max-width: 96px; }
-  .composer #modelMenu { max-width: 112px; }
-  .composer #geminiModelMenu { max-width: 112px; }
-  .composer #modelMenu > summary, .composer #geminiModelMenu > summary { gap: 3px; padding-inline: 5px; }
+  .composer :is(#modelMenu, #geminiModelMenu, #agyModelMenu) > summary { gap: 3px; padding-inline: 6px; }
 }
 @container chat-session (max-width: 520px) {
-  .composer { width: calc(100% - 24px); padding-inline: 8px; gap: 3px; grid-template-columns: minmax(0, 1fr) auto minmax(0, 84px) 36px; }
-  .composer-primary-controls { gap: 0; }
+  .composer { padding-inline: 8px; gap: 6px 3px; }
+  .composer-primary-controls { column-gap: 2px; row-gap: 4px; }
   .composer #attachmentMenu > summary,
   .composer #composerSettings > summary,
   .composer #createPlan { width: 32px; padding: 0; }
   #composerModeLabel,
   #composerSettings > summary .picker-chevron,
   #createPlan > span,
-  #contextMeterCompact { display: none; }
+  #contextMeterCompact,
+  #rotatePrimeLabel,
+  #rotatePrimeMenu > summary .picker-chevron { display: none; }
   .composer #contextMeterButton { width: 28px; padding: 0; }
-  .gemini-chat-mode-switch > button { padding: 3px 5px; font-size: calc(10.5px * var(--text-scale, 1)); }
+  .composer #rotatePrimeMenu > summary { width: 32px; padding: 0; gap: 0; }
+  .gemini-chat-mode-switch > button { padding: 0 5px; font-size: calc(10.5px * var(--text-scale, 1)); }
   .composer #dualBrainToggle, .composer #projectLockToggle { width: 32px; padding: 0; }
   .composer #dualBrainLabel, .composer #projectLockLabel { display: none; }
-  .composer-account-choice { max-width: 76px; }
-  .composer #modelMenu { width: 84px; max-width: 84px; }
-  .composer #geminiModelMenu { width: 84px; max-width: 84px; }
-  .composer #modelMenu > summary, .composer #geminiModelMenu > summary { gap: 2px; padding-inline: 4px; }
+  .composer-account-choice { max-width: 80px; }
+  .composer #modelMenu, .composer #geminiModelMenu, .composer #agyModelMenu { max-width: min(190px, calc(100cqi - 116px)); }
+  .composer :is(#modelMenu, #geminiModelMenu, #agyModelMenu) > summary { gap: 2px; padding-inline: 5px; }
 }
 
 html[data-theme="dark"] { color-scheme: dark; }
@@ -4497,13 +4575,15 @@ select option:hover, select option:focus { background: var(--hover); outline: no
 select option:checked { background: color-mix(in srgb, var(--accent) 16%, var(--card)); }
 select option:disabled { color: var(--soft); opacity: .55; }
 select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink); }
-:is(#defaultChatModel, #defaultChatReasoning, #workerModel, #workerReasoning, #helperModel, #helperReasoning)::picker(select) {
-  width: max-content; min-width: anchor-size(width); max-width: min(260px, calc(100vw - 24px));
-  left: auto; right: anchor(right);
+:is(#defaultChatModel, #defaultChatReasoning, #workerModel, #workerReasoning, #helperModel, #helperReasoning, #agyModel)::picker(select) {
+  width: max-content; min-width: anchor-size(width); max-width: min(320px, calc(100vw - 24px));
+  left: auto; right: anchor(right); position-try-fallbacks: flip-inline;
 }
-:is(#defaultChatModel, #defaultChatReasoning, #workerModel, #workerReasoning, #helperModel, #helperReasoning) option {
+:is(#defaultChatModel, #defaultChatReasoning, #workerModel, #workerReasoning, #helperModel, #helperReasoning, #agyModel) option {
   white-space: nowrap; overflow-wrap: normal;
 }
+select optgroup { padding: 4px 0 2px; font-weight: 600; color: var(--soft); font-size: calc(11.5px * var(--text-scale, 1)); }
+select optgroup::legend { padding: 4px 10px 2px; }
 #geminiComposerAccount { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #geminiComposerAccount::picker(select) { width: max-content; min-width: anchor-size(width); max-width: min(260px, calc(100vw - 24px)); }
 #geminiComposerAccount option { white-space: nowrap; overflow-wrap: normal; }
@@ -4511,7 +4591,7 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 .session-controls-menu { padding: 8px 0 0; margin-top: 8px; border-top: 1px solid var(--line); }
 #composerSettings > summary { gap: 6px; }
 #composerSettings > summary .ico { --ico: 17px; --glyph: 17px; }
-#composerSettings .composer-popover { width: 350px; max-width: calc(100vw - 32px); left: 0; right: auto; transform-origin: bottom left; max-height: min(520px, 70vh); overflow-y: auto; }
+#composerSettings .composer-popover { width: min(350px, calc(100cqi - 16px), calc(100vw - 32px)); max-width: calc(100vw - 32px); left: 0; right: auto; transform-origin: bottom left; max-height: min(520px, 70vh, calc(100vh - 140px)); overflow-y: auto; }
 #composerSettings.mode-picker :is(#sessionControls, #loopDeliveryRow) { display: none; }
 #composerSettings:not(.mode-picker) #automationSwitch { display: none; }
 #composerSettings[data-mode]:not([data-mode=off]) > summary { color: var(--accent); background: var(--control-selected); }
@@ -4584,7 +4664,7 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 .image-storage-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0; }
 @media (max-width: 480px) { .generated-image-gallery { gap: 8px; } .generated-image-frame.is-unavailable { padding: 10px 6px; } }
 
-.model-menu .model-reload { width: 32px; height: 32px; min-height: 32px; padding: 7px; justify-content: center; align-self: start; color: var(--soft); }
+:is(.model-menu, .rotate-prime-menu) .model-reload { width: 32px; height: 32px; min-height: 32px; padding: 7px; justify-content: center; align-self: start; color: var(--soft); }
 #composerModelChoices { display: grid; grid-template-rows: 1fr; opacity: 1; visibility: visible; transition: grid-template-rows 240ms cubic-bezier(.16, 1, .3, 1), opacity 160ms ease-out, visibility 0s; }
 /* Keep the closing track renderable; inert revokes input immediately. */
 #composerModelChoices[hidden] { display: grid !important; grid-template-rows: 0fr; opacity: 0; visibility: hidden; transition-delay: 0s, 0s, 240ms; }
@@ -4595,11 +4675,11 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 :is(#composerModelChoices, #geminiComposerModelChoices) .model-choice[aria-pressed=true] { background: var(--control-selected); }
 :is(#composerModelChoices, #geminiComposerModelChoices) .model-choice .ico { visibility: hidden; }
 :is(#composerModelChoices, #geminiComposerModelChoices) .model-choice[aria-pressed=true] .ico { visibility: visible; }
-#composerModelStatus, #geminiComposerModelStatus { font-size: calc(12px * var(--text-scale, 1)); padding: 4px 10px; line-height: 1.5; }
-#geminiModelMenu .power-header { grid-template-columns: minmax(0, 1fr) 32px; align-items: center; padding: 4px 6px 10px; }
-#geminiModelMenu .power-caption { align-items: flex-start; text-align: left; }
-#geminiModelMenu .power-caption strong { padding-top: 0; text-align: left; white-space: nowrap; overflow-wrap: normal; }
-#geminiComposerPowerModel { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: calc(12px * var(--text-scale, 1)); color: var(--soft); }
+#composerModelStatus, #geminiComposerModelStatus, #agyComposerModelStatus { font-size: calc(12px * var(--text-scale, 1)); padding: 4px 10px; line-height: 1.5; }
+:is(#geminiModelMenu, #agyModelMenu, #rotatePrimeMenu) .power-header { grid-template-columns: minmax(0, 1fr) 32px; align-items: center; padding: 4px 6px 10px; }
+:is(#geminiModelMenu, #agyModelMenu, #rotatePrimeMenu) .power-caption { align-items: flex-start; text-align: left; }
+:is(#geminiModelMenu, #agyModelMenu, #rotatePrimeMenu) .power-caption strong { padding-top: 0; text-align: left; white-space: nowrap; overflow-wrap: normal; }
+#geminiComposerPowerModel, #agyComposerPowerModel, #rotatePrimeMenu .power-caption > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: calc(12px * var(--text-scale, 1)); color: var(--soft); }
 .power-header { display: grid; grid-template-columns: 32px minmax(0, 1fr) 32px; align-items: start; gap: 4px; padding: 4px 4px 12px; }
 .model-menu .power-spark { position: relative; width: 32px; height: 32px; padding: 0; justify-content: center; overflow: visible; }
 .power-spark .ico { position: absolute; --ico: 16px; --glyph: 16px; pointer-events: none; }
@@ -4708,7 +4788,7 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 /* Right-side work panes. Files and Sub-agents are mutually exclusive projections of the
    current task; the ChatGPT browser remains the independent left dock. */
 [data-panel='chat'].has-agent-panel,
-[data-panel='chat'].has-file-panel { grid-template-columns: minmax(0, 1fr) var(--work-panel-width, minmax(340px, 42%)); }
+[data-panel='chat'].has-file-panel { grid-template-columns: minmax(0, 1fr) minmax(0, min(var(--work-panel-width, max(280px, 42%)), max(240px, calc(100% - 320px)))); }
 .agent-panel { position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--page); }
 .agent-panel-header { display: flex; align-items: center; gap: 10px; padding: 16px 20px; border-bottom: 1px solid var(--line); }
 .agent-panel-header strong { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 550; }
@@ -5031,7 +5111,7 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 .file-pdf-status { min-height: 100%; display: grid; place-items: center; padding: 24px; color: var(--soft); font-size: calc(11px * var(--text-scale, 1)); text-align: center; overflow-wrap: anywhere; }
 .file-preview-empty { margin: 0; padding: 24px 14px; color: var(--soft); font-size: calc(11px * var(--text-scale, 1)); text-align: center; }
 .file-preview-truncated { position: sticky; bottom: 0; padding: 6px 12px; border-top: 1px solid var(--line); background: var(--card); color: var(--soft); font-size: calc(10px * var(--text-scale, 1)); }
-.file-entry-dialog, .file-confirm-dialog { width: min(380px, calc(100vw - 32px)); margin: auto; padding: 0; border: 1px solid var(--edge); border-radius: 12px; background: var(--card); color: var(--ink); box-shadow: 0 24px 90px #0006; }
+.file-entry-dialog, .file-confirm-dialog { width: min(380px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow-y: auto; margin: auto; padding: 0; border: 1px solid var(--edge); border-radius: 12px; background: var(--card); color: var(--ink); box-shadow: 0 24px 90px #0006; }
 .file-entry-dialog::backdrop, .file-confirm-dialog::backdrop { background: #0008; backdrop-filter: blur(2px); }
 .file-entry-dialog-form { display: grid; gap: 16px; padding: 20px; }
 .file-entry-dialog-form h2 { margin: 0; font-size: calc(16px * var(--text-scale, 1)); font-weight: 650; }
@@ -5238,7 +5318,7 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
   /* A crowded dock can contain plan, process, recovery, queue and Goal rows simultaneously.
      Bound the whole surface on narrow/short viewports, while keeping the process row pinned
      and the two large sublists independently scrollable. Wide desktop layouts are unchanged. */
-  .composer-dock-body { max-height: 46vh; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+  .composer-dock-body { max-height: min(46vh, max(96px, calc(100dvh - 280px))); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
   .background-exec-status { position: sticky; top: 0; z-index: 2; background: var(--card); }
   .agent-plan-body, .user-requests-body, #finishQueue { max-height: 22vh; }
   #taskPlanPreview { max-height: 28vh; }
@@ -5272,7 +5352,7 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 #contextMeterButton:hover { background: var(--hover); }
 #contextMeterButton svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; transform: rotate(-90deg); }
 .context-track { opacity: .35; }
-#contextMeterInfo { display: none; position: absolute; z-index: 30; bottom: calc(100% + 8px); right: 0; width: 310px; max-width: calc(100vw - 32px); padding: 14px 8px 8px; border: 1px solid var(--edge); border-radius: 12px; background: var(--popover, var(--card)); color: var(--ink); font-size: calc(12px * var(--text-scale, 1)); line-height: 1.6; box-shadow: 0 8px 24px #0003; text-align: left; }
+#contextMeterInfo { display: none; position: absolute; z-index: 30; bottom: calc(100% + 8px); right: 0; width: min(310px, calc(100cqi - 16px), calc(100vw - 32px)); max-width: calc(100vw - 32px); max-height: min(440px, calc(100vh - 140px)); overflow-y: auto; padding: 14px 8px 8px; border: 1px solid var(--edge); border-radius: 12px; background: var(--popover, var(--card)); color: var(--ink); font-size: calc(12px * var(--text-scale, 1)); line-height: 1.6; box-shadow: 0 8px 24px #0003; text-align: left; }
 .context-meter.pinned #contextMeterInfo { display: block; animation: surface-in 140ms ease-out; }
 .context-data { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px 16px; margin: 0 8px; font-size: calc(12px * var(--text-scale, 1)); }
 .context-data dt { color: var(--soft); }
@@ -5327,7 +5407,7 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 .terminal-send .ico { --ico: 14px; --glyph: 14px; }
 
 /* One quiet frame for right-side tools; the tool owners keep their own content state. */
-[data-panel='chat'].has-work-dock { grid-template-columns: minmax(0, 1fr) var(--work-panel-width, minmax(340px, 42%)); }
+[data-panel='chat'].has-work-dock { grid-template-columns: minmax(0, 1fr) minmax(0, min(var(--work-panel-width, max(280px, 42%)), max(240px, calc(100% - 320px)))); }
 .work-dock-right { position: relative; grid-column: 2; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: clip; border-left: 1px solid var(--line); background: var(--page); }
 /* Logical hiding is immediate; keep the outgoing dock painted only for its short exit. */
 .app[data-screen='chat'] .work-dock[hidden].is-closing { display: flex !important; }
@@ -5411,13 +5491,13 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 .app-topbar > .header-dock-controls { margin-left: auto; height: 100%; -webkit-app-region: no-drag; }
 .app-topbar > .header-dock-controls.is-beside-caption { padding-right: 12px; margin-right: 4px; position: relative; }
 .app-topbar > .header-dock-controls.is-beside-caption::after { content: ''; position: absolute; right: 0; top: 50%; width: 1px; height: 16px; transform: translateY(-50%); background: var(--line); }
-.header-dock-controls > .btn { display: grid; place-items: center; width: 28px; height: 28px; padding: 5px; border-radius: 7px; color: var(--soft); }
+.header-dock-controls > .btn { display: grid; place-items: center; width: 28px; height: min(28px, 100%); padding: 5px; border-radius: 7px; color: var(--soft); }
 /* The shared 17px glyph in a 15px box sat at x.5 and blurred, worst on rotated glyphs. The dock
    controls draw upright glyphs at 18px in an 18px box on whole pixels; the filled half-squares
    keep solid edges even at 125% scaling, where one-pixel strokes cannot land on the grid. */
 .header-dock-controls > .btn .ico { --ico: 18px; --glyph: 18px; }
 .header-dock-controls > .btn:hover { background: var(--hover); color: var(--ink); }
-.app.has-bottom-dock { grid-template-rows: env(titlebar-area-height, 28px) auto auto minmax(0, 1fr) var(--terminal-height, 250px); }
+.app.has-bottom-dock { grid-template-rows: max(28px, env(titlebar-area-height, 28px)) auto auto minmax(0, 1fr) min(var(--terminal-height, 250px), max(96px, calc(100dvh - 280px))); }
 .work-dock-bottom { position: relative; grid-column: 2; grid-row: 5; min-width: 0; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--line); background: var(--page); }
 .work-dock-body > .workspace-terminal { flex: 1; width: 100%; min-width: 0; min-height: 0; }
 .app[data-screen='settings'].has-bottom-dock { grid-template-rows: auto auto auto minmax(0, 1fr); }
@@ -5610,6 +5690,7 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 .wizard > .step.is-open:has(.connect-art) { position: relative; }
 .step-body:has(> .connect-art) > .status-pill,
 .step-body:has(> .connect-art) > .step-actions:has(> .step-link) { position: absolute; top: 28px; right: 30px; margin: 0; }
+.step-body:has(> .connect-art):has(> .status-pill, > .step-actions > .step-link) > .connect-art { padding-right: 160px; }
 #wizStatusPill { width: max-content; white-space: nowrap; }
 .step-body:has(> .connect-art) > .step-lead { max-width: none; }
 .step-body:has(> .connect-art) > .folder-list {
@@ -5619,6 +5700,7 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 @container (max-width: 700px) {
   .step-body:has(> .connect-art) > .status-pill,
   .step-body:has(> .connect-art) > .step-actions:has(> .step-link) { position: static; margin-top: 14px; }
+  .step-body:has(> .connect-art):has(> .status-pill, > .step-actions > .step-link) > .connect-art { padding-right: 0; }
 }
 .btn.step-link { white-space: nowrap; }
 .step-main > .connectors { margin-top: 20px; }
@@ -5731,7 +5813,7 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 .tools .tool.desktop-ask-row:hover { background: none; }
 .tools .tool.desktop-ask-row[hidden] { display: none; }
 .tools .tool.desktop-ask-row > span, .tools .tool.desktop-ask-row > select { grid-column: 2; }
-.tools .tool.desktop-ask-row > select { justify-self: start; width: auto; min-width: 240px; max-width: 100%; }
+.tools .tool.desktop-ask-row > select { justify-self: start; width: auto; min-width: min(240px, 100%); max-width: 100%; }
 /* #1826 scheduled runs: one quiet line above the chat's queue (Haz: no clock beside Send, none in the sidebar). */
 /* A row of the composer dock like the Goal row: same height, inset and divider, icon actions at the end. */
 .schedule-line { min-width: 0; }

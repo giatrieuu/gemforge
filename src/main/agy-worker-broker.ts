@@ -385,27 +385,33 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         return;
       }
       const body = parsed.data;
-      await measureSleepingWorkers(makeCaller(lease, body.runId));
-      assertEnabled(lease);
       if (readinessHook) {
-        const snapshot = statusForCaller(makeCaller(lease, body.runId));
-        const wanted = new Set(body.messages.map(m => m.to));
-        const targetProviders = [...new Set(
-          snapshot.state.agents
-            .filter(agent => agent.role === 'worker' && wanted.has(agent.id))
-            .map(agent => (agent.provider === 'gemini' ? 'gemini' : 'chatgpt') as BrowserProvider)
-        )];
+        assertEnabled(lease);
+        const targetProviders = await serializeLease(lease, async () => {
+          const snapshot = statusForCaller(makeCaller(lease, body.runId));
+          const wanted = new Set(body.messages.map(m => m.to));
+          return [...new Set(
+            snapshot.state.agents
+              .filter(agent => agent.role === 'worker' && wanted.has(agent.id))
+              .map(agent => (agent.provider === 'gemini' ? 'gemini' : 'chatgpt') as BrowserProvider)
+          )];
+        });
         if (targetProviders.length > 0) {
           await readinessHook(targetProviders);
           assertEnabled(lease);
         }
       }
-      const staged = stageMessages(makeCaller(lease, body.runId), body.messages);
-      await acceptAgentMutation(staged, 'Worker message admission failed.', undefined, {
-        validate: async () => undefined,
-        assertCurrent: () => assertEnabled(lease)
+      const staged = await serializeLease(lease, async () => {
+        await measureSleepingWorkers(makeCaller(lease, body.runId));
+        assertEnabled(lease);
+        const next = stageMessages(makeCaller(lease, body.runId), body.messages);
+        await acceptAgentMutation(next, 'Worker message admission failed.', undefined, {
+          validate: async () => undefined,
+          assertCurrent: () => assertEnabled(lease)
+        });
+        requestWorkerRevivals(next.waking, next.runId);
+        return next;
       });
-      requestWorkerRevivals(staged.waking, staged.runId);
       sendJson(res, 202, {
         runId: staged.runId,
         queued: staged.messages.map(message => ({ id: message.id, to: message.to })),
@@ -422,35 +428,50 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         return;
       }
       const body = parsed.data;
-      await measureSleepingWorkers(makeCaller(lease, body.runId));
-      assertEnabled(lease);
-      const workerInfo = statusForCaller(makeCaller(lease, body.runId)).state.agents.find(info => info.id === body.workerId && info.role === 'worker');
-      if (!workerInfo?.conversationId || workerInfo.state !== 'sleeping' || !workerInfo.revivable || workerInfo.pending < 1) {
-        sendJson(res, 409, { error: 'queued_revival_not_eligible' });
-        return;
-      }
-      const native = await findSessionByConversation(workerInfo.conversationId, { requireUnique: true });
-      if (workerInfo.provider !== 'gemini' ||
-          !geminiWorkerModel(workerInfo.model) || requiredGeminiAccount(workerInfo.model) !== 'pro' ||
-          workerInfo.reasoningEffort !== 'high' ||
-          !native || native.provider !== 'gemini' ||
-          native.selectedModel?.conversationId !== workerInfo.conversationId ||
-          native.selectedModel?.model !== workerInfo.model ||
-          native.selectedModel?.reasoningEffort !== workerInfo.reasoningEffort) {
-        sendJson(res, 409, { error: 'queued_revival_session_mismatch' });
-        return;
-      }
+      const checkEligible = async (): Promise<'ok' | 'queued_revival_not_eligible' | 'queued_revival_session_mismatch'> => {
+        await measureSleepingWorkers(makeCaller(lease, body.runId));
+        assertEnabled(lease);
+        const workerInfo = statusForCaller(makeCaller(lease, body.runId)).state.agents.find(info => info.id === body.workerId && info.role === 'worker');
+        if (!workerInfo?.conversationId || workerInfo.state !== 'sleeping' || !workerInfo.revivable || workerInfo.pending < 1) {
+          return 'queued_revival_not_eligible';
+        }
+        const native = await findSessionByConversation(workerInfo.conversationId, { requireUnique: true });
+        if (workerInfo.provider !== 'gemini' ||
+            !geminiWorkerModel(workerInfo.model) || requiredGeminiAccount(workerInfo.model) !== 'pro' ||
+            workerInfo.reasoningEffort !== 'high' ||
+            !native || native.provider !== 'gemini' ||
+            native.selectedModel?.conversationId !== workerInfo.conversationId ||
+            native.selectedModel?.model !== workerInfo.model ||
+            native.selectedModel?.reasoningEffort !== workerInfo.reasoningEffort) {
+          return 'queued_revival_session_mismatch';
+        }
+        return 'ok';
+      };
       if (readinessHook) {
+        const pre = await serializeLease(lease, checkEligible);
+        if (pre !== 'ok') {
+          sendJson(res, 409, { error: pre });
+          return;
+        }
         await readinessHook(['gemini']);
         assertEnabled(lease);
       }
-      const staged = stageQueuedWorkerRevivalForCaller(makeCaller(lease, body.runId), body.workerId);
-      await acceptAgentMutation(staged, 'Queued worker revival admission failed.', undefined, {
-        validate: async () => undefined,
-        assertCurrent: () => assertEnabled(lease)
+      const outcome = await serializeLease(lease, async () => {
+        const verdict = await checkEligible();
+        if (verdict !== 'ok') return { error: verdict } as const;
+        const staged = stageQueuedWorkerRevivalForCaller(makeCaller(lease, body.runId), body.workerId);
+        await acceptAgentMutation(staged, 'Queued worker revival admission failed.', undefined, {
+          validate: async () => undefined,
+          assertCurrent: () => assertEnabled(lease)
+        });
+        requestWorkerRevivals(staged.waking, staged.runId);
+        return { runId: staged.runId, waking: staged.waking } as const;
       });
-      requestWorkerRevivals(staged.waking, staged.runId);
-      sendJson(res, 202, { runId: staged.runId, waking: staged.waking, queuedExistingOnly: true });
+      if ('error' in outcome) {
+        sendJson(res, 409, { error: outcome.error });
+        return;
+      }
+      sendJson(res, 202, { runId: outcome.runId, waking: outcome.waking, queuedExistingOnly: true });
       return;
     }
 
@@ -462,12 +483,17 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         return;
       }
       const body = parsed.data;
-      const acknowledged = acknowledgeLocalReports(makeCaller(lease, body.runId), body.messageIds);
-      if (!(await persistCriticalSwarmNow())) {
+      const result = await serializeLease(lease, async () => {
+        assertEnabled(lease);
+        const acknowledged = acknowledgeLocalReports(makeCaller(lease, body.runId), body.messageIds);
+        const persisted = await persistCriticalSwarmNow();
+        return { acknowledged, persisted };
+      });
+      if (!result.persisted) {
         sendJson(res, 503, { error: 'broker_persistence_failed' });
         return;
       }
-      sendJson(res, 200, { acknowledged: acknowledged.map(message => message.id) });
+      sendJson(res, 200, { acknowledged: result.acknowledged.map(message => message.id) });
       return;
     }
 

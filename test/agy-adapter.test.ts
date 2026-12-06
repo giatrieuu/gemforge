@@ -233,7 +233,7 @@ describe('AGY CLI adapter (G5 §11.2–11.6 containment & preset enforcement)', 
       effort: 'high'
     });
     expect(res.toolSteps).toEqual([
-      { stepIndex: 1, name: 'read_file', state: 'DONE', durationSeconds: 0.04, hasError: false }
+      { stepIndex: 1, name: 'read_file', state: 'DONE', durationSeconds: 0.04, hasError: false, detail: 'README.md' }
     ]);
     expect(res.usage).toEqual({
       inputTokens: 100,

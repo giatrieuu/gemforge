@@ -71,6 +71,52 @@ export function geminiDualBrainVerifyDirective(options?: {
   ].join('\n');
 }
 
+const DUAL_BRAIN_PENDING_DIRECTIVE =
+  '# Dual-Brain Adversarial Verification\nDual-Brain is requested but the current tool capabilities cannot delegate. Do not claim independent review or bypass permissions; report it pending.';
+
+/** Symmetric Dual-Brain cross-check directive for top-level ChatGPT Web Prime (uses a Gemini Web reviewer worker). */
+export function chatgptDualBrainVerifyDirective(options: {
+  capabilities: EffectiveCapabilities;
+  multiAgentEnabled: boolean;
+  dualBrainVerify?: boolean;
+}): string {
+  if (!geminiDualBrainVerifyActive(options.capabilities, options.multiAgentEnabled, options.dualBrainVerify)) {
+    return '';
+  }
+  const canDelegate = geminiPrimeCoreTools(options.capabilities, options.multiAgentEnabled).includes('agents');
+  if (!canDelegate) return DUAL_BRAIN_PENDING_DIRECTIVE;
+  return [
+    '# Dual-Brain Adversarial Verification',
+    'Dual-Brain Verify ON: for code/config changes or plans (pure Q&A may answer directly), gather `git diff` + paths, then reuse an existing sleeping reviewer (spawn `agents` `{"action":"spawn","workers":[{"label":"Dual-Brain Reviewer","provider":"gemini","task":"..."}]}` only if none exists; wake sleepers via `{"action":"message","messages":[{"to":"<id>","text":"..."}]}`) with uncommitted diff summary in a neutral task.',
+    "Fix confirmed bugs/races/security defects, re-verify, and summarize both brains' verdict."
+  ].join('\n');
+}
+
+/** Symmetric Dual-Brain cross-check directive for top-level AGY CLI Prime (uses scoped `gf-workers.mjs` Chrome reviewer). */
+export function agyDualBrainVerifyDirective(options: {
+  capabilities: EffectiveCapabilities;
+  multiAgentEnabled: boolean;
+  dualBrainVerify?: boolean;
+  mode: 'auto' | 'plan';
+  helperPath: string | null;
+}): string {
+  if (!geminiDualBrainVerifyActive(options.capabilities, options.multiAgentEnabled, options.dualBrainVerify)) {
+    return '';
+  }
+  if (options.mode === 'plan') {
+    return '# Dual-Brain Adversarial Verification\nDual-Brain Verify is ON, but AGY Plan mode is read-only and cannot spawn Chrome reviewers. Switch AGY to Auto mode for independent review, or report independent review pending.';
+  }
+  const canDelegate = Boolean(options.helperPath) &&
+    geminiPrimeCoreTools(options.capabilities, options.multiAgentEnabled).includes('agents');
+  if (!canDelegate) return DUAL_BRAIN_PENDING_DIRECTIVE;
+  const helper = options.helperPath!;
+  return [
+    '# Dual-Brain Adversarial Verification',
+    `Dual-Brain Verify ON: for code/config changes or plans (pure Q&A may answer directly), gather \`git diff\` + changed paths, then request an independent Chrome reviewer via \`node "${helper}" spawn --json '{"workers":[{"label":"Dual-Brain Reviewer","provider":"chatgpt","task":"..."}]}' --wait 180\` (or \`"provider":"gemini"\` when cross-checking against another model family; reuse an existing sleeping reviewer via \`message\` if present) with a neutral brief.`,
+    "Fix confirmed bugs/races/security defects, re-verify, and summarize both brains' verdict."
+  ].join('\n');
+}
+
 /** Read-only Core tools allowed inside Gemini Prime QuickJS `exec`.
  * Keeps `find` reachable inside read-only `exec` whenever `search` is on, even
  * when top-level `find` is omitted because shell `exec_command` is enabled. */
@@ -117,7 +163,7 @@ export function geminiPrimeExecutionDirective(options: Pick<GeminiPrimeInstructi
   'defaultReviewerModel' | 'defaultReviewerEffort'>, followup = false): string {
   const dual = geminiDualBrainVerifyActive(options.capabilities, options.multiAgentEnabled, options.dualBrainVerify);
   const canDelegate = geminiPrimeCoreTools(options.capabilities, options.multiAgentEnabled).includes('agents');
-  const pendingReview = '# Dual-Brain Adversarial Verification\nDual-Brain is requested but the current tool capabilities cannot delegate. Do not claim independent review or bypass permissions; report it pending.';
+  const pendingReview = DUAL_BRAIN_PENDING_DIRECTIVE;
   // Dual-only still needs the actual agents gate. A partial write capability can
   // activate review guidance without authorizing a worker spawn; do not advertise
   // tools the native bridge will refuse. Keep the authorized R10 text unchanged.

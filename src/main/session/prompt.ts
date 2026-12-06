@@ -15,6 +15,7 @@ import { projectSkillPackAdvice } from '../../shared/project-skill-packs.js';
 import { invokedSkills } from '../../shared/skill-invocation.js';
 import { geminiWorkerCoreInstructions } from './gemini-worker-instructions.js';
 import {
+  chatgptDualBrainVerifyDirective,
   geminiPrimeExecutionDirective,
   geminiPrimeCoreInstructions
 } from './gemini-prime-instructions.js';
@@ -240,6 +241,16 @@ async function isTopLevelGeminiPrime(scope: PromptScope): Promise<boolean> {
   return kind !== 'worker' && kind !== 'helper';
 }
 
+async function isTopLevelChatGptPrime(scope: PromptScope): Promise<boolean> {
+  if (scope.geminiWorker || scope.subAgent || scope.decisionSourceSessionId) return false;
+  if (scope.provider !== undefined && normalizeChatProvider(scope.provider) !== 'chatgpt') return false;
+  if (!scope.sessionId) return true;
+  const session = await getSession(scope.sessionId);
+  if (!session) return true;
+  return session.origin?.kind !== 'worker' && session.origin?.kind !== 'helper' &&
+    normalizeChatProvider(session.provider) === 'chatgpt';
+}
+
 function isHumanFollowup(scope: PromptScope): boolean {
   return !scope.recovery &&
     !scope.afterStop &&
@@ -306,7 +317,15 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
       (config.ui.autoSelectSkills === true || config.ui.geminiWorkerFirst === true) &&
       scope.authoredSource !== 'none' && !scope.autoSkills?.length && !invokedSkills(authored).length
     ? projectSkillPackAdvice(authored, library.skills) : '';
-  const core = [baseCore, primeSkills, packAdvice,
+  const chatgptPrime = !geminiPrime && await isTopLevelChatGptPrime(scope);
+  const chatgptDualBrain = chatgptPrime
+    ? chatgptDualBrainVerifyDirective({
+      capabilities: caps,
+      multiAgentEnabled: config.multiAgent.enabled === true,
+      dualBrainVerify: config.ui.dualBrainVerify === true
+    })
+    : '';
+  const core = [baseCore, primeSkills, packAdvice, chatgptDualBrain,
     config.ui.projectLock === true && !isHelper ? PROJECT_LOCK_PROMPT_NOTE : ''].filter(Boolean).join('\n\n');
   const skills = await selectedSkillInstructions(authored, skillScope, library, scope.autoSkills);
   fitSessionPrompt(text, core, null, budget, [], scope.workingDirectory); // Only Core/task overflow is mandatory.
@@ -346,6 +365,9 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
         if (executionFollowup) followupParts.push(executionFollowup);
         const executionOpening = geminiPrimeExecutionDirective(execOpts, false);
         if (executionOpening) openingRequiredParts.push(executionOpening);
+      } else if (chatgptDualBrain) {
+        followupParts.push(chatgptDualBrain);
+        openingRequiredParts.push(chatgptDualBrain);
       }
       if (config.ui.projectLock === true) {
         followupParts.push(PROJECT_LOCK_PROMPT_NOTE);
@@ -446,6 +468,7 @@ export async function prepareSkillFollowup(text: string, authored: string, budge
   const human = isHumanFollowup(scope);
   const isHelper = Boolean(scope.decisionSourceSessionId) ||
     (scope.sessionId ? (await getSession(scope.sessionId))?.origin?.kind === 'helper' : false);
+  const chatgptPrime = !geminiPrime && await isTopLevelChatGptPrime(scope);
   const coreParts: string[] = [];
   if (geminiPrime && human) {
     const execution = geminiPrimeExecutionDirective({
@@ -457,13 +480,20 @@ export async function prepareSkillFollowup(text: string, authored: string, budge
       defaultReviewerEffort: config.multiAgent.defaultReasoning
     }, true);
     if (execution) coreParts.push(execution);
+  } else if (chatgptPrime && human) {
+    const dual = chatgptDualBrainVerifyDirective({
+      capabilities: effectiveCapabilities(config),
+      multiAgentEnabled: config.multiAgent.enabled === true,
+      dualBrainVerify: config.ui.dualBrainVerify === true
+    });
+    if (dual) coreParts.push(dual);
   }
   if (config.ui.projectLock === true && human && !isHelper) {
     coreParts.push(PROJECT_LOCK_PROMPT_NOTE);
   }
   let core = coreParts.join('\n\n');
   let pendingStage: { inputId: string; sessionId: string; conversationId: string; hash: string; requiredStrings: string[] } | null = null;
-  if ((geminiPrime || config.ui.projectLock === true) && human && !isHelper && scope.sessionId && scope.conversationId && coreParts.length > 0) {
+  if ((geminiPrime || chatgptPrime || config.ui.projectLock === true) && human && !isHelper && scope.sessionId && scope.conversationId && coreParts.length > 0) {
     const directiveKey = `${scope.sessionId}\0${scope.conversationId}`;
     const directiveHash = createHash('sha256').update(core, 'utf8').digest('hex');
     if (lastDeliveredFollowupDirectiveBySessionConv.get(directiveKey) === directiveHash) {

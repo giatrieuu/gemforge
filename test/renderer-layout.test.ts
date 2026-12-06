@@ -144,7 +144,9 @@ it('keeps G2 experiment controls discoverable as real Settings switches with exp
   expect(dual?.type).toBe('checkbox');
   expect(control?.getAttribute('aria-pressed')).toBe('false');
   expect(control?.getAttribute('title')).toContain('Dual-Brain Verify');
-  expect(control?.hidden).toBe(true); // Only a top-level Gemini Chat can expose this action.
+  expect(control?.hidden).toBe(true); // Hidden in static HTML before hydration; unhidden for top-level Prime chats (Gemini chat, AGY, ChatGPT).
+  expect(control?.getAttribute('aria-label')).toBe('Dual-Brain Verify');
+  expect(document.getElementById('projectLockToggle')?.getAttribute('aria-label')).toBe('Project Lock');
   expect(document.getElementById('geminiContextMode')?.closest('label')?.textContent).toContain('Off restores ordinary delivery');
 });
 
@@ -226,12 +228,15 @@ it('places context before the model picker and keeps native compaction actions i
   expect(document.getElementById('contextMeterInfo')!.parentElement?.id).toBe('contextMeter');
 });
 
-it('keeps composer actions on one row by compacting labels instead of stacking at narrow widths', () => {
+it('prevents composer toolbar overlap at narrow/zoomed widths via clean 2-row wrapping & compact labels', () => {
   expect(css).not.toContain('@media (max-width: 1000px)');
   expect(css).toContain('container: chat-session / inline-size');
-  expect(css).toMatch(/@container chat-session \(max-width: 520px\)[\s\S]*?\.composer \{[^}]*grid-template-columns: minmax\(0, 1fr\) auto minmax\(0, 84px\) 36px;/);
-  expect(css).toMatch(/@container chat-session \(max-width: 520px\)[\s\S]*?#composerModeLabel,[\s\S]*?#contextMeterCompact \{ display: none; \}/);
-  expect(css).toMatch(/@container chat-session \(max-width: 520px\)[\s\S]*?\.composer #modelMenu \{ width: 84px; max-width: 84px; \}/);
+  expect(rule('.composer-primary-controls')).toContain('flex-wrap: wrap');
+  expect(css).toMatch(/@container chat-session \(max-width: 680px\)[\s\S]*?\.composer-primary-controls \{[^}]*grid-column: 1 \/ -1;[^}]*grid-row: 2;/);
+  expect(css).toMatch(/@container chat-session \(max-width: 680px\)[\s\S]*?\.composer #modelMenu, \.composer #geminiModelMenu, \.composer #agyModelMenu \{[^}]*grid-column: 3;[^}]*grid-row: 3;/);
+  expect(css).toMatch(/@container chat-session \(max-width: 520px\)[\s\S]*?#composerModeLabel,[\s\S]*?#contextMeterCompact,/);
+  expect(css).toContain(':is(#geminiModelMenu, #agyModelMenu, #rotatePrimeMenu) .power-header { grid-template-columns: minmax(0, 1fr) 32px;');
+  expect(css).toContain('.composer:has(#rotatePrimeMenu:not([hidden])) { grid-template-columns: minmax(0, 1fr) auto auto auto 36px; }');
 });
 
 it('centers the accessible Chats refresh icon without an extra grid text row', () => {
@@ -788,7 +793,13 @@ describe('the settings sheet', () => {
     for (const input of pane.querySelectorAll<HTMLInputElement>('.pane input')) {
       // G2 experiment switches are Settings-owned rather than chat-owned. The
       // renderer-state test drives each through its actual change and save flow.
-      if (input.id === 'geminiWorkerFirst' || input.id === 'geminiContextMode' || input.id === 'geminiCodeMode') {
+      if (
+        input.id === 'geminiWorkerFirst' ||
+        input.id === 'geminiContextMode' ||
+        input.id === 'geminiCodeMode' ||
+        input.id === 'agyEnabled' ||
+        input.id === 'primeRotationAutopilot'
+      ) {
         expect(mainSource).toContain(`'${input.id}'`);
         expect(mainSource).toContain(`$<HTMLInputElement>('${input.id}').checked`);
         expect(mainSource).toContain("$(id).addEventListener('change', () => void save())");
@@ -820,6 +831,15 @@ describe('the settings sheet', () => {
       // Interface language persists in the renderer; the event/storage behavior is
       // covered by renderer-i18n, independently of the app configuration channel.
       if (field.id === 'uiLanguage') continue;
+      if (field.id === 'agyMode' || field.id === 'agyEffort' || field.id === 'primeRotationOrder') {
+        expect(mainSource).toContain(`'${field.id}'`);
+        expect(mainSource).toContain("$(id).addEventListener('change', () => void save())");
+        continue;
+      }
+      if (field.id === 'agyModel') {
+        expect(mainSource).toContain("$('agyModel').addEventListener('change'");
+        continue;
+      }
       expect(listened![1], `#${field.id} never saves`).toContain(`'${field.id}'`);
     }
   });

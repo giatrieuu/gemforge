@@ -105,6 +105,8 @@ export interface AgyToolStep {
   state: 'ACTIVE' | 'DONE';
   durationSeconds: number | null;
   hasError: boolean;
+  /** Redacted single-line target path, command, or query extracted from `tool_info` (for timeline & cross-provider handoffs). */
+  detail?: string;
 }
 
 export interface AgyUsage {

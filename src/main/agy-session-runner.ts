@@ -13,7 +13,7 @@
  *   any spawned swarm fleet via `beginPrimeTransfer` → `commitPrimeTransfer`).
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   AGY_PENDING_CONVERSATION_PREFIX,
   fromAgyConversationId,
@@ -29,10 +29,12 @@ import type { StoredText, ToolCallRecord, TurnOutcome } from '../shared/session.
 import { admitAgyTurn, stopAgyTurn } from './agy.js';
 import { openAgyWorkerLease, type AgyWorkerLeaseHandle } from './agy-worker-broker.js';
 import { beginPrimeTransfer, cancelPrimeTransfer, commitPrimeTransfer, freezePrimeTransfer, thawPrimeTransfer } from './agents.js';
-import { getConfig } from './config.js';
+import { effectiveCapabilities, getConfig } from './config.js';
 import { moveGoalObjective, moveGoalSwitch, retireGoalDraftsFor } from './goal.js';
 import { logInfo, logWarn } from './logger.js';
 import { redactSecretText } from './redaction.js';
+import { agyDualBrainVerifyDirective } from './session/gemini-prime-instructions.js';
+import { PROJECT_LOCK_PROMPT_NOTE } from './session/prompt.js';
 import { rebindConversation } from './session/recorder.js';
 import { moveChatWorkspace } from './workspace.js';
 import {
@@ -50,9 +52,40 @@ import {
   rebindSession
 } from './session/store.js';
 
-const STREAM_FLUSH_MS = 250;
+const STREAM_FLUSH_MS = 1_200;
 const MAX_INLINE_TEXT = 32_000;
 const AGY_PRIME_TIMEOUT_MS = 600_000;
+const WIN32_MAX_WIRE_PROMPT = 28_000;
+const POSIX_MAX_WIRE_PROMPT = 63_500;
+const TRUNCATE_MARKER = '[…earlier handoff truncated to fit CLI limit]\n\n';
+
+/**
+ * Keeps the `-p` argv prompt inside OS spawn limits (`CreateProcessW` 32,767 UTF-16 chars on Windows)
+ * while preserving the user's current request and the freshest tail of any handoff / directives.
+ */
+export function clampAgyWirePrompt(
+  prefixParts: readonly string[],
+  userText: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const limit = platform === 'win32' ? WIN32_MAX_WIRE_PROMPT : POSIX_MAX_WIRE_PROMPT;
+  const nonEmptyPrefix = prefixParts.filter(Boolean);
+  const full = nonEmptyPrefix.length ? `${nonEmptyPrefix.join('\n\n')}\n\n${userText}` : userText;
+  if (full.length <= limit) return full;
+  if (userText.length >= limit) {
+    let cut = limit;
+    const code = userText.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+    return userText.slice(0, cut);
+  }
+  const prefixAll = nonEmptyPrefix.join('\n\n');
+  const budget = limit - userText.length - 2 - TRUNCATE_MARKER.length;
+  if (budget <= 0 || !prefixAll) return userText;
+  let start = Math.max(0, prefixAll.length - budget);
+  const lead = prefixAll.charCodeAt(start);
+  if (lead >= 0xdc00 && lead <= 0xdfff && start < prefixAll.length) start += 1;
+  return `${TRUNCATE_MARKER}${prefixAll.slice(start)}\n\n${userText}`;
+}
 
 interface ActiveAgySession {
   runId: string;
@@ -71,11 +104,36 @@ interface PendingAgyHandoff {
 type QuotaExhaustedHook = (sessionId: string, conversationId: string, modelId: string | null) => void;
 type StateChangedHook = () => void;
 
+const MAX_DIRECTIVE_CACHE = 256;
 const activeBySession = new Map<string, ActiveAgySession>();
 const pendingHandoffs = new Map<string, PendingAgyHandoff>();
 const modeOverrides = new Map<string, AgyMode>();
+const lastDeliveredDirectiveByConv = new Map<string, string>();
+const deliveredBrokerNoteByConv = new Set<string>();
 let quotaHook: QuotaExhaustedHook | null = null;
 let changedHook: StateChangedHook | null = null;
+
+function rememberDirectiveHash(key: string, hash: string): void {
+  if (lastDeliveredDirectiveByConv.has(key)) lastDeliveredDirectiveByConv.delete(key);
+  else if (lastDeliveredDirectiveByConv.size >= MAX_DIRECTIVE_CACHE) {
+    const oldest = lastDeliveredDirectiveByConv.keys().next().value;
+    if (oldest !== undefined) lastDeliveredDirectiveByConv.delete(oldest);
+  }
+  lastDeliveredDirectiveByConv.set(key, hash);
+}
+
+function moveDirectiveCacheKey(sessionId: string, fromConvId: string, toConvId: string): void {
+  const fromKey = `${sessionId}\0${fromConvId}`;
+  const toKey = `${sessionId}\0${toConvId}`;
+  const prevHash = lastDeliveredDirectiveByConv.get(fromKey);
+  if (prevHash !== undefined) {
+    lastDeliveredDirectiveByConv.delete(fromKey);
+    rememberDirectiveHash(toKey, prevHash);
+  }
+  if (deliveredBrokerNoteByConv.delete(fromKey)) {
+    deliveredBrokerNoteByConv.add(toKey);
+  }
+}
 
 export function setAgySessionHooks(hooks: {
   onQuotaExhausted?: QuotaExhaustedHook | null;
@@ -174,6 +232,7 @@ async function rebindAgyConversationAtomically(
       }
     }
     lease?.updateConversationId(toConvId);
+    moveDirectiveCacheKey(sessionId, fromConvId, toConvId);
     const active = activeBySession.get(sessionId);
     if (active && active.conversationId === fromConvId) {
       active.conversationId = toConvId;
@@ -184,9 +243,29 @@ async function rebindAgyConversationAtomically(
   return lease ? lease.withConversationLock(run) : run();
 }
 
-function buildToolCallRecord(runId: string, conversationId: string, step: AgyToolStep): ToolCallRecord {
+function agyToolKind(name: string): ToolCallRecord['summary']['kind'] {
+  const n = name.toLowerCase();
+  if (/(read|view|open|cat|list|stat)/.test(n)) return 'read';
+  if (/(edit|replace|patch|update)/.test(n)) return 'edit';
+  if (/(write|create|mkdir)/.test(n)) return 'create';
+  if (/(delete|remove|rm)/.test(n)) return 'delete';
+  if (/(move|rename)/.test(n)) return 'move';
+  if (/(search|grep|find|glob)/.test(n)) return 'search';
+  if (/(run|exec|command|shell|bash|terminal)/.test(n)) return 'run';
+  if (/(agent|subagent|worker|swarm)/.test(n)) return 'agent';
+  if (/(web|browser|fetch|url)/.test(n)) return 'browse';
+  return 'other';
+}
+
+function buildToolCallRecord(
+  runId: string,
+  conversationId: string,
+  step: AgyToolStep,
+  scrub?: (text: string) => string
+): ToolCallRecord {
   const durationMs = step.durationSeconds !== null ? Math.max(0, Math.round(step.durationSeconds * 1000)) : 0;
   const outcome = step.hasError ? 'tool_execution_error' : 'ok';
+  const safeDetail = step.detail ? toStoredText(step.detail, 160, scrub).text : '';
   return {
     callId: `agy-${runId.slice(0, 12)}-${step.stepIndex}`,
     tool: `agy:${step.name}`,
@@ -194,14 +273,15 @@ function buildToolCallRecord(runId: string, conversationId: string, step: AgyToo
     conversationId,
     attribution: 'request_id',
     attributionMethod: 'request_id',
-    args: toStoredText('{}', 512),
+    args: toStoredText(safeDetail ? JSON.stringify({ target: safeDetail }) : '{}', 512, scrub),
     result: toStoredText(step.hasError ? 'AGY tool reported an error.' : 'Completed in AGY CLI.', 512),
     outcome,
     durationMs,
     summary: {
-      kind: 'other',
+      kind: agyToolKind(step.name),
       tone: step.hasError ? 'warn' : 'good',
-      title: step.hasError ? `AGY ${step.name} failed` : `AGY ${step.name}`
+      title: step.hasError ? `AGY ${step.name} failed` : `AGY ${step.name}`,
+      ...(safeDetail ? { detail: safeDetail } : {})
     }
   };
 }
@@ -364,25 +444,39 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
       return;
     }
 
-    // Build prompt delivered to `agy`: prepend any pending local-history handoff brief once, and
-    // attach the short worker-broker instruction on the first turn of a new AGY conversation.
+    // Build prompt delivered to `agy`: prepend any pending local-history handoff brief once,
+    // attach the worker-broker note the first time this conversation gets a lease (including
+    // mid-session `plan` -> `auto` switches), and inject Dual-Brain / Project Lock directives
+    // whenever enabled or changed mid-session.
     const parts: string[] = [];
     const pendingHandoff = pendingHandoffs.get(sessionId);
     if (pendingHandoff) {
       pendingHandoffs.delete(sessionId);
       parts.push(pendingHandoff.text);
     }
-    if (lease && !resumeRawConvId) {
+    const convKeyAtStart = `${sessionId}\0${currentConvId}`;
+    const shouldIncludeBrokerNote = Boolean(lease && (!resumeRawConvId || !deliveredBrokerNoteByConv.has(convKeyAtStart)));
+    if (lease && shouldIncludeBrokerNote) {
       parts.push(lease.promptNote);
     }
-    parts.push(entry.text);
-    let wirePrompt = parts.join('\n\n');
-    // Respect `agy.ts`'s 64,000 char boundary while always preserving the user's current request.
-    if (wirePrompt.length > 63_500) {
-      const reserve = Math.min(entry.text.length, 32_000) + 120;
-      const prefix = parts.slice(0, -1).join('\n\n').slice(0, Math.max(0, 63_500 - reserve));
-      wirePrompt = prefix ? `${prefix}\n\n[…earlier handoff truncated to fit CLI limit]\n\n${entry.text}` : entry.text.slice(0, 63_500);
+    const directiveParts: string[] = [];
+    const dualBrain = agyDualBrainVerifyDirective({
+      capabilities: effectiveCapabilities(cfg),
+      multiAgentEnabled: cfg.multiAgent.enabled === true,
+      dualBrainVerify: cfg.ui.dualBrainVerify === true,
+      mode,
+      helperPath: lease?.helperPath ?? null
+    });
+    if (dualBrain) directiveParts.push(dualBrain);
+    if (cfg.ui.projectLock === true) directiveParts.push(PROJECT_LOCK_PROMPT_NOTE);
+    const directiveText = directiveParts.join('\n\n');
+    const directiveHash = directiveText
+      ? createHash('sha256').update(directiveText, 'utf8').digest('hex')
+      : null;
+    if (directiveHash && lastDeliveredDirectiveByConv.get(convKeyAtStart) !== directiveHash) {
+      parts.push(directiveText);
     }
+    const wirePrompt = clampAgyWirePrompt(parts, entry.text);
 
     const extraEnv = lease
       ? { GF_WORKER_TICKET: lease.ticketPath, GF_WORKER_HELPER: lease.helperPath }
@@ -431,7 +525,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
                 source: 'app',
                 turnId,
                 kind: 'tool_call',
-                call: buildToolCallRecord(runId, currentConvId, step)
+                call: buildToolCallRecord(runId, currentConvId, step, scrubText)
               }).catch(() => undefined);
               changedHook?.();
             });
@@ -454,6 +548,20 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
 
     const now = Date.now();
     await acknowledgeLocalAgyInput(entry.id, currentConvId, sessionId, userMessageId);
+    const activeConvKey = `${sessionId}\0${currentConvId}`;
+    if (shouldIncludeBrokerNote) {
+      if (deliveredBrokerNoteByConv.size >= MAX_DIRECTIVE_CACHE) {
+        const oldest = deliveredBrokerNoteByConv.values().next().value;
+        if (oldest !== undefined) deliveredBrokerNoteByConv.delete(oldest);
+      }
+      deliveredBrokerNoteByConv.add(activeConvKey);
+    }
+    if (directiveHash) {
+      rememberDirectiveHash(activeConvKey, directiveHash);
+    } else {
+      lastDeliveredDirectiveByConv.delete(activeConvKey);
+      lastDeliveredDirectiveByConv.delete(convKeyAtStart);
+    }
     await appendEvent(sessionId, {
       time: now,
       source: 'app',
@@ -500,7 +608,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
           source: 'app',
           turnId,
           kind: 'tool_call',
-          call: buildToolCallRecord(runId, currentConvId, step)
+          call: buildToolCallRecord(runId, currentConvId, step, scrubText)
         }).catch(() => undefined);
       }
     }
@@ -604,4 +712,6 @@ export function resetAgySessionRunnerForTests(): void {
   activeBySession.clear();
   pendingHandoffs.clear();
   modeOverrides.clear();
+  lastDeliveredDirectiveByConv.clear();
+  deliveredBrokerNoteByConv.clear();
 }

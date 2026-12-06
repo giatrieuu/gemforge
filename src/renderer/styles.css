@@ -842,15 +842,21 @@ code {
 .sidebar-sessions h2 { font-size: calc(10px * var(--text-scale, 1)); padding: 10px 8px; }
 .sidebar-sessions .foot { border: 0; padding: 12px 8px; font-size: calc(10px * var(--text-scale, 1)); }
 .sidebar-bottom { border-top: 1px solid var(--line); padding-top: 10px; display: flex; align-items: center; gap: 4px; }
-@media (max-height: 540px) {
-  .sidebar { padding: 10px 10px 8px; }
-  .sidebar-brand { padding: 0 6px 10px; }
-  .sidebar-primary { flex: 0 1 auto; max-height: 45%; overflow-y: auto; scrollbar-width: thin; margin-bottom: 8px; }
-  .sidebar-primary .new-chat, .sidebar .sidebar-primary-link { min-height: 28px; padding: 5px 10px; }
-  .sidebar-bottom { padding-top: 6px; }
-  .sidebar-bottom > .btn { min-height: 30px; padding: 5px 8px; }
-}
 .sidebar-bottom > .btn { min-width: 0; min-height: 36px; flex: 1 1 auto; padding: 8px 10px; justify-content: flex-start; gap: 9px; border: 0; background: transparent; color: var(--soft); }
+@media (max-height: 620px) {
+  .sidebar { padding: 12px 10px 8px; }
+  .sidebar-brand { padding: 0 6px 12px; }
+  .sidebar-primary { flex: 0 1 auto; margin-bottom: 10px; }
+  .sidebar-primary .new-chat, .sidebar .sidebar-primary-link { min-height: 31px; padding: 6px 10px; }
+  .sidebar-session-section { margin: 0 0 10px; }
+  .sidebar-session-heading { min-height: 28px; padding: 3px 6px 3px 8px; }
+  .sidebar-bottom { padding-top: 6px; }
+  .sidebar-bottom > .btn { min-height: 32px; padding: 6px 8px; }
+}
+@media (max-height: 480px) {
+  .sidebar-primary { max-height: 42%; overflow-y: auto; scrollbar-width: thin; }
+  .sidebar-primary .new-chat, .sidebar .sidebar-primary-link { min-height: 26px; padding: 4px 10px; }
+}
 /* Shrinks with an ellipsis when a long connection label needs the room (2026-10-15: German overlap). */
 .sidebar-bottom-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar-bottom > .btn:hover,
@@ -2922,7 +2928,7 @@ input[readonly] {
 /* ---------------------------------------------------------- timeline */
 
 #timeline {
-  padding: 8px 0 10px;
+  padding: 8px 0 28px;
 }
 #timeline:has(+ #inputQueue > .pending-message) { padding-bottom: 0; }
 /* Reserve follows recorded AND pending messages, never separates their bubbles. */

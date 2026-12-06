@@ -63,6 +63,8 @@ if (args[0] === 'models') {
     'gemini-4-neon-xhigh\\tGemini 4 Neon (XHigh)',
     'gemini-4-neon-low\\tGemini 4 Neon (Low)',
     'gemini-4-carbon-high\\tGemini 4 Carbon (High)',
+    'gemini-pro-orchestrator\\tOrchestrator (Carbon)',
+    'custom-fixed-model\\tCustom Fixed Model',
     'claude-opus-5-5-high\\tClaude Opus 5.5 (High)',
     'claude-sonnet-5-5-high\\tClaude Sonnet 5.5 (High)',
     'gemini-pro-orchestrator-neon\\tOrchestrator (Neon)'
@@ -93,6 +95,10 @@ if (mode === 'quota') {
 }
 const modelIdx = args.indexOf('--model');
 const model = modelIdx >= 0 ? args[modelIdx + 1] : 'gemini-4-neon-high';
+if ((model === 'gemini-pro-orchestrator' || model === 'custom-fixed-model') && args.includes('--effort')) {
+  process.stderr.write('invalid model selection (--model "' + model + '" --effort "high"): --effort is not supported for model "' + model + '"\\n');
+  process.exit(1);
+}
 const convIdx = args.indexOf('--conversation');
 const convId = convIdx >= 0 ? args[convIdx + 1] : 'deadbeef-1111-4222-8333-abcdef123456';
 const hasTicket = Boolean(process.env.GF_WORKER_TICKET);
@@ -781,5 +787,63 @@ describe('Tri-Provider Rotating Prime (AGY ↔ Gemini Web ↔ ChatGPT Web)', () 
     const posixWire = clampAgyWirePrompt([hugeHandoff], userReq, 'linux');
     expect(posixWire.length).toBeLessThanOrEqual(63_500);
     expect(posixWire).toContain('OLD_SECTION_');
+  });
+
+  it('omits --effort for orchestrator models, auto-retries future fixed-effort models without --effort, and keeps canonical user_message strictly before turn_start/assistant_message', async () => {
+    const orchArgs = buildAgyArgs({
+      prompt: 'hi',
+      mode: 'auto',
+      effort: 'xhigh',
+      model: 'gemini-pro-orchestrator',
+      conversationId: null,
+      timeoutMs: 30_000
+    });
+    expect(orchArgs).not.toContain('--effort');
+    expect(orchArgs).toContain('gemini-pro-orchestrator');
+
+    // Orchestrator succeeds on attempt #1 without --effort.
+    const tOrch = '95555555-1111-4111-8111-111111111111';
+    const rOrch = await enqueueInput({ id: tOrch, sessionId: null, provider: 'agy', text: 'hello orch', mode: 'auto', dueAt: Date.now(), model: 'gemini-pro-orchestrator', reasoningEffort: 'xhigh' });
+    await executeAgySessionInput(rOrch);
+    const evOrch = await readEvents(tOrch);
+    const uIdx = evOrch.findIndex(e => e.kind === 'user_message');
+    const sIdx = evOrch.findIndex(e => e.kind === 'turn_start');
+    const aIdx = evOrch.findIndex(e => e.kind === 'assistant_message' && e.final);
+    expect(uIdx).toBeGreaterThanOrEqual(0);
+    expect(sIdx).toBeGreaterThan(uIdx);
+    expect(aIdx).toBeGreaterThan(sIdx);
+    const uRow = evOrch[uIdx];
+    expect(uRow?.kind === 'user_message' ? uRow.turnId : 'bad').toBeUndefined();
+    expect(uRow?.kind === 'user_message' ? (uRow.origin ?? uRow.seq) : 999).toBeLessThan(evOrch[sIdx]!.seq);
+
+    // Simulating async recordDeliveredInput upsert with same messageId keeps origin < turn_start.seq (no inversion!).
+    const { upsertMessageEvent } = await import('../src/main/session/store.js');
+    if (uRow?.kind === 'user_message') {
+      await upsertMessageEvent(tOrch, {
+        time: uRow.time,
+        source: 'app',
+        kind: 'user_message',
+        messageId: uRow.messageId,
+        inputId: tOrch,
+        inputDelivery: 'confirmed',
+        authoredText: 'hello orch',
+        message: { text: 'hello orch', chars: 10, truncated: false }
+      });
+    }
+    const afterUpsert = await readEvents(tOrch);
+    const userRows = afterUpsert.filter(e => e.kind === 'user_message');
+    expect(userRows).toHaveLength(1);
+    const afterU = userRows[0]!;
+    const afterS = afterUpsert.find(e => e.kind === 'turn_start')!;
+    expect(afterU.origin ?? afterU.seq).toBeLessThan(afterS.seq);
+
+    // Future unknown fixed-effort model auto-retries once without --effort and caches skip for next turn.
+    const tFix = '96666666-1111-4111-8111-111111111111';
+    const rFix = await enqueueInput({ id: tFix, sessionId: null, provider: 'agy', text: 'hello fixed', mode: 'auto', dueAt: Date.now(), model: 'custom-fixed-model', reasoningEffort: 'high' });
+    await executeAgySessionInput(rFix);
+    const evFix = await readEvents(tFix);
+    expect(evFix.some(e => e.kind === 'chat_error')).toBe(false);
+    const finFix = evFix.find(e => e.kind === 'assistant_message' && e.final);
+    expect(finFix?.kind === 'assistant_message' ? finFix.message.text : '').toContain('AGY_REPLY model=custom-fixed-model');
   });
 });

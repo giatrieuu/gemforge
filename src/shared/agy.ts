@@ -226,12 +226,19 @@ export function normalizeAgyMode(value: unknown): AgyMode {
 }
 
 const EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
+const ORCHESTRATOR_MODEL_RE = /(?:^|-)orchestrator(?:$|-)/i;
 
 /** Returns the pinned effort if the AGY model slug carries a suffix, otherwise `null`. */
 export function agyModelRequiredEffort(modelId: string | null | undefined): string | null {
   if (!modelId) return null;
   const match = EFFORT_SUFFIX_RE.exec(modelId.trim());
   return match ? match[1]!.toLowerCase() : null;
+}
+
+/** False for fixed-policy models (e.g. `gemini-pro-orchestrator*`) where `agy` CLI rejects `--effort`. */
+export function agyModelSupportsEffort(modelId: string | null | undefined): boolean {
+  if (!modelId) return true;
+  return !ORCHESTRATOR_MODEL_RE.test(modelId.trim());
 }
 
 /** True when a discovered AGY model meets GemForge's `high` / `xhigh` reasoning floor. */

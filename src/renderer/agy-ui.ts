@@ -8,6 +8,7 @@
 import {
   agyModelQuotaPool,
   agyModelRequiredEffort,
+  agyModelSupportsEffort,
   isAgyModelEligible,
   normalizeAgyEffort,
   normalizeAgyMode,
@@ -85,8 +86,9 @@ export function agyShortModelLabel(modelId: string | null | undefined, status: A
   if (!raw) return `AGY · Default · ${effortLabel}`;
   const found = status?.models.find(m => m.id === raw || m.label === raw);
   const label = found?.label ?? raw;
-  const pinned = agyModelRequiredEffort(found?.id ?? raw);
-  if (pinned || /\((?:high|xhigh|extra high)\)$/i.test(label)) {
+  const resolvedId = found?.id ?? raw;
+  const pinned = agyModelRequiredEffort(resolvedId);
+  if (!agyModelSupportsEffort(resolvedId) || pinned || /\((?:high|xhigh|extra high)\)$/i.test(label)) {
     return `AGY · ${label}`;
   }
   return `AGY · ${label} · ${effortLabel}`;
@@ -96,16 +98,21 @@ function paintAgySummaryLabel(el: HTMLElement, modelId: string, status: AgyStatu
   const full = agyShortModelLabel(modelId, status, effort);
   el.title = full;
   const found = modelId ? status?.models.find(m => m.id === modelId || m.label === modelId) : undefined;
+  const resolvedId = found?.id ?? modelId;
   const rawLabel = found?.label ?? (modelId || 'Default');
   const compact = rawLabel
     .replace(/^Gemini\s+/i, '')
     .replace(/^Claude\s+/i, '')
     .replace(/\s*\((High|XHigh|Extra high)\)\s*$/i, '')
     .trim() || rawLabel;
-  const pinned = agyModelRequiredEffort(found?.id ?? modelId);
-  const effortText = (pinned === 'xhigh' || (!pinned && effort === 'xhigh')) ? 'XHigh' : 'High';
   const strong = document.createElement('strong');
   strong.textContent = compact;
+  if (!agyModelSupportsEffort(resolvedId)) {
+    el.replaceChildren(document.createTextNode('AGY · '), strong);
+    return;
+  }
+  const pinned = agyModelRequiredEffort(resolvedId);
+  const effortText = (pinned === 'xhigh' || (!pinned && effort === 'xhigh')) ? 'XHigh' : 'High';
   el.replaceChildren(document.createTextNode('AGY · '), strong, document.createTextNode(` · ${effortText}`));
 }
 
@@ -293,9 +300,10 @@ export function paintAgyComposerMenu(
     }
   }
 
+  const supportsEffort = agyModelSupportsEffort(selectedModel);
   const pinned = agyModelRequiredEffort(selectedModel);
   if (effortWrap) {
-    const effortSig = JSON.stringify([selectedModel, selectedEffort, pinned]);
+    const effortSig = JSON.stringify([selectedModel, selectedEffort, pinned, supportsEffort]);
     if (effortWrap.dataset.signature !== effortSig) {
       effortWrap.dataset.signature = effortSig;
       const frag = document.createDocumentFragment();
@@ -305,8 +313,11 @@ export function paintAgyComposerMenu(
         btn.className = 'btn';
         btn.dataset.keepMenu = 'true';
         btn.textContent = effort === 'xhigh' ? 'Extra high' : 'High';
-        btn.setAttribute('aria-pressed', String(selectedEffort === effort));
-        if (pinned && pinned !== effort) {
+        btn.setAttribute('aria-pressed', String(supportsEffort && selectedEffort === effort));
+        if (!supportsEffort) {
+          btn.disabled = true;
+          btn.title = `${selectedModel} manages its own reasoning effort`;
+        } else if (pinned && pinned !== effort) {
           btn.disabled = true;
           btn.title = `${selectedModel} pins ${pinned} effort`;
         }

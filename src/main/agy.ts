@@ -19,6 +19,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   AGY_CONTAINMENT_POLICY,
+  agyModelRequiredEffort,
+  agyModelSupportsEffort,
   isAgyEffort,
   isAgyMode,
   normalizeAgyEffort,
@@ -58,7 +60,8 @@ const STOP_WAIT_MS = 4_000;
 const AUTH_REQUIRED_RE = /\b(authentication required|not authenticated|not logged in|please sign in|sign in required|login required|run [`']?agy login[`']?|unauthorized|invalid credentials|no valid token)\b/i;
 const PERMISSION_DENIED_RE = /\b(permission denied|access denied|not authorized|forbidden|blocked by policy|disallowed by policy|sandbox denied)\b/i;
 const QUOTA_EXHAUSTED_RE = /\b(quota exceeded|usage limit|reached your (?:usage )?limit|out of credits|insufficient credits|rate limit exceeded|exhausted your quota)\b/i;
-const PRESET_ERROR_RE = /\b(invalid effort|has no ["']?[a-z]+["']? effort|effort isn['’]t adjustable|unknown model|model not found|model .* is not available|unsupported model)\b/i;
+const EFFORT_NOT_SUPPORTED_RE = /--effort is not supported for model|effort isn['’]t adjustable/i;
+const PRESET_ERROR_RE = /\b(invalid model selection|invalid effort|has no ["']?[a-z]+["']? effort|effort isn['’]t adjustable|unknown model|model not found|model .* is not available|unsupported model)\b|--effort is not supported for model/i;
 const MODEL_SLUG_RE = /^[A-Za-z0-9._:-]{2,120}$/;
 const MODEL_EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
 const PLAN_ALLOWED_PERMISSION_MODES = new Set(['plan', 'request-review']);
@@ -119,6 +122,7 @@ const activeRuns = new Map<string, ActiveRun>();
 const completedRuns = new Map<string, AgyRunResult>();
 const preflightRuns = new Set<string>();
 const preflightStopped = new Set<string>();
+const unsupportedEffortModels = new Set<string>();
 
 /** Test seam so unit tests can drive real child processes without shell wrappers. */
 export function setAgySpawnerForTests(spawner: Spawner | null): void {
@@ -134,6 +138,7 @@ export function resetAgyForTests(): void {
   completedRuns.clear();
   preflightRuns.clear();
   preflightStopped.clear();
+  unsupportedEffortModels.clear();
 }
 
 export function scrubAgyText(text: string, maxChars = 400): string {
@@ -587,15 +592,17 @@ export function buildAgyArgs(options: {
   model: string | null;
   conversationId: string | null;
   timeoutMs: number;
+  omitEffort?: boolean;
 }): string[] {
   const timeoutSec = Math.max(5, Math.ceil(options.timeoutMs / 1000));
+  const omitEffort = options.omitEffort ?? !agyModelSupportsEffort(options.model);
   const args = [
     '--mode', options.mode,
     '--sandbox',
-    '--output-format', 'stream-json',
-    '--effort', options.effort,
-    '--print-timeout', `${timeoutSec}s`
+    '--output-format', 'stream-json'
   ];
+  if (!omitEffort) args.push('--effort', options.effort);
+  args.push('--print-timeout', `${timeoutSec}s`);
   if (options.model) args.push('--model', options.model);
   if (options.conversationId) args.push('--conversation', options.conversationId);
   args.push('-p', options.prompt);
@@ -766,16 +773,22 @@ export async function admitAgyTurn(
     ? Math.min(MAX_RUN_TIMEOUT_MS, Math.max(MIN_RUN_TIMEOUT_MS, Math.floor(request.timeoutMs)))
     : DEFAULT_RUN_TIMEOUT_MS;
   const conversationIdArg = String(request.conversationId ?? '').trim() || null;
-  const args = buildAgyArgs({
+  const canonicalKey = presetCheck.canonicalModel?.toLowerCase() ?? null;
+  const initialOmitEffort =
+    !agyModelSupportsEffort(presetCheck.canonicalModel) ||
+    (canonicalKey !== null && unsupportedEffortModels.has(canonicalKey));
+  const argsFor = (omitEffort: boolean) => buildAgyArgs({
     prompt,
     mode,
     effort,
     model: presetCheck.canonicalModel,
     conversationId: conversationIdArg,
-    timeoutMs
+    timeoutMs,
+    omitEffort
   });
+  const args = argsFor(initialOmitEffort);
 
-  logInfo(`agy: starting ${mode} run ${runId} (model=${presetCheck.canonicalModel ?? 'default'}, effort=${effort})`);
+  logInfo(`agy: starting ${mode} run ${runId} (model=${presetCheck.canonicalModel ?? 'default'}, effort=${initialOmitEffort ? 'auto' : effort})`);
 
   let resolveClosed!: () => void;
   const closed = new Promise<void>(resolve => { resolveClosed = resolve; });
@@ -940,130 +953,178 @@ export async function admitAgyTurn(
     const timer = setTimeout(() => {
       timedOut = true;
       logWarn(`agy: run ${runId} timed out after ${timeoutMs}ms; terminating child`);
-      killProcessTree(child);
+      killProcessTree(entry.child);
     }, timeoutMs);
     timer.unref();
 
     const onSignalAbort = () => {
       if (entry.stopRequested) return;
       entry.stopRequested = true;
-      killProcessTree(child);
+      killProcessTree(entry.child);
     };
     signal?.addEventListener('abort', onSignalAbort, { once: true });
 
-    child.stdout?.setEncoding('utf8');
-    child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => {
-      stdoutBuf += chunk;
-      let idx = stdoutBuf.indexOf('\n');
-      while (idx >= 0) {
-        const line = stdoutBuf.slice(0, idx);
-        stdoutBuf = stdoutBuf.slice(idx + 1);
-        handleJsonLine(line);
-        idx = stdoutBuf.indexOf('\n');
-      }
-      if (stdoutBuf.length > MAX_RESPONSE_CHARS * 2) {
-        stdoutBuf = stdoutBuf.slice(-MAX_RESPONSE_CHARS);
-      }
-    });
-    child.stderr?.on('data', (chunk: string) => {
-      if (stderr.length < MAX_STDERR_CHARS) stderr += chunk.slice(0, MAX_STDERR_CHARS - stderr.length);
-    });
-    child.on('error', error => {
-      spawnError = error.message;
-    });
-    child.on('close', code => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onSignalAbort);
-      if (stdoutBuf.trim()) handleJsonLine(stdoutBuf);
-      activeRuns.delete(runId);
-      resolveClosed();
+    let retriedWithoutEffort = initialOmitEffort;
+    const wireChild = (proc: ChildProcess): void => {
+      proc.stdout?.setEncoding('utf8');
+      proc.stderr?.setEncoding('utf8');
+      proc.stdout?.on('data', (chunk: string) => {
+        stdoutBuf += chunk;
+        let idx = stdoutBuf.indexOf('\n');
+        while (idx >= 0) {
+          const line = stdoutBuf.slice(0, idx);
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          handleJsonLine(line);
+          idx = stdoutBuf.indexOf('\n');
+        }
+        if (stdoutBuf.length > MAX_RESPONSE_CHARS * 2) {
+          stdoutBuf = stdoutBuf.slice(-MAX_RESPONSE_CHARS);
+        }
+      });
+      proc.stderr?.on('data', (chunk: string) => {
+        if (stderr.length < MAX_STDERR_CHARS) stderr += chunk.slice(0, MAX_STDERR_CHARS - stderr.length);
+      });
+      proc.on('error', error => {
+        spawnError = error.message;
+      });
+      proc.on('close', code => {
+        if (stdoutBuf.trim()) handleJsonLine(stdoutBuf);
+        const steps = [...toolSteps.values()].sort((a, b) => a.stepIndex - b.stepIndex);
+        const textOut = redactSecretText((finalResponse ?? streamedResponse).trim());
+        const diag = `${spawnError ?? ''}\n${terminalError ?? ''}\n${stderr}`;
+        const succeeded = !spawnError && code === 0 && (terminalStatus === 'SUCCESS' || (terminalStatus === null && textOut.length > 0));
 
-      const steps = [...toolSteps.values()].sort((a, b) => a.stepIndex - b.stepIndex);
-      const textOut = redactSecretText((finalResponse ?? streamedResponse).trim());
-      const confirmedPreset = {
-        permissionMode: confirmedPermissionMode,
-        model: confirmedModel,
-        effort,
-        ...(request.mode !== undefined ? { mode } : {})
-      };
+        // Zero-side-effect fallback for future fixed-effort models without an explicit effort suffix:
+        // if `agy` rejects `--effort` during flag validation before producing any output/tools/init,
+        // cache the model id and retry once without `--effort`.
+        if (
+          !succeeded &&
+          !retriedWithoutEffort &&
+          !containmentViolation &&
+          !entry.stopRequested &&
+          !timedOut &&
+          canonicalKey !== null &&
+          !agyModelRequiredEffort(presetCheck.canonicalModel) &&
+          confirmedPermissionMode === null &&
+          steps.length === 0 &&
+          textOut.length === 0 &&
+          EFFORT_NOT_SUPPORTED_RE.test(diag)
+        ) {
+          retriedWithoutEffort = true;
+          if (unsupportedEffortModels.size >= MAX_RETAINED_RUNS) {
+            const oldest = unsupportedEffortModels.values().next().value;
+            if (oldest !== undefined) unsupportedEffortModels.delete(oldest);
+          }
+          unsupportedEffortModels.add(canonicalKey);
+          stdoutBuf = '';
+          stderr = '';
+          spawnError = null;
+          terminalStatus = null;
+          terminalError = null;
+          logInfo(`agy: model ${presetCheck.canonicalModel} rejected --effort; retrying run ${runId} without --effort`);
+          try {
+            const retryProc = spawnChild(binaryPath!, argsFor(true), {
+              cwd: cwdRes.cwd,
+              windowsHide: true,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              ...(childEnv ? { env: childEnv } : {})
+            });
+            entry.child = retryProc;
+            wireChild(retryProc);
+            return;
+          } catch (error) {
+            spawnError = error instanceof Error ? error.message : String(error);
+          }
+        }
 
-      if (containmentViolation) {
-        resolve(failedResult(
-          runId,
-          'permission_denied',
-          containmentViolation,
-          presetCheck.canonicalModel,
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onSignalAbort);
+        activeRuns.delete(runId);
+        resolveClosed();
+
+        const confirmedPreset = {
+          permissionMode: confirmedPermissionMode,
+          model: confirmedModel,
           effort,
-          startedAt,
-          { conversationId: observedConversationId, toolSteps: steps, usage, confirmedPreset }
-        ));
-        return;
-      }
+          ...(request.mode !== undefined ? { mode } : {})
+        };
 
-      if (entry.stopRequested) {
-        logInfo(`agy: run ${runId} stopped cleanly`);
-        resolve(failedResult(
+        if (containmentViolation) {
+          resolve(failedResult(
+            runId,
+            'permission_denied',
+            containmentViolation,
+            presetCheck.canonicalModel,
+            effort,
+            startedAt,
+            { conversationId: observedConversationId, toolSteps: steps, usage, confirmedPreset }
+          ));
+          return;
+        }
+
+        if (entry.stopRequested) {
+          logInfo(`agy: run ${runId} stopped cleanly`);
+          resolve(failedResult(
+            runId,
+            'stopped',
+            'Stopped by user.',
+            presetCheck.canonicalModel,
+            effort,
+            startedAt,
+            { conversationId: observedConversationId, response: textOut, toolSteps: steps, usage, confirmedPreset }
+          ));
+          return;
+        }
+
+        if (timedOut) {
+          resolve(failedResult(
+            runId,
+            'timeout',
+            `AGY run timed out after ${timeoutMs}ms.`,
+            presetCheck.canonicalModel,
+            effort,
+            startedAt,
+            { conversationId: observedConversationId, response: textOut, toolSteps: steps, usage, confirmedPreset }
+          ));
+          return;
+        }
+
+        if (!succeeded) {
+          const reason = classifyAgyFailure(diag);
+          const detail = spawnError || terminalError || stderr || (terminalStatus ? `AGY finished with status ${terminalStatus}` : `AGY exited with code ${code}`);
+          logWarn(`agy: run ${runId} failed (${reason}): ${scrubAgyText(detail, 200)}`);
+          resolve(failedResult(
+            runId,
+            reason,
+            detail,
+            presetCheck.canonicalModel,
+            effort,
+            startedAt,
+            { conversationId: observedConversationId, response: textOut, toolSteps: steps, usage, confirmedPreset }
+          ));
+          return;
+        }
+
+        const okResult: AgyRunResult = {
           runId,
-          'stopped',
-          'Stopped by user.',
-          presetCheck.canonicalModel,
-          effort,
-          startedAt,
-          { conversationId: observedConversationId, response: textOut, toolSteps: steps, usage, confirmedPreset }
-        ));
-        return;
-      }
-
-      if (timedOut) {
-        resolve(failedResult(
-          runId,
-          'timeout',
-          `AGY run timed out after ${timeoutMs}ms.`,
-          presetCheck.canonicalModel,
-          effort,
-          startedAt,
-          { conversationId: observedConversationId, response: textOut, toolSteps: steps, usage, confirmedPreset }
-        ));
-        return;
-      }
-
-      const diag = `${spawnError ?? ''}\n${terminalError ?? ''}\n${stderr}`;
-      const succeeded = !spawnError && code === 0 && (terminalStatus === 'SUCCESS' || (terminalStatus === null && textOut.length > 0));
-      if (!succeeded) {
-        const reason = classifyAgyFailure(diag);
-        const detail = spawnError || terminalError || stderr || (terminalStatus ? `AGY finished with status ${terminalStatus}` : `AGY exited with code ${code}`);
-        logWarn(`agy: run ${runId} failed (${reason}): ${scrubAgyText(detail, 200)}`);
-        resolve(failedResult(
-          runId,
-          reason,
-          detail,
-          presetCheck.canonicalModel,
-          effort,
-          startedAt,
-          { conversationId: observedConversationId, response: textOut, toolSteps: steps, usage, confirmedPreset }
-        ));
-        return;
-      }
-
-      const okResult: AgyRunResult = {
-        runId,
-        ok: true,
-        status: 'completed',
-        reason: null,
-        conversationId: observedConversationId,
-        requestedPreset: { model: presetCheck.canonicalModel, effort },
-        confirmedPreset,
-        response: textOut,
-        toolSteps: steps,
-        usage,
-        durationMs: Math.max(0, Date.now() - startedAt),
-        error: null
-      };
-      rememberCompleted(okResult);
-      logInfo(`agy: run ${runId} completed in ${okResult.durationMs}ms (tools=${steps.length})`);
-      resolve(okResult);
-    });
+          ok: true,
+          status: 'completed',
+          reason: null,
+          conversationId: observedConversationId,
+          requestedPreset: { model: presetCheck.canonicalModel, effort },
+          confirmedPreset,
+          response: textOut,
+          toolSteps: steps,
+          usage,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          error: null
+        };
+        rememberCompleted(okResult);
+        logInfo(`agy: run ${runId} completed in ${okResult.durationMs}ms (tools=${steps.length})`);
+        resolve(okResult);
+      });
+    };
+    wireChild(child);
   });
 
   activeRuns.set(runId, entry);

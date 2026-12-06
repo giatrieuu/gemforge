@@ -33,7 +33,7 @@ import { initPet } from './pet.js';
 import { initPets } from './pets.js';
 import { initSkillsLibrary } from './skills-library.js';
 import { initScheduled } from './scheduled.js';
-import { agyModelRequiredEffort, normalizeAgyMode } from '../shared/agy.js';
+import { agyModelRequiredEffort, agyModelSupportsEffort, normalizeAgyMode } from '../shared/agy.js';
 import { normalizePrimeRotationOrder } from '../shared/chat-provider.js';
 import { getLastAgyStatus, paintAgySettingsStatus, populateAgyModelSelect, setLastAgyStatus } from './agy-ui.js';
 import { initWhatsNew } from './whats-new.js';
@@ -3605,9 +3605,12 @@ function syncAgyEffortConstraints(): void {
   const modelEl = document.getElementById('agyModel') as HTMLSelectElement | null;
   const effEl = document.getElementById('agyEffort') as HTMLSelectElement | null;
   if (!modelEl || !effEl) return;
+  const supportsEffort = agyModelSupportsEffort(modelEl.value);
+  effEl.disabled = !supportsEffort;
+  effEl.title = supportsEffort ? '' : 'This AGY model manages its own reasoning effort (--effort is omitted).';
   const pinned = agyModelRequiredEffort(modelEl.value);
   for (const opt of effEl.options) {
-    opt.disabled = pinned === 'high' || pinned === 'xhigh' ? opt.value !== pinned : false;
+    opt.disabled = !supportsEffort || (pinned === 'high' || pinned === 'xhigh' ? opt.value !== pinned : false);
   }
   if ((pinned === 'high' || pinned === 'xhigh') && effEl.value !== pinned) {
     effEl.value = pinned;

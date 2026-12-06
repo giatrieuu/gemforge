@@ -164,3 +164,16 @@ it('keeps a notice that is not recoverable exactly as recorded, spaces included 
   const text = '  Something  went wrong.\nRetry ';
   expect(chatErrorPresentation(error(text)).message).toBe(text);
 });
+
+it('labels AGY and Gemini errors with their own provider instead of ChatGPT', () => {
+  const agyErr = chatErrorPresentation(error('invalid model selection', { turnId: 'agy-123', recoverable: false }), [], 'chatgpt');
+  expect(agyErr.title).toBe('AGY reported a problem');
+  expect(agyErr.next).not.toContain('ChatGPT');
+
+  const agyQuota = chatErrorPresentation(error('quota exceeded', { reason: 'agy_quota_exhausted', recoverable: false }), [], 'agy');
+  expect(agyQuota.title).toBe('AGY quota reached');
+
+  const gemErr = chatErrorPresentation(error('Temporary Gemini failure', { recoverable: false }), [], 'gemini');
+  expect(gemErr.title).toBe('Gemini reported a problem');
+  expect(gemErr.next).toContain('Gemini');
+});

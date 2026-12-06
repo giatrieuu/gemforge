@@ -49,7 +49,8 @@ import {
   createSession,
   getSession,
   observeSessionModel,
-  rebindSession
+  rebindSession,
+  upsertMessageEvent
 } from './session/store.js';
 
 const STREAM_FLUSH_MS = 1_200;
@@ -400,7 +401,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
       pendingDeltaText = null;
       if (!snapshot) return;
       streamSeqChain = streamSeqChain.then(async () => {
-        await appendEvent(sessionId, {
+        await upsertMessageEvent(sessionId, {
           time: Date.now(),
           source: 'app',
           turnId,
@@ -562,13 +563,17 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
       lastDeliveredDirectiveByConv.delete(activeConvKey);
       lastDeliveredDirectiveByConv.delete(convKeyAtStart);
     }
-    await appendEvent(sessionId, {
+    // Persist canonical user_message BEFORE turn_start (and without `turnId`, which marks
+    // mid-turn injected messages in chronology.ts). When `acknowledgeLocalAgyInput`'s async
+    // `recordDeliveredInput` listener later runs `upsertMessageEvent` for the same
+    // `userMessageId`, it updates this shard in place preserving `origin < turn_start.seq`.
+    await upsertMessageEvent(sessionId, {
       time: now,
       source: 'app',
-      turnId,
       kind: 'user_message',
       messageId: userMessageId,
       inputId: entry.id,
+      inputDelivery: 'confirmed',
       conversationId: currentConvId,
       authoredText: entry.text,
       message: toStoredText(entry.text),
@@ -619,7 +624,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
     }
 
     if (result.response) {
-      await appendEvent(sessionId, {
+      await upsertMessageEvent(sessionId, {
         time: Date.now(),
         source: 'app',
         turnId,
@@ -641,7 +646,11 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
         turnId,
         kind: 'chat_error',
         message: toStoredText(result.error || `AGY turn failed (${result.reason ?? 'error'}).`, 2000, scrubText),
-        recoverable: !isQuota && result.reason !== 'auth_required' && result.reason !== 'missing_binary',
+        recoverable: !isQuota &&
+          result.reason !== 'auth_required' &&
+          result.reason !== 'missing_binary' &&
+          result.reason !== 'preset_unconfirmed' &&
+          result.reason !== 'permission_denied',
         blocking: false,
         ...(isQuota ? { reason: 'agy_quota_exhausted' as const } : {})
       });

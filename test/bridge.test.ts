@@ -98,7 +98,8 @@ it('re-notifies only the same pending approved Gemini placement without opening 
     setTimeout: (cb: () => void) => { timeouts.push(cb); return { unref() {} }; },
     setInterval: (cb: () => void) => { intervals.push(cb); return { unref() {} }; },
     clearInterval: cleared, drop, deliver: vi.fn(), openFreshChatInBrowser: open,
-    logInfo: vi.fn(), specKey: vi.fn(), continuationByToken: vi.fn(),
+    logInfo: vi.fn(), logWarn: vi.fn(), specKey: vi.fn(), continuationByToken: vi.fn(),
+    mainGeminiVerifiedPolls: new Map(), commandModelSelection: () => null,
     PLACEMENT_FALLBACK_MS: 60_000
   });
   schedule(command);

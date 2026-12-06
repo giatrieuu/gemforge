@@ -2,7 +2,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { rawPromises as fs } from './rawfs.js';
-import { readDurable, writeDurableNow } from './durable.js';
+import { durableRevision, readDurable, statDurable, writeDurableNow, type DurableStatSnapshot } from './durable.js';
 import { getConfig, updateConfig } from './config.js';
 import { nativePathIdentity, resolvePath, SandboxError, uniqueRootName } from './sandbox.js';
 import { parseRemote, remoteIdentity, sftpFor } from './remote/ssh.js';
@@ -53,23 +53,52 @@ async function writeProjectCatalog(projects: LocalProject[]): Promise<void> {
 }
 const samePath = (a: string, b: string) => nativePathIdentity(a) === nativePathIdentity(b);
 
+let cachedProjectCatalog: { rev: number; stat: DurableStatSnapshot | null; items: LocalProject[] } | null = null;
+
+function sameDurableStat(a: DurableStatSnapshot | null, b: DurableStatSnapshot | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.dev === b.dev && a.size === b.size && a.ino === b.ino &&
+    a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
 export async function listProjects(): Promise<LocalProject[]> {
+  const revBefore = durableRevision('projects');
+  const statBefore = await statDurable('projects');
+  if (statBefore !== 'error' && cachedProjectCatalog &&
+      cachedProjectCatalog.rev === revBefore && sameDurableStat(cachedProjectCatalog.stat, statBefore)) {
+    return structuredClone(cachedProjectCatalog.items);
+  }
   let raw: unknown;
   try {
     // Only an absent catalog is empty. Treating damaged or temporarily unreadable state as
     // [] would let the next catalog mutation overwrite every existing project's identity.
     raw = await readDurable<unknown>('projects', { strict: true });
   } catch {
+    cachedProjectCatalog = null;
     logWarn('projects: refused to read or change the catalog because its saved state is unreadable');
     throw new Error('Project catalog is invalid');
   }
-  if (raw === null) return [];
-  const parsed = catalogSchema.safeParse(raw);
-  if (!parsed.success || new Set(parsed.data.map(row => row.id)).size !== parsed.data.length) {
-    logWarn('projects: refused to read or change the catalog because its saved rows are invalid or duplicated');
-    throw new Error('Project catalog is invalid');
+  let items: LocalProject[];
+  if (raw === null) {
+    items = [];
+  } else {
+    const parsed = catalogSchema.safeParse(raw);
+    if (!parsed.success || new Set(parsed.data.map(row => row.id)).size !== parsed.data.length) {
+      cachedProjectCatalog = null;
+      logWarn('projects: refused to read or change the catalog because its saved rows are invalid or duplicated');
+      throw new Error('Project catalog is invalid');
+    }
+    items = parsed.data;
   }
-  return parsed.data;
+  const revAfter = durableRevision('projects');
+  const statAfter = statBefore !== 'error' ? await statDurable('projects') : 'error';
+  if (statBefore !== 'error' && statAfter !== 'error' &&
+      revBefore === revAfter && sameDurableStat(statBefore, statAfter)) {
+    cachedProjectCatalog = { rev: revAfter, stat: statAfter, items: structuredClone(items) };
+  } else {
+    cachedProjectCatalog = null;
+  }
+  return items;
 }
 export async function getProject(id: string): Promise<LocalProject | null> {
   return (await listProjects()).find(project => project.id === id) ?? null;

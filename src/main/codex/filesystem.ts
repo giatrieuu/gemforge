@@ -213,9 +213,12 @@ export async function readFile(path: string, maxBytes: number = MAX_READ_FILE_BY
  * spent.
  */
 export async function* readFileStream(path: string): AsyncGenerator<Buffer, void, undefined> {
-  const { handle } = await openFileForRead(path);
+  const { handle, stats } = await openFileForRead(path);
   try {
-    const buffer = Buffer.allocUnsafe(FILE_READ_CHUNK_SIZE);
+    const sized = typeof stats.size === 'number' && Number.isFinite(stats.size) && stats.size >= 0
+      ? Math.min(FILE_READ_CHUNK_SIZE, Math.max(8_192, Math.trunc(stats.size) + 1))
+      : FILE_READ_CHUNK_SIZE;
+    const buffer = Buffer.allocUnsafe(sized);
     for (;;) {
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
       if (bytesRead === 0) return;

@@ -242,6 +242,12 @@ function staleObservationReason(
 interface OpenSession {
   summary: SessionSummary;
   nextSeq: number;
+  /** Monotonic revision incremented ONLY when authored user messages or turn maps change (not on tool_call appends). */
+  questionRevision: number;
+  /** Last verified `events.jsonl` metadata snapshot produced/hydrated by this process (`null` = unverified or absent). */
+  journalStat: SessionFileStatSnapshot | null;
+  /** Whether `journalStat` has been captured (`false` = never verified yet, `true` + `null` = confirmed absent/ENOENT). */
+  journalStatKnown: boolean;
   /** Highest durable journal/message seq already reflected by `summary`. */
   historySeq: number;
   /** Recent durable events, so incremental /activity polls do not reread the whole JSONL. */
@@ -259,6 +265,39 @@ interface OpenSession {
   assistantRetractions?: Map<string, AssistantWatermark>;
   metaDirty: boolean;
   metaTimer: NodeJS.Timeout | null;
+}
+
+let globalQuestionRevision = 0;
+function allocateQuestionRevision(): number {
+  globalQuestionRevision += 1;
+  return globalQuestionRevision;
+}
+
+type EventsLogStat = SessionFileStatSnapshot | null | 'error';
+
+function sameFileStat(a: EventsLogStat, b: EventsLogStat): boolean {
+  if (a === 'error' || b === 'error') return false;
+  if (a === null || b === null) return a === b;
+  return a.dev === b.dev && a.size === b.size && a.ino === b.ino &&
+    a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+const KIND_KEY_BYTES = Buffer.from('"kind":"', 'utf8');
+function isWhitespaceByte(byte: number): boolean {
+  return byte === 0x20 || byte === 0x09 || byte === 0x0d || byte === 0x0a;
+}
+function lineMatchesKindsBuffer(line: Buffer, needles: Buffer[]): boolean {
+  // Torn/truncated JSONL lines (e.g. `{"kind":"tool_call",`) must still reach JSON.parse for `damaged` counting.
+  let left = 0;
+  let right = line.length - 1;
+  while (left <= right && isWhitespaceByte(line[left]!)) left++;
+  while (right >= left && isWhitespaceByte(line[right]!)) right--;
+  if (left > right || line[left] !== 0x7b || line[right] !== 0x7d) return true;
+  if (line.indexOf(KIND_KEY_BYTES) === -1) return true; // Keep corrupt/non-standard lines for JSON.parse & damaged counting.
+  for (let i = 0; i < needles.length; i++) {
+    if (line.indexOf(needles[i]!) !== -1) return true;
+  }
+  return false;
 }
 
 const open = new Map<string, OpenSession>();
@@ -649,6 +688,9 @@ export async function createSession(options: {
   const entry: OpenSession = {
     summary,
     nextSeq: 1,
+    questionRevision: allocateQuestionRevision(),
+    journalStat: null,
+    journalStatKnown: false,
     historySeq: 0,
     tail: [],
     tailFrom: 1,
@@ -662,6 +704,11 @@ export async function createSession(options: {
   try {
     await fs.mkdir(sessionDir(id), { recursive: true });
     await fs.writeFile(path.join(sessionDir(id), 'events.jsonl'), '', { flag: 'a' });
+    const initialStat = await statSessionEventsLogStrict(id);
+    if (initialStat !== 'error') {
+      entry.journalStat = initialStat;
+      entry.journalStatKnown = true;
+    }
     // A reserved opening can retry after its shard was created but meta publication failed.
     // Never append another object or overwrite already-recorded canonical messages.
     await fs.writeFile(path.join(sessionDir(id), 'messages.json'), '{}', { flag: 'wx' }).catch(error => {
@@ -670,7 +717,10 @@ export async function createSession(options: {
     await writeMeta(entry);
     publishAttachmentSummary(entry.summary);
   } catch (error) {
-    if (open.get(id) === entry) open.delete(id);
+    if (open.get(id) === entry) {
+      open.delete(id);
+      latestQuestionCache.delete(id);
+    }
     throw error;
   }
   return { ...summary };
@@ -1136,6 +1186,9 @@ async function ensureOpen(id: string): Promise<OpenSession> {
     const entry: OpenSession = {
       summary: snapshot.summary,
       nextSeq: snapshot.historySeq + 1,
+      questionRevision: allocateQuestionRevision(),
+      journalStat: null,
+      journalStatKnown: false,
       historySeq: snapshot.historySeq,
       tail: [],
       tailFrom: snapshot.historySeq + 1,
@@ -1400,12 +1453,17 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
       }
       const full = { ...admitted, seq: entry.nextSeq } as SessionEvent;
       const line = `${JSON.stringify(full)}\n`;
-      if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) {
+      const lineBytes = Buffer.byteLength(line, 'utf8');
+      if (lineBytes > MAX_LINE_BYTES) {
         throw new Error('Session event is too large to store');
       }
+      const prevStat: EventsLogStat = entry.journalStatKnown ? entry.journalStat : 'error';
       try {
         await fs.appendFile(path.join(sessionDir(sessionId), 'events.jsonl'), line, 'utf8');
       } catch (error) {
+        entry.journalStat = null;
+        entry.journalStatKnown = false;
+        entry.questionRevision = allocateQuestionRevision();
         // Windows/filesystem errors are allowed to be uncertain commits: the write may have
         // reached disk before the promise rejected. Reconcile the authoritative tail before
         // another queued writer is admitted. A complete line is treated as committed; a torn
@@ -1421,6 +1479,24 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
         }
         logWarn(`session ${sessionId}: append reported an error after sequence ${full.seq} was already durable`);
       }
+      const prevTurns = entry.summary.timelineTurns;
+      const postStat = await statSessionEventsLogStrict(sessionId);
+      const exactAppend =
+        entry.journalStatKnown &&
+        prevStat !== 'error' && prevStat !== null &&
+        postStat !== 'error' && postStat !== null &&
+        postStat.dev === prevStat.dev && postStat.ino === prevStat.ino &&
+        postStat.size === prevStat.size + lineBytes;
+      if (exactAppend) {
+        entry.journalStat = postStat;
+        entry.journalStatKnown = true;
+      } else {
+        // An external writer appended/rewrote events.jsonl, or the baseline stat was unknown:
+        // never bless a diverged stat as matching `entry.tail`.
+        entry.journalStat = null;
+        entry.journalStatKnown = false;
+        entry.questionRevision = allocateQuestionRevision();
+      }
       entry.nextSeq += 1;
       entry.tail.push(full);
       if (entry.tail.length > MAX_EVENT_TAIL) {
@@ -1428,6 +1504,9 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
         entry.tailFrom = removed[removed.length - 1]!.seq + 1;
       }
       applyToSummary(entry.summary, full);
+      if (full.kind === 'user_message' || entry.summary.timelineTurns !== prevTurns) {
+        entry.questionRevision = allocateQuestionRevision();
+      }
       entry.historySeq = full.seq;
       scheduleMeta(entry);
       return full;
@@ -1713,6 +1792,7 @@ export function upsertMessageEvent(
 
       await writeCanonicalMessage(sessionId, key, full);
 
+      const prevTurns = entry.summary.timelineTurns;
       entry.nextSeq += 1;
       entry.messages.set(key, full);
       if (full.kind === 'user_message') refreshUserTitle(entry.summary, entry.messages.values());
@@ -1750,6 +1830,9 @@ export function upsertMessageEvent(
           );
         }
         if (full.agent && !entry.summary.agents.includes(full.agent)) entry.summary.agents.push(full.agent);
+      }
+      if (full.kind === 'user_message' || entry.summary.timelineTurns !== prevTurns) {
+        entry.questionRevision = allocateQuestionRevision();
       }
       entry.historySeq = full.seq;
       scheduleMeta(entry);
@@ -2070,23 +2153,39 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
   // the cursor while preserving their first-appearance time/origin for chronology.
   const active = open.get(sessionId);
   const timeline = active?.summary ?? (await readDurableSnapshot(sessionId))?.summary;
-  if (options.from !== undefined && active) {
-    if (from >= active.nextSeq) return [];
-    const cacheFloor = active.tailFrom;
-    if (from >= cacheFloor) {
-      const cached: SessionEvent[] = [...active.tail, ...active.messages.values()].filter((parsed) => {
-        if (parsed.seq < from) return false;
-        if (options.kinds && !options.kinds.includes(parsed.kind)) return false;
-        if (options.agent && parsed.agent !== options.agent) return false;
-        return true;
-      });
+  const activeTailVerified = Boolean(
+    sessionTailCacheEnabled &&
+    options.from === undefined && active && active.activityHydrated && active.journalStatKnown &&
+    active.tailFrom === 1 && sameFileStat(await statSessionEventsLogStrict(sessionId), active.journalStat)
+  );
+  if (active && ((options.from !== undefined && (from >= active.nextSeq || from >= active.tailFrom)) || activeTailVerified)) {
+    if (options.from !== undefined && from >= active.nextSeq) return [];
+    const canonicalKeys = new Set(active.messages.keys());
+    const cached: SessionEvent[] = [];
+    for (const parsed of active.tail) {
+      if (parsed.seq < from) continue;
+      if (options.from === undefined && messageKey(parsed) && canonicalKeys.has(messageKey(parsed)!)) continue;
+      if (options.kinds && !options.kinds.includes(parsed.kind)) continue;
+      if (options.agent && parsed.agent !== options.agent) continue;
+      cached.push(parsed);
+    }
+    for (const message of active.messages.values()) {
+      if (message.seq < from) continue;
+      if (options.from === undefined && message.kind === 'assistant_message' && message.retracted === true) continue;
+      if (options.kinds && !options.kinds.includes(message.kind)) continue;
+      if (options.agent && message.agent !== options.agent) continue;
+      cached.push(message);
+    }
+    if (options.from !== undefined) {
       // `from` is a sequence cursor. Page in sequence order first and only then apply the
       // presentation chronology inside that bounded page; otherwise chronology may move a later
       // row ahead of an earlier seq at the slice boundary and advancing the cursor would skip it.
       const page = cached.sort((left, right) => left.seq - right.seq).slice(0, limit);
       return chronological(projectTimeline(page, timeline?.timelineTurns, timeline?.requestTurns, active.messages.values()));
     }
+    return chronological(projectTimeline(cached, timeline?.timelineTurns, timeline?.requestTurns, active.messages.values())).slice(0, limit);
   }
+  const kindNeedles = options.kinds?.length ? options.kinds.map(k => Buffer.from(`"kind":"${k}"`, 'utf8')) : null;
   const journal: SessionEvent[] = [];
   let damaged = 0;
   const oversized = await scanJournalLines(sessionId, line => {
@@ -2106,7 +2205,7 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
     if (options.kinds && !options.kinds.includes(parsed.kind)) return;
     if (options.agent && parsed.agent !== options.agent) return;
     journal.push(parsed);
-  });
+  }, kindNeedles);
   damaged += oversized;
   // Read the canonical overlay after the asynchronous scan, just as after the old whole-file
   // read. A message revised while the journal is read must still replace its legacy snapshots.
@@ -2141,7 +2240,7 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
 }
 
 /** A bounded line scan, including torn/oversized legacy lines and UTF-8 split across blocks. */
-async function scanJournalLines(sessionId: string, accept: (line: string) => void): Promise<number> {
+async function scanJournalLines(sessionId: string, accept: (line: string) => void, kindNeedles: Buffer[] | null = null): Promise<number> {
   let handle: Awaited<ReturnType<typeof fs.open>>;
   try { handle = await fs.open(path.join(sessionDir(sessionId), 'events.jsonl'), 'r'); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0; throw error; }
@@ -2163,7 +2262,10 @@ async function scanJournalLines(sessionId: string, accept: (line: string) => voi
         const part = bytes.subarray(start, newline < 0 ? bytes.length : newline);
         if (!skipping) {
           if (carry.length + part.length > MAX_LINE_BYTES) { skipping = true; carry = empty; }
-          else if (newline >= 0) accept((carry.length ? Buffer.concat([carry, part]) : part).toString('utf8'));
+          else if (newline >= 0) {
+            const raw = carry.length ? Buffer.concat([carry, part]) : part;
+            if (!kindNeedles || lineMatchesKindsBuffer(raw, kindNeedles)) accept(raw.toString('utf8'));
+          }
           else carry = carry.length ? Buffer.concat([carry, part]) : Buffer.from(part);
         }
         if (newline < 0) break;
@@ -2173,7 +2275,7 @@ async function scanJournalLines(sessionId: string, accept: (line: string) => voi
       }
     }
     if (skipping) damaged++;
-    else if (carry.length) accept(carry.toString('utf8'));
+    else if (carry.length && (!kindNeedles || lineMatchesKindsBuffer(carry, kindNeedles))) accept(carry.toString('utf8'));
     return damaged;
   } finally { await handle.close(); }
 }
@@ -2187,6 +2289,65 @@ async function scanJournalLines(sessionId: string, accept: (line: string) => voi
  * budget), so `limit: 1` cannot turn into a 40 MB read. Tool status revisions retain their
  * invocation position; they cannot displace newer model work from a limit-one read.
  */
+function selectRecentFromTail(
+  active: OpenSession,
+  cap: number,
+  options: Pick<ReadOptions, 'kinds' | 'agent'> & {
+    before?: number; after?: number; acceptEvent?: (event: SessionEvent) => boolean; orderByOrigin?: boolean; byResidence?: boolean;
+  }
+): SessionEvent[] | null {
+  const sequence = options.byResidence ? residenceOf : options.orderByOrigin ? positionOf : workSequence;
+  const forward = options.after !== undefined;
+  if (active.tailFrom > 1) {
+    if (forward && options.after! < active.tailFrom - 1) return null;
+    if (options.before !== undefined && options.before <= active.tailFrom) return null;
+  }
+  const needsMessages =
+    !options.kinds || options.kinds.includes('user_message') || options.kinds.includes('assistant_message') ||
+    options.kinds.includes('native_image') || options.kinds.includes('tool_call');
+  const messages = needsMessages ? active.messages : new Map<string, CanonicalEvent>();
+  const canonicalKeys = new Set(messages.keys());
+  const legacyMessageKeys = new Set<string>();
+  const rawTail: SessionEvent[] = [];
+  let replaced = 0;
+  for (let i = active.tail.length - 1; i >= 0; i--) {
+    const parsed = active.tail[i]!;
+    const oldest = !forward && rawTail.length === cap
+      ? rawTail.reduce((a, b) => sequence(a) < sequence(b) ? a : b) : undefined;
+    if (oldest && parsed.seq < sequence(oldest)) break;
+    if (forward && parsed.seq <= options.after!) break;
+    if (options.before !== undefined && sequence(parsed) >= options.before) continue;
+    if (forward && sequence(parsed) <= options.after!) continue;
+    if (options.kinds && !options.kinds.includes(parsed.kind)) continue;
+    if (options.agent && parsed.agent !== options.agent) continue;
+    if (options.acceptEvent && !options.acceptEvent(parsed)) continue;
+    const key = messageKey(parsed);
+    if (key) {
+      if (canonicalKeys.has(key) || legacyMessageKeys.has(key)) continue;
+      legacyMessageKeys.add(key);
+    }
+    if (rawTail.length < cap) rawTail.push(parsed);
+    else if (forward) rawTail[replaced++ % cap] = parsed;
+    else if (oldest && sequence(parsed) > sequence(oldest)) rawTail[rawTail.indexOf(oldest)] = parsed;
+  }
+  const candidates: SessionEvent[] = [...rawTail];
+  for (const message of messages.values()) {
+    if (message.kind === 'assistant_message' && message.retracted === true) continue;
+    if (options.before !== undefined && sequence(message) >= options.before) continue;
+    if (forward && sequence(message) <= options.after!) continue;
+    if (options.kinds && !options.kinds.includes(message.kind)) continue;
+    if (options.agent && message.agent !== options.agent) continue;
+    if (options.acceptEvent && !options.acceptEvent(message)) continue;
+    candidates.push(message);
+  }
+  candidates.sort((left, right) => sequence(left) - sequence(right));
+  const selected = forward ? candidates.slice(0, cap) : candidates.slice(Math.max(0, candidates.length - cap));
+  if (active.tailFrom > 1 && !forward) {
+    if (selected.length < cap || sequence(selected[0]!) < active.tailFrom) return null;
+  }
+  return chronological(projectTimeline(selected, active.summary.timelineTurns, active.summary.requestTurns, messages.values()));
+}
+
 export async function readRecentEvents(
   sessionId: string,
   limit: number,
@@ -2204,10 +2365,10 @@ export async function readRecentEvents(
 
 type UserMessageEvent = Extract<SessionEvent, { kind: 'user_message' }>;
 /**
- * The latest authored question of a chat, per revision. Finding it scans the journal without a read budget,
- * and questions live outside it, so the scan reaches the start every time: on 2026-11-02 a Continue offered
- * several times a minute rescanned a 16 MB journal on each offer, and tool calls took up to 86 s. The answer
- * changes only when the chat records something (`nextSeq`) or its turn map is replaced, so it is kept until then.
+ * The latest authored question of a chat, per `questionRevision`. Finding it scans the journal
+ * without a read budget when cold, and questions live outside it. Keying on `questionRevision`
+ * (bumped only when user messages or turn maps change, verified against `journalStat`) keeps
+ * cache hits at 100% across `tool_call` / `progress` appends while detecting external disk edits.
  */
 const latestQuestionCache = new Map<string, { revision: number; turns: unknown; message: UserMessageEvent | undefined }>();
 
@@ -2218,23 +2379,35 @@ const rejectedPromotedFinalLogRevision = new Map<string, number>();
 const latestQuestionScans = new Map<string, { revision: number; turns: unknown; scan: Promise<SessionEvent[]> }>();
 
 async function latestAuthoredQuestion(sessionId: string, turns: TimelineTurns | undefined): Promise<UserMessageEvent | undefined> {
-  const revision = open.get(sessionId)?.nextSeq;
+  const active = open.get(sessionId);
+  const journalUnmodified = Boolean(
+    sessionTailCacheEnabled && active && active.journalStatKnown &&
+    sameFileStat(await statSessionEventsLogStrict(sessionId), active.journalStat)
+  );
+  const revision = active && journalUnmodified ? active.questionRevision : undefined;
   const cached = latestQuestionCache.get(sessionId);
   if (revision !== undefined && cached && cached.revision === revision && cached.turns === turns) return cached.message;
   const running = latestQuestionScans.get(sessionId);
   const shared = revision !== undefined && running && running.revision === revision && running.turns === turns ? running.scan : null;
-  const scan = shared ?? readRecentEventsFromDisk(sessionId, 1, { kinds: ['user_message'], orderByOrigin: true,
-    before: Number.POSITIVE_INFINITY, acceptEvent: (event: SessionEvent) =>
-      !isInternalMcpResultMessage(event) && !injectedUserMessage(event, turns) });
-  if (!shared && revision !== undefined) {
+  const queryOpts = {
+    kinds: ['user_message'] as SessionEvent['kind'][],
+    orderByOrigin: true,
+    before: Number.POSITIVE_INFINITY,
+    acceptEvent: (event: SessionEvent) => !isInternalMcpResultMessage(event) && !injectedUserMessage(event, turns)
+  };
+  const fromTail = !shared && sessionTailCacheEnabled && active && active.activityHydrated && journalUnmodified
+    ? selectRecentFromTail(active, 1, queryOpts)
+    : null;
+  const scan = shared ?? (fromTail !== null ? Promise.resolve(fromTail) : readRecentEventsFromDisk(sessionId, 1, queryOpts));
+  if (!shared && fromTail === null && revision !== undefined) {
     const entry = { revision, turns, scan };
     latestQuestionScans.set(sessionId, entry);
     void scan.finally(() => { if (latestQuestionScans.get(sessionId) === entry) latestQuestionScans.delete(sessionId); }).catch(() => undefined);
   }
   const [found] = await scan;
   const message = found?.kind === 'user_message' ? found : undefined;
-  // Only a read no write overtook may be kept.
-  if (revision !== undefined && open.get(sessionId)?.nextSeq === revision) {
+  // Only a read no question write overtook may be kept.
+  if (revision !== undefined && open.get(sessionId)?.questionRevision === revision) {
     latestQuestionCache.set(sessionId, { revision, turns, message });
     if (latestQuestionCache.size > 200) latestQuestionCache.delete(latestQuestionCache.keys().next().value!);
   }
@@ -2632,15 +2805,27 @@ export async function conversationHasMcpCallSince(
   return calls.length > 0;
 }
 
+let sessionTailCacheEnabled = true;
+/** Test/benchmark toggle for fair paired A/B comparison of verified tail vs disk scan. */
+export function setSessionTailCacheEnabledForTest(enabled: boolean): void {
+  sessionTailCacheEnabled = enabled;
+}
+
 async function readRecentEventsFromDisk(
   sessionId: string,
   limit: number,
   options: Pick<ReadOptions, 'kinds' | 'agent'> & {
-    maxBytes?: number; before?: number; after?: number; acceptEvent?: (event: SessionEvent) => boolean; orderByOrigin?: boolean; byResidence?: boolean
+    maxBytes?: number; before?: number; after?: number; acceptEvent?: (event: SessionEvent) => boolean; orderByOrigin?: boolean; byResidence?: boolean; bypassTailCache?: boolean;
   } = {}
 ): Promise<SessionEvent[]> {
   const cap = Math.max(1, Math.min(MAX_EVENT_TAIL, Math.floor(limit)));
   const active = open.get(sessionId);
+  if (sessionTailCacheEnabled && !options.bypassTailCache &&
+      active && active.activityHydrated && active.journalStatKnown &&
+      sameFileStat(await statSessionEventsLogStrict(sessionId), active.journalStat)) {
+    const fromTail = selectRecentFromTail(active, cap, options);
+    if (fromTail !== null) return fromTail;
+  }
   const needsMessages =
     !options.kinds || options.kinds.includes('user_message') || options.kinds.includes('assistant_message') ||
     options.kinds.includes('native_image') || options.kinds.includes('tool_call');
@@ -2663,10 +2848,16 @@ async function readRecentEventsFromDisk(
   // in fixed chunks and retains only this page, never materializing the complete journal.
   const readBudget = options.before === undefined && !forward ? Math.max(64 * 1024, Math.min(MAX_RECENT_READ_BYTES, options.maxBytes ?? MAX_RECENT_READ_BYTES)) : Number.POSITIVE_INFINITY;
 
+  const kindNeedles = !forward && options.kinds?.length
+    ? options.kinds.map(k => Buffer.from(`"kind":"${k}"`, 'utf8'))
+    : null;
   const accept = (line: Buffer): void => {
     if (!scanning() || line.length === 0) return;
     if (line.length > MAX_LINE_BYTES) {
       damaged += 1;
+      return;
+    }
+    if (kindNeedles && rawTail.length < cap && !lineMatchesKindsBuffer(line, kindNeedles)) {
       return;
     }
     let parsed: SessionEvent;
@@ -2776,11 +2967,21 @@ export async function readActivityEvents(sessionId: string, since: number, limit
   const entry = await ensureOpen(sessionId);
   return enqueueSessionOperation(entry, 'activity read', async () => {
     if (!entry.activityHydrated) {
-      const recent = await readRecentEventsFromDisk(sessionId, MAX_EVENT_TAIL);
-      entry.tail = recent.filter((event) => !(messageKey(event) && entry.messages.has(messageKey(event)!)));
+      const statBefore = await statSessionEventsLogStrict(sessionId);
+      const recent = await readRecentEventsFromDisk(sessionId, MAX_EVENT_TAIL, { bypassTailCache: true });
+      const statAfter = await statSessionEventsLogStrict(sessionId);
+      // `readRecentEventsFromDisk` returns projected chronology order; `selectRecentFromTail`
+      // relies on ascending `seq` for its backwards early-break.
+      entry.tail = recent
+        .filter((event) => !(messageKey(event) && entry.messages.has(messageKey(event)!)))
+        .sort((a, b) => a.seq - b.seq);
       // Old canonical messages do not prove that intervening journal rows fitted inside
       // the byte budget. Only the retained journal suffix establishes cursor coverage.
       entry.tailFrom = entry.tail.reduce((first, event) => Math.min(first, event.seq), entry.nextSeq);
+      if (statBefore !== 'error' && statAfter !== 'error' && sameFileStat(statBefore, statAfter)) {
+        entry.journalStat = statAfter;
+        entry.journalStatKnown = true;
+      }
       entry.activityHydrated = true;
     }
     const cap = Math.max(1, Math.min(MAX_EVENT_TAIL, Math.floor(limit)));
@@ -2997,7 +3198,10 @@ export async function rewriteUnattributedToolCalls(
     if (deleteEmpty && retainedCalls.length === 0 && entry.queue === settled) {
       if (entry.metaTimer) clearTimeout(entry.metaTimer);
       await fs.rm(sessionDir(sessionId), { recursive: true, force: true });
-      if (open.get(sessionId) === entry) open.delete(sessionId);
+      if (open.get(sessionId) === entry) {
+        open.delete(sessionId);
+        latestQuestionCache.delete(sessionId);
+      }
       invalidateAssetUsage(sessionId);
       publishAttachmentRemoval(sessionId);
       return { retained: 0, deleted: true };
@@ -3007,6 +3211,9 @@ export async function rewriteUnattributedToolCalls(
     const target = path.join(sessionDir(sessionId), 'events.jsonl');
     const tmp = `${target}.repair-${process.pid}-${Date.now()}.tmp`;
     await fs.writeFile(tmp, kept.map((event) => `${JSON.stringify(event)}\n`).join(''), 'utf8');
+    entry.journalStat = null;
+    entry.journalStatKnown = false;
+    entry.questionRevision = allocateQuestionRevision();
     await fs.rename(tmp, target);
 
     const staged: SessionSummary = {
@@ -3045,6 +3252,11 @@ export async function rewriteUnattributedToolCalls(
     entry.tail = kept.slice(-MAX_EVENT_TAIL);
     entry.tailFrom = entry.tail[0]?.seq ?? entry.nextSeq;
     entry.activityHydrated = true;
+    const rewrittenStat = await statSessionEventsLogStrict(sessionId);
+    if (rewrittenStat !== 'error') {
+      entry.journalStat = rewrittenStat;
+      entry.journalStatKnown = true;
+    }
     entry.metaDirty = false;
     return { retained: retainedCalls.length, deleted: false };
   });
@@ -4075,7 +4287,10 @@ export async function endSession(id: string, dismissBrowserRecovery = false, exp
     publishClosedSummary(entry.summary);
     return true;
   });
-  if (ended && open.get(id) === entry) open.delete(id);
+  if (ended && open.get(id) === entry) {
+    open.delete(id);
+    latestQuestionCache.delete(id);
+  }
 }
 
 /**
@@ -4573,6 +4788,35 @@ export async function readToolDocumentReference(sessionId: string, attachmentId:
       ? { attachmentId, sha256: ref.sha256, chars: ref.chars, size: ref.size,
         ...(ref.contextScope ? { contextScope: ref.contextScope } : {}) } : null;
   } catch { return null; }
+}
+
+/** Lists up to `maxCount` newest persisted tool-document attachment IDs in `sessionId` (descending mtime, deterministic tiebreak). */
+export async function listSessionToolDocumentIds(sessionId: string, maxCount = 10): Promise<string[]> {
+  assertSessionId(sessionId);
+  if (maxCount <= 0 || !await getSession(sessionId)) return [];
+  const directory = path.join(sessionDir(sessionId), 'tool-documents');
+  let names: string[];
+  try {
+    names = await fs.readdir(directory);
+  } catch {
+    return [];
+  }
+  const candidates = names
+    .filter(name => name.endsWith('.json'))
+    .map(name => name.slice(0, -'.json'.length))
+    .filter(id => TOOL_DOCUMENT_ID.test(id));
+  if (!candidates.length) return [];
+  const stamped: Array<{ id: string; mtimeMs: number }> = [];
+  for (const id of candidates) {
+    try {
+      const stat = await fs.lstat(path.join(directory, id + '.json'));
+      if (stat.isFile()) stamped.push({ id, mtimeMs: stat.mtimeMs });
+    } catch {
+      // Skip vanished or unreadable entries.
+    }
+  }
+  stamped.sort((a, b) => b.mtimeMs - a.mtimeMs || a.id.localeCompare(b.id));
+  return stamped.slice(0, maxCount).map(entry => entry.id);
 }
 
 /**
@@ -5210,17 +5454,23 @@ export async function statSessionAsset(
   }
 }
 
+/** Strict metadata check for `events.jsonl`: returns `null` only on `ENOENT`, `'error'` on symlinks/hardlinks/I/O errors. */
+async function statSessionEventsLogStrict(sessionId: string): Promise<EventsLogStat> {
+  assertSessionId(sessionId);
+  try {
+    const stat = await fs.lstat(path.join(sessionDir(sessionId), 'events.jsonl'), { bigint: true });
+    return regularUnlinkedStatSnapshot(stat) ?? 'error';
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? null : 'error';
+  }
+}
+
 /** Lightweight metadata check for validating cached reads derived from a session's `events.jsonl`. */
 export async function statSessionEventsLog(
   sessionId: string
 ): Promise<SessionFileStatSnapshot | null> {
-  assertSessionId(sessionId);
-  try {
-    const stat = await fs.lstat(path.join(sessionDir(sessionId), 'events.jsonl'), { bigint: true });
-    return regularUnlinkedStatSnapshot(stat);
-  } catch {
-    return null;
-  }
+  const result = await statSessionEventsLogStrict(sessionId);
+  return result === 'error' ? null : result;
 }
 
 export async function readAsset(
@@ -5372,6 +5622,7 @@ export async function deleteSession(id: string): Promise<void> {
     await entry.queue.catch(() => undefined);
     open.delete(id);
   }
+  latestQuestionCache.delete(id);
   await fs.rm(sessionDir(id), { recursive: true, force: true });
   for (const key of [...traceCache.keys()]) if (key.startsWith(`${id}\u0000`)) traceCache.delete(key);
   invalidateAssetUsage(id);

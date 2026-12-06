@@ -335,6 +335,8 @@ export interface UiPrefs {
   commitFlow?: CommitFlow;
   /** Browser for app-originated launches; connected source tabs retain placement ownership. */
   chatBrowser?: ChatBrowser;
+  /** Optional explicit Chrome profile directory name (e.g. `Profile 2`) for ChatGPT launches; never Profile 3/7. */
+  chatGptChromeProfile?: string;
   /** Where a minimized built-in browser window goes (default: the taskbar or Dock). */
   cosBrowserMinimize?: 'taskbar' | 'tray';
   /**

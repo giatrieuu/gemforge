@@ -5528,6 +5528,7 @@
         // Angular Gemini response. Gemini's native stop/generating proof is
         // authoritative here, together with the exact receipt and final row.
         CLF_DOM.conversationId() !== proof.conversationId) return null;
+    if (CLF_DOM.generating() && CLF_DOM.stopButton?.()) return null;
     const rows = CLF_DOM.messages();
     let userIndex = rows.findIndex(row => row.role === 'user' && row.id === proof.userMessageId);
     if (userIndex < 0 && (reproveGeminiResultUserRemount(proof, rows) || reproveGeminiRevivalUserRemount(proof, rows) || reproveGeminiOpeningUserRemount(proof, rows) || reproveGeminiPrimeUserRemount(proof, rows)))
@@ -5756,6 +5757,10 @@
       return;
     }
     const now = Date.now();
+    const allValidCalls = found.blocks.length > 0 && !CLF_DOM.generating() &&
+      found.blocks.every(block => !parseGeminiMcpCall(block).error);
+    const requiredSettleMs = allValidCalls ? 200 : 1200;
+    const recheckDelayMs = allValidCalls ? 250 : 1250;
     if (proof.signature !== found.signature) {
       proof.signature = found.signature;
       proof.stableSince = now;
@@ -5765,17 +5770,17 @@
       // the same exact ACK-owned user receipt, conversation, command and
       // live terminal assistant must still pass all checks at callback time.
       clearGeminiNativeSettleTimer();
-      scheduleGeminiNativeMcpRecheck(proof);
+      scheduleGeminiNativeMcpRecheck(proof, recheckDelayMs);
       return;
     }
-    if (now - proof.stableSince < 1200) {
-      scheduleGeminiNativeMcpRecheck(proof);
+    if (now - proof.stableSince < requiredSettleMs) {
+      scheduleGeminiNativeMcpRecheck(proof, Math.max(150, requiredSettleMs - (now - proof.stableSince) + 50));
       return;
     }
     const owner = { epoch: proof.epoch, conversationId: proof.conversationId, messageId: found.candidate.id };
     if (!geminiMcpOwnerCurrent(owner)) {
       reportGeminiMcpDiag('owner-blocked', describeGeminiMcpOwnerBlocked(owner), proof.conversationId);
-      scheduleGeminiNativeMcpRecheck(proof);
+      scheduleGeminiNativeMcpRecheck(proof, 300);
       return;
     }
     // Reading the catalog is preflight, not a tool execution. Do not consume
@@ -6559,7 +6564,7 @@
       const cmdCurAfterSend = commandCurrent();
       reportGeminiMcpDiag('result-send', `mode=${deliveryMode} chars=${fullResponse.length} sentChars=${response.length} sent=${sent ? 1 : 0} acc=${acceptedResultUser ? 1 : 0} cmdCur=${cmdCurAfterSend ? 1 : 0}`, ownerConversation);
       if (preserveContextResults && typeof TextEncoder === 'function')
-        reportGeminiMcpDiag('result-context-delivery', `bytes=${new TextEncoder().encode(response).byteLength + (attachmentNames?.length ? (wireBytes ?? 0) : 0)} accepted=${acceptedResultUser ? 1 : 0} mode=${deliveryMode}`, ownerConversation);
+        reportGeminiMcpDiag('result-context-delivery', `bytes=${new TextEncoder().encode(response).byteLength + (attachmentNames?.length ? (encodeFullResponse()?.byteLength ?? 0) : 0)} accepted=${acceptedResultUser ? 1 : 0} mode=${deliveryMode}`, ownerConversation);
       if (acceptedResultUser && cmdCurAfterSend) {
         // Producer-owned provenance: only the exact native Send receipt may
         // classify this stable row as an app result. Text markers grant nothing.

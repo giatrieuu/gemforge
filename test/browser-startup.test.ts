@@ -6,7 +6,7 @@ const open = vi.hoisted(() => vi.fn(async (_url: string): Promise<string | null>
 const running = vi.hoisted(() => vi.fn(async (): Promise<boolean | null> => null));
 const splitBuild = vi.hoisted(() => ({ stamp: null as string | null }));
 vi.mock('../src/main/bridge.js', () => ({ bridgeStatus: async () => ({ ...browser }), browserWakeConnected: () => browser.connected, startBridge: async () => true }));
-vi.mock('../src/main/browser.js', () => ({ openInPreferredBrowser: open, isPreferredBrowserRunning: running }));
+vi.mock('../src/main/browser.js', () => ({ openInPreferredBrowser: open, isPreferredBrowserRunning: running, resolveProviderChromeProfile: vi.fn(() => null) }));
 vi.mock('../src/main/extension-path.js', () => ({ splitGeminiExtensionBuild: () => splitBuild.stamp }));
 vi.mock('../src/main/connection.js', () => ({ connect: vi.fn(), getStatus: vi.fn(), onStatusChange: vi.fn() }));
 import { resetBrowserStartupForTests, wakeBrowserUrl } from '../src/main/browser-startup.js';

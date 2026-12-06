@@ -1,4 +1,5 @@
 import { toolDeclaration } from './tool-declarations.js';
+import { extractStructuralOutline } from './outline.js';
 import { registerPlanTool } from './plan-tool.js';
 import { registerUserRequestTools } from './user-request-tools.js';
 import { currentGeminiDocumentChildAuthorized, currentGeminiDocumentRead, currentGeminiDocumentRequest, goalWorkerChat, imageExportCapable } from '../bridge.js';
@@ -41,7 +42,7 @@ import {
 } from '../codex/view-image.js';
 import { logInfo, logWarn } from '../logger.js';
 import { SandboxError, isAbsoluteVirtualPath, isNativeWindowsPath, resolvePath, strayVirtualPath } from '../sandbox.js';
-import { currentWorkspace, primeWorkspace } from '../workspace.js';
+import { currentWorkspace, learnWorkspace, primeWorkspace } from '../workspace.js';
 import { getSessionProject } from '../projects.js';
 import { acceptAgentMutation, captureWorkerGitPorcelainSnapshot, measureSleepingWorkers, prepareDirtyWorktreeNotices, spawnAgentWorkers } from '../agent-admission.js';
 import { checkpointBeforePatch } from '../checkpoints/index.js';
@@ -324,12 +325,16 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               .optional()
               .describe(
                 `Per-file text cap: default ${formatBytes(DEFAULT_READ_BYTES)}, max ${formatBytes(MAX_READ_BYTES)}.`
-              )
+              ),
+            mode: z
+              .enum(['full', 'outline'])
+              .optional()
+              .describe('Default "full". Use "outline" for compact AST symbol signatures and Lstart-Lend spans on large files.')
           })
           .strict(),
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
       }), readPathDescription),
-      async ({ paths, start_line, end_line, max_bytes }) =>
+      async ({ paths, start_line, end_line, max_bytes, mode }) =>
         guard('read', async () => {
           if (!caps.read && !caps.browse && !caps.metadata) {
             return fail(
@@ -396,22 +401,85 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           let imageBytes = 0;
           let failures = 0;
           let successes = 0;
+          const readMode = mode ?? 'full';
+          const perTargetCap = max_bytes ?? DEFAULT_READ_BYTES;
 
-          for (const target of targets) {
+          // Fetch non-image targets with bounded 8-way concurrency when >1 path is requested, then
+          // fold strictly in `0..targets.length-1` order so byte/image caps remain deterministic.
+          // Images stay sequential inside the fold loop so `MAX_READ_IMAGES` is enforced pre-decode.
+          type TargetOutcome =
+            | { ok: true; requestedMaxBytes: number; section: Awaited<ReturnType<typeof readOne>> }
+            | { ok: false; err: unknown };
+          const preloaded = new Array<TargetOutcome | undefined>(targets.length);
+          const preloadCap = Math.min(perTargetCap, MAX_READ_BYTES);
+          const isAbsTarget = (p: string): boolean => isAbsoluteVirtualPath(p) || isNativeWindowsPath(p);
+          const hasMixedPaths = targets.some(t => !isAbsTarget(t.path)) && targets.some(t => isAbsTarget(t.path));
+          if (targets.length > 1 && !hasMixedPaths) {
+            const concurrency = Math.min(8, targets.length);
+            let cursor = 0;
+            let preloadedBytes = 0;
+            await Promise.all(
+              Array.from({ length: concurrency }, async () => {
+                for (;;) {
+                  if (preloadedBytes >= MAX_READ_BYTES) return;
+                  const index = cursor++;
+                  if (index >= targets.length) return;
+                  const target = targets[index]!;
+                  if (IMAGE_EXTENSIONS.has(nodePath.extname(target.path).toLowerCase())) continue;
+                  try {
+                    const section = await readOne(target.path, {
+                      roots: ctx.roots,
+                      canRead: caps.read,
+                      canBrowse: caps.browse,
+                      startLine: target.range ? target.range.start : start_line,
+                      endLine: target.range ? target.range.end : end_line,
+                      maxBytes: preloadCap,
+                      imageBytes: 0,
+                      mode: readMode,
+                      deferLearn: true
+                    });
+                    preloaded[index] = { ok: true, requestedMaxBytes: preloadCap, section };
+                    preloadedBytes += section.bytes;
+                  } catch (err) {
+                    preloaded[index] = { ok: false, err };
+                  }
+                }
+              })
+            );
+          }
+
+          for (let i = 0; i < targets.length; i++) {
+            const target = targets[i]!;
             if (remaining <= 0) {
               sections.push('(output cap reached; read the remaining paths in another call)');
               break;
             }
+            const allowedBytes = Math.min(perTargetCap, remaining);
+            const allowedImageBytes = images.length < MAX_READ_IMAGES ? MAX_READ_IMAGE_BYTES - imageBytes : 0;
             try {
-              const section = await readOne(target.path, {
-                roots: ctx.roots,
-                canRead: caps.read,
-                canBrowse: caps.browse,
-                startLine: target.range ? target.range.start : start_line,
-                endLine: target.range ? target.range.end : end_line,
-                maxBytes: Math.min(max_bytes ?? DEFAULT_READ_BYTES, remaining),
-                imageBytes: images.length < MAX_READ_IMAGES ? MAX_READ_IMAGE_BYTES - imageBytes : 0
-              });
+              const cached = preloaded[i];
+              let section: Awaited<ReturnType<typeof readOne>>;
+              if (cached && cached.ok &&
+                  (cached.requestedMaxBytes === allowedBytes || cached.section.bytes <= allowedBytes) &&
+                  !cached.section.image) {
+                section = cached.section;
+              } else if (cached && !cached.ok &&
+                  !(allowedImageBytes > 0 && cached.err instanceof Error &&
+                    cached.err.message.startsWith('Read image output cap reached'))) {
+                throw cached.err;
+              } else {
+                section = await readOne(target.path, {
+                  roots: ctx.roots,
+                  canRead: caps.read,
+                  canBrowse: caps.browse,
+                  startLine: target.range ? target.range.start : start_line,
+                  endLine: target.range ? target.range.end : end_line,
+                  maxBytes: allowedBytes,
+                  imageBytes: allowedImageBytes,
+                  mode: readMode
+                });
+              }
+              if (section.learned) await learnWorkspace(section.learned);
               remaining -= section.bytes;
               successes++;
               sections.push(section.text);
@@ -591,7 +659,19 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               .string()
               .max(1000)
               .refine((value) => value.trim().length > 0, 'query must contain non-whitespace text')
-              .describe('Text to look for'),
+              .optional()
+              .describe('Text to look for (or pass `queries` for a multi-pattern single-pass search).'),
+            queries: z
+              .array(
+                z
+                  .string()
+                  .max(1000)
+                  .refine((value) => value.trim().length > 0, 'each query must contain non-whitespace text')
+              )
+              .min(1)
+              .max(16)
+              .optional()
+              .describe('Up to 16 patterns matched in a single ripgrep pass.'),
             path: pathArg
               .optional()
               .describe('File or folder to search. Virtual paths and absolute native paths inside approved roots are accepted. Defaults to every approved root.'),
@@ -607,6 +687,13 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             max_results: z.number().int().min(1).max(500).optional().describe('Default 50.')
           })
           .superRefine((input, ctx) => {
+            if (input.query === undefined && (!input.queries || input.queries.length === 0)) {
+              ctx.addIssue({
+                code: 'custom',
+                path: ['query'],
+                message: 'query must contain non-whitespace text'
+              });
+            }
             if ((input.mode ?? 'name') !== 'content' && input.regex === true) {
               ctx.addIssue({
                 code: 'custom',
@@ -618,8 +705,15 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           .strict(),
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
       })),
-      async ({ query, path: p, mode, include, exclude, case_sensitive, regex, max_results }) =>
+      async ({ query, queries, path: p, mode, include, exclude, case_sensitive, regex, max_results }) =>
         reg.guarded('search', 'find', async () => {
+          const patternList = [
+            ...(query !== undefined ? [query] : []),
+            ...(queries ?? [])
+          ];
+          const uniquePatterns = [...new Set(patternList)];
+          const primaryQuery = uniquePatterns[0] ?? '';
+          const multiQueries = uniquePatterns.length > 1 ? uniquePatterns : undefined;
           const limit = Math.min(500, Math.max(1, Math.floor(max_results ?? 50)));
           const deadline = Date.now() + 10_000;
           const scopes: Array<{ real: string; virtual: string; server?: ProjectFs }> = [];
@@ -637,7 +731,8 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             }
             if (isFile) {
               const outcome = await searchOneFile(resolved.real, resolved.virtual, {
-                query,
+                query: primaryQuery,
+                ...(multiQueries ? { queries: multiQueries } : {}),
                 mode: mode ?? 'name',
                 include,
                 caseSensitive: case_sensitive === true,
@@ -699,7 +794,8 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             const request = {
               realDir: scope.real,
               virtualDir: scope.virtual,
-              query,
+              query: primaryQuery,
+              ...(multiQueries ? { queries: multiQueries } : {}),
               mode: mode ?? 'name',
               include,
               exclude: exclude ?? DEFAULT_EXCLUDES,
@@ -2329,7 +2425,15 @@ async function resolvePatchPaths(
     // An untouched initial Update/Delete keeps the old strict Not-found behaviour. Once an
     // earlier hunk has established presence/absence, the verifier owns the sequential verdict.
     if (requireExisting && state === undefined) {
-      resolved = await resolveIn(roots, spelledPath, { base: baseVirtual, allowMissing: false, remote: true });
+      try {
+        await fsForRoot(resolved.root).getMetadata(resolved.real);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          throw new SandboxError(`Not found: ${resolved.virtual}`);
+        }
+        resolved = await resolveIn(roots, spelledPath, { base: baseVirtual, allowMissing: false, remote: true });
+      }
     }
     touchedRoots.set(resolved.root.name, resolved.root);
     realBySpelling.set(spelledPath, resolved.real);
@@ -2490,6 +2594,8 @@ interface ReadOneOptions {
   endLine?: number;
   maxBytes: number;
   imageBytes: number;
+  mode?: 'full' | 'outline';
+  deferLearn?: boolean;
 }
 
 interface ReadTarget {
@@ -2592,7 +2698,13 @@ async function pathUnderNamedRoot(roots: Root[], requested: string): Promise<str
 async function readOne(
   requested: string,
   options: ReadOneOptions
-): Promise<{ text: string; bytes: number; image?: { data: string; mimeType: string }; contextFile?: string }> {
+): Promise<{
+  text: string;
+  bytes: number;
+  image?: { data: string; mimeType: string };
+  contextFile?: string;
+  learned?: Awaited<ReturnType<typeof resolveIn>>;
+}> {
   // The virtual root itself: a model that has not looked yet naturally starts at "/", and "Path
   // is empty" left it guessing the names. The shared folders are what "/" contains.
   if (typeof requested === 'string' && (process.platform === 'win32' ? /^[/\\]+$/ : /^\/+$/).test(requested.trim())) {
@@ -2604,13 +2716,18 @@ async function readOne(
       : `--- / — ${options.roots.length} entr${options.roots.length === 1 ? 'y' : 'ies'}, one level ---\n${options.roots.map(root => `d ${root.name}`).join('\n')}`;
     return { text, bytes: Buffer.byteLength(text, 'utf8') };
   }
-  const resolved = await resolveIn(options.roots, requested, { access: 'read', remote: true });
+  const resolved = await resolveIn(options.roots, requested, { access: 'read', remote: true, learn: !options.deferLearn });
+  // Match resolveIn: never learn synthetic roots (`/user-skills/...`, `/memory/MEMORY.md`) as a workspace.
+  const learned = options.deferLearn && options.roots.includes(resolved.root) &&
+      (isAbsoluteVirtualPath(requested) || isNativeWindowsPath(requested))
+    ? { learned: resolved }
+    : {};
   const projectFs = fsForRoot(resolved.root);
   const info = await statInfo(resolved.real, resolved.virtual, { scanContent: !options.canRead, fs: projectFs });
 
   if (info.type === 'directory') {
     if (!options.canBrowse) {
-      return { text: `--- ${resolved.virtual} ---\nTOOL_DISABLED: listing folders needs the Browse folders permission.`, bytes: 0 };
+      return { text: `--- ${resolved.virtual} ---\nTOOL_DISABLED: listing folders needs the Browse folders permission.`, bytes: 0, ...learned };
     }
     const { entries, truncated } = await listDirectoryLevel(resolved.real, resolved.virtual, MAX_DIR_ENTRIES, true, projectFs);
     const prefixLength = resolved.virtual.length + 1;
@@ -2628,19 +2745,19 @@ async function readOne(
       entries.length === 0
         ? `--- ${resolved.virtual} — empty folder ---`
         : `--- ${resolved.virtual} — ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}, one level ---\n${body}${note}`;
-    return { text, bytes: Buffer.byteLength(text, 'utf8') };
+    return { text, bytes: Buffer.byteLength(text, 'utf8'), ...learned };
   }
 
   if (info.type !== 'file') {
     const text = `--- ${resolved.virtual} ---\n${formatFileInfo(info)}\nNot a regular file, so there is nothing to read.`;
-    return { text, bytes: Buffer.byteLength(text, 'utf8') };
+    return { text, bytes: Buffer.byteLength(text, 'utf8'), ...learned };
   }
 
   if (!options.canRead) {
     // Metadata without content is a real answer when the user granted exactly that, and it
     // is strictly better than refusing the path outright.
     const text = `--- ${resolved.virtual} ---\n${formatFileInfo(info)}\n(file contents need the Read files permission)`;
-    return { text, bytes: Buffer.byteLength(text, 'utf8') };
+    return { text, bytes: Buffer.byteLength(text, 'utf8'), ...learned };
   }
 
   const extension = nodePath.extname(resolved.virtual).toLowerCase();
@@ -2664,7 +2781,8 @@ async function readOne(
     return {
       text,
       bytes: Buffer.byteLength(text, 'utf8'),
-      image: { data: image.base64, mimeType: image.mimeType }
+      image: { data: image.base64, mimeType: image.mimeType },
+      ...learned
     };
   }
 
@@ -2674,15 +2792,16 @@ async function readOne(
     const text =
       `--- ${resolved.virtual} ---\n${formatFileInfo(info)}\n` +
       'Binary file, so its bytes are not returned. Use exec_command if you need to inspect or convert it.';
-    return { text, bytes: Buffer.byteLength(text, 'utf8') };
+    return { text, bytes: Buffer.byteLength(text, 'utf8'), ...learned };
   }
 
+  const wantOutline = options.mode === 'outline' && options.startLine === undefined && options.endLine === undefined;
   let result;
   try {
     result = await readTextFile(resolved.real, {
       startLine: options.startLine,
       endLine: options.endLine,
-      maxBytes: options.maxBytes,
+      maxBytes: wantOutline ? MAX_READ_BYTES : options.maxBytes,
       fs: projectFs
     });
   } catch (error) {
@@ -2691,7 +2810,17 @@ async function readOne(
     const text =
       `--- ${resolved.virtual} ---\n${formatFileInfo(info)}\n` +
       'Binary file, so its bytes are not returned. Use exec_command if you need to inspect or convert it.';
-    return { text, bytes: Buffer.byteLength(text, 'utf8') };
+    return { text, bytes: Buffer.byteLength(text, 'utf8'), ...learned };
+  }
+  if (wantOutline) {
+    const outlineMaxChars = Math.min(16_000, Math.max(512, options.maxBytes));
+    const outlineBody = extractStructuralOutline(result.text, resolved.virtual, outlineMaxChars, info.bytes);
+    const totalLabel = result.totalLines === null ? '' : `${result.totalLines} lines, `;
+    const truncNote = result.truncated ? `\n(file exceeded ${formatBytes(MAX_READ_BYTES)} outline scan cap; tail symbols omitted)` : '';
+    const header = `--- ${resolved.virtual} — outline (${totalLabel}${formatBytes(info.bytes)}, modified ${info.modified}) ---`;
+    const text = `${header}\n${outlineBody}${truncNote}`;
+    noteDetail('outline');
+    return { text, bytes: Buffer.byteLength(text, 'utf8'), ...learned };
   }
   if (result.lastLine >= result.firstLine) noteDetail(`lines ${result.firstLine}–${result.lastLine}`);
   /*
@@ -2740,7 +2869,8 @@ async function readOne(
     // Charge the aggregate call budget for what is actually serialized, including headers and
     // line-number prefixes. Counting only raw file bytes let thousands of short lines amplify a
     // nominal 512 KiB cap into a multi-megabyte MCP response.
-    bytes: Buffer.byteLength(text, 'utf8')
+    bytes: Buffer.byteLength(text, 'utf8'),
+    ...learned
   };
 }
 

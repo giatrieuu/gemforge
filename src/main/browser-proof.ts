@@ -13,10 +13,18 @@
  */
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { isAllowedChromeProfileDirectory } from './gemini-chrome-profiles.js';
 import { logWarn } from './logger.js';
 
 /** The last answer ChatGPT gave there, kept as yes (`signedInAt`), no (`signedOutAt`) or neither. */
-type Proof = { browserId: string; version: string; installedAt: number; signedInAt: number | null; signedOutAt: number | null };
+type Proof = {
+  browserId: string;
+  version: string;
+  installedAt: number;
+  signedInAt: number | null;
+  signedOutAt: number | null;
+  chromeProfile?: string | null;
+};
 
 let filePath = '';
 let proof: Proof | null = null;
@@ -37,8 +45,10 @@ export async function loadBrowserProof(): Promise<void> {
     if (value && typeof value.browserId === 'string' && /^[a-z0-9]{16,64}$/.test(value.browserId) &&
         typeof value.version === 'string' && value.version.length <= 32 && time(value.installedAt) !== null) {
       const signedInAt = time(value.signedInAt);
+      const chromeProfile = isAllowedChromeProfileDirectory(value.chromeProfile) ? value.chromeProfile : null;
       proof = { browserId: value.browserId, version: value.version, installedAt: time(value.installedAt)!, signedInAt,
-        signedOutAt: signedInAt === null ? time(value.signedOutAt) : null };
+        signedOutAt: signedInAt === null ? time(value.signedOutAt) : null,
+        ...(chromeProfile ? { chromeProfile } : {}) };
     }
   } catch (error) {
     // Missing on a first run; anything unreadable is only lost evidence, never a wrong answer.
@@ -64,9 +74,24 @@ function persist(): void {
 /** An authenticated request from the extension in the person's own browser. True when the proof changed. */
 export function noteExternalInstalled(browserId: string, version: string, at = Date.now()): boolean {
   if (proof && proof.browserId === browserId && proof.version === version) return false;
-  // Another instance (another browser or profile) proves nothing about the old one's login.
+  // Another instance (another browser or profile) proves nothing about the old one's login or Chrome profile.
   const same = proof?.browserId === browserId;
-  proof = { browserId, version, installedAt: at, signedInAt: same ? proof!.signedInAt : null, signedOutAt: same ? proof!.signedOutAt : null };
+  const chromeProfile = same && isAllowedChromeProfileDirectory(proof?.chromeProfile) ? proof!.chromeProfile : undefined;
+  proof = {
+    browserId, version, installedAt: at,
+    signedInAt: same ? proof!.signedInAt : null,
+    signedOutAt: same ? proof!.signedOutAt : null,
+    ...(chromeProfile ? { chromeProfile } : {})
+  };
+  persist();
+  return true;
+}
+
+/** Records the verified Chrome profile directory (e.g. `Profile 2`) hosting the ordinary ChatGPT companion. */
+export function noteExternalChromeProfile(browserId: string, chromeProfile: string): boolean {
+  if (!proof || proof.browserId !== browserId || !isAllowedChromeProfileDirectory(chromeProfile)) return false;
+  if (proof.chromeProfile === chromeProfile) return false;
+  proof.chromeProfile = chromeProfile;
   persist();
   return true;
 }
@@ -87,9 +112,13 @@ export function noteExternalSignedIn(browserId: string, signedIn: boolean, at = 
 }
 
 /** The lasting evidence for the person's own browser, or null. `signedIn` null: never answered. */
-export function externalBrowserProof(): { browserId: string; version: string; signedIn: boolean | null } | null {
-  return proof && { browserId: proof.browserId, version: proof.version,
-    signedIn: proof.signedInAt !== null ? true : proof.signedOutAt !== null ? false : null };
+export function externalBrowserProof(): { browserId: string; version: string; signedIn: boolean | null; chromeProfile?: string | null } | null {
+  return proof && {
+    browserId: proof.browserId,
+    version: proof.version,
+    signedIn: proof.signedInAt !== null ? true : proof.signedOutAt !== null ? false : null,
+    ...(proof.chromeProfile ? { chromeProfile: proof.chromeProfile } : {})
+  };
 }
 
 /** For tests: wait for the file to settle. */

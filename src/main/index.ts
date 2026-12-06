@@ -133,7 +133,7 @@ import { applyStagedUpdate, ELEVATION_ANSWER_MS, installingVersion, onInstallerT
 import { setUpdateProgressStep, showUpdateProgress, untilInstallerTakesOver } from './update-progress.js';
 import { resumeUpdateRefresh } from './update-all.js';
 import { UI_BASE_ZOOM, windowLayoutForDisplays, windowPlacementWasMaximized, titleBarOverlayForTheme, windowBackgroundForTheme } from './window-layout.js';
-import { openInPreferredBrowser } from './browser.js';
+import { openInPreferredBrowser, resolveProviderChromeProfile } from './browser.js';
 import { loadedCosBrowser, onCosBrowserLoaded, syncCosBrowser } from './cos-browser/selection.js';
 import {
   applyLoginStartup,
@@ -814,9 +814,12 @@ void app.whenReady().then(async () => {
     refuseStagingOsBrowserFallback(geminiStagingData);
     // Let the command owner report launch failure; another browser may belong to another account.
     const isolated = stagingChromeProfileForBrowserFallback();
+    const chatGptProfile = !isolated && url.startsWith('https://chatgpt.com/')
+      ? resolveProviderChromeProfile('chatgpt')
+      : null;
     await openInPreferredBrowser(url, isolated
       ? { browser: 'chrome', isolatedChromeProfile: isolated }
-      : {});
+      : chatGptProfile ? { chromeProfileDirectory: chatGptProfile } : {});
   });
   setGeminiLocalMcpEnsurer(() => ensureGeminiLocalMcpReady());
 

@@ -1813,6 +1813,9 @@ async function fileToolCall(input: ToolCallInput, target: Target): Promise<ToolC
       // activity to the bridge. Only exact request proof may trigger those effects.
       return call;
     }
+    if (input.nested === true && input.endsActivity !== true) {
+      return call;
+    }
     const reopenedTurnId = input.endsActivity === true ? null : await serializeObservations(target.conversationId ?? sessionId, () => reopenFalselyEndedTurn(
       sessionId,
       target.conversationId,

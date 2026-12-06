@@ -530,10 +530,57 @@ var CLF_DOM = (() => {
       }
       return '';
     }, '');
-    const messageText = node => {
+    let geminiTurnTextCache = new WeakMap();
+    const invalidateGeminiTurnTarget = target => {
+      if (!target) return;
+      let cur = target.nodeType === 1 ? target : target.parentElement;
+      while (cur) {
+        if (roleOf(cur)) {
+          geminiTurnTextCache.delete(cur);
+        }
+        cur = cur.parentElement;
+      }
+    };
+    const geminiTurnTextObserver = typeof MutationObserver === 'function' && document?.documentElement
+      ? (() => {
+          try {
+            const obs = new MutationObserver(records => {
+              for (const rec of records) {
+                invalidateGeminiTurnTarget(rec.target);
+                if (rec.removedNodes) {
+                  for (const removed of rec.removedNodes) invalidateGeminiTurnTarget(removed);
+                }
+              }
+            });
+            obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'style', 'class', 'aria-hidden'] });
+            return obs;
+          } catch {
+            return null;
+          }
+        })()
+      : null;
+    const drainGeminiTurnMutations = () => {
+      if (!geminiTurnTextObserver) return;
+      const pending = geminiTurnTextObserver.takeRecords();
+      for (const rec of pending) {
+        invalidateGeminiTurnTarget(rec.target);
+        if (rec.removedNodes) {
+          for (const removed of rec.removedNodes) invalidateGeminiTurnTarget(removed);
+        }
+      }
+    };
+    const computeMessageText = node => {
       if (roleOf(node) === 'user') return textIn(node, USER_TEXT);
       const taskBody = assistantTaskBodyText(node);
       return taskBody || textIn(node, ASSISTANT_TEXT);
+    };
+    const messageText = node => {
+      if (!node || !geminiTurnTextObserver || node.isConnected === false) return computeMessageText(node);
+      drainGeminiTurnMutations();
+      if (geminiTurnTextCache.has(node)) return geminiTurnTextCache.get(node);
+      const value = computeMessageText(node);
+      if (typeof value === 'string' && value.length > 0) geminiTurnTextCache.set(node, value);
+      return value;
     };
     // Gemini may render a long Quill prompt with different DOM text forms.
     // Record only bounded lengths and relative match positions, never either
@@ -559,6 +606,8 @@ var CLF_DOM = (() => {
     });
     const turnIdOf = node => safe(() => {
       if (!roleOf(node)) return null;
+      const stamped = String(node?.getAttribute?.('data-turn-key') || '').trim();
+      if (stamped) return stamped.slice(0, 200);
       const index = turnNodes().indexOf(node);
       return ensureTurnId(node, index < 0 ? 0 : index);
     }, null);
@@ -2311,7 +2360,10 @@ var CLF_DOM = (() => {
       nativeResponseFailure,
       messagesIn,
       mcpCodeBlocks,
-      sectionSignature: node => `${messageText(node).length}|${messageText(node).slice(-96)}`,
+      sectionSignature: node => {
+        const text = messageText(node);
+        return `${text.length}|${text.slice(-96)}`;
+      },
       generating,
       approvalWaiting: no,
       approvalCard: none,

@@ -3465,7 +3465,6 @@ it('chains Core read to agents.message and agents.finish only through each fresh
   let clicks = 0;
   fixture.win.document.querySelector('.send-button').addEventListener('click', () => {
     clicks++;
-    const currentClick = clicks;
     const resultText = editor.textContent;
     fixture.win.setTimeout(() => {
       const user = fixture.win.document.createElement('user-query');
@@ -3477,20 +3476,21 @@ it('chains Core read to agents.message and agents.finish only through each fresh
       editor.textContent = '';
       editor.innerText = '';
       editor.dispatchEvent(new fixture.win.InputEvent('input', { bubbles: true }));
-      if (currentClick > 2) return;
-      const response = fixture.win.document.createElement('model-response');
-      const message = fixture.win.document.createElement('message-content');
-      const code = fixture.win.document.createElement('code');
-      code.className = 'language-cos-mcp';
-      code.textContent = JSON.stringify({ surface: 'core', name: 'agents',
-        arguments: currentClick === 1
-          ? { action: 'message', to: 'prime', text: 'Read confirmed from authenticated tool result' }
-          : { action: 'finish', result: 'Read-only verification completed' } });
-      const pre = fixture.win.document.createElement('pre');
-      pre.append(code); message.append(pre); response.append(message);
-      fixture.win.document.querySelector('main').append(response);
     }, 0);
   });
+  const appendNextResponse = (currentClick: number) => {
+    const response = fixture.win.document.createElement('model-response');
+    const message = fixture.win.document.createElement('message-content');
+    const code = fixture.win.document.createElement('code');
+    code.className = 'language-cos-mcp';
+    code.textContent = JSON.stringify({ surface: 'core', name: 'agents',
+      arguments: currentClick === 1
+        ? { action: 'message', to: 'prime', text: 'Read confirmed from authenticated tool result' }
+        : { action: 'finish', result: 'Read-only verification completed' } });
+    const pre = fixture.win.document.createElement('pre');
+    pre.append(code); message.append(pre); response.append(message);
+    fixture.win.document.querySelector('main').append(response);
+  };
   await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
   fixture.hook().observe();
   const receipt = fixture.win.CLF_DOM.messages().find((row: any) => row.role === 'user').id;
@@ -3498,15 +3498,16 @@ it('chains Core read to agents.message and agents.finish only through each fresh
   for (const [index, name] of ['read', 'agents', 'agents'].entries()) {
     fixture.hook().observe();
     await fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
-    await new Promise(resolve => setTimeout(resolve, 1250));
-    fixture.hook().observe();
-    await fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
-    await vi.waitFor(() => expect(fixture.bridgeCalls).toHaveLength(index + 1));
-    await vi.waitFor(() => expect(clicks).toBe(index + 1));
+    await vi.waitFor(() => expect(fixture.bridgeCalls).toHaveLength(index + 1), { timeout: 2000 });
+    await vi.waitFor(() => expect(clicks).toBe(index + 1), { timeout: 2000 });
     expect(fixture.bridgeCalls[index].name).toBe(name);
     if (index === 1) expect(fixture.bridgeCalls[index].arguments.action).toBe('message');
     if (index === 2) expect(fixture.bridgeCalls[index].arguments.action).toBe('finish');
-    if (index < 2) await vi.waitFor(() => expect(fixture.win.CLF_DOM.messages().at(-1)?.role).toBe('assistant'));
+    if (index < 2) {
+      await vi.waitFor(() => expect(fixture.win.CLF_DOM.messages().at(-1)?.role).toBe('user'), { timeout: 2000 });
+      appendNextResponse(index + 1);
+      await vi.waitFor(() => expect(fixture.win.CLF_DOM.messages().at(-1)?.role).toBe('assistant'));
+    }
   }
   await fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
   expect(fixture.bridgeCalls).toHaveLength(3);
@@ -4117,10 +4118,10 @@ it('dispatches a settled Gemini Prime cos-mcp block via unthrottled settle_wake 
   await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
   fixture.hook().observe();
   // Simulate Chrome intensive timer throttling on a hidden/occluded Windows 11 tab:
-  // page setTimeout with >= 1000ms never fires, so ONLY settle_wake can wake dispatch.
+  // page setTimeout with >= 200ms never fires, so ONLY settle_wake can wake dispatch.
   const origWinSetTimeout = fixture.win.setTimeout.bind(fixture.win);
   fixture.win.setTimeout = ((fn: any, ms?: number, ...rest: any[]) => {
-    if (Number(ms) >= 1000) return 999999;
+    if (Number(ms) >= 200) return 999999;
     return origWinSetTimeout(fn, ms, ...rest);
   }) as any;
   const receipt = fixture.win.CLF_DOM.messages()[0].id;

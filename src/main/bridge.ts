@@ -6,7 +6,9 @@ import { armRotationFence, clearRotationFence, FENCE_MS, restoreRotationFences, 
 import { clearOwedContinue, noteOwedActivity, noteOwedContinue, type OwedDeps } from './owed-continue.js';
 import { conversationProgress } from './session/progress.js';
 import { cosSignInTransfer, SignInTransferError } from './cos-browser/sign-in-transfer.js';
-import { externalBrowserProof, noteExternalInstalled, noteExternalSignedIn, resetBrowserProofForTests } from './browser-proof.js';
+import { externalBrowserProof, noteExternalChromeProfile, noteExternalInstalled, noteExternalSignedIn, resetBrowserProofForTests } from './browser-proof.js';
+import { resolveProviderChromeProfile } from './browser.js';
+import { findChromeProfileForExtensionBrowserId } from './gemini-chrome-profiles.js';
 import { notePluginInstalled, notePluginMissing } from './connector-proof.js';
 import { connectorNames } from '../shared/connector-names.js';
 import { connectorApps, conversationCreatedAt, noteAppSightings, type AppSighting } from './connector-identity.js';
@@ -17,7 +19,7 @@ import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
 import { MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../shared/user-prompt.js';
 import { CONVERSATION_DELETED } from '../shared/chat-error.js';
 import { prepareSessionPrompt } from './session/prompt.js';
-import { archiveToolOverflowDocument, currentToolContextReference, recordedToolContextOriginal } from './session/input-history.js';
+import { archiveToolOverflowDocument, currentToolContextReference, recordedToolContextOriginal, sessionLineageIncludes } from './session/input-history.js';
 import { automaticLogOutline, geminiContextWireBytes, CONTEXT_INSPECTION_SOFT_BYTES } from './session/context-inspection.js';
 import { isPathInsideDir } from './project-lock.js';
 import { captureWorkerGitPorcelainSnapshot } from './agent-admission.js';
@@ -1508,9 +1510,12 @@ async function contextDocumentCurrent(
       // A durable asset alone is not a disclosure grant. Only a published
       // original receipt can authorize a newly requested G2 page.
       const owner = mcpBridgeCallRecords.get(origin.requestId.slice('cosmcp_'.length));
+      const lineageSession = await getSession(proof.sessionId);
       if (!owner || mcpBridgeCallsInFlight.has(owner.key) || owner.state !== 'completed' || owner.response?.status !== 200 ||
           owner.contextDocument?.attachmentId !== bound!.attachmentId || owner.contextDocument.sha256 !== bound!.sha256 ||
-          owner.contextDelivery?.conversationId !== input.conversationId || owner.contextDelivery.tool !== origin.tool ||
+          !lineageSession || lineageSession.conversationId !== input.conversationId ||
+          !sessionLineageIncludes(lineageSession, owner.contextDelivery?.conversationId) ||
+          owner.contextDelivery?.tool !== origin.tool ||
           (owner.contextDelivery.surface ?? 'core') !== (origin.surface ?? 'core')) return false;
       originScope = owner.contextReadScope;
     }
@@ -1544,7 +1549,11 @@ async function isScopedNonContextOverflowReadable(
   conversationId: string,
   ref: ToolDocumentReference
 ): Promise<boolean> {
-  if (!ref.contextScope || ref.contextScope.conversationId !== conversationId) return false;
+  if (!ref.contextScope) return false;
+  const liveSession = await getSession(sessionId);
+  if (!liveSession || liveSession.conversationId !== conversationId || !sessionLineageIncludes(liveSession, ref.contextScope.conversationId)) {
+    return false;
+  }
   const ownerKey = ref.contextScope.requestId.slice('cosmcp_'.length);
   const owner = mcpBridgeCallRecords.get(ownerKey);
   if (!owner || mcpBridgeCallsInFlight.has(owner.key) || owner.state !== 'completed' ||
@@ -2638,12 +2647,15 @@ function geminiInputPermitted(entry: Pick<import('./session/input.js').InputEntr
 }
 
 function dedicatedGeminiCompanion(req: http.IncomingMessage, tier = mainGeminiRequestTier(req)): boolean {
-  // On the Windows split install, a browser restart may lose the session grant.
-  // The distinct dedicated build still cannot take ordinary browser work.
-  // Any enrolled Gemini slot (active or backup) is also a dedicated Gemini companion.
+  // On a browser restart, the session grant waits for disk-challenge renewal.
+  // Any enrolled Gemini slot's browserId (active or backup) stays blocked from taking
+  // ordinary ChatGPT work even before `x-extension-gemini-proof` arrives (never granting
+  // Gemini work without the proof).
   const build = extensionBuildOf(req);
-  return tier !== null || mainGeminiRequestSlot(req) !== null || (req.headers['x-extension-host'] === 'browser' &&
-    build !== null && build === shippedExtensionBuild() && build === splitGeminiExtensionBuild());
+  return tier !== null || mainGeminiRequestSlot(req) !== null ||
+    (process.env.COS_GEMINI_STAGING !== '1' && mainGeminiBrowserOwner.slotIdForBrowserId(browserOf(req)) !== null) ||
+    (req.headers['x-extension-host'] === 'browser' &&
+      build !== null && build === shippedExtensionBuild() && build === splitGeminiExtensionBuild());
 }
 
 function geminiStopPermitted(
@@ -2664,7 +2676,9 @@ function geminiStopPermitted(
 }
 
 function needsOrdinaryChromeCompanion(): boolean {
-  return (getConfig().ui.chatBrowser ?? 'chrome') === 'chrome' && splitGeminiExtensionBuild() !== null;
+  return (getConfig().ui.chatBrowser ?? 'chrome') === 'chrome' &&
+    resolveProviderChromeProfile('chatgpt') === null &&
+    (splitGeminiExtensionBuild() !== null || mainGeminiBrowserOwner.hasEnrolledChromeProfile());
 }
 const browserSeenAt = new Map<string, number>();
 /** Until when a browser's extension reloads into a new build; it takes no new message meanwhile. */
@@ -2755,7 +2769,8 @@ function logUpdateHold(hold: string, line: string): void {
  */
 const REVEAL_COLLECT_MS = 4_000;
 const revealBrowsers = new Map<string, number>();
-const pendingReveals: Array<{ conversationId: string; settle: (shown: boolean) => void }> = [];
+const geminiRevealBrowsers = new Map<string, number>();
+const pendingReveals: Array<{ conversationId: string; provider: ChatProvider; slotId: string | null; settle: (shown: boolean) => void }> = [];
 
 /** Browsers whose extension can fetch a generated image's original for the image export (#889). */
 const imageExportBrowsers = new Map<string, number>();
@@ -2764,16 +2779,21 @@ export function imageExportCapable(): boolean {
   return browserWakeConnected() && [...imageExportBrowsers.values()].some(at => now - at < OPENING_CUSTODY_MS);
 }
 
-function revealCapable(): boolean {
+function revealCapable(provider: ChatProvider = 'chatgpt'): boolean {
   const now = Date.now();
-  return [...revealBrowsers.values()].some(at => now - at < OPENING_CUSTODY_MS);
+  const browsers = provider === 'gemini' ? geminiRevealBrowsers : revealBrowsers;
+  return [...browsers.values()].some(at => now - at < OPENING_CUSTODY_MS);
 }
 
-/** Resolves true once a browser took the chat, false when the caller should open it itself. */
-export function revealChatInBrowser(conversationId: string): Promise<boolean> {
-  if (!browserWakeConnected() || !revealCapable()) return Promise.resolve(false);
+/** Resolves true once a matching-provider browser took the chat, false when the caller should open it itself. */
+export function revealChatInBrowser(
+  conversationId: string,
+  provider: ChatProvider = 'chatgpt',
+  slotId?: string | null
+): Promise<boolean> {
+  if (!browserWakeConnected() || !revealCapable(provider)) return Promise.resolve(false);
   return new Promise(resolve => {
-    const entry = { conversationId, settle: (shown: boolean) => { clearTimeout(timer); resolve(shown); } };
+    const entry = { conversationId, provider, slotId: slotId ?? null, settle: (shown: boolean) => { clearTimeout(timer); resolve(shown); } };
     const timer = setTimeout(() => {
       const index = pendingReveals.indexOf(entry);
       if (index >= 0) pendingReveals.splice(index, 1);
@@ -2786,7 +2806,20 @@ export function revealChatInBrowser(conversationId: string): Promise<boolean> {
 }
 
 function takeReveals(browser: string | null): string[] {
-  const taken = pendingReveals.filter(entry => !chatHeldElsewhere(entry.conversationId, browser));
+  const taken = pendingReveals.filter(entry => entry.provider === 'chatgpt' && !chatHeldElsewhere(entry.conversationId, browser));
+  for (const entry of taken) {
+    pendingReveals.splice(pendingReveals.indexOf(entry), 1);
+    entry.settle(true);
+  }
+  return [...new Set(taken.map(entry => entry.conversationId))];
+}
+
+function takeGeminiReveals(browser: string | null, authSlotId: string | null): string[] {
+  const taken = pendingReveals.filter(entry =>
+    entry.provider === 'gemini' &&
+    (!entry.slotId || entry.slotId === authSlotId) &&
+    !chatHeldElsewhere(entry.conversationId, browser)
+  );
   for (const entry of taken) {
     pendingReveals.splice(pendingReveals.indexOf(entry), 1);
     entry.settle(true);
@@ -3499,6 +3532,7 @@ function noteExternalExtension(req: http.IncomingMessage): boolean {
     return appeared;
   }
   if (req.headers['x-extension-host'] !== 'browser') return false;
+  if (dedicatedGeminiCompanion(req)) return false;
   const header = req.headers['x-extension-version'];
   const version = typeof header === 'string' ? header.slice(0, 32) : null;
   const browserId = browserOf(req) ?? undefined;
@@ -3511,7 +3545,18 @@ function noteExternalExtension(req: http.IncomingMessage): boolean {
   externalExtension = { ...(sameBrowser ? externalExtension : {}), seenAt: Date.now(), version, browserId, engine };
   // Lasting evidence for Setup: this browser has the extension, in this version.
   const proved = browserId !== undefined && version !== null && noteExternalInstalled(browserId, version);
-  return appeared || proved;
+  let profileLearned = false;
+  if (!engine && browserId && (getConfig().ui.chatBrowser ?? 'chrome') === 'chrome' &&
+      typeof req.headers.origin === 'string' && externalBrowserProof()?.browserId === browserId &&
+      !externalBrowserProof()?.chromeProfile) {
+    const dir = findChromeProfileForExtensionBrowserId(
+      req.headers.origin,
+      browserId,
+      mainGeminiBrowserOwner.enrolledChromeProfileDirectories()
+    );
+    if (dir) profileLearned = noteExternalChromeProfile(browserId, dir);
+  }
+  return appeared || proved || profileLearned;
 }
 
 /** ChatGPT's own answer in the person's browser. It outlasts the tab: Setup keeps it until a signed-out answer. */
@@ -6311,12 +6356,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!body || typeof body.browserId !== 'string' || !/^[a-f\d-]{36}$/i.test(body.browserId))
       return json(res, 400, { error: 'invalid_browser_request' }, origin);
     if (body.action === 'poll' && typeof body.enabled === 'boolean' && typeof body.name === 'string') {
+      if (dedicatedGeminiCompanion(req)) {
+        return json(res, 200, { command: null, policy: { read: false, write: false } }, origin);
+      }
       const caps = effectiveCapabilities(getConfig());
       return json(res, 200, { ...browserControl.poll(body.browserId, body.name, body.enabled), policy: { read: caps.screen, write: caps.control } }, origin);
     }
     if (typeof body.id !== 'string' || typeof body.epoch !== 'string' || body.id.length > 100 || body.epoch.length > 100)
       return json(res, 400, { error: 'invalid_browser_request' }, origin);
     if (body.action === 'claim') {
+      if (dedicatedGeminiCompanion(req)) {
+        return json(res, 409, { command: null }, origin);
+      }
       if (body.owners !== undefined && (!Array.isArray(body.owners) || body.owners.length > 32 ||
           !body.owners.every(owner => typeof owner === 'string' && owner.startsWith('request:') && owner.length <= 1024)))
         return json(res, 400, { error: 'invalid_browser_owners' }, origin);
@@ -6549,13 +6600,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const revivals = await pendingBrowserRevivals(req);
     const revival = revivals[0] ?? null;
     const inputRows = await listInputs();
+    const inputById = new Map(inputRows.map(entry => [entry.id, entry]));
     const browser = browserOf(req);
     if (browser) browserSeenAt.set(browser, Date.now());
     if (browser && req.method === 'POST') browserChats.set(browser, openSet);
     const canReveal = !dedicated && req.method === 'POST' && revealRequested;
     if (canReveal) revealBrowsers.set(browser ?? '', Date.now());
+    const canGeminiReveal = dedicated && authSlot !== null && req.method === 'POST' && revealRequested;
+    if (canGeminiReveal) geminiRevealBrowsers.set(browser ?? '', Date.now());
     const follow = canReveal ? takeFollow(browser) : null;
-    if (req.method === 'POST' && imageExportRequested) imageExportBrowsers.set(browser ?? '', Date.now());
+    if (!dedicated && req.method === 'POST' && imageExportRequested) imageExportBrowsers.set(browser ?? '', Date.now());
     const otherBrowser = notChosenBrowser(req), chosenBuiltIn = chosenBuiltInBrowser(req);
     // A companion the claim route would refuse as out of date is not offered inputs either: being
     // offered one first made it the owner of a new chat it could never claim, and the current
@@ -6572,7 +6626,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const eligibleInputs = await pendingBrowserInputs();
     const pendingInputs = otherBrowser ? [] : eligibleInputs.filter(input => {
       if (dedicated && input.provider !== 'gemini') return false;
-      const row = inputRows.find(entry => entry.id === input.id);
+      const row = inputById.get(input.id);
       return !!row && geminiInputPermitted(row, input.conversationId, authSlot);
     });
     const pendingIds = new Set(eligibleInputs.map(input => input.id));
@@ -6611,6 +6665,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       200,
       {
         ok: true,
+        dedicatedGemini: dedicated,
         conversations: live,
         stopTurns,
         modelCatalogRequest: otherBrowser || dedicated ? null : pendingChatModelRequest(),
@@ -6661,8 +6716,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         placement: takesWork && !repairFailed && !repairHeld && !repairCleared
           ? pendingBrowserPlacement(null, browser, null, dedicated) : null,
         ...(canReveal ? { reveals: takeReveals(browser) } : {}),
+        ...(canGeminiReveal ? { geminiReveals: takeGeminiReveals(browser, authSlot!.slotId) } : {}),
         ...(follow ? { follow } : {}),
-        ...(req.method === 'POST' && imageExportRequested ? { imageExports: pendingImageExports() } : {}),
+        ...(!dedicated && req.method === 'POST' && imageExportRequested ? { imageExports: pendingImageExports() } : {}),
         // A failure report closes this request. Reissuing the repair in the same response would
         // replace the visible failure with "Trying" before a renderer could ever observe it.
         repairs: dedicated || repairFailed || repairHeld || repairCleared ? [] : await takePendingRepairs(Date.now(), browser, takesWork, chosenBuiltIn),
@@ -6759,6 +6815,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // before a wake (#1701). A restore travels as `unarchive`: an extension that predates it reads
   // no chat to archive and leaves the job for a newer one.
   if (route === '/worker-archive/next' && req.method === 'POST') {
+    if (dedicatedGeminiCompanion(req)) return json(res, 200, { conversationId: null }, origin);
     const job = nextWorkerArchive();
     if (job && !job.archive) return json(res, 200, { conversationId: null, unarchive: job.conversationId }, origin);
     return json(res, 200, { conversationId: job?.conversationId ?? null }, origin);
@@ -17929,6 +17986,7 @@ export function resetBridgeForTests(): void {
   browserSeenAt.clear();
   browserChats.clear();
   revealBrowsers.clear();
+  geminiRevealBrowsers.clear();
   imageExportBrowsers.clear();
   for (const entry of pendingReveals.splice(0)) entry.settle(false);
   pendingFollow = null;

@@ -19,8 +19,9 @@ type Kind = 'private key' | 'OpenAI key' | 'Anthropic key' | 'GitHub token' | 'A
 const marker = (kind: string): string => `[${kind} hidden by Chat On Steroids]`;
 const VALUE_MARKER = '[value hidden by Chat On Steroids]';
 
-/** Prefixes and names any maskable value contains; text without one is returned untouched at once. */
-const TRIGGER = /sk-|gh[pousr]_|github_pat_|AKIA|ASIA|[sr]k_(?:live|test)_|xox[abprs]-|AIza|eyJ|PRIVATE KEY|(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|CREDENTIALS?|AUTH)["']?\s*[:=]/;
+/** Orthogonal fast-path gates so generic `KEY:`/`PASS:` words never trigger 9 token/PEM scans, and token prefixes never scan thousands of lines. */
+const TOKEN_TRIGGER = /sk-|gh[pousr]_|github_pat_|AKIA|ASIA|[sr]k_(?:live|test)_|xox[abprs]-|AIza|eyJ/;
+const SETTING_TRIGGER = /(?:KEY(?:_ID)?|SECRET|TOKEN|PASSWORD|PASSWD|PASS|CREDENTIALS?|AUTH)["']?[ \t]*[:=]/;
 
 /** Each provider's own key shape. Order matters only for overlaps: earlier wins. */
 const TOKEN_PATTERNS: ReadonlyArray<readonly [RegExp, Kind]> = [
@@ -56,29 +57,49 @@ const PLACEHOLDER = /^(?:\$\{[^{}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|<[^<>]*>|\{\{[^{}
 /** Secret-named settings, as hits on their values. One pass over the lines. */
 function settingHits(text: string): Hit[] {
   const hits: Hit[] = [];
-  // "PASS: name" is a test runner's result line (make check, TAP-like logs) only in a test log:
-  // two or more result lines, or a "# TOTAL:" summary. A lone "PASS: value" is a setting.
-  const testLog = /^# TOTAL: \d/m.test(text) || (text.match(/^(?:PASS|FAIL|XFAIL|XPASS|SKIP|ERROR): \S/gm)?.length ?? 0) >= 2;
+  // Lazily check test-runner log shape only if a `PASS:` candidate line is actually encountered.
+  let testLog: boolean | null = null;
+  const isTestLog = (): boolean => {
+    if (testLog === null) {
+      testLog = /^# TOTAL: \d/m.test(text) || (text.match(/^(?:PASS|FAIL|XFAIL|XPASS|SKIP|ERROR): \S/gm)?.length ?? 0) >= 2;
+    }
+    return testLog;
+  };
   let lineStart = 0;
-  while (lineStart <= text.length) {
+  const len = text.length;
+  while (lineStart <= len) {
     const newline = text.indexOf('\n', lineStart);
-    const lineEnd = newline < 0 ? text.length : newline;
-    let line = text.slice(lineStart, lineEnd);
-    if (line.endsWith('\r')) line = line.slice(0, -1);
-    // The head pattern is anchored and short, so even a very long line costs one pass.
-    const head = SETTING_HEAD.exec(line);
-    if (head && SECRET_NAME.test(head[3]!) && !(testLog && head[3] === 'PASS' && head[0].trimEnd().endsWith(':'))) {
-      // The rest of the line, without trailing spaces and one trailing comma (JSON).
-      let rest = line.slice(head[0].length).replace(/[ \t]+$/, '');
-      if (rest.endsWith(',')) rest = rest.slice(0, -1).replace(/[ \t]+$/, '');
-      const quote = rest[0] === '"' || rest[0] === "'" ? rest[0] : '';
-      const value = quote ? (rest.length >= 2 && rest.endsWith(quote) ? rest.slice(1, -1) : null) : rest;
-      // A quoted value may hold the other quote ("hunter2'plus"); an unquoted one that holds a quote
-      // is code reading the setting (getenv("TOKEN")), not its value.
-      const plain = value !== null && (quote ? !value.includes(quote) : !/["']/.test(value));
-      if (value && plain && !PLACEHOLDER.test(value)) {
-        const start = lineStart + head[0].length + quote.length;
-        hits.push({ start, end: start + value.length, kind: 'secret setting', replacement: VALUE_MARKER });
+    const lineEnd = newline < 0 ? len : newline;
+    // Skip leading spaces/tabs without slicing so normal lowercase/comment/brace lines allocate zero strings.
+    let first = lineStart;
+    while (first < lineEnd) {
+      const code = text.charCodeAt(first);
+      if (code !== 32 && code !== 9) break;
+      first++;
+    }
+    if (first < lineEnd) {
+      const ch = text.charCodeAt(first);
+      const possibleHead = (ch >= 65 && ch <= 90) || ch === 34 || ch === 39 || ch === 101; // A-Z, ", ', 'e' (export)
+      if (possibleHead) {
+        let end = lineEnd;
+        if (end > lineStart && text.charCodeAt(end - 1) === 13) end--;
+        const line = text.slice(lineStart, end);
+        // The head pattern is anchored and short, so even a very long line costs one pass.
+        const head = SETTING_HEAD.exec(line);
+        if (head && SECRET_NAME.test(head[3]!) && !(head[3] === 'PASS' && head[0].trimEnd().endsWith(':') && isTestLog())) {
+          // The rest of the line, without trailing spaces and one trailing comma (JSON).
+          let rest = line.slice(head[0].length).replace(/[ \t]+$/, '');
+          if (rest.endsWith(',')) rest = rest.slice(0, -1).replace(/[ \t]+$/, '');
+          const quote = rest[0] === '"' || rest[0] === "'" ? rest[0] : '';
+          const value = quote ? (rest.length >= 2 && rest.endsWith(quote) ? rest.slice(1, -1) : null) : rest;
+          // A quoted value may hold the other quote ("hunter2'plus"); an unquoted one that holds a quote
+          // is code reading the setting (getenv("TOKEN")), not its value.
+          const plain = value !== null && (quote ? !value.includes(quote) : !/["']/.test(value));
+          if (value && plain && !PLACEHOLDER.test(value)) {
+            const start = lineStart + head[0].length + quote.length;
+            hits.push({ start, end: start + value.length, kind: 'secret setting', replacement: VALUE_MARKER });
+          }
+        }
       }
     }
     if (newline < 0) break;
@@ -91,19 +112,27 @@ interface Hit { start: number; end: number; kind: Kind; replacement: string }
 
 /** The text with every recognised credential masked, and what was masked, in order of appearance. */
 export function maskSecrets(text: string): { text: string; masked: Kind[] } {
-  if (!text || !TRIGGER.test(text)) return { text, masked: [] };
+  if (!text) return { text, masked: [] };
+  const hasPem = text.includes('PRIVATE KEY') && text.includes('-----BEGIN ') && text.includes('-----END ');
+  const hasToken = TOKEN_TRIGGER.test(text);
+  const hasSetting = SETTING_TRIGGER.test(text);
+  if (!hasPem && !hasToken && !hasSetting) return { text, masked: [] };
   const hits: Hit[] = [];
-  for (const match of text.matchAll(PRIVATE_KEY)) {
-    hits.push({ start: match.index!, end: match.index! + match[0].length, kind: 'private key',
-      replacement: `${match[1]}\n${marker('private key')}\n${match[4]}` });
+  if (hasPem) {
+    for (const match of text.matchAll(PRIVATE_KEY)) {
+      hits.push({ start: match.index!, end: match.index! + match[0].length, kind: 'private key',
+        replacement: `${match[1]}\n${marker('private key')}\n${match[4]}` });
+    }
   }
-  for (const [pattern, kind] of TOKEN_PATTERNS) {
-    for (const match of text.matchAll(pattern)) {
-      hits.push({ start: match.index!, end: match.index! + match[0].length, kind, replacement: marker(kind) });
+  if (hasToken) {
+    for (const [pattern, kind] of TOKEN_PATTERNS) {
+      for (const match of text.matchAll(pattern)) {
+        hits.push({ start: match.index!, end: match.index! + match[0].length, kind, replacement: marker(kind) });
+      }
     }
   }
   // Only a setting's value is replaced; its name and quotes stay so the line still reads as a setting.
-  hits.push(...settingHits(text));
+  if (hasSetting) hits.push(...settingHits(text));
   if (!hits.length) return { text, masked: [] };
   hits.sort((a, b) => a.start - b.start || b.end - a.end);
   let out = '', at = 0;

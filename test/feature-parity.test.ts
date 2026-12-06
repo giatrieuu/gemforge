@@ -68,6 +68,8 @@ describe('portable browser-backed feature parity', () => {
     const config = defaultConfig('darwin', '21.4.0');
     expect(surfaceDefinition('core').tools).toEqual([
       'read',
+      'read_session_document',
+      'inspect_session_document',
       'view_image',
       'find',
       'apply_patch',

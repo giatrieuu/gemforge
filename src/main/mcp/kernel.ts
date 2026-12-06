@@ -787,10 +787,12 @@ async function dispatchTracked(
   // request id, identity-sensitive handlers (workspace/session/agents) see it before they
   // touch state. If the page is one tick late this stays null; only handlers that actually
   // require identity wait for their own exact mate.
-  if (!nested) setCallerConversation(context, callerConversation(name, startedAt, requestId));
-  await reconcileAgentRequestOwners().catch(error => {
-    logWarn(`Worker ownership recovery deferred: ${error instanceof Error ? error.message : String(error)}`);
-  });
+  if (!nested) {
+    setCallerConversation(context, callerConversation(name, startedAt, requestId));
+    await reconcileAgentRequestOwners().catch(error => {
+      logWarn(`Worker ownership recovery deferred: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
   if (!context.caller.conversationId) setCallerConversation(context, callerConversation(name, startedAt, requestId));
   // Relative paths, omitted workdir and patches without a base need the exact chat's
   // workspace while a swarm is active. Project Lock also needs the exact scope for absolute
@@ -945,13 +947,13 @@ async function dispatchTracked(
     if (!recovered && !isFinish) reactivateDormantRunForConversation(conversationId);
   }
   const alive = supersededConversation || conversationPolicyRefusal ? null : noteAgentAlive(context.caller.conversationId);
-  const callerSession = !supersededConversation && !conversationPolicyRefusal && context.caller.conversationId
+  const callerSession = !nested && !supersededConversation && !conversationPolicyRefusal && context.caller.conversationId
     ? await findSessionByConversation(context.caller.conversationId, { requireUnique: true }).catch(() => null)
     : null;
-  const callerRequestOriginMax = callerSession && context.caller.conversationId
+  const callerRequestOriginMax = !nested && callerSession && context.caller.conversationId
     ? await requestTurnOwnershipCutoff(callerSession.id, context.caller.conversationId).catch(() => null)
     : null;
-  const quietWorkers = supersededConversation || conversationPolicyRefusal ? [] : sleepSilentWorkers(
+  const quietWorkers = nested || supersededConversation || conversationPolicyRefusal ? [] : sleepSilentWorkers(
     Date.now(),
     undefined,
     id => runningToolProgress(id) !== null,
@@ -1138,9 +1140,11 @@ async function dispatchTracked(
     const resolved = callerConversation(name, startedAt, requestId);
     if (resolved) setCallerConversation(context, resolved);
   }
-  await reconcileAgentRequestOwners().catch(error => {
-    logWarn(`Worker ownership recovery deferred after tool completion: ${error instanceof Error ? error.message : String(error)}`);
-  });
+  if (!nested) {
+    await reconcileAgentRequestOwners().catch(error => {
+      logWarn(`Worker ownership recovery deferred after tool completion: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
   const deliveryPolicyRefusal = (strictChatAllowlistEnabled()
     ? await conversationAccessRefusal(context.caller.conversationId)
     : isChatBlocked(context.caller.conversationId) ? BLOCKED_CHAT_REFUSAL : null) ??
@@ -1327,7 +1331,11 @@ async function dispatchTracked(
   // broken history never breaks the tool itself. Only the degraded/unidentified path remains
   // fire-and-forget because it may still spend a grace window waiting for page evidence.
   if (context.caller.conversationId) {
-    try { await recording; } finally { await closeHold?.(); }
+    if (nested && context.caller.requestId) {
+      await closeHold?.();
+    } else {
+      try { await recording; } finally { await closeHold?.(); }
+    }
   } else {
     void recording.then(() => logInfo(`mcp recording surface=${surface} recorder_async_ms=${Date.now() - recorderStartedAt}`));
     holdWhileSettling(context, recording);
@@ -1469,7 +1477,7 @@ async function liveWorkspace(): Promise<{ workspace: { virtual: string; real: st
 export async function resolveIn(
   roots: Parameters<typeof resolvePath>[0],
   requested: string,
-  options: { allowMissing?: boolean; base?: string | null; access?: 'read'; remote?: boolean } = {}
+  options: { allowMissing?: boolean; base?: string | null; access?: 'read'; remote?: boolean; learn?: boolean } = {}
 ): Promise<Resolved> {
   // The user's own Skill folders are served only to read tools, and never become a workspace.
   if (isUserSkillVirtualPath(requested)) {
@@ -1518,7 +1526,7 @@ export async function resolveIn(
   }
   // Absolute only: a workspace learned from a relative path would let one loose resolution
   // decide where the next loose resolution points. See workspace.ts.
-  if (isAbsoluteVirtualPath(requested) || isNativeWindowsPath(requested)) await learnWorkspace(resolved);
+  if (options.learn !== false && (isAbsoluteVirtualPath(requested) || isNativeWindowsPath(requested))) await learnWorkspace(resolved);
   return resolved;
 }
 

@@ -374,8 +374,10 @@ export async function checkpointChanges(context: RepositoryContext, treeOid: str
     if ((await git(['read-tree', treeOid])).code !== 0) throw new Error('This checkpoint is no longer available');
     // A freshly read index has no stat data; refresh it so unchanged files are not reported.
     await git(['update-index', '-q', '--refresh']);
-    const status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=all', '--no-renames', '--', '.']);
-    const stats = await git(['diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', '--no-renames', '--', '.']);
+    const [status, stats] = await Promise.all([
+      git(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=all', '--no-renames', '--', '.']),
+      git(['diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', '--no-renames', '--', '.'])
+    ]);
     if (status.code !== 0 || stats.code !== 0) throw new Error(status.stderr || stats.stderr || 'Git comparison failed');
     const measured = parseNumstat(stats.stdout, context.prefix);
     const result: ProjectGitChange[] = [];
@@ -388,7 +390,13 @@ export async function checkpointChanges(context: RepositoryContext, treeOid: str
     }
     return result;
   });
-  for (const change of changes.filter(entry => entry.status === 'A')) Object.assign(change, await untrackedStats(context, change.path));
+  const untracked = changes.filter(entry => entry.status === 'A');
+  const UNTRACKED_STAT_BATCH = 16;
+  for (let i = 0; i < untracked.length; i += UNTRACKED_STAT_BATCH) {
+    const batch = untracked.slice(i, i + UNTRACKED_STAT_BATCH);
+    const measured = await Promise.all(batch.map(change => untrackedStats(context, change.path)));
+    for (let j = 0; j < batch.length; j++) Object.assign(batch[j]!, measured[j]!);
+  }
   return changes;
 }
 

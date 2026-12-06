@@ -98,6 +98,8 @@ export interface SearchRequest {
   realDir: string;
   virtualDir: string;
   query: string;
+  /** Optional multi-pattern batch (executed in a single `rg -e ...` spawn when present). */
+  queries?: readonly string[];
   mode: 'name' | 'content';
   include?: string | undefined;
   exclude: readonly string[];
@@ -240,7 +242,9 @@ async function searchWithRipgrep(
   if (!req.regex) args.push('--fixed-strings');
   if (req.include) args.push(req.caseSensitive ? '--glob' : '--iglob', ripgrepIncludeGlob(req.include));
   for (const excluded of req.exclude) args.push('--iglob', ripgrepExcludeGlob(excluded));
-  args.push('--', req.query, targetIsFile ? realTarget : '.');
+  const patterns = req.queries && req.queries.length > 0 ? req.queries : [req.query];
+  for (const pattern of patterns) args.push('-e', pattern);
+  args.push('--', targetIsFile ? realTarget : '.');
 
   return new Promise<SearchOutcome>((resolve, reject) => {
     const child = spawn(executable, args, {
@@ -414,7 +418,10 @@ export async function search(req: SearchRequest): Promise<SearchOutcome> {
       if (includeMatcher && !includeMatcher(childRel)) continue;
       if (req.mode === 'name') {
         const haystack = req.caseSensitive ? dirent.name : dirent.name.toLowerCase();
-        if (needle === '' || haystack.includes(needle)) {
+        const nameNeedles = req.queries && req.queries.length > 0
+          ? req.queries.map(q => (req.caseSensitive ? q : q.toLowerCase()))
+          : [needle];
+        if (nameNeedles.some(item => item === '' || haystack.includes(item))) {
           hits.push({ path: `${req.virtualDir}/${childRel}` });
           if (hits.length >= req.maxResults) {
             stoppedBecause = 'limit';
@@ -488,7 +495,7 @@ async function scanContents(
 export async function searchOneFile(
   realPath: string,
   virtualPath: string,
-  req: Pick<SearchRequest, 'query' | 'mode' | 'include' | 'caseSensitive' | 'regex' | 'maxResults' | 'deadline' | 'server'>
+  req: Pick<SearchRequest, 'query' | 'queries' | 'mode' | 'include' | 'caseSensitive' | 'regex' | 'maxResults' | 'deadline' | 'server'>
 ): Promise<SearchOutcome> {
   const started = Date.now();
   const rel = path.basename(virtualPath);
@@ -531,14 +538,16 @@ export async function searchOneFile(
   }
   if (req.mode === 'name') {
     const haystack = req.caseSensitive ? rel : rel.toLowerCase();
-    const needle = req.caseSensitive ? req.query : req.query.toLowerCase();
-    const hits = needle === '' || haystack.includes(needle) ? [{ path: virtualPath }] : [];
+    const patterns = req.queries && req.queries.length > 0 ? req.queries : [req.query];
+    const needles = patterns.map(q => (req.caseSensitive ? q : q.toLowerCase()));
+    const hits = needles.some(needle => needle === '' || haystack.includes(needle)) ? [{ path: virtualPath }] : [];
     return { hits, filesScanned: 1, truncated: false, stoppedBecause: null, elapsedMs: Date.now() - started };
   }
   const found = await scanOneFile(realPath, {
     realDir: path.dirname(realPath),
     virtualDir: path.dirname(virtualPath).replace(/\\/g, '/'),
     query: req.query,
+    ...(req.queries ? { queries: req.queries } : {}),
     mode: 'content',
     include: req.include,
     exclude: [],
@@ -568,11 +577,12 @@ async function scanOneFile(
     return [];
   }
   if (size === 0 || size > MAX_CONTENT_FILE_BYTES) return [];
-  const needle = req.caseSensitive ? req.query : req.query.toLowerCase();
-  let regex: RegExp | null = null;
+  const patterns = req.queries && req.queries.length > 0 ? req.queries : [req.query];
+  const needles = patterns.map(q => (req.caseSensitive ? q : q.toLowerCase()));
+  let regexes: RegExp[] | null = null;
   if (req.regex) {
     try {
-      regex = new RegExp(req.query, req.caseSensitive ? '' : 'i');
+      regexes = patterns.map(q => new RegExp(q, req.caseSensitive ? '' : 'i'));
     } catch (error) {
       throw new Error(`Invalid search regex: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -585,7 +595,10 @@ async function scanOneFile(
   const consider = (line: string): void => {
     lineNo++;
     const haystack = req.caseSensitive ? line : line.toLowerCase();
-    if (regex ? !regex.test(line) : !haystack.includes(needle)) return;
+    const matched = regexes
+      ? regexes.some(re => re.test(line))
+      : needles.some(needle => haystack.includes(needle));
+    if (!matched) return;
     const trimmed = line.trim();
     results.push({
       line: lineNo,

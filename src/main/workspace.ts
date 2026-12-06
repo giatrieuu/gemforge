@@ -277,6 +277,8 @@ export function clearChatWorkspace(conversationId: string | null): boolean {
 /** Forgets everything. Tests, and a full disconnect. */
 export function resetWorkspaces(): void {
   workspaces.clear();
+  localRootRealCache.clear();
+  localProjectFolderCache.clear();
 }
 
 /**
@@ -345,6 +347,20 @@ async function hasMarker(real: string): Promise<boolean> {
  * at the root: the search never leaves the folder the user approved, so a stray `.git` in a
  * parent directory outside the sandbox cannot pull the workspace out of it.
  */
+const LOCAL_WORKSPACE_CACHE_TTL_MS = 5_000;
+const LOCAL_WORKSPACE_CACHE_MAX = 256;
+const localRootRealCache = new Map<string, { expiresAt: number; real: string }>();
+const localProjectFolderCache = new Map<string, { expiresAt: number; folder: { real: string; virtual: string } }>();
+
+function putBoundedWorkspaceCache<V>(map: Map<string, V>, key: string, value: V): void {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= LOCAL_WORKSPACE_CACHE_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
 export async function projectFolderOf(
   resolved: { real: string; virtual: string },
   rootReal: string,
@@ -357,19 +373,36 @@ export async function projectFolderOf(
     ? path.posix.normalize(resolved.virtual)
     : path.posix.dirname(path.posix.normalize(resolved.virtual));
 
+  const now = io === localIo ? Date.now() : 0;
+  const cacheKey = io === localIo ? `${rootReal}\0${startReal}\0${startVirtual}` : '';
+  if (cacheKey) {
+    const cached = localProjectFolderCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) return { ...cached.folder };
+  }
+
   let currentReal = startReal;
   let currentVirtual = startVirtual;
+  let result = { real: startReal, virtual: startVirtual };
   // Bounded by the virtual depth, so a malformed pair can never spin.
   for (let step = 0; step <= depth; step++) {
     // Never above the approved root: containment is the boundary, here as everywhere.
     if (!io.contained(rootReal, currentReal)) break;
-    if (await io.hasMarker(currentReal)) return { real: currentReal, virtual: currentVirtual };
+    if (await io.hasMarker(currentReal)) {
+      result = { real: currentReal, virtual: currentVirtual };
+      break;
+    }
     const parentReal = io.path.dirname(currentReal);
     if (parentReal === currentReal) break;
     currentReal = parentReal;
     currentVirtual = path.posix.dirname(currentVirtual);
   }
-  return { real: startReal, virtual: startVirtual };
+  if (cacheKey) {
+    putBoundedWorkspaceCache(localProjectFolderCache, cacheKey, {
+      expiresAt: now + LOCAL_WORKSPACE_CACHE_TTL_MS,
+      folder: { ...result }
+    });
+  }
+  return result;
 }
 
 /** How `projectFolderOf` looks at a folder: on this computer, or on a server over SFTP (#1469). */
@@ -415,10 +448,20 @@ export async function learnWorkspace(resolved: { real: string; virtual: string; 
     return;
   }
   let rootReal: string;
-  try {
-    rootReal = await fs.realpath(resolved.root.path);
-  } catch {
-    return;
+  const now = Date.now();
+  const cachedRoot = localRootRealCache.get(resolved.root.path);
+  if (cachedRoot && cachedRoot.expiresAt > now) {
+    rootReal = cachedRoot.real;
+  } else {
+    try {
+      rootReal = await fs.realpath(resolved.root.path);
+    } catch {
+      return;
+    }
+    putBoundedWorkspaceCache(localRootRealCache, resolved.root.path, {
+      expiresAt: now + LOCAL_WORKSPACE_CACHE_TTL_MS,
+      real: rootReal
+    });
   }
   const folder = await projectFolderOf(resolved, rootReal);
   setCurrentWorkspace(folder);

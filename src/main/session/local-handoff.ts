@@ -20,8 +20,9 @@ import { continuationMarkerOf, normalizedToolOutcome, type Handoff, type Session
 import { isInternalMcpResultMessage, MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-prompt.js';
 import { geminiLocalBriefBudget, prepareHandoff } from './handoff.js';
 import { getSession, readEvents, readOverflowText, readRecentEvents, readSessionPlan } from './store.js';
-import { recordedLongTextFromEvents } from './input-history.js';
+import { listValidToolDocumentReferences, recordedLongTextFromEvents } from './input-history.js';
 import { effectiveCapabilities, getConfig } from '../config.js';
+import { swarmStateForCaller } from '../agents.js';
 
 export type LocalHandoffReason = 'quota_failover' | 'manual' | 'auto_compaction';
 
@@ -139,19 +140,26 @@ function toolLine(call: ToolCall['call']): string {
   return `- ${mark} ${oneLine(title)}${detail ? ` — ${oneLine(detail)}` : ''}${metric ? ` (${oneLine(metric)})` : ''}`;
 }
 
+const TERMINAL_AGENT_STATES = new Set(['done', 'finished', 'failed', 'cancelled', 'aborted', 'stopped', 'dismissed', 'archived']);
+
 function changedFiles(calls: readonly ToolCall[]): string[] {
-  const files = new Map<string, { added: number; removed: number; edits: number }>();
+  const files = new Map<string, { added: number; removed: number; edits: number; op: 'created' | 'deleted' | null }>();
   for (const { call } of calls) {
     if (normalizedToolOutcome(call) !== 'ok') continue;
+    const summaryKind = call.summary.kind;
     for (const change of call.changes ?? []) {
-      const entry = files.get(change.path) ?? { added: 0, removed: 0, edits: 0 };
+      const existing = files.get(change.path);
+      const entry = existing ?? { added: 0, removed: 0, edits: 0, op: null };
       entry.added += change.added; entry.removed += change.removed; entry.edits++;
+      if (summaryKind === 'delete') entry.op = 'deleted';
+      else if (summaryKind === 'create' && (!existing || entry.op === 'deleted')) entry.op = 'created';
+      else if ((summaryKind === 'edit' || summaryKind === 'move') && entry.op === 'deleted') entry.op = null;
       files.delete(change.path); // Re-insert so the most recently touched file sorts last.
       files.set(change.path, entry);
     }
   }
-  return [...files].map(([file, { added, removed, edits }]) =>
-    `- ${file} (+${added} −${removed}${edits > 1 ? `, ${edits} edits` : ''})`);
+  return [...files].map(([file, { added, removed, edits, op }]) =>
+    `- ${file} (+${added} −${removed}${edits > 1 ? `, ${edits} edits` : ''}${op ? `, ${op}` : ''})`);
 }
 
 /**
@@ -244,12 +252,47 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
   const requests = boundedList(requestLines, cap('requests'), 'requests');
   const files = boundedList(changedFiles(tools), cap('files'), 'files');
   const ordinaryTools = tools.filter(event => event.call.tool !== 'agents');
-  const toolLines = boundedList(ordinaryTools.map(event => toolLine(event.call)), cap('tools'), 'tool calls');
+  const toolDocLines: string[] = [];
+  if (effectiveCapabilities(getConfig()).read && getConfig().sessions.record) {
+    const validToolDocs = await listValidToolDocumentReferences(sessionId, 8).catch(() => []);
+    for (const doc of validToolDocs) {
+      const originLabel = doc.contextScope?.tool ? ` (${oneLine(doc.contextScope.tool)})` : '';
+      toolDocLines.push(`- Archived tool output ${doc.attachmentId}${originLabel} — ${doc.chars} chars (core read_session_document)`);
+    }
+  }
+  const toolLines = boundedList(
+    [...ordinaryTools.map(event => toolLine(event.call)), ...toolDocLines],
+    cap('tools'),
+    'tool calls'
+  );
+  const rosterLines: string[] = [];
+  const sourceConversationId = options.continuation?.sourceConversationId ?? session.conversationId;
+  if (getConfig().multiAgent.enabled && sourceConversationId) {
+    try {
+      const roster = swarmStateForCaller({ conversationId: sourceConversationId });
+      const activeWorkers = roster.agents
+        .filter(worker => worker.role === 'worker' && !TERMINAL_AGENT_STATES.has(worker.state))
+        .sort((a, b) => a.id.localeCompare(b.id));
+      for (const worker of activeWorkers) {
+        const provider = worker.provider ?? 'chatgpt';
+        const label = worker.label ? `, ${oneLine(worker.label)}` : '';
+        const task = worker.task ? `: ${clip(oneLine(worker.task), 100)}` : '';
+        rosterLines.push(`- Active worker ${worker.id} (${provider}, ${worker.state}${label})${task}`);
+      }
+    } catch {
+      // Caller has no active swarm family or swarm is unavailable.
+    }
+  }
+  const agentCap = cap('agents');
+  const rosterBlock = rosterLines.length
+    ? boundedList(rosterLines, Math.floor(agentCap * 0.5), 'workers')
+    : '';
   const agentLines = [
     ...tools.filter(event => event.call.tool === 'agents').map(event => ({ at: position(event), line: toolLine(event.call) })),
     ...agentMessages.map(event => ({ at: position(event), line: `- ${event.from} → ${event.to}: ${oneLine(event.message.text)}` }))
-  ].sort((a, b) => a.at - b.at).map(({ line }) => clip(line, Math.max(160, Math.floor(cap('agents') / 3))));
-  const agents = boundedList(agentLines, cap('agents'), 'agent events');
+  ].sort((a, b) => a.at - b.at).map(({ line }) => clip(line, Math.max(160, Math.floor(agentCap / 3))));
+  const agentHistoryBlock = boundedList(agentLines, Math.max(0, agentCap - (rosterBlock ? rosterBlock.length + 1 : 0)), 'agent events');
+  const agents = [rosterBlock, agentHistoryBlock].filter(Boolean).join('\n');
 
   // The newest conclusion is the most valuable: give it up to two thirds of its section.
   const conclusionCap = cap('conclusions');

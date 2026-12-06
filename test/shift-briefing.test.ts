@@ -596,7 +596,7 @@ describe('Morning Shift Briefing & Project Memory / Lock prompt integration', ()
 
     // Gemini Prime instructions keep tools array unchanged and mention /memory/MEMORY.md only when writes are enabled.
     expect(geminiPrimeCoreTools(allCaps, true)).toEqual([
-      'read', 'view_image', 'apply_patch', 'exec_command', 'write_stdin', 'ask_user_to_run', 'update_plan', 'agents'
+      'read', 'view_image', 'read_session_document', 'apply_patch', 'exec_command', 'write_stdin', 'ask_user_to_run', 'update_plan', 'agents'
     ]);
     expect(geminiPrimeCoreInstructions({ capabilities: allCaps, multiAgentEnabled: true }))
       .toContain('/memory/MEMORY.md');

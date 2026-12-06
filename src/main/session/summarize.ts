@@ -278,12 +278,20 @@ function build(
       };
     }
     case 'find': {
-      const query = str(args['query']) ?? '';
+      const rawQuery = str(args['query']) ?? '';
+      const queries = Array.isArray(args['queries'])
+        ? args['queries'].filter((q): q is string => typeof q === 'string' && q.length > 0)
+        : [];
       const mode = str(args['mode']) ?? 'name';
+      const title = rawQuery
+        ? `Searched ${JSON.stringify(rawQuery.slice(0, 60))}`
+        : queries.length > 1
+          ? `Searched ${queries.length} queries (${JSON.stringify(queries[0]!.slice(0, 40))}, …)`
+          : `Searched ${JSON.stringify((queries[0] ?? '').slice(0, 60))}`;
       return {
         kind: 'search',
         tone: 'neutral',
-        title: `Searched ${JSON.stringify(query.slice(0, 60))}`,
+        title,
         detail:
           evidence.count !== null
             ? `${plural(evidence.count, 'match', 'matches')}${mode === 'content' ? ' in file contents' : ''}`

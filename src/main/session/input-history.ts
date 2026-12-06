@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { InputEntry } from './input.js';
-import { estimateTokens, type SessionEvent, type SessionSummary } from '../../shared/session.js';
+import { committedResumeAncestorsFromSummary, estimateTokens, type SessionEvent, type SessionSummary } from '../../shared/session.js';
 import { authoredTextOf, browserInputModel, GEMINI_LONG_TEXT_MAX_BYTES } from '../../shared/input.js';
-import { getSession, isSessionAssetAdmitted, isWellFormedUtf16, observeSessionModel, readAsset, readEvents, readToolDocumentReference, statSessionAsset, statSessionEventsLog, upsertMessageEvent, writeAsset, writeToolDocument, type SessionFileStatSnapshot, type ToolDocumentContextScope, type ToolDocumentReference } from './store.js';
+import { getSession, isSessionAssetAdmitted, isWellFormedUtf16, listSessionToolDocumentIds, observeSessionModel, readAsset, readEvents, readToolDocumentReference, statSessionAsset, statSessionEventsLog, upsertMessageEvent, writeAsset, writeToolDocument, type SessionFileStatSnapshot, type ToolDocumentContextScope, type ToolDocumentReference } from './store.js';
 import { validateInputImages } from './input-images.js';
 import sharp from 'sharp';
 import { positionOf } from '../../shared/chronology.js';
@@ -289,12 +289,22 @@ export async function archiveToolOverflowDocument(
   return { attachmentId: reference.attachmentId, sha256: reference.sha256, totalChars: reference.chars, totalBytes: reference.size };
 }
 
+/** True when `scopeConversationId` is the session's active conversation or a committed Compact & Resume ancestor of it. */
+export function sessionLineageIncludes(
+  session: SessionSummary | null | undefined,
+  scopeConversationId: string | null | undefined
+): boolean {
+  if (!session?.conversationId || !scopeConversationId) return false;
+  if (session.conversationId === scopeConversationId) return true;
+  return committedResumeAncestorsFromSummary(session, session.conversationId).includes(scopeConversationId);
+}
+
 function matchesLiveSessionContextScope(
   session: SessionSummary | null | undefined,
   scope: ToolDocumentContextScope
 ): boolean {
   return Boolean(
-    session?.provider === 'gemini' && session.conversationId === scope.conversationId &&
+    session?.provider === 'gemini' && sessionLineageIncludes(session, scope.conversationId) &&
     (session.projectId ?? null) === scope.projectId &&
     (session.contextProjectEpoch ?? null) === scope.projectEpoch &&
     session.origin?.kind !== 'worker' && session.origin?.kind !== 'helper'
@@ -307,6 +317,28 @@ export async function currentToolContextReference(sessionId: string, attachmentI
   const ref = await readToolDocumentReference(sessionId, attachmentId);
   if (!ref?.contextScope) return null;
   return matchesLiveSessionContextScope(await getSession(sessionId), ref.contextScope) ? ref : null;
+}
+
+/** Lists up to `maxCount` newest valid tool-document references still readable in `sessionId`. */
+export async function listValidToolDocumentReferences(sessionId: string, maxCount = 8): Promise<ToolDocumentReference[]> {
+  if (maxCount <= 0) return [];
+  const session = await getSession(sessionId);
+  if (!session) return [];
+  const ids = await listSessionToolDocumentIds(sessionId, Math.max(maxCount, maxCount * 2));
+  if (!ids.length) return [];
+  const valid: ToolDocumentReference[] = [];
+  for (const id of ids) {
+    if (valid.length >= maxCount) break;
+    const ref = await readToolDocumentReference(sessionId, id);
+    if (!ref) continue;
+    if (ref.contextScope && !matchesLiveSessionContextScope(session, ref.contextScope)) continue;
+    const assetId = ref.sha256.slice(0, 32) + '.txt';
+    if (!isSessionAssetAdmitted(sessionId, assetId)) continue;
+    const stat = await statSessionAsset(sessionId, assetId);
+    if (!stat || stat.size !== ref.size) continue;
+    valid.push(ref);
+  }
+  return valid;
 }
 
 async function recordedToolOverflowText(

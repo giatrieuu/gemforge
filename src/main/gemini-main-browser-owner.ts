@@ -1,9 +1,10 @@
 /** Native-approved, profile-bound Gemini accounts. A shared bridge token never enrolls a profile. */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import path from 'node:path';
 import { GEMINI_ACCOUNT_TIERS, geminiAccountTierLabel, isGeminiAccountTier, geminiWorkerModel, requiredGeminiAccount, type GeminiAccountTier } from '../shared/gemini-account-routing.js';
 import { resolveGeminiModel, type GeminiModelCatalog } from '../shared/gemini-models.js';
 import { sawGeminiProfileChallenge } from './gemini-profile-challenge.js';
-import { verifiedGeminiProfile, type VerifiedGeminiProfile } from './gemini-chrome-profiles.js';
+import { isAllowedChromeProfileDirectory, verifiedGeminiProfile, type VerifiedGeminiProfile } from './gemini-chrome-profiles.js';
 
 const EXTENSION_ORIGIN = /^chrome-extension:\/\/[a-p]{32}$/;
 const BROWSER_ID = /^[a-z0-9]{16,64}$/;
@@ -273,6 +274,51 @@ export class GeminiMainBrowserOwner {
   mayOfferProfileRenewal(browserId: string | null, bridgePort: number | null, now = Date.now()): boolean {
     return [...this.grants.values()].some(grant => Boolean(grant.profile.chromeProfile &&
       grant.browserId === browserId && grant.bridgePort === bridgePort && this.validSlot(grant.slotId, now)));
+  }
+
+  /** Whether at least one valid, permanently enrolled Chrome profile directory owns Gemini. */
+  hasEnrolledChromeProfile(now = Date.now()): boolean {
+    return this.enrolledChromeProfileDirectories(now).length > 0;
+  }
+
+  /** Direct Chrome profile directory names (e.g. `Profile 8`) currently enrolled for Gemini. */
+  enrolledChromeProfileDirectories(now = Date.now()): string[] {
+    if (process.env.COS_GEMINI_STAGING === '1') return [];
+    const dirs = new Set<string>();
+    for (const grant of this.grants.values()) {
+      if (!grant.profile.chromeProfile || !this.validSlot(grant.slotId, now)) continue;
+      const dir = path.basename(grant.profile.path);
+      if (isAllowedChromeProfileDirectory(dir)) dirs.add(dir);
+    }
+    return [...dirs];
+  }
+
+  /**
+   * Direct Chrome profile directory for a specific Gemini slot, or for the selected/active slot
+   * when `slotId` is omitted/null. An explicit `slotId` never silently falls back to another slot.
+   */
+  chromeProfileDirectoryForSlot(slotId?: string | null, now = Date.now()): string | null {
+    if (process.env.COS_GEMINI_STAGING === '1') return null;
+    const directoryOf = (id: string | null | undefined): string | null => {
+      if (!id) return null;
+      const grant = this.grants.get(id);
+      if (!grant?.profile.chromeProfile || !this.validSlot(grant.slotId, now)) return null;
+      const dir = path.basename(grant.profile.path);
+      return isAllowedChromeProfileDirectory(dir) ? dir : null;
+    };
+    if (slotId !== undefined && slotId !== null) return directoryOf(slotId);
+    const preferred = [
+      this.displayedSlot,
+      this.activeSlots.pro ?? null,
+      this.activeSlots.ultra ?? null,
+      this.activeSlots.education ?? null
+    ];
+    for (const id of preferred) {
+      const dir = directoryOf(id);
+      if (dir) return dir;
+    }
+    const valid = this.enrolledChromeProfileDirectories(now);
+    return valid.length === 1 ? valid[0]! : null;
   }
 
   beginProfileRenewal(evidence: BrowserIdentity, now = Date.now()): string | null {

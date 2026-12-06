@@ -61,6 +61,28 @@ function fileFor(name: string): string {
   return path.join(root, `${name}.json`);
 }
 
+export interface DurableStatSnapshot {
+  dev: bigint;
+  size: number;
+  ino: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+
+/** Lightweight lstat probe for memoizing strict durable reads without missing external disk edits. */
+export async function statDurable(name: string): Promise<DurableStatSnapshot | null | 'error'> {
+  if (!root) return null;
+  try {
+    const st = await fs.lstat(fileFor(name), { bigint: true });
+    if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1n) return 'error';
+    const size = Number(st.size);
+    if (!Number.isSafeInteger(size) || size < 0) return 'error';
+    return { dev: st.dev, size, ino: st.ino, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? null : 'error';
+  }
+}
+
 export async function readDurable<T>(name: string, options: { strict?: boolean } = {}): Promise<T | null> {
   if (!root) return null;
   try {

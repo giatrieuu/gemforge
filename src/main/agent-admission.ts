@@ -9,7 +9,7 @@ import { getSessionProject } from './projects.js';
 import { setWorkspaceFor, workspaceForAgent, workspaceForChat } from './workspace.js';
 import { findSessionByConversation, getSession } from './session/store.js';
 import { isGitRepository } from './toolchain.js';
-import { allocWorkerWorkspace, validateWorkerWorkspaceLease, WorkerWorktreeError, type WorkerWorktreeLease, type WorkerWorkspace } from './worktrees/index.js';
+import { allocWorkerWorkspace, prepareWorkerWorkspaceSource, validateWorkerWorkspaceLease, WorkerWorktreeError, type WorkerWorktreeLease, type WorkerWorkspace } from './worktrees/index.js';
 
 const execFileAsync = promisify(execFile);
 const WORKER_GIT_SNAPSHOT_MAX = 64;
@@ -18,6 +18,7 @@ const WORKER_GIT_STATUS_MAX_BUFFER = 256 * 1024;
 const WORKER_DIRTY_NOTICE_MAX_PATHS = 8;
 
 const workerGitPorcelainByAgentKey = new Map<string, { cwd: string; entries: Map<string, string> }>();
+const inFlightPorcelainByCwd = new Map<string, Promise<Map<string, string> | null>>();
 
 function workerSnapshotKey(info: Pick<AgentInfo, 'id' | 'runId' | 'workerAllocationRunId' | 'conversationId'>): string {
   if (info.workerAllocationRunId) return `${info.workerAllocationRunId}\0${info.id}`;
@@ -27,26 +28,35 @@ function workerSnapshotKey(info: Pick<AgentInfo, 'id' | 'runId' | 'workerAllocat
 
 async function readGitPorcelainEntries(cwd: string): Promise<Map<string, string> | null> {
   if (!cwd) return null;
-  try {
-    if (!isGitRepository(cwd)) return null;
-    const { stdout } = await execFileAsync(
-      'git',
-      ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
-      { cwd, timeout: WORKER_GIT_STATUS_TIMEOUT_MS, windowsHide: true, maxBuffer: WORKER_GIT_STATUS_MAX_BUFFER, encoding: 'utf8' }
-    );
-    const entries = new Map<string, string>();
-    for (const line of String(stdout ?? '').split(/\r?\n/)) {
-      if (line.length < 4) continue;
-      const rest = line.slice(3).trim();
-      if (!rest) continue;
-      const arrow = rest.indexOf(' -> ');
-      const relPath = arrow >= 0 ? rest.slice(arrow + 4) : rest;
-      if (relPath) entries.set(relPath, line);
+  const cacheKey = nodePath.resolve(cwd);
+  const existing = inFlightPorcelainByCwd.get(cacheKey);
+  if (existing) return existing;
+  const flight = (async (): Promise<Map<string, string> | null> => {
+    try {
+      if (!isGitRepository(cwd)) return null;
+      const { stdout } = await execFileAsync(
+        'git',
+        ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
+        { cwd, timeout: WORKER_GIT_STATUS_TIMEOUT_MS, windowsHide: true, maxBuffer: WORKER_GIT_STATUS_MAX_BUFFER, encoding: 'utf8' }
+      );
+      const entries = new Map<string, string>();
+      for (const line of String(stdout ?? '').split(/\r?\n/)) {
+        if (line.length < 4) continue;
+        const rest = line.slice(3).trim();
+        if (!rest) continue;
+        const arrow = rest.indexOf(' -> ');
+        const relPath = arrow >= 0 ? rest.slice(arrow + 4) : rest;
+        if (relPath) entries.set(relPath, line);
+      }
+      return entries;
+    } catch {
+      return null;
     }
-    return entries;
-  } catch {
-    return null;
-  }
+  })().finally(() => {
+    if (inFlightPorcelainByCwd.get(cacheKey) === flight) inFlightPorcelainByCwd.delete(cacheKey);
+  });
+  inFlightPorcelainByCwd.set(cacheKey, flight);
+  return flight;
 }
 
 async function resolveWorkerGitCwd(info: AgentInfo): Promise<string | null> {
@@ -63,6 +73,7 @@ async function resolveWorkerGitCwd(info: AgentInfo): Promise<string | null> {
 
 export function resetWorkerGitSnapshotsForTest(): void {
   workerGitPorcelainByAgentKey.clear();
+  inFlightPorcelainByCwd.clear();
 }
 
 /** Capture a sleeping worker's `git status --porcelain` baseline right after `finish` commits. */
@@ -121,6 +132,7 @@ export async function prepareDirtyWorktreeNotices<T extends { to: string; text: 
 
   const consumedKeys = new Set<string>();
   const noticeByKey = new Map<string, string | null>();
+  const currentByCwd = new Map<string, Promise<Map<string, string> | null>>();
   const out: T[] = [];
   for (const item of items) {
     const targetId = item.to.trim();
@@ -138,7 +150,13 @@ export async function prepareDirtyWorktreeNotices<T extends { to: string; text: 
     consumedKeys.add(key);
     let notice = noticeByKey.get(key);
     if (notice === undefined) {
-      const current = await readGitPorcelainEntries(snapshot.cwd);
+      const cwdKey = nodePath.resolve(snapshot.cwd);
+      let currentPromise = currentByCwd.get(cwdKey);
+      if (!currentPromise) {
+        currentPromise = readGitPorcelainEntries(snapshot.cwd);
+        currentByCwd.set(cwdKey, currentPromise);
+      }
+      const current = await currentPromise;
       if (current) {
         const changed = diffPorcelainPaths(snapshot.entries, current);
         if (changed.length > 0) {
@@ -299,18 +317,27 @@ export async function spawnAgentWorkers(
         if (!canIsolate()) {
           throw new Error('WORKTREE_PERMISSION_REQUIRED: worker isolation requires Command, Create and Edit, with Read-only disabled.');
         }
+        const preparedSource = staged.newlyStagedWorkerIds.length > 0
+          ? (allocationAttempted = true, await prepareWorkerWorkspaceSource(source, getConfig().roots))
+          : undefined;
         for (const agentId of staged.newlyStagedWorkerIds) {
+          const liveConfig = getConfig();
+          if (liveConfig.multiAgent.autoWorktrees !== true) {
+            throw new Error('WORKTREE_POLICY_CHANGED: automatic worker isolation was disabled during the spawn.');
+          }
+          if (preparedSource && !liveConfig.roots.some(root =>
+            !root.remote && root.name === preparedSource.approved.root.name && root.path === preparedSource.approved.root.path)) {
+            throw new Error('WORKTREE_ROOT_REVOKED: the approved workspace root changed during the spawn.');
+          }
           allocationAttempted = true;
           const lease = await allocWorkerWorkspace({
             runId: staged.runId,
             agentId,
             primeWorkspace: source,
-            approvedRoots: getConfig().roots
+            approvedRoots: liveConfig.roots,
+            preparedSource
           });
           if (lease.newlyCreated) allocated.push(lease);
-          // Allocation awaited Git with the then-current approved roots. Revocation,
-          // rename or replacement during that wait must prevent worker admission.
-          await validateWorkerWorkspaceLease(lease, getConfig().roots);
           admittedLeases.push(lease);
           sourceDirty ||= lease.sourceDirty;
           markStagedWorkerWorktree(staged.runId, agentId);
@@ -333,9 +360,7 @@ export async function spawnAgentWorkers(
       admittedLeases.length || admission ? {
         validate: async () => {
           await admission?.validate();
-          for (const lease of admittedLeases) {
-            await validateWorkerWorkspaceLease(lease, getConfig().roots);
-          }
+          await Promise.all(admittedLeases.map(lease => validateWorkerWorkspaceLease(lease, getConfig().roots)));
         },
         assertCurrent: () => {
           admission?.assertCurrent();

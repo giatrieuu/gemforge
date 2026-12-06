@@ -1,8 +1,132 @@
 /** Read-only validation of an explicitly selected Chrome profile. Never open a browser. */
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { GeminiAccountTier } from '../shared/gemini-account-routing.js';
+
+const CHROME_PROFILE_DIR_PATTERN = /^(?:Default|Profile [1-9][0-9]*)$/;
+const PROTECTED_COS_PROFILES = new Set(['Profile 3', 'Profile 7']);
+const MAX_EXT_BROWSER_SCAN_FILES = 6;
+const MAX_EXT_BROWSER_SCAN_BYTES = 2 * 1024 * 1024;
+const EXT_PROFILE_CACHE_MAX = 32;
+const EXT_PROFILE_NEGATIVE_TTL_MS = 30_000;
+const extProfileCache = new Map<string, { value: string | null; expiresAt: number }>();
+
+/** Direct Chrome profile folder name allowed for GemForge; protects CoS Profile 3/7 identities. */
+export function isAllowedChromeProfileDirectory(dir: unknown): dir is string {
+  return typeof dir === 'string' && CHROME_PROFILE_DIR_PATTERN.test(dir) && !PROTECTED_COS_PROFILES.has(dir);
+}
+
+/** Test-only reset for the bounded extension-origin -> Chrome profile directory cache. */
+export function resetChromeProfileLookupCacheForTest(): void {
+  extProfileCache.clear();
+}
+
+/**
+ * Pure read-only lookup identifying which single allowed Chrome profile stores `browserId`
+ * inside `Local Extension Settings/<extId>`. Never opens/locks LevelDB, never touches CoS
+ * Profile 3/7 or any excluded (e.g. Gemini-enrolled) profile, and fails closed (`null`) if
+ * zero or multiple profiles match.
+ */
+export function findChromeProfileForExtensionBrowserId(
+  extensionOrigin: string | null | undefined,
+  browserId: string | null | undefined,
+  excludedProfileDirs: readonly string[] = [],
+  env: ChromeProfileEnvironment = {}
+): string | null {
+  try {
+    if (typeof extensionOrigin !== 'string' || typeof browserId !== 'string') return null;
+    const extId = /^chrome-extension:\/\/([a-p]{32})$/.exec(extensionOrigin)?.[1];
+    if (!extId || !/^[a-z0-9]{16,64}$/.test(browserId)) return null;
+    const excluded = [...new Set(excludedProfileDirs.map(d => d.trim().toLowerCase()).filter(Boolean))].sort();
+    const useCache = Object.keys(env).length === 0;
+    const cacheKey = `${extId}\0${browserId}\0${excluded.join(',')}`;
+    const now = Date.now();
+    if (useCache) {
+      const cached = extProfileCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) return cached.value;
+      if (cached) extProfileCache.delete(cacheKey);
+    }
+
+    const platform = env.platform ?? process.platform;
+    const root = chromeDataRoot(env);
+    if (!root || !checkedDirectory(root, platform)) return null;
+    const registryPath = path.join(root, 'Local State');
+    const regStat = lstatSync(registryPath);
+    if (regStat.isSymbolicLink() || !regStat.isFile() || regStat.size > 8 * 1024 * 1024) return null;
+    const state: unknown = JSON.parse(readFileSync(registryPath, 'utf8'));
+    if (!state || typeof state !== 'object') return null;
+    const infoCache = (state as { profile?: { info_cache?: Record<string, unknown> } }).profile?.info_cache;
+    if (!infoCache || typeof infoCache !== 'object') return null;
+
+    const excludedSet = new Set(excluded);
+    const needle = Buffer.from(JSON.stringify(browserId), 'utf8');
+    const matches: string[] = [];
+
+    for (const dir of Object.keys(infoCache)) {
+      if (!isAllowedChromeProfileDirectory(dir) || excludedSet.has(dir.toLowerCase())) continue;
+      const profileDir = path.join(root, dir);
+      const settingsDir = path.join(profileDir, 'Local Extension Settings');
+      const storeDir = path.join(settingsDir, extId);
+      try {
+        if (!checkedDirectory(profileDir, platform) || !checkedDirectory(settingsDir, platform) ||
+            !checkedDirectory(storeDir, platform)) continue;
+        const files = readdirSync(storeDir, { withFileTypes: true })
+          .filter(entry => entry.isFile() && /^\d{1,12}\.(?:log|ldb)$/i.test(entry.name))
+          .map(entry => {
+            const full = path.join(storeDir, entry.name);
+            try {
+              const st = lstatSync(full);
+              return !st.isSymbolicLink() && st.isFile() && st.nlink === 1 && st.size > 0
+                ? { full, mtimeMs: st.mtimeMs, size: st.size }
+                : null;
+            } catch { return null; }
+          })
+          .filter((item): item is { full: string; mtimeMs: number; size: number } => item !== null)
+          .sort((a, b) => b.mtimeMs - a.mtimeMs || b.full.localeCompare(a.full))
+          .slice(0, MAX_EXT_BROWSER_SCAN_FILES);
+
+        let found = false;
+        for (const file of files) {
+          const readLen = Math.min(file.size, MAX_EXT_BROWSER_SCAN_BYTES);
+          const fd = openSync(file.full, 'r');
+          try {
+            const st = fstatSync(fd);
+            if (!st.isFile() || st.size <= 0) continue;
+            const len = Math.min(st.size, readLen);
+            const buf = Buffer.allocUnsafe(len);
+            const start = st.size > len ? st.size - len : 0;
+            const bytesRead = readSync(fd, buf, 0, len, start);
+            if (buf.subarray(0, bytesRead).includes(needle)) {
+              found = true;
+              break;
+            }
+          } finally { closeSync(fd); }
+        }
+        if (found) {
+          matches.push(dir);
+          if (matches.length > 1) break;
+        }
+      } catch {
+        // Unreadable/missing extension storage in this profile simply skips.
+      }
+    }
+    const resolved = matches.length === 1 ? matches[0]! : null;
+    if (useCache) {
+      if (extProfileCache.size >= EXT_PROFILE_CACHE_MAX) {
+        const oldest = extProfileCache.keys().next().value;
+        if (oldest !== undefined) extProfileCache.delete(oldest);
+      }
+      extProfileCache.set(cacheKey, {
+        value: resolved,
+        expiresAt: resolved === null ? now + EXT_PROFILE_NEGATIVE_TTL_MS : Number.POSITIVE_INFINITY
+      });
+    }
+    return resolved;
+  } catch {
+    return null;
+  }
+}
 
 export interface VerifiedGeminiProfile {
   path: string;

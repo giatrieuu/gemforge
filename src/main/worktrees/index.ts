@@ -695,22 +695,45 @@ async function branchExists(cwd: string, branchRef: string): Promise<boolean> {
   throw new WorkerWorktreeError('WORKTREE_BRANCH_CHECK_FAILED', found.stderr || 'Git branch check failed');
 }
 
+export interface PreparedWorkerSourceSnapshot {
+  readonly roots: readonly ResolvedRoot[];
+  readonly source: RepoContext;
+  readonly sourceStatus: DetailedWorkerWorktreeStatus;
+  readonly approved: ResolvedRoot;
+  readonly baseRef: string;
+  readonly baseOid: string;
+}
+
+/** Pre-resolves shared Git source context once per multi-worker allocation batch. */
+export async function prepareWorkerWorkspaceSource(
+  primeWorkspace: WorkerWorkspace,
+  approvedRoots: readonly Root[],
+  baseRefInput?: string
+): Promise<PreparedWorkerSourceSnapshot> {
+  const roots = await rootsOf(approvedRoots);
+  const source = await repositoryContext(primeWorkspace.real, roots);
+  const sourceStatus = await statusOf(source.cwd);
+  const approved = managedRootFor(source, roots);
+  const baseRef = safeRef(baseRefInput ?? 'HEAD');
+  const base = await runGit(source.cwd, ['rev-parse', '--verify', `${baseRef}^{commit}`], 256);
+  const baseOid = text(base).trim();
+  if (base.code !== 0 || !OID.test(baseOid)) {
+    throw new WorkerWorktreeError('WORKTREE_BASE_UNAVAILABLE', base.stderr || 'base revision is unavailable');
+  }
+  return { roots, source, sourceStatus, approved, baseRef, baseOid };
+}
+
 async function allocate(input: {
   runId: string;
   agentId: string;
   primeWorkspace: WorkerWorkspace;
   approvedRoots: readonly Root[];
   baseRef?: string;
+  preparedSource?: PreparedWorkerSourceSnapshot;
 }): Promise<AllocatedWorkerWorktree> {
   const identity = checkedIdentity(input.runId, input.agentId);
-  const roots = await rootsOf(input.approvedRoots);
-  const source = await repositoryContext(input.primeWorkspace.real, roots);
-  const sourceStatus = await statusOf(source.cwd);
-  const approved = managedRootFor(source, roots);
-  const baseRef = safeRef(input.baseRef ?? 'HEAD');
-  const base = await runGit(source.cwd, ['rev-parse', '--verify', `${baseRef}^{commit}`], 256);
-  const baseOid = text(base).trim();
-  if (base.code !== 0 || !OID.test(baseOid)) throw new WorkerWorktreeError('WORKTREE_BASE_UNAVAILABLE', base.stderr || 'base revision is unavailable');
+  const prepared = input.preparedSource ?? await prepareWorkerWorkspaceSource(input.primeWorkspace, input.approvedRoots, input.baseRef);
+  const { source, sourceStatus, approved, baseOid } = prepared;
   const projectRelative = path.relative(source.root, source.cwd);
   if (projectRelative === '..' || projectRelative.startsWith(`..${path.sep}`) || path.isAbsolute(projectRelative)) {
     throw new WorkerWorktreeError('WORKTREE_PROJECT_ESCAPE', 'prime workspace is outside the repository root');
@@ -826,6 +849,7 @@ export function allocWorkerWorkspace(input: {
   primeWorkspace: WorkerWorkspace;
   approvedRoots: readonly Root[];
   baseRef?: string;
+  preparedSource?: PreparedWorkerSourceSnapshot;
 }): Promise<AllocatedWorkerWorktree> {
   const identity = checkedIdentity(input.runId, input.agentId);
   const key = keyOf(identity.runId, identity.agentId);

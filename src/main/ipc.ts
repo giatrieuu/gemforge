@@ -209,7 +209,8 @@ import { cosBrowserSignedIn, onCosBrowserSignInChange } from './cos-browser/sign
 import { loadCosBrowser, syncCosBrowser } from './cos-browser/selection.js';
 import { onConnectorProofChange } from './connector-proof.js';
 import { opensInCosBrowser } from '../shared/cos-browser-sites.js';
-import { openInPreferredBrowser } from './browser.js';
+import { openInPreferredBrowser, resolveProviderChromeProfile } from './browser.js';
+import { isAllowedChromeProfileDirectory } from './gemini-chrome-profiles.js';
 import { GEMINI_SLOT_PATTERN, mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
 import { checkForUpdatesIfStale, manualDownloadUrl, markInstallOnQuit, onUpdateChange, updateStatus } from './update.js';
 import { updateAll } from './update-all.js';
@@ -280,6 +281,11 @@ const settingsPatch = z.object({
     newChatProvider: z.enum(CHAT_PROVIDERS).optional(),
     defaultChatReasoning: z.enum(REASONING_EFFORTS).optional(),
     chatBrowser: z.enum(CHAT_BROWSERS).optional(),
+    chatGptChromeProfile: z.union([
+      z.literal(''),
+      z.string().trim().refine(value => isAllowedChromeProfileDirectory(value),
+        'Use a Chrome profile folder name such as Default or Profile N (Profile 3 and Profile 7 are reserved for Chat On Steroids)')
+    ]).optional(),
     cosBrowserMinimize: z.enum(['taskbar', 'tray']).optional(),
     desktopAsk: z.enum(['off', 'active', 'always']).optional(),
     desktopUnattributed: z.boolean().optional(),
@@ -555,6 +561,8 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
           : normalizeGeminiSuccessorMap(wanted.ui.geminiSuccessorMap),
       defaultChatReasoning: pick(current.ui.defaultChatReasoning, base.ui.defaultChatReasoning, wanted.ui.defaultChatReasoning),
       chatBrowser: pick(current.ui.chatBrowser, base.ui.chatBrowser, wanted.ui.chatBrowser),
+      chatGptChromeProfile: wanted.ui.chatGptChromeProfile === undefined ? current.ui.chatGptChromeProfile
+        : pick(current.ui.chatGptChromeProfile, base.ui.chatGptChromeProfile, wanted.ui.chatGptChromeProfile || undefined),
       cosBrowserMinimize: pick(current.ui.cosBrowserMinimize, base.ui.cosBrowserMinimize, wanted.ui.cosBrowserMinimize),
       // None saved is the default, off: a stale snapshot without the field and the form's Off are the same
       // choice, so the live value stays (also when none is saved, so nothing reads as changed).
@@ -846,6 +854,27 @@ function handle<T>(channel: string, fn: (payload: unknown, event: IpcMainInvokeE
   });
 }
 
+async function openProviderUrl(provider: 'chatgpt' | 'gemini', url: string, browser?: 'chrome' | 'edge' | 'brave' | 'firefox'): Promise<void> {
+  const selected = browser ?? getConfig().ui.chatBrowser ?? 'chrome';
+  const base = browser ? { browser, reveal: true } : { reveal: true };
+  if (selected !== 'chrome') {
+    await openInPreferredBrowser(url, base);
+    return;
+  }
+  const profile = resolveProviderChromeProfile(provider);
+  if (profile) {
+    await openInPreferredBrowser(url, { ...base, chromeProfileDirectory: profile });
+    return;
+  }
+  if (provider === 'chatgpt' && mainGeminiBrowserOwner.hasEnrolledChromeProfile()) {
+    throw new Error('ChatGPT Chrome profile is unknown while a dedicated Gemini Chrome profile is enrolled. Open your ChatGPT Chrome profile first or set ui.chatGptChromeProfile in settings.');
+  }
+  if (provider === 'gemini' && resolveProviderChromeProfile('chatgpt') !== null) {
+    throw new Error('Gemini Chrome profile is unknown while a ChatGPT Chrome profile is configured. Enroll or open your dedicated Gemini Chrome profile first.');
+  }
+  await openInPreferredBrowser(url, base);
+}
+
 /** Shows a recorded provider chat: its open tab when there is one, else a new one. */
 export async function openSessionChat(id: string): Promise<void> {
   const summary = await getSession(id);
@@ -853,15 +882,19 @@ export async function openSessionChat(id: string): Promise<void> {
   if (!conversationId || !/^[0-9a-z-]{8,64}$/i.test(conversationId)) {
     throw new Error('This session has no valid provider conversation');
   }
+  const provider = normalizeChatProvider(summary?.provider);
+  const url = conversationUrl(provider, conversationId);
   // The selected browser owns this explicit action. In particular, a connected companion in
   // Chrome/Edge must not override the user's choice to open the chat in the CoS browser.
   if (getConfig().ui.chatBrowser === 'cos') {
-    await openInPreferredBrowser(conversationUrl(normalizeChatProvider(summary?.provider), conversationId), { reveal: true });
+    await openInPreferredBrowser(url, { reveal: true });
     return;
   }
-  // For an explicitly selected external browser, reveal its existing chat first; otherwise open
-  // the conversation in that same preferred browser (never the system default by accident).
-  if (!(await revealChatInBrowser(conversationId))) await openInPreferredBrowser(conversationUrl(normalizeChatProvider(summary?.provider), conversationId), { reveal: true });
+  // For an explicitly selected external browser, reveal its existing chat in the matching
+  // provider's companion first; otherwise open in that provider's resolved Chrome profile.
+  if (!(await revealChatInBrowser(conversationId, provider))) {
+    await openProviderUrl(provider, url);
+  }
 }
 
 /** The Telegram bot's change listener of the current registration; a second registration replaces it. */
@@ -2216,22 +2249,32 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const { url, external } = z.object({ url: z.string().max(8192), external: z.boolean().optional() }).parse(payload);
     if (!ALLOWED_LINKS.has(url) && !safeExternalLink(url)) throw new Error('That link is not allowed');
     // Setup's ChatGPT and OpenAI pages open where the user is already signed in, unless the
-    // user asked for their own browser instead.
-    if (!external && getConfig().ui.chatBrowser === 'cos' && opensInCosBrowser(url)) await openInPreferredBrowser(url, { reveal: true });
-    else await shell.openExternal(url);
+    // user asked for their own browser instead. When Chrome is selected, route ChatGPT and Gemini
+    // URLs to their dedicated Chrome profile instead of OS shell.openExternal (last-focused window).
+    const selectedBrowser = getConfig().ui.chatBrowser ?? 'chrome';
+    const parsedHost = (() => { try { const u = new URL(url); return u.protocol === 'https:' ? u.hostname.toLowerCase() : ''; } catch { return ''; } })();
+    if (!external && selectedBrowser === 'cos' && opensInCosBrowser(url)) {
+      await openInPreferredBrowser(url, { reveal: true });
+    } else if (!external && selectedBrowser === 'chrome' && (parsedHost === 'chatgpt.com' || parsedHost === 'chat.openai.com')) {
+      await openProviderUrl('chatgpt', url);
+    } else if (!external && selectedBrowser === 'chrome' && parsedHost === 'gemini.google.com') {
+      await openProviderUrl('gemini', url);
+    } else {
+      await shell.openExternal(url);
+    }
     return true;
   });
 
   // Setup's "Open ChatGPT" for Chrome, Edge or Brave: the chosen browser, where the extension is.
   handle('chatgpt:open', async () => {
-    await openInPreferredBrowser('https://chatgpt.com/', { reveal: true });
+    await openProviderUrl('chatgpt', 'https://chatgpt.com/');
     return true;
   });
 
   // Setup's button once ChatGPT is surely signed in: ChatGPT's own sign-out, where it runs. The
   // status follows from that browser's own answer, as it does for any sign-out.
   handle('chatgpt:signOut', async () => {
-    await openInPreferredBrowser('https://chatgpt.com/auth/logout', { reveal: true });
+    await openProviderUrl('chatgpt', 'https://chatgpt.com/auth/logout');
     return true;
   });
 
@@ -2239,11 +2282,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('browser:setupOpen', async (payload) => {
     const { browser, page } = z.object({ browser: z.enum(['chrome', 'edge', 'brave', 'firefox']), page: z.enum(['extensions', 'chatgpt', 'gemini']) }).strict().parse(payload);
     if (page === 'chatgpt') {
-      await openInPreferredBrowser('https://chatgpt.com/', { browser, reveal: true });
+      await openProviderUrl('chatgpt', 'https://chatgpt.com/', browser);
       return true;
     }
     if (page === 'gemini') {
-      await openInPreferredBrowser('https://gemini.google.com/app', { browser, reveal: true });
+      await openProviderUrl('gemini', 'https://gemini.google.com/app', browser);
       return true;
     }
     // Firefox installs the signed add-on from its release download; it asks before adding it.

@@ -5,6 +5,9 @@ import { launchCommand, runCommand, runPowerShell } from './exec.js';
 import { getConfig } from './config.js';
 import type { ChatBrowser } from '../shared/types.js';
 import { browserWindowBounds } from './browser-window-layout.js';
+import { externalBrowserProof } from './browser-proof.js';
+import { isAllowedChromeProfileDirectory } from './gemini-chrome-profiles.js';
+import { mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
 
 type Exists = (candidate: string) => boolean;
 type Launch = typeof launchCommand;
@@ -30,13 +33,19 @@ export async function openBrowserSignIn(browser: ExternalChatBrowser,
   options: Pick<PreferredBrowserOpenOptions, 'platform' | 'env' | 'home' | 'usable' | 'launch'> = {}): Promise<string> {
   const platform = options.platform ?? process.platform;
   const usable = options.usable ?? (candidate => isExecutableBrowser(candidate, platform));
+  const chromeProfile = browser === 'chrome' ? resolveProviderChromeProfile('chatgpt') : null;
+  if (browser === 'chrome' && !chromeProfile && mainGeminiBrowserOwner.hasEnrolledChromeProfile()) {
+    throw new Error('ChatGPT Chrome profile is unknown while a dedicated Gemini Chrome profile is enrolled. Open your ChatGPT Chrome profile first or set ui.chatGptChromeProfile in settings.');
+  }
   for (const candidate of new Set(preferredBrowserCandidates(platform, options.env, options.home, browser))) {
     if (!usable(candidate)) continue;
     // No throwaway profile: it would have neither the person's extension nor their account.
     // Start a fresh ChatGPT login instead of transplanting an embedded OAuth URL/PKCE state.
     // Firefox takes neither Chromium's window-size switch nor its spelling of one.
     await (options.launch ?? launchCommand)(candidate,
-      browser === 'firefox' ? ['--new-window', 'https://chatgpt.com/auth/login'] : ['--new-window', '--window-size=520,760', 'https://chatgpt.com/auth/login'],
+      browser === 'firefox'
+        ? ['--new-window', 'https://chatgpt.com/auth/login']
+        : [...(chromeProfile ? [`--profile-directory=${chromeProfile}`] : []), '--new-window', '--window-size=520,760', 'https://chatgpt.com/auth/login'],
       (platform === 'win32' ? path.win32 : path.posix).dirname(candidate));
     return candidate;
   }
@@ -78,6 +87,8 @@ export async function isPreferredBrowserRunning(
 export interface PreferredBrowserOpenOptions {
   /** Defaults to the saved ChatGPT browser choice. */
   browser?: ChatBrowser;
+  /** Direct Chrome profile directory name (e.g. `Profile 2`, `Profile 8`); never CoS `Profile 3`/`Profile 7`. */
+  chromeProfileDirectory?: string;
   /** Verified profile from an explicitly isolated test runtime only. Never infer or create it. */
   isolatedChromeProfile?: string;
   /** Start the owned helper without activating its Windows startup window. */
@@ -267,6 +278,30 @@ export function findPreferredBrowser(
  * damaged first Chrome install can pass those checks and still fail at spawn time; worker/resume
  * URLs may try another installation of that family, never the system default or another family.
  */
+/**
+ * Resolves the verified Chrome profile directory (`Default`, `Profile N`) that owns the given
+ * provider on this machine, or `null` when unknown/ambiguous. Never returns CoS `Profile 3`/`Profile 7`
+ * and never returns an enrolled Gemini profile for `chatgpt`.
+ */
+export function resolveProviderChromeProfile(
+  provider: 'chatgpt' | 'gemini',
+  options: { slotId?: string | null } = {}
+): string | null {
+  if (provider === 'gemini') {
+    return mainGeminiBrowserOwner.chromeProfileDirectoryForSlot(options.slotId);
+  }
+  const enrolled = new Set(mainGeminiBrowserOwner.enrolledChromeProfileDirectories().map(dir => dir.toLowerCase()));
+  const configured = getConfig().ui.chatGptChromeProfile;
+  if (isAllowedChromeProfileDirectory(configured) && !enrolled.has(configured.toLowerCase())) {
+    return configured;
+  }
+  const learned = externalBrowserProof()?.chromeProfile;
+  if (isAllowedChromeProfileDirectory(learned) && !enrolled.has(learned.toLowerCase())) {
+    return learned;
+  }
+  return null;
+}
+
 export async function openInPreferredBrowser(
   url: string,
   options: PreferredBrowserOpenOptions = {}
@@ -279,6 +314,9 @@ export async function openInPreferredBrowser(
   if (options.isolatedChromeProfile && (platform !== 'win32' || selected !== 'chrome' ||
       !path.isAbsolute(options.isolatedChromeProfile))) {
     throw new Error('An isolated Chrome profile requires an absolute path and Windows Chrome');
+  }
+  if (options.chromeProfileDirectory !== undefined && !isAllowedChromeProfileDirectory(options.chromeProfileDirectory)) {
+    throw new Error(`Invalid or protected Chrome profile directory: ${String(options.chromeProfileDirectory)}`);
   }
   if (selected === 'cos') {
     // Loaded on demand, only when selected: the default extension path never loads it.
@@ -294,6 +332,8 @@ export async function openInPreferredBrowser(
   // Firefox knows none of these Chromium switches; it gets the URL alone.
   const args = selected === 'firefox' ? [url] : [
     ...(options.isolatedChromeProfile ? [`--user-data-dir=${options.isolatedChromeProfile}`] : []),
+    ...(selected === 'chrome' && !options.isolatedChromeProfile && options.chromeProfileDirectory
+      ? [`--profile-directory=${options.chromeProfileDirectory}`] : []),
     ...(platform === 'win32' ? ['--disable-renderer-backgrounding', '--disable-background-timer-throttling'] : []),
     ...(options.backgroundStartup ? [`--window-size=${bounds.width},${bounds.height}`] : []),
     url

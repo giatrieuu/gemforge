@@ -113,29 +113,35 @@ const APPLY_PATCH_QUERY = String.raw`
 
 const bashLanguage = Bash as unknown as Parser.Language;
 const query = new Parser.Query(bashLanguage, APPLY_PATCH_QUERY);
+const bashParser = (() => {
+  const parser = new Parser();
+  parser.setLanguage(bashLanguage);
+  return parser;
+})();
 
 function extractApplyPatchFromBash(script: string): { body: string; workdir: string | null } | null {
   try {
-    const parser = new Parser();
-    parser.setLanguage(bashLanguage);
-    const tree = parser.parse(script);
-
-    for (const match of query.matches(tree.rootNode)) {
-      let body: string | null = null;
-      let workdir: string | null = null;
-      for (const capture of match.captures) {
-        if (capture.name === 'heredoc') {
-          body = capture.node.text.replace(/\n+$/g, '');
-        } else if (capture.name === 'cd_path') {
-          workdir = capture.node.text;
-        } else if (capture.name === 'cd_raw_string') {
-          const raw = capture.node.text;
-          workdir = raw.startsWith("'") && raw.endsWith("'") ? raw.slice(1, -1) : raw;
+    const tree = bashParser.parse(script);
+    try {
+      for (const match of query.matches(tree.rootNode)) {
+        let body: string | null = null;
+        let workdir: string | null = null;
+        for (const capture of match.captures) {
+          if (capture.name === 'heredoc') {
+            body = capture.node.text.replace(/\n+$/g, '');
+          } else if (capture.name === 'cd_path') {
+            workdir = capture.node.text;
+          } else if (capture.name === 'cd_raw_string') {
+            const raw = capture.node.text;
+            workdir = raw.startsWith("'") && raw.endsWith("'") ? raw.slice(1, -1) : raw;
+          }
         }
+        if (body !== null) return { body, workdir };
       }
-      if (body !== null) return { body, workdir };
+      return null;
+    } finally {
+      (tree as unknown as { delete?: () => void }).delete?.();
     }
-    return null;
   } catch {
     // Upstream reports parser/grammar failures as `ShellParseError`, which exec_command treats as
     // "not intercepted" and therefore falls through to ordinary shell execution.

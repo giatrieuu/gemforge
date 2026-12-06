@@ -187,11 +187,46 @@ export async function checkpointBeforePatch(realPaths: readonly string[]): Promi
 
 type Git = (args: string[], maxBytes?: number) => ReturnType<typeof runGit>;
 
+type TreeMap = Map<string, { mode: string; oid: string }>;
+
+const MAX_LS_TREE_BYTES = 8 * 1024 * 1024;
+
 async function treeEntry(git: Git, tree: string, repoPath: string): Promise<{ mode: string; oid: string } | null> {
   const listed = await git(['ls-tree', '-z', tree, '--', repoPath]);
   if (listed.code !== 0) throw new Error(listed.stderr || 'The checkpoint could not be read');
-  const match = /^(\d{6}) \w+ ([0-9a-f]{40,64})\t/.exec(decode(listed.stdout));
-  return match ? { mode: match[1]!, oid: match[2]! } : null;
+  const record = decode(listed.stdout).split('\0').find(Boolean);
+  if (!record) return null;
+  const match = /^(\d{6}) \w+ ([0-9a-f]{40,64})\t([\s\S]+)$/.exec(record);
+  return match && match[3] === repoPath ? { mode: match[1]!, oid: match[2]! } : null;
+}
+
+type TreeLookup = (repoPath: string) => Promise<{ mode: string; oid: string } | null>;
+
+async function createTreeLookup(git: Git, tree: string, prefix: string): Promise<TreeLookup> {
+  try {
+    const args = prefix
+      ? ['ls-tree', '-r', '-t', '-z', tree, '--', prefix]
+      : ['ls-tree', '-r', '-t', '-z', tree];
+    const listed = await git(args, MAX_LS_TREE_BYTES);
+    if (listed.code !== 0) throw new Error(listed.stderr || 'The checkpoint could not be read');
+    const map: TreeMap = new Map();
+    for (const record of decode(listed.stdout).split('\0')) {
+      if (!record) continue;
+      const match = /^(\d{6}) \w+ ([0-9a-f]{40,64})\t([\s\S]+)$/.exec(record);
+      if (match) map.set(match[3]!, { mode: match[1]!, oid: match[2]! });
+    }
+    return async (repoPath: string) => map.get(repoPath) ?? null;
+  } catch (error) {
+    // Large monorepos (>8 MB ls-tree) or unrelated non-UTF-8 paths fall back cleanly to scoped per-path lookup.
+    logWarn(`checkpoint tree batch scan fell back to per-path lookup: ${error instanceof Error ? error.message : String(error)}`);
+    const cache = new Map<string, { mode: string; oid: string } | null>();
+    return async (repoPath: string) => {
+      if (cache.has(repoPath)) return cache.get(repoPath) ?? null;
+      const entry = await treeEntry(git, tree, repoPath);
+      cache.set(repoPath, entry);
+      return entry;
+    };
+  }
 }
 
 async function hashFile(git: Git, repoPath: string, real: string): Promise<string> {
@@ -210,8 +245,7 @@ function repositoryPath(context: RepositoryContext, relative: string): string {
  * working tree has a file, or a file where it has a folder, skip that whole path group before
  * asking for confirmation. In particular, never remove a non-empty conflicting folder.
  */
-async function conflictingFileDirectoryPaths(context: RepositoryContext, fromTree: string, paths: readonly string[]): Promise<Set<string>> {
-  const git: Git = (args, maxBytes = 4096) => runGit(context.root, args, maxBytes, { noReplaceObjects: true });
+async function conflictingFileDirectoryPaths(context: RepositoryContext, lookupFromTree: TreeLookup, paths: readonly string[]): Promise<Set<string>> {
   const candidates = new Set<string>();
   for (const relative of paths) {
     const parts = relative.split('/');
@@ -219,7 +253,7 @@ async function conflictingFileDirectoryPaths(context: RepositoryContext, fromTre
   }
   const roots = new Set<string>();
   for (const candidate of candidates) {
-    const wanted = await treeEntry(git, fromTree, repositoryPath(context, candidate));
+    const wanted = await lookupFromTree(repositoryPath(context, candidate));
     let currentKind: 'file' | 'directory' | 'other' | null = null;
     try { currentKind = (await projectRestoreTarget(context.projectId, candidate)).kind; }
     catch { /* A blocked descendant is handled by checking its existing ancestors. */ }
@@ -242,7 +276,7 @@ async function conflictingFileDirectoryPaths(context: RepositoryContext, fromTre
 }
 
 /** Writes one file back only while its content still matches what `guardTree` captured. */
-async function restoreFile(context: RepositoryContext, fromTree: string, guardTree: string, relative: string):
+async function restoreFile(context: RepositoryContext, fromTree: string, lookupFromTree: TreeLookup, lookupGuardTree: TreeLookup, relative: string):
   Promise<'restored' | CheckpointRestoreResult['skipped'][number]['reason']> {
   const repoPath = repositoryPath(context, relative);
   const git: Git = (args, maxBytes = 4096) => runGit(context.root, args, maxBytes, { noReplaceObjects: true });
@@ -253,8 +287,8 @@ async function restoreFile(context: RepositoryContext, fromTree: string, guardTr
   };
   let observed: string | null;
   try { observed = await currentOid(); } catch { return 'unsupported'; }
-  if (((await treeEntry(git, guardTree, repoPath))?.oid ?? null) !== observed) return 'changed';
-  const wanted = await treeEntry(git, fromTree, repoPath);
+  if (((await lookupGuardTree(repoPath))?.oid ?? null) !== observed) return 'changed';
+  const wanted = await lookupFromTree(repoPath);
   if (wanted && wanted.mode !== '100644' && wanted.mode !== '100755') return 'unsupported';
   const content = wanted ? await git(['cat-file', '--filters', `${fromTree}:${repoPath}`], MAX_RESTORE_FILE_BYTES) : null;
   if (content && content.code !== 0) return 'failed';
@@ -304,7 +338,9 @@ export function restoreCheckpoint(projectId: string, checkpointId: string, paths
     if (!wanted && snapshot.truncated) throw new Error('Too many changes to restore at once. Restore files one by one.');
     const context = await repositoryContext(projectId);
     if (!context) throw new Error('This folder is not a Git repository');
-    const conflictPaths = await conflictingFileDirectoryPaths(context, source!.treeOid, selected);
+    const git: Git = (args, maxBytes = 4096) => runGit(context.root, args, maxBytes, { noReplaceObjects: true });
+    const fromTreeMap = await createTreeLookup(git, source!.treeOid, context.prefix);
+    const conflictPaths = await conflictingFileDirectoryPaths(context, fromTreeMap, selected);
     const restorable = selected.filter(relative => !conflictPaths.has(relative));
     const skipped = [...conflictPaths].map(file => ({ path: file, reason: 'conflict' as const }));
     // Preflight may take time. Do not confirm a list based on a comparison that changed meanwhile.
@@ -324,10 +360,11 @@ export function restoreCheckpoint(projectId: string, checkpointId: string, paths
     // A file saved while the undo snapshot was read would be in it, and the per-file guard below
     // compares with that snapshot: check the comparison once more before writing anything.
     await current();
+    const guardTreeMap = await createTreeLookup(git, undo.treeOid, context.prefix);
     const result: CheckpointRestoreResult = { confirmed: true, restored: [], skipped, undoRef: `${CHECKPOINT_REF_PREFIX}${undo.id}` };
     for (const relative of restorable) {
       let outcome: Awaited<ReturnType<typeof restoreFile>>;
-      try { outcome = await restoreFile(context, source!.treeOid, undo.treeOid, relative); }
+      try { outcome = await restoreFile(context, source!.treeOid, fromTreeMap, guardTreeMap, relative); }
       catch (error) {
         logWarn(`checkpoint restore failed for one file: ${error instanceof Error ? error.message : String(error)}`);
         outcome = 'failed';

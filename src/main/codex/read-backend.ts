@@ -166,23 +166,32 @@ export async function listDirectoryLevel(
 
   const selected = raw.slice(0, Math.max(0, maxEntries));
   const truncated = raw.length > selected.length;
-  const entries: DirEntry[] = [];
-  for (const entry of selected) {
-    let bytes: number | null = null;
-    if (includeFileSizes && entry.isFile) {
-      try {
-        bytes = (await fs.getMetadata(fs.path.join(realDir, entry.fileName))).size;
-      } catch {
-        bytes = null;
+  const entries = new Array<DirEntry>(selected.length);
+  const concurrency = Math.min(8, Math.max(1, selected.length));
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      for (;;) {
+        const index = cursor++;
+        if (index >= selected.length) return;
+        const entry = selected[index]!;
+        let bytes: number | null = null;
+        if (includeFileSizes && entry.isFile) {
+          try {
+            bytes = (await fs.getMetadata(fs.path.join(realDir, entry.fileName))).size;
+          } catch {
+            bytes = null;
+          }
+        }
+        entries[index] = {
+          name: entry.fileName,
+          virtualPath: `${virtualDir}/${entry.fileName}`,
+          type: entry.isDirectory ? 'directory' : entry.isFile ? 'file' : 'other',
+          bytes
+        };
       }
-    }
-    entries.push({
-      name: entry.fileName,
-      virtualPath: `${virtualDir}/${entry.fileName}`,
-      type: entry.isDirectory ? 'directory' : entry.isFile ? 'file' : 'other',
-      bytes
-    });
-  }
+    })
+  );
   return { entries, truncated };
 }
 

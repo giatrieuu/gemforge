@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
 import type { InputEntry } from './input.js';
-import { estimateTokens, type SessionEvent } from '../../shared/session.js';
+import { estimateTokens, type SessionEvent, type SessionSummary } from '../../shared/session.js';
 import { authoredTextOf, browserInputModel, GEMINI_LONG_TEXT_MAX_BYTES } from '../../shared/input.js';
-import { getSession, isSessionAssetAdmitted, isWellFormedUtf16, observeSessionModel, readAsset, readEvents, readToolDocumentReference, statSessionAsset, upsertMessageEvent, writeAsset, writeToolDocument, type ToolDocumentContextScope, type ToolDocumentReference } from './store.js';
+import { getSession, isSessionAssetAdmitted, isWellFormedUtf16, observeSessionModel, readAsset, readEvents, readToolDocumentReference, statSessionAsset, statSessionEventsLog, upsertMessageEvent, writeAsset, writeToolDocument, type SessionFileStatSnapshot, type ToolDocumentContextScope, type ToolDocumentReference } from './store.js';
 import { validateInputImages } from './input-images.js';
 import sharp from 'sharp';
 import { positionOf } from '../../shared/chronology.js';
 import { notifyChanged } from './recorder.js';
-import { archiveLongText, readArchivedLongText } from './input-attachments.js';
+import { archiveLongText, readArchivedLongText, readArchivedLongTextVerified } from './input-attachments.js';
 import type { InputAttachment } from '../../shared/input.js';
 
 /** Project a tool handout or proven delivery into history, never the enqueue intent. */
@@ -95,17 +95,104 @@ export async function recordedLongTextFromEvents(
     const file = event.attachments?.find(item => item.id === attachmentId && item.longText);
     if (!file?.longText || !event.assets?.some(asset => asset.id === file.longText!.sha256.slice(0, 32) + '.txt' &&
       asset.mimeType === 'text/plain' && asset.bytes === file.size)) continue;
-    const bytes = await readArchivedLongText(sessionId, file);
-    if (bytes) return { file, text: bytes.toString('utf8') };
+    const verified = await readArchivedLongTextVerified(sessionId, file);
+    if (verified) return { file, text: verified.text };
   }
   return null;
 }
 
 /** Exact canonical membership is required; an arbitrary asset id or filename is
  * never a renderer read capability. Return the complete verified original. */
-export async function recordedLongText(sessionId: string, attachmentId: string): Promise<{ file: InputAttachment; text: string } | null> {
+function matchesFileStat(
+  stat: SessionFileStatSnapshot | null,
+  expected: SessionFileStatSnapshot | null | undefined
+): boolean {
+  return Boolean(
+    stat && expected && stat.dev === expected.dev && stat.size === expected.size &&
+    stat.ino === expected.ino && stat.mtimeNs === expected.mtimeNs && stat.ctimeNs === expected.ctimeNs
+  );
+}
+
+export async function recordedLongText(
+  sessionId: string,
+  attachmentId: string,
+  options: { allowCache?: boolean } = {}
+): Promise<{ file: InputAttachment; text: string } | null> {
+  const cacheKey = `user\0${sessionId}\0${attachmentId}`;
+  if (options.allowCache === true) {
+    const cached = verifiedToolOverflowCache.get(cacheKey);
+    if (cached && cached.file && cached.eventsStat) {
+      let valid = cached.expiresAt > Date.now() &&
+        isSessionAssetAdmitted(sessionId, cached.assetId) &&
+        Boolean(await getSession(sessionId));
+      if (valid) {
+        const [stat, eventsStat] = await Promise.all([
+          statSessionAsset(sessionId, cached.assetId),
+          statSessionEventsLog(sessionId)
+        ]);
+        valid = Boolean(
+          stat && stat.dev === cached.dev && stat.size === cached.size && stat.ino === cached.ino &&
+          stat.mtimeNs === cached.mtimeNs && stat.ctimeNs === cached.ctimeNs &&
+          matchesFileStat(eventsStat, cached.eventsStat) &&
+          isSessionAssetAdmitted(sessionId, cached.assetId)
+        );
+      }
+      if (valid) {
+        storeVerifiedOverflowEntry(cacheKey, cached);
+        verifiedToolOverflowCacheHits++;
+        return { file: structuredClone(cached.file), text: cached.text };
+      }
+      if (verifiedToolOverflowCache.get(cacheKey) === cached) {
+        deleteVerifiedOverflowEntry(cacheKey);
+        verifiedToolOverflowCacheEvictions++;
+      }
+    }
+    verifiedToolOverflowCacheMisses++;
+  }
+  const eventsStatBefore = options.allowCache === true ? await statSessionEventsLog(sessionId) : null;
   const events = await readEvents(sessionId, { kinds: ['user_message'] });
-  return recordedLongTextFromEvents(sessionId, attachmentId, events);
+  for (const event of events) {
+    if (event.kind !== 'user_message' || !event.inputId || event.inputDelivery !== 'confirmed') continue;
+    const file = event.attachments?.find(item => item.id === attachmentId && item.longText);
+    if (!file?.longText) continue;
+    const assetId = file.longText.sha256.slice(0, 32) + '.txt';
+    if (!event.assets?.some(asset => asset.id === assetId &&
+      asset.mimeType === 'text/plain' && asset.bytes === file.size)) continue;
+    const statBefore = options.allowCache === true ? await statSessionAsset(sessionId, assetId) : null;
+    const verified = await readArchivedLongTextVerified(sessionId, file);
+    if (!verified) continue;
+    if (options.allowCache === true && statBefore && eventsStatBefore && statBefore.size === file.size && isSessionAssetAdmitted(sessionId, assetId)) {
+      const [statAfter, eventsStatAfter] = await Promise.all([
+        statSessionAsset(sessionId, assetId),
+        statSessionEventsLog(sessionId)
+      ]);
+      if (statAfter && statAfter.dev === statBefore.dev && statAfter.size === file.size &&
+          statAfter.ino === statBefore.ino && statAfter.mtimeNs === statBefore.mtimeNs &&
+          statAfter.ctimeNs === statBefore.ctimeNs &&
+          matchesFileStat(eventsStatAfter, eventsStatBefore) &&
+          isSessionAssetAdmitted(sessionId, assetId)) {
+        storeVerifiedOverflowEntry(cacheKey, {
+          assetId,
+          sha256: file.longText.sha256,
+          size: file.size,
+          chars: verified.text.length,
+          scopeJson: null,
+          dev: statAfter.dev,
+          ino: statAfter.ino,
+          mtimeNs: statAfter.mtimeNs,
+          ctimeNs: statAfter.ctimeNs,
+          eventsStat: eventsStatAfter!,
+          utf16Bytes: verified.text.length * 2,
+          expiresAt: Date.now() + TOOL_OVERFLOW_CACHE_TTL_MS,
+          text: verified.text,
+          file: structuredClone(file)
+        });
+      }
+    }
+    return { file: structuredClone(file), text: verified.text };
+  }
+  deleteVerifiedOverflowEntry(cacheKey);
+  return null;
 }
 
 const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -119,12 +206,15 @@ interface VerifiedToolOverflowCacheEntry {
   size: number;
   chars: number;
   scopeJson: string | null;
+  dev: bigint;
   ino: bigint;
   mtimeNs: bigint;
   ctimeNs: bigint;
+  eventsStat?: SessionFileStatSnapshot;
   utf16Bytes: number;
   expiresAt: number;
   text: string;
+  file?: InputAttachment;
 }
 
 const verifiedToolOverflowCache = new Map<string, VerifiedToolOverflowCacheEntry>();
@@ -185,14 +275,30 @@ export function getVerifiedToolOverflowCacheStats(): {
 export async function archiveToolOverflowDocument(
   sessionId: string,
   text: string,
-  contextScope?: ToolDocumentContextScope
+  contextScope?: ToolDocumentContextScope,
+  preEncoded?: { bytes?: Buffer; sha256?: string }
 ): Promise<{ attachmentId: string; sha256: string; totalChars: number; totalBytes: number } | null> {
   if (!text) return null;
   if (!isWellFormedUtf16(text)) return null;
-  const bytes = Buffer.from(text, 'utf8');
+  const bytes = preEncoded?.bytes ?? Buffer.from(text, 'utf8');
   if (bytes.length === 0 || bytes.length > GEMINI_LONG_TEXT_MAX_BYTES) return null;
-  const reference = await writeToolDocument(sessionId, text, contextScope, bytes);
+  const reference = await writeToolDocument(sessionId, text, contextScope, bytes, {
+    skipUtf16Check: true,
+    ...(preEncoded?.sha256 ? { knownSha256: preEncoded.sha256 } : {})
+  });
   return { attachmentId: reference.attachmentId, sha256: reference.sha256, totalChars: reference.chars, totalBytes: reference.size };
+}
+
+function matchesLiveSessionContextScope(
+  session: SessionSummary | null | undefined,
+  scope: ToolDocumentContextScope
+): boolean {
+  return Boolean(
+    session?.provider === 'gemini' && session.conversationId === scope.conversationId &&
+    (session.projectId ?? null) === scope.projectId &&
+    (session.contextProjectEpoch ?? null) === scope.projectEpoch &&
+    session.origin?.kind !== 'worker' && session.origin?.kind !== 'helper'
+  );
 }
 
 /** A scoped reference must still belong to the current project, even with G2
@@ -200,11 +306,7 @@ export async function archiveToolOverflowDocument(
 export async function currentToolContextReference(sessionId: string, attachmentId: string): Promise<ToolDocumentReference | null> {
   const ref = await readToolDocumentReference(sessionId, attachmentId);
   if (!ref?.contextScope) return null;
-  const session = await getSession(sessionId);
-  return session?.provider === 'gemini' && session.conversationId === ref.contextScope.conversationId &&
-    (session.projectId ?? null) === ref.contextScope.projectId &&
-    (session.contextProjectEpoch ?? null) === ref.contextScope.projectEpoch &&
-    session.origin?.kind !== 'worker' && session.origin?.kind !== 'helper' ? ref : null;
+  return matchesLiveSessionContextScope(await getSession(sessionId), ref.contextScope) ? ref : null;
 }
 
 async function recordedToolOverflowText(
@@ -227,16 +329,12 @@ async function recordedToolOverflowText(
         cached.scopeJson === scopeJson &&
         isSessionAssetAdmitted(sessionId, assetId);
       if (valid && doc.contextScope) {
-        const current = await currentToolContextReference(sessionId, doc.attachmentId);
-        valid = Boolean(
-          current && current.sha256 === doc.sha256 && current.size === doc.size &&
-          current.chars === doc.chars && JSON.stringify(current.contextScope) === scopeJson
-        );
+        valid = matchesLiveSessionContextScope(await getSession(sessionId), doc.contextScope);
       }
       if (valid) {
         const stat = await statSessionAsset(sessionId, assetId);
         valid = Boolean(
-          stat && stat.size === cached.size && stat.ino === cached.ino &&
+          stat && stat.dev === cached.dev && stat.size === cached.size && stat.ino === cached.ino &&
           stat.mtimeNs === cached.mtimeNs && stat.ctimeNs === cached.ctimeNs &&
           isSessionAssetAdmitted(sessionId, assetId)
         );
@@ -253,7 +351,7 @@ async function recordedToolOverflowText(
     }
   }
   verifiedToolOverflowCacheMisses++;
-  if (doc.contextScope && !(await currentToolContextReference(sessionId, doc.attachmentId))) {
+  if (doc.contextScope && !matchesLiveSessionContextScope(await getSession(sessionId), doc.contextScope)) {
     deleteVerifiedOverflowEntry(cacheKey);
     return null;
   }
@@ -284,7 +382,7 @@ async function recordedToolOverflowText(
   }
   if (options.allowCache !== false && statBefore && statBefore.size === doc.size && isSessionAssetAdmitted(sessionId, assetId)) {
     const statAfter = await statSessionAsset(sessionId, assetId);
-    if (statAfter && statAfter.size === doc.size && statAfter.ino === statBefore.ino &&
+    if (statAfter && statAfter.dev === statBefore.dev && statAfter.size === doc.size && statAfter.ino === statBefore.ino &&
         statAfter.mtimeNs === statBefore.mtimeNs && statAfter.ctimeNs === statBefore.ctimeNs &&
         isSessionAssetAdmitted(sessionId, assetId)) {
       storeVerifiedOverflowEntry(cacheKey, {
@@ -293,6 +391,7 @@ async function recordedToolOverflowText(
         size: doc.size,
         chars: doc.chars,
         scopeJson,
+        dev: statAfter.dev,
         ino: statAfter.ino,
         mtimeNs: statAfter.mtimeNs,
         ctimeNs: statAfter.ctimeNs,
@@ -322,7 +421,7 @@ export async function recordedLongTextChunk(sessionId: string, attachmentId: str
   const reference = await readToolDocumentReference(sessionId, attachmentId);
   const toolDocument = reference ? await recordedToolOverflowText(sessionId, reference) : null;
   // A refused scoped reference cannot fall through to a different type of asset.
-  const archivedAttachment = toolDocument || reference?.contextScope ? null : await recordedLongText(sessionId, attachmentId);
+  const archivedAttachment = toolDocument || reference?.contextScope ? null : await recordedLongText(sessionId, attachmentId, { allowCache: true });
   const original = toolDocument ?? (archivedAttachment
     ? { sha256: archivedAttachment.file.longText!.sha256, size: archivedAttachment.file.size, text: archivedAttachment.text }
     : null);

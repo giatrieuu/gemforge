@@ -4485,27 +4485,47 @@ export function isWellFormedUtf16(text: string): boolean {
 }
 
 export async function writeToolDocument(sessionId: string, text: string,
-  contextScope?: ToolDocumentContextScope, preEncodedBytes?: Buffer): Promise<ToolDocumentReference> {
-  if (!isWellFormedUtf16(text))
+  contextScope?: ToolDocumentContextScope, preEncodedBytes?: Buffer,
+  options?: { knownSha256?: string; skipUtf16Check?: boolean }): Promise<ToolDocumentReference> {
+  if (!options?.skipUtf16Check && !isWellFormedUtf16(text))
     throw new Error('Tool document text must be well-formed UTF-16');
   if (!await getSession(sessionId)) throw new Error('Tool document requires an existing session');
   if (contextScope && !validToolDocumentContextScope(contextScope)) throw new Error('Invalid tool document provenance');
   if (preEncodedBytes !== undefined && (!Buffer.isBuffer(preEncodedBytes) || preEncodedBytes.length !== Buffer.byteLength(text, 'utf8')))
     throw new Error('Tool document pre-encoded bytes length mismatch');
   const bytes = preEncodedBytes ?? Buffer.from(text, 'utf8');
-  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const sha256 = options?.knownSha256 && /^[0-9a-f]{64}$/.test(options.knownSha256)
+    ? options.knownSha256
+    : createHash('sha256').update(bytes).digest('hex');
   // Asset admission must finish before taking the session queue. Cleanup owns
   // asset -> session order; awaiting writeAsset inside that session would deadlock.
-  const asset = await writeAsset(sessionId, bytes, 'text/plain');
+  const { asset, freshlyWritten, writtenStat } = await writeAssetWithMeta(sessionId, bytes, 'text/plain', sha256);
   return withSessionMutationFence(sessionId, async summary => {
     if (contextScope && ((summary.projectId ?? null) !== contextScope.projectId ||
         (summary.contextProjectEpoch ?? null) !== contextScope.projectEpoch ||
         summary.conversationId !== contextScope.conversationId || summary.provider !== 'gemini' ||
         summary.origin?.kind === 'worker' || summary.origin?.kind === 'helper'))
       throw new Error('Tool document project or Prime ownership changed');
-    const verified = await readAsset(sessionId, asset.id, bytes.length);
-    if (!verified?.equals(bytes) || !admittedAssets(sessionId, [asset])?.length)
-      throw new Error('Tool document asset verification failed or asset was retired');
+    const matchesStat = (
+      stat: SessionFileStatSnapshot | null,
+      expected: SessionFileStatSnapshot | null
+    ): boolean => Boolean(
+      stat && expected && stat.dev === expected.dev && stat.size === bytes.length &&
+      stat.ino === expected.ino && stat.mtimeNs === expected.mtimeNs && stat.ctimeNs === expected.ctimeNs
+    );
+    let baselineStat = writtenStat;
+    if (freshlyWritten && baselineStat) {
+      const preStat = await statSessionAsset(sessionId, asset.id);
+      if (!matchesStat(preStat, baselineStat) || !admittedAssets(sessionId, [asset])?.length)
+        throw new Error('Tool document asset verification failed or asset was retired');
+    } else {
+      const statBefore = await statSessionAsset(sessionId, asset.id);
+      const verified = await readAsset(sessionId, asset.id, bytes.length);
+      const statAfter = await statSessionAsset(sessionId, asset.id);
+      if (!statBefore || !matchesStat(statAfter, statBefore) || !verified?.equals(bytes) || !admittedAssets(sessionId, [asset])?.length)
+        throw new Error('Tool document asset verification failed or asset was retired');
+      baselineStat = statAfter;
+    }
     const reference: ToolDocumentReference = { attachmentId: randomUUID(), sha256, chars: text.length, size: bytes.length,
       ...(contextScope ? { contextScope: { ...contextScope } } : {}) };
     const directory = path.join(sessionDir(sessionId), 'tool-documents');
@@ -4518,11 +4538,11 @@ export async function writeToolDocument(sessionId: string, text: string,
     } finally {
       await fs.unlink(temporary).catch(() => undefined);
     }
-    // This is the last awaited read before publication, including temporary-file
+    // This is the last awaited check before publication, including temporary-file
     // cleanup. The admission check and return are synchronous under the session
     // fence, so cleanup cannot select a retired asset across another await here.
-    const current = await readAsset(sessionId, asset.id, bytes.length);
-    if (!current?.equals(bytes) || !admittedAssets(sessionId, [asset])?.length) {
+    const postStat = await statSessionAsset(sessionId, asset.id);
+    if (!matchesStat(postStat, baselineStat) || !admittedAssets(sessionId, [asset])?.length) {
       await fs.unlink(target);
       throw new Error('Tool document asset verification failed or asset was retired');
     }
@@ -4562,14 +4582,21 @@ export async function readToolDocumentReference(sessionId: string, attachmentId:
  * reason the log stays readable: a 300 KB PNG never becomes a 400 KB base64 string
  * inside a line that a summary pass then has to skip over.
  */
-export async function writeAsset(
+async function writeAssetWithMeta(
   sessionId: string,
   data: Buffer,
-  mimeType: string
-): Promise<AssetRef> {
+  mimeType: string,
+  sha256Hex?: string
+): Promise<{
+  asset: AssetRef;
+  freshlyWritten: boolean;
+  writtenStat: SessionFileStatSnapshot | null;
+}> {
   assertSessionId(sessionId);
   if (data.length === 0 || data.length > MAX_ASSET_BYTES) throw new Error('Session asset exceeds the per-asset limit');
-  const hash = createHash('sha256').update(data).digest('hex').slice(0, 32);
+  const hash = (sha256Hex && /^[0-9a-f]{64}$/.test(sha256Hex)
+    ? sha256Hex
+    : createHash('sha256').update(data).digest('hex')).slice(0, 32);
   const extension =
     mimeType === 'image/png'
       ? '.png'
@@ -4588,9 +4615,9 @@ export async function writeAsset(
     await fs.mkdir(dir, { recursive: true });
     const target = path.join(dir, id);
     try {
-      await fs.stat(target);
+      await fs.lstat(target);
       assetWrittenEpoch.set(localAssetKey(sessionId, id), admittedAt);
-      return { id, mimeType, bytes: data.length };
+      return { asset: { id, mimeType, bytes: data.length }, freshlyWritten: false, writtenStat: null };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
@@ -4601,8 +4628,26 @@ export async function writeAsset(
       setRecordingStoreFull(true);
       throw new Error(GLOBAL_ASSET_QUOTA_EXCEEDED);
     }
+    let freshlyWritten = false;
+    let writtenStat: SessionFileStatSnapshot | null = null;
     try {
-      await fs.writeFile(target, data, { flag: 'wx' });
+      const handle = await fs.open(target, 'wx');
+      let fdStat: SessionFileStatSnapshot | null = null;
+      try {
+        await handle.writeFile(data);
+        const rawStat = await handle.stat({ bigint: true });
+        fdStat = regularUnlinkedStatSnapshot(rawStat);
+        if (!fdStat || fdStat.size !== data.length) {
+          throw new Error('Tool document asset verification failed or asset was retired');
+        }
+      } catch (writeErr) {
+        await handle.close().catch(() => undefined);
+        await fs.unlink(target).catch(() => undefined);
+        throw writeErr;
+      }
+      await handle.close();
+      freshlyWritten = true;
+      writtenStat = fdStat;
       // A successful write, not merely an attempted write, re-arms the full-session warning.
       sessionOverflowQuotaWarned.delete(sessionId);
       sessionAssetUsage.set(sessionId, used + data.length);
@@ -4612,8 +4657,17 @@ export async function writeAsset(
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
     }
     assetWrittenEpoch.set(localAssetKey(sessionId, id), admittedAt);
-    return { id, mimeType, bytes: data.length };
+    return { asset: { id, mimeType, bytes: data.length }, freshlyWritten, writtenStat };
   });
+}
+
+export async function writeAsset(
+  sessionId: string,
+  data: Buffer,
+  mimeType: string,
+  options?: { sha256Hex?: string }
+): Promise<AssetRef> {
+  return (await writeAssetWithMeta(sessionId, data, mimeType, options?.sha256Hex)).asset;
 }
 
 async function directoryFileBytes(dir: string): Promise<number> {
@@ -5116,19 +5170,54 @@ function invalidateAssetUsage(sessionId: string): void {
   globalAssetUsage = null;
 }
 
-/** Lightweight metadata check for validating a bounded in-memory asset page cache. */
+/** Lightweight non-following file metadata snapshot for cache/publication verification. */
+export interface SessionFileStatSnapshot {
+  dev: bigint;
+  size: number;
+  ino: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+
+function regularUnlinkedStatSnapshot(stat: {
+  isFile(): boolean;
+  isSymbolicLink(): boolean;
+  nlink: bigint;
+  dev: bigint;
+  size: bigint;
+  ino: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}): SessionFileStatSnapshot | null {
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) return null;
+  const size = Number(stat.size);
+  if (!Number.isSafeInteger(size) || size < 0) return null;
+  return { dev: stat.dev, size, ino: stat.ino, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs };
+}
+
+/** Lightweight metadata check for validating a bounded in-memory asset page cache. Rejects symlinks and hardlinks. */
 export async function statSessionAsset(
   sessionId: string,
   assetId: string
-): Promise<{ size: number; ino: bigint; mtimeNs: bigint; ctimeNs: bigint } | null> {
+): Promise<SessionFileStatSnapshot | null> {
   assertSessionId(sessionId);
   if (!/^[0-9a-f]{8,64}\.(png|jpg|txt|bin)$/.test(assetId)) return null;
   try {
-    const stat = await fs.stat(path.join(sessionDir(sessionId), 'assets', assetId), { bigint: true });
-    if (!stat.isFile()) return null;
-    const size = Number(stat.size);
-    if (!Number.isSafeInteger(size) || size < 0) return null;
-    return { size, ino: stat.ino, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs };
+    const stat = await fs.lstat(path.join(sessionDir(sessionId), 'assets', assetId), { bigint: true });
+    return regularUnlinkedStatSnapshot(stat);
+  } catch {
+    return null;
+  }
+}
+
+/** Lightweight metadata check for validating cached reads derived from a session's `events.jsonl`. */
+export async function statSessionEventsLog(
+  sessionId: string
+): Promise<SessionFileStatSnapshot | null> {
+  assertSessionId(sessionId);
+  try {
+    const stat = await fs.lstat(path.join(sessionDir(sessionId), 'events.jsonl'), { bigint: true });
+    return regularUnlinkedStatSnapshot(stat);
   } catch {
     return null;
   }

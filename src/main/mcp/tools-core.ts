@@ -140,6 +140,7 @@ import {
   managedWorkerIsolationRequired,
   managedWorkerAllocationIdentity,
   swarmRunning,
+  swarmState,
   type Caller
 } from '../agents.js';
 import { repairPrimeFromResumeShadow } from '../session/continuation.js';
@@ -1551,7 +1552,11 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           requestWorkerBootstraps(created.map((worker) => worker.id), runId);
           await adoptAgent(PRIME_ID);
           const invited = created.filter((worker) => worker.state === 'invited');
-          const sleeping = created.filter((worker) => worker.state === 'sleeping' && worker.revivable);
+          const createdIds = new Set(created.map((worker) => worker.id));
+          const reusableSleepers = swarmState(runId).agents.filter((worker) =>
+            worker.role === 'worker' && !createdIds.has(worker.id) &&
+            worker.state === 'sleeping' && worker.revivable && worker.affinityReusable !== false
+          );
           return {
             content: [
               {
@@ -1562,8 +1567,8 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                   (invited.length > 0 ? 'New worker chats are opening with their briefs already in them. ' : '') +
                   (defaultNotes?.length ? `${defaultNotes.join(' ')} ` : '') +
                   (isolationNotes.length ? `${isolationNotes.join(' ')} ` : '') +
-                  (sleeping.length > 0
-                    ? `${sleeping.map((worker) => worker.id).join(', ')} already finished that earlier piece and is sleeping in its existing chat; wake it with action=message instead of spawning a duplicate. `
+                  (reusableSleepers.length > 0
+                    ? `Reusable sleeping worker(s) already in this run: ${reusableSleepers.map((worker) => `${worker.id} (${worker.label})`).join(', ')}; wake with action=message for related follow-up work. `
                     : '') +
                   // A request-owned run answers only that request (#1841): no promise of later results.
                   (becamePrime && isRequestOnlyCaller(currentCaller())

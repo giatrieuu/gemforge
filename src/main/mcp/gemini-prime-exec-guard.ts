@@ -10,6 +10,7 @@
 export interface GeminiPrimeExecGuard {
   allowedTools: ReadonlySet<string>;
   validateChild: (name: string, args: unknown) => Promise<string | null> | string | null;
+  signal?: AbortSignal;
 }
 
 const activeGuards = new Map<string, GeminiPrimeExecGuard>();

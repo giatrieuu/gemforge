@@ -97,8 +97,36 @@ async function runJob(req) {
       'const tools = Object.create(null); ' +
       'const entries = ' + JSON.stringify(tools) + '; ' +
       'for (const entry of entries) { Object.freeze(entry); tools[entry.name] = args => bridge("call", stringify({name:entry.name,args})).then(parse); } ' +
+      'const unwrap = result => { ' +
+        'if (result instanceof Error) throw result; ' +
+        'if (result && (typeof result === "object" || typeof result === "function") && typeof result.then === "function") throw new TypeError("unwrap() received a Promise; await the tool call first"); ' +
+        'if (!result || typeof result !== "object") return String_(result ?? ""); ' +
+        'if (!Array.isArray(result.content)) throw new TypeError("unwrap() expects a tool result object with a content array"); ' +
+        'const joined = result.content.filter(item => item && item.type === "text" && typeof item.text === "string").map(item => item.text).join("\\n"); ' +
+        'if (result.isError) throw new Error(joined || "Tool error"); ' +
+        'return joined; ' +
+      '}; ' +
+      'const grepLines = (input, pattern, contextLines = 0) => { ' +
+        'const source = typeof input === "string" ? input : unwrap(input); ' +
+        'if (!source) return ""; ' +
+        'const lines = source.split(/\\r?\\n/); ' +
+        'const ctx = Math.max(0, Math.min(20, Math.floor(Number(contextLines) || 0))); ' +
+        'const isRe = pattern instanceof RegExp; ' +
+        'const re = isRe ? new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, "")) : null; ' +
+        'const needle = isRe ? "" : String_(pattern ?? ""); ' +
+        'if (!isRe && !needle) return ""; ' +
+        'const hits = new Set(); ' +
+        'for (let i = 0; i < lines.length; i++) { ' +
+          'if (re ? re.test(lines[i]) : lines[i].includes(needle)) { ' +
+            'const from = Math.max(0, i - ctx), to = Math.min(lines.length - 1, i + ctx); ' +
+            'for (let j = from; j <= to; j++) hits.add(j); ' +
+          '} ' +
+        '} ' +
+        'return [...hits].sort((a, b) => a - b).map(i => (i + 1) + ": " + lines[i]).join("\\n"); ' +
+      '}; ' +
       'Object.defineProperties(globalThis, {' +
         'tools: {value:Object.freeze(tools)}, ALL_TOOLS:{value:Object.freeze(entries)}, ' +
+        'unwrap:{value:unwrap}, grepLines:{value:grepLines}, ' +
         'text:{value:value => bridge("text", stringify(typeof value === "string" ? value : (stringify(value) ?? String_(value))))}, ' +
         'image:{value:value => bridge("image", stringify(value))}, ' +
         'exit:{value:() => { bridge("exit", "null"); throw undefined; }}' +

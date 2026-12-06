@@ -1643,6 +1643,30 @@ export function waitingForSubAgents(conversationId: string | null | undefined): 
   return getConfig().multiAgent.waitForSubAgents === true && working.some(agent => agent.info.reviewer !== true);
 }
 
+/** Whether the prime conversation's active run still has working sibling workers whose
+ * normal finishes should coalesce into one wakeup. Returns false immediately when any
+ * worker has an unacknowledged failure report or triggers `bypassOnAttention` (e.g. approval card). */
+export function hasWorkingSiblingWorkers(
+  conversationId: string | null | undefined,
+  options?: { bypassOnAttention?: (worker: AgentInfo) => boolean }
+): boolean {
+  const run = runForConversation(conversationId);
+  if (!run) return false;
+  const prime = run.agents.get(PRIME_ID);
+  const unackedSenders = new Set(
+    (prime?.queue ?? [])
+      .filter(msg => msg.ackedAt === null && !unpublishedMessages.has(msg))
+      .map(msg => msg.from)
+  );
+  for (const agent of run.agents.values()) {
+    if (agent.info.role !== 'worker' || unpublishedAgents.has(agent)) continue;
+    if (agent.info.state === 'failed' && unackedSenders.has(agent.info.id)) return false;
+    if (options?.bypassOnAttention?.(agent.info) === true) return false;
+  }
+  const working = workingWorkers(run);
+  return working.some(agent => agent.info.reviewer !== true || reviewerHolding(agent));
+}
+
 /** Until when this chat's working Goal step reviewer holds its next step (#1832), or null when none does. */
 export function reviewerHoldUntil(conversationId: string | null | undefined, now = Date.now()): number | null {
   const holding = workingWorkers(runForConversation(conversationId)).filter(agent => reviewerHolding(agent, now));

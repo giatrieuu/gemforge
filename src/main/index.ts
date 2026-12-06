@@ -52,7 +52,7 @@ import { terminateAllAgyRuns } from './agy.js';
 import { onSessionAutomationChange, recoverGhostBrowserOnStartup, repositionGhostBrowser, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setGeminiLocalMcpEnsurer, setSessionAutomation, shutdownBridge, shutdownGhostBrowser, startBridge, stopSessionTurn } from './bridge.js';
 import { setStuckNotifier } from './stuck-notice.js';
 import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
-import { runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
+import { nextScheduleWakeDelayMs, onSchedulesChanged, runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
 import { deliveryProof, enqueueInput, listInputs } from './session/input.js';
 import { createTurnNotifier } from './turn-notifications.js';
 import { DEFAULT_RECORDING_STORAGE_GIB } from '../shared/session.js';
@@ -493,19 +493,23 @@ void app.whenReady().then(async () => {
   try { await initSkillsPath(userData); }
   catch (error) { logWarn(`Skills library unavailable: ${error instanceof Error ? error.message : String(error)}`); }
   initDurableStore(userData);
-  startupTiming.restore(await readDurable<unknown>(STARTUP_STATE));
-  savedWindowBounds = await readDurable<unknown>(WINDOW_BOUNDS_STATE);
-  restoreMainTextTranslations(await readDurable<unknown>(MAIN_TEXTS_STATE));
-  await loadConnectorIdentity();
+  const [savedStartupTiming, loadedWindowBounds, savedMainTexts] = await Promise.all([
+    readDurable<unknown>(STARTUP_STATE),
+    readDurable<unknown>(WINDOW_BOUNDS_STATE),
+    readDurable<unknown>(MAIN_TEXTS_STATE),
+    loadConnectorIdentity(),
+    // Bundled pet packages: the packaged app's resources, or the repository's pets/ folder in dev.
+    initPetLibrary(userData, app.isPackaged ? path.join(process.resourcesPath, 'pets') : path.join(app.getAppPath(), 'pets'))
+      .catch(error => logWarn(`Pet library unavailable: ${error instanceof Error ? error.message : String(error)}`)),
+    restoreChatModels(),
+    restoreGeminiModels()
+  ]);
+  startupTiming.restore(savedStartupTiming);
+  savedWindowBounds = loadedWindowBounds;
+  restoreMainTextTranslations(savedMainTexts);
   if (windowActivation.isDisabled()) return;
   initControlApiPath(userData);
   initUvRuntime(userData);
-  // Bundled pet packages: the packaged app's resources, or the repository's pets/ folder in dev.
-  try { await initPetLibrary(userData, app.isPackaged ? path.join(process.resourcesPath, 'pets') : path.join(app.getAppPath(), 'pets')); }
-  catch (error) { logWarn(`Pet library unavailable: ${error instanceof Error ? error.message : String(error)}`); }
-  await restoreChatModels();
-  await restoreGeminiModels();
-  if (windowActivation.isDisabled()) return;
   await loadConfig();
   // Win32 Ghost Browser Mode: a crash may have left GemForge-owned browser windows hidden.
   await recoverGhostBrowserOnStartup().catch(error =>
@@ -534,15 +538,18 @@ void app.whenReady().then(async () => {
   }
   markStartup('config');
   setRecordingStorageLimit(getConfig().sessions.storageLimitGiB ?? DEFAULT_RECORDING_STORAGE_GIB);
-  await loadConnectorProof();
-  await loadWorkerArchive();
+  const [, , , enrolledSurfaces] = await Promise.all([
+    loadConnectorProof(),
+    loadWorkerArchive(),
+    loadBrowserProof(),
+    enrolledPluginSurfaces()
+  ]);
   // Worker chats are archived in ChatGPT when the setting is on: a little after their worker reports
   // its task done (#1701), and once the broker retired them for good (#1460).
   onWorkerFinished((conversationId) => queueWorkerArchives([conversationId], Date.now(), WORKER_ARCHIVE_AFTER_FINISH_MS));
   onWorkerChatsRetired((conversationIds) => queueWorkerArchives(conversationIds));
-  await loadBrowserProof();
   // Plugins ChatGPT already showed the refresh feature are created: Setup need not wait for a call.
-  for (const surface of await enrolledPluginSurfaces()) notePluginInstalled(surface);
+  for (const surface of enrolledSurfaces) notePluginInstalled(surface);
   await pluginManager.initialize(userData);
   // Codex's "Prevent sleep while running": a sleeping computer stops a long run (#1086).
   const keepAwake = createKeepAwake({
@@ -556,7 +563,6 @@ void app.whenReady().then(async () => {
   });
   installKeepAwake(keepAwake);
   onSessionChange(() => void keepAwake.refresh());
-  setInterval(() => void keepAwake.refresh(), 60_000).unref();
   void keepAwake.refresh();
   // #1802: the window plays the sound; a closed window (only the tray left) plays none, and nor
   // does a page that is not listening yet (loading, reloading, crashed).
@@ -690,16 +696,47 @@ void app.whenReady().then(async () => {
       if (target && !target.isDestroyed()) target.webContents.send('session:changed');
     }
   };
-  const checkSchedules = () => void runDueSchedules(Date.now(), scheduleDeps).catch(error => logWarn(`scheduled runs: the check failed (${safeFailureReason(error)})`));
-  setInterval(checkSchedules, 30_000).unref();
+  let scheduleTimer: ReturnType<typeof setTimeout> | null = null;
+  let scheduleArmToken = 0;
+  const armNextScheduleCheck = async (afterCheck = false): Promise<void> => {
+    const token = ++scheduleArmToken;
+    if (scheduleTimer) {
+      clearTimeout(scheduleTimer);
+      scheduleTimer = null;
+    }
+    if (quitting) return;
+    const delayMs = await nextScheduleWakeDelayMs(Date.now(), undefined, { afterCheck }).catch(() => 30_000);
+    if (quitting || token !== scheduleArmToken || delayMs === null) return;
+    scheduleTimer = setTimeout(() => {
+      scheduleTimer = null;
+      checkSchedules();
+    }, delayMs);
+    scheduleTimer.unref();
+  };
+  const checkSchedules = () => void runDueSchedules(Date.now(), scheduleDeps)
+    .catch(error => logWarn(`scheduled runs: the check failed (${safeFailureReason(error)})`))
+    .finally(() => { void armNextScheduleCheck(true); });
+  const unsubscribeSchedulesChanged = onSchedulesChanged(() => { void armNextScheduleCheck(false); });
   powerMonitor.on('resume', checkSchedules);
+  disposeScheduleRunner = () => {
+    scheduleArmToken++;
+    if (scheduleTimer) {
+      clearTimeout(scheduleTimer);
+      scheduleTimer = null;
+    }
+    unsubscribeSchedulesChanged();
+    powerMonitor.off('resume', checkSchedules);
+  };
   checkSchedules();
   // The app's own requests follow the system proxy too, not only the tunnel (#1255).
   configureAppProxy(url => session.defaultSession.resolveProxy(url), () => [
     ...(getConfig().goal.provider.kind === 'custom' ? [getConfig().goal.provider.baseUrl] : []),
     ...pluginManager.remoteEndpoints()
   ]);
-  await refreshAppProxy();
+  await Promise.race([
+    refreshAppProxy(),
+    new Promise<void>(resolve => setTimeout(resolve, 1_500).unref())
+  ]).catch(error => logWarn(`proxy refresh failed: ${error instanceof Error ? error.message : String(error)}`));
   setInterval(() => void refreshAppProxy(), 2 * 60_000).unref();
   if (windowActivation.isDisabled()) return;
   try { if (!geminiStagingData) applyLoginStartup(app, getConfig().ui.startAtLogin === true); }
@@ -715,13 +752,19 @@ void app.whenReady().then(async () => {
     savedGoalSwitches,
     savedGoalOutcomes,
     savedGoalReplies,
-    savedGoalHelperSize
+    savedGoalHelperSize,
+    retiredWorkers,
+    savedSwarm,
+    savedContinuations
   ] = await Promise.all([
     readDurable<GoalObjectivesSnapshot>(GOAL_OBJECTIVES_STATE),
     readDurable<GoalSwitchesSnapshot>(GOAL_SWITCHES_STATE),
     readDurable<GoalOutcomesSnapshot>(GOAL_OUTCOMES_STATE),
     readDurable<GoalRepliesSnapshot>(GOAL_REPLIES_STATE),
-    readDurable(GOAL_HELPER_SIZE_STATE)
+    readDurable(GOAL_HELPER_SIZE_STATE),
+    readDurable<RetiredWorkersSnapshot>(RETIRED_WORKERS_STATE),
+    readDurable<SwarmSnapshot>(SWARM_STATE),
+    readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE)
   ]);
   if (windowActivation.isDisabled()) return;
   restoreGoalObjectives(savedGoalObjectives);
@@ -789,11 +832,7 @@ void app.whenReady().then(async () => {
   // as a fresh one, rather than being stranded with a key nobody has.
   onRetiredWorkersPersist(() => writeDurableSoon(RETIRED_WORKERS_STATE, snapshotRetiredWorkers()));
   onRetiredWorkersPersistNow((snapshot) => writeDurableNow(RETIRED_WORKERS_STATE, snapshot));
-  const retiredWorkers = await readDurable<RetiredWorkersSnapshot>(RETIRED_WORKERS_STATE);
-  if (windowActivation.isDisabled()) return;
   restoreRetiredWorkers(retiredWorkers);
-  const savedSwarm = await readDurable<SwarmSnapshot>(SWARM_STATE);
-  if (windowActivation.isDisabled()) return;
   // From the saved snapshot itself, so families the restore prunes as expired keep their names in
   // history; in the background, since startup does not wait on presentation.
   void archiveWorkerAssignments(savedSwarm);
@@ -821,7 +860,10 @@ void app.whenReady().then(async () => {
     // projection durable. Re-enabling later in this process or after another restart recovers the
     // same exact worker conversations without letting disabled workers consume execution slots.
     pauseSwarmForDisable('multi-agent mode is disabled');
-    await writeDurableNow(SWARM_STATE, snapshotSwarm());
+    const pausedSnapshot = snapshotSwarm();
+    if (savedSwarm !== null || pausedSnapshot !== null) {
+      await writeDurableNow(SWARM_STATE, pausedSnapshot);
+    }
     if (windowActivation.isDisabled()) return;
   }
   // Continuation recovery is after swarm restore because an interrupted durable rebind may
@@ -830,8 +872,6 @@ void app.whenReady().then(async () => {
     repairPrimeTransfer: repairPrimeConversationAfterRecovery,
     hasPrimeFleet: primeFleetIn
   });
-  const savedContinuations = await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE);
-  if (windowActivation.isDisabled()) return;
   await restoreContinuations(savedContinuations);
   if (windowActivation.isDisabled()) return;
   await reconcileAgentRequestOwners();
@@ -943,9 +983,13 @@ void app.whenReady().then(async () => {
   });
 });
 
+let disposeScheduleRunner: (() => void) | null = null;
+
 app.on('before-quit', () => {
   if (!ownsAppRuntime(hasSingleInstanceLock)) return;
   quitting = true;
+  disposeScheduleRunner?.();
+  disposeScheduleRunner = null;
   // From this point `will-quit` owns a bounded teardown. A Dock click/relaunch arriving while
   // that sequence drains must not recreate or reveal a window after the tray has disappeared.
   windowActivation.disable();

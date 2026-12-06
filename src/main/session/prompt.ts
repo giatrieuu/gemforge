@@ -257,6 +257,7 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
   if (scope.geminiWorker && !scope.subAgent) throw new Error('Gemini worker prompt requires a sub-agent assignment');
   const geminiPrime = await isTopLevelGeminiPrime(scope);
   if (geminiPrime && scope.geminiChatMode === 'task') {
+    if (scope.id) pendingFollowupDirectiveByInputId.delete(scope.id);
     const normalized = text.replace(/\r\n?/g, '\n');
     if (normalized.length > Math.min(MAX_CHATGPT_MESSAGE_CHARS, budget.maxChars) ||
         Buffer.byteLength(normalized, 'utf8') > budget.maxBytes) {
@@ -325,16 +326,61 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
   if ((await promptFolder(scope))?.real !== folder?.real || (await scopeProject(scope)) !== projectId) {
     throw new Error('The selected project changed during Skill preparation');
   }
-  return fitSessionPrompt(text, core, agents, budget, skills, scope.workingDirectory, projectMemory);
+  const fitted = fitSessionPrompt(text, core, agents, budget, skills, scope.workingDirectory, projectMemory);
+  if (scope.id) {
+    const normalizedFitted = fitted.replace(/\r\n?/g, '\n');
+    const normalizedCore = core ? core.replace(/\r\n?/g, '\n') : '';
+    if (!isHelper && !scope.geminiWorker && !scope.subAgent && normalizedCore && normalizedFitted.includes(normalizedCore)) {
+      const followupParts: string[] = [];
+      const openingRequiredParts: string[] = [];
+      if (geminiPrime) {
+        const execOpts = {
+          capabilities: caps,
+          multiAgentEnabled: config.multiAgent.enabled === true,
+          dualBrainVerify: config.ui.dualBrainVerify === true,
+          workerFirst: config.ui.geminiWorkerFirst === true,
+          defaultReviewerModel: config.multiAgent.defaultModel,
+          defaultReviewerEffort: config.multiAgent.defaultReasoning
+        };
+        const executionFollowup = geminiPrimeExecutionDirective(execOpts, true);
+        if (executionFollowup) followupParts.push(executionFollowup);
+        const executionOpening = geminiPrimeExecutionDirective(execOpts, false);
+        if (executionOpening) openingRequiredParts.push(executionOpening);
+      }
+      if (config.ui.projectLock === true) {
+        followupParts.push(PROJECT_LOCK_PROMPT_NOTE);
+        openingRequiredParts.push(PROJECT_LOCK_PROMPT_NOTE);
+      }
+      const requiredStrings = openingRequiredParts.map(part => part.replace(/\r\n?/g, '\n'));
+      if (followupParts.length > 0 && requiredStrings.length > 0 && requiredStrings.every(part => normalizedFitted.includes(part))) {
+        setBoundedMapEntry(
+          pendingFollowupDirectiveByInputId,
+          scope.id,
+          {
+            sessionId: scope.sessionId ?? null,
+            conversationId: scope.conversationId ?? null,
+            hash: createHash('sha256').update(followupParts.join('\n\n'), 'utf8').digest('hex'),
+            requiredStrings
+          },
+          FOLLOWUP_DIRECTIVE_CACHE_MAX
+        );
+      } else {
+        pendingFollowupDirectiveByInputId.delete(scope.id);
+      }
+    } else {
+      pendingFollowupDirectiveByInputId.delete(scope.id);
+    }
+  }
+  return fitted;
 }
 
 const FOLLOWUP_DIRECTIVE_CACHE_MAX = 256;
 const lastDeliveredFollowupDirectiveBySessionConv = new Map<string, string>();
 const pendingFollowupDirectiveByInputId = new Map<string, {
-  sessionId: string;
-  conversationId: string;
+  sessionId: string | null;
+  conversationId: string | null;
   hash: string;
-  core: string;
+  requiredStrings: string[];
 }>();
 
 function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
@@ -347,7 +393,7 @@ function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, max: number)
   map.set(key, value);
 }
 
-/** Promote a prepared Gemini Prime follow-up directive hash only after native Send is confirmed (`sent`). */
+/** Promote a prepared opening or follow-up directive hash only after native Send is confirmed (`sent`). */
 export function commitDeliveredFollowupDirective(
   inputId: string,
   sessionId: string | null | undefined,
@@ -357,10 +403,14 @@ export function commitDeliveredFollowupDirective(
   const pending = pendingFollowupDirectiveByInputId.get(inputId);
   if (!pending) return false;
   pendingFollowupDirectiveByInputId.delete(inputId);
-  if (!sessionId || !conversationId || pending.sessionId !== sessionId || pending.conversationId !== conversationId) {
+  if (!sessionId || !conversationId ||
+      (pending.sessionId !== null && pending.sessionId !== sessionId) ||
+      (pending.conversationId !== null && pending.conversationId !== conversationId)) {
     return false;
   }
-  if (typeof deliveryText === 'string' && !deliveryText.includes(pending.core)) {
+  if (typeof deliveryText !== 'string') return false;
+  const normalizedDelivery = deliveryText.replace(/\r\n?/g, '\n');
+  if (!pending.requiredStrings.every(part => normalizedDelivery.includes(part))) {
     return false;
   }
   setBoundedMapEntry(
@@ -385,6 +435,7 @@ export function resetFollowupDirectiveCacheForTest(): void {
 export async function prepareSkillFollowup(text: string, authored: string, budget = limits, scope: PromptScope = {}, projectNote = false): Promise<string> {
   const geminiPrime = await isTopLevelGeminiPrime(scope);
   if (geminiPrime && scope.geminiChatMode === 'task') {
+    if (scope.id) pendingFollowupDirectiveByInputId.delete(scope.id);
     return text.replace(/\r\n?/g, '\n');
   }
   const folder = await promptFolder(scope);
@@ -411,8 +462,8 @@ export async function prepareSkillFollowup(text: string, authored: string, budge
     coreParts.push(PROJECT_LOCK_PROMPT_NOTE);
   }
   let core = coreParts.join('\n\n');
-  let pendingStage: { inputId: string; sessionId: string; conversationId: string; hash: string; core: string } | null = null;
-  if (geminiPrime && human && scope.sessionId && scope.conversationId && coreParts.length > 0) {
+  let pendingStage: { inputId: string; sessionId: string; conversationId: string; hash: string; requiredStrings: string[] } | null = null;
+  if ((geminiPrime || config.ui.projectLock === true) && human && !isHelper && scope.sessionId && scope.conversationId && coreParts.length > 0) {
     const directiveKey = `${scope.sessionId}\0${scope.conversationId}`;
     const directiveHash = createHash('sha256').update(core, 'utf8').digest('hex');
     if (lastDeliveredFollowupDirectiveBySessionConv.get(directiveKey) === directiveHash) {
@@ -420,14 +471,21 @@ export async function prepareSkillFollowup(text: string, authored: string, budge
       if (scope.id) pendingFollowupDirectiveByInputId.delete(scope.id);
       core = '';
     } else if (scope.id) {
-      pendingStage = { inputId: scope.id, sessionId: scope.sessionId, conversationId: scope.conversationId, hash: directiveHash, core };
+      pendingStage = {
+        inputId: scope.id,
+        sessionId: scope.sessionId,
+        conversationId: scope.conversationId,
+        hash: directiveHash,
+        requiredStrings: coreParts.map(part => part.replace(/\r\n?/g, '\n'))
+      };
     }
   } else if (scope.id) {
     pendingFollowupDirectiveByInputId.delete(scope.id);
   }
   // Keep directive cache untouched if fitSessionPrompt throws or before delivery is confirmed (`sent`).
   const fitted = core || skills.length || note ? fitSessionPrompt(text, core, note, budget, skills) : text;
-  if (pendingStage && fitted.includes(pendingStage.core)) {
+  const normalizedFitted = pendingStage ? fitted.replace(/\r\n?/g, '\n') : '';
+  if (pendingStage && pendingStage.requiredStrings.every(part => normalizedFitted.includes(part))) {
     setBoundedMapEntry(
       pendingFollowupDirectiveByInputId,
       pendingStage.inputId,
@@ -435,7 +493,7 @@ export async function prepareSkillFollowup(text: string, authored: string, budge
         sessionId: pendingStage.sessionId,
         conversationId: pendingStage.conversationId,
         hash: pendingStage.hash,
-        core: pendingStage.core
+        requiredStrings: pendingStage.requiredStrings
       },
       FOLLOWUP_DIRECTIVE_CACHE_MAX
     );

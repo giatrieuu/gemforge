@@ -110,14 +110,79 @@ async function load(): Promise<ScheduledRun[]> {
   foreign = typeof version === 'number' && version > 1;
   if (foreign) throw new Error(SCHEDULE_FUTURE_VERSION_ERROR);
   const raw = storeSchema.safeParse(stored);
-  if (!raw.success) throw new Error(SCHEDULE_STATE_READ_ERROR);
+  if (!raw.success) {
+    const schemaErr = new Error(SCHEDULE_STATE_READ_ERROR) as Error & { damaged?: boolean };
+    schemaErr.damaged = true;
+    throw schemaErr;
+  }
   foreign = false;
   return raw.data.schedules;
 }
+const scheduleChangeListeners = new Set<() => void>();
+/** Notified whenever scheduled-runs state is durably saved (created, edited, paused, resumed, deleted, or run). */
+export function onSchedulesChanged(listener: () => void): () => void {
+  scheduleChangeListeners.add(listener);
+  return () => { scheduleChangeListeners.delete(listener); };
+}
+function notifySchedulesChanged(): void {
+  for (const listener of scheduleChangeListeners) {
+    try { listener(); } catch { /* listener failure must not break durable save */ }
+  }
+}
+
 const save = async (schedules: ScheduledRun[], onPersisted?: () => void) => {
     if (foreign) throw new Error('These schedules were saved by a newer version of GemForge. Update the app to change them.');
   await writeDurableNow(STORE, { version: 1, schedules }, onPersisted ? { onPersisted } : undefined);
+  notifySchedulesChanged();
 };
+
+/** Milliseconds until the next active schedule needs checking, or null when zero active schedules exist.
+ * Fails closed (returns null) only on corrupt or future-version state; transient OS read errors retry after 30 s. */
+export async function nextScheduleWakeDelayMs(
+  now: number,
+  maxDelayMs = SCHEDULE_ON_TIME_MS,
+  options?: { afterCheck?: boolean }
+): Promise<number | null> {
+  return serial(async () => {
+    const boundedMax = Number.isFinite(maxDelayMs)
+      ? Math.max(1_000, Math.min(2_147_483_647, Math.floor(maxDelayMs)))
+      : SCHEDULE_ON_TIME_MS;
+    if (!Number.isFinite(now)) return Math.min(30_000, boundedMax);
+    let schedules: ScheduledRun[];
+    try { schedules = await load(); }
+    catch (error) {
+      const msg = error instanceof Error ? error.message : '';
+      const damaged = (error as { damaged?: unknown } | null | undefined)?.damaged === true;
+      if (foreign || msg === SCHEDULE_FUTURE_VERSION_ERROR || damaged) return null;
+      return Math.min(30_000, boundedMax);
+    }
+    let earliestAt = Infinity;
+    for (const run of schedules) {
+      if (run.manualRunIntent !== undefined) {
+        const intentDelay = options?.afterCheck ? 30_000 : 5_000;
+        earliestAt = Math.min(earliestAt, now + Math.min(intentDelay, boundedMax));
+      }
+      if (run.paused) continue;
+      if (run.retryDueAt !== undefined) {
+        earliestAt = Math.min(earliestAt, now + Math.min(30_000, boundedMax));
+        continue;
+      }
+      const schedule = asSchedule(run);
+      if (dueRun(schedule, now)) {
+        earliestAt = Math.min(earliestAt, now + (options?.afterCheck ? Math.min(30_000, boundedMax) : 1_000));
+        continue;
+      }
+      const next = nextRunAfter(schedule, now);
+      if (next !== null) {
+        earliestAt = Math.min(earliestAt, next);
+      } else if (run.until !== null && run.missedDueAt === undefined && now <= run.until + SCHEDULE_ON_TIME_MS) {
+        earliestAt = Math.min(earliestAt, run.until + SCHEDULE_ON_TIME_MS + 1);
+      }
+    }
+    if (!Number.isFinite(earliestAt)) return null;
+    return Math.max(1_000, Math.min(boundedMax, Math.ceil(earliestAt - now)));
+  });
+}
 
 const asSchedule = (run: ScheduledRun): Schedule =>
   ({ repeat: run.repeat, until: run.until, paused: run.paused, createdAt: run.createdAt, lastDueAt: run.lastDueAt });

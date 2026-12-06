@@ -229,6 +229,7 @@ import { ownCoreHint,
   rollbackWorkerRevivalClaim,
   releaseQuiescentRun,
   retiredWorkerForConversation,
+  hasWorkingSiblingWorkers,
   waitingForSubAgents,
   reviewerHoldUntil,
   sleepSilentWorkers,
@@ -297,7 +298,7 @@ import { requestCorrelation } from './session/correlation.js';
 import { completeImageExport, IMAGE_EXPORT_BODY_BYTES, pendingImageExports } from './image-export.js';
 import { bindAgentWorkspace } from './workspace.js';
 import { extensionUpdateOffer, materializedExtensionBuild, prepareExtensionUpdate, preservesSharedExtension, shippedExtensionBuild, splitGeminiExtensionBuild } from './extension-path.js';
-import { bridgeMcpEndpointUrl, bridgeMcpEndpointUrls, localBridgeHeaders } from './mcp/bridge-endpoint.js';
+import { bridgeMcpEndpointUrl, bridgeMcpEndpointUrls, bridgeMcpPublication, localBridgeHeaders } from './mcp/bridge-endpoint.js';
 import { getGeminiPrimeExecGuard, registerGeminiPrimeExecGuard } from './mcp/gemini-prime-exec-guard.js';
 import { SURFACE_IDS, surfaceIsUseful, desktopToolNames, type SurfaceId } from './mcp/surfaces.js';
 import { BROWSER_READ_TOOLS } from '../shared/browser-control.js';
@@ -861,6 +862,7 @@ interface McpBridgeCallInput {
   provider?: ChatProvider;
   geminiChatMode?: GeminiChatMode;
   source?: GeminiBridgeDocument;
+  clientSignal?: AbortSignal;
 }
 
 const GEMINI_BRIDGE_CORE_TOOLS = new Set(['read', 'view_image', 'agents']);
@@ -1194,6 +1196,7 @@ function geminiVisibleTool(tool: unknown): unknown {
 
 const mcpBridgeCallRecords = new Map<string, McpBridgeCallRecord>();
 const mcpBridgeCallsInFlight = new Map<string, { fingerprint: string; requestFingerprint: string; mutating: boolean; sessionId?: string; input: McpBridgeCallInput; work: Promise<McpBridgeCallResult>;
+  attachCaller?: (signal?: AbortSignal) => () => void;
   contextProjectId?: string | null; contextProjectEpoch?: string | null; contextConfig?: Config; contextMode?: boolean; contextCatalogFence?: number;
   contextRead?: { sha256: string; realPath?: string }; contextShieldBypassed?: true }>();
 const mcpBridgeSessionCallLocks = new Map<string, Promise<unknown>>();
@@ -1349,6 +1352,7 @@ const DESKTOP_READ_ONLY_TOOLS = new Set<string>([
 function isMcpBridgeToolReadOnly(input: McpBridgeCallInput): boolean {
   if (input.surface === 'core') {
     if (CORE_READ_ONLY_TOOLS.has(input.name)) return true;
+    if (input.name === 'exec' && input.provider === 'gemini') return true;
     return input.name === 'agents' && input.args['action'] === 'status';
   }
   if (input.surface === 'desktop') {
@@ -1783,13 +1787,45 @@ function decodeMcpBridgeResponse(text: string): unknown {
   throw new McpBridgeUpstreamError('bad_response', 502);
 }
 
+const mcpBridgeInFlightControllers = new Map<string, Set<AbortController>>();
+
+function trackMcpBridgeAbortController(conversationId: string, controller: AbortController): () => void {
+  let set = mcpBridgeInFlightControllers.get(conversationId);
+  if (!set) {
+    set = new Set();
+    mcpBridgeInFlightControllers.set(conversationId, set);
+  }
+  set.add(controller);
+  return () => {
+    const current = mcpBridgeInFlightControllers.get(conversationId);
+    if (!current) return;
+    current.delete(controller);
+    if (current.size === 0) mcpBridgeInFlightControllers.delete(conversationId);
+  };
+}
+
+function abortInFlightMcpBridgeCalls(conversationId?: string): void {
+  if (conversationId !== undefined) {
+    const set = mcpBridgeInFlightControllers.get(conversationId);
+    if (!set) return;
+    for (const controller of [...set]) controller.abort();
+    mcpBridgeInFlightControllers.delete(conversationId);
+    return;
+  }
+  for (const set of [...mcpBridgeInFlightControllers.values()]) {
+    for (const controller of [...set]) controller.abort();
+  }
+  mcpBridgeInFlightControllers.clear();
+}
+
 async function mcpBridgeJsonRpc(
   endpoint: string,
   surface: SurfaceId,
   method: 'tools/list' | 'tools/call',
   params: Record<string, unknown>,
   requestId?: string,
-  maxResponseBytes = MCP_BRIDGE_MAX_RESPONSE_BYTES
+  maxResponseBytes = MCP_BRIDGE_MAX_RESPONSE_BYTES,
+  signal?: AbortSignal
 ): Promise<Record<string, unknown>> {
   const rpcId = randomBytes(16).toString('hex');
   let response: Response;
@@ -1803,7 +1839,8 @@ async function mcpBridgeJsonRpc(
         ...localBridgeHeaders(),
         ...(requestId ? { 'x-request-id': requestId } : {})
       },
-      body: JSON.stringify({ jsonrpc: '2.0', id: rpcId, method, params })
+      body: JSON.stringify({ jsonrpc: '2.0', id: rpcId, method, params }),
+      ...(signal ? { signal } : {})
     });
   } catch {
     throw new McpBridgeUpstreamError('unavailable');
@@ -2078,12 +2115,21 @@ async function performMcpBridgeCall(
   if (record.contextReadScope && !await contextDocumentCurrent(input, record))
     return completeMcpBridgeCall(record, { status: 403, body: { error: 'gemini_prime_tool_disabled' } });
 
+  const callAbort = new AbortController();
+  const untrackAbort = !mutating ? trackMcpBridgeAbortController(input.conversationId, callAbort) : () => {};
+  const onClientAbort = () => callAbort.abort();
+  if (input.clientSignal && !mutating) {
+    if (input.clientSignal.aborted) callAbort.abort();
+    else input.clientSignal.addEventListener('abort', onClientAbort, { once: true });
+  }
+  if (!mutating && stopRequestedFor(input.conversationId)) callAbort.abort();
   let unregisterExecGuard: (() => void) | null = null;
   if (gemini && authority?.kind === 'prime' && input.surface === 'core' && input.name === 'exec') {
     const allowedTools = geminiPrimeExecToolNames();
     let latchedRevocation: string | null = null;
     unregisterExecGuard = registerGeminiPrimeExecGuard(requestId, {
       allowedTools,
+      signal: callAbort.signal,
       validateChild: async (childName, childArgs) => {
         if (latchedRevocation !== null) return latchedRevocation;
         const latch = (reason: string): string => {
@@ -2099,7 +2145,7 @@ async function performMcpBridgeCall(
         if (!geminiBridgeAuthorized(input)) {
           return latch('GEMINI_PRIME_EXEC_CHILD_REVOKED: Gemini document lease is no longer valid.');
         }
-        if (isChatBlocked(input.conversationId)) {
+        if (isChatBlocked(input.conversationId) || stopRequestedFor(input.conversationId)) {
           return latch('GEMINI_PRIME_EXEC_CHILD_REVOKED: conversation is stopped.');
         }
         if (compactingConversation(input.conversationId) !== null) {
@@ -2141,15 +2187,22 @@ async function performMcpBridgeCall(
       'tools/call',
       { name: input.name, arguments: input.args },
       requestId,
-      gemini ? MCP_BRIDGE_GEMINI_MAX_UPSTREAM_BYTES : MCP_BRIDGE_MAX_RESPONSE_BYTES
+      gemini ? MCP_BRIDGE_GEMINI_MAX_UPSTREAM_BYTES : MCP_BRIDGE_MAX_RESPONSE_BYTES,
+      callAbort.signal
     );
   } catch (error) {
     if (error instanceof McpBridgeUpstreamError && error.code === 'result_too_large') {
       return completeMcpBridgeCall(record, { status: 502, body: { error: 'tool_result_too_large', callId: input.callId } });
     }
+    if (!mutating && callAbort.signal.aborted && mcpBridgeCallRecords.get(key) === record && record.state === 'admitted') {
+      mcpBridgeCallRecords.delete(key);
+      await persistMcpBridgeLedger().catch(() => undefined);
+    }
     return { status: 503, body: { error: 'call_outcome_unknown', callId: input.callId } };
   } finally {
     unregisterExecGuard?.();
+    input.clientSignal?.removeEventListener('abort', onClientAbort);
+    untrackAbort();
   }
   if ('error' in rpc) {
     const error = rpc['error'];
@@ -2217,9 +2270,15 @@ async function performMcpBridgeCall(
           combinedGeminiText.length > MCP_BRIDGE_OVERFLOW_ARCHIVE_THRESHOLD) {
         if (record.contextReadScope && !await contextDocumentCurrent(input, record)) throw new Error('context_document_revoked');
         const scope = record.contextReadScope;
-        const exactRetrievalSafe = !!scope && parts.length === 1 && content.length === 1 &&
-          (content[0] as { type?: unknown })?.type === 'text' &&
-          active?.contextRead?.sha256 === createHash('sha256').update(combinedGeminiText, 'utf8').digest('hex');
+        let preEncodedOverflow: { bytes: Buffer; sha256: string } | undefined;
+        let exactRetrievalSafe = false;
+        if (scope && parts.length === 1 && content.length === 1 &&
+            (content[0] as { type?: unknown })?.type === 'text') {
+          const bytes = Buffer.from(combinedGeminiText, 'utf8');
+          const sha256 = createHash('sha256').update(bytes).digest('hex');
+          preEncodedOverflow = { bytes, sha256 };
+          exactRetrievalSafe = active?.contextRead?.sha256 === sha256;
+        }
         let effectiveScope: ToolDocumentContextScope | undefined = scope
           ? {
             projectId: scope.projectId,
@@ -2261,7 +2320,7 @@ async function performMcpBridgeCall(
           }
         }
         archivedOriginal = (!requireScopedArchive || effectiveScope)
-          ? await archiveToolOverflowDocument(session.id, combinedGeminiText, effectiveScope).catch(() => null)
+          ? await archiveToolOverflowDocument(session.id, combinedGeminiText, effectiveScope, preEncodedOverflow).catch(() => null)
           : null;
         if (record.contextReadScope) {
           if (archivedOriginal) record.contextDocument = { attachmentId: archivedOriginal.attachmentId,
@@ -2354,7 +2413,13 @@ async function executeMcpBridgeCall(input: McpBridgeCallInput): Promise<McpBridg
   const current = mcpBridgeCallsInFlight.get(key);
   if (current) {
     if (current.fingerprint !== fingerprint) return { status: 409, body: { error: 'call_id_conflict' } };
-    const response = await current.work;
+    const detachJoined = current.attachCaller?.(input.clientSignal);
+    let response: McpBridgeCallResult;
+    try {
+      response = await current.work;
+    } finally {
+      detachJoined?.();
+    }
     if (isSessionDocumentRead(input) && !await currentDocumentReadScope(input))
       return { status: 403, body: { error: 'gemini_prime_tool_disabled' } };
     const receipt = mcpBridgeCallRecords.get(key);
@@ -2363,16 +2428,45 @@ async function executeMcpBridgeCall(input: McpBridgeCallInput): Promise<McpBridg
     return input.provider === 'gemini' && !geminiBridgeAuthorized(input)
       ? { status: 409, body: { error: 'invalid_gemini_document_lease' } } : response;
   }
-  const work = Promise.resolve().then(() => performMcpBridgeCall(input, key, fingerprint, requestFingerprint, mutating));
-  mcpBridgeCallsInFlight.set(key, { fingerprint, requestFingerprint, mutating, input, work });
+  const callerDisconnectAbort = new AbortController();
+  let liveCallers = 0;
+  let settled = false;
+  const attachCaller = (sig?: AbortSignal): (() => void) => {
+    if (settled || mutating) return () => {};
+    let released = false;
+    const release = (aborted: boolean) => {
+      if (released) return;
+      released = true;
+      sig?.removeEventListener('abort', onAbort);
+      liveCallers--;
+      if (aborted && !settled && liveCallers <= 0) callerDisconnectAbort.abort();
+    };
+    const onAbort = () => release(true);
+    liveCallers++;
+    if (sig?.aborted) {
+      release(true);
+      return () => {};
+    }
+    sig?.addEventListener('abort', onAbort, { once: true });
+    return () => release(false);
+  };
+  const detachFirst = attachCaller(input.clientSignal);
+  const sharedInput: McpBridgeCallInput = mutating
+    ? { ...input, clientSignal: undefined }
+    : { ...input, clientSignal: callerDisconnectAbort.signal };
+  const work = Promise.resolve().then(() => performMcpBridgeCall(sharedInput, key, fingerprint, requestFingerprint, mutating));
+  mcpBridgeCallsInFlight.set(key, { fingerprint, requestFingerprint, mutating, input: sharedInput, work, attachCaller });
   try {
     return await work;
   } finally {
+    settled = true;
+    detachFirst();
     if (mcpBridgeCallsInFlight.get(key)?.work === work) mcpBridgeCallsInFlight.delete(key);
   }
 }
 
 function resetMcpBridgeCallsForTests(): void {
+  abortInFlightMcpBridgeCalls();
   mcpBridgeCallRecords.clear();
   mcpBridgeCallsInFlight.clear();
   mcpBridgeSessionCallLocks.clear();
@@ -5068,6 +5162,8 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   } catch (error) { retire(command, 'stop request could not be saved or its turn changed'); throw error; }
   armDeadline(command);
   await revokeSilenceInputs(sessionId);
+  coalescedPrimeWakes.delete(id);
+  abortInFlightMcpBridgeCalls(id);
   endActivity(id);
   repairsInFlight.delete(id);
   if (!alreadyQueued) logInfo(`bridge: ${options.rotation ? 'fresh-turn' : `desktop (sent by ${options.from ?? 'the app'})`} Stop requested for session ${sessionId}, conversation ${id}, turn ${expectedTurnId}, command ${command.id}; native cancellation is unconfirmed`);
@@ -5981,26 +6077,59 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       mcpBridgeToolsMemo.delete(toolsCacheKey);
     }
     const listed: Partial<Record<SurfaceId, unknown[]>> = {};
+    const publishInProcess = bridgeMcpPublication();
+    const validatedEndpoints: Array<{ surface: SurfaceId; endpoint: string }> = [];
     for (const surface of selected) {
       const endpoint = validateMcpBridgeEndpoint(surface);
       if (!endpoint) return json(res, 503, { error: 'mcp_unavailable', surface }, origin);
-      try {
-        const rpc = await mcpBridgeJsonRpc(endpoint, surface, 'tools/list', {});
-        if ('error' in rpc) return json(res, 502, { error: 'mcp_list_failed', surface }, origin);
-        const result = rpc['result'];
-        const tools = result && typeof result === 'object' && !Array.isArray(result)
-          ? (result as Record<string, unknown>)['tools']
-          : null;
-        if (!Array.isArray(tools) || Buffer.byteLength(JSON.stringify(tools)) > MCP_BRIDGE_MAX_RESPONSE_BYTES) {
-          return json(res, 502, { error: 'invalid_mcp_tool_list', surface }, origin);
-        }
-        const rows = tools.filter((tool) => tool && typeof tool === 'object' && !Array.isArray(tool));
-        listed[surface] = surface !== 'core' ? rows
+      validatedEndpoints.push({ surface, endpoint });
+    }
+    const projectSurfaceTools = (surface: SurfaceId, tools: unknown): { ok: true; rows: unknown[] } | { ok: false } => {
+      if (!Array.isArray(tools) || Buffer.byteLength(JSON.stringify(tools)) > MCP_BRIDGE_MAX_RESPONSE_BYTES) {
+        return { ok: false };
+      }
+      const rows = tools.filter((tool) => tool && typeof tool === 'object' && !Array.isArray(tool));
+      return {
+        ok: true,
+        rows: surface !== 'core' ? rows
           : rows.filter((tool) => coreNames.has((tool as Record<string, unknown>)['name'] as string))
-            .map(prime ? geminiPrimeVisibleCoreTool : geminiVisibleTool);
-      } catch (error) {
-        const status = error instanceof McpBridgeUpstreamError ? error.status : 502;
-        return json(res, status, { error: status === 503 ? 'mcp_unavailable' : 'mcp_list_failed', surface }, origin);
+            .map(prime ? geminiPrimeVisibleCoreTool : geminiVisibleTool)
+      };
+    };
+    if (publishInProcess) {
+      for (const { surface } of validatedEndpoints) {
+        let observed: unknown[] | null = null;
+        try {
+          publishInProcess(surface, (_connectorName, _version, _instructions, publishedTools) => {
+            observed = publishedTools as unknown[];
+          });
+        } catch {
+          return json(res, 502, { error: 'mcp_list_failed', surface }, origin);
+        }
+        const projected = projectSurfaceTools(surface, observed);
+        if (!projected.ok) return json(res, 502, { error: 'invalid_mcp_tool_list', surface }, origin);
+        listed[surface] = projected.rows;
+      }
+    } else {
+      const fetched = await Promise.all(validatedEndpoints.map(async ({ surface, endpoint }) => {
+        try {
+          const rpc = await mcpBridgeJsonRpc(endpoint, surface, 'tools/list', {});
+          if ('error' in rpc) return { surface, error: { status: 502, body: { error: 'mcp_list_failed', surface } } };
+          const result = rpc['result'];
+          const tools = result && typeof result === 'object' && !Array.isArray(result)
+            ? (result as Record<string, unknown>)['tools']
+            : null;
+          const projected = projectSurfaceTools(surface, tools);
+          if (!projected.ok) return { surface, error: { status: 502, body: { error: 'invalid_mcp_tool_list', surface } } };
+          return { surface, rows: projected.rows };
+        } catch (error) {
+          const status = error instanceof McpBridgeUpstreamError ? error.status : 502;
+          return { surface, error: { status, body: { error: status === 503 ? 'mcp_unavailable' : 'mcp_list_failed', surface } } };
+        }
+      }));
+      for (const entry of fetched) {
+        if ('error' in entry && entry.error) return json(res, entry.error.status, entry.error.body, origin);
+        listed[entry.surface] = entry.rows;
       }
     }
     if (requested && requested !== 'all') {
@@ -6112,15 +6241,24 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       logWarn(`mcp-bridge/call rejected (409 gemini_task_mode_mcp_disabled): ${surface}.${name} in ${conversation}`);
       return json(res, 409, { error: 'gemini_task_mode_mcp_disabled' }, origin);
     }
-    const result = await executeMcpBridgeCall({
-      callId,
-      conversationId: conversation,
-      surface: surface as SurfaceId,
-      name,
-      args: args as Record<string, unknown>,
-      ...(typeof agentCommandId === 'string' ? { agentCommandId } : {}),
-      ...(provider === 'gemini' ? { provider: 'gemini', source: source!, ...(input['geminiChatMode'] === 'task' ? { geminiChatMode: 'task' as const } : {}) } : {})
-    });
+    const reqAbort = new AbortController();
+    const onResponseClose = () => { if (!res.writableEnded) reqAbort.abort(); };
+    res.on('close', onResponseClose);
+    let result: McpBridgeCallResult;
+    try {
+      result = await executeMcpBridgeCall({
+        callId,
+        conversationId: conversation,
+        surface: surface as SurfaceId,
+        name,
+        args: args as Record<string, unknown>,
+        clientSignal: reqAbort.signal,
+        ...(typeof agentCommandId === 'string' ? { agentCommandId } : {}),
+        ...(provider === 'gemini' ? { provider: 'gemini', source: source!, ...(input['geminiChatMode'] === 'task' ? { geminiChatMode: 'task' as const } : {}) } : {})
+      });
+    } finally {
+      res.off('close', onResponseClose);
+    }
     if (result.status >= 400) {
       const errCode = typeof (result.body as Record<string, unknown>)?.error === 'string'
         ? String((result.body as Record<string, unknown>).error).slice(0, 80)
@@ -8389,6 +8527,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         !!await readCompletedFinal(sessionId, id, turnId) && current();
       return goalJson(res, 200, { recovery: { stop, listenUntil: goalPendingReplyFor(id)?.listenUntil } }, origin);
     }
+    if (waitingForSubAgents(id) && !stopRequestedFor(id) &&
+        hasWorkingSiblingWorkers(id, { bypassOnAttention: (worker) => Boolean(worker.conversationId && approvalCardWaiting(worker.conversationId)) })) {
+      return goalJson(
+        res,
+        409,
+        { error: 'waiting_for_workers', retryable: true, message: 'Waiting for this chat’s sub-agents to finish before deciding the next step.' },
+        origin
+      );
+    }
     if (await chatStillWorking(id, turnId, sessionId)) {
       // An unfinished turn belongs to Continue. Only canonical completion files
       // an automatic Goal/Loop obligation; a page request cannot invent one.
@@ -10396,21 +10543,11 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
   // expired lease looks queued again and can open the same bootstrap a second time, while
   // a still-live lease can sit forever with no timer to end it.
   rearmRetainedCommandDeadlines();
-  dropSwarmChangeListener?.();
-  dropSwarmChangeListener = onSwarmChange(() => {
-    retireInactiveWorkerRecovery();
-    // In enrolled main Gemini or isolated foreground staging, a worker finish or a
-    // terminal broker transition may release the next unopened bootstrap.
-    // Do not open it at committed Send: the first worker still needs its tab
-    // visible for Core read, message and finish.
-    if (geminiForegroundSchedulingEnabled())
-      scheduleDeliver();
-  });
-  dropWorkerFinishedListener?.();
-  dropWorkerFinishedListener = onWorkerFinished((workerConversationId) => {
-    const prime = primeForOwnedConversation(workerConversationId);
-    if (!prime) return;
+  const workerNeedsAttention = (worker: { conversationId: string | null }): boolean =>
+    Boolean(worker.conversationId && approvalCardWaiting(worker.conversationId));
+  const triggerGeminiPrimeWake = (prime: string): void => {
     const wakePrime = () => {
+      primeWakeStats.fired++;
       wakeBrowserWork();
       notifyBrowserActivity(prime);
       if (!waitingForSubAgents(prime) && pickupWatchFloor !== null) {
@@ -10426,6 +10563,75 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
         if (normalizeChatProvider(session?.provider) === 'gemini') wakePrime();
       })
       .catch(() => undefined);
+  };
+  const armReviewerHoldFlush = (): void => {
+    if (coalescedReviewerHoldTimer) {
+      clearTimeout(coalescedReviewerHoldTimer);
+      coalescedReviewerHoldTimer = null;
+    }
+    if (coalescedPrimeWakes.size === 0 || epoch !== bridgeLifecycleEpoch || !bridgeDesiredRunning || !server) return;
+    let soonestHold: number | null = null;
+    const now = Date.now();
+    for (const prime of coalescedPrimeWakes) {
+      const holdUntil = reviewerHoldUntil(prime, now);
+      if (holdUntil !== null && (soonestHold === null || holdUntil < soonestHold)) soonestHold = holdUntil;
+    }
+    if (soonestHold === null) return;
+    const delayMs = Math.max(25, Math.min(2_147_483_647, soonestHold - now + 25));
+    coalescedReviewerHoldTimer = setTimeout(() => {
+      coalescedReviewerHoldTimer = null;
+      scheduleCoalescedPrimeFlush();
+    }, delayMs);
+    coalescedReviewerHoldTimer.unref();
+  };
+  const scheduleCoalescedPrimeFlush = (): void => {
+    if (coalescedPrimeFlushScheduled || coalescedPrimeWakes.size === 0) return;
+    if (epoch !== bridgeLifecycleEpoch || !bridgeDesiredRunning || !server) return;
+    coalescedPrimeFlushScheduled = true;
+    queueMicrotask(() => {
+      coalescedPrimeFlushScheduled = false;
+      if (epoch !== bridgeLifecycleEpoch || !bridgeDesiredRunning || !server) return;
+      for (const prime of [...coalescedPrimeWakes]) {
+        if (stopRequestedFor(prime)) {
+          coalescedPrimeWakes.delete(prime);
+          continue;
+        }
+        if (!waitingForSubAgents(prime) || !hasWorkingSiblingWorkers(prime, { bypassOnAttention: workerNeedsAttention })) {
+          coalescedPrimeWakes.delete(prime);
+          triggerGeminiPrimeWake(prime);
+        }
+      }
+      armReviewerHoldFlush();
+    });
+  };
+  flushCoalescedPrimesHook = scheduleCoalescedPrimeFlush;
+  dropSwarmChangeListener?.();
+  dropSwarmChangeListener = onSwarmChange(() => {
+    retireInactiveWorkerRecovery();
+    // Flush deferred Prime wakes when a sibling fails or stops without firing onWorkerFinished.
+    // Deferred one microtask so a normal last-worker finish clears its own entry synchronously.
+    if (coalescedPrimeWakes.size > 0) scheduleCoalescedPrimeFlush();
+    // In enrolled main Gemini or isolated foreground staging, a worker finish or a
+    // terminal broker transition may release the next unopened bootstrap.
+    // Do not open it at committed Send: the first worker still needs its tab
+    // visible for Core read, message and finish.
+    if (geminiForegroundSchedulingEnabled())
+      scheduleDeliver();
+  });
+  dropWorkerFinishedListener?.();
+  dropWorkerFinishedListener = onWorkerFinished((workerConversationId) => {
+    const prime = primeForOwnedConversation(workerConversationId);
+    if (!prime) return;
+    if (!stopRequestedFor(prime) && waitingForSubAgents(prime) &&
+        hasWorkingSiblingWorkers(prime, { bypassOnAttention: workerNeedsAttention })) {
+      coalescedPrimeWakes.add(prime);
+      primeWakeStats.coalesced++;
+      armReviewerHoldFlush();
+      return;
+    }
+    coalescedPrimeWakes.delete(prime);
+    armReviewerHoldFlush();
+    triggerGeminiPrimeWake(prime);
   });
   retireInactiveWorkerRecovery();
   dropGoalChangeListener?.();
@@ -10625,6 +10831,7 @@ export async function stopBridge(): Promise<void> {
     dropSwarmChangeListener = null;
     dropWorkerFinishedListener?.();
     dropWorkerFinishedListener = null;
+    clearCoalescedPrimeWakes();
     dropGoalChangeListener?.();
     dropGoalChangeListener = null;
     dropSessionChangeListener?.();
@@ -10657,7 +10864,7 @@ export async function stopBridge(): Promise<void> {
 }
 
 /** Final app teardown: stop the bridge and permanently reject later starts in this process. */
-const MCP_BRIDGE_TOOLS_MEMO_TTL_MS = 5_000;
+const MCP_BRIDGE_TOOLS_MEMO_TTL_MS = 60_000;
 const MCP_BRIDGE_TOOLS_MEMO_MAX = 16;
 const mcpBridgeToolsMemo = new Map<string, { expiresAt: number; body: Record<string, unknown> }>();
 let lastMcpBridgeToolsMemoConfig: ReturnType<typeof getConfig> | null = null;
@@ -10677,8 +10884,32 @@ function rememberMcpBridgeToolsMemo(key: string, body: Record<string, unknown>):
   mcpBridgeToolsMemo.set(key, { expiresAt: Date.now() + MCP_BRIDGE_TOOLS_MEMO_TTL_MS, body });
 }
 
+const coalescedPrimeWakes = new Set<string>();
+let coalescedPrimeFlushScheduled = false;
+let coalescedReviewerHoldTimer: ReturnType<typeof setTimeout> | null = null;
+let flushCoalescedPrimesHook: (() => void) | null = null;
+const primeWakeStats = { fired: 0, coalesced: 0 };
+
+function clearCoalescedPrimeWakes(): void {
+  coalescedPrimeWakes.clear();
+  coalescedPrimeFlushScheduled = false;
+  flushCoalescedPrimesHook = null;
+  if (coalescedReviewerHoldTimer) {
+    clearTimeout(coalescedReviewerHoldTimer);
+    coalescedReviewerHoldTimer = null;
+  }
+}
+
+/** Read-only observability counters for parallel swarm Prime wakeup coalescing. */
+export function getPrimeWakeStatsForTest(): { fired: number; coalesced: number; pendingPrimes: number } {
+  return { fired: primeWakeStats.fired, coalesced: primeWakeStats.coalesced, pendingPrimes: coalescedPrimeWakes.size };
+}
+
 export function shutdownBridge(): Promise<void> {
   clearMcpBridgeToolsMemo();
+  abortInFlightMcpBridgeCalls();
+  clearCoalescedPrimeWakes();
+  coalescedPrimeFlushScheduled = false;
   bridgeShutdownRequested = true;
   return stopBridge();
 }
@@ -12172,7 +12403,10 @@ const approvalWaitDeps: ApprovalWaitDeps = {
   notify: noticeApprovalWaiting,
   log: logInfo,
   // The session list's `approval`; a catalog-only push, since no transcript changed.
-  changed: () => notifyChanged(),
+  changed: () => {
+    flushCoalescedPrimesHook?.();
+    notifyChanged();
+  },
   previous: latestWaitingApprovalRow
 };
 
@@ -17640,6 +17874,14 @@ export function workerBriefForTests(agent: string, task: string): string {
 export function resetBridgeForTests(): void {
   mainGeminiBrowserOwner.revoke();
   resetMcpBridgeCallsForTests();
+  coalescedPrimeWakes.clear();
+  coalescedPrimeFlushScheduled = false;
+  if (coalescedReviewerHoldTimer) {
+    clearTimeout(coalescedReviewerHoldTimer);
+    coalescedReviewerHoldTimer = null;
+  }
+  primeWakeStats.fired = 0;
+  primeWakeStats.coalesced = 0;
   geminiPrimeLeases.clear();
   geminiNativeMcpAutoFinishHolds.clear();
   resetApprovalWaits();

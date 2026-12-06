@@ -155,28 +155,41 @@ async function validate(attachments: InputAttachment[]): Promise<void> {
     const now = new Date(); await fs.utimes(file, now, now);
   }
 }
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
 /** Exact immutable bytes, not the renderer's preview or filename. */
 export async function readStagedLongText(attachment: InputAttachment): Promise<Buffer> {
   if (!attachment.longText || attachment.mimeType !== 'text/plain' || attachment.size > GEMINI_LONG_TEXT_MAX_BYTES)
     throw new Error('Invalid long text attachment');
   const data = await readImageBytes(attachment);
-  const text = data.toString('utf8');
-  if (createHash('sha256').update(data).digest('hex') !== attachment.longText.sha256 ||
-      text.length !== attachment.longText.chars || !text.startsWith(attachment.longText.excerpt) ||
-      !Buffer.from(text, 'utf8').equals(data)) throw new Error('Long text attachment integrity check failed');
+  if (createHash('sha256').update(data).digest('hex') !== attachment.longText.sha256)
+    throw new Error('Long text attachment integrity check failed');
+  let text: string;
+  try { text = STRICT_UTF8_DECODER.decode(data); }
+  catch { throw new Error('Long text attachment integrity check failed'); }
+  if (text.length !== attachment.longText.chars || !text.startsWith(attachment.longText.excerpt))
+    throw new Error('Long text attachment integrity check failed');
   return data;
 }
-/** Read only the content-addressed asset of the exact staged document. Callers
- * granting renderer access must separately establish canonical/outbox membership. */
-export async function readArchivedLongText(sessionId: string, attachment: InputAttachment): Promise<Buffer | null> {
+/** Single-pass verified read returning both exact bytes and decoded UTF-16 text without re-encoding. */
+export async function readArchivedLongTextVerified(
+  sessionId: string,
+  attachment: InputAttachment
+): Promise<{ bytes: Buffer; text: string } | null> {
   const original = attachment.longText;
   if (!original || !/^[a-f0-9]{64}$/.test(original.sha256) ||
       attachment.mimeType !== 'text/plain' || attachment.size > GEMINI_LONG_TEXT_MAX_BYTES) return null;
   const bytes = await readAsset(sessionId, original.sha256.slice(0, 32) + '.txt', GEMINI_LONG_TEXT_MAX_BYTES);
   if (!bytes || bytes.length !== attachment.size || createHash('sha256').update(bytes).digest('hex') !== original.sha256) return null;
-  const text = bytes.toString('utf8');
-  return text.length === original.chars && text.startsWith(original.excerpt) &&
-    Buffer.from(text, 'utf8').equals(bytes) ? bytes : null;
+  let text: string;
+  try { text = STRICT_UTF8_DECODER.decode(bytes); }
+  catch { return null; }
+  return text.length === original.chars && text.startsWith(original.excerpt) ? { bytes, text } : null;
+}
+/** Read only the content-addressed asset of the exact staged document. Callers
+ * granting renderer access must separately establish canonical/outbox membership. */
+export async function readArchivedLongText(sessionId: string, attachment: InputAttachment): Promise<Buffer | null> {
+  return (await readArchivedLongTextVerified(sessionId, attachment))?.bytes ?? null;
 }
 /** Reserve bytes before Send: a full asset store cannot silently lose the request. */
 export async function archiveLongText(sessionId: string, attachment: InputAttachment) {

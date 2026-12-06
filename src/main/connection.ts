@@ -580,7 +580,7 @@ async function connectImpl(current: () => boolean = () => true, provider: ChatPr
       return;
     }
     endpoint = startedEndpoint;
-    publishBridgeMcpEndpoint(startedEndpoint.urls);
+    publishBridgeMcpEndpoint(startedEndpoint.urls, startedEndpoint.publication ?? null);
     if (generation !== connectionGeneration) {
       await disconnectImpl();
       return;

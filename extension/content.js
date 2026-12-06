@@ -5816,7 +5816,7 @@
       if (descriptorSource.inputSchema && typeof descriptorSource.inputSchema === 'object' && !Array.isArray(descriptorSource.inputSchema)) {
         try {
           const schema = JSON.stringify(descriptorSource.inputSchema);
-          if (schema.length <= 3_000) descriptor.inputSchema = JSON.parse(schema);
+          if (schema.length <= 8_192) descriptor.inputSchema = JSON.parse(schema);
         } catch { /* Keep the discoverable tool name without an unsafe/broken schema. */ }
       }
       // The separate native composer budget is applied after schema compaction.
@@ -5958,6 +5958,15 @@
         ...(summary ? { inputSchema: summary } : {})
       };
     });
+    const primeSignatureTools = nonCoreLimit => tools.map(tool => {
+      const summary = summarizeGeminiSchema(tool.inputSchema);
+      const descLimit = tool.surface === 'core' ? 0 : nonCoreLimit;
+      return {
+        surface: tool.surface, name: tool.name,
+        ...(descLimit && tool.description ? { description: tool.description.slice(0, descLimit) } : {}),
+        ...(summary ? { inputSchema: summary } : {})
+      };
+    });
     const minimalTools = () => tools.map(tool => ({
       surface: tool.surface, name: tool.name,
       ...(Array.isArray(tool.inputSchema?.required) && tool.inputSchema.required.length
@@ -5965,9 +5974,13 @@
     }));
     // Gemini Prime openings default straight to compact parameter signatures to keep
     // native Quill drafts small and avoid Angular collapse/lag, without dropping any tool.
+    // When `# cos-mcp protocol` is already present, core tools omit redundant 80-char prose
+    // descriptions while desktop/plugins retain compact 60-char descriptions.
     // Non-prime/worker callers keep progressive schema compaction.
     const tiers = isPrimeScope
-      ? [signatureTools(80), signatureTools(0), minimalTools()]
+      ? (hasMainPrimeProtocol
+        ? [primeSignatureTools(60), signatureTools(0), minimalTools()]
+        : [signatureTools(80), signatureTools(0), minimalTools()])
       : [tools, compactTools(400), compactTools(160), compactTools(80), compactTools(0), signatureTools(60), signatureTools(0), minimalTools()];
     let block = null;
     for (const rows of tiers) {
@@ -6412,9 +6425,18 @@
         return true;
       }
     }
-    const wireBytes = typeof TextEncoder === 'function' ? new TextEncoder().encode(fullResponse).byteLength : null;
-    if (preserveContextResults && wireBytes !== null)
-      reportGeminiMcpDiag('result-context-budget', `bytes=${wireBytes} softBudget=6144 calls=${outputs.length}`, ownerConversation);
+    let encodedFullResponse = null;
+    const encodeFullResponse = () => {
+      if (encodedFullResponse === null && typeof TextEncoder === 'function') {
+        encodedFullResponse = new TextEncoder().encode(fullResponse);
+      }
+      return encodedFullResponse;
+    };
+    if (preserveContextResults) {
+      const encoded = encodeFullResponse();
+      if (encoded !== null)
+        reportGeminiMcpDiag('result-context-budget', `bytes=${encoded.byteLength} softBudget=6144 calls=${outputs.length}`, ownerConversation);
+    }
     let deliveryMode = 'inline';
     let response = fullResponse;
     let attachmentNames = null;
@@ -6428,7 +6450,7 @@
       const txtCircuitOpen = Boolean(ownerConversation && geminiTxtUploadDisabledConversations.has(ownerConversation));
       if (!txtCircuitOpen && typeof File === 'function' && typeof TextEncoder === 'function' &&
           typeof CLF_DOM.uploadImages === 'function' && ready()) {
-        const fileBytes = new TextEncoder().encode(fullResponse);
+        const fileBytes = encodeFullResponse();
         if (fileBytes.byteLength > 0 && fileBytes.byteLength <= GEMINI_MCP_ATTACHMENT_MAX_BYTES) {
           const fileName = `cos-mcp-result-t${resultTurn}-${stableGeminiMcpHash(fullResponse).slice(0, 8)}.txt`;
           const attachedPrompt = attachedGeminiMcpResultEnvelope(outputs, fileName);
@@ -13566,7 +13588,7 @@
       // a failure, and not a released claim either: the obligation is filed app-side, and
       // this document keeps the turn and asks again on a fixed short wait until the app
       // says the chat has finished. The bar stays on the settling step meanwhile.
-      if (failure.error === 'chat_still_working') {
+      if (failure.error === 'chat_still_working' || failure.error === 'waiting_for_workers') {
         setGoalPhase('settling');
         void retryGoalDraft(forTurn, true);
         return;

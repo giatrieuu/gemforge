@@ -19,6 +19,7 @@ export type CodeModeOptions = {
   windowsDesktop?: boolean;
   surface?: import('./surfaces.js').SurfaceId;
   allowedTools?: ReadonlySet<string> | readonly string[];
+  signal?: AbortSignal;
 };
 const requireRuntime = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);
 const IDLE_TTL_MS = 60_000;
@@ -124,6 +125,7 @@ export async function runCodeMode(
   options: CodeModeOptions = {}
 ): Promise<ToolResult> {
   const errorResult = (reason: string): ToolResult => ({ content: [{ type: 'text', text: `CODE_MODE_${reason}` }], isError: true });
+  if (options.signal?.aborted) return errorResult('ABORTED');
   if (!code.trim() || code.length > limits.codeChars) return errorResult('CODE_LIMIT');
   if (activeRuns >= limits.activeRuns) return errorResult('BUSY: too many code executions or unsettled nested calls.');
   // Yield/resume requires another durable lifecycle. Keep this endpoint one bounded call;
@@ -158,9 +160,16 @@ export async function runCodeMode(
         resolve(reason);
       };
       const timer = setTimeout(() => finish('TIME_LIMIT', false), limits.wallMs);
+      const onAbort = () => finish('ABORTED', false);
+      if (options.signal) {
+        if (options.signal.aborted) { finish('ABORTED', false); return; }
+        options.signal.addEventListener('abort', onAbort, { once: true });
+        cleanups.push(() => options.signal?.removeEventListener('abort', onAbort));
+      }
       try {
         worker = acquireWorker();
       } catch { finish('RUNTIME_ERROR', false); return; }
+      if (options.signal?.aborted) { finish('ABORTED', false); return; }
       const onError = () => { workerExited = true; finish('RUNTIME_ERROR', false); };
       const onExit = (exitCode: number) => {
         workerExited = true;

@@ -100,9 +100,12 @@ export function codeModeHandler(
           ...[...extraTools.values()].map(entry => entry.description)
         ]
       : baseTools;
+    const signal = policy?.signal && options.signal
+      ? AbortSignal.any([policy.signal, options.signal])
+      : (policy?.signal ?? options.signal);
     const runtimeOptions: CodeModeOptions = policy
-      ? { windowsDesktop: options.windowsDesktop, surface: options.surface, allowedTools: policy.allowedTools }
-      : { windowsDesktop: options.windowsDesktop, surface: options.surface };
+      ? { windowsDesktop: options.windowsDesktop, surface: options.surface, allowedTools: policy.allowedTools, signal }
+      : { windowsDesktop: options.windowsDesktop, surface: options.surface, signal };
     const guardedInvoke = policy
       ? async (name: string, args: unknown): Promise<ToolResult> => {
           const reason = await policy.validateChild(name, args);

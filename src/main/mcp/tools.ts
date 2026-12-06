@@ -44,6 +44,38 @@ function answerEmptyCatalogs(server: McpServer): void {
   server.server.setRequestHandler('prompts/list', async () => ({ prompts: [] }));
 }
 
+let nestedRegistrarBuildCount = 0;
+let nestedRegistrarCacheEnabled = true;
+export function getNestedRegistrarBuildCountForTest(): number { return nestedRegistrarBuildCount; }
+export function resetNestedRegistrarBuildCountForTest(): void { nestedRegistrarBuildCount = 0; }
+export function setNestedRegistrarCacheEnabledForTest(enabled: boolean): void { nestedRegistrarCacheEnabled = enabled; }
+
+function nestedContextKey(ctx: ToolContext): { config: ReturnType<typeof getConfig>; key: string } {
+  return {
+    config: getConfig(),
+    key: JSON.stringify({
+      readOnly: ctx.readOnly,
+      privacyScreenshots: ctx.privacyScreenshots ?? null,
+      sessionTools: ctx.sessionTools ?? null,
+      agentTools: ctx.agentTools ?? null,
+      exposedSessionTools: ctx.exposedSessionTools ?? null,
+      exposedAgentTools: ctx.exposedAgentTools ?? null,
+      exposedFinishTool: ctx.exposedFinishTool ?? null,
+      exposedUserRequests: ctx.exposedUserRequests ?? null,
+      exposedFind: ctx.exposedFind ?? null,
+      exposedLinuxDesktop: ctx.exposedLinuxDesktop ?? null,
+      setupProfileId: ctx.setupProfileId ?? null,
+      caps: ctx.caps,
+      exposedCaps: ctx.exposedCaps ?? null,
+      roots: ctx.roots.map(r => [
+        r.name,
+        r.path,
+        r.remote ? [r.remote.host, r.remote.port ?? null, r.remote.path] : null
+      ])
+    })
+  };
+}
+
 export function buildServer(ctx: ToolContext, surface: SurfaceId, observe?: (connectorName: string, version: string, instructions: string, tools: PluginToolSchema[]) => void, liveContext: () => ToolContext = () => ctx): McpServer {
   if (surface === 'core') ctx = withManagedSkills(ctx);
   const definition = surfaceDefinition(surface);
@@ -67,14 +99,30 @@ export function buildServer(ctx: ToolContext, surface: SurfaceId, observe?: (con
   } : undefined);
   if (surface === 'core') registerCoreTools(registrar);
   else registerDesktopTools(registrar);
-  registerCodeMode(registrar, (name, args, parent) => {
-    // Reuse the same registration/validation/handler authority, refreshed for every child
-    // so a permission or approved-root change during an awaited script takes effect.
-    const live = liveContext();
-    const nested = createRegistrar(null, surface === 'core' ? withManagedSkills(live) : live, surface);
+  let cachedNested: { config: ReturnType<typeof getConfig>; key: string; reg: ReturnType<typeof createRegistrar> } | null = null;
+  let cachedExtraFind: { config: ReturnType<typeof getConfig>; key: string; reg: ReturnType<typeof createRegistrar> } | null = null;
+  const getNestedRegistrar = (exposedFind = false): ReturnType<typeof createRegistrar> => {
+    const raw = liveContext();
+    const effective = surface === 'core' ? withManagedSkills(raw) : raw;
+    const targetCtx = exposedFind ? { ...effective, exposedFind: true } : effective;
+    const stamp = nestedContextKey(targetCtx);
+    const slot = exposedFind ? cachedExtraFind : cachedNested;
+    if (nestedRegistrarCacheEnabled && slot && slot.config === stamp.config && slot.key === stamp.key) return slot.reg;
+    nestedRegistrarBuildCount++;
+    const nested = createRegistrar(null, targetCtx, surface);
     if (surface === 'core') registerCoreTools(nested);
     else registerDesktopTools(nested);
-    return nested.invokeNested(name, args, parent);
+    if (nestedRegistrarCacheEnabled) {
+      const next = { config: stamp.config, key: stamp.key, reg: nested };
+      if (exposedFind) cachedExtraFind = next;
+      else cachedNested = next;
+    }
+    return nested;
+  };
+  registerCodeMode(registrar, (name, args, parent) => {
+    // Reuse the same registration/validation/handler authority, memoized only while
+    // getConfig() identity, caps, and approved roots remain identical across child calls.
+    return getNestedRegistrar(false).invokeNested(name, args, parent);
   }, {
     windowsDesktop: surface === 'desktop' && process.platform === 'win32',
     surface,
@@ -83,18 +131,12 @@ export function buildServer(ctx: ToolContext, surface: SurfaceId, observe?: (con
         if (registrar.descriptions().some(tool => tool.name === 'find')) return [];
         const live = liveContext();
         if (!live.caps.search) return [];
-        const probe = createRegistrar(null, { ...withManagedSkills(live), exposedFind: true }, 'core');
-        registerCoreTools(probe);
+        const probe = getNestedRegistrar(true);
         const findDesc = probe.descriptions().find(tool => tool.name === 'find');
         if (!findDesc) return [];
         return [{
           description: findDesc,
-          invoke: (args, parent) => {
-            const current = liveContext();
-            const nested = createRegistrar(null, { ...withManagedSkills(current), exposedFind: true }, 'core');
-            registerCoreTools(nested);
-            return nested.invokeNested('find', args, parent);
-          }
+          invoke: (args, parent) => getNestedRegistrar(true).invokeNested('find', args, parent)
         }];
       },
       resolveChildPolicy: (parent) => {
@@ -103,6 +145,7 @@ export function buildServer(ctx: ToolContext, surface: SurfaceId, observe?: (con
         if (!execGuard) return null;
         return {
           allowedTools: execGuard.allowedTools,
+          ...(execGuard.signal ? { signal: execGuard.signal } : {}),
           validateChild: async (name, args) => {
             const reason = await execGuard.validateChild(name, args);
             if (reason !== null) return reason;

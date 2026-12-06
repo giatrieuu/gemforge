@@ -4134,5 +4134,6 @@
   "Optional model override and reasoning effort for local Antigravity CLI runs.": "本地 Antigravity CLI 运行的可选模型覆盖和推理强度。",
   "AGY reasoning effort": "AGY 推理强度",
   "Default AGY model": "默认 AGY 模型",
-  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "以只读计划和沙盒模式（高推理）咨询 Antigravity CLI，获取架构或代码的独立复核意见。"
+  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "以只读计划和沙盒模式（高推理）咨询 Antigravity CLI，获取架构或代码的独立复核意见。",
+  "Build and debug C++, Rust, native binaries and systems tools with verified provenance, memory-safety checklists and four-part status reports.": "使用经过验证的来源信息、内存安全检查清单和四段式状态报告来构建和调试 C++、Rust、原生二进制文件和系统工具。"
 }

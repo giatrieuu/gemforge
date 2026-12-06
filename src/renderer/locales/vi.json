@@ -4139,5 +4139,6 @@
   "Optional model override and reasoning effort for local Antigravity CLI runs.": "Tùy chọn ghi đè mô hình và mức suy luận cho các lượt chạy Antigravity CLI cục bộ.",
   "AGY reasoning effort": "Mức suy luận AGY",
   "Default AGY model": "Mô hình AGY mặc định",
-  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "Tham vấn Antigravity CLI ở chế độ lập kế hoạch chỉ đọc và sandbox với mức suy luận Cao để phản biện kiến trúc hoặc mã nguồn."
+  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "Tham vấn Antigravity CLI ở chế độ lập kế hoạch chỉ đọc và sandbox với mức suy luận Cao để phản biện kiến trúc hoặc mã nguồn.",
+  "Build and debug C++, Rust, native binaries and systems tools with verified provenance, memory-safety checklists and four-part status reports.": "Xây dựng và gỡ lỗi C++, Rust, tệp nhị phân native và công cụ hệ thống với nguồn gốc đã xác minh, danh sách kiểm tra an toàn bộ nhớ và báo cáo trạng thái 4 phần."
 }

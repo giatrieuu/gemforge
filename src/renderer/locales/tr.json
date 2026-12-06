@@ -4218,5 +4218,6 @@
   "Optional model override and reasoning effort for local Antigravity CLI runs.": "Yerel Antigravity CLI çalıştırmaları için isteğe bağlı model geçersiz kılma ve akıl yürütme düzeyi.",
   "AGY reasoning effort": "AGY akıl yürütme düzeyi",
   "Default AGY model": "Varsayılan AGY modeli",
-  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "Mimari veya kod kontrollerinde ikinci bir görüş almak için yüksek akıl yürütmeyle salt okunur plan ve korumalı alan modunda Antigravity CLI’ye danış."
+  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "Mimari veya kod kontrollerinde ikinci bir görüş almak için yüksek akıl yürütmeyle salt okunur plan ve korumalı alan modunda Antigravity CLI’ye danış.",
+  "Build and debug C++, Rust, native binaries and systems tools with verified provenance, memory-safety checklists and four-part status reports.": "Doğrulanmış kaynak bilgisi, bellek güvenliği kontrol listeleri ve dört bölümlü durum raporlarıyla C++, Rust, yerel ikili dosyalar ve sistem araçları geliştirip hata ayıkla."
 }

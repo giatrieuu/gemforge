@@ -4302,5 +4302,6 @@
   "Optional model override and reasoning effort for local Antigravity CLI runs.": "Substituição opcional de modelo e esforço de raciocínio para execuções locais do Antigravity CLI.",
   "AGY reasoning effort": "Esforço de raciocínio do AGY",
   "Default AGY model": "Modelo AGY predefinido",
-  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "Consulte o Antigravity CLI no modo de plano só de leitura e sandbox com raciocínio elevado para uma segunda opinião sobre arquitetura ou código."
+  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "Consulte o Antigravity CLI no modo de plano só de leitura e sandbox com raciocínio elevado para uma segunda opinião sobre arquitetura ou código.",
+  "Build and debug C++, Rust, native binaries and systems tools with verified provenance, memory-safety checklists and four-part status reports.": "Desenvolva e depure C++, Rust, binários nativos e ferramentas de sistema com procedência verificada, listas de segurança de memória e relatórios de estado em quatro partes."
 }

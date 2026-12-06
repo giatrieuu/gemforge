@@ -325,6 +325,42 @@ Use this when you want an independent read-only architecture review, root-cause 
    - \`agy --mode plan --sandbox --effort high --output-format json -p "<focused question with exact paths and diff summary>"\`
 3. Continue an existing AGY thread only when needed with \`--conversation <conversation_id>\`.
 4. Never pass \`--dangerously-skip-permissions\` or treat an \`exit 0\` answer as proof that code was built or tested; verify real edits and commands independently.
+`),
+  skill('verified-systems-engineering', 'Verified systems & native engineering',
+    'Build and debug C++, Rust, native binaries and systems tools with verified provenance, memory-safety checklists and four-part status reports.',
+    `
+# Verified systems & native engineering
+
+Use this when building, inspecting, or debugging C/C++, Rust, native Windows/POSIX binaries, binary file formats, graphics pipelines, or low-level systems tools where unverified assumptions cost hours.
+
+## 1. Ground truth & provenance
+
+- Keep four buckets separate: **what the user stated**, **what you directly measured from files/tools/runtime**, **what you are assuming**, and **what is still unknown**.
+- Never invent offsets, ABI/struct layouts, enum values, vtable indices, function signatures, calling conventions, command outputs, or exit codes.
+- Put every build-dependent constant in one named config or header noting the exact target build/version, source artifact, and whether it is a file offset, RVA, or runtime VA. Keep \`unset\` distinct from a real \`0\`.
+- When a required external value is missing, gate that code path explicitly, complete every other part in full, and give concrete inspection steps (string/import cross-reference, symbol/disassembly check, or debugger layout check) to verify it.
+
+## 2. Surgical delivery & complete builds
+
+- In an existing repository, follow its structure, naming, and dependencies. Prefer small surgical edits over whole-file rewrites.
+- For a greenfield native module or tool, ship the complete buildable setup: headers, sources, build config (\`CMakeLists.txt\`, \`.vcxproj\`, or \`Cargo.toml\`), pinned dependency versions, and exact build commands.
+- Handle ordinary obstacles (compiler/linker errors, missing headers, test failures, timeouts, busy tools) by diagnosing and fixing the root cause. Stop immediately only on explicit user boundaries, untouched-file rules, or permission/safety locks.
+- Keep math, parsing, and protocol logic in pure functions so they can be checked in isolated unit tests before running the full target.
+
+## 3. Systems & native checklists (apply what fits)
+
+- **Memory & lifetime:** verify module and handle identity, handle process exit mid-loop, treat partial reads as failures, bound every count and loop, reject null/misaligned pointers and non-finite floats, and use RAII for OS handles, memory buffers, and graphics resources.
+- **Coordinate & rendering math:** explicitly state handedness, up-axis, matrix storage order (row- vs column-major), and angle units (degrees vs radians). Handle points behind the camera, viewport DPI, resize, and device loss cleanly; a window smoke test is not proof of real frame correctness.
+- **Binary formats & state files:** identify magic bytes, format version, endianness, checksums, or encryption before writing. Use overflow-safe bounds checks, keep a backup before mutating, and remember a readback alone does not prove semantic validity.
+- **Init & teardown symmetry:** save prior state before patching, publish only after every initialization step succeeds, roll back earlier steps on failure, and share one cleanup path between failed init and normal shutdown.
+
+## 4. Four-part deliverable status report
+
+For code, build, or debugging deliverables, lead with the result in plain sentences, then report:
+1. **Files written or changed.**
+2. **Build / typecheck:** exact command and exit code (or \`not built\` and why).
+3. **Isolated checks / unit tests:** exact command and results (or \`not run\`).
+4. **Live runtime verification:** observed behaviour on the real binary/environment (or \`not verified at runtime\` with the shortest next check).
 `)
 
 ];

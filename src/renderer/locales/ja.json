@@ -4134,5 +4134,6 @@
   "Optional model override and reasoning effort for local Antigravity CLI runs.": "ローカルの Antigravity CLI 実行用のオプションのモデル指定と推論レベル。",
   "AGY reasoning effort": "AGY 推論レベル",
   "Default AGY model": "デフォルトの AGY モデル",
-  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "アーキテクチャやコードのセカンドオピニオンを得るため、読み取り専用のプランおよびサンドボックスモード（高推論）で Antigravity CLI を参照します。"
+  "Consult Antigravity CLI in read-only plan and sandbox mode with High reasoning for second-opinion architecture or code checks.": "アーキテクチャやコードのセカンドオピニオンを得るため、読み取り専用のプランおよびサンドボックスモード（高推論）で Antigravity CLI を参照します。",
+  "Build and debug C++, Rust, native binaries and systems tools with verified provenance, memory-safety checklists and four-part status reports.": "検証済みの出典、メモリ安全性チェックリスト、4部構成のステータスレポートを用いて、C++、Rust、ネイティブバイナリ、システムツールを構築・デバッグします。"
 }

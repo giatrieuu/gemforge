@@ -225,6 +225,20 @@ describe('geminiPrimeCoreInstructions', () => {
     const disabled = geminiPrimeCoreInstructions({ capabilities: READ_ONLY, multiAgentEnabled: false, codeMode: false });
     expect(disabled).not.toContain('Code Mode (exec):');
   });
+
+  it('embeds compact verified engineering discipline without jailbreak/cheat markers and preserves cos-mcp JSON-only turns', () => {
+    const text = geminiPrimeCoreInstructions({ capabilities: FULL, multiAgentEnabled: true, activePluginToolsCount: 3 });
+    expect(text).toContain('# Engineering discipline');
+    expect(text).toContain('Ground truth:');
+    expect(text).toContain('build != runtime');
+    expect(text).toContain('edit surgically');
+    expect(text).toContain('ONLY `cos_mcp` JSON');
+    expect(text).toContain('files, build+exit, tests, runtime');
+    expect(text.length).toBeLessThan(1_800);
+    for (const forbidden of ['[abuse|gpt]', 'abuse|gpt', 'бро', 'aimbot', 'triggerbot']) {
+      expect(text.toLowerCase()).not.toContain(forbidden.toLowerCase());
+    }
+  });
 });
 
 describe('Dual-Brain Verify prompt injection across openings and mid-session follow-ups', () => {

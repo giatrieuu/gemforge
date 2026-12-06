@@ -23,6 +23,7 @@
 
 import { modelFacingText } from '../../shared/content-reference.js';
 import { normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
+import { isGeminiToolRequest, isInternalMcpResultMessage } from '../../shared/user-prompt.js';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { isProModel } from '../../shared/chat-models.js';
 import { constants as fsConstants, promises as fs } from 'node:fs';
@@ -149,6 +150,8 @@ let attachmentCatalogLoading: Promise<AttachmentCatalog> | null = null;
  * Ordinary event/meta ticks do not touch it.
  */
 let attachmentEpoch = 0;
+/** Reuse the ownership index's generation at disclosure boundaries. */
+export function sessionAttachmentFence(): number { return attachmentEpoch; }
 const MAX_MISSING_CONVERSATION_CACHE = 1024;
 
 function rememberMissingCurrentConversation(conversationId: string): void {
@@ -345,6 +348,14 @@ function admittedAssets(sessionId: string, assets: readonly AssetRef[] | undefin
     return writtenAt === undefined || removedAt === undefined || writtenAt >= removedAt;
   });
   return kept.length ? kept : undefined;
+}
+
+/** Synchronous check whether a session asset has not been retired in this process. */
+export function isSessionAssetAdmitted(sessionId: string, assetId: string): boolean {
+  const key = localAssetKey(sessionId, assetId);
+  const writtenAt = assetWrittenEpoch.get(key);
+  const removedAt = removedAssetEpoch.get(key);
+  return removedAt === undefined || (writtenAt !== undefined && writtenAt >= removedAt);
 }
 
 function deniedAssetIds(sessionId: string, assets: readonly AssetRef[] | undefined): string[] {
@@ -1180,6 +1191,12 @@ export function answerLine(text: string): string | null {
   return null;
 }
 
+function sessionAnswerLine(summary: SessionSummary, text: string): string | null {
+  return summary.provider === 'gemini' && isGeminiToolRequest(text)
+    ? 'Local tool request - final answer pending'
+    : answerLine(text);
+}
+
 function applyToSummary(summary: SessionSummary, event: SessionEvent): void {
   applyTurnIdentity(summary, event);
   summary.events += 1;
@@ -1226,7 +1243,7 @@ function applyToSummary(summary: SessionSummary, event: SessionEvent): void {
   }
   if (event.kind === 'assistant_message' && (event.final === true || event.state === 'final')) {
     if (event.time >= (summary.lastAssistantFinalAt ?? 0)) {
-      summary.lastAnswerLine = answerLine(event.message.text);
+      summary.lastAnswerLine = sessionAnswerLine(summary, event.message.text);
       if ((summary.approvalWaitingAt ?? 0) <= event.time) summary.approvalWaitingAt = null;
     }
     summary.lastAssistantFinalAt = Math.max(summary.lastAssistantFinalAt ?? 0, event.time);
@@ -1465,6 +1482,17 @@ export function upsertMessageEvent(
         const { seq: _seq, ...current } = previous;
         event = { ...current, replaces: event.replaces, replacesConfirmed: event.replacesConfirmed };
       }
+      // A confirmed outbox replay enriches the existing native identity; it is
+      // not a new observation of the bubble. Gemini can have added its Prime
+      // bootstrap or collapsed transport whitespace after that outbox snapshot.
+      // Keep its body, producer and native turn hint; authoredText retains the
+      // person's input. Metadata enrichment may still revise an incomplete row.
+      if (normalizeChatProvider(entry.summary.provider) === 'gemini' && previous?.kind === 'user_message' &&
+          event.kind === 'user_message' && event.source === 'app' && previous.inputId &&
+          event.inputId === previous.inputId && previous.inputDelivery === 'confirmed' && event.inputDelivery === 'confirmed' &&
+          !previous.message.truncated && !event.messageId?.startsWith('input:')) {
+        event = { ...event, message: previous.message, source: previous.source, turnId: previous.turnId ?? event.turnId };
+      }
       // A changed provider timestamp caused this alias; it is not a correction of
       // the original anchor. Same-key DOM-to-Fiber timestamp promotion still applies.
       const preferTime = options.preferTime === true && key === directKey;
@@ -1509,6 +1537,14 @@ export function upsertMessageEvent(
       // every streaming observation.
       const sameMessage =
         previous?.kind === event.kind && storedTextEqual(previous.message, event.message);
+      // Once the durable input has supplied the original document metadata,
+      // a sparse native echo cannot replace its provenance or lower its estimate.
+      const priorUser = previous?.kind === 'user_message' ? previous : undefined;
+      const incomingUser = event.kind === 'user_message' ? event : undefined;
+      const priorLong = priorUser?.inputId && priorUser.attachments?.some(file => file.longText) ? priorUser : undefined;
+      const incomingLong = incomingUser?.inputId && incomingUser.attachments?.some(file => file.longText) ? incomingUser : undefined;
+      const originalLong = priorLong ?? incomingLong;
+      const incomingAssets = incomingUser?.assets;
 
       const nextEvent: NewMessageEvent =
         previous?.kind === 'assistant_message' && event.kind === 'assistant_message'
@@ -1538,11 +1574,12 @@ export function upsertMessageEvent(
             }
           : previous?.kind === 'user_message' && event.kind === 'user_message'
             ? { ...event, inputId: event.inputId ?? previous.inputId,
+                ...(event.mcpResult === true || previous.mcpResult === true ? { mcpResult: true as const } : {}),
                 ...(event.scheduled ?? previous.scheduled ? { scheduled: event.scheduled ?? previous.scheduled } : {}),
                 ...(event.via ?? previous.via ? { via: event.via ?? previous.via } : {}),
                 authoredAt: previous.authoredAt ?? event.authoredAt,
-                authoredText: event.authoredText ?? previous.authoredText,
-                wireTokenEstimate: event.wireTokenEstimate ?? previous.wireTokenEstimate,
+                authoredText: originalLong?.authoredText ?? event.authoredText ?? previous.authoredText,
+                wireTokenEstimate: originalLong?.wireTokenEstimate ?? event.wireTokenEstimate ?? previous.wireTokenEstimate,
                 reaction: event.reaction === undefined ? previous.reaction : event.reaction,
                 // Where it sits in ChatGPT's tree, and which version it replaced, do not change once known.
                 parentId: previous.parentId ?? event.parentId,
@@ -1553,14 +1590,18 @@ export function upsertMessageEvent(
                 ...(previous.conversationId ?? event.conversationId ? { conversationId: previous.conversationId ?? event.conversationId } : {}),
                 // App-owned originals/previews retain their outbox identity when the
                 // provider later observes different native attachment ids for that send.
-                attachments: previous.inputId ? previous.attachments ?? event.attachments : event.attachments ?? previous.attachments,
+                attachments: originalLong?.attachments ?? (previous.inputId ? previous.attachments ?? event.attachments : event.attachments ?? previous.attachments),
                 inputDelivery: previous.inputDelivery === 'confirmed' ? 'confirmed' : event.inputDelivery ?? previous.inputDelivery,
                 model: event.model ?? previous.model,
                 reasoningEffort: event.reasoningEffort ?? previous.reasoningEffort,
                 retiredImageAssetIds: mergedRetiredAssetIds(previous.retiredImageAssetIds,
                   deniedAssetIds(sessionId, event.assets ?? previous.assets)),
                 assets: admittedAssets(sessionId,
-                  retainedAssets(event.assets ?? previous.assets, previous.retiredImageAssetIds)) }
+                  retainedAssets(incomingAssets === undefined ? previous.assets :
+                    [...incomingAssets, ...(previous.assets ?? []).filter(asset =>
+                      asset.mimeType === 'text/plain' && previous.attachments?.some(file => file.longText &&
+                        file.longText.sha256.slice(0, 32) + '.txt' === asset.id) &&
+                      !incomingAssets.some(incoming => incoming.id === asset.id))], previous.retiredImageAssetIds)) }
             : event.kind === 'user_message'
               ? {
                   ...event,
@@ -1624,7 +1665,7 @@ export function upsertMessageEvent(
             previous.resolvedModel === nextEvent.resolvedModel &&
             JSON.stringify(previous.references) === JSON.stringify(nextEvent.references))) &&
         (nextEvent.kind !== 'user_message' || previous.kind !== 'user_message' ||
-          (nextEvent.reaction === previous.reaction && nextEvent.parentId === previous.parentId && nextEvent.replaces === previous.replaces && nextEvent.replacesConfirmed === previous.replacesConfirmed && nextEvent.automatic === previous.automatic && nextEvent.conversationId === previous.conversationId && nextEvent.inputId === previous.inputId && nextEvent.authoredText === previous.authoredText && nextEvent.wireTokenEstimate === previous.wireTokenEstimate && nextEvent.inputDelivery === previous.inputDelivery && JSON.stringify(nextEvent.assets) === JSON.stringify(previous.assets) && JSON.stringify(nextEvent.retiredImageAssetIds) === JSON.stringify(previous.retiredImageAssetIds) && JSON.stringify(nextEvent.attachments) === JSON.stringify(previous.attachments))) &&
+          (nextEvent.mcpResult === previous.mcpResult && nextEvent.reaction === previous.reaction && nextEvent.parentId === previous.parentId && nextEvent.replaces === previous.replaces && nextEvent.replacesConfirmed === previous.replacesConfirmed && nextEvent.automatic === previous.automatic && nextEvent.conversationId === previous.conversationId && nextEvent.inputId === previous.inputId && nextEvent.authoredText === previous.authoredText && nextEvent.wireTokenEstimate === previous.wireTokenEstimate && nextEvent.inputDelivery === previous.inputDelivery && JSON.stringify(nextEvent.assets) === JSON.stringify(previous.assets) && JSON.stringify(nextEvent.retiredImageAssetIds) === JSON.stringify(previous.retiredImageAssetIds) && JSON.stringify(nextEvent.attachments) === JSON.stringify(previous.attachments))) &&
         (previous.turnId ?? undefined) === settledTurnId &&
         (nextEvent.agent === undefined || previous.agent === nextEvent.agent) &&
         (!preferTime || previous.time === nextEvent.time)
@@ -1693,9 +1734,9 @@ export function upsertMessageEvent(
           // dock's line from a newer final answer (CodeRabbit on #2099), so it also has to be the newest final.
           const newestFinal = !([...entry.messages.values()].some(other => other !== full && other.kind === 'assistant_message' &&
             (other.final === true || other.state === 'final') && other.time > full.time));
-          const showsThis = newestFinal && previous.kind === 'assistant_message' && entry.summary.lastAnswerLine === answerLine(previous.message.text);
+          const showsThis = newestFinal && previous.kind === 'assistant_message' && entry.summary.lastAnswerLine === sessionAnswerLine(entry.summary, previous.message.text);
           if (wasFinal ? showsThis : nextEvent.time >= (entry.summary.lastAssistantFinalAt ?? 0)) {
-            entry.summary.lastAnswerLine = answerLine(full.message.text);
+            entry.summary.lastAnswerLine = sessionAnswerLine(entry.summary, full.message.text);
           }
         }
         // Only a new final is new work. The same finished answer re-reported after a reload or a
@@ -2183,7 +2224,8 @@ async function latestAuthoredQuestion(sessionId: string, turns: TimelineTurns | 
   const running = latestQuestionScans.get(sessionId);
   const shared = revision !== undefined && running && running.revision === revision && running.turns === turns ? running.scan : null;
   const scan = shared ?? readRecentEventsFromDisk(sessionId, 1, { kinds: ['user_message'], orderByOrigin: true,
-    before: Number.POSITIVE_INFINITY, acceptEvent: (event: SessionEvent) => !injectedUserMessage(event, turns) });
+    before: Number.POSITIVE_INFINITY, acceptEvent: (event: SessionEvent) =>
+      !isInternalMcpResultMessage(event) && !injectedUserMessage(event, turns) });
   if (!shared && revision !== undefined) {
     const entry = { revision, turns, scan };
     latestQuestionScans.set(sessionId, entry);
@@ -2226,7 +2268,7 @@ export async function readRecoveryBoundary(sessionId: string, turnId?: string | 
     const [boundary] = await readRecentEventsFromDisk(sessionId, 1, {
       kinds: ['turn_start', 'turn_end', 'user_message'], orderByOrigin: true,
       before: Number.POSITIVE_INFINITY,
-      acceptEvent: event => !isTurnCorrection(event, turnId, entry.summary.timelineTurns)
+      acceptEvent: event => !isInternalMcpResultMessage(event) && !isTurnCorrection(event, turnId, entry.summary.timelineTurns)
     });
     return boundary;
   });
@@ -2236,8 +2278,9 @@ export async function readRecoveryBoundary(sessionId: string, turnId?: string | 
  * No turn is manufactured: an unowned reply must follow the latest recorded question.
  * Committed history and binding changes invalidate the snapshot. Unrelated reads
  * replacing a queue promise do not make a known final into an unfinished response. */
-export async function readCompletedFinal(sessionId: string, conversationId: string, turnId?: string | null): Promise<{
+export async function readCompletedFinal(sessionId: string, conversationId: string, turnId?: string | null, options?: { includeGeminiToolRequest?: boolean }): Promise<{
   messageId: string; turnId: string | null; completedAt: number; contentSeq: number; text: string;
+  geminiToolRequest?: true;
 } | null> {
   const entry = await ensureOpen(sessionId);
   await settleSessionWrites(sessionId);
@@ -2295,6 +2338,10 @@ export async function readCompletedFinal(sessionId: string, conversationId: stri
       (turnId.startsWith('reply:') && event.messageId === turnId.slice(6));
   });
   if (!final || (final.kind !== 'assistant_message' && final.kind !== 'turn_end')) return null;
+  // Do not fall back to an earlier answer if the newest selected response
+  // is an intermediate Gemini tool request. Native completion is not task completion.
+  const geminiToolRequest = entry.summary.provider === 'gemini' && final.kind === 'assistant_message' && isGeminiToolRequest(final.message.text);
+  if (geminiToolRequest && !options?.includeGeminiToolRequest) return null;
   const messageId = final.kind === 'turn_end' ? final.providerMessageId : final.messageId;
   if (!messageId) return null;
   const finalTurnId = eventTurnId(final);
@@ -2387,6 +2434,7 @@ export async function readCompletedFinal(sessionId: string, conversationId: stri
     return event.kind === 'assistant_message' || event.kind === 'page_tool';
   })) return null;
   return { messageId, turnId: finalTurnId ?? null, completedAt, contentSeq: seq,
+    ...(geminiToolRequest ? { geminiToolRequest: true as const } : {}),
     text: final.kind === 'turn_end' ? '' : modelFacingText(final.message.text, final.renderedHtml) };
 }
 
@@ -2721,6 +2769,7 @@ async function readRecentEventsFromDisk(
  * maintain it, including revisions whose origin is older than the browser cursor. */
 export async function readActivityEvents(sessionId: string, since: number, limit = 1200): Promise<{
   events: SessionEvent[]; reset: boolean; resumeBoundary: number;
+  geminiTranscriptAnchors?: Array<{ role: 'user' | 'assistant'; digest: string; renderDigest?: string; partial?: true }>;
   openingUserMessage: Extract<SessionEvent, { kind: 'user_message' }> | null;
   resumeUserMessage: Extract<SessionEvent, { kind: 'user_message' }> | null;
 }> {
@@ -2752,8 +2801,55 @@ export async function readActivityEvents(sessionId: string, since: number, limit
           (!resumeUserMessage || position > (resumeUserMessage.origin ?? resumeUserMessage.seq))) resumeUserMessage = event;
     }
     const resumeBoundary = resumeUserMessage ? resumeUserMessage.origin ?? resumeUserMessage.seq : 0;
+    // The activity cursor covers the journal suffix, not canonical message
+    // shards. A reset can therefore be true even for a two-message chat.
+    // Derive the complete ordered prefix from canonical rows, independently
+    // of the bounded presentation feed. This is observation-only evidence.
+    let geminiTranscriptAnchors: Array<{ role: 'user' | 'assistant'; digest: string; renderDigest?: string; partial?: true }> | undefined;
+    if (cursor === 0 && normalizeChatProvider(entry.summary.provider) === 'gemini' &&
+        entry.summary.chatIds.length === 1) {
+      const canonical = [...entry.messages.values()].filter(event => event.kind === 'user_message' || event.kind === 'assistant_message');
+      const finalAssistantTurns = new Set(canonical
+        .filter(event => event.kind === 'assistant_message' && event.final === true && event.retracted !== true && !!event.turnId)
+        .map(event => event.turnId!));
+      const rows = canonical
+        .filter(event => event.kind === 'user_message' ||
+          (event.retracted !== true && (event.final === true || !event.turnId || !finalAssistantTurns.has(event.turnId))))
+        .sort((a, b) => (a.origin ?? a.seq) - (b.origin ?? b.seq));
+      const clean = (value: string) => value.replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n').trim();
+      if (rows.length > 0 && rows.length <= 80 &&
+          rows.reduce((sum, row) => sum + row.message.text.length, 0) <= 256000 && rows.every(row =>
+            !!row.messageId && !row.message.truncated && clean(row.message.text).length > 0 &&
+            (row.kind !== 'user_message' || !row.attachments?.length))) {
+        geminiTranscriptAnchors = rows.map(row => ({ role: row.kind === 'user_message' ? 'user' : 'assistant',
+          digest: createHash('sha256').update(clean(row.message.text), 'utf8').digest('hex'),
+          ...((row.kind === 'assistant_message' && row.final !== true) ||
+              (row.kind === 'user_message' && (row.mcpResult === true || (row.inputId && row.inputDelivery === 'confirmed'))) ? {
+            renderDigest: createHash('sha256').update(row.message.text.replace(/\s+/g, ''), 'utf8').digest('hex')
+          } : {}),
+          ...(row.kind === 'assistant_message' && row.final !== true ? { partial: true as const } : {}) }));
+      }
+    }
     return { events: chronological(projectTimeline(selected, entry.summary.timelineTurns, entry.summary.requestTurns, entry.messages.values())), reset: reset || (cursor === 0 && candidates.length > cap), resumeBoundary,
-      openingUserMessage, resumeUserMessage };
+      openingUserMessage, resumeUserMessage, ...(geminiTranscriptAnchors ? { geminiTranscriptAnchors } : {}) };
+  });
+}
+
+export async function readSessionUserQuestionDigests(
+  sessionId: string,
+  messageId: string | null | undefined
+): Promise<{ digest: string; renderDigest: string } | null> {
+  if (!messageId) return null;
+  const entry = await ensureOpen(sessionId);
+  return enqueueSessionOperation(entry, 'question digest read', async () => {
+    const row = entry.messages.get(`user_message\u0000${messageId}`);
+    if (!row || row.kind !== 'user_message' || row.message.truncated || row.attachments?.length) return null;
+    const clean = row.message.text.replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n').trim();
+    if (!clean) return null;
+    return {
+      digest: createHash('sha256').update(clean, 'utf8').digest('hex'),
+      renderDigest: createHash('sha256').update(row.message.text.replace(/\s+/g, ''), 'utf8').digest('hex')
+    };
   });
 }
 
@@ -2982,6 +3078,9 @@ function normalizeSummary(id: string, raw: string): MetaCheckpoint | null {
     }
     if (publicSummary.titleSource !== undefined && !['fallback', 'provider', 'manual'].includes(publicSummary.titleSource)) delete publicSummary.titleSource;
     if (publicSummary.projectChosen !== undefined && publicSummary.projectChosen !== true) delete publicSummary.projectChosen;
+    if (publicSummary.contextProjectEpoch !== undefined &&
+        (typeof publicSummary.contextProjectEpoch !== 'string' || !TOOL_DOCUMENT_ID.test(publicSummary.contextProjectEpoch)))
+      delete publicSummary.contextProjectEpoch;
     if (publicSummary.projectNotePending !== undefined && publicSummary.projectNotePending !== true) delete publicSummary.projectNotePending;
     const auto = publicSummary.autoTitle;
     if (auto !== undefined && (publicSummary.titleSource !== 'manual' || !auto || typeof auto !== 'object' ||
@@ -4079,7 +4178,7 @@ export async function bindSessionProject(id: string, projectId: string): Promise
   await enqueueSessionOperation(entry, 'project', async () => {
     if (entry.summary.projectId === projectId) return;
     if (entry.summary.projectId) throw new Error('Session already belongs to another project');
-    const staged = { ...entry.summary, projectId };
+    const staged = { ...entry.summary, projectId, contextProjectEpoch: randomUUID() };
     await writeSummary(staged, entry.historySeq);
     entry.summary = staged;
     publishAttachmentSummary(staged);
@@ -4098,7 +4197,8 @@ export async function moveSessionProject(id: string, projectId: string | null): 
     // Into a project: the person's next message tells ChatGPT the folder, once (#1919). Not a
     // sub-agent's: an isolated worker keeps working in its own allocated workspace.
     const subAgent = rest.origin?.kind === 'worker' || rest.origin?.kind === 'helper';
-    const staged: SessionSummary = { ...rest, ...(projectId ? { projectId, ...(subAgent ? {} : { projectNotePending: true as const }) } : {}), projectChosen: true };
+    const staged: SessionSummary = { ...rest, ...(projectId ? { projectId, ...(subAgent ? {} : { projectNotePending: true as const }) } : {}), projectChosen: true,
+      ...(entry.summary.projectId !== (projectId ?? undefined) ? { contextProjectEpoch: randomUUID() } : {}) };
     await writeSummary(staged, entry.historySeq);
     entry.summary = staged;
     publishAttachmentSummary(staged);
@@ -4154,7 +4254,8 @@ export async function setSessionOrigin(id: string, origin: SessionOrigin, title:
     // A name the user gave the chat stays; the origin's title becomes the one clearing it restores.
     const named = entry.summary.titleSource === 'manual';
     const staged = { ...entry.summary, origin, ...(named ? { autoTitle: { title: title.slice(0, 120), source: 'fallback' as const } } : { title: title.slice(0, 120) }),
-      ...(inheritedProject ? { projectId: inheritedProject } : {}) };
+      ...(inheritedProject ? { projectId: inheritedProject,
+        ...(entry.summary.projectId !== inheritedProject ? { contextProjectEpoch: randomUUID() } : {}) } : {}) };
     await writeSummary(staged, entry.historySeq);
     entry.summary = staged;
     publishAttachmentSummary(staged);
@@ -4166,7 +4267,7 @@ export async function setSessionOrigin(id: string, origin: SessionOrigin, title:
   await enqueueSessionOperation(entry, 'origin project follow', async () => {
     if ((entry.summary.projectId ?? undefined) !== written) return;
     const { projectId: _previous, ...rest } = entry.summary;
-    const staged: SessionSummary = { ...rest, ...(now ? { projectId: now } : {}) };
+    const staged: SessionSummary = { ...rest, ...(now ? { projectId: now } : {}), contextProjectEpoch: randomUUID() };
     await writeSummary(staged, entry.historySeq);
     entry.summary = staged;
     publishAttachmentSummary(staged);
@@ -4226,7 +4327,8 @@ export async function rebindSession(
   id: string,
   fromConversationId: string | null,
   toConversationId: string,
-  committedResumeHandoffId?: string
+  committedResumeHandoffId?: string,
+  options?: { shouldCommit?: () => boolean }
 ): Promise<boolean> {
   if (!toConversationId || fromConversationId === toConversationId) return false;
   if (committedResumeHandoffId !== undefined && !/^[0-9a-z-]{8,64}$/i.test(committedResumeHandoffId)) return false;
@@ -4247,6 +4349,9 @@ export async function rebindSession(
         logWarn(`session ${id} cannot move to ${toConversationId}: that chat already belongs to ${target.id}`);
         return false;
       }
+    }
+    if (options?.shouldCommit && !options.shouldCommit()) {
+      return false;
     }
     const staged: SessionSummary = {
       ...entry.summary,
@@ -4287,9 +4392,10 @@ export async function rebindSession(
     missingCurrentConversations.delete(toConversationId);
     publishAttachmentSummary(entry.summary);
     // A new chat gets its first id here; "moved from conversation null" read like a fault in Activity.
+    const providerLabel = staged.provider === 'gemini' ? 'Gemini' : 'ChatGPT';
     logInfo(fromConversationId
-      ? `session ${id} moved from ChatGPT conversation ${fromConversationId} to ${toConversationId}`
-      : `session ${id} is now ChatGPT conversation ${toConversationId}`);
+      ? `session ${id} moved from ${providerLabel} conversation ${fromConversationId} to ${toConversationId}`
+      : `session ${id} is now ${providerLabel} conversation ${toConversationId}`);
     return true;
   });
 }
@@ -4328,6 +4434,126 @@ export async function ensureCommittedResumeHandoff(
 }
 
 // ----------------------------------------------------------------- assets
+
+/** G2 references bind to the project and the original admitted native request.
+ * This provenance is written by the host, never from model arguments. */
+export interface ToolDocumentContextScope {
+  projectId: string | null;
+  projectEpoch: string | null;
+  /** Hash of the resolved native project root, not a model-supplied path.
+   * A replacement project folder must not inherit archived output access. */
+  projectRootSha256: string | null;
+  conversationId: string;
+  requestId: string;
+  tool: string;
+  surface?: 'core' | 'desktop' | 'plugins';
+  /** Only set for the exact post-shield tool text, not arbitrary attachments
+   * or combined tool/user/worker output. */
+  shieldedOriginal?: true;
+}
+
+export interface ToolDocumentReference {
+  attachmentId: string;
+  sha256: string;
+  chars: number;
+  size: number;
+  contextScope?: ToolDocumentContextScope;
+}
+
+const TOOL_DOCUMENT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+function validToolDocumentContextScope(scope: unknown): scope is ToolDocumentContextScope {
+  if (!scope || typeof scope !== 'object' || Array.isArray(scope)) return false;
+  const value = scope as Record<string, unknown>;
+  return (value.projectId === null || typeof value.projectId === 'string' && TOOL_DOCUMENT_ID.test(value.projectId)) &&
+    (value.projectEpoch === null || typeof value.projectEpoch === 'string' && TOOL_DOCUMENT_ID.test(value.projectEpoch)) &&
+    (value.projectId === null ? value.projectRootSha256 === null : typeof value.projectRootSha256 === 'string' && /^[a-f0-9]{64}$/.test(value.projectRootSha256)) &&
+    typeof value.conversationId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value.conversationId) &&
+    typeof value.requestId === 'string' && /^cosmcp_[a-f0-9]{64}$/.test(value.requestId) &&
+    typeof value.tool === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value.tool) &&
+    (value.surface === undefined || value.surface === 'core' || value.surface === 'desktop' || value.surface === 'plugins') &&
+    (value.shieldedOriginal === undefined || value.shieldedOriginal === true);
+}
+
+/** Session-owned membership, persisted before a tool result publishes its pointer.
+ * No process-local eviction: deleting the session retires these references with its assets. */
+const UNPAIRED_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/** Returns true iff `text` contains no lone UTF-16 surrogates (uses native ES2024 `isWellFormed` when available). */
+export function isWellFormedUtf16(text: string): boolean {
+  const fn = (text as unknown as { isWellFormed?: () => boolean }).isWellFormed;
+  return typeof fn === 'function' ? fn.call(text) : !UNPAIRED_SURROGATE_RE.test(text);
+}
+
+export async function writeToolDocument(sessionId: string, text: string,
+  contextScope?: ToolDocumentContextScope, preEncodedBytes?: Buffer): Promise<ToolDocumentReference> {
+  if (!isWellFormedUtf16(text))
+    throw new Error('Tool document text must be well-formed UTF-16');
+  if (!await getSession(sessionId)) throw new Error('Tool document requires an existing session');
+  if (contextScope && !validToolDocumentContextScope(contextScope)) throw new Error('Invalid tool document provenance');
+  if (preEncodedBytes !== undefined && (!Buffer.isBuffer(preEncodedBytes) || preEncodedBytes.length !== Buffer.byteLength(text, 'utf8')))
+    throw new Error('Tool document pre-encoded bytes length mismatch');
+  const bytes = preEncodedBytes ?? Buffer.from(text, 'utf8');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  // Asset admission must finish before taking the session queue. Cleanup owns
+  // asset -> session order; awaiting writeAsset inside that session would deadlock.
+  const asset = await writeAsset(sessionId, bytes, 'text/plain');
+  return withSessionMutationFence(sessionId, async summary => {
+    if (contextScope && ((summary.projectId ?? null) !== contextScope.projectId ||
+        (summary.contextProjectEpoch ?? null) !== contextScope.projectEpoch ||
+        summary.conversationId !== contextScope.conversationId || summary.provider !== 'gemini' ||
+        summary.origin?.kind === 'worker' || summary.origin?.kind === 'helper'))
+      throw new Error('Tool document project or Prime ownership changed');
+    const verified = await readAsset(sessionId, asset.id, bytes.length);
+    if (!verified?.equals(bytes) || !admittedAssets(sessionId, [asset])?.length)
+      throw new Error('Tool document asset verification failed or asset was retired');
+    const reference: ToolDocumentReference = { attachmentId: randomUUID(), sha256, chars: text.length, size: bytes.length,
+      ...(contextScope ? { contextScope: { ...contextScope } } : {}) };
+    const directory = path.join(sessionDir(sessionId), 'tool-documents');
+    await fs.mkdir(directory, { recursive: true });
+    const target = path.join(directory, reference.attachmentId + '.json');
+    const temporary = target + '.tmp';
+    try {
+      await writeFileDurably(temporary, JSON.stringify({ version: contextScope ? 2 : 1, ...reference }));
+      await fs.rename(temporary, target);
+    } finally {
+      await fs.unlink(temporary).catch(() => undefined);
+    }
+    // This is the last awaited read before publication, including temporary-file
+    // cleanup. The admission check and return are synchronous under the session
+    // fence, so cleanup cannot select a retired asset across another await here.
+    const current = await readAsset(sessionId, asset.id, bytes.length);
+    if (!current?.equals(bytes) || !admittedAssets(sessionId, [asset])?.length) {
+      await fs.unlink(target);
+      throw new Error('Tool document asset verification failed or asset was retired');
+    }
+    return reference;
+  });
+}
+
+/** Only a persisted reference in this exact session grants access, never a supplied hash/path. */
+export async function readToolDocumentReference(sessionId: string, attachmentId: string): Promise<ToolDocumentReference | null> {
+  assertSessionId(sessionId);
+  if (!TOOL_DOCUMENT_ID.test(attachmentId) || !await getSession(sessionId)) return null;
+  try {
+    const handle = await fs.open(path.join(sessionDir(sessionId), 'tool-documents', attachmentId + '.json'), 'r');
+    let raw: string;
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > 1024) return null;
+      const bytes = Buffer.alloc(1025);
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+      if (bytesRead > 1024) return null;
+      raw = bytes.subarray(0, bytesRead).toString('utf8');
+    } finally { await handle.close(); }
+    const ref = JSON.parse(raw) as ToolDocumentReference & { version?: number };
+    return (ref?.version === 1 && ref.contextScope === undefined ||
+      ref?.version === 2 && validToolDocumentContextScope(ref.contextScope)) &&
+      ref.attachmentId === attachmentId && /^[0-9a-f]{64}$/.test(ref.sha256) &&
+      Number.isSafeInteger(ref.chars) && ref.chars > 0 && Number.isSafeInteger(ref.size) && ref.size > 0
+      ? { attachmentId, sha256: ref.sha256, chars: ref.chars, size: ref.size,
+        ...(ref.contextScope ? { contextScope: ref.contextScope } : {}) } : null;
+  } catch { return null; }
+}
 
 /**
  * Stores a binary beside the log and returns a reference.
@@ -4619,7 +4845,35 @@ async function deleteSelectedImage(file: StoredImageFile): Promise<number> {
     if (!movedDirectory || !sameFilesystemPath(movedDirectory.realPath, currentDirectory.realPath)) return 0;
     const moved = await inspectVerifiedAssetFile(movedDirectory, quarantineName);
     if (!moved || !sameStoredImage(file, moved)) return 0;
-    await fs.unlink(quarantine);
+    // Retire UUID membership with the quarantined asset. Roll it back if physical
+    // deletion fails; hash reuse must never reactivate an old reference.
+    const references: Array<{ original: string; retired: string }> = [];
+    let deleted = false;
+    try {
+      if (file.text) {
+        const metadata = path.join(sessionDir(file.sessionId), 'tool-documents');
+        const names = await fs.readdir(metadata).catch(error => {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+          throw error;
+        });
+        for (const name of names) {
+          if (!name.endsWith('.json') || !TOOL_DOCUMENT_ID.test(name.slice(0, -5))) continue;
+          const reference = await readToolDocumentReference(file.sessionId, name.slice(0, -5));
+          if (!reference || reference.sha256.slice(0, 32) + '.txt' !== file.assetId) continue;
+          const original = path.join(metadata, name);
+          const retired = original + '.retired';
+          await fs.rename(original, retired);
+          references.push({ original, retired });
+        }
+      }
+      await fs.unlink(quarantine);
+      deleted = true;
+    } finally {
+      for (const reference of references) {
+        if (!deleted) await fs.rename(reference.retired, reference.original);
+        else await fs.unlink(reference.retired).catch(() => undefined);
+      }
+    }
     return moved.bytes;
   } finally {
     // A replacement is never deleted. Restore the selected directory entry when possible;
@@ -4860,6 +5114,24 @@ function invalidateAssetUsage(sessionId: string): void {
   sessionAssetUsage.delete(sessionId);
   sessionOverflowQuotaWarned.delete(sessionId);
   globalAssetUsage = null;
+}
+
+/** Lightweight metadata check for validating a bounded in-memory asset page cache. */
+export async function statSessionAsset(
+  sessionId: string,
+  assetId: string
+): Promise<{ size: number; ino: bigint; mtimeNs: bigint; ctimeNs: bigint } | null> {
+  assertSessionId(sessionId);
+  if (!/^[0-9a-f]{8,64}\.(png|jpg|txt|bin)$/.test(assetId)) return null;
+  try {
+    const stat = await fs.stat(path.join(sessionDir(sessionId), 'assets', assetId), { bigint: true });
+    if (!stat.isFile()) return null;
+    const size = Number(stat.size);
+    if (!Number.isSafeInteger(size) || size < 0) return null;
+    return { size, ino: stat.ino, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs };
+  } catch {
+    return null;
+  }
 }
 
 export async function readAsset(

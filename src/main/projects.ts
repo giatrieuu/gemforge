@@ -4,11 +4,15 @@ import { z } from 'zod';
 import { rawPromises as fs } from './rawfs.js';
 import { readDurable, writeDurableNow } from './durable.js';
 import { getConfig, updateConfig } from './config.js';
-import { nativePathIdentity, resolvePath, uniqueRootName } from './sandbox.js';
+import { nativePathIdentity, resolvePath, SandboxError, uniqueRootName } from './sandbox.js';
 import { parseRemote, remoteIdentity, sftpFor } from './remote/ssh.js';
 import { SftpError, type SftpClient } from './remote/sftp.js';
 import type { RemoteFolder, Root } from '../shared/types.js';
-import { bindSessionProject, findSessionByConversation, getSession, indexedSessions, markProjectNote, moveSessionProject } from './session/store.js';
+import { bindSessionProject, findSessionByConversation, getSession, indexedSessions, markProjectNote, moveSessionProject, setSessionOrigin } from './session/store.js';
+import { requestCorrelation } from './session/correlation.js';
+import { liveAgentForOwnedConversation, managedWorkerIsolationRequired, persistCriticalSwarmNow, workerPrimeOwner, type Caller } from './agents.js';
+import { normalizeChatProvider } from '../shared/chat-provider.js';
+import { originTitle, type SessionOrigin } from '../shared/session.js';
 import { workspaceForChat } from './workspace.js';
 import { chatGroupsState, movedChatGroup, placeMovedChat } from './chat-groups.js';
 import type { ChatGroupsState } from '../shared/chat-groups.js';
@@ -37,6 +41,16 @@ const projectSchema = z.object({
 });
 const catalogSchema = z.array(projectSchema).max(200);
 let mutations: Promise<unknown> = Promise.resolve();
+// A read-side fence on this existing catalog owner. It carries no project data
+// and is never persisted: reject disclosures that straddle a catalog commit.
+let catalogRevision = 0;
+let catalogWrites = 0;
+export function projectCatalogFence(): number | null { return catalogWrites === 0 ? catalogRevision : null; }
+async function writeProjectCatalog(projects: LocalProject[]): Promise<void> {
+  catalogWrites++; catalogRevision++;
+  try { await writeDurableNow('projects', projects); }
+  finally { catalogWrites--; catalogRevision++; }
+}
 const samePath = (a: string, b: string) => nativePathIdentity(a) === nativePathIdentity(b);
 
 export async function listProjects(): Promise<LocalProject[]> {
@@ -75,7 +89,7 @@ export function addProject(folderPath: string, options: { chatgpt?: 'later' } = 
     if (existing) {
       if (!existing.ungrouped) return existing;
       const { ungrouped: _, ...restored } = existing;
-      await writeDurableNow('projects', projects.map(project => project.id === existing.id ? restored : project));
+      await writeProjectCatalog(projects.map(project => project.id === existing.id ? restored : project));
       return restored;
     }
     if (projects.length >= 200) throw new Error('Project catalog limit reached');
@@ -83,7 +97,7 @@ export function addProject(folderPath: string, options: { chatgpt?: 'later' } = 
     // above keeps exactly what it had.
     const project: LocalProject = { id: randomUUID(), name: (path.basename(resolved.real) || resolved.real).slice(0, 160), path: resolved.real, createdAt: Date.now(),
       ...(options.chatgpt === 'later' ? {} : { chatgpt: { state: 'requested', requestId: randomUUID(), updatedAt: Date.now() } as const }) };
-    await writeDurableNow('projects', [...projects, project]);
+    await writeProjectCatalog([...projects, project]);
     logInfo(`projects: project ${project.id} asks for a new ChatGPT Project`);
     return project;
   });
@@ -125,13 +139,13 @@ export function addRemoteProject(address: string, folder: string, deps: { connec
     if (existing) {
       if (!existing.ungrouped) return existing;
       const { ungrouped: _, ...restored } = existing;
-      await writeDurableNow('projects', projects.map(project => project.id === existing.id ? restored : project));
+      await writeProjectCatalog(projects.map(project => project.id === existing.id ? restored : project));
       return restored;
     }
     if (projects.length >= 200) throw new Error('Project catalog limit reached');
     const project: LocalProject = { id: randomUUID(), name: (path.posix.basename(realPath) || identity).slice(0, 160), path: identity, remote,
       createdAt: Date.now(), ...(options.chatgpt === 'later' ? {} : { chatgpt: { state: 'requested', requestId: randomUUID(), updatedAt: Date.now() } as const }) };
-    await writeDurableNow('projects', [...projects, project]);
+    await writeProjectCatalog([...projects, project]);
     logInfo(`projects: project ${project.id} asks for a new ChatGPT Project`);
     return project;
   });
@@ -150,7 +164,7 @@ export function setProjectColor(projectId: string, color: ProjectColor | null): 
     if (project.color === (normalized ?? undefined)) return project;
     const { color: _, ...withoutColor } = project;
     const updated: LocalProject = normalized ? { ...withoutColor, color: normalized } : withoutColor;
-    await writeDurableNow('projects', projects.map(row => row.id === projectId ? updated : row));
+    await writeProjectCatalog(projects.map(row => row.id === projectId ? updated : row));
     return updated;
   });
   mutations = operation.catch(() => undefined);
@@ -180,7 +194,7 @@ export function linkChatgptProject(projectId: string, chatgptId: string): Promis
     const owner = projects.find(row => !row.ungrouped && row.id !== projectId && row.chatgpt?.state === 'linked' && row.chatgpt.id === chatgptId);
     if (owner) refuse('already linked to another project', 'That ChatGPT Project is already linked to another project');
     const updated: LocalProject = { ...project, chatgpt: { state: 'linked', id: chatgptId, updatedAt: Date.now() } };
-    await writeDurableNow('projects', projects.map(row => row.id === projectId ? updated : row));
+    await writeProjectCatalog(projects.map(row => row.id === projectId ? updated : row));
     logInfo(`projects: project ${projectId} linked to the existing ChatGPT Project ${chatgptId}`);
     return updated;
   });
@@ -204,7 +218,7 @@ export function createChatgptProjectFor(projectId: string, options: { replace?: 
     if (link && link.state !== 'linked' && link.state !== 'failed' && link.state !== 'uncertain') throw new Error('Its ChatGPT Project is being created');
     const updated: LocalProject = { ...project, chatgpt: { state: 'requested', requestId: randomUUID(), updatedAt: Date.now() } };
     if (link) logInfo(`projects: project ${projectId} asks for a new ChatGPT Project in place of its previous one`);
-    await writeDurableNow('projects', projects.map(row => row.id === projectId ? updated : row));
+    await writeProjectCatalog(projects.map(row => row.id === projectId ? updated : row));
     return updated;
   });
   mutations = operation.catch(() => undefined);
@@ -226,7 +240,7 @@ export function unlinkChatgptProject(projectId: string): Promise<LocalProject> {
     if (!link) return project;
     if (link.state !== 'linked' && link.state !== 'failed' && link.state !== 'uncertain') throw new Error('Its ChatGPT Project is being created');
     const { chatgpt: _, ...updated } = project;
-    await writeDurableNow('projects', projects.map(row => row.id === projectId ? updated : row));
+    await writeProjectCatalog(projects.map(row => row.id === projectId ? updated : row));
     logInfo(`projects: project ${projectId} no longer uses a ChatGPT Project (the Project stays in ChatGPT)`);
     return updated;
   });
@@ -243,7 +257,7 @@ export function removeProject(id: string): Promise<LocalProject> {
     const project = projects.find(row => row.id === id);
     if (!project) throw new Error('Project not found');
     const removed = { ...project, ungrouped: true };
-    if (!project.ungrouped) await writeDurableNow('projects', projects.map(row => row.id === id ? removed : row));
+    if (!project.ungrouped) await writeProjectCatalog(projects.map(row => row.id === id ? removed : row));
     return removed;
   });
   mutations = operation.catch(() => undefined);
@@ -304,11 +318,11 @@ export function setProjectSecretsShieldOff(projectId: string, off: boolean): Pro
     const { secretsShieldOff: _, ...without } = project;
     const updated: LocalProject = off ? { ...without, secretsShieldOff: true } : without;
     try {
-      await writeDurableNow('projects', projects.map(row => row.id === projectId ? updated : row));
+      await writeProjectCatalog(projects.map(row => row.id === projectId ? updated : row));
     } catch (error) {
       // The store retries a failed write later. A switch reported as failed must not land then,
       // so the unchanged list takes its place as the write to retry.
-      await writeDurableNow('projects', projects).catch(() => undefined);
+      await writeProjectCatalog(projects).catch(() => undefined);
       throw error;
     }
     return updated;
@@ -375,9 +389,9 @@ export function setRelatedFolders(projectId: string, folders: readonly string[])
     const { relatedFolders: _, ...without } = project;
     const updated: LocalProject = chosen.length ? { ...without, relatedFolders: chosen } : without;
     try {
-      await writeDurableNow('projects', projects.map(row => row.id === projectId ? updated : row));
+      await writeProjectCatalog(projects.map(row => row.id === projectId ? updated : row));
     } catch (error) {
-      await writeDurableNow('projects', projects).catch(() => undefined);
+      await writeProjectCatalog(projects).catch(() => undefined);
       throw error;
     }
     let told = 0;
@@ -496,6 +510,103 @@ export async function inheritSessionProject(sessionId: string, primeConversation
   await assignSessionProject(sessionId, prime.projectId);
 }
 
+/** The first protected call can arrive after /correlations has bound the slot and
+ * before the bootstrap ACK has filed the worker's origin. Repair that gap from the
+ * same request proof and broker parent that authorize this exact worker. */
+export async function ensureWorkerSessionProject(caller: Caller): Promise<void> {
+  const { conversationId, sessionId, requestId } = caller;
+  if (!conversationId) return;
+  const owner = workerPrimeOwner(conversationId);
+  if (!owner.owned) return;
+  const { agentId, runId, primeConversationId, localOwnerId, localProjectId } = owner;
+  const unavailable = (): void => {
+    if (getConfig().ui.projectLock) {
+      throw new SandboxError('PROJECT_LOCK_ACTIVE: this worker’s project binding could not be verified against its owning prime. Retry after its chat and prime session are confirmed.');
+    }
+  };
+  const stillOwnsCall = (): boolean => {
+    const proof = requestCorrelation(requestId);
+    const current = workerPrimeOwner(conversationId);
+    return !!sessionId && proof?.conversationId === conversationId && proof.sessionId === sessionId &&
+      current.runId === runId && current.agentId === agentId &&
+      current.primeConversationId === primeConversationId &&
+      (current.localOwnerId ?? null) === (localOwnerId ?? null) &&
+      (current.localProjectId ?? null) === (localProjectId ?? null) &&
+      (!caller.runId || caller.runId === runId) &&
+      (!caller.setupProfileId || !current.setupProfileId || caller.setupProfileId === current.setupProfileId) &&
+      liveAgentForOwnedConversation(conversationId) !== null;
+  };
+  if (!primeConversationId && localOwnerId) {
+    if (!sessionId || !agentId || !runId || !stillOwnsCall()) return unavailable();
+    await queueChatMove(sessionId, async () => {
+      const worker = await findSessionByConversation(conversationId, { requireUnique: true });
+      const member = liveAgentForOwnedConversation(conversationId);
+      if (!stillOwnsCall() || !worker || worker.id !== sessionId ||
+          member?.role !== 'worker' || member.id !== agentId || member.runId !== runId ||
+          normalizeChatProvider(member.provider) !== normalizeChatProvider(worker.provider) ||
+          (worker.origin && (worker.origin.kind !== 'worker' || worker.origin.agentId !== agentId || worker.origin.fromSessionId !== null)) ||
+          (worker.projectId && worker.projectId !== localProjectId) ||
+          (worker.projectChosen && !worker.projectId)) return unavailable();
+      if (!localProjectId) {
+        if (getConfig().ui.projectLock && !managedWorkerIsolationRequired(caller)) return unavailable();
+        if (!worker.origin) {
+          const origin: SessionOrigin = { kind: 'worker', fromSessionId: null, agentId, task: member.task };
+          await setSessionOrigin(worker.id, origin, originTitle(origin, null));
+        }
+        if (!stillOwnsCall()) return unavailable();
+        return;
+      }
+      const alreadyBound = worker.projectId === localProjectId &&
+        worker.origin?.kind === 'worker' && worker.origin.agentId === agentId && worker.origin.fromSessionId === null;
+      if (!alreadyBound) await projectWorkspace(localProjectId);
+      if (!await persistCriticalSwarmNow() || !stillOwnsCall()) return unavailable();
+      if (alreadyBound) return;
+      if (!worker.origin) {
+        const origin: SessionOrigin = { kind: 'worker', fromSessionId: null, agentId, task: member.task };
+        await setSessionOrigin(worker.id, origin, originTitle(origin, null));
+      }
+      await bindSessionProject(worker.id, localProjectId);
+      if (!stillOwnsCall()) return unavailable();
+    });
+    return;
+  }
+  if (!sessionId || !agentId || !runId || !primeConversationId || !stillOwnsCall()) return unavailable();
+  const parent = await findSessionByConversation(primeConversationId, { requireUnique: true });
+  if (!parent || parent.id === sessionId) return unavailable();
+
+  // A family move and first worker binding share the parent's queue, so the worker
+  // either joins before the move scans its descendants or inherits the new project.
+  // Also serialize with an explicit move on a worker whose origin is still missing.
+  await queueChatMove(parent.id, () => queueChatMove(sessionId, async () => {
+    const [prime, worker] = await Promise.all([
+      findSessionByConversation(primeConversationId, { requireUnique: true }),
+      findSessionByConversation(conversationId, { requireUnique: true })
+    ]);
+    const member = liveAgentForOwnedConversation(conversationId);
+    if (!stillOwnsCall() || !prime || prime.id !== parent.id || !worker || worker.id !== sessionId ||
+        prime.origin?.kind === 'worker' || prime.origin?.kind === 'helper' || workerPrimeOwner(primeConversationId).owned ||
+        member?.role !== 'worker' || member.id !== agentId || member.runId !== runId ||
+        normalizeChatProvider(member.provider) !== normalizeChatProvider(worker.provider) ||
+        (worker.origin && (worker.origin.kind !== 'worker' || worker.origin.agentId !== agentId ||
+          (worker.origin.fromSessionId && worker.origin.fromSessionId !== prime.id))) ||
+        (worker.projectId && worker.projectId !== prime.projectId) ||
+        (worker.projectChosen && !worker.projectId)) return unavailable();
+    if (!prime.projectId) return;
+
+    const alreadyBound = worker.projectId === prime.projectId && worker.origin?.fromSessionId === prime.id;
+    if (!alreadyBound) await projectWorkspace(prime.projectId);
+    if (!await persistCriticalSwarmNow() || !stillOwnsCall()) return unavailable();
+    if (alreadyBound) return;
+    if (worker.origin?.fromSessionId === prime.id) {
+      await bindSessionProject(worker.id, prime.projectId);
+    } else {
+      const origin: SessionOrigin = { kind: 'worker', fromSessionId: prime.id, agentId, task: worker.origin?.task ?? member.task };
+      await setSessionOrigin(worker.id, origin, worker.origin ? worker.title : originTitle(origin, prime.title));
+    }
+    if (!stillOwnsCall()) return unavailable();
+  }));
+}
+
 /**
  * A chat the person started on chatgpt.com inside the native ChatGPT Project of a CoS project
  * (#1744) joins that project, as one started from the project's New chat does, so its commands
@@ -542,7 +653,7 @@ function updateChatgptLink(match: (link: ChatgptProjectLink, project: LocalProje
     const changed = next(project.chatgpt, Date.now());
     if (!changed) return null;
     const updated: LocalProject = { ...project, chatgpt: changed };
-    await writeDurableNow('projects', projects.map(row => row.id === project.id ? updated : row));
+    await writeProjectCatalog(projects.map(row => row.id === project.id ? updated : row));
     // Every step, so a Project that never appeared shows where it stopped (#1759); ids only, no names.
     // A page reports the error text: one line, no control characters, so it can never split or forge a line.
     // eslint-disable-next-line no-control-regex

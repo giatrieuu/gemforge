@@ -1950,7 +1950,7 @@ afterAll(async () => {
   await removeTempDir(directory);
 });
 const message = (sessionId: string | null, automation: 'off' | 'goal' | 'loop') => ({
-  id: randomUUID(), sessionId, automation, text: 'Complete this request', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null
+  id: randomUUID(), sessionId, automation, provider: 'chatgpt' as const, text: 'Complete this request', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null
 });
 
 it('bounds an explicit next-tool delivery to four recorded images', async () => {
@@ -3651,11 +3651,11 @@ describe('this install\'s connector names', () => {
   it('reach the extension with every status reply, and follow a changed suffix at once', async () => {
     await saveConfig(defaultConfig());
     expect((await post('/status', { openConversations: [] })).body.connectorNames).toEqual({
-      core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop', plugins: 'Chat On Steroids Plugins'
+      core: 'GemForge Core', desktop: 'GemForge Desktop', plugins: 'GemForge Plugins'
     });
     await saveConfig({ ...defaultConfig(), connectorSuffix: 'Windows' });
     expect((await post('/status', { openConversations: [] })).body.connectorNames).toEqual({
-      core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)'
+      core: 'GemForge Core (Windows)', desktop: 'GemForge Desktop (Windows)', plugins: 'GemForge Plugins (Windows)'
     });
     await saveConfig(defaultConfig());
   });
@@ -3692,7 +3692,8 @@ it('fails a branch the source page could not make, and gives its reserved chat t
   const conversationId = randomUUID(), messageId = randomUUID();
   const source = await createSession({ title: 'Branch source', conversationId });
   const row = await input.enqueueInput({ id: randomUUID(), sessionId: null, text: 'Try the other approach.', mode: 'auto', dueAt: 0,
-    model: null, reasoningEffort: null, branch: { sessionId: source.id, conversationId, messageId } });
+    provider: 'chatgpt', model: null, reasoningEffort: null, branch: { sessionId: source.id, conversationId, messageId } });
+  expect(row.provider).toBe('chatgpt');
   const branched = await getSession(row.sessionId!);
   expect(branched?.origin).toMatchObject({ kind: 'desktop', fromSessionId: source.id, branchOf: { conversationId, messageId } });
   expect((await post('/input/claim', { id: row.id, owner: 'a-document', conversationId: randomUUID(), branchFailed: 'branch_unavailable' })).body.ok).toBe(false);

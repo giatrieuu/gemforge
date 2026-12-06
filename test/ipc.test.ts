@@ -143,6 +143,29 @@ it('keeps Show message times on through a stale save whose form sends the switch
   expect(getConfig().ui.showMessageTimes).toBe(true);
 });
 
+it.each(['geminiWorkerFirst', 'geminiContextMode', 'geminiCodeMode'] as const)('G2 persists %s and fences stale or legacy Settings forms', async key => {
+  const original = getConfig();
+  try {
+    const baseline = { ...original, ui: { ...original.ui, [key]: false } };
+    await saveConfig(baseline);
+    const base = getConfig();
+    expect(await save({ ...base, ui: { ...base.ui, [key]: true } }, base)).toMatchObject({ ok: true });
+    expect(getConfig().ui[key]).toBe(true);
+    const { [key]: _removed, ...legacyUi } = base.ui;
+    const legacy = { ...base, ui: legacyUi };
+    expect(await save({ ...legacy, ui: { ...legacyUi, theme: 'dark' } }, legacy)).toMatchObject({ ok: true });
+    expect(getConfig().ui[key]).toBe(true);
+    expect(await save({ ...base, ui: { ...base.ui, [key]: false, theme: 'light' } }, base)).toMatchObject({ ok: true });
+    expect(getConfig().ui[key]).toBe(true);
+    const current = getConfig();
+    expect(await save({ ...current, ui: { ...current.ui, [key]: false } }, current)).toMatchObject({ ok: true });
+    expect(getConfig().ui[key]).toBe(false);
+    expect(getConfig().capabilities).toEqual(original.capabilities);
+    expect(getConfig().multiAgent.defaultModel).toBe(original.multiAgent.defaultModel);
+    expect(getConfig().multiAgent.defaultReasoning).toBe(original.multiAgent.defaultReasoning);
+  } finally { await saveConfig(original); }
+});
+
 it('saves the ask-before-mouse-and-keyboard choice (#1804), keeps it through a stale save, and refuses an unknown one', async () => {
   const base = getConfig();
   expect(await save({ ...base, ui: { ...base.ui, desktopAsk: 'always' } }, base)).toMatchObject({ ok: true });
@@ -1104,6 +1127,100 @@ beforeEach(async () => {
     ...defaultConfig(),
     sessions: { ...defaultConfig().sessions, record: true },
     multiAgent: { enabled: true, maxWorkers: 3, allowUnattributedCalls: false, recoverAgentTabs: true }
+  });
+});
+
+describe('GitHub approval IPC rejects unauthorised payloads before network access', () => {
+  // Exercise the handlers registered by registerIpc, not an in-test copy of the Zod schema.
+  // If any invalid request reaches the importer, even its first GitHub request is a failure.
+  const url = 'https://github.com/example/skills/tree/main/review';
+  const approval = {
+    url, commit: 'a'.repeat(40), revision: 'b'.repeat(64), skillSha256: 'c'.repeat(64),
+    license: 'MIT', licenseBlobSha: 'd'.repeat(40)
+  };
+  const without = (key: keyof typeof approval): Record<string, unknown> => {
+    const copy: Record<string, unknown> = { ...approval };
+    delete copy[key];
+    return copy;
+  };
+  const invalidApprovals: Array<[string, unknown]> = [
+    ['missing', undefined], ['null', null], ['string', 'approved'], ['array', []], ['empty', {}],
+    ['missing URL', without('url')], ['missing commit', without('commit')],
+    ['missing revision', without('revision')], ['missing SKILL.md checksum', without('skillSha256')],
+    ['missing license', without('license')], ['missing license checksum', without('licenseBlobSha')],
+    ['empty URL', { ...approval, url: '' }],
+    ['non-string URL', { ...approval, url: 123 }],
+    ['oversized URL', { ...approval, url: 'x'.repeat(2049) }],
+    ['short commit', { ...approval, commit: 'a'.repeat(39) }],
+    ['uppercase commit', { ...approval, commit: 'A'.repeat(40) }],
+    ['non-string commit', { ...approval, commit: 123 }],
+    ['short revision', { ...approval, revision: 'b'.repeat(63) }],
+    ['bad revision', { ...approval, revision: 'g'.repeat(64) }],
+    ['bad SKILL.md checksum', { ...approval, skillSha256: 'c'.repeat(63) }],
+    ['non-string license', { ...approval, license: true }],
+    ['license whitespace', { ...approval, license: 'MIT License' }],
+    ['empty license', { ...approval, license: '' }],
+    ['bad license checksum', { ...approval, licenseBlobSha: 'd'.repeat(39) }],
+    ['extra approval field', { ...approval, reviewed: true }]
+  ];
+  // Current Zod reports bounds as "Too small"/"Too big" and invalid shapes as
+  // "Invalid input", etc. These words identify schema refusal, not backend error.
+  const schemaRefusal = /Required|Expected|Invalid|Unrecognized|String must|Too small|Too big/;
+
+  it.each([
+    ['skills:githubImport', { url }],
+    ['skills:githubLink', { id: 'review', url }],
+    ['skills:githubUpdate', { id: 'review' }]
+  ] as const)('%s rejects missing, malformed, and extra approval fields', async (channel, base) => {
+    const originalFetch = globalThis.fetch;
+    const fetch = vi.fn(async () => { throw new Error('Invalid approval reached GitHub'); });
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const handler = handlers.get(channel);
+      expect(handler, `${channel} must be registered by real IPC`).toBeTypeOf('function');
+      const call = async (payload: unknown) => handler!(null, payload) as Promise<{ ok: boolean; error?: string }>;
+      for (const [caseName, invalid] of invalidApprovals) {
+        const result = await call({ ...base, approval: invalid });
+        expect(result.ok, `${channel}: ${caseName}: ${result.error ?? 'unexpected success'}`).toBe(false);
+        expect(result.error, `${channel}: ${caseName}`).toMatch(schemaRefusal);
+        expect(fetch, `${channel}: ${caseName} must reject before touching GitHub`).not.toHaveBeenCalled();
+      }
+      for (const [caseName, invalid] of [
+        ['null payload', null], ['array payload', []], ['string payload', 'approve'],
+        ['extra top-level field', { ...base, approval, extra: 'unreviewed' }],
+        ['unknown top-level approval', { ...base, approved: true }]
+      ] as const) {
+        const result = await call(invalid);
+        expect(result.ok, `${channel}: ${caseName}: ${result.error ?? 'unexpected success'}`).toBe(false);
+        expect(result.error, `${channel}: ${caseName}`).toMatch(schemaRefusal);
+        expect(fetch, `${channel}: ${caseName} must reject before touching GitHub`).not.toHaveBeenCalled();
+      }
+      if (channel !== 'skills:githubUpdate') {
+        for (const [caseName, invalid] of [
+          ['missing source URL', { ...base, url: undefined, approval }],
+          ['malformed source URL', { ...base, url: 42, approval }],
+          ['extra source field', { ...base, approval, other: url }]
+        ] as const) {
+          const result = await call(invalid);
+          expect(result.ok, `${channel}: ${caseName}: ${result.error ?? 'unexpected success'}`).toBe(false);
+          expect(result.error).toMatch(schemaRefusal);
+          expect(fetch, `${channel}: ${caseName} must reject before touching GitHub`).not.toHaveBeenCalled();
+        }
+      }
+      if (channel !== 'skills:githubImport') {
+        for (const [caseName, invalid] of [
+          ['missing ID', { ...base, id: undefined, approval }],
+          ['bad ID', { ...base, id: '../unreviewed', approval }]
+        ] as const) {
+          const result = await call(invalid);
+          expect(result.ok, `${channel}: ${caseName}: ${result.error ?? 'unexpected success'}`).toBe(false);
+          expect(result.error).toMatch(schemaRefusal);
+          expect(fetch, `${channel}: ${caseName} must reject before touching GitHub`).not.toHaveBeenCalled();
+        }
+      }
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+    }
   });
 });
 
@@ -3380,6 +3497,26 @@ describe('settings backup over IPC', () => {
     expect(getConfig()).toMatchObject({ readOnly: true, ui: { theme: 'dark' }, tunnel: { tunnelId: tunnelB }, connectorSuffix: 'PC', roots });
     // A token is used once.
     expect(await apply({ token: picked.data.token, includeKeys: false })).toEqual({ ok: false, error: 'Choose the backup file again.' });
+  });
+
+  it('round-trips ui.geminiCodeMode across settings:export and settings:importApply', async () => {
+    const original = getConfig();
+    try {
+      await saveConfig({ ...original, tunnel: { ...original.tunnel, tunnelId: tunnelA }, ui: { ...original.ui, geminiCodeMode: true } });
+      const file = path.join(dir, 'g3-backup.json');
+      expect(await exportTo(file, { includeKeys: false })).toEqual({ ok: true, data: { file: 'g3-backup.json', keyCount: 0 } });
+      expect(JSON.parse(await fs.readFile(file, 'utf8')).settings.ui.geminiCodeMode).toBe(true);
+      await saveConfig({ ...original, tunnel: { ...original.tunnel, tunnelId: tunnelB }, ui: { ...original.ui, geminiCodeMode: false } });
+      const picked = await pick(file);
+      expect(picked.ok).toBe(true);
+      expect(picked.data.changed).toContain('ui.geminiCodeMode');
+      expect(picked.data.wider).toEqual([]);
+      const applied = await apply({ token: picked.data.token, includeKeys: false });
+      expect(applied, JSON.stringify(applied)).toMatchObject({ ok: true });
+      expect(getConfig().ui.geminiCodeMode).toBe(true);
+    } finally {
+      await saveConfig(original);
+    }
   });
 
   it('carries saved keys only with the passphrase; a wrong one changes nothing', async () => {

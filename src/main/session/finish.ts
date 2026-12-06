@@ -256,9 +256,10 @@ export async function releaseSessionFinish(sessionId: string, expectedTurnId: st
   if (await finishReleased(sessionId, expectedTurnId, session.conversationId)) return;
   const latest = await getSession(sessionId);
   if (latest?.activeTurnId !== expectedTurnId || latest.conversationId !== session.conversationId) throw new Error('The active turn changed; refresh before ending it');
+  const providerName = latest.provider === 'gemini' ? 'Gemini' : 'ChatGPT';
   const message = reason === 'stop'
-    ? 'Stop requested. The finish hold was released; ChatGPT has not yet confirmed that generation stopped.'
-    : 'Finish hold released. ChatGPT may finish its answer; generation has not been stopped.';
+    ? `Stop requested. The finish hold was released; ${providerName} has not yet confirmed that generation stopped.`
+    : `Finish hold released. ${providerName} may finish its answer; generation has not been stopped.`;
   const receipt = await recordProgress(sessionId, `finish-release:${expectedTurnId}`, message,
     undefined, expectedTurnId, { state: 'released', conversationId: session.conversationId });
   if (!receipt) throw new Error('End turn could not be saved; this turn remains held');

@@ -607,6 +607,7 @@ export class PluginManager {
     row.status = !row.enabled ? 'disabled' : ['error', 'needs-auth'].includes(row.status) ? row.status : 'installed';
     // Revocation happens before process/transport retirement can yield.
     this.exposureCache = null;
+    this.revision++;
     await Promise.all([...retired, ...(live ? [live] : [])].map(connection => this.closeLive(connection)));
   }
   /** Explicit UI action, returning immediately; no other lifecycle path opens a browser. */
@@ -697,6 +698,9 @@ export class PluginManager {
     row.catalog = tools;
     row.status = 'ready';
     this.exposureCache = null;
+    // A newly published connection/catalog cannot inherit an old archive
+    // generation while the durable catalog write is still pending.
+    this.revision++;
   }
   private async closeLive(live: Live): Promise<void> {
     live.oauth?.dispose();
@@ -906,6 +910,7 @@ export class PluginManager {
         if (this.live.get(row.id) === live) {
           const wasActive = row.status === 'ready' || row.status === 'connecting';
           this.live.delete(row.id);
+          this.revision++;
           // Only remote clients use delayed retirement; leave stdio teardown unchanged.
           if (row.source.kind === 'remote') this.retireLive(row.id, live);
           else oauth?.dispose();
@@ -942,7 +947,10 @@ export class PluginManager {
       }
     } catch (e) {
       oauth?.dispose();
-      if (this.live.get(row.id)?.client === client) this.live.delete(row.id);
+      if (this.live.get(row.id)?.client === client) {
+        this.live.delete(row.id);
+        this.revision++;
+      }
       this.exposureCache = null;
       if (transport?.pid) await terminateProcessTree(transport.pid, true);
       await client.close().catch(() => undefined);
@@ -968,6 +976,24 @@ export class PluginManager {
     if (!reconnect || row.status !== 'error' || !this.reconnects.has(row.id)) this.changed();
   }
   tools(): Tool[] { return [...this.exposure().tools]; }
+  /** G2 archives must not re-disclose a result after its plugin authority is
+   * replaced or revoked. Reuse the manager's live exposure revision; do not
+   * reconnect, inspect credentials, or discover tools for this check. */
+  contextArchiveRevision(name?: string): number | null {
+    if (name === undefined) return this.revision;
+    if (this.closing) return null;
+    const owners = this.exposure().owners;
+    const current = (tool: string, id: string): boolean => {
+      const row = this.records.find(item => item.id === id);
+      const live = this.live.get(id);
+      return !!row?.enabled && row.status === 'ready' && !!live && live.tools.some(item => item.name === tool);
+    };
+    const owner = owners.get(name);
+    if (owner) return current(name, owner) ? this.revision : null;
+    // A compound plugin exec can touch every exposed declaration. Refuse a
+    // recovery grant if any of them belongs to a retiring/starting connection.
+    return name === 'exec' && owners.size > 0 && [...owners].every(([tool, id]) => current(tool, id)) ? this.revision : null;
+  }
   async call(name: string, args: Record<string, unknown> = {},
     onOutcome?: (outcome: 'tool_rejected' | 'tool_execution_error') => void): Promise<CallToolResult> {
     // The invocation owner knows whether a tool failed or was never admitted.

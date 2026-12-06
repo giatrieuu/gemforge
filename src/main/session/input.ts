@@ -5,7 +5,7 @@ import { GEMINI_CHAT_MODES, REASONING_EFFORTS, workSequence } from '../../shared
  */
 import { z } from 'zod';
 import { noteAutomaticReply } from './automatic-replies.js';
-import { authoredTextOf, browserInputModel, manualInput, queuedFollowup, MAX_INPUT_IMAGES, type InputImage } from '../../shared/input.js';
+import { authoredTextOf, browserInputModel, longTextInstruction, manualInput, queuedFollowup, MAX_INPUT_IMAGES, type InputImage } from '../../shared/input.js';
 import type { SessionSummary } from '../../shared/session.js';
 import { CHAT_PROVIDERS, normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
 import type { GeminiAccountTier } from '../../shared/gemini-account-routing.js';
@@ -34,7 +34,7 @@ import { automaticPauseRefusal, automaticSendRefusal } from '../chats-at-once.js
 import { automaticFinishEnabled, goalDrivingMode, consumeGoalReplyForInputNow } from '../goal.js';
 import { finishInstruction } from '../../shared/finish.js';
 import { CONVERSATION_DELETED } from '../../shared/chat-error.js';
-import { attachmentSchema, validateInputAttachments, normalizeInputAttachments } from './input-attachments.js';
+import { archiveLongText, attachmentSchema, readArchivedLongText, readStagedLongText, validateInputAttachments, normalizeInputAttachments } from './input-attachments.js';
 import { MAX_CHATGPT_MESSAGE_CHARS } from '../../shared/user-prompt.js';
 import type { PromptLimits } from './prompt.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_MAX_ATTEMPTS, recoveryMessage, recoveryBusyMs, rotationMessage } from '../../shared/recovery.js';
@@ -155,6 +155,9 @@ const entrySchema = inputArgs.extend({
   toolTurnId: z.string().min(1).max(256).optional(),
   sendAuthorizedAt: z.number().optional(),
   requiresAuthorization: z.boolean().optional(),
+  /** Trusted bridge provenance of an automatic long-text upload. */
+  geminiClaimDocument: z.object({ browserId: z.string().min(1).max(128), tab: z.number().int().nonnegative(),
+    documentId: z.string().min(1).max(64), navigationEpoch: z.number().int().nonnegative() }).strict().optional(),
   /** A browser pickup timeout is safely replayable only before Send authorization. */
   pickupFailedAt: z.number().optional(),
   /** One automatic retry is permitted for an exact, never-authorized browser pickup. */
@@ -489,6 +492,10 @@ function hasPendingUserInput(rows: InputEntry[], sessionId: string, now = Date.n
 }
 const needsHistory = (row: InputEntry): boolean => row.purpose !== 'decision' && !row.historyRecorded &&
   ((row.state === 'tool' && Number.isFinite(row.offeredAt)) || ((row.state === 'sent' || row.state === 'cancelled') && !!row.messageId));
+/** Failed or ambiguous automatic documents still need a recoverable original.
+ * They are not evicted by the ordinary 50-row delivery notice tail. */
+const retainsLongText = (row: InputEntry): boolean => !row.historyRecorded && !!row.attachments?.some(file => file.longText) &&
+  (!row.cancelledByUser || needsHistory(row));
 const pendingStages = (row: InputEntry): boolean => row.state === 'sent' && !!row.stages?.length && !row.stagesApplied;
 const ordered = (rows: InputEntry[]): InputEntry[] => [...rows].sort((a, b) =>
   (a.queueOrder ?? a.dueAt) - (b.queueOrder ?? b.dueAt) || a.createdAt - b.createdAt);
@@ -983,7 +990,8 @@ async function prepare(entry: InputEntry, suffix = ''): Promise<InputEntry> {
   const mandatoryOverhead = `${TOOL_INPUT_HEADER}\n\n${finishInstruction(getConfig().ui.finishLeadMinutes)}`;
   const deliveryText = entry.deliveryText ?? await deliveryHooks?.prepareText?.({ ...entry, text: text + suffix }, {
     maxChars: MAX_CHATGPT_MESSAGE_CHARS, maxBytes: TOOL_INPUT_TEXT_BYTES - Buffer.byteLength(mandatoryOverhead)
-  }, entry.authoredSource === 'none' ? '' : entry.authoredSource === 'objective' ? entry.objective ?? '' : entry.text) ?? text + suffix;
+  }, entry.authoredSource === 'none' ? '' : entry.attachments?.some(file => file.longText) ? entry.text :
+    entry.authoredSource === 'objective' ? entry.objective ?? '' : entry.text) ?? text + suffix;
   // A single input must fit the tool envelope by itself. Aggregate batching below
   // may defer a second input, but cannot silently defer an individually impossible one.
   const envelope = `${TOOL_INPUT_HEADER}${deliveryText}\n\n${finishInstruction(getConfig().ui.finishLeadMinutes)}`;
@@ -1003,7 +1011,7 @@ function append(current: InputEntry[], entry: InputEntry, stackDirect = false): 
       (!queuedFollowup(row) || row.state === 'browser') && ['queued', 'browser', 'tool'].includes(row.state))) {
     throw new Error('One message is already awaiting delivery. Cancel it before sending another.');
   }
-  const active = current.filter((row) => !terminal(row) || needsHistory(row) || pendingStages(row));
+  const active = current.filter((row) => !terminal(row) || needsHistory(row) || pendingStages(row) || retainsLongText(row));
   const reserved = (row: InputEntry) => row.stagesApplied ? [] : row.stages ?? [];
   if ([...active, entry].reduce((sum, row) => sum + Buffer.byteLength(JSON.stringify({ ...row, images: undefined, toolImages: undefined, stages: reserved(row) })), 0) > 1024000) {
     throw new Error('The message queue is full');
@@ -1011,7 +1019,7 @@ function append(current: InputEntry[], entry: InputEntry, stackDirect = false): 
   const imageBytes = (row: InputEntry): number => [...row.images ?? [], ...row.toolImages ?? []].reduce((sum, image) => sum + image.dataUrl.length, 0) +
     (row.attachments ?? []).reduce((sum, file) => sum + (file.preview?.length ?? 0), 0);
   if ([...active, entry].reduce((sum, row) => sum + imageBytes(row), 0) > 4 * 1024 * 1024) throw new Error('The image queue is full');
-  const history = current.filter((row) => terminal(row) && !needsHistory(row) && !pendingStages(row)).slice(-50);
+  const history = current.filter((row) => terminal(row) && !needsHistory(row) && !pendingStages(row) && !retainsLongText(row)).slice(-50);
   const bytes = (row: InputEntry): number => Buffer.byteLength(row.text) + Buffer.byteLength(row.deliveryText ?? '') + Buffer.byteLength(row.response ?? '') + Buffer.byteLength(JSON.stringify(row.stages ?? [])) + imageBytes(row);
   let retainedBytes = [...history, ...active, entry].reduce((sum, row) => sum + bytes(row), 0);
   while (history.length && retainedBytes > 2048000) retainedBytes -= bytes(history.shift()!);
@@ -1261,6 +1269,12 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     // the person addresses may ask for one. Everything else is an ordinary chat turn.
     if (input.geminiChatMode !== 'task' || input.provider !== 'gemini' || input.decisionSourceSessionId ||
         requestedSession?.origin?.kind === 'worker' || requestedSession?.origin?.kind === 'helper') delete input.geminiChatMode;
+    const longDocument = input.attachments?.find(file => file.longText);
+    if (longDocument && (input.provider !== 'gemini' || input.geminiChatMode === 'task' || !getConfig().sessions.record ||
+        input.attachments?.length !== 1 || input.images?.length || input.delivery || input.attachmentDelivery ||
+        input.edit || input.stages || finishOwner || scheduled || input.text !== longTextInstruction(longDocument))) {
+      throw new Error('Automatic long text requires one recorded Gemini Chat message and its exact document');
+    }
     // Explicit injection has its own recipient and can never spend a browser completion.
     const activity = requestedSession && input.delivery !== 'tool' && input.attachmentDelivery !== 'tool'
       ? deliveryHooks?.activity?.(requestedSession) : null;
@@ -1328,7 +1342,9 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     }
     const authoredOrdinary = (input.authoredSource ?? 'text') === 'text' && input.mode !== 'finish' &&
       !finishOwner && !input.stages?.length;
-    if (getConfig().ui.autoSelectSkills === true && authoredOrdinary && invokedSkills(input.text).length === 0) {
+    // The document may be megabytes; do not feed a short excerpt to a skill
+    // router as if it were the complete user request.
+    if (getConfig().ui.autoSelectSkills === true && authoredOrdinary && !longDocument && invokedSkills(input.text).length === 0) {
       const folder = input.sessionId ? await getSessionProject(input.sessionId)
         : input.projectId ? await projectWorkspace(input.projectId) : null;
       entry.autoSkills = await autoSelectManagedSkills(input.text, { projectPath: localProjectPath(folder) });
@@ -1413,7 +1429,8 @@ export function outboxRetainsAttachment(id: string): boolean {
   if (!current) return true; // An unloaded queue cannot establish that a file is unreferenced.
   let ids = attachmentIdsByOutbox.get(current);
   if (!ids) {
-    ids = new Set(current.filter(row => !terminal(row)).flatMap(row => row.attachments?.map(file => file.id) ?? []));
+    ids = new Set(current.flatMap(row => (row.attachments ?? []).filter(file => !terminal(row) ||
+      (file.longText && retainsLongText(row))).map(file => file.id)));
     attachmentIdsByOutbox.set(current, ids);
   }
   return ids.has(id);
@@ -1644,7 +1661,7 @@ export function editQueuedInput(id: string, text: string, afterTurn?: boolean): 
     const value = inputArgs.shape.text.parse(text);
     const current = await load();
     const row = current.find(entry => entry.id === id && entry.state === 'queued' && queuedFollowup(entry) && !entry.recovery);
-    if (!row) return false;
+    if (!row || row.attachments?.some(file => file.longText)) return false;
     if (current.filter(entry => !terminal(entry)).reduce((sum, entry) => sum + Buffer.byteLength(entry === row ? value : entry.text), 0) > 1024000) throw new Error('Queued messages exceed the text limit');
     await commit(current.map(entry => entry === row ? { ...row, text: value, authoredSource: 'text',
       ...(afterTurn === undefined ? {} : { afterTurn }), deliveryText: undefined, autoSkills: undefined } : entry));
@@ -1670,6 +1687,19 @@ export function sendQueuedInputNow(id: string): Promise<boolean> {
     await commit(current.map(entry => entry === row ? { ...rest, mode: 'auto' as const, directTurn: policy.directTurn!, transportIntent: 'browser' as const,
       dueAt: Math.min(row.dueAt, Date.now()) } : entry));
     return true;
+  });
+}
+
+/** Recovery only restores a proved-unsent original for human review. It does not
+ * change queue state, authorize a Send, or create another attachment. */
+export function recoverUnsentLongText(id: string): Promise<string | null> {
+  return serial(async () => {
+    const row = (await load()).find(entry => entry.id === id);
+    const file = row?.attachments?.find(item => item.longText);
+    if (!row || !file || deliveryProof(row) !== 'not_sent' || row.companionInputId) return null;
+    const staged = await readStagedLongText(file).catch(() => null);
+    const original = staged ?? (row.sessionId ? await readArchivedLongText(row.sessionId, file) : null);
+    return original?.toString('utf8') ?? null;
   });
 }
 
@@ -1706,6 +1736,15 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
       return false;
     }
     if (await continuedInvalidReason(row)) return false;
+    if (row.attachments?.some(file => file.longText)) {
+      if (!getConfig().sessions.record || !row.sessionId || !row.requiresAuthorization) return false;
+      try {
+        for (const file of row.attachments.filter(file => file.longText)) await archiveLongText(row.sessionId, file);
+      } catch {
+        logWarn(`input ${row.id}: long text archive could not be verified; Send refused`);
+        return false;
+      }
+    }
     // Its slot was admitted at the offer; ChatGPT's pause may have started since (CodeRabbit on #2051).
     // Refused like any other last-moment veto: nothing is sent and the claim's own retry rules apply.
     if (slotGated(row)) {
@@ -2650,7 +2689,7 @@ export function claimBrowserInput(
   owner: string,
   conversationId: string | null,
   requiresAuthorization = false,
-  geminiContext?: { activeTier?: GeminiAccountTier | null; slotId?: string | null }
+  geminiContext?: { activeTier?: GeminiAccountTier | null; slotId?: string | null; document?: InputEntry['geminiClaimDocument'] }
 ): Promise<(InputEntry & { targetModeId?: string }) | null> {
   return serial(async () => {
     const current = await load();
@@ -2664,6 +2703,15 @@ export function claimBrowserInput(
     // Gemini's fail-closed no-replay boundary.
     if (normalizeChatProvider(entry.provider) === 'gemini' && entry.state === 'browser' &&
         (entry.owner !== owner || entry.conversationId !== conversationId)) return null;
+    const longDocument = entry.attachments?.find(file => file.longText);
+    const claimedDocument = entry.geminiClaimDocument;
+    if (longDocument && (!requiresAuthorization || !geminiContext?.document ||
+        owner !== `${geminiContext.document.tab}:${geminiContext.document.documentId}:${geminiContext.document.navigationEpoch}` ||
+        (entry.state === 'browser' && (!claimedDocument ||
+          claimedDocument.browserId !== geminiContext.document.browserId ||
+          claimedDocument.tab !== geminiContext.document.tab ||
+          claimedDocument.documentId !== geminiContext.document.documentId ||
+          claimedDocument.navigationEpoch !== geminiContext.document.navigationEpoch)))) return null;
     if (entry.recovery && entry.state === 'browser' && entry.owner !== owner) return null;
     if (entry.recovery?.reloadOwner === owner) return null;
     if (companionOf(current, entry)) return null;
@@ -2707,7 +2755,8 @@ export function claimBrowserInput(
     // An optional checkpoint cannot make an otherwise deliverable correction too
     // large. Leave that exact head queued; never skip it to collect a later one.
     if (companion && !entry.companionInputId &&
-        (!inputArgs.shape.images.safeParse([...entry.images ?? [], ...companion.images ?? []]).success ||
+        ((normalizeChatProvider(entry.provider) === 'gemini' && (entry.attachments?.length || companion.attachments?.length || entry.images?.length || companion.images?.length)) ||
+         !inputArgs.shape.images.safeParse([...entry.images ?? [], ...companion.images ?? []]).success ||
          !inputArgs.shape.attachments.safeParse([...entry.attachments ?? [], ...companion.attachments ?? []]).success)) companion = undefined;
     const observed = session?.selectedModel?.conversationId === conversationId ? session?.selectedModel : null;
     const rawSelection = browserInputModel(entry);
@@ -2717,12 +2766,24 @@ export function claimBrowserInput(
           const fallbackSlot = mainGeminiBrowserOwner.selectedSlot();
           const slotId = geminiContext?.slotId ?? fallbackSlot ?? null;
           const activeTier = geminiContext?.activeTier ?? (slotId ? mainGeminiBrowserOwner.slotTier(slotId) : null);
-          const resolved = resolveGeminiModel(rawSelection.model, getGeminiModels(), {
+          const catalog = getGeminiModels();
+          const resolved = resolveGeminiModel(rawSelection.model, catalog, {
             activeTier,
             slotId,
             successorMap: normalizeGeminiSuccessorMap(getConfig().ui.geminiSuccessorMap)
           });
-          if (!resolved) return rawSelection;
+          // Do not dispatch an assumed Pro/Ultra model (or another student's
+          // model) to Education. Only an exact slot observation can authorize it.
+          if ((activeTier === 'education' || rawSelection.model.startsWith('education-')) &&
+              (!slotId || activeTier !== 'education' || !resolved || !rawSelection.reasoningEffort ||
+                !resolved.efforts.includes(rawSelection.reasoningEffort))) return null;
+          if (!resolved) {
+            const observedModel = catalog.models.find(item => item.id === rawSelection.model);
+            if (slotId && observedModel && (observedModel.slots?.[slotId] || (!observedModel.seeded &&
+                Object.keys(observedModel.slots ?? {}).length && !['neon', 'hydrogen', 'argon', 'carbon'].includes(rawSelection.model!)))) return null;
+            return rawSelection;
+          }
+          if (rawSelection.reasoningEffort && !resolved.efforts.includes(rawSelection.reasoningEffort)) return null;
           if (resolved.modeId) targetModeId = resolved.modeId;
           return {
             model: resolved.id,
@@ -2732,6 +2793,7 @@ export function claimBrowserInput(
           };
         })()
       : rawSelection;
+    if (!selection) return null;
     const settings = getConfig().ui;
     const instruction = settings.finishTool && entry.purpose !== 'decision' && session?.origin?.kind !== 'worker' && session?.origin?.kind !== 'helper' &&
       isAstraModel(selection.model ?? observed?.model, selection.model ? selection.reasoningEffort ?? undefined : observed?.reasoningEffort)
@@ -2740,8 +2802,14 @@ export function claimBrowserInput(
     let claimed: InputEntry;
     const prepareClaim = (checkpoint?: InputEntry) => prepare({ ...combinedInput(entry, checkpoint), ...(checkpoint ? { companionInputId: checkpoint.id } : {}), ...(completedTurnId ? { completedTurnId } : {}),
       ...(entry.transportIntent === 'tool' ? { transportIntent: 'browser' } : {}),
-      state: 'browser', owner, conversationId, offeredAt: entry.offeredAt ?? Date.now(), requiresAuthorization }, suffix);
+      state: 'browser', owner, conversationId, offeredAt: entry.offeredAt ?? Date.now(), requiresAuthorization,
+      ...(longDocument ? { geminiClaimDocument: geminiContext!.document } : {}) }, suffix);
     try {
+      const document = entry.attachments?.find(file => file.longText);
+      if (document) {
+        if (!requiresAuthorization || !session || !getConfig().sessions.record) throw new Error('Long text requires an authorized, recorded Gemini chat');
+        await archiveLongText(session.id, document);
+      }
       try { claimed = await prepareClaim(companion); }
       catch (error) {
         if (!companion || entry.companionInputId || !(error instanceof Error) || !error.message.includes('Prepared message exceeds the delivery limit')) throw error;
@@ -2861,6 +2929,9 @@ export function acknowledgeBrowserInput(id: string, owner: string, conversationI
     // Keep the authored sessionId unchanged so retrying the original enqueue is idempotent.
     if ((entry.opening || !entry.sessionId) && entry.purpose !== 'decision' && !conversationId && !entry.conversationId) return false;
     if (messageId !== undefined && (!messageId || messageId.length > 256)) return false;
+    if (entry.attachments?.some(file => file.longText) &&
+        (!entry.requiresAuthorization || entry.sendAuthorizedAt === undefined || !messageId ||
+         (entry.messageId !== undefined && entry.messageId !== messageId))) return false;
     if ((entry.state !== 'browser' && entry.state !== 'cancelled') || (entry.state === 'cancelled' && entry.deliveredAt !== undefined)) { await publishHistory(); return true; }
     const deliveredConversation = conversationId ?? entry.conversationId;
     if (entry.opening && deliveredConversation) {
@@ -3137,6 +3208,7 @@ export function failBrowserInput(id: string, owner: string, error: string, detai
       // model turn begins after our authorization. This is positive no-send
       // evidence, so it may safely retry the same durable id once after idle.
       const retry = (entry.notTakenRetries ?? 0) === 0 && (manualInput(entry) || !!entry.scheduled) && !entry.recovery && !entry.opening &&
+        (!entry.attachments?.some(file => file.longText) || error === SEND_WITHDRAWN) &&
         entry.purpose !== 'decision' && !entry.lifetime;
       logWarn(`input ${entry.id}: ${error === SEND_WITHDRAWN ? 'the page withdrew the authorized Send before clicking it'
         : 'ChatGPT did not take the clicked Send'}; ${retry ? 'queued once more' : 'reported as not sent'}`);

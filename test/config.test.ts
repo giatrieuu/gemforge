@@ -57,6 +57,33 @@ describe('new chat provider preference', () => {
 });
 
 describe('settings migration', () => {
+  it('keeps Gemini Worker-first off for fresh, legacy and malformed settings and preserves opt-in', async () => {
+    const fresh = defaultConfig();
+    expect(fresh.ui.geminiWorkerFirst).toBe(false);
+    const { geminiWorkerFirst: _, ...legacyUi } = fresh.ui;
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...fresh, ui: legacyUi }), 'utf8');
+    expect((await loadConfig()).ui.geminiWorkerFirst).toBe(false);
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...fresh, ui: { ...fresh.ui, geminiWorkerFirst: 'true' } }), 'utf8');
+    expect((await loadConfig()).ui.geminiWorkerFirst).toBe(false);
+    await saveConfig({ ...fresh, ui: { ...fresh.ui, geminiWorkerFirst: true } });
+    expect((await loadConfig()).ui.geminiWorkerFirst).toBe(true);
+  });
+  it('keeps Context Mode opt-in independent of Worker-first and preserves model and permission settings', async () => {
+    const fresh = defaultConfig();
+    expect(fresh.ui.geminiContextMode).toBe(false);
+    const { geminiContextMode: _, ...legacyUi } = fresh.ui;
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...fresh, ui: legacyUi }), 'utf8');
+    expect((await loadConfig()).ui.geminiContextMode).toBe(false);
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...fresh, ui: { ...fresh.ui, geminiContextMode: 'true' } }), 'utf8');
+    expect((await loadConfig()).ui.geminiContextMode).toBe(false);
+    await saveConfig({ ...fresh, ui: { ...fresh.ui, geminiContextMode: true, geminiWorkerFirst: false } });
+    const enabled = await loadConfig();
+    expect(enabled.ui).toMatchObject({ geminiContextMode: true, geminiWorkerFirst: false });
+    expect(enabled.multiAgent).toEqual(fresh.multiAgent);
+    expect(enabled.capabilities).toEqual(fresh.capabilities);
+    await saveConfig({ ...enabled, ui: { ...enabled.ui, geminiContextMode: false, geminiWorkerFirst: true } });
+    expect((await loadConfig()).ui).toMatchObject({ geminiContextMode: false, geminiWorkerFirst: true });
+  });
   it('defaults missing or damaged Linux Desktop opt-in to off, but retains an explicit true across reload', async () => {
     const fresh = defaultConfig();
     expect(fresh.ui.linuxDesktopEnabled).toBe(false);

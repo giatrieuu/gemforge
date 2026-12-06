@@ -32,6 +32,9 @@ export interface GeminiSlotModelObservation {
   status: GeminiCatalogModelStatus;
   modeId: string | null;
   observedAt: number;
+  /** Account-specific picker metadata; old snapshots remain readable. */
+  supportsThinking?: boolean;
+  efforts?: ReasoningEffort[];
 }
 
 export interface GeminiCatalogModelOption {
@@ -72,6 +75,23 @@ export interface GeminiModelCatalog {
   /** Discovery progress hint; never authorizes Send or model substitution. */
   waiting?: string;
   error?: string;
+}
+
+/** Picker evidence belongs to one slot. It is not evidence of provider capacity.
+ * Until measured or explicitly documented for this account, provider limits stay null. */
+export function geminiSlotCapabilities(catalog: GeminiModelCatalog, slotId: string | null, tier: GeminiAccountTier | null) {
+  const models = slotId && tier ? catalog.models.flatMap(model => {
+    const observation = model.accountTier === tier ? model.slots?.[slotId] : undefined;
+    return observation ? [{
+      id: model.id, status: observation.status, modeId: observation.modeId,
+      observedAt: observation.observedAt, supportsThinking: observation.supportsThinking ?? null,
+      efforts: observation.efforts ? [...observation.efforts] : null
+    }] : [];
+  }) : [];
+  return {
+    slotId, tier, models, observedAt: models.length ? Math.max(...models.map(model => model.observedAt)) : null,
+    contextWindowTokens: null, maxOutputTokens: null, composerLimitChars: null, uploadLimitBytes: null, quota: null
+  };
 }
 
 export type GeminiSuccessorMap = Record<string, string>;
@@ -221,17 +241,20 @@ function extractModels(
     : defaultGeminiCatalogModels();
 }
 
-function isAvailableForSlot(model: GeminiCatalogModelOption, slotId?: string | null): boolean {
+export function isAvailableForSlot(model: GeminiCatalogModelOption, slotId?: string | null): boolean {
   if (slotId && model.slots && Object.prototype.hasOwnProperty.call(model.slots, slotId)) {
     return model.slots[slotId]?.status === 'available';
   }
+  // Education plans vary by institution. Never borrow another student's discovery.
+  if (model.accountTier === 'education') return !slotId && model.status === 'available' && !model.seeded;
+  // A discovery belonging to another named account is not availability here.
+  // Unscoped legacy/seed entries remain suggestions pending native verification.
+  if (slotId && model.slots && Object.keys(model.slots).length) return false;
   return model.status === 'available';
 }
 
 function effectiveModeId(model: GeminiCatalogModelOption, slotId?: string | null): string | null {
-  if (slotId && model.slots && Object.prototype.hasOwnProperty.call(model.slots, slotId)) {
-    return model.slots[slotId]?.modeId ?? model.modeId;
-  }
+  if (slotId) return model.slots?.[slotId]?.modeId ?? null;
   return model.modeId;
 }
 
@@ -241,17 +264,27 @@ function toResolved(
   via: ResolvedGeminiModel['via'],
   slotId?: string | null
 ): ResolvedGeminiModel {
+  const slot = slotId ? model.slots?.[slotId] : undefined;
+  const modeId = effectiveModeId(model, slotId);
+  const supportsThinking = slotId ? (slot?.supportsThinking ?? model.supportsThinking ?? true) : model.supportsThinking;
+  const unverifiedTask = modeId === 'task' && !slot?.efforts;
+  const fallbackEfforts =
+    !supportsThinking || unverifiedTask || model.accountTier === 'education'
+      ? []
+      : GEMINI_REASONING_EFFORTS;
   return {
     id: model.id,
     requested,
     candidateId: model.candidateId,
-    modeId: effectiveModeId(model, slotId),
+    modeId,
     label: model.label,
     generation: model.generation,
     nativeName: model.nativeName,
     accountTier: model.accountTier,
-    supportsThinking: model.supportsThinking,
-    efforts: [...model.efforts],
+    // Unknown picker metadata never inherits a different account's observation.
+    // Non-thinking modes, unverified `task` modes, and Education accounts never claim verified efforts.
+    supportsThinking,
+    efforts: [...(slotId ? (slot?.efforts ?? fallbackEfforts) : (supportsThinking && modeId !== 'task' ? model.efforts : []))],
     via
   };
 }
@@ -306,6 +339,7 @@ function inferredTierFromModelId(id: string): GeminiAccountTier | null {
   if (isGeminiLegacyModelId(id)) return GEMINI_APPROVED_MODELS[id].account;
   if (id.startsWith('pro-') || id.startsWith('pro:')) return 'pro';
   if (id.startsWith('ultra-') || id.startsWith('ultra:')) return 'ultra';
+  if (id.startsWith('education-') || id.startsWith('education:')) return 'education';
   return null;
 }
 
@@ -454,8 +488,8 @@ export function geminiModelDisplayLabel(
   const normalizedMap = normalizeGeminiSuccessorMap(successorMap);
   const found = models.find(item => item.id === trimmed);
   if (found) {
-    if (found.status !== 'available') {
-      const replacement = followSuccessor(found.id, found.accountTier, models, normalizedMap);
+    if (!isAvailableForSlot(found, options?.slotId)) {
+      const replacement = followSuccessor(found.id, found.accountTier, models, normalizedMap, options?.slotId);
       if (replacement) return `${found.label} → ${replacement.label}`;
     }
     return found.label;
@@ -466,11 +500,11 @@ export function geminiModelDisplayLabel(
     return `${legacy.generation} ${legacy.nativeName}`;
   }
 
-  const numbered = /^(?:pro|ultra)-g([1-9][0-9]?)-([a-z0-9-]+)$/.exec(trimmed);
+  const numbered = /^(?:pro|ultra|education)-g([1-9][0-9]?)-([a-z0-9-]+)$/.exec(trimmed);
   if (numbered && numbered[1] && numbered[2]) {
     return `${numbered[1]} ${titleCaseSlug(numbered[2])}`;
   }
-  const unnumbered = /^(?:pro|ultra)-(?:ng-)?([a-z0-9-]+)$/.exec(trimmed);
+  const unnumbered = /^(?:pro|ultra|education)-(?:ng-)?([a-z0-9-]+)$/.exec(trimmed);
   if (unnumbered && unnumbered[1]) {
     return titleCaseSlug(unnumbered[1]);
   }

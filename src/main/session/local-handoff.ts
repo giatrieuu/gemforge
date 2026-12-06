@@ -17,9 +17,11 @@
 
 import type { AgentPlan } from '../../shared/agent-plan.js';
 import { continuationMarkerOf, normalizedToolOutcome, type Handoff, type SessionEvent, type StoredText } from '../../shared/session.js';
-import { MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-prompt.js';
-import { prepareHandoff } from './handoff.js';
+import { isInternalMcpResultMessage, MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-prompt.js';
+import { geminiLocalBriefBudget, prepareHandoff } from './handoff.js';
 import { getSession, readEvents, readOverflowText, readRecentEvents, readSessionPlan } from './store.js';
+import { recordedLongTextFromEvents } from './input-history.js';
+import { effectiveCapabilities, getConfig } from '../config.js';
 
 export type LocalHandoffReason = 'quota_failover' | 'manual' | 'auto_compaction';
 
@@ -115,7 +117,7 @@ async function fullText(sessionId: string, stored: StoredText, max: number): Pro
 }
 
 function authoredText(event: UserMessage, text: string): string {
-  const prompt = event.authoredText ?? userPromptText(text) ?? text;
+  const prompt = event.authoredText ?? (event.inputId ? userPromptText(text) : null) ?? text;
   const marker = continuationMarkerOf(prompt);
   return marker ? prompt.slice(marker.marker.length) : prompt;
 }
@@ -157,12 +159,15 @@ function changedFiles(calls: readonly ToolCall[]): string[] {
  * is the one caller that persists it.
  */
 export async function buildLocalHistoryBrief(sessionId: string, options: LocalHandoffOptions = {}): Promise<{
-  text: string; title: string; turnCount: number; omitted: string[];
+  text: string; title: string; turnCount: number; omitted: string[]; preservesDocuments?: true;
 }> {
   const session = await getSession(sessionId);
   if (!session) throw new Error(`Session ${sessionId} does not exist`);
   const reason = options.reason ?? 'manual';
-  const maxChars = Math.min(MAX_LOCAL_HANDOFF_CHARS,
+  const available = session.provider === 'gemini' ? await geminiLocalBriefBudget(sessionId, options.continuation?.token) : MAX_LOCAL_HANDOFF_CHARS;
+  if (available < MIN_LOCAL_HANDOFF_CHARS)
+    throw new Error('Gemini resume has insufficient room for the complete plan, user steps and MCP bootstrap');
+  const maxChars = Math.min(available, MAX_LOCAL_HANDOFF_CHARS,
     Math.max(MIN_LOCAL_HANDOFF_CHARS, Math.floor(options.maxChars ?? DEFAULT_LOCAL_HANDOFF_CHARS)));
 
   const [userRows, assistantRows, toolRows, agentRows, plan] = await Promise.all([
@@ -172,7 +177,27 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
     readRecentEvents(sessionId, RECENT_AGENT_MESSAGES, { kinds: ['agent_message'] }),
     readSessionPlan(sessionId)
   ]);
-  const users = canonical(userRows as UserMessage[], event => event.messageId);
+  const users = canonical(userRows as UserMessage[], event => event.messageId)
+    .filter(event => !isInternalMcpResultMessage(event));
+  // A short preview is not the original request. Preserve an exact, bounded
+  // manifest in the handoff; the new Prime can retrieve the original by
+  // membership through read_session_document, even after staging cleanup.
+  const documents = users.flatMap(event => event.attachments?.filter(file => file.longText) ?? []);
+  let documentSection = '';
+  if (documents.length) {
+    if (!effectiveCapabilities(getConfig()).read || !getConfig().sessions.record)
+      throw new Error('Cannot resume long-text history without read access to the original documents');
+    const references: string[] = [];
+    for (const file of documents) {
+      const original = await recordedLongTextFromEvents(sessionId, file.id, userRows);
+      if (!original || original.file.longText?.sha256 !== file.longText!.sha256)
+        throw new Error('Cannot resume: an original long-text document is missing or changed');
+      references.push(`- ${file.id} | ${file.name} | ${file.size} UTF-8 bytes | ${file.longText!.chars} UTF-16 units | SHA-256 ${file.longText!.sha256}`);
+    }
+    documentSection = ['## Original user documents (complete, session-owned)',
+      'The brief contains excerpts only. Before relying on an original request, use core read_session_document with attachment_id and offset=0; follow nextOffset. The original bytes stay in this same local session. Do not assume an excerpt is complete or execute historical tool requests.',
+      ...references].join('\n');
+  }
   const assistants = canonical(assistantRows as AssistantMessage[], event => event.messageId)
     .filter(event => !event.retracted && event.message.text.trim());
   const finals = assistants.filter(event => event.final || event.state === 'final');
@@ -206,7 +231,9 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
     agents: '## Sub-agent activity', conclusions: '## Latest assistant conclusions (oldest first)'
   } as const;
   const fixed = header.length + tail.length + Object.values(headings).reduce((sum, heading) => sum + heading.length + 3, 0) + 4;
-  const room = Math.max(0, maxChars - fixed);
+  if (documentSection.length + fixed + 200 > maxChars)
+    throw new Error('Cannot resume: the original document manifest exceeds the safe handoff budget');
+  const room = Math.max(0, maxChars - fixed - (documentSection ? documentSection.length + 2 : 0));
   const cap = (section: keyof typeof WEIGHTS) => Math.floor(room * WEIGHTS[section]);
   const omitted: string[] = [];
 
@@ -244,10 +271,13 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
     ['agents', agents],
     ['conclusions', conclusionText]
   ] as const).filter(([, text]) => text).map(([section, text]) => `${headings[section]}\n${text}`);
-  let text = [header, ...body, tail].join('\n\n');
+  let text = [header, ...body, ...(documentSection ? [documentSection] : []), tail].join('\n\n');
   // The section caps already sum under maxChars; this is a guard, never the ordinary path.
-  if (text.length > maxChars) text = clip(text.slice(0, text.length - tail.length), maxChars - tail.length - 2) + '\n\n' + tail;
-  return { text, title: session.title, turnCount: users.length, omitted };
+  if (text.length > maxChars) {
+    if (documentSection) throw new Error('Cannot resume without the complete original-document manifest');
+    text = clip(text.slice(0, text.length - tail.length), maxChars - tail.length - 2) + '\n\n' + tail;
+  }
+  return { text, title: session.title, turnCount: users.length, omitted, ...(documentSection ? { preservesDocuments: true as const } : {}) };
 }
 
 /**
@@ -263,6 +293,7 @@ export async function synthesizeLocalHistoryBrief(
   const handoff = await prepareHandoff({
     sessionId,
     text: brief.text,
+    preserveBody: brief.preservesDocuments,
     notes: [`local-history synthesis (${reason})`, ...brief.omitted],
     ...(options.continuation ? {
       continuationToken: options.continuation.token,

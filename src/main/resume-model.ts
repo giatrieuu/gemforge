@@ -52,12 +52,14 @@ function geminiOfferedSelection(
         ? { model: resolved.id, reasoningEffort: requested.reasoningEffort }
         : { model: null, reasoningEffort: null };
     }
-    const effort = requested.reasoningEffort && resolved.efforts.includes(requested.reasoningEffort)
-      ? requested.reasoningEffort
-      : resolved.efforts.includes('high')
-        ? 'high'
-        : (resolved.efforts[0] ?? null);
-    return { model: resolved.id, reasoningEffort: effort };
+    if (requested.reasoningEffort) {
+      return resolved.efforts.includes(requested.reasoningEffort)
+        ? { model: resolved.id, reasoningEffort: requested.reasoningEffort }
+        : { model: null, reasoningEffort: null };
+    }
+    return resolved.efforts.includes('high')
+      ? { model: resolved.id, reasoningEffort: 'high' }
+      : { model: null, reasoningEffort: null };
   }
   if (
     allowLegacyHistoricalWake &&

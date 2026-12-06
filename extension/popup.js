@@ -647,7 +647,7 @@ $('geminiEnrollmentForm').addEventListener('submit', async event => {
   try {
     const result = await chrome.runtime.sendMessage({ type: 'gemini_enroll_claim', code });
     output.textContent = result?.ok
-      ? `Paired ${result.tier === 'ultra' ? 'Ultra (Carbon)' : 'Pro (Neon/Hydrogen)'} permanently (auto-renews across restarts).`
+      ? `Paired ${result.tier === 'education' ? 'Education / Student (discover available models)' : result.tier === 'ultra' ? 'Ultra (Carbon)' : 'Pro (Neon/Hydrogen)'} permanently (auto-renews across restarts).`
       : result?.error === 'gemini_profile_challenge_unverified'
         ? 'GemForge could not verify this Chrome profile. Use the extension popup in the exact Chrome profile approved in GemForge.'
         : 'Pairing was refused or expired. Start again in the GemForge desktop app.';

@@ -18,7 +18,7 @@ import { currentLanguage, ui, t, tn } from './i18n.js';
 import { APP_COMMANDS, initSkills } from './skills.js';
 import { imageStorageButton } from './image-storage.js';
 import { applyChatModels, applyComposerSessionModel, initChatModels, confirmedComposerModel, composerSendModel, ensureComposerModel, chatModelName } from './chat-models.js';
-import { applyGeminiModels, applyGeminiComposerSessionModel, initGeminiModels, geminiComposerSendModel } from './gemini-models.js';
+import { applyGeminiModels, applyGeminiComposerSessionModel, initGeminiModels, geminiComposerSendModel, geminiComposerConfirmedModel } from './gemini-models.js';
 import { normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
 import { marked, Marked, type TokenizerAndRendererExtension } from 'marked';
 import { safeExternalLink } from '../shared/external-link.js';
@@ -32,7 +32,7 @@ import { initCommitDialog } from './commit-dialog.js';
 import { renderAgentPlan } from './agent-plan.js';
 import { keepStepFocus, renderUserRequestsDock, userRequestCard, type UserRequestActions } from './user-requests.js';
 import { USER_REQUEST_ID, type UserRequestView } from '../shared/user-requests.js';
-import { isInternalMcpResultPrompt, stripDisplayedMcpToolBlocks, userPromptText } from '../shared/user-prompt.js';
+import { authoredUserMessageText, isInternalMcpResultMessage, stripDisplayedMcpToolBlocks, userPromptText } from '../shared/user-prompt.js';
 import { messageReaction, withoutMessageReaction } from '../shared/message-reaction.js';
 import { goalErrorMessage } from '../shared/goal-errors.js';
 import type { GoalModel } from '../shared/goal-reasoning.js';
@@ -64,7 +64,7 @@ import { DEFAULT_HELPER_CHAT_MODEL, isAstraModel } from '../shared/chat-models.j
 import { supportsFinishAutomation } from '../shared/finish.js';
 import { answerAnchors, messageAnswerAnchors } from '../shared/markdown-export.js';
 import type { InputImage, InputAttachment, InputAutomation } from '../shared/input.js';
-import { authoredTextOf, injectableAttachments, queuedFollowup, MAX_INPUT_IMAGES } from '../shared/input.js';
+import { authoredTextOf, GEMINI_LONG_TEXT_MAX_BYTES, GEMINI_LONG_TEXT_THRESHOLD, injectableAttachments, longTextInstruction, queuedFollowup, MAX_INPUT_IMAGES } from '../shared/input.js';
 import type { InputArgs, InputEntry } from '../main/session/input.js';
 import type { DictationEvent } from '../shared/dictation.js';
 import { PROJECT_COLORS, type LocalProject, type ProjectColor } from '../shared/projects.js';
@@ -2841,7 +2841,7 @@ function startEditing(event: Extract<SessionEvent, { kind: 'user_message' }>, la
   const input = $<HTMLTextAreaElement>('chatInput');
   const previousDraft = editingQuestion?.sessionId === selectedId ? editingQuestion.previousDraft : input.value;
   editingQuestion = { sessionId: selectedId, messageId: event.messageId, later, previousDraft };
-  input.value = event.authoredText ?? userPromptText(event.message.text.trimStart()) ?? event.message.text;
+  input.value = authoredUserMessageText(event);
   input.dispatchEvent(new Event('input', { bubbles: true }));
   paintEditNotice();
   input.focus();
@@ -2912,7 +2912,7 @@ function sentPrompts(): string[] {
     // A stored message cut short would come back incomplete.
     if (event.authoredText === undefined && event.message.truncated) continue;
     if (!typedPrompt(event)) continue;
-    const text = event.authoredText ?? userPromptText(event.message.text.trimStart()) ?? event.message.text;
+    const text = authoredUserMessageText(event);
     if (text.trim() && text !== prompts.at(-1)) prompts.push(text);
   }
   return prompts;
@@ -3864,7 +3864,7 @@ function paintComposerPills(): void {
     : t('Project Lock: confine files and terminal commands to this project and pause mouse/keyboard control'));
 }
 
-type GeminiFailoverTarget = { slotId: string; label: string; tier: 'pro' | 'ultra'; active: boolean };
+type GeminiFailoverTarget = { slotId: string; label: string; tier: import('../shared/gemini-account-routing.js').GeminiAccountTier; active: boolean };
 type GeminiControlsProjection = {
   geminiQuotaExhausted?: boolean;
   geminiFailoverTargets?: GeminiFailoverTarget[];
@@ -5968,7 +5968,15 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
       box.classList.add('has-reaction-slot');
       box.append(el('b', '', () => t("You")));
       const attachments = el('div', 'message-attachments');
-      if (event.attachments?.length) attachments.append(...event.attachments.map(file => attachmentCard(file)));
+      if (event.attachments?.length) attachments.append(...event.attachments.map(file => {
+        const card = attachmentCard(file);
+        const sessionId = context?.id ?? selectedId;
+        if (file.longText && sessionId && event.inputId) {
+          const save = dockAction(() => 'Save original text', 'i-export', () => { void run(api.saveLongText(sessionId, file.id)); });
+          card.append(save);
+        }
+        return card;
+      }));
       const assets = event.assets?.filter(asset => asset.mimeType === 'image/webp').slice(0, MAX_INPUT_IMAGES) ?? [];
       const retained = retainedInputImages(event, context?.id ?? selectedId);
       const preview = (data: string, retainedOnly = false, slot?: HTMLElement) => {
@@ -5998,7 +6006,7 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
       if (!assets.length) for (const image of retained) preview(image.dataUrl, true);
       // Native ChatGPT can prepend a blank paragraph. Ignore it only when a
       // complete instruction frame validates; keep the authored suffix exact.
-      const userText = event.authoredText ?? userPromptText(event.message.text.trimStart()) ?? event.message.text;
+      const userText = authoredUserMessageText(event);
       if (userText) box.append(textBlock('msg user-message-text', userText, event.authoredText === undefined && event.message.truncated, event.authoredText?.length ?? event.message.chars));
       // Edit & resubmit (#365): a later version of one of your questions; the earlier one folds below.
       if (event.replaces) box.append(el('span', 'message-edited', () => t('Edited version')));
@@ -6030,6 +6038,10 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
       const box = el('div', 'said');
       box.append(el('b', '', () => event.final ? 'ChatGPT' : t("ChatGPT (partial)")));
       const stripped = stripDisplayedMcpToolBlocks(event.message.text);
+      if (stripped.stripped && !stripped.text) {
+        box.replaceChildren(el('b', '', 'Gemini'), el('p', 'meta', 'Gemini requested local tools. This is not a final answer. Check the tool activity or error below.'));
+        return box;
+      }
       box.append(
         renderedMarkdown(
           stripped.stripped ? stripped.text : event.message.text,
@@ -6124,9 +6136,15 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
       return el('p', 'meta', () => event.detail ? t("Turn reopened — {0}", [event.detail]) : t("Turn started"));
     case 'turn_end': {
       if (stoppedTurnEnd(event, context?.history ?? events)) {
+        const owner = context?.id ?? selectedId;
         const line = el('p', 'meta is-progress thinking-line turn-stopped');
         // A stop, not a success: the turn ended without finishing its work.
-        line.append(icon('i-stop', 'ico thinking-ico'), el('span', '', () => t("Stopped. ChatGPT no longer shows this turn running.")));
+        line.append(icon('i-stop', 'ico thinking-ico'), el('span', '', () => {
+          const isGemini = !!owner && sessions.find(s => s.id === owner)?.provider === 'gemini';
+          return isGemini
+            ? t("Stopped. Gemini no longer shows this turn running.")
+            : t("Stopped. ChatGPT no longer shows this turn running.");
+        }));
         return line;
       }
       const line = el(
@@ -6539,11 +6557,7 @@ function timelineItems(source: SessionEvent[]): TimelineItem[] {
   };
   for (const event of source) {
     if (folds.hidden.has(event.seq)) continue;
-    if (event.kind === 'user_message' && !event.inputId && isInternalMcpResultPrompt(event.message.text)) continue;
-    if (event.kind === 'assistant_message') {
-      const stripped = stripDisplayedMcpToolBlocks(event.message.text);
-      if (stripped.stripped && stripped.text === '') continue;
-    }
+    if (isInternalMcpResultMessage(event)) continue;
     const marker = continuationMarker(event);
     if (marker && event.kind === 'user_message') {
       const block = blockFor(marker.token, event);
@@ -9990,11 +10004,23 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
     retry.classList.add('delivery-retry');
     const unqueuedPlan = entry.stages !== undefined && !entry.stagesApplied;
     ui(retry, 'title', () => unqueuedPlan ? t("Retry stage one with the complete plan and queued checkpoints") : t("Restore this message to the composer for review and sending"));
-    retry.onclick = () => {
+    retry.onclick = async () => {
       if (unqueuedPlan) { void retryPlannedInput(entry); return; }
       const input = $<HTMLTextAreaElement>('chatInput');
       // An edit in progress is an unsent draft too, even with the composer cleared: retrying must not replace it.
       if (authoredComposerText().trim() || imageDrafts.get(draftKey())?.length || editingQuestion?.sessionId === selectedId) { toast(t("Send or clear your current draft before retrying this message.")); return; }
+      if (entry.attachments?.some(file => file.longText)) {
+        const owner = selectedId, generation = selectionGeneration, key = draftKey();
+        const text = await run(api.recoverLongText(entry.id));
+        if (!text) { toast('Original text unavailable or delivery is not proved unsent. No retry was made.'); return; }
+        if (selectedId !== owner || selectionGeneration !== generation || authoredComposerText() || imageDrafts.get(key)?.length || editingQuestion?.sessionId === owner) return;
+        replaceComposerDraft();
+        input.value = text;
+        rememberDraft(); skillPicker?.restore(); paintComposerImages(); paintDeliveryControls(); input.focus();
+        // Keep the durable old receipt until the person explicitly dismisses it.
+        // This restore has no native Send authority.
+        return;
+      }
       // A failed edit stays an edit of that question; if it cannot be edited any more it is a new message.
       const edit = entry.edit && selectedId && (entry.sessionId ?? entry.deliveredSessionId) === selectedId ? entry.edit : null;
       const question = edit && events.find(event => event.kind === 'user_message' && event.messageId === edit.messageId);
@@ -10103,7 +10129,7 @@ function pageEchoAnchored(entry: InputEntry, all: readonly InputEntry[]): boolea
       if (otherId !== entry.id && cached.sessionId === selectedId && cached.messageId === event.messageId) return false;
     }
     if (paintedDetailEvents.some(later => positionOf(later) > positionOf(event) && later.kind === 'turn_end' && later.time <= settledBefore)) return false;
-    const shown = norm(event.authoredText ?? userPromptText(event.message.text.trimStart()) ?? event.message.text);
+    const shown = norm(authoredUserMessageText(event));
     const raw = norm(event.message.text);
     const textMatch = candidates.includes(shown) || candidates.includes(raw);
     return textMatch && (!pendingMedia || !!event.attachments?.length || !!event.assets?.length);
@@ -10504,8 +10530,9 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
   const picture = pictureRequestFor === key;
   pictureRequestFor = null;
   const projectId = selectedId ? sessions.find(row => row.id === selectedId)?.projectId ?? null : selectedProjectId;
-  const images = imageDrafts.get(key) ?? [];
-  const text = plan?.[0] ?? (authoredComposerText().trim() || (images.length ? 'Please look at the attached files.' : ''));
+  const originalImages = imageDrafts.get(key) ?? [];
+  let images = originalImages;
+  let text = plan?.[0] ?? (authoredComposerText().trim() || (images.length ? 'Please look at the attached files.' : ''));
   if ($<HTMLButtonElement>('chatSend').disabled) return;
   if (!text) {
     // An empty/repeated form submission is not a Stop gesture. Only activation
@@ -10557,7 +10584,7 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
   const geminiChatMode = isTopLevelGeminiComposer() ? currentGeminiChatMode() : undefined;
   const discoveryGeneration = ++composerDiscoveryGeneration;
   const discoverySelection = selectionGeneration, discoverySession = selectedId, discoveryDraft = authoredComposerText();
-  const modelSettings = sendingGemini ? geminiComposerSendModel() : (composerSendModel() ?? await ensureComposerModel());
+  const modelSettings = sendingGemini ? geminiComposerConfirmedModel() : (composerSendModel() ?? await ensureComposerModel());
   // Discovery can outlive navigation or draft edits. Only the latest unchanged
   // authored send may continue; a second click must never send the same text twice.
   if (discoveryGeneration !== composerDiscoveryGeneration || discoverySelection !== selectionGeneration || discoverySession !== selectedId ||
@@ -10572,6 +10599,26 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
   if (editing && plan) { toast(t('An edit is sent as one message, not as a plan.')); return false; }
   const edit = editing ? { messageId: editing.messageId } : undefined;
   const chosenMode = edit ? 'auto' : delivery ?? $<HTMLSelectElement>('sendMode').value;
+  // Local input routing threshold, NOT a claim about a Google plan's token window.
+  // Retain the exact authored text as UTF-8. Keep the short instruction and the
+  // local MCP bootstrap inline, and use the existing durable attachment outbox.
+  if (sendingGemini && !plan && !edit && discoveryDraft.length >= GEMINI_LONG_TEXT_THRESHOLD && chosenMode !== 'tool') {
+    if (images.length || discoveryDraft.length > GEMINI_LONG_TEXT_MAX_BYTES || geminiChatMode === 'task') {
+      toast(t('Automatic long text requires Gemini Chat mode, no other files, and at most 8 MiB UTF-8. Your draft was preserved.'));
+      return false;
+    }
+    // Stage the original string in main. File([string]) can silently replace
+    // malformed UTF-16, so byte/digest validation belongs to one trusted writer.
+    const staged = await run(api.stageLongText(discoveryDraft));
+    if (discoveryGeneration !== composerDiscoveryGeneration || discoverySelection !== selectionGeneration || discoverySession !== selectedId ||
+        authoredComposerText() !== discoveryDraft || (imageDrafts.get(key)?.length ?? 0) !== 0) return false;
+    if (!staged?.longText || staged.longText.chars !== discoveryDraft.length || staged.mimeType !== 'text/plain') {
+      toast(t('Could not prepare the long text attachment. Your draft was preserved.'));
+      return false;
+    }
+    images = [staged];
+    text = longTextInstruction(staged);
+  }
   const mode = chosenMode === 'tool' ? 'auto' : chosenMode === 'after-turn' && controlledSessionId === selectedId && controlledSelection === selectionGeneration && controlledQueueAtFinish ? 'finish' : chosenMode;
   const dueAt = Date.now();
   const id = crypto.randomUUID();
@@ -10632,7 +10679,7 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
         inputDrafts.set(key, authoredDraft); input.value = authoredDraft; skillPicker?.restore();
       }
       else if (!inputDrafts.get(key)) inputDrafts.set(key, authoredDraft);
-      if (images.length) setDraftAttachments(key, [...images, ...(imageDrafts.get(key) ?? [])]);
+      if (originalImages.length) setDraftAttachments(key, [...originalImages, ...(imageDrafts.get(key) ?? [])]);
       if (draftKey() === key) paintComposerImages();
       if (pendingNewInput?.id === id) pendingNewInput = null;
       return;
@@ -10877,11 +10924,7 @@ export function initChat(next: Deps): void {
     render: (source, id, current, outlines) => {
       const rows = foldAgentCommunication(source).flatMap(event => {
         if (!['user_message', 'assistant_message', 'native_image', 'tool_call', 'page_tool', 'agent_message', 'chat_error'].includes(event.kind)) return [];
-        if (event.kind === 'user_message' && !event.inputId && isInternalMcpResultPrompt(event.message.text)) return [];
-        if (event.kind === 'assistant_message') {
-          const stripped = stripDisplayedMcpToolBlocks(event.message.text);
-          if (stripped.stripped && stripped.text === '') return [];
-        }
+        if (isInternalMcpResultMessage(event)) return [];
         const row = el('div', `ev ev-${event.kind}`); const body = el('div', 'ev-body');
         tagImageRow(row, event);
         row.dataset.timelineKey = `pane:${id}:event:${event.seq}`; rowEvents.set(row, event);
@@ -11021,7 +11064,7 @@ export function initChat(next: Deps): void {
         if (!draft.trim()) return;
         const openingGemini = activeComposerProvider() === 'gemini';
         const openingGeminiMode = isTopLevelGeminiComposer() ? currentGeminiChatMode() : undefined;
-        const settings = openingGemini ? geminiComposerSendModel() : confirmedComposerModel();
+        const settings = openingGemini ? geminiComposerConfirmedModel() : confirmedComposerModel();
         if (!settings) { toast(t('Reload model choices and select an available model and thinking effort before sending.')); return; }
         closeObjectiveEditor();
         const selection = selectionGeneration, intent = goalIntentGeneration, requestId = crypto.randomUUID();

@@ -105,17 +105,17 @@ describe('the user’s own connector instructions', () => {
     const text = serverInstructions(ctx, 'core', 'win32');
     expect(text.startsWith('You are a coding agent working with the user through Chat On Steroids.')).toBe(true);
     const intro = text.split('\n').find(line => line.startsWith('Use the connected tools as needed:'))!;
-    expect(intro).toContain('Chat On Steroids Core for files');
-    expect(intro).toContain('Chat On Steroids Desktop for background browser tabs');
-    expect(intro).toContain('Chat On Steroids Plugins for enabled external apps');
+    expect(intro).toContain('GemForge Core for files');
+    expect(intro).toContain('GemForge Desktop for background browser tabs');
+    expect(intro).toContain('GemForge Plugins for enabled external apps');
     expect(text.indexOf(intro)).toBeGreaterThan(text.indexOf('# Local tools'));
     expect(text).not.toMatch(/This is Chat On Steroids|https:\/\/chatgpt.com\/#settings\/Plugins/);
-    expect(serverInstructions(ctx, 'core', 'linux')).toContain('Chat On Steroids Desktop');
+    expect(serverInstructions(ctx, 'core', 'linux')).toContain('GemForge Desktop');
   });
   it('routes Linux browser users to Core for files without advertising native desktop tools', () => {
     const text = serverInstructions(ctx, 'desktop', 'linux');
     expect(text).toContain('browser_snapshot');
-    expect(text).toContain('Files, patches and shell commands live in the separate "Chat On Steroids Core" connector.');
+    expect(text).toContain('Files, patches and shell commands live in the separate "GemForge Core" connector.');
     expect(text).not.toContain('get_window_state');
     expect(text).not.toContain('Do not poll with a batch that only waits');
   });

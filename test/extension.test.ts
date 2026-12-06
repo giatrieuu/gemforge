@@ -3314,6 +3314,117 @@ describe('worker settings authority', () => {
     expect(posted.filter(route => route === '/commands/redeem')).toHaveLength(before);
   });
 
+  it('routes Gemini stopTurns to the registered Gemini tab, opens missing Gemini Stop tabs at /app/<id> in the owned window, and forwards Gemini document proof on stop_redeem/stop_ack', async () => {
+    const GEMINI_CHAT = '1274bf2f4e29f390';
+    const stopCommand = {
+      id: '0cc8d4ffd6d2bf81',
+      provider: 'gemini',
+      conversationId: GEMINI_CHAT,
+      turnId: 'g-px5sm217r0g7e-0-2',
+      expiresAt: Date.now() + 60_000
+    };
+    const postedBodies: Array<{ route: string; body: Record<string, unknown> }> = [];
+    const geminiLocal = new FakeStorageArea({ port: 28765, token: 'paired-token', browserId: 'enrolledgeminibrowser01' });
+    const geminiSession = new FakeStorageArea({
+      geminiMainGrant: { tier: 'pro', proof: 'e'.repeat(64), port: 28765, browserId: 'enrolledgeminibrowser01' },
+      geminiOwnedWindowId: 7,
+      geminiOwnedTabIds: [73]
+    });
+    const nativeTab = { id: 73, windowId: 7, url: `https://gemini.google.com/app/${GEMINI_CHAT}`, status: 'complete' };
+    const worker = loadWorker({
+      local: geminiLocal,
+      session: geminiSession,
+      windowsGet: async () => ({ id: 7, focused: false, state: 'normal', type: 'normal', tabs: [nativeTab] }),
+      tabsGet: async () => nativeTab,
+      tabsQuery: async (query: { url?: string[] } = {}) =>
+        Array.isArray(query?.url) && query.url.some(pattern => pattern.includes('gemini.google.com')) ? [nativeTab] : [],
+      tabsSendMessage: async () => ({ ok: true }),
+      fetch: async (input: string, init: Record<string, unknown> = {}) => {
+        const route = new URL(input).pathname;
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
+        if (route === '/status') return response(200, { ok: true, stopTurns: [stopCommand], repairs: [], inputs: [] });
+        if (route === '/commands/redeem' || route === '/commands/ack') {
+          postedBodies.push({ route, body: JSON.parse(String(init.body || '{}')) });
+          return response(200, { ok: true, command: { type: 'stop', conversationId: GEMINI_CHAT, turnId: stopCommand.turnId } });
+        }
+        return response(200, { ok: true });
+      }
+    });
+    await worker.registerTab(73);
+    await worker.send({ type: 'bind', conversationId: GEMINI_CHAT }, 73);
+    await worker.fireAlarm();
+
+    await vi.waitFor(() =>
+      expect(worker.tabsSendMessage).toHaveBeenCalledWith(
+        73,
+        { type: 'clf-stop-turn', id: stopCommand.id, conversationId: GEMINI_CHAT, turnId: stopCommand.turnId },
+        { documentId: 'document-73-0' }
+      )
+    );
+    expect(worker.tabsCreate).not.toHaveBeenCalled();
+
+    const redeemReply = await worker.send({
+      type: 'stop_redeem', id: stopCommand.id, client: 'gemini-page-owner', conversationId: GEMINI_CHAT
+    }, 73);
+    expect(redeemReply).toMatchObject({ ok: true, command: { type: 'stop', conversationId: GEMINI_CHAT } });
+    const ackReply = await worker.send({
+      type: 'stop_ack', id: stopCommand.id, client: 'gemini-page-owner', conversationId: GEMINI_CHAT,
+      turnId: stopCommand.turnId, status: 'sent'
+    }, 73);
+    expect(ackReply).toMatchObject({ ok: true });
+    expect(postedBodies).toEqual([
+      {
+        route: '/commands/redeem',
+        body: {
+          id: stopCommand.id,
+          client: 'gemini-page-owner',
+          provider: 'gemini',
+          conversationId: GEMINI_CHAT,
+          source: { tab: 73, documentId: 'document-73-0', navigationEpoch: 0 }
+        }
+      },
+      {
+        route: '/commands/ack',
+        body: expect.objectContaining({
+          id: stopCommand.id,
+          client: 'gemini-page-owner',
+          provider: 'gemini',
+          conversationId: GEMINI_CHAT,
+          turnId: stopCommand.turnId,
+          status: 'sent',
+          source: { tab: 73, documentId: 'document-73-0', navigationEpoch: 0 }
+        })
+      }
+    ]);
+
+    // When the target Gemini chat tab is closed, offerStopTurns opens /app/<id> in the verified Gemini window, never chatgpt.com.
+    const openerSession = new FakeStorageArea({
+      geminiMainGrant: { tier: 'pro', proof: 'e'.repeat(64), port: 28765, browserId: 'enrolledgeminibrowser01' },
+      geminiOwnedWindowId: 7,
+      geminiOwnedTabIds: [71]
+    });
+    const openerWorker = loadWorker({
+      local: new FakeStorageArea({ port: 28765, token: 'paired-token', browserId: 'enrolledgeminibrowser01' }),
+      session: openerSession,
+      windowsGet: async () => ({ id: 7, focused: false, state: 'normal', type: 'normal',
+        tabs: [{ id: 71, windowId: 7, url: 'https://gemini.google.com/app' }] }),
+      tabsQuery: async () => [],
+      fetch: async (input: string) => {
+        const route = new URL(input).pathname;
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
+        if (route === '/status') return response(200, { ok: true, stopTurns: [stopCommand], repairs: [], inputs: [] });
+        return response(200, { ok: true });
+      }
+    });
+    await openerWorker.fireAlarm();
+    await vi.waitFor(() => expect(openerWorker.tabsCreate).toHaveBeenCalledTimes(1));
+    expect(openerWorker.tabsCreate.mock.calls[0]?.[0]).toMatchObject({
+      windowId: 7,
+      url: `https://gemini.google.com/app/${GEMINI_CHAT}`,
+      active: true
+    });
+  });
+
   it('forwards auto-compaction writes with the source tab conversation so the app can reject worker authority', async () => {
     const posted: Record<string, unknown>[] = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
@@ -3824,6 +3935,35 @@ describe('worker settings authority', () => {
     ]);
   });
 
+  it('forwards Gemini replacement checkpoints with exact document ownership only on a new-chat route', async () => {
+    const posted: Record<string, unknown>[] = [];
+    const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
+      if (new URL(input).pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
+      if (new URL(input).pathname === '/compact') {
+        posted.push(JSON.parse(String(init.body)));
+        return response(200, { allowed: true });
+      }
+      return response(404, {});
+    });
+    const documentId = 'gemini-resume-document';
+    let url = 'https://gemini.google.com/app?clf=cmd-successor';
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
+      tabsGet: async () => ({ id: 46, url }) });
+    await worker.registerTab(46, documentId);
+    const body = { type: 'compact', token: '0123456789abcdef0123456789abcdef',
+      commandId: 'cmd-successor', client: 'run-successor-document' };
+    await worker.send({ ...body, destinationAttempt: true }, 46, documentId);
+    await worker.send({ ...body, destinationDispatch: true }, 46, documentId);
+    expect(posted).toEqual([
+      expect.objectContaining({ provider: 'gemini', source: { tab: 46, documentId, navigationEpoch: 0 }, destinationAttempt: true }),
+      expect.objectContaining({ provider: 'gemini', source: { tab: 46, documentId, navigationEpoch: 0 }, destinationDispatch: true })
+    ]);
+    url = 'https://gemini.google.com/app/4f8a9b2c1d3e5f60';
+    expect(await worker.send({ ...body, destinationAttempt: true }, 46, documentId))
+      .toMatchObject({ ok: false, error: 'stale_document' });
+    expect(posted).toHaveLength(2);
+  });
+
   it.each(['conversation', 'pending-conversation', 'pending-foreign'])('refuses a replacement permit on a %s route', async state => {
     const fetch = vi.fn(async (input: string) => new URL(input).pathname === '/hello'
       ? response(200, { app: 'gemforge', paired: true }) : response(200, { allowed: true }));
@@ -4260,6 +4400,8 @@ describe('extension command delivery', () => {
 
   it.each(['healthy', 'missing', 'loading', 'discarded', 'frozen', 'navigated'] as const)(
     'repairs missing recorders through maintenance without opening or reloading (%s)', async scenario => {
+      let now = Date.now();
+      class RecorderClock extends Date { static override now() { return now; } }
       const chat = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
       const fetch = vi.fn(async (input: string) => {
         const url = new URL(input);
@@ -4272,11 +4414,15 @@ describe('extension command delivery', () => {
         ...(scenario === 'discarded' ? { discarded: true } : {}),
         ...(scenario === 'frozen' ? { frozen: true } : {}) };
       const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
+        clock: { Date: RecorderClock as unknown as DateConstructor },
         tabsQuery: async () => [tab],
         tabsGet: async () => scenario === 'navigated' ? { id: 41, url: 'https://example.com/' } : tab });
-      if (scenario === 'healthy') worker.tabsSendMessage.mockResolvedValue({ ok: true, recorderVersion: 22 });
+      if (scenario === 'healthy') worker.tabsSendMessage.mockResolvedValue({ ok: true, recorderVersion: 23 });
       // Startup restoration is a separate path; exercise the later maintenance pass.
       await worker.installed('update');
+      // Paired cold startup now shares this same repair/cooldown owner. Advance
+      // to a genuinely later maintenance interval before expecting another pass.
+      now += 65_000;
       worker.scriptingExecuteScript.mockClear();
       worker.scriptingInsertCSS.mockClear();
       await worker.fireAlarm();
@@ -4327,7 +4473,7 @@ describe('extension command delivery', () => {
     const session = new FakeStorageArea();
     const worker = loadWorker({ local, session });
     worker.tabsQuery.mockResolvedValueOnce([{ id: 41 }]);
-    worker.tabsSendMessage.mockResolvedValueOnce({ ok: true, recorderVersion: 22 });
+    worker.tabsSendMessage.mockResolvedValueOnce({ ok: true, recorderVersion: 23 });
 
     await worker.installed('update');
 
@@ -4519,7 +4665,7 @@ describe('extension revival delivery', () => {
 
   const liveRecorder = async (_tabId: number, message: Record<string, unknown>) =>
     message.type === 'clf-recorder-ping'
-      ? { ok: true, recorderVersion: 22 }
+      ? { ok: true, recorderVersion: 23 }
       : { ok: true, claimed: true };
 
   it('scans before opening and routes to the oldest exact worker tab', async () => {
@@ -6576,6 +6722,93 @@ describe('Gemini MCP document custody', () => {
   const conversationId = '1234567890abcdef';
   const workerCommand = 'bcbcbcbc-1111-4111-8111-111111111111';
 
+  it('G2.2 checks scoped delivery through the exact authenticated Gemini document and rejects malformed calls', async () => {
+    const posted: Array<{ route: string; method: unknown; body: any }> = [];
+    const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
+      const route = new URL(input).pathname;
+      if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
+      posted.push({ route, method: init.method, body: init.body ? JSON.parse(String(init.body)) : null });
+      return response(200, { ok: true });
+    });
+    const source = { tab: 1, documentId: 'scoped-native-document', navigationEpoch: 0 };
+    const worker = loadWorker({
+      local: new FakeStorageArea({ port: 28765, token: 'paired-token' }),
+      session: new FakeStorageArea(), fetch,
+      tabsGet: async id => ({ id, url: 'https://gemini.google.com/app/' + conversationId })
+    });
+    await worker.registerTab(1, source.documentId);
+    const request = { type: 'gemini_context_delivery_check', conversationId,
+      agentCommandId: workerCommand, contextCallIds: ['g2-read-1', 'g2-read-2'] };
+    expect(await worker.send(request, 1, source.documentId)).toEqual({ ok: true, authorized: true });
+    expect(posted.filter(row => row.route === '/mcp-bridge/context-delivery')).toEqual([{
+      route: '/mcp-bridge/context-delivery', method: 'POST',
+      body: { conversationId, agentCommandId: workerCommand, callIds: request.contextCallIds, source }
+    }]);
+    for (const bad of [
+      { contextCallIds: [] }, { contextCallIds: ['same', 'same'] },
+      { contextCallIds: ['bad id!'] }, { agentCommandId: 'not-a-command' },
+      { conversationId: '0000000000000000' }
+    ]) {
+      expect(await worker.send({ ...request, ...bad }, 1, source.documentId)).toMatchObject({ ok: false });
+    }
+    expect(posted.filter(row => row.route === '/mcp-bridge/context-delivery')).toHaveLength(1);
+  });
+
+  it('G2.2 refuses scoped delivery when the Gemini route changes during the bridge check', async () => {
+    let url = 'https://gemini.google.com/app/' + conversationId;
+    let settle: ((reply: ReturnType<typeof response>) => void) | null = null;
+    const seen: string[] = [];
+    const fetch = vi.fn(async (input: string) => {
+      const route = new URL(input).pathname;
+      if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
+      seen.push(route);
+      if (route === '/mcp-bridge/context-delivery') {
+        return new Promise<ReturnType<typeof response>>(resolve => { settle = resolve; });
+      }
+      return response(200, { ok: true });
+    });
+    const worker = loadWorker({
+      local: new FakeStorageArea({ port: 28765, token: 'paired-token' }),
+      session: new FakeStorageArea(), fetch, tabsGet: async id => ({ id, url })
+    });
+    await worker.registerTab(1, 'owned-context-document');
+    const reply = worker.send({ type: 'gemini_context_delivery_check', conversationId,
+      agentCommandId: workerCommand, contextCallIds: ['g2-read-1'] }, 1, 'owned-context-document');
+    await vi.waitFor(() => expect(settle).not.toBeNull());
+    url = 'https://gemini.google.com/app/ffffffffffffffff';
+    settle!(response(200, { ok: true }));
+    expect(await reply).toMatchObject({ ok: false, error: 'gemini_context_delivery_revoked' });
+    expect(seen.filter(route => route === '/mcp-bridge/context-delivery')).toEqual(['/mcp-bridge/context-delivery']);
+  });
+
+  it('G2.2 persists final result intent before a revoked scoped grant and prevents retry after reconnect', async () => {
+    let scopeAuthorized = false;
+    const seen: string[] = [];
+    const fetch = vi.fn(async (input: string) => {
+      const route = new URL(input).pathname;
+      if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
+      seen.push(route);
+      if (route === '/mcp-bridge/context-delivery') return response(scopeAuthorized ? 200 : 403,
+        scopeAuthorized ? { ok: true } : { error: 'gemini_prime_tool_disabled' });
+      return response(200, { ok: true });
+    });
+    const local = new FakeStorageArea({ port: 28765, token: 'paired-token' });
+    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch,
+      tabsGet: async id => ({ id, url: 'https://gemini.google.com/app/' + conversationId }) });
+    const doc = 'g2-fenced-document';
+    await worker.registerTab(1, doc);
+    const intent = { type: 'gemini_mcp_result_intent', conversationId, agentCommandId: workerCommand,
+      contextCallIds: ['g2-read-1'], resultTurn: 0 };
+    expect(await worker.send(intent, 1, doc)).toEqual({ ok: false, error: 'gemini_context_delivery_revoked' });
+    expect(local.data.geminiMcpResultIntents).toEqual([expect.stringMatching(/^[a-f0-9]{64}$/)]);
+    scopeAuthorized = true;
+    const restarted = loadWorker({ local, session: new FakeStorageArea(), fetch,
+      tabsGet: async id => ({ id, url: 'https://gemini.google.com/app/' + conversationId }) });
+    await restarted.registerTab(1, doc);
+    expect(await restarted.send(intent, 1, doc)).toEqual({ ok: false, error: 'gemini_result_already_armed' });
+    expect(seen.filter(route => route === '/mcp-bridge/context-delivery')).toEqual(['/mcp-bridge/context-delivery']);
+  });
+
   it('fences a Gemini MCP result in Chrome local storage through MV3 and browser restart', async () => {
     const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
     const session = new FakeStorageArea();
@@ -6677,6 +6910,80 @@ describe('Gemini MCP document custody', () => {
     await expect.poll(() => local.data.commandAckOutbox).toEqual([]);
     expect(commands).toEqual([{ route: '/commands/ack', body: exact }, { route: '/commands/ack', body: exact }]);
     expect(resumed.tabsCreate).not.toHaveBeenCalled();
+  });
+
+  it('returns the actual Gemini Prime grant for a native input ACK even during an existing command drain', async () => {
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const session = new FakeStorageArea();
+    const inputId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const documentId = 'gemini-prime-ack-document';
+    let release!: () => void;
+    let began!: () => void;
+    const draining = new Promise<void>(resolve => { began = resolve; });
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const bodies: unknown[] = [];
+    const fetch = vi.fn(async (url: string, init: Record<string, unknown> = {}) => {
+      const route = new URL(url).pathname;
+      if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
+      if (route === '/commands/ack') {
+        began(); await blocked;
+        return response(200, { ok: true, committed: true });
+      }
+      if (route === '/input/ack') {
+        bodies.push(JSON.parse(String(init.body)));
+        return response(200, { ok: true, geminiPrime: true });
+      }
+      return response(200, {});
+    });
+    const worker = loadWorker({ local, session, fetch, tabsGet: async id => ({ id, url: `https://gemini.google.com/app/${conversationId}` }) });
+    await worker.registerTab(1, documentId);
+    await worker.registerTab(2, 'other-ack-document');
+    const other = worker.send({ type: 'ack', id: '1234567890abcdef', status: 'sent', agent: 'worker-1', client: 'other', conversationId }, 2, 'other-ack-document');
+    await draining;
+    const receipt = worker.send({ type: 'desktop_input', id: inputId, owner: `1:${documentId}:0`, conversationId, messageId: 'exact-user', ack: true }, 1, documentId);
+    try {
+      await expect.poll(() => Array.isArray(local.data.commandAckOutbox) &&
+        local.data.commandAckOutbox.some((entry: { id?: string }) => entry.id === inputId)).toBe(true);
+    } finally { release(); }
+    await other;
+    expect(await receipt).toMatchObject({ ok: true, queued: false, data: { ok: true, geminiPrime: true } });
+    expect(bodies).toEqual([{ id: inputId, owner: `1:${documentId}:0`, conversationId, messageId: 'exact-user', provider: 'gemini', source: { tab: 1, documentId, navigationEpoch: 0 } }]);
+    expect(local.data.commandAckOutbox).toEqual([]);
+  });
+
+  it('persists an exact long-text ACK across transient canonical publication failure without granting Prime early', async () => {
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const documentId = 'gemini-attachment-ack-document';
+    const inputId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const attachmentProof = { id: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff', sha256: 'a'.repeat(64), bytes: 22000 };
+    const bodies: any[] = [];
+    let ready = false;
+    const fetch = vi.fn(async (url: string, init: Record<string, unknown> = {}) => {
+      const route = new URL(url).pathname;
+      if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
+      if (route === '/input/ack') {
+        bodies.push(JSON.parse(String(init.body)));
+        return ready ? response(200, { ok: true, geminiPrime: true })
+          : response(503, { error: 'canonical_document_receipt_pending', retryable: true });
+      }
+      return response(200, {});
+    });
+    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch,
+      tabsGet: async id => ({ id, url: `https://gemini.google.com/app/${conversationId}` }) });
+    await worker.registerTab(1, documentId);
+    const receipt = { type: 'desktop_input', id: inputId, owner: `1:${documentId}:0`,
+      conversationId, messageId: 'exact-user', ack: true, attachmentProof };
+    const queued = await worker.send(receipt, 1, documentId);
+    expect(queued).toMatchObject({ ok: true, queued: true });
+    expect(queued.data?.geminiPrime).not.toBe(true);
+    expect(local.data.commandAckOutbox).toMatchObject([{ id: inputId, attachmentProof }]);
+    expect(await worker.send({ ...receipt, attachmentProof: { ...attachmentProof, sha256: 'b'.repeat(64) } }, 1, documentId))
+      .toMatchObject({ ok: false });
+    ready = true;
+    expect(await worker.send(receipt, 1, documentId)).toMatchObject({ ok: true, queued: false, data: { geminiPrime: true } });
+    expect(local.data.commandAckOutbox).toEqual([]);
+    expect(bodies.length).toBeGreaterThanOrEqual(2);
+    expect(bodies.every(body => body.attachmentProof.sha256 === attachmentProof.sha256 && body.messageId === 'exact-user')).toBe(true);
   });
 
   it('discards a durable revival approval after its tab has navigated', async () => {
@@ -7583,6 +7890,22 @@ it('replaces the usage observer of an open tab only once it is not streaming', a
   expect(executed.every(options => options.world === 'MAIN')).toBe(true);
 });
 
+it.each([true, false])('runs the bounded recorder owner on paired cold startup without an onInstalled event (paired=%s)', async paired => {
+  const source = backgroundSource.slice(backgroundSource.lastIndexOf('\nvoid load()'));
+  const restoreSilentRecorders = vi.fn(async () => undefined);
+  const tabs = [{ id: 20, url: 'https://gemini.google.com/app/4ed8ea873d4856aa', status: 'complete' }];
+  const query = vi.fn(async () => tabs);
+  vm.runInNewContext(source, {
+    load: async () => undefined, scheduleRetry: vi.fn(), token: paired ? 'fixture-pair' : null, disconnected: false,
+    chrome: { tabs: { query } }, CHAT_TAB_URLS: ['https://gemini.google.com/*', 'https://chatgpt.com/*'],
+    connectionEpoch: 7, restoreSilentRecorders, mainGeminiGrantPresent: () => false,
+    ensurePaired: async () => false, restoreMainGeminiGrant: async () => undefined, reportPresence: vi.fn()
+  });
+  await vi.waitFor(() => expect(restoreSilentRecorders).toHaveBeenCalledTimes(paired ? 1 : 0));
+  if (paired) expect(restoreSilentRecorders).toHaveBeenCalledWith(tabs, 7);
+  else expect(query).not.toHaveBeenCalled();
+});
+
 it('restores both Gemini and ChatGPT open tabs after extension reload without reviving old native messages', async () => {
   const source = backgroundSource.slice(backgroundSource.indexOf('async function restoreOpenChatgptTabs('),
     backgroundSource.indexOf('\nchrome.runtime.onInstalled.addListener('));
@@ -7608,7 +7931,7 @@ it('restores both Gemini and ChatGPT open tabs after extension reload without re
   expect(replaceUsageObserver).toHaveBeenCalledExactlyOnceWith(21);
 });
 
-it('restores an existing Gemini recorder without injecting ChatGPT Fiber or usage scripts', async () => {
+it.each([null, 22, 23])('restores a missing or old Gemini recorder without ChatGPT scripts and retains current v23 (%s)', async recorderVersion => {
   const source = backgroundSource.slice(backgroundSource.indexOf('async function restoreChatgptTab('),
     backgroundSource.indexOf('\n// The existing maintenance owner repairs missing observers'));
   const files: string[] = [];
@@ -7617,12 +7940,12 @@ it('restores an existing Gemini recorder without injecting ChatGPT Fiber or usag
       executeScript: async ({ files: next }: { files: string[] }) => { files.push(...next); return []; },
       insertCSS: async () => undefined
     } },
-    tabReply: async () => null,
+    tabReply: async () => recorderVersion === null ? null : ({ ok: true, recorderVersion, busy: false }),
     forgetErrorPage: async () => undefined,
-    PAGE_RECORDER_VERSION: 22
+    PAGE_RECORDER_VERSION: Number(backgroundSource.match(/const PAGE_RECORDER_VERSION = (\d+)/)![1])
   });
   expect(await recover(20, () => true, null, 'gemini')).toBe(true);
-  expect(files).toEqual(['i18n.js', 'chatgpt-dom.js', 'app-palette.js', 'content.js']);
+  expect(files).toEqual(recorderVersion === 23 ? [] : ['i18n.js', 'chatgpt-dom.js', 'app-palette.js', 'content.js']);
   expect(files).not.toContain('usage.js');
   expect(files).not.toContain('fiber.js');
 });
@@ -7796,12 +8119,12 @@ describe('provider-aware silent recorder maintenance', () => {
     const tab = { id: 501, url: 'https://gemini.google.com/app/4ed8ea873d4856aa', status: 'complete' };
     const executeScript = vi.fn(async () => []);
     const insertCSS = vi.fn(async () => undefined);
-    const tabReply = vi.fn(async () => ({ ok: true, recorderVersion: 22, busy: false }));
+    const tabReply = vi.fn(async () => ({ ok: true, recorderVersion: 23, busy: false }));
     const maintenance = vm.runInNewContext(`${source}\nrestoreSilentRecorders`, {
       ...timerApis,
       Date: { now: () => 120_000 }, connectionEpoch: 1, token: 'staging-pair', disconnected: false,
       chrome: { tabs: { get: async () => tab }, scripting: { executeScript, insertCSS } },
-      isProviderChatUrl: providerUrl, tabReply, PAGE_RECORDER_VERSION: 22,
+      isProviderChatUrl: providerUrl, tabReply, PAGE_RECORDER_VERSION: 23,
       forgetErrorPage: async () => undefined
     });
     await maintenance([tab], 1);
@@ -8207,7 +8530,7 @@ describe('staging Gemini native visibility preflight', () => {
     const end = backgroundSource.indexOf('\n  },', start);
     expect(start).toBeGreaterThan(0);
     const prepare = vi.fn(async () => ({ ok: true, alreadyOpen: false }));
-    const context = { prepareMainGeminiWindow: prepare,
+    const context = { prepareMainGeminiWindow: prepare, geminiPrepareWindowFlight: null,
       chrome: { runtime: { id: 'main-gemini-popup' } } };
     const fn = vm.runInNewContext(`({${backgroundSource.slice(start, end + 5)}}).gemini_prepare_window`, context);
     expect((await fn({}, { id: 'main-gemini-popup', tab: { id: 17 } })).ok).toBe(false);
@@ -8215,6 +8538,8 @@ describe('staging Gemini native visibility preflight', () => {
     expect(prepare).not.toHaveBeenCalled();
     expect(await fn({}, { id: 'main-gemini-popup' })).toMatchObject({ ok: true, alreadyOpen: false });
     expect(prepare).toHaveBeenCalledTimes(1);
+    await Promise.all([fn({}, { id: 'main-gemini-popup' }), fn({}, { id: 'main-gemini-popup' })]);
+    expect(prepare).toHaveBeenCalledTimes(2);
   });
 
   it('checks exact main Gemini Pro placement readiness without exposing proof, window IDs or mutating Chrome', async () => {
@@ -8416,7 +8741,12 @@ describe('staging Gemini native visibility preflight', () => {
     { tier: 'pro', model: 'argon', allow: true },
     { tier: 'pro', model: 'carbon', allow: false },
     { tier: 'ultra', model: 'carbon', allow: true },
-    { tier: 'ultra', model: 'argon', allow: false }
+    { tier: 'ultra', model: 'argon', allow: false },
+    { tier: 'education', model: 'education-g4-neon', allow: true },
+    { tier: 'education', model: 'neon', allow: false },
+    { tier: 'education', model: 'carbon', allow: false },
+    { tier: 'pro', model: 'education-g4-neon', allow: false },
+    { tier: 'ultra', model: 'education-g4-neon', allow: false }
   ])('main Gemini uses only its already-prepared foreground window for the enrolled account: %j', async scenario => {
     const start = backgroundSource.indexOf('async function placeMainGeminiWorker(');
     const end = backgroundSource.indexOf('\n}', start);
@@ -8825,6 +9155,46 @@ describe('staging Gemini native visibility preflight', () => {
     const { handler, context } = fixture(settings);
     expect(await handler({ id: '0123456789abcdef' }, null, source)).toMatchObject({ ok: false, error });
     expect(context.chrome.tabs.update).not.toHaveBeenCalled();
+  });
+
+  it('LIVE-B7: authorizes exact app-offered follow-up desktop input UUID on promoted ?clf= and ?cos-input= Gemini URLs while refusing wrong IDs', async () => {
+    const inputId = '3f192460-a2dd-4fbc-91ba-4d23bc756982';
+    const resumedUrl = 'https://gemini.google.com/app/1d3c03bcadf00f5b?clf=a620611e99eba12c&model=neon&reasoning_effort=high';
+    const newChatPromotedUrl = 'https://gemini.google.com/app/ad77e10f3ea8651a?cos-input=76883947-9ac3-4766-87af-f8e1967ad5ac';
+    const makeMain = (url: string, offeredConv?: string | null) => {
+      const { context } = fixture({ url, active: false, focused: false });
+      const ensureRender = vi.fn(async () => true);
+      Object.assign(context, {
+        PORTS: [28765],
+        mainGeminiGrantPresent: () => true,
+        verifiedGeminiOwnedWindow: async () => ({ id: 7 }),
+        ensureMainGeminiTabRendering: ensureRender,
+        activeGeminiDesktopInputs: offeredConv === undefined
+          ? new Map()
+          : new Map([[inputId, { conversationId: offeredConv, at: Date.now() }]]),
+        inputOpenings: {}
+      });
+      const handler = vm.runInNewContext(`({${methodSource()}}).gemini_worker_visibility`, context);
+      return { handler, context, ensureRender };
+    };
+    // Promoted Compact & Resume tab with exact offered follow-up UUID succeeds and attaches FocusEmulation rendering.
+    const resumed = makeMain(resumedUrl, '1d3c03bcadf00f5b');
+    expect(await resumed.handler({ id: inputId }, null, source)).toMatchObject({ ok: true, active: true, renderingReady: true });
+    expect(resumed.ensureRender).toHaveBeenCalledExactlyOnceWith(source, inputId);
+
+    // Promoted New-Chat tab retaining ?cos-input= also succeeds for its exact follow-up UUID.
+    const promoted = makeMain(newChatPromotedUrl, 'ad77e10f3ea8651a');
+    expect(await promoted.handler({ id: inputId }, null, source)).toMatchObject({ ok: true, active: true, renderingReady: true });
+
+    // Unoffered random UUID, wrong conversation target, wrong 16-hex clf command, and unpromoted /app fail closed.
+    const unoffered = makeMain(resumedUrl);
+    expect(await unoffered.handler({ id: inputId }, null, source)).toMatchObject({ ok: false, error: 'visibility_wrong_command' });
+    const wrongConv = makeMain(resumedUrl, 'aaaaaaaaaaaaaaaa');
+    expect(await wrongConv.handler({ id: inputId }, null, source)).toMatchObject({ ok: false, error: 'visibility_wrong_command' });
+    const wrongCmd = makeMain(resumedUrl, '1d3c03bcadf00f5b');
+    expect(await wrongCmd.handler({ id: 'fedcba9876543210' }, null, source)).toMatchObject({ ok: false, error: 'visibility_wrong_command' });
+    const unpromoted = makeMain('https://gemini.google.com/app?clf=a620611e99eba12c', '1d3c03bcadf00f5b');
+    expect(await unpromoted.handler({ id: inputId }, null, source)).toMatchObject({ ok: false, error: 'visibility_wrong_command' });
   });
 });
 

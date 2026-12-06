@@ -21,6 +21,10 @@ import { registerCoreTools } from './tools-core.js';
 import { registerDesktopTools } from './tools-desktop.js';
 import { registerPluginTools } from './tools-plugins.js';
 import { registerCodeMode } from './code-mode-tool.js';
+import { getGeminiPrimeExecGuard } from './gemini-prime-exec-guard.js';
+import { inboundIsLocalBridge } from './inbound.js';
+import { GEMINI_PRIME_EXEC_READONLY_TOOLS } from '../session/gemini-prime-instructions.js';
+import { getConfig } from '../config.js';
 import { surfaceDefinition, type SurfaceId } from './surfaces.js';
 import { serverInstructions } from './instructions.js';
 import { APP_VERSION } from './../version.js';
@@ -71,7 +75,55 @@ export function buildServer(ctx: ToolContext, surface: SurfaceId, observe?: (con
     if (surface === 'core') registerCoreTools(nested);
     else registerDesktopTools(nested);
     return nested.invokeNested(name, args, parent);
-  }, { windowsDesktop: surface === 'desktop' && process.platform === 'win32', surface });
+  }, {
+    windowsDesktop: surface === 'desktop' && process.platform === 'win32',
+    surface,
+    ...(surface === 'core' ? {
+      extraLocalBridgeTools: () => {
+        if (registrar.descriptions().some(tool => tool.name === 'find')) return [];
+        const live = liveContext();
+        if (!live.caps.search) return [];
+        const probe = createRegistrar(null, { ...withManagedSkills(live), exposedFind: true }, 'core');
+        registerCoreTools(probe);
+        const findDesc = probe.descriptions().find(tool => tool.name === 'find');
+        if (!findDesc) return [];
+        return [{
+          description: findDesc,
+          invoke: (args, parent) => {
+            const current = liveContext();
+            const nested = createRegistrar(null, { ...withManagedSkills(current), exposedFind: true }, 'core');
+            registerCoreTools(nested);
+            return nested.invokeNested('find', args, parent);
+          }
+        }];
+      },
+      resolveChildPolicy: (parent) => {
+        if (!inboundIsLocalBridge()) return null;
+        const execGuard = getGeminiPrimeExecGuard(parent.caller.requestId);
+        if (!execGuard) return null;
+        return {
+          allowedTools: execGuard.allowedTools,
+          validateChild: async (name, args) => {
+            const reason = await execGuard.validateChild(name, args);
+            if (reason !== null) return reason;
+            if (!GEMINI_PRIME_EXEC_READONLY_TOOLS.has(name)) {
+              return `${name} is not permitted in Gemini Prime read-only exec.`;
+            }
+            const live = liveContext();
+            const sessionLive = live.sessionTools ?? getConfig().sessions.record;
+            const permitted =
+              name === 'read' ? (live.caps.read || live.caps.browse || live.caps.metadata) :
+              name === 'find' ? live.caps.search :
+              name === 'view_image' ? live.caps.read :
+              name === 'read_session_document' ? (live.caps.read && sessionLive) :
+              name === 'inspect_session_document' ? (live.caps.read && sessionLive && getConfig().ui.geminiContextMode === true) :
+              false;
+            return permitted ? null : `${name} is disabled under current permissions.`;
+          }
+        };
+      }
+    } : {})
+  });
 
   // Cheap self-check on a property the tests assert and the design depends on: a surface
   // may register fewer tools than it declares — permissions decide that — but it may never

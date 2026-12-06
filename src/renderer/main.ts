@@ -75,6 +75,7 @@ import type { SwarmState } from '../shared/session.js';
 import { $, ago, disclosureChevron, el, elapsedDurationText, icon, paintWhenShown, run, shortAgo, toast } from './dom.js';
 import { chatApply, chatGhostBrowserAttention, chatSettingsPatch, chatVisible, initChat, openChatSearch, openChatView, openFeedback, openScheduledChat } from './chat.js';
 import { setGeminiActiveSlot } from './gemini-models.js';
+import { geminiAccountTierLabel, isGeminiAccountTier } from '../shared/gemini-account-routing.js';
 import { publishStopNoticeTexts } from './stop-notices.js';
 import { publishMainTexts } from './main-texts.js';
 import { paintSharedTunnel } from './tunnel-warning.js';
@@ -178,7 +179,7 @@ const paintGeminiEnrollmentStatus = (status: GeminiEnrollmentStatus) => {
   $<HTMLButtonElement>('geminiEnrollToggle').textContent = status.paused ? 'Resume' : 'Pause';
 
   const composerSlotLabel = (slot: GeminiEnrollmentStatus['slots'][number]): string => {
-    const tierTag = slot.tier === 'ultra' ? 'Ultra' : 'Pro';
+    const tierTag = geminiAccountTierLabel(slot.tier);
     return slot.label.toLowerCase().includes(tierTag.toLowerCase()) ? slot.label : `${slot.label} · ${tierTag}`;
   };
   const activeOptions = (includeInvalid: boolean, compact = false) => {
@@ -228,7 +229,8 @@ $('geminiEnrollStart').addEventListener('click', async () => {
   const button = $<HTMLButtonElement>('geminiEnrollStart');
   button.disabled = true;
   try {
-    const tier = $<HTMLSelectElement>('geminiEnrollTier').value === 'ultra' ? 'ultra' : 'pro';
+    const tier = $<HTMLSelectElement>('geminiEnrollTier').value;
+    if (!isGeminiAccountTier(tier)) return;
     const name = $<HTMLInputElement>('geminiEnrollName').value.trim();
     const result = await run(api.startGeminiEnrollment(tier, name || undefined));
     geminiEnrollStatus.textContent = result?.state === 'awaiting-extension'
@@ -528,6 +530,7 @@ function endCapsuleMorph(): void {
  * still missing). In every other state it opens the details, where Disconnect and the reasons live.
  */
 async function connectionCapsuleAction(): Promise<void> {
+  if (state?.nativeIsolation) return;
   // It says Connect, so it connects, with or without the details open.
   if (state?.status.state === 'disconnected' && !geminiBridgeReady(state)) {
     setConnectionPopover(false);
@@ -1066,6 +1069,27 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
   const previous: AppState['config'] = requestedSettings
     ? { ...state.config, ...requestedSettings }
     : state.config;
+  if (state.nativeIsolation) {
+    // Use actual Settings controls, but send the exact acknowledged snapshot
+    // with only permitted preferences changed. The main process independently
+    // validates both snapshots and the immutable security ceiling.
+    const patch: SettingsPatch = {
+      connectorSuffix: previous.connectorSuffix ?? '', capabilities: previous.capabilities,
+      readOnly: previous.readOnly, commandAllowlist: previous.commandAllowlist,
+      tunnel: previous.tunnel, sessions: previous.sessions, compaction: previous.compaction,
+      multiAgent: previous.multiAgent, goal: previous.goal, mcp: previous.mcp,
+      controlApi: previous.controlApi, projects: previous.projects,
+      ui: { ...previous.ui, theme: over.theme ?? previous.ui.theme,
+        appearance: over.appearance ?? previous.ui.appearance,
+        dualBrainVerify: $<HTMLInputElement>('dualBrainVerify').checked,
+        geminiWorkerFirst: $<HTMLInputElement>('geminiWorkerFirst').checked,
+        geminiContextMode: $<HTMLInputElement>('geminiContextMode').checked }
+    };
+    requestedSettings = patch;
+    const work = settingsSaveQueue.then(() => saveSnapshot(patch, previous), () => saveSnapshot(patch, previous));
+    settingsSaveQueue = work.then(() => undefined, () => undefined);
+    return work;
+  }
   const commandAllowlist = readCommandAllowlist();
   if (!commandAllowlist) return Promise.resolve(false);
   const capabilities = { ...previous.capabilities };
@@ -1103,6 +1127,9 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
       ...previous.ui,
       ...(includeGeminiChatMode ? { geminiChatMode: nextGeminiChatMode } : {}),
       dualBrainVerify: $<HTMLInputElement>('dualBrainVerify').checked,
+      geminiWorkerFirst: $<HTMLInputElement>('geminiWorkerFirst').checked,
+      geminiContextMode: $<HTMLInputElement>('geminiContextMode').checked,
+      geminiCodeMode: $<HTMLInputElement>('geminiCodeMode').checked,
       geminiQuotaAutopilot: $<HTMLInputElement>('geminiQuotaAutopilot').checked,
       projectLock: $<HTMLInputElement>('projectLockSetting').checked,
       defaultChatModel: $<HTMLSelectElement>('defaultChatModel').value || undefined,
@@ -1250,11 +1277,20 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']):
       $<HTMLInputElement>('secretsShield').checked = state.config.ui.secretsShield !== false;
     }
     if (state && (!requestedSettings || requestedSettings.ui.geminiQuotaAutopilot === patch.ui.geminiQuotaAutopilot)) {
-      $<HTMLInputElement>('geminiQuotaAutopilot').checked = state.config.ui.geminiQuotaAutopilot !== false;
+      $<HTMLInputElement>('geminiQuotaAutopilot').checked = state.config.ui.geminiQuotaAutopilot === true;
     }
     if (state && (!requestedSettings || requestedSettings.ui.dualBrainVerify === patch.ui.dualBrainVerify)) {
       $<HTMLInputElement>('dualBrainVerify').checked = state.config.ui.dualBrainVerify === true;
       chatApply(state, state.config);
+    }
+    if (state && (!requestedSettings || requestedSettings.ui.geminiWorkerFirst === patch.ui.geminiWorkerFirst)) {
+      $<HTMLInputElement>('geminiWorkerFirst').checked = state.config.ui.geminiWorkerFirst === true;
+    }
+    if (state && (!requestedSettings || requestedSettings.ui.geminiContextMode === patch.ui.geminiContextMode)) {
+      $<HTMLInputElement>('geminiContextMode').checked = state.config.ui.geminiContextMode === true;
+    }
+    if (state && (!requestedSettings || requestedSettings.ui.geminiCodeMode === patch.ui.geminiCodeMode)) {
+      $<HTMLInputElement>('geminiCodeMode').checked = state.config.ui.geminiCodeMode === true;
     }
     if (state && (!requestedSettings || requestedSettings.ui.projectLock === patch.ui.projectLock)) {
       $<HTMLInputElement>('projectLockSetting').checked = state.config.ui.projectLock === true;
@@ -2221,13 +2257,28 @@ function apply(next: AppState): void {
   );
   applyChecked(
     $<HTMLInputElement>('geminiQuotaAutopilot'),
-    config.ui.geminiQuotaAutopilot !== false,
-    previousState ? previousState.config.ui.geminiQuotaAutopilot !== false : undefined
+    config.ui.geminiQuotaAutopilot === true,
+    previousState ? previousState.config.ui.geminiQuotaAutopilot === true : undefined
   );
   applyChecked(
     $<HTMLInputElement>('dualBrainVerify'),
     config.ui.dualBrainVerify === true,
     previousState ? previousState.config.ui.dualBrainVerify === true : undefined
+  );
+  applyChecked(
+    $<HTMLInputElement>('geminiWorkerFirst'),
+    config.ui.geminiWorkerFirst === true,
+    previousState ? previousState.config.ui.geminiWorkerFirst === true : undefined
+  );
+  applyChecked(
+    $<HTMLInputElement>('geminiContextMode'),
+    config.ui.geminiContextMode === true,
+    previousState ? previousState.config.ui.geminiContextMode === true : undefined
+  );
+  applyChecked(
+    $<HTMLInputElement>('geminiCodeMode'),
+    config.ui.geminiCodeMode === true,
+    previousState ? previousState.config.ui.geminiCodeMode === true : undefined
   );
   applyChecked(
     $<HTMLInputElement>('projectLockSetting'),
@@ -2464,6 +2515,21 @@ function apply(next: AppState): void {
 
   chatApply(next, previousState?.config);
 
+  if (next.nativeIsolation) {
+    const label = document.getElementById('sidebarConnectionLabel')!;
+    label.textContent = 'Isolation — disconnected';
+    label.title = 'Diagnostic only · ' + next.nativeIsolation.runId;
+    $('sidebarConnection').setAttribute('aria-label', label.textContent);
+    // Main IPC remains the authority. Disable obvious unsafe Settings controls
+    // so changing a disabled preference cannot look like a successful save.
+    const safe = new Set(['dualBrainVerify', 'geminiWorkerFirst', 'geminiContextMode']);
+    for (const control of document.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+      '.panel:not(#appearancePanel) input, .panel:not(#appearancePanel) select, .panel:not(#appearancePanel) textarea')) {
+      if (!safe.has(control.id) && control.id !== 'settingsFind') control.disabled = true;
+    }
+    $('sidebarConnection').setAttribute('aria-disabled', 'true');
+    $<HTMLButtonElement>('sidebarConnection').disabled = true;
+  }
   applying = false;
 }
 
@@ -3401,6 +3467,9 @@ for (const id of [
   'secretsShield',
   'geminiQuotaAutopilot',
   'dualBrainVerify',
+  'geminiWorkerFirst',
+  'geminiContextMode',
+  'geminiCodeMode',
   'tunnelKind',
   'tunnelId',
   'desktopTunnelId',
@@ -3514,7 +3583,7 @@ function paletteKeys(name: string): string[] {
 void (async () => {
   await refresh();
   // A first run has nothing set up, so open on the wizard rather than an empty Home.
-  showTab(state && missingStep(state)?.step === 'folder' ? 'setup' : 'chat');
+  showTab((state as AppState | null)?.nativeIsolation ? 'appearance' : state && missingStep(state)?.step === 'folder' ? 'setup' : 'chat');
   // What's New after a real update (#1172); a first run on the Setup wizard has nothing new to show.
   const started = state as AppState | null;
   if (started && missingStep(started)?.step !== 'folder') initWhatsNew(started.update.current, started.config.ui.lastSeenVersion);
@@ -3531,4 +3600,7 @@ void (async () => {
   paintFeedEmpty();
   const swarm = await run(api.getSwarm());
   if (swarm) paintAgentFilter(swarm);
+  // Only the isolated preload exposes this channel. Report that the actual
+  // renderer received and applied its state, not merely that loadFile resolved.
+  if ((state as AppState | null)?.nativeIsolation) await api.nativeIsolationReady?.();
 })();

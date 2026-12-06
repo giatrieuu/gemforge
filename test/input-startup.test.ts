@@ -7,7 +7,7 @@ vi.mock('../src/main/bridge.js', () => ({ bridgeStatus: async () => ports.browse
 vi.mock('../src/main/browser.js', () => ({ openInPreferredBrowser: ports.open, isPreferredBrowserRunning: async () => ports.running }));
 vi.mock('../src/main/config.js', () => ({ getConfig: () => ({ ui: { backgroundChats: ports.backgroundChats } }) }));
 vi.mock('../src/main/session/input.js', () => ({ enqueueInput: ports.enqueue, cancelInput: ports.cancel, noteInputStartupError: ports.note, listInputs: async () => ports.rows }));
-import { sendDesktopInput, cancelDesktopInput, retryQueuedInputBrowser, resetInputStartupForTests, stopInputStartup } from '../src/main/session/start-input.js';
+import { sendDesktopInput, cancelDesktopInput, retryQueuedInputBrowser, resetInputStartupForTests, stopInputStartup, ensureGeminiLocalMcpReady } from '../src/main/session/start-input.js';
 const request: InputArgs = { id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', sessionId: null, text: 'Please start', mode: 'auto', dueAt: 0, model: null, reasoningEffort: null };
 beforeEach(() => {
   vi.resetAllMocks(); resetInputStartupForTests();
@@ -32,15 +32,12 @@ it('accepts input before readiness, but waits for the connector before opening t
   await pending;
   expect(ports.enqueue).toHaveBeenCalledTimes(1); expect(ports.listeners.size).toBe(0);
 });
-it('uses local MCP readiness and a Gemini URL for an accepted Gemini opening input', async () => {
+it('uses local MCP readiness and the paired companion without launching a default-profile Gemini URL', async () => {
   ports.status = { state: 'disconnected', detail: 'Local MCP bridge ready', localMcpReady: true };
   await sendDesktopInput({ ...request, provider: 'gemini' });
-  await vi.waitFor(() => expect(ports.open).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(ports.note).toHaveBeenCalledWith(request.id, null));
   expect(ports.connect).toHaveBeenCalledWith('gemini');
-  const url = new URL(ports.open.mock.calls[0]![0]);
-  expect(url.origin).toBe('https://gemini.google.com');
-  expect(url.pathname).toBe('/app');
-  expect(url.searchParams.get('cos-input')).toBe(request.id);
+  expect(ports.open).not.toHaveBeenCalled();
 });
 it('does not treat a connected remote tunnel as Gemini local MCP readiness', async () => {
   ports.status = { state: 'connected', detail: 'Remote tunnel ready', localMcpReady: false };
@@ -170,4 +167,35 @@ it.each(['cancel', 'shutdown'])('revokes explicit retry before readiness on %s',
   expect(await retry).toBeNull();
   expect(ports.open).toHaveBeenCalledTimes(1);
   if (action === 'shutdown') await expect(sendDesktopInput({ ...request, id: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff' })).rejects.toThrow('shutting down');
+});
+
+it('LIVE-B4: ensureGeminiLocalMcpReady resolves once localMcpReady is true even while remote tunnel is connecting', async () => {
+  ports.status = { state: 'disconnected', detail: '', localMcpReady: false };
+  let finishTunnel!: () => void;
+  ports.connect.mockImplementationOnce(() => new Promise<void>(resolve => { finishTunnel = resolve; }));
+  const pending = ensureGeminiLocalMcpReady(5_000);
+  await vi.waitFor(() => expect(ports.listeners.size).toBe(1));
+  expect(ports.connect).toHaveBeenCalledWith('gemini');
+  ports.status = { state: 'connecting-tunnel', detail: 'Starting optional hybrid tunnel', localMcpReady: true };
+  for (const listener of ports.listeners) listener();
+  await expect(pending).resolves.toBeUndefined();
+  expect(ports.listeners.size).toBe(0);
+  expect(ports.bridge).toHaveBeenCalledTimes(1);
+  finishTunnel();
+});
+
+it('LIVE-B4: ensureGeminiLocalMcpReady fails closed on setup error, timeout, or shutdown without leaking listeners', async () => {
+  ports.status = { state: 'disconnected', detail: 'Add a folder before connecting.', localMcpReady: false };
+  await expect(ensureGeminiLocalMcpReady(5_000)).rejects.toThrow('Add a folder before connecting.');
+  expect(ports.listeners.size).toBe(0);
+
+  ports.status = { state: 'starting-server', detail: 'Starting...', localMcpReady: false };
+  await expect(ensureGeminiLocalMcpReady(30)).rejects.toThrow('Local MCP did not become ready');
+  expect(ports.listeners.size).toBe(0);
+
+  const waiting = ensureGeminiLocalMcpReady(5_000);
+  await vi.waitFor(() => expect(ports.listeners.size).toBe(1));
+  stopInputStartup();
+  await expect(waiting).rejects.toThrow('shutting down');
+  expect(ports.listeners.size).toBe(0);
 });

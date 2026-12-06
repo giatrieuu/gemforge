@@ -222,7 +222,11 @@ let closing = false;
  * body unchanged; durability is a transport concern, not a protocol fork.
  */
 let commandAckOutbox = [];
-let ackingCommands = false;
+let commandAckDrainFlight = null;
+// An exact in-memory receipt may be drained by maintenance while its caller
+// is awaiting storage. Preserve the actual reply only for that object, not a
+// reusable command ID or a new document.
+const inputAckResults = new WeakMap();
 
 /**
  * Which ChatGPT conversation each browser tab currently represents.
@@ -411,7 +415,7 @@ async function loadOnce() {
     const session = await chrome.storage.session.get(['geminiMainGrant', 'geminiOwnedWindowId', 'geminiOwnedTabIds']);
     const grant = session.geminiMainGrant;
     geminiMainGrant = grant && /^[a-f0-9]{64}$/.test(grant.proof) &&
-      ['pro', 'ultra'].includes(grant.tier) && grant.browserId === browserId &&
+      ['pro', 'ultra', 'education'].includes(grant.tier) && grant.browserId === browserId &&
       Number.isInteger(grant.port) && grant.port === port ? grant : null;
     geminiOwnedWindowId = Number.isInteger(session.geminiOwnedWindowId)
       ? session.geminiOwnedWindowId : null;
@@ -436,6 +440,7 @@ async function loadOnce() {
   stopOpenings = stored.stopOpenings && typeof stored.stopOpenings === 'object' && !Array.isArray(stored.stopOpenings)
     ? Object.fromEntries(Object.entries(stored.stopOpenings).filter(([id, row]) => commandMarkerId(id) && row &&
       (row.tab === null || Number.isInteger(row.tab)) && cleanConversationId(row.conversationId) &&
+      (row.provider === undefined || row.provider === 'chatgpt' || row.provider === 'gemini') &&
       typeof row.turnId === 'string' && row.turnId.length > 0 && row.turnId.length <= 256 &&
       Number.isFinite(row.expiresAt) && row.expiresAt > Date.now()).slice(-1000)) : {};
   const live = await chrome.storage.session.get([
@@ -1296,6 +1301,7 @@ async function latchAppDisconnect() {
   geminiOwnedTabIds = [];
   await chrome.storage.session.remove(['geminiMainGrant', 'geminiOwnedWindowId', 'geminiOwnedTabIds']).catch(() => undefined);
   commandRenderScopes.clear();
+  activeGeminiDesktopInputs.clear();
   await renderingLeases(() => activeTabs?.revoke());
   await persist();
 }
@@ -1514,13 +1520,31 @@ function commandAckPayload(id, status, error, conversationId, agent, client, tur
  */
 async function drainCommandAcks(targetId = null) {
   await load();
-  if (ackingCommands || commandAckOutbox.length === 0 || !token) {
-    return { ok: true, pending: commandAckOutbox.length, queued: commandAckOutbox.length > 0 };
+  // An input may enter the outbox while a maintenance drain is in flight.
+  // Join that exact drain instead of acknowledging custody as if MAIN had
+  // committed the receipt. A newly appended row gets at most one next batch.
+  const joined = commandAckDrainFlight;
+  const run = () => {
+    if (commandAckDrainFlight) return commandAckDrainFlight;
+    if (commandAckOutbox.length === 0 || !token) return Promise.resolve(new Map());
+    const flight = drainCommandAckBatch().finally(() => {
+      if (commandAckDrainFlight === flight) commandAckDrainFlight = null;
+    });
+    commandAckDrainFlight = flight;
+    return flight;
+  };
+  let results = await run();
+  if (joined && targetId && !results.has(targetId) && commandAckOutbox.some(entry => entry.id === targetId)) {
+    results = await run();
   }
-  ackingCommands = true;
-  let targetResult = null;
+  const result = results.get(targetId);
+  if (result) return { ...result, pending: commandAckOutbox.length };
+  return { ok: true, pending: commandAckOutbox.length, queued: commandAckOutbox.length > 0 };
+}
+
+async function drainCommandAckBatch() {
+  const results = new Map();
   let changed = false;
-  try {
     for (const entry of [...commandAckOutbox]) {
       if (!entry || typeof entry.id !== 'string' || !entry.id) {
         commandAckOutbox = commandAckOutbox.filter((candidate) => candidate !== entry);
@@ -1529,7 +1553,8 @@ async function drainCommandAcks(targetId = null) {
       }
       const inputReceipt = entry.kind === 'input';
       const payload = inputReceipt ? { id: entry.id, owner: entry.owner, conversationId: entry.conversationId, messageId: entry.messageId,
-        ...(entry.provider === 'gemini' && entry.source ? { provider: 'gemini', source: entry.source } : {}) } : {
+        ...(entry.provider === 'gemini' && entry.source ? { provider: 'gemini', source: entry.source,
+          ...(entry.attachmentProof ? { attachmentProof: entry.attachmentProof } : {}) } : {}) } : {
         ...commandAckPayload(
         entry.id,
         entry.status === 'failed' ? 'failed' : 'sent',
@@ -1544,7 +1569,8 @@ async function drainCommandAcks(targetId = null) {
         ...(entry.provider === 'gemini' && entry.source ? { source: entry.source } : {})
       };
       const result = await call(inputReceipt ? '/input/ack' : '/commands/ack', { method: 'POST', body: JSON.stringify(payload) });
-      if (entry.id === targetId) targetResult = result;
+      results.set(entry.id, result);
+      if (inputReceipt) inputAckResults.set(entry, result);
 
       if (result.ok || result.status === 404 || result.status === 409) {
         if (!inputReceipt && result.ok && result.data?.outcome === 'terminal-failure' && payload.status === 'failed' && !payload.conversationId && entry.source) {
@@ -1574,11 +1600,7 @@ async function drainCommandAcks(targetId = null) {
     if (changed) await persistLive();
     if (commandAckOutbox.length > 0) scheduleRetry();
     else clearRetryIfIdle();
-    if (targetResult) return { ...targetResult, pending: commandAckOutbox.length };
-    return { ok: true, pending: commandAckOutbox.length, queued: commandAckOutbox.length > 0 };
-  } finally {
-    ackingCommands = false;
-  }
+    return results;
 }
 
 async function ackCommand(id, status, error, conversationId, agent, client, source = null, turnId, detail) {
@@ -1639,23 +1661,41 @@ async function retireFailedCommandTab(entry) {
 /** A proven browser send hands only its receipt to the existing durable ACK journal.
  * Replays never read the current tab or send text: the captured owner and conversation
  * remain authoritative after navigation, MV3 suspension and browser/app restart. */
-async function ackDesktopInput(id, owner, conversationId, messageId, geminiSource = undefined) {
+async function ackDesktopInput(id, owner, conversationId, messageId, geminiSource = undefined, attachmentProof = undefined) {
   await load();
   if (!conversationId || typeof messageId !== 'string' || !messageId || messageId.length > 256) return { ok: false, error: 'missing_send_receipt' };
+  if (attachmentProof !== undefined) {
+    if (!geminiSource || !attachmentProof || typeof attachmentProof !== 'object' ||
+        !/^[0-9a-f-]{36}$/i.test(attachmentProof.id) || !/^[0-9a-f]{64}$/.test(attachmentProof.sha256) ||
+        !Number.isSafeInteger(attachmentProof.bytes) || attachmentProof.bytes <= 0 || attachmentProof.bytes > 8 * 1024 * 1024)
+      return { ok: false, error: 'invalid_attachment_receipt' };
+    attachmentProof = { id: attachmentProof.id, sha256: attachmentProof.sha256, bytes: attachmentProof.bytes };
+  }
   const previous = commandAckOutbox.find(entry => entry.kind === 'input' && entry.id === id);
-  if (previous && (previous.owner !== owner || previous.conversationId !== conversationId || previous.messageId !== messageId)) return { ok: false, error: 'conflicting_send_receipt' };
-  if (!previous) {
+  if (previous && (previous.owner !== owner || previous.conversationId !== conversationId || previous.messageId !== messageId ||
+      JSON.stringify(previous.source) !== JSON.stringify(geminiSource) ||
+      JSON.stringify(previous.attachmentProof) !== JSON.stringify(attachmentProof))) return { ok: false, error: 'conflicting_send_receipt' };
+  let receiptEntry = previous;
+  if (!receiptEntry) {
     if (commandAckOutbox.length >= 200) return { ok: false, error: 'receipt_journal_full' };
-    commandAckOutbox.push({ kind: 'input', id, owner, conversationId, messageId,
-      ...(geminiSource ? { provider: 'gemini', source: geminiSource } : {}), queuedAt: Date.now() });
+    receiptEntry = { kind: 'input', id, owner, conversationId, messageId,
+      ...(geminiSource ? { provider: 'gemini', source: geminiSource, ...(attachmentProof ? { attachmentProof } : {}) } : {}), queuedAt: Date.now() };
+    commandAckOutbox.push(receiptEntry);
   }
   await persistLive();
   scheduleRetry();
-  const result = await drainCommandAcks(id);
+  const drained = await drainCommandAcks(id);
+  const result = inputAckResults.get(receiptEntry) ?? drained;
   if (result.ok && result.data?.ok === false) return result;
   if (!result.ok && !commandAckOutbox.some(entry => entry.kind === 'input' && entry.id === id)) return result;
-  // Custody, not a network response, is the page's completion boundary.
-  return { ok: true, data: { ok: true }, queued: commandAckOutbox.some(entry => entry.kind === 'input' && entry.id === id) };
+  // Custody is enough to retire the draft, NOT enough to authorize Prime MCP.
+  // Only MAIN's actual response for this receipt can confirm the tool lease.
+  const queued = commandAckOutbox.some(entry => entry.kind === 'input' && entry.id === id);
+  const exactPrime = !queued && geminiSource && receiptEntry.source &&
+    geminiSource.tab === receiptEntry.source.tab && geminiSource.documentId === receiptEntry.source.documentId &&
+    geminiSource.navigationEpoch === receiptEntry.source.navigationEpoch && ownsDocument(geminiSource) &&
+    result.ok && result.data?.geminiPrime === true;
+  return { ok: true, data: { ok: true, ...(exactPrime ? { geminiPrime: true } : {}) }, queued };
 }
 
 /**
@@ -2084,9 +2124,10 @@ async function restoreMainGeminiGrant(forceDiscover = false) {
     const result = await verifyMainGeminiProfile(begin.data?.challenge, current);
     // The browser is bound to the specific native-approved tier. A reopened Ultra
     // profile must never silently renew as Pro, or receive a Pro worker placement.
-    if (!result.ok || !['pro', 'ultra'].includes(begin.data?.tier) ||
+    if (!result.ok || !['pro', 'ultra', 'education'].includes(begin.data?.tier) ||
         result.data?.tier !== begin.data.tier || !/^[a-f0-9]{64}$/.test(result.data.proof || '') || !current()) return;
-    const grant = { proof: result.data.proof, tier: result.data.tier, browserId: owner, port: approvedPort };
+    const grant = { proof: result.data.proof, tier: result.data.tier, browserId: owner, port: approvedPort,
+      ...(typeof result.data.slotId === 'string' ? { slotId: result.data.slotId } : {}) };
     await chrome.storage.session.set({ geminiMainGrant: grant });
     if (current()) {
       geminiMainGrant = grant;
@@ -2290,6 +2331,7 @@ async function prepareMainGeminiWindow(popupWindowId = null) {
       return { ok: false, error: 'gemini_owned_window_absence_unverified' };
     if (allWindows.some(window => window?.id === oldId))
       return { ok: false, error: 'gemini_owned_window_changed' };
+    if (geminiOwnedWindowId !== oldId) return { ok: false, error: 'gemini_owned_window_race' };
     try {
       await chrome.storage.session.remove(['geminiOwnedWindowId', 'geminiOwnedTabIds']);
     } catch {
@@ -2370,55 +2412,99 @@ async function autoAdoptCleanMainGeminiWindow() {
   if (!mainGeminiGrantPresent() || typeof chrome.windows?.getAll !== 'function' ||
       typeof chrome.storage?.session?.set !== 'function') return null;
   const grant = geminiMainGrant;
-  const cleanTab = typeof isCleanGeminiWindowTab === 'function' ? isCleanGeminiWindowTab : tab => {
-    if (!tab || !Number.isInteger(tab.id) || tab.id < 0 || tab.pinned || tab.incognito) return false;
-    const pureGeminiUrl = rawUrl => typeof isGeminiUrl === 'function'
-      ? isGeminiUrl(rawUrl || '')
-      : /^https:\/\/gemini\.google\.com(?:\/|$)/i.test(String(rawUrl || ''));
-    const pendingOk = rawUrl => pureGeminiUrl(rawUrl) ||
-      /^https:\/\/gemini\.google\.com(?:\/(?:app(?:\/[0-9a-f]{16})?\/?)?(?:[?#].*)?)?$/i.test(String(rawUrl || ''));
-    return tab.pendingUrl ? pendingOk(tab.pendingUrl) && (!tab.url || tab.url === 'about:blank' || pendingOk(tab.url)) : pureGeminiUrl(tab.url);
-  };
-  const allWindows = await chrome.windows.getAll({ populate: true }).catch(() => null);
-  if (!Array.isArray(allWindows) || grant !== geminiMainGrant || !mainGeminiGrantPresent()) return null;
-  if (Number.isInteger(geminiOwnedWindowId)) {
-    const oldId = geminiOwnedWindowId;
-    const currentOwned = allWindows.find(win => win?.id === oldId);
-    if (currentOwned) {
-      if (currentOwned.incognito || currentOwned.type !== 'normal' ||
-          !Array.isArray(currentOwned.tabs) || !currentOwned.tabs.length ||
-          !currentOwned.tabs.every(cleanTab)) return null;
-      const refreshedTabIds = currentOwned.tabs.map(tab => tab.id).slice(-200);
+  const active = autoAdoptCleanMainGeminiWindow._flight;
+  if (active && active.grant === grant) return active.promise;
+  const run = (async () => {
+    const cleanTab = typeof isCleanGeminiWindowTab === 'function' ? isCleanGeminiWindowTab : tab => {
+      if (!tab || !Number.isInteger(tab.id) || tab.id < 0 || tab.pinned || tab.incognito) return false;
+      const pureGeminiUrl = rawUrl => typeof isGeminiUrl === 'function'
+        ? isGeminiUrl(rawUrl || '')
+        : /^https:\/\/gemini\.google\.com(?:\/|$)/i.test(String(rawUrl || ''));
+      const pendingOk = rawUrl => pureGeminiUrl(rawUrl) ||
+        /^https:\/\/gemini\.google\.com(?:\/(?:app(?:\/[0-9a-f]{16})?\/?)?(?:[?#].*)?)?$/i.test(String(rawUrl || ''));
+      return tab.pendingUrl ? pendingOk(tab.pendingUrl) && (!tab.url || tab.url === 'about:blank' || pendingOk(tab.url)) : pureGeminiUrl(tab.url);
+    };
+    const initialOwnedId = Number.isInteger(geminiOwnedWindowId) ? geminiOwnedWindowId : null;
+    const beforeTabIds = new Set(Array.isArray(geminiOwnedTabIds) ? geminiOwnedTabIds : []);
+    const allWindows = await chrome.windows.getAll({ populate: true }).catch(() => null);
+    if (!Array.isArray(allWindows) || grant !== geminiMainGrant || !mainGeminiGrantPresent()) return null;
+    const currentOwnedId = Number.isInteger(geminiOwnedWindowId) ? geminiOwnedWindowId : null;
+    if (currentOwnedId !== initialOwnedId) {
+      // Another authority (e.g. prepareMainGeminiWindow or window close) updated ownership mid-scan.
+      return currentOwnedId !== null ? verifiedGeminiOwnedWindow() : null;
+    }
+    if (initialOwnedId !== null) {
+      const oldId = initialOwnedId;
+      const currentOwned = allWindows.find(win => win?.id === oldId);
+      if (currentOwned) {
+        if (currentOwned.incognito || currentOwned.type !== 'normal' ||
+            !Array.isArray(currentOwned.tabs) || !currentOwned.tabs.length ||
+            !currentOwned.tabs.every(cleanTab)) return null;
+        if (typeof geminiOwnedTabSync !== 'undefined' && geminiOwnedTabSync && typeof geminiOwnedTabSync.then === 'function') {
+          await geminiOwnedTabSync.catch(() => undefined);
+        }
+        if (grant !== geminiMainGrant || geminiOwnedWindowId !== oldId) return null;
+        const snapshotIds = currentOwned.tabs.map(tab => tab.id);
+        const mergeConcurrent = base => {
+          const added = Array.isArray(geminiOwnedTabIds)
+            ? geminiOwnedTabIds.filter(id => Number.isInteger(id) && !beforeTabIds.has(id) && !base.includes(id))
+            : [];
+          return [...base, ...added].slice(-200);
+        };
+        let refreshedTabIds = mergeConcurrent(snapshotIds);
+        try {
+          await chrome.storage.session.set({ geminiOwnedWindowId: oldId, geminiOwnedTabIds: refreshedTabIds });
+        } catch { return null; }
+        if (grant !== geminiMainGrant || geminiOwnedWindowId !== oldId) return null;
+        const postWriteIds = mergeConcurrent(refreshedTabIds);
+        if (postWriteIds.length !== refreshedTabIds.length || postWriteIds.some((id, index) => id !== refreshedTabIds[index])) {
+          try {
+            await chrome.storage.session.set({ geminiOwnedWindowId: oldId, geminiOwnedTabIds: postWriteIds });
+          } catch { return null; }
+          if (grant !== geminiMainGrant || geminiOwnedWindowId !== oldId) return null;
+          refreshedTabIds = postWriteIds;
+        }
+        geminiOwnedTabIds = refreshedTabIds;
+        return verifiedGeminiOwnedWindow();
+      }
+      if (typeof chrome.storage?.session?.remove !== 'function') return null;
+      if (grant !== geminiMainGrant || geminiOwnedWindowId !== oldId) return null;
       try {
-        await chrome.storage.session.set({ geminiOwnedWindowId: oldId, geminiOwnedTabIds: refreshedTabIds });
+        await chrome.storage.session.remove(['geminiOwnedWindowId', 'geminiOwnedTabIds']);
       } catch { return null; }
       if (grant !== geminiMainGrant || geminiOwnedWindowId !== oldId) return null;
-      geminiOwnedTabIds = refreshedTabIds;
-      return verifiedGeminiOwnedWindow();
+      geminiOwnedWindowId = null;
+      geminiOwnedTabIds = [];
     }
-    if (typeof chrome.storage?.session?.remove !== 'function') return null;
+    const candidates = allWindows.filter(win => win && Number.isInteger(win.id) && !win.incognito &&
+      win.type === 'normal' && ['normal', 'maximized'].includes(win.state) &&
+      Array.isArray(win.tabs) && win.tabs.length > 0 && win.tabs.every(cleanTab));
+    if (candidates.length !== 1) return null;
+    const chosen = candidates[0];
+    const adoptedTabIds = chosen.tabs.map(tab => tab.id).slice(-200);
+    if (grant !== geminiMainGrant || geminiOwnedWindowId !== null) {
+      return grant === geminiMainGrant && geminiOwnedWindowId === chosen.id ? verifiedGeminiOwnedWindow() : null;
+    }
     try {
-      await chrome.storage.session.remove(['geminiOwnedWindowId', 'geminiOwnedTabIds']);
+      await chrome.storage.session.set({ geminiOwnedWindowId: chosen.id, geminiOwnedTabIds: adoptedTabIds });
     } catch { return null; }
-    if (grant !== geminiMainGrant || geminiOwnedWindowId !== oldId) return null;
-    geminiOwnedWindowId = null;
-    geminiOwnedTabIds = [];
-  }
-  const candidates = allWindows.filter(win => win && Number.isInteger(win.id) && !win.incognito &&
-    win.type === 'normal' && ['normal', 'maximized'].includes(win.state) &&
-    Array.isArray(win.tabs) && win.tabs.length > 0 && win.tabs.every(cleanTab));
-  if (candidates.length !== 1) return null;
-  const chosen = candidates[0];
-  const adoptedTabIds = chosen.tabs.map(tab => tab.id).slice(-200);
-  try {
-    await chrome.storage.session.set({ geminiOwnedWindowId: chosen.id, geminiOwnedTabIds: adoptedTabIds });
-  } catch { return null; }
-  if (grant !== geminiMainGrant || geminiOwnedWindowId !== null) return null;
-  geminiOwnedWindowId = chosen.id;
-  geminiOwnedTabIds = adoptedTabIds;
-  return verifiedGeminiOwnedWindow();
+    if (grant !== geminiMainGrant) return null;
+    if (geminiOwnedWindowId !== null) {
+      return geminiOwnedWindowId === chosen.id ? verifiedGeminiOwnedWindow() : null;
+    }
+    geminiOwnedWindowId = chosen.id;
+    geminiOwnedTabIds = adoptedTabIds;
+    return verifiedGeminiOwnedWindow();
+  })();
+  const entry = { grant, promise: run };
+  autoAdoptCleanMainGeminiWindow._flight = entry;
+  run.finally(() => {
+    if (autoAdoptCleanMainGeminiWindow._flight === entry) autoAdoptCleanMainGeminiWindow._flight = null;
+  }).catch(() => undefined);
+  return run;
 }
 let mainGeminiPlacement = Promise.resolve();
+let geminiPrepareWindowFlight = null;
 function serializeMainGeminiPlacement(place) {
   const next = mainGeminiPlacement.then(place);
   mainGeminiPlacement = next.catch(() => false);
@@ -2439,7 +2525,8 @@ async function placeMainGeminiWorker(raw, id, revivalUrl = null, reserveOpening 
     /^ultra:[A-Za-z0-9._:-]{1,64}$/i.test(model || '') ? 'ultra' :
     ['neon', 'argon', 'hydrogen'].includes(model) ||
       /^pro-(?:g[1-9][0-9]?|ng)-[a-z][a-z0-9-]{0,47}$/i.test(model || '') ||
-      /^pro:[A-Za-z0-9._:-]{1,64}$/i.test(model || '') ? 'pro' : null;
+      /^pro:[A-Za-z0-9._:-]{1,64}$/i.test(model || '') ? 'pro' :
+      /^education-(?:g[1-9][0-9]?|ng)-[a-z][a-z0-9-]{0,47}$/i.test(model || '') ? 'education' : null;
   const isResume = raw.resume === true;
   const validEffort = isResume ? ['low', 'medium', 'high'].includes(effort) : effort === 'high';
   // Reconciliation of a revival already proved the exact broker worker and tier.
@@ -2450,7 +2537,7 @@ async function placeMainGeminiWorker(raw, id, revivalUrl = null, reserveOpening 
   // Re-read Chrome after broker handout. A window that lost focus while the
   // poll was in flight cannot create a worker tab. Never take OS focus here.
   let owned = await verifiedGeminiOwnedWindow();
-  if (!owned && isResume && geminiOwnedWindowId === null && typeof autoAdoptCleanMainGeminiWindow === 'function') {
+  if (!owned && isResume && typeof autoAdoptCleanMainGeminiWindow === 'function') {
     owned = await autoAdoptCleanMainGeminiWindow().catch(() => null);
   }
   if (!geminiWindowReady(owned) || grant !== geminiMainGrant) return false;
@@ -2678,6 +2765,10 @@ async function reconcileBackgroundWindow(policy) {
   const managed = new Set((Array.isArray(policy.managedConversations) ? policy.managedConversations : []).map(cleanConversationId).filter(Boolean));
   const inputIds = new Set((Array.isArray(policy.inputs) ? policy.inputs : []).map(input => input?.id).filter(id => typeof id === 'string'));
   const owns = tab => {
+    // Gemini has its own authenticated, profile-bound window owner. A shared
+    // managed-conversation list is not permission to move its tabs into the
+    // generic ChatGPT background window/group (which can destroy the old window).
+    if (!isChatGptUrl(tab.pendingUrl || tab.url || '')) return false;
     if (managed.has(conversationForTab(tab))) return true;
     try {
       const url = new URL(tab.pendingUrl || tab.url || '');
@@ -2917,6 +3008,28 @@ function renderingLeases(change) {
 }
 /** ChatGPT worker/resume commands granted FocusEmulation on redeem until ACKed or unlisted. */
 const commandRenderScopes = new Set();
+const activeGeminiDesktopInputs = new Map();
+function rememberOfferedGeminiInput(id, conversationId) {
+  if (!id || typeof id !== 'string') return;
+  const now = Date.now();
+  for (const [key, row] of activeGeminiDesktopInputs) {
+    if (now - row.at > 180_000) activeGeminiDesktopInputs.delete(key);
+  }
+  if (activeGeminiDesktopInputs.size >= 64 && !activeGeminiDesktopInputs.has(id)) {
+    activeGeminiDesktopInputs.delete(activeGeminiDesktopInputs.keys().next().value);
+  }
+  activeGeminiDesktopInputs.set(id, {
+    conversationId: typeof conversationId === 'string' && conversationId ? conversationId.toLowerCase() : null,
+    at: now
+  });
+}
+function releaseDesktopInputRenderScope(id) {
+  if (!id) return;
+  activeGeminiDesktopInputs.delete(id);
+  if (commandRenderScopes.delete(id)) {
+    void renderingLeases(() => activeTabs?.set(`command:${id}`, [])).catch(() => undefined);
+  }
+}
 function commandRenderEligible(commandId) {
   return candidate => {
     if (!Number.isInteger(candidate?.id) || !isSupportedChatUrl(candidate?.url)) return false;
@@ -2926,7 +3039,13 @@ function commandRenderEligible(commandId) {
       const parsed = new URL(candidate.url);
       const q = parsed.searchParams.get('clf');
       const h = new URLSearchParams(parsed.hash.slice(1)).get('clf');
-      return (!q || !h || q === h) && (q || h) === commandId;
+      if (q || h) return (!q || !h || q === h) && (q || h) === commandId;
+      const iq = parsed.searchParams.get('cos-input');
+      const ih = new URLSearchParams(parsed.hash.slice(1)).get('cos-input');
+      if (iq || ih) return (!iq || !ih || iq === ih) && (iq || ih) === commandId;
+      const offered = activeGeminiDesktopInputs.get(commandId);
+      return Boolean(offered && offered.conversationId === null && Date.now() - offered.at <= 180_000 &&
+        inputOpenings[commandId]?.tab === candidate.id && isGeminiUrl(candidate.url));
     } catch { return false; }
   };
 }
@@ -2935,7 +3054,12 @@ async function pruneCommandRenderScopes(liveCommands) {
   for (const cmdId of [...commandRenderScopes]) {
     if (liveCommands.has(cmdId)) continue;
     commandRenderScopes.delete(cmdId);
+    activeGeminiDesktopInputs.delete(cmdId);
     await renderingLeases(() => activeTabs.set(`command:${cmdId}`, []));
+  }
+  const now = Date.now();
+  for (const [id, row] of activeGeminiDesktopInputs) {
+    if (!liveCommands.has(id) && now - row.at > 15_000) activeGeminiDesktopInputs.delete(id);
   }
 }
 function rememberCommandRenderScope(cmdId) {
@@ -3150,12 +3274,8 @@ function reportUnavailableOpening(id, tab, stage) {
 async function createDesktopInputTab(url, provider, background) {
   if (provider === 'gemini') {
     let owned = await verifiedGeminiOwnedWindow();
-    if (!owned && geminiOwnedWindowId === null && typeof autoAdoptCleanMainGeminiWindow === 'function') {
+    if (!owned && typeof autoAdoptCleanMainGeminiWindow === 'function') {
       owned = await autoAdoptCleanMainGeminiWindow().catch(() => null);
-    }
-    if (!owned && mainGeminiGrantPresent() && geminiOwnedWindowId === null) {
-      const prepared = await prepareMainGeminiWindow().catch(() => null);
-      if (prepared?.ok) owned = await verifiedGeminiOwnedWindow();
     }
     if (owned && Number.isInteger(owned.id)) {
       if (typeof owned.state === 'string' && !['normal', 'maximized'].includes(owned.state) && typeof chrome.windows?.update === 'function') {
@@ -3167,6 +3287,9 @@ async function createDesktopInputTab(url, provider, background) {
       }
       return created;
     }
+    // Preparation is an explicit popup action. Never create a second window
+    // (plus a blank tab), or fall back to the last-focused Chrome window.
+    if (!(PORTS.length === 1 && PORTS[0] === 48765)) throw new Error('gemini_owned_window_not_ready');
   }
   return createChatTab(url, background);
 }
@@ -3218,11 +3341,30 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
     if (!input || !/^[a-f0-9-]{36}$/i.test(input.id)) continue;
     // Missing provider is a legacy ChatGPT row. Never infer it from a route id or another tab.
     const provider = input.provider === 'gemini' ? 'gemini' : 'chatgpt';
-    const providerTabs = tabs.filter(candidate => isProviderChatUrl(candidate.pendingUrl || candidate.url, provider));
     const target = cleanConversationId(input.conversationId);
     if (provider === 'gemini' && target && !/^[a-f0-9]{16}$/i.test(target)) continue;
+    const mainGemini = provider === 'gemini' && !(PORTS.length === 1 && PORTS[0] === 48765);
+    const allProviderTabs = tabs.filter(candidate => isProviderChatUrl(candidate.pendingUrl || candidate.url, provider));
+    let providerTabs = allProviderTabs;
+    if (mainGemini) {
+      if (!mainGeminiGrantPresent()) continue;
+      let window = await verifiedGeminiOwnedWindow();
+      if (!window && typeof autoAdoptCleanMainGeminiWindow === 'function') window = await autoAdoptCleanMainGeminiWindow().catch(() => null);
+      if (!window || !Number.isInteger(window.id)) continue;
+      providerTabs = allProviderTabs.filter(candidate => candidate.windowId === window.id && geminiOwnedTabIds.includes(candidate.id));
+      // Discovery and one native opening may not compete for the same profile.
+      // Do not spend another election until the existing one settles.
+      if (!target && !input.close && (geminiModelCatalogFlight || Object.entries(elections).some(([id, row]) =>
+          id !== input.id && row.provider === 'gemini' && !row.conversationId &&
+          (!Array.isArray(activeIds) || activeIds.includes(id))))) continue;
+      // An existing conversation outside the verified window is not permission
+      // to make a duplicate of it in another window.
+      if (target && allProviderTabs.some(candidate => matchesInput(input, candidate)) &&
+          !providerTabs.some(candidate => matchesInput(input, candidate))) continue;
+    }
     const marker = `cos-input=${encodeURIComponent(input.id)}`;
     const candidates = providerTabs.filter(tab => matchesInput(input, tab));
+    if (mainGemini && target && candidates.length > 1 && !candidates.some(candidate => candidate.id === elections[input.id]?.tab)) continue;
     let tab = candidates.sort((a, b) => a.id - b.id)[0];
     // A new chat's first message cancelled before Send: the tab the app opened for it shows only
     // ChatGPT's start page and stayed open for good (2.1.40 release round). Only that exact, still
@@ -3350,6 +3492,10 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
       if (!target && !project && !branchInput && input.lifetime !== 'temporary-planner') {
         const reusable = new Set(reusableConversations);
         const choices = providerTabs.filter(candidate => !candidate.pinned && !candidate.pendingUrl && modelCatalogTarget?.tab !== candidate.id &&
+          // Gemini chat history remains attached to its own native document.
+          // Only an empty home can be borrowed; never click an ambiguous New Chat
+          // or Notebook control to recycle a conversation for a new input.
+          (!mainGemini || (!conversationForTab(candidate) && isNewChatUrl(candidate.url))) &&
           (recoveredReuse ? candidate.id === recoveredReuse.tab :
             (!conversationForTab(candidate) || reusable.has(conversationForTab(candidate)))))
           .sort((a, b) => Number(!!conversationForTab(a)) - Number(!!conversationForTab(b)) || a.id - b.id);
@@ -3375,6 +3521,7 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
           if (prepared?.ready === true && matchesInput(input, latest)) {
             await elect(input.id, { tab: candidate.id, stage: 'ready', ...(provider === 'gemini' ? { provider } : {}) });
             tab = latest;
+            if (provider === 'gemini') rememberOfferedGeminiInput(input.id, null);
             offerDesktopInput(tab.id, { type: 'clf-desktop-input', id: input.id,
               ...(provider === 'gemini' ? { provider } : {}),
               ...(provider === 'gemini' && (input.geminiChatMode === 'chat' || input.geminiChatMode === 'task') ? { geminiChatMode: input.geminiChatMode } : {}),
@@ -3417,6 +3564,7 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
       tabs.push(tab);
       continue;
     }
+    if (provider === 'gemini') rememberOfferedGeminiInput(input.id, target || null);
     offerDesktopInput(tab.id, { type: 'clf-desktop-input', id: input.id,
       ...(provider === 'gemini' ? { provider } : {}),
       ...(provider === 'gemini' && (input.geminiChatMode === 'chat' || input.geminiChatMode === 'task') ? { geminiChatMode: input.geminiChatMode } : {}),
@@ -3442,16 +3590,43 @@ async function offerStopTurns(requests, background = false) {
   for (const request of requests.slice(0, 40)) {
     if (!request || !commandMarkerId(request.id) || !cleanConversationId(request.conversationId) ||
         typeof request.turnId !== 'string' || !request.turnId || request.turnId.length > 256 || stopOffers.has(request.id)) continue;
+    const provider = request.provider === 'gemini' || (!request.provider && /^[0-9a-f]{16}$/i.test(request.conversationId))
+      ? 'gemini'
+      : 'chatgpt';
+    if (provider === 'gemini' && !/^[0-9a-f]{16}$/i.test(request.conversationId)) continue;
     stopOffers.add(request.id);
     offers.push((async () => {
       const current = () => !Number.isFinite(request.expiresAt) || request.expiresAt > Date.now();
       if (!current()) return;
-      const tabs = await chrome.tabs.query({ url: CHATGPT_TAB_URLS });
+      const mainGemini = provider === 'gemini' && !(PORTS.length === 1 && PORTS[0] === 48765);
+      if (mainGemini && !mainGeminiGrantPresent()) return;
+      const allTabs = await chrome.tabs.query({ url: provider === 'gemini' ? GEMINI_TAB_URLS : CHATGPT_TAB_URLS });
       if (!current()) return;
       let election = stopOpenings[request.id];
-      if (election && (election.conversationId !== request.conversationId || election.turnId !== request.turnId)) return;
-      const matches = tab => conversationFromUrl(tab.pendingUrl || tab.url) === request.conversationId;
-      let tab = election ? tabs.find(candidate => candidate.id === election.tab && matches(candidate)) : tabs.find(matches);
+      if (election && ((election.provider === 'gemini' ? 'gemini' : 'chatgpt') !== provider ||
+          election.conversationId !== request.conversationId || election.turnId !== request.turnId)) return;
+      const matches = tab => {
+        const candidateId = conversationFromUrl(tab.pendingUrl || tab.url);
+        return provider === 'gemini'
+          ? Boolean(candidateId && candidateId.toLowerCase() === request.conversationId.toLowerCase())
+          : candidateId === request.conversationId;
+      };
+      let tabs = allTabs;
+      let ownedGeminiWindow = null;
+      if (mainGemini) {
+        ownedGeminiWindow = await verifiedGeminiOwnedWindow();
+        if (!ownedGeminiWindow && typeof autoAdoptCleanMainGeminiWindow === 'function') {
+          ownedGeminiWindow = await autoAdoptCleanMainGeminiWindow().catch(() => null);
+        }
+        if (ownedGeminiWindow && Number.isInteger(ownedGeminiWindow.id)) {
+          const ownedMatches = allTabs.filter(candidate =>
+            candidate.windowId === ownedGeminiWindow.id && geminiOwnedTabIds.includes(candidate.id) && matches(candidate));
+          if (ownedMatches.length > 0) tabs = ownedMatches;
+        }
+      }
+      let tab = election && Number.isInteger(election.tab)
+        ? tabs.find(candidate => candidate.id === election.tab && matches(candidate))
+        : tabs.find(matches);
       if (!election) {
         // Old app versions may offer an existing document without an absolute lifetime.
         // They cannot authorize an opening that would outlive the owning Stop command.
@@ -3459,25 +3634,50 @@ async function offerStopTurns(requests, background = false) {
           if (!tab) return;
         } else {
           if (Object.keys(stopOpenings).length >= 1000) return;
-          election = { tab: tab?.id ?? null, conversationId: request.conversationId, turnId: request.turnId, expiresAt: request.expiresAt };
+          if (!tab && mainGemini && (!ownedGeminiWindow || !Number.isInteger(ownedGeminiWindow.id))) return;
+          election = {
+            tab: tab?.id ?? null,
+            conversationId: request.conversationId,
+            turnId: request.turnId,
+            expiresAt: request.expiresAt,
+            ...(provider === 'gemini' ? { provider: 'gemini' } : {})
+          };
           stopOpenings[request.id] = election;
           await persistLive();
           if (!current()) return;
           if (!tab) {
             // Spend before Chrome awaits; a lost creation reply must not open another tab.
-            const opened = await createChatTab(`https://chatgpt.com/c/${encodeURIComponent(request.conversationId)}`, background);
-            election.tab = opened.id;
-            await persistLive();
+            try {
+              const opened = provider === 'gemini'
+                ? await createDesktopInputTab(`https://gemini.google.com/app/${encodeURIComponent(request.conversationId)}`, 'gemini', background)
+                : await createChatTab(`https://chatgpt.com/c/${encodeURIComponent(request.conversationId)}`, background);
+              election.tab = opened.id;
+              await persistLive();
+            } catch (err) {
+              if (provider === 'gemini' && err?.message === 'gemini_owned_window_not_ready') {
+                delete stopOpenings[request.id];
+                await persistLive();
+              }
+              throw err;
+            }
             return; // the new document must register and adopt its exact native turn first
           }
         }
       }
       if (!tab) return;
       const key = String(tab.id), documentId = tabDocuments[key], navigationEpoch = tabEpochs[key];
-      if (!documentId || tabConversations[key] !== request.conversationId) return;
+      const boundConversation = tabConversations[key];
+      const sameBound = provider === 'gemini'
+        ? typeof boundConversation === 'string' && boundConversation.toLowerCase() === request.conversationId.toLowerCase()
+        : boundConversation === request.conversationId;
+      if (!documentId || !sameBound) return;
       const source = { tab: tab.id, documentId, navigationEpoch };
       const latest = await chrome.tabs.get(tab.id);
-      if (!current() || !ownsDocument(source) || latest.pendingUrl || conversationFromUrl(latest.url) !== request.conversationId) return;
+      const latestId = conversationFromUrl(latest.url);
+      const sameLatest = provider === 'gemini'
+        ? Boolean(latestId && latestId.toLowerCase() === request.conversationId.toLowerCase())
+        : latestId === request.conversationId;
+      if (!current() || !ownsDocument(source) || latest.pendingUrl || !sameLatest) return;
       await chrome.tabs.sendMessage(tab.id, { type: 'clf-stop-turn', id: request.id,
         conversationId: request.conversationId, turnId: request.turnId }, { documentId });
     })().catch(() => undefined).finally(() => stopOffers.delete(request.id)));
@@ -3794,14 +3994,15 @@ function inspectRequestedModels(request) {
 
 const PASSIVE_GEMINI_CATALOG_INTERVAL_MS = 10 * 60 * 1000;
 let geminiModelCatalogFlight = null;
+let geminiDesktopInputPending = false;
 let lastPassiveGeminiCatalogAt = 0;
 function inspectRequestedGeminiModels(request) {
-  if (!mainGeminiGrantPresent() || geminiModelCatalogFlight) return geminiModelCatalogFlight;
+  if (!mainGeminiGrantPresent() || geminiModelCatalogFlight || geminiDesktopInputPending) return geminiModelCatalogFlight;
   const intent = connectionEpoch, grant = geminiMainGrant;
   const wanted = request && /^[a-f0-9-]{36}$/i.test(request.nonce) && Number.isFinite(request.expiresAt) && Date.now() < request.expiresAt ? request : null;
   if (wanted && wanted.slotId && grant.slotId && grant.slotId !== wanted.slotId) return Promise.resolve();
   if (!wanted && Date.now() - lastPassiveGeminiCatalogAt < PASSIVE_GEMINI_CATALOG_INTERVAL_MS) return Promise.resolve();
-  const current = () => intent === connectionEpoch && token && !disconnected && mainGeminiGrantPresent() && geminiMainGrant === grant &&
+  const current = () => !geminiDesktopInputPending && intent === connectionEpoch && token && !disconnected && mainGeminiGrantPresent() && geminiMainGrant === grant &&
     (!wanted || Date.now() < wanted.expiresAt);
   const waiting = async reason => {
     if (!wanted || !current()) return;
@@ -3813,19 +4014,38 @@ function inspectRequestedGeminiModels(request) {
   };
   geminiModelCatalogFlight = (async () => {
     let owned = await verifiedGeminiOwnedWindow();
-    if (!owned && geminiOwnedWindowId === null && typeof autoAdoptCleanMainGeminiWindow === 'function') {
+    if (!owned && typeof autoAdoptCleanMainGeminiWindow === 'function') {
       owned = await autoAdoptCleanMainGeminiWindow().catch(() => null);
     }
     if (!current()) return;
-    const queried = await chrome.tabs.query({ url: GEMINI_TAB_URLS }).catch(() => []);
+    // Include pending about:blank -> /app navigations, which a URL-filtered
+    // Chrome query can miss before commit. A missed helper is not authority
+    // to create another tab.
+    const queried = await chrome.tabs.query({}).catch(() => null);
+    if (!Array.isArray(queried) || !owned) { await waiting('page_unreachable'); return; }
+    const helperNonce = tab => {
+      try {
+        const url = new URL(tab.pendingUrl || tab.url);
+        const nonce = url.searchParams.get('cos-gemini-catalog');
+        return url.origin === 'https://gemini.google.com' && /^\/app\/?$/.test(url.pathname) && /^[a-f0-9-]{36}$/i.test(nonce || '') ? nonce : null;
+      } catch { return null; }
+    };
     const candidates = queried.filter(tab => catalogCandidateTab(tab) && !tab.pinned && !tab.incognito &&
       !tab.discarded && !tab.frozen && !tab.pendingUrl && isGeminiUrl(tab.url) &&
-      (!Number.isInteger(geminiOwnedWindowId) || tab.windowId === geminiOwnedWindowId));
-    const owner = (await chrome.storage.session.get('geminiModelCatalogOwner').catch(() => ({}))).geminiModelCatalogOwner;
+      isNewChatUrl(tab.url) && tab.windowId === owned.id && geminiOwnedTabIds.includes(tab.id) &&
+      !Object.values(inputOpenings).some(row => row.tab === tab.id) &&
+      !new URL(tab.url).searchParams.has('cos-input') && !new URL(tab.url).searchParams.has('clf'))
+      .sort((a, b) => Number(!!helperNonce(b)) - Number(!!helperNonce(a)) || a.id - b.id);
+    let owner = (await chrome.storage.session.get('geminiModelCatalogOwner').catch(() => ({}))).geminiModelCatalogOwner;
     if (!current()) return;
-    if (wanted && owner?.nonce === wanted.nonce && owner.opening && !candidates.some(t => t.id === owner.tab)) {
-      await waiting('opening');
-      return;
+    if (wanted && owner?.opening) {
+      const recovered = queried.filter(tab => helperNonce(tab) === owner.nonce);
+      // Adopt an exact surviving helper after a service-worker restart; never
+      // grant a second creation on a lost or ambiguous opening result.
+      if (recovered.length === 1 && candidates.some(tab => tab.id === recovered[0].id)) {
+        owner = { nonce: owner.nonce, tab: recovered[0].id };
+        await chrome.storage.session.set({ geminiModelCatalogOwner: owner });
+      } else if (recovered.length) { await waiting('opening'); return; }
     }
     const probes = await Promise.all(candidates.map(candidate => tabReply(candidate.id, { type: 'clf-gemini-model-catalog-state' }).catch(() => null)));
     let tab = candidates.find((candidate, index) => probes[index]?.ready === true &&
@@ -3836,15 +4056,18 @@ function inspectRequestedGeminiModels(request) {
       const firstReason = probes.find(p => p?.reason)?.reason || 'page_unreachable';
       await waiting(firstReason);
       const blocked = ['generating', 'input_busy', 'draft', 'attachments', 'composer_hidden', 'picker_unreadable'];
-      const canOpen = wanted.allowOpen !== false && owner?.nonce !== wanted.nonce &&
+      // A pending/unreachable helper is not evidence that it disappeared.
+      // Repeated Refresh must not leave one catalog tab per nonce.
+      const existingHelper = queried.some(row => !!helperNonce(row));
+      const canOpen = wanted.allowOpen === true && !owner?.opening && owner?.nonce !== wanted.nonce && !existingHelper &&
         (!candidates.length || candidates.every((_, index) => probes[index]?.ready === false && blocked.includes(probes[index]?.reason)));
       if (!canOpen || !current()) return;
-      if (!owned && geminiOwnedWindowId === null) {
-        const prepared = await prepareMainGeminiWindow().catch(() => null);
-        if (prepared?.ok) owned = await verifiedGeminiOwnedWindow();
-      }
       if (!owned || !geminiWindowReady(owned) || !current()) return;
-      await chrome.storage.session.set({ geminiModelCatalogOwner: { nonce: wanted.nonce, opening: true } }).catch(() => undefined);
+      await chrome.storage.session.set({ geminiModelCatalogOwner: { nonce: wanted.nonce, opening: true } });
+      if (!current()) {
+        await chrome.storage.session.remove('geminiModelCatalogOwner');
+        return;
+      }
       const created = await chrome.tabs.create({
         windowId: owned.id,
         url: `https://gemini.google.com/app?cos-gemini-catalog=${encodeURIComponent(wanted.nonce)}`,
@@ -4703,6 +4926,7 @@ async function maintainOnce() {
   // with nothing to do, it is the one that has to open the chat the app is owed.
   if (token === null) {
     commandRenderScopes.clear();
+    activeGeminiDesktopInputs.clear();
     await renderingLeases(() => activeTabs?.revoke());
     if (!(await ensurePaired().catch(() => false)) || token === null) return;
   }
@@ -4751,6 +4975,7 @@ async function maintainOnce() {
     });
   if (!reply.ok || !reply.data) {
     commandRenderScopes.clear();
+    activeGeminiDesktopInputs.clear();
     await renderingLeases(() => activeTabs?.revoke());
     return;
   }
@@ -4835,7 +5060,13 @@ async function maintainOnce() {
   };
   // Reuse the app's current work policy. Old history, pins and tab presence do not qualify.
   await refreshRendering(observedTabs);
-  await pruneCommandRenderScopes(Array.isArray(reply.data.commandIds) ? liveCommands : null);
+  const liveRenderScopes = Array.isArray(reply.data.commandIds) ? new Set([
+    ...liveCommands,
+    ...liveOpenings,
+    ...(liveSending ?? []),
+    ...(Array.isArray(reply.data.inputs) ? reply.data.inputs.map(row => row?.id).filter(Boolean) : [])
+  ]) : null;
+  await pruneCommandRenderScopes(liveRenderScopes);
   // Diagnostic page reads share one bounded flight and never delay recovery or input.
   publishCompanionDiagnostics();
   connectWakeSocket();
@@ -4884,7 +5115,9 @@ async function maintainOnce() {
   // /status response; the later rendering pass observes its created tab.
   inspectRequestedModels(reply.data.modelCatalogRequest);
   await rememberGeminiDomRules(reply.data.geminiDomRules, observedTabs);
-  void inspectRequestedGeminiModels(reply.data.geminiModelCatalogRequest ?? null);
+  // An authored input has priority over a passive or explicit catalog scan.
+  // Publish the gate before the delivery loop can yield to either operation.
+  geminiDesktopInputPending = Array.isArray(reply.data.inputs) && reply.data.inputs.some(input => input?.provider === 'gemini' && input.close !== true);
   await rememberConnectorNames(reply.data.connectorNames);
   await rememberConnectorApps(reply.data.connectorApps);
   inspectRequestedPluginRefresh(reply.data.pluginRefreshRequests, reply.data.background === true, reply.data.browserOnly === true);
@@ -4896,6 +5129,7 @@ async function maintainOnce() {
     ? reply.data.inputs.filter(input => !repairConversations.has(cleanConversationId(input?.conversationId)))
     : reply.data.inputs;
   await deliverDesktopInputs(inputs, reply.data.background === true, reply.data.reusableConversations, reply.data.inputOpeningIds, refreshRendering);
+  if (!geminiDesktopInputPending) void inspectRequestedGeminiModels(reply.data.geminiModelCatalogRequest ?? null);
   if (!backgroundReady) await reconcileBackgroundWindow(reply.data);
   const monitoring = reply.data.recoveryMonitoring === true;
   if (monitoring !== recoveryMonitoring) {
@@ -5554,13 +5788,36 @@ async function currentConversationDocument(source, conversationId) {
   return Boolean(tab && !tab.pendingUrl && ownsDocument(source) && conversationFromUrl(tab.url) === conversationId);
 }
 
+async function checkGeminiContextDelivery(message, source) {
+  const { conversationId, agentCommandId, contextCallIds } = message;
+  if (typeof conversationId !== 'string' || typeof agentCommandId !== 'string' ||
+      !GEMINI_COMMAND_ID.test(agentCommandId) || !Array.isArray(contextCallIds) ||
+      contextCallIds.length < 1 || contextCallIds.length > 16 ||
+      new Set(contextCallIds).size !== contextCallIds.length ||
+      contextCallIds.some(id => typeof id !== 'string' || !/^[a-z0-9._:-]{1,128}$/i.test(id)) ||
+      !(await currentConversationDocument(source, conversationId)))
+    return { ok: false, error: 'invalid_gemini_context_delivery' };
+  const grant = await call('/mcp-bridge/context-delivery', {
+    method: 'POST', body: JSON.stringify({ conversationId, agentCommandId, callIds: contextCallIds,
+      source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch } })
+  });
+  return grant.ok && grant.data?.ok === true && await currentConversationDocument(source, conversationId)
+    ? { ok: true, authorized: true } : { ok: false, error: 'gemini_context_delivery_revoked' };
+}
+
 function armGeminiMcpResultIntent(message, source) {
   const { conversationId, agentCommandId, resultTurn } = message;
+  const contextCallIds = message.contextCallIds;
   if (typeof conversationId !== 'string' || !/^[a-f0-9]{16}$/i.test(conversationId) ||
       typeof agentCommandId !== 'string' || !GEMINI_COMMAND_ID.test(agentCommandId) ||
       !Number.isSafeInteger(resultTurn) || resultTurn < 0 || resultTurn >= GEMINI_MCP_RESULT_INTENT_LIMIT) {
     return { ok: false, error: 'invalid_gemini_result_intent' };
   }
+  if (contextCallIds !== undefined && (!Array.isArray(contextCallIds) ||
+      contextCallIds.length < 1 || contextCallIds.length > 16 ||
+      new Set(contextCallIds).size !== contextCallIds.length ||
+      contextCallIds.some(id => typeof id !== 'string' || !/^[a-z0-9._:-]{1,128}$/i.test(id))))
+    return { ok: false, error: 'invalid_gemini_result_intent' };
   const connection = connectionEpoch;
   const current = async () => {
     const tab = await chrome.tabs.get(source.tab).catch(() => null);
@@ -5592,6 +5849,11 @@ function armGeminiMcpResultIntent(message, source) {
       if (typeof mainGeminiGrantPresent === 'function' && mainGeminiGrantPresent() &&
           typeof ensureMainGeminiTabRendering === 'function') {
         await ensureMainGeminiTabRendering(source, agentCommandId);
+      }
+      if (contextCallIds) {
+        const grant = await checkGeminiContextDelivery(message, source);
+        if (!grant.ok || !(await current()))
+          return { ok: false, error: 'gemini_context_delivery_revoked' };
       }
       return { ok: true, authorized: true };
     } catch {
@@ -5665,9 +5927,10 @@ const HANDLERS = {
       response = await verifyMainGeminiProfile(response.data.challenge, current);
     if (!current()) return { ok: false, error: 'stale_profile_challenge' };
     if (!response.ok || !/^[a-f0-9]{64}$/.test(response.data?.proof || '') ||
-        !['pro', 'ultra'].includes(response.data?.tier))
+        !['pro', 'ultra', 'education'].includes(response.data?.tier))
       return { ok: false, error: response.data?.error || 'enrollment_refused' };
-    geminiMainGrant = { proof: response.data.proof, tier: response.data.tier, browserId, port };
+    geminiMainGrant = { proof: response.data.proof, tier: response.data.tier, browserId, port,
+      ...(typeof response.data.slotId === 'string' ? { slotId: response.data.slotId } : {}) };
     geminiOwnedWindowId = null;
     geminiOwnedTabIds = [];
     await chrome.storage.session.set({ geminiMainGrant });
@@ -5682,9 +5945,10 @@ const HANDLERS = {
   async gemini_prepare_window(message, sender) {
     if (sender?.id !== chrome.runtime.id || sender.tab)
       return { ok: false, error: 'gemini_window_popup_only' };
-    return Number.isInteger(message?.windowId)
+    if (!geminiPrepareWindowFlight) geminiPrepareWindowFlight = (Number.isInteger(message?.windowId)
       ? prepareMainGeminiWindow(message.windowId)
-      : prepareMainGeminiWindow();
+      : prepareMainGeminiWindow()).finally(() => { geminiPrepareWindowFlight = null; });
+    return geminiPrepareWindowFlight;
   },
   async gemini_readiness_check(_message, sender) {
     if (sender?.id !== chrome.runtime.id || sender.tab)
@@ -5749,10 +6013,32 @@ const HANDLERS = {
     } catch { return { ok: false, error: 'visibility_bad_url' }; }
     const hasClf = Boolean(queryMarker || hashMarker);
     const hasCosInput = Boolean(inputQuery || inputHash);
-    const validClf = hasClf && (!queryMarker || queryMarker === message.id) && (!hashMarker || hashMarker === message.id);
-    const validCosInput = !hasClf && hasCosInput && (!inputQuery || inputQuery === message.id) && (!inputHash || inputHash === message.id);
-    const validPrimeConversation = mainMode && !hasClf && !hasCosInput && /^\/app\/[0-9a-f]{16}\/?$/i.test(urlPath);
-    if (!validClf && !validCosInput && !validPrimeConversation)
+    const idStr = String(message.id || '');
+    const isInputUuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(idStr);
+    const validClf = hasClf && (!queryMarker || queryMarker === idStr) && (!hashMarker || hashMarker === idStr);
+    const validCosInput = !hasClf && hasCosInput && (!inputQuery || inputQuery === idStr) && (!inputHash || inputHash === idStr);
+    const convMatch = /^\/app\/([0-9a-f]{16})\/?$/i.exec(urlPath);
+    const offered = isInputUuid && typeof activeGeminiDesktopInputs !== 'undefined' && typeof activeGeminiDesktopInputs?.get === 'function'
+      ? activeGeminiDesktopInputs.get(idStr) : undefined;
+    const offeredFresh = Boolean(offered && Date.now() - offered.at <= 180_000);
+    const electedRow = isInputUuid && typeof inputOpenings === 'object' && inputOpenings ? inputOpenings[idStr] : null;
+    const electedMatch = Boolean(electedRow && electedRow.provider === 'gemini' && electedRow.tab === source.tab &&
+      (convMatch
+        ? (!electedRow.conversationId || String(electedRow.conversationId).toLowerCase() === convMatch[1].toLowerCase())
+        : !electedRow.conversationId));
+    // Promoted Gemini tabs retain their original `?clf=` or `?cos-input=` opening marker across
+    // Angular SPA `history.replaceState`. Authorize an app-offered follow-up desktop input UUID
+    // on its exact promoted conversation (or an elected reused `/app` tab) inside the verified
+    // owned window without relaxing `clf`/unpromoted marker fences.
+    const validPromotedInput = mainMode && Boolean(convMatch) && isInputUuid && (
+      typeof activeGeminiDesktopInputs === 'undefined' && typeof inputOpenings === 'undefined'
+        ? true
+        : ((offeredFresh && offered.conversationId === convMatch[1].toLowerCase()) || electedMatch)
+    );
+    const validReusedNewChatInput = mainMode && !convMatch && /^\/app\/?$/i.test(urlPath) && !hasClf && !hasCosInput &&
+      isInputUuid && offeredFresh && offered.conversationId === null && electedMatch;
+    const validPrimeConversation = mainMode && Boolean(convMatch) && !hasClf && !hasCosInput;
+    if (!validClf && !validCosInput && !validPrimeConversation && !validPromotedInput && !validReusedNewChatInput)
       return { ok: false, error: 'visibility_wrong_command' };
     let window = await chrome.windows.get(tab.windowId).catch(() => null);
     if (!ownsDocument(source) || !window || window.incognito === true || window.type !== 'normal')
@@ -6004,6 +6290,9 @@ const HANDLERS = {
   gemini_mcp_result_intent(message, _sender, source) {
     return armGeminiMcpResultIntent(message, source);
   },
+  gemini_context_delivery_check(message, _sender, source) {
+    return checkGeminiContextDelivery(message, source);
+  },
   async settle_wake(message, _sender, source) {
     if (!ownsDocument(source)) return { ok: false };
     const ms = Number.isFinite(message?.ms) ? Math.max(250, Math.min(18_000, Math.floor(message.ms))) : 4100;
@@ -6065,17 +6354,20 @@ const HANDLERS = {
     }
     if (message.ack === true && message.lifetime !== 'temporary-planner') {
       if (message.conversationId !== conversationId || !ownsDocument(source)) return { ok: false, error: 'stale_send_receipt' };
-      return ackDesktopInput(id, owner, conversationId, message.messageId, geminiSource);
+      releaseDesktopInputRenderScope(id);
+      return ackDesktopInput(id, owner, conversationId, message.messageId, geminiSource, message.attachmentProof);
     }
     if (typeof message.attachmentId === 'string') {
       if (message.owner !== owner || !ownsDocument(source)) return { ok: false };
-      const result = await call('/input/attachment', { method: 'POST', body: JSON.stringify({ id, owner, conversationId, attachmentId: message.attachmentId, offset: message.offset }) });
+      const result = await call('/input/attachment', { method: 'POST', body: JSON.stringify({ id, owner, conversationId, attachmentId: message.attachmentId, offset: message.offset,
+        ...(geminiSource ? { provider: 'gemini', source: geminiSource } : {}) }) });
       return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
     }
     if (message.recoveryAction && message.owner !== owner) return { ok: false };
     const result = await call(typeof message.partial === 'string' ? '/input/progress' : typeof message.response === 'string' ? '/input/answer' : message.fail === true ? '/input/fail' : message.ack === true ? '/input/ack' : '/input/claim', {
-      method: 'POST', body: JSON.stringify({ id, owner, conversationId, recoveryAction: ['stop', 'stopped'].includes(message.recoveryAction) ? message.recoveryAction : undefined, silenceBusyTurnId: typeof message.silenceBusyTurnId === 'string' ? message.silenceBusyTurnId : undefined, recoveryVeto: message.recoveryVeto === 'page-final' ? 'page-final' : undefined, requiresAuthorization: message.requiresAuthorization === true, authorize: message.authorize === true, partial: typeof message.partial === 'string' ? message.partial.slice(-8000) : undefined, messageId: typeof message.messageId === 'string' ? message.messageId : undefined, error: message.error, detail: typeof message.detail === 'string' && RELEASE_DETAIL.test(message.detail) ? message.detail : undefined, response: typeof message.response === 'string' ? message.response.slice(0, 16001) : undefined, project: typeof message.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(message.project) ? message.project : undefined, ...(geminiSource && !completed ? { provider: 'gemini', source: geminiSource } : {}) })
+      method: 'POST', body: JSON.stringify({ id, owner, conversationId, recoveryAction: ['stop', 'stopped'].includes(message.recoveryAction) ? message.recoveryAction : undefined, silenceBusyTurnId: typeof message.silenceBusyTurnId === 'string' ? message.silenceBusyTurnId : undefined, recoveryVeto: message.recoveryVeto === 'page-final' ? 'page-final' : undefined, requiresAuthorization: message.requiresAuthorization === true, authorize: message.authorize === true, partial: typeof message.partial === 'string' ? message.partial.slice(-8000) : undefined, messageId: typeof message.messageId === 'string' ? message.messageId : undefined, error: message.error, detail: typeof message.detail === 'string' && RELEASE_DETAIL.test(message.detail) ? message.detail : undefined, response: typeof message.response === 'string' ? message.response.slice(0, 16001) : undefined, project: typeof message.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(message.project) ? message.project : undefined, ...(geminiSource && !completed ? { provider: 'gemini', source: geminiSource } : message.fail === true && isGeminiUrl(tab.url) ? { provider: 'gemini' } : {}) })
     });
+    if (message.fail === true) releaseDesktopInputRenderScope(id);
     if (typeof message.response === 'string' && message.lifetime === 'temporary-planner' && result.ok && result.data?.ok === true && ownsDocument(source)) {
       // Acceptance retires this exact helper immediately. Fresh page proof still
       // protects generation, a user draft, pinning and document/navigation changes.
@@ -6247,6 +6539,7 @@ const HANDLERS = {
     // open tab — provisions a new token and the browser is connected again.
     disconnected = true;
     commandRenderScopes.clear();
+    activeGeminiDesktopInputs.clear();
     await renderingLeases(() => activeTabs?.revoke());
     pairingError = null;
     await persist();
@@ -6540,9 +6833,12 @@ const HANDLERS = {
     // ChatGPT assigns /c/B through an SPA transition. Read Chrome's current tab and
     // retain the exact document/epoch lease across that await before accepting its route.
     const tab = await chrome.tabs.get(source.tab).catch(() => null);
-    if (!ownsDocument(source) || !tab || !isChatGptUrl(tab.url))
+    const geminiDestination = !!tab && isGeminiUrl(tab.url) &&
+      (message.destinationAttempt === true || message.destinationDispatch === true || message.destinationLost === true);
+    if (!ownsDocument(source) || !tab || (!isChatGptUrl(tab.url) && !geminiDestination))
       return { ok: false, error: 'stale_document' };
     const named = cleanConversationId(message.conversationId);
+    if (geminiDestination && (named || !isNewChatUrl(tab.url))) return { ok: false, error: 'stale_document' };
     // Destination permits precede the first Send and therefore have no chat route.
     // Loading that same leased document is normal; leaving it for another route is not.
     // Named source checkpoints still require a fully settled matching conversation.
@@ -6561,6 +6857,9 @@ const HANDLERS = {
         cancel: message.cancel === true,
         ticket: message.ticket === true,
         automatic: message.automatic === true,
+        ...(geminiDestination ? { provider: 'gemini', source: {
+          tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch
+        } } : {}),
         ...((message.destinationAttempt === true || message.destinationDispatch === true || message.destinationLost === true)
           ? { commandId: String(message.commandId || ''), client: String(message.client || '') } : {}),
         // The capture. `token` names the transaction the page was given when it marked the
@@ -6758,8 +7057,14 @@ const HANDLERS = {
     await load();
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
     const tab = await chrome.tabs.get(source.tab);
-    if (!ownsDocument(source) || conversationFromUrl(tab.url) !== message.conversationId) return { ok: false, error: 'wrong_conversation' };
-    const result = await redeemCommand(String(message.id || ''), String(message.client || ''), message.conversationId);
+    const provider = isGeminiUrl(tab?.pendingUrl || tab?.url) ? 'gemini' : 'chatgpt';
+    const currentId = conversationFromUrl(tab?.url);
+    const sameConversation = provider === 'gemini'
+      ? Boolean(currentId && typeof message.conversationId === 'string' && currentId.toLowerCase() === message.conversationId.toLowerCase())
+      : currentId === message.conversationId;
+    if (!ownsDocument(source) || tab?.pendingUrl || !sameConversation) return { ok: false, error: 'wrong_conversation' };
+    const result = await redeemCommand(String(message.id || ''), String(message.client || ''), message.conversationId,
+      false, provider, provider === 'gemini' ? source : null);
     return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
   },
   async stop_ack(message, _sender, source) {
@@ -6791,6 +7096,10 @@ const HANDLERS = {
         Number.isFinite(message.documentSince) && message.documentSince > 0;
       body = { note: 'input-held', reason: message.reason, inputId: message.inputId, conversationId,
         ...(named ? { newestUser: message.newestUser, documentSince: Math.floor(message.documentSince) } : {}) };
+    } else if (message?.note === 'gemini-mcp-diag') {
+      const stage = typeof message.stage === 'string' && /^[a-z0-9_.-]{1,48}$/i.test(message.stage) ? message.stage : '';
+      const detail = typeof message.detail === 'string' && /^[a-z0-9_:=,./ -]{1,220}$/i.test(message.detail) ? message.detail : '';
+      if (stage && detail) body = { note: 'gemini-mcp-diag', stage, detail, conversationId };
     }
     if (!body) return { ok: false };
     // Best effort, and never in the tab's queue: a claim or receipt behind it must not wait on a log line.
@@ -7093,6 +7402,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     'mcp_bridge_tools',
     'mcp_bridge_call',
     'gemini_mcp_result_intent',
+    'gemini_context_delivery_check',
     'settle_wake',
     'gemini_worker_visibility',
     'load_failure',
@@ -7339,7 +7649,7 @@ chrome.tabs.onUpdated.addListener((id, changeInfo, tab) => {
 const CHATGPT_TAB_URLS = ['https://chatgpt.com/*', 'https://chat.openai.com/*'];
 const GEMINI_TAB_URLS = ['https://gemini.google.com/app*'];
 const CHAT_TAB_URLS = [...CHATGPT_TAB_URLS, ...GEMINI_TAB_URLS];
-const PAGE_RECORDER_VERSION = 22;
+const PAGE_RECORDER_VERSION = 23;
 
 let deferredRecoveryWork = null;
 
@@ -8282,6 +8592,14 @@ void load()
     // report is independent, and a slow or interrupted one must not postpone
     // the only MV3 alarm capable of collecting the next Gemini placement.
     scheduleRetry();
+    // runtime.reload() need not deliver an install/update event. Reuse the
+    // existing bounded repair owner on a paired cold wake, before an input can
+    // wait an entire maintenance interval for its invalidated recorder.
+    if (token && !disconnected) {
+      void chrome.tabs.query({ url: CHAT_TAB_URLS })
+        .then(tabs => restoreSilentRecorders(tabs, connectionEpoch))
+        .catch(() => undefined);
+    }
     // The dedicated Pro browser has already been explicitly enrolled. Rejoin
     // that exact local bridge on a cold wake instead of waiting for /status;
     // the server's authenticated socket wakes an already queued command.

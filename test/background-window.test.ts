@@ -26,7 +26,7 @@ function harness(initial: Tab[], cached?: number) {
   const windowUpdate = vi.fn(async (id: number) => ({ id }));
   const api = vm.runInNewContext(`${code}\n({ createChatTab, reconcileBackgroundWindow })`, {
     URL, URLSearchParams, Promise, isChatGptUrl: (value: string) => /^https:\/\/(chatgpt\.com|chat\.openai\.com)\//.test(value), cleanConversationId: (value: unknown) => typeof value === 'string' ? value : null,
-    conversationForTab: (tab: Tab) => new URL(tab.url).pathname.match(/^\/c\/(.+)$/)?.[1] ?? null,
+    conversationForTab: (tab: Tab) => new URL(tab.url).pathname.match(/^\/(?:c|app)\/(.+)$/)?.[1] ?? null,
     chrome: {
       storage: {
         session: {
@@ -83,6 +83,16 @@ it('consolidates app tabs into the existing owner without opening another window
     { id: 2, windowId: 10, url: 'https://chatgpt.com/c/worker' }], 10);
   await app.reconcileBackgroundWindow(policy);
   expect(app.move).toHaveBeenCalledWith(1, { windowId: 10, index: -1 });
+  expect(app.windowCreate).not.toHaveBeenCalled();
+});
+
+it('does not move a managed Gemini worker into the generic ChatGPT background window', async () => {
+  const chat = '4f8a9b2c1d3e5f60';
+  const app = harness([{ id: 1, windowId: 9, url: 'https://chatgpt.com/c/main' },
+    { id: 2, windowId: 12, url: `https://gemini.google.com/app/${chat}` }], 9);
+  await app.reconcileBackgroundWindow({ background: true, managedConversations: ['main', chat] });
+  expect(app.tabs.get(2)?.windowId).toBe(12);
+  expect(app.move).not.toHaveBeenCalled();
   expect(app.windowCreate).not.toHaveBeenCalled();
 });
 
@@ -734,6 +744,19 @@ it('syncs geminiOwnedTabIds on tabs.onCreated and tabs.onRemoved and routes Gemi
   expect(h.state()).toEqual({ ownedWindowId: null, ownedTabIds: [] });
 });
 
+it('refuses a Gemini desktop input while the owned window is on a Notebook or otherwise unverified route', async () => {
+  const h = geminiWindowHarness({
+    windows: [{ id: 30, state: 'normal' }],
+    tabs: [{ id: 201, windowId: 30, url: 'https://gemini.google.com/notebooks/splash?dest=create' }],
+    ownedWindowId: 30,
+    ownedTabIds: [201]
+  });
+  await expect(h.createDesktopInputTab('https://gemini.google.com/app?cos-input=123', 'gemini', true))
+    .rejects.toThrow('gemini_owned_window_not_ready');
+  expect(h.createTab).not.toHaveBeenCalled();
+  expect(h.removeTab).not.toHaveBeenCalled();
+});
+
 it('allows cross-account resume placement in placeMainGeminiWorker with low/medium/high effort while enforcing tier and slot fences', async () => {
   const proSlot = geminiWindowHarness({
     tier: 'pro',
@@ -776,4 +799,132 @@ it('allows cross-account resume placement in placeMainGeminiWorker with low/medi
     'resume-wrong-slot'
   )).toBe(false);
   expect(proSlot.createTab).toHaveBeenCalledTimes(1);
+});
+
+it('LIVE-B5: re-adopts an owned clean Gemini window when an untracked clean Gemini tab appears, while refusing foreign tabs', async () => {
+  // Owned window 40 has tracked tab 301 plus tab 302 (e.g. opened as chrome://newtab then navigated to Gemini).
+  const cleanExtra = geminiWindowHarness({
+    tier: 'pro',
+    slotId: 'slot-pro-1',
+    windows: [{ id: 40, state: 'normal' }],
+    tabs: [
+      { id: 301, windowId: 40, url: 'https://gemini.google.com/app/07fb5267edd657c0' },
+      { id: 302, windowId: 40, url: 'https://gemini.google.com/app/cc01b05e92194917' }
+    ],
+    ownedWindowId: 40,
+    ownedTabIds: [301]
+  });
+  expect(await cleanExtra.verifiedGeminiOwnedWindow()).toBeNull();
+  expect(await cleanExtra.placeMainGeminiWorker(
+    { provider: 'gemini', model: 'neon', reasoningEffort: 'high', active: true, resume: true },
+    'resume-readopt-clean'
+  )).toBe(true);
+  expect(cleanExtra.state().ownedWindowId).toBe(40);
+  expect(cleanExtra.state().ownedTabIds).toEqual(expect.arrayContaining([301, 302]));
+  expect(cleanExtra.createTab).toHaveBeenCalledTimes(1);
+
+  // If the owned window contains ANY foreign tab, resume and desktop input still fail closed.
+  const dirtyOwned = geminiWindowHarness({
+    tier: 'pro',
+    slotId: 'slot-pro-1',
+    windows: [
+      { id: 40, state: 'normal' },
+      { id: 41, state: 'normal' }
+    ],
+    tabs: [
+      { id: 301, windowId: 40, url: 'https://gemini.google.com/app/07fb5267edd657c0' },
+      { id: 302, windowId: 40, url: 'https://example.com/' },
+      { id: 401, windowId: 41, url: 'https://gemini.google.com/app' }
+    ],
+    ownedWindowId: 40,
+    ownedTabIds: [301]
+  });
+  expect(await dirtyOwned.placeMainGeminiWorker(
+    { provider: 'gemini', model: 'neon', reasoningEffort: 'high', active: true, resume: true },
+    'resume-refuse-dirty'
+  )).toBe(false);
+  await expect(dirtyOwned.createDesktopInputTab('https://gemini.google.com/app?cos-input=1', 'gemini', true))
+    .rejects.toThrow('gemini_owned_window_not_ready');
+  expect(dirtyOwned.createTab).not.toHaveBeenCalled();
+
+  // Closed stale ownedWindowId recovers onto the unique clean replacement window.
+  const staleClosed = geminiWindowHarness({
+    tier: 'pro',
+    slotId: 'slot-pro-1',
+    windows: [{ id: 52, state: 'maximized' }],
+    tabs: [{ id: 501, windowId: 52, url: 'https://gemini.google.com/app/cc01b05e92194917' }],
+    ownedWindowId: 40,
+    ownedTabIds: [301]
+  });
+  expect(await staleClosed.placeMainGeminiWorker(
+    { provider: 'gemini', model: 'neon', reasoningEffort: 'high', active: true, resume: true },
+    'resume-readopt-closed'
+  )).toBe(true);
+  expect(staleClosed.state().ownedWindowId).toBe(52);
+  expect(staleClosed.createTab).toHaveBeenCalledTimes(1);
+});
+
+it('LIVE-B5: single-flights concurrent autoAdoptCleanMainGeminiWindow callers and preserves tabs added mid-refresh', async () => {
+  // 1. Overlapping callers on an unadopted clean window both receive window 60 (no false null on caller 2).
+  const concurrent = geminiWindowHarness({
+    tier: 'pro',
+    slotId: 'slot-pro-1',
+    windows: [{ id: 60, state: 'normal' }],
+    tabs: [{ id: 601, windowId: 60, url: 'https://gemini.google.com/app' }]
+  });
+  const [first, second] = await Promise.all([
+    concurrent.autoAdoptCleanMainGeminiWindow(),
+    concurrent.autoAdoptCleanMainGeminiWindow()
+  ]);
+  expect(first).toMatchObject({ id: 60 });
+  expect(second).toMatchObject({ id: 60 });
+  expect(concurrent.state()).toEqual({ ownedWindowId: 60, ownedTabIds: [601] });
+
+  // 2. A concurrent tab added while autoAdoptCleanMainGeminiWindow awaits storage.session.set is never clobbered.
+  const start = source.indexOf('async function autoAdoptCleanMainGeminiWindow(');
+  const end = source.indexOf('\n}', start);
+  let releaseFirstSet!: () => void;
+  let setCalls = 0;
+  const persisted: Array<Record<string, unknown>> = [];
+  const winTabs = [
+    { id: 701, windowId: 70, url: 'https://gemini.google.com/app/07fb5267edd657c0' },
+    { id: 702, windowId: 70, url: 'https://gemini.google.com/app/cc01b05e92194917' }
+  ];
+  const ctx: Record<string, unknown> = {
+    geminiMainGrant: { tier: 'pro', proof: 'b'.repeat(64) },
+    geminiOwnedWindowId: 70,
+    geminiOwnedTabIds: [701],
+    mainGeminiGrantPresent: () => true,
+    isGeminiUrl: (url: string) => /^https:\/\/gemini\.google\.com(?:\/|$)/i.test(url),
+    verifiedGeminiOwnedWindow: async () => {
+      const owned = ctx.geminiOwnedTabIds as number[];
+      return winTabs.every(t => owned.includes(t.id)) ? { id: 70, tabs: winTabs } : null;
+    },
+    chrome: {
+      windows: { getAll: async () => [{ id: 70, type: 'normal', state: 'normal', incognito: false, tabs: winTabs.map(t => ({ ...t })) }] },
+      storage: {
+        session: {
+          set: async (patch: Record<string, unknown>) => {
+            setCalls++;
+            if (setCalls === 1) {
+              await new Promise<void>(resolve => { releaseFirstSet = resolve; });
+            }
+            persisted.push({ ...patch });
+          },
+          remove: async () => undefined
+        }
+      }
+    }
+  };
+  const adopt = vm.runInNewContext(`${source.slice(start, end + 2)}; autoAdoptCleanMainGeminiWindow`, ctx);
+  const refreshing = adopt();
+  await vi.waitFor(() => expect(setCalls).toBe(1));
+  // Simulate placeMainGeminiWorker creating & registering tab 703 while autoAdopt's first session.set is in flight.
+  winTabs.push({ id: 703, windowId: 70, url: 'https://gemini.google.com/app?clf=concurrent-tab' });
+  ctx.geminiOwnedTabIds = [701, 703];
+  releaseFirstSet();
+  const result = await refreshing;
+  expect(result).toMatchObject({ id: 70 });
+  expect(ctx.geminiOwnedTabIds).toEqual(expect.arrayContaining([701, 702, 703]));
+  expect(persisted.at(-1)?.geminiOwnedTabIds).toEqual(expect.arrayContaining([701, 702, 703]));
 });

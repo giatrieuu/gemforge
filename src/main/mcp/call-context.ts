@@ -78,6 +78,21 @@ export interface CallCaller {
 }
 
 export interface CallContext {
+  /** Actual local file resolved by one complete successful log read. */
+  contextReadPath?: string;
+  /** Set only if the tool's complete output actually passed the live shield. */
+  contextReadShielded?: boolean;
+  /** Monotonic within one dispatch, including recovered terminal output. */
+  contextShieldBypassed?: true;
+  /** Exact serialized result of an authorized G2 retrieval of an already
+   * shielded canonical original; never set from caller arguments. */
+  shieldedContextResult?: string;
+  /** A scoped archive may contain unshielded app appendices. If the ordinary
+   * shield would modify this exact response, refuse rather than attest a
+   * changed excerpt as the original. */
+  scopedContextResult?: string;
+  /** Join the same durable worker-project check across paths resolved by this tool call. */
+  workerProjectBinding?: Promise<void>;
   /** Presentation witness captured at admission; never consumed by caller/permission routing. */
   recordingContext?: import('../session/recorder.js').RecordingContext | null;
   /** Result publication belongs to the transport, not to the generation-wide request ID. */

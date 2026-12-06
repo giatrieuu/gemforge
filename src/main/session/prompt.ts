@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { readFileStream } from '../codex/filesystem.js';
 import { effectiveCapabilities, getConfig, MAX_MCP_INSTRUCTIONS_CHARS } from '../config.js';
@@ -8,12 +9,13 @@ import { fsForRoot } from '../remote/project-fs.js';
 import { resolvePath } from '../sandbox.js';
 import { MAX_CHATGPT_MESSAGE_CHARS, prependUserPrompt } from '../../shared/user-prompt.js';
 import { selectedSkillInstructions, type SelectedSkill } from './skill-prompt.js';
-import { listSkillLibrary } from '../skill-library.js';
+import { listSkillLibrary, skillLibraryInstructions } from '../skill-library.js';
 import type { RoutedSkillSelection } from '../../shared/skill-routing.js';
+import { projectSkillPackAdvice } from '../../shared/project-skill-packs.js';
+import { invokedSkills } from '../../shared/skill-invocation.js';
 import { geminiWorkerCoreInstructions } from './gemini-worker-instructions.js';
 import {
-  geminiDualBrainVerifyActive,
-  geminiDualBrainVerifyDirective,
+  geminiPrimeExecutionDirective,
   geminiPrimeCoreInstructions
 } from './gemini-prime-instructions.js';
 import { formatProjectMemoryPrompt, PROJECT_MEMORY_VIRTUAL_PATH, readProjectMemory } from '../project-memory.js';
@@ -24,7 +26,20 @@ import type { GeminiChatMode } from '../../shared/session.js';
 export const PROJECT_LOCK_PROMPT_NOTE =
   '# Project Lock ON: edits & shell commands confined to this project folder; desktop control paused';
 
-type PromptScope = { sessionId?: string | null; projectId?: string | null; autoSkills?: readonly RoutedSkillSelection[];
+/** Cap inlined AGENTS.md on top-level Gemini Prime openings; Prime can read the rest via `core.read`. */
+export const GEMINI_INLINE_AGENTS_MAX_CHARS = 3_000;
+
+function trimGeminiInlineAgents(agents: ProjectInstructions): ProjectInstructions {
+  const normalized = agents.text.replace(/\r\n?/g, '\n');
+  if (normalized.length <= GEMINI_INLINE_AGENTS_MAX_CHARS) return agents;
+  let cut = GEMINI_INLINE_AGENTS_MAX_CHARS;
+  const lastNewline = normalized.lastIndexOf('\n', cut);
+  if (lastNewline >= cut - 400) cut = lastNewline;
+  if (cut > 0 && /[\uD800-\uDBFF]/.test(normalized[cut - 1]!)) cut--;
+  return { ...agents, text: normalized.slice(0, cut), truncated: true };
+}
+
+type PromptScope = { id?: string; sessionId?: string | null; conversationId?: string | null; projectId?: string | null; autoSkills?: readonly RoutedSkillSelection[];
   /** Verified broker-owned worker checkout; the selected project is only the source of instructions. */
   workingDirectory?: string;
   /** A sub-agent's opening: it reads its source project's instructions, never the project's related folders. */
@@ -270,14 +285,28 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
         multiAgentEnabled: config.multiAgent.enabled === true,
         activePluginToolsCount: activePluginToolsCount(),
         standingInstructions: standing,
+        projectLock: config.ui.projectLock === true && !isHelper,
         dualBrainVerify: config.ui.dualBrainVerify === true,
+        workerFirst: config.ui.geminiWorkerFirst === true,
+        contextMode: config.ui.geminiContextMode === true && config.sessions.record,
+        codeMode: config.ui.geminiCodeMode === true,
         defaultReviewerModel: config.multiAgent.defaultModel,
         defaultReviewerEffort: config.multiAgent.defaultReasoning
       })
       : await currentCoreInstructions(library);
-  const core = config.ui.projectLock === true && !isHelper
-    ? `${baseCore}\n\n${PROJECT_LOCK_PROMPT_NOTE}`
-    : baseCore;
+  // The compact Prime protocol does not use currentCoreInstructions(). Restore its
+  // opt-in metadata catalog here rather than duplicating discovery or injecting
+  // every SKILL.md. Keep the ordinary R10 prompt when neither feature is enabled.
+  const primeSkills = geminiPrime && caps.read && library.includeInstructions && library.skills.length &&
+      (config.ui.autoSelectSkills === true || config.ui.geminiWorkerFirst === true)
+    ? skillLibraryInstructions({ ...library, maxContextTokens: Math.min(library.maxContextTokens ?? 500, 500) })
+    : '';
+  const packAdvice = geminiPrime && !!skillScope.projectPath && caps.read && library.includeInstructions &&
+      (config.ui.autoSelectSkills === true || config.ui.geminiWorkerFirst === true) &&
+      scope.authoredSource !== 'none' && !scope.autoSkills?.length && !invokedSkills(authored).length
+    ? projectSkillPackAdvice(authored, library.skills) : '';
+  const core = [baseCore, primeSkills, packAdvice,
+    config.ui.projectLock === true && !isHelper ? PROJECT_LOCK_PROMPT_NOTE : ''].filter(Boolean).join('\n\n');
   const skills = await selectedSkillInstructions(authored, skillScope, library, scope.autoSkills);
   fitSessionPrompt(text, core, null, budget, [], scope.workingDirectory); // Only Core/task overflow is mandatory.
   const projectId = await scopeProject(scope);
@@ -289,11 +318,63 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
   const found = await projectInstructions(scope);
   // A worker, in its own worktree or not, keeps only its directory line: its source project's related
   // folders are the person's context for the project's chats, not a worker's (CodeRabbit on #2053).
-  const agents = found && !scope.workingDirectory && !scope.subAgent ? { ...found, related: await relatedFolders(scope) } : found;
+  const rawAgents = found && !scope.workingDirectory && !scope.subAgent ? { ...found, related: await relatedFolders(scope) } : found;
+  const agents = geminiPrime && rawAgents && rawAgents.text.length > GEMINI_INLINE_AGENTS_MAX_CHARS
+    ? trimGeminiInlineAgents(rawAgents)
+    : rawAgents;
   if ((await promptFolder(scope))?.real !== folder?.real || (await scopeProject(scope)) !== projectId) {
     throw new Error('The selected project changed during Skill preparation');
   }
   return fitSessionPrompt(text, core, agents, budget, skills, scope.workingDirectory, projectMemory);
+}
+
+const FOLLOWUP_DIRECTIVE_CACHE_MAX = 256;
+const lastDeliveredFollowupDirectiveBySessionConv = new Map<string, string>();
+const pendingFollowupDirectiveByInputId = new Map<string, {
+  sessionId: string;
+  conversationId: string;
+  hash: string;
+  core: string;
+}>();
+
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+/** Promote a prepared Gemini Prime follow-up directive hash only after native Send is confirmed (`sent`). */
+export function commitDeliveredFollowupDirective(
+  inputId: string,
+  sessionId: string | null | undefined,
+  conversationId: string | null | undefined,
+  deliveryText?: string | null
+): boolean {
+  const pending = pendingFollowupDirectiveByInputId.get(inputId);
+  if (!pending) return false;
+  pendingFollowupDirectiveByInputId.delete(inputId);
+  if (!sessionId || !conversationId || pending.sessionId !== sessionId || pending.conversationId !== conversationId) {
+    return false;
+  }
+  if (typeof deliveryText === 'string' && !deliveryText.includes(pending.core)) {
+    return false;
+  }
+  setBoundedMapEntry(
+    lastDeliveredFollowupDirectiveBySessionConv,
+    `${sessionId}\0${conversationId}`,
+    pending.hash,
+    FOLLOWUP_DIRECTIVE_CACHE_MAX
+  );
+  return true;
+}
+
+export function resetFollowupDirectiveCacheForTest(): void {
+  lastDeliveredFollowupDirectiveBySessionConv.clear();
+  pendingFollowupDirectiveByInputId.clear();
 }
 
 /**
@@ -315,19 +396,49 @@ export async function prepareSkillFollowup(text: string, authored: string, budge
   const isHelper = Boolean(scope.decisionSourceSessionId) ||
     (scope.sessionId ? (await getSession(scope.sessionId))?.origin?.kind === 'helper' : false);
   const coreParts: string[] = [];
-  if (geminiPrime && human && geminiDualBrainVerifyActive(
-    effectiveCapabilities(config),
-    config.multiAgent.enabled === true,
-    config.ui.dualBrainVerify === true
-  )) {
-    coreParts.push(geminiDualBrainVerifyDirective({
+  if (geminiPrime && human) {
+    const execution = geminiPrimeExecutionDirective({
+      capabilities: effectiveCapabilities(config),
+      multiAgentEnabled: config.multiAgent.enabled === true,
+      dualBrainVerify: config.ui.dualBrainVerify === true,
+      workerFirst: config.ui.geminiWorkerFirst === true,
       defaultReviewerModel: config.multiAgent.defaultModel,
       defaultReviewerEffort: config.multiAgent.defaultReasoning
-    }));
+    }, true);
+    if (execution) coreParts.push(execution);
   }
   if (config.ui.projectLock === true && human && !isHelper) {
     coreParts.push(PROJECT_LOCK_PROMPT_NOTE);
   }
-  const core = coreParts.join('\n\n');
-  return core || skills.length || note ? fitSessionPrompt(text, core, note, budget, skills) : text;
+  let core = coreParts.join('\n\n');
+  let pendingStage: { inputId: string; sessionId: string; conversationId: string; hash: string; core: string } | null = null;
+  if (geminiPrime && human && scope.sessionId && scope.conversationId && coreParts.length > 0) {
+    const directiveKey = `${scope.sessionId}\0${scope.conversationId}`;
+    const directiveHash = createHash('sha256').update(core, 'utf8').digest('hex');
+    if (lastDeliveredFollowupDirectiveBySessionConv.get(directiveKey) === directiveHash) {
+      setBoundedMapEntry(lastDeliveredFollowupDirectiveBySessionConv, directiveKey, directiveHash, FOLLOWUP_DIRECTIVE_CACHE_MAX);
+      if (scope.id) pendingFollowupDirectiveByInputId.delete(scope.id);
+      core = '';
+    } else if (scope.id) {
+      pendingStage = { inputId: scope.id, sessionId: scope.sessionId, conversationId: scope.conversationId, hash: directiveHash, core };
+    }
+  } else if (scope.id) {
+    pendingFollowupDirectiveByInputId.delete(scope.id);
+  }
+  // Keep directive cache untouched if fitSessionPrompt throws or before delivery is confirmed (`sent`).
+  const fitted = core || skills.length || note ? fitSessionPrompt(text, core, note, budget, skills) : text;
+  if (pendingStage && fitted.includes(pendingStage.core)) {
+    setBoundedMapEntry(
+      pendingFollowupDirectiveByInputId,
+      pendingStage.inputId,
+      {
+        sessionId: pendingStage.sessionId,
+        conversationId: pendingStage.conversationId,
+        hash: pendingStage.hash,
+        core: pendingStage.core
+      },
+      FOLLOWUP_DIRECTIVE_CACHE_MAX
+    );
+  }
+  return fitted;
 }

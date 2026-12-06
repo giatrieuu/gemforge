@@ -19,7 +19,7 @@ import { WebSocket } from 'ws';
 import sharp from 'sharp';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { APP_VERSION, BRIDGE_PROTOCOL } from '../src/main/version.js';
-import { userPromptText } from '../src/shared/user-prompt.js';
+import { isInternalMcpResultMessage, userPromptText } from '../src/shared/user-prompt.js';
 import { currentCoreInstructions } from '../src/main/mcp/instructions.js';
 import { browserControl } from '../src/main/browser-control.js';
 import { cosSignInTransfer } from '../src/main/cos-browser/sign-in-transfer.js';
@@ -528,7 +528,7 @@ beforeAll(async () => {
     ...baseConfig,
     sessions: { ...baseConfig.sessions, record: true },
     // Isolate legacy tab/Goal recovery; automatic Continue is covered by input integration.
-    ui: { ...baseConfig.ui, autoContinue: false },
+    ui: { ...baseConfig.ui, autoContinue: false, newChatProvider: 'chatgpt' },
     multiAgent: { ...baseConfig.multiAgent, enabled: true, recoverAgentTabs: true }
   };
   await saveConfig(suiteConfig);
@@ -582,6 +582,33 @@ describe('lost first-message opening', () => {
     input.resetInputForTests();
     await writeDurableNow('session-input', []);
   });
+  it('reserves a Gemini opening only for its authenticated Gemini companion when GPT polls first', async () => {
+    const prior = process.env.COS_GEMINI_STAGING;
+    delete process.env.COS_GEMINI_STAGING;
+    const profile = path.join(dir, 'opening-routing', 'gemini-staging-chrome-profile');
+    try {
+      await fs.mkdir(profile, { recursive: true });
+      await fs.writeFile(path.join(profile, '.cos-staging-profile.json'),
+        JSON.stringify({ owner: 'cos-gemini-smoke-v1', profile }));
+      await pair();
+      const proof = mainGeminiBrowserOwner.enrollAfterNativeApproval({ approved: true, profilePath: profile,
+        extensionOrigin: EXTENSION_ORIGIN, browserId: other, bridgePort: Number(new URL(base).port), tier: 'pro' });
+      expect(proof).toBeTruthy();
+      const row = await input.enqueueInput({ id: randomUUID(), provider: 'gemini', sessionId: null,
+        text: 'Synthetic Gemini opening', mode: 'auto', dueAt: Date.now(), model: 'gemini-flagship', reasoningEffort: 'high' });
+      const ordinary = await request('POST', '/status', { browser, host: 'browser', body: { openConversations: [] } });
+      const unprovedClaim = await request('POST', '/input/claim', { browser, host: 'browser', body: {
+        id: row.id, owner: '9:unproved-document:0', conversationId: null, provider: 'gemini' } });
+      expect(unprovedClaim.body.input).toBeNull();
+      const paired = await request('POST', '/status', { browser: other, host: 'browser', geminiProof: proof!, body: { openConversations: [] } });
+      const offered = (reply: typeof ordinary) => reply.body.inputs.some((entry: { id: string }) => entry.id === row.id);
+      expect({ ordinary: offered(ordinary), paired: offered(paired) }).toEqual({ ordinary: false, paired: true });
+    } finally {
+      mainGeminiBrowserOwner.revoke();
+      if (prior === undefined) delete process.env.COS_GEMINI_STAGING;
+      else process.env.COS_GEMINI_STAGING = prior;
+    }
+  });
   it('evaluates input offers once per status snapshot while preserving opening custody', async () => {
     await pair();
     const entry = await input.enqueueInput({ id: randomUUID(), sessionId: null,
@@ -590,7 +617,7 @@ describe('lost first-message opening', () => {
     try {
       const status = await request('POST', '/status', { browser, body: { openConversations: [] } });
       expect(status.status).toBe(200);
-      expect(status.body.inputs).toContainEqual({ id: entry.id, conversationId: null, provider: 'gemini' });
+      expect(status.body.inputs).toContainEqual({ id: entry.id, conversationId: null, provider: 'chatgpt' });
       // The opening-custody sweep should reuse the same coherent offer list.
       // Re-evaluating it can repeat per-row session/policy reads and durable
       // scheduled pickup accounting before the browser sees its response.
@@ -606,7 +633,7 @@ describe('lost first-message opening', () => {
         mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
       if (phase !== 'no-handout') {
         const status = await request('POST', '/status', { browser, body: { openConversations: [] } });
-        expect(status.body.inputs).toContainEqual({ id: row.id, conversationId: null, provider: 'gemini' });
+        expect(status.body.inputs).toContainEqual({ id: row.id, conversationId: null, provider: 'chatgpt' });
       }
       if (phase === 'claimed' || phase === 'authorized')
         expect(await input.claimBrowserInput(row.id, '7:document:0', null, true)).not.toBeNull();
@@ -2083,7 +2110,7 @@ describe('MCP-over-DOM bridge gateway', () => {
     const worker = await openGeminiWorker(0, prime);
     const now = Date.now();
     const final = await request('POST', '/events', { browser: geminiBrowser, body: {
-      conversationId: worker.conversationId,
+      provider: 'gemini', conversationId: worker.conversationId,
       events: [
         { kind: 'user_message', time: now, messageId: 'native-owned-user', text: 'Read the fixture' },
         { kind: 'turn_start', time: now + 1, turnId: 'gemini-native-mcp-final' },
@@ -2131,7 +2158,7 @@ describe('MCP-over-DOM bridge gateway', () => {
     const firstAt = Date.now();
     const marked = 'JSON\n{"cos_mcp":true,"surface":"core","name":"read","arguments":{"paths":["/gemini-smoke/README.md"]}}';
     expect((await request('POST', '/events', { browser: geminiBrowser, body: {
-      conversationId: original.conversationId,
+      provider: 'gemini', conversationId: original.conversationId,
       events: [
         { kind: 'user_message', time: firstAt, messageId: 'first-owned-user', text: 'First read' },
         { kind: 'turn_start', time: firstAt + 1, turnId: 'first-mcp' },
@@ -2163,7 +2190,7 @@ describe('MCP-over-DOM bridge gateway', () => {
     } })).body).toMatchObject({ committed: true });
     const secondAt = Date.now();
     expect((await request('POST', '/events', { browser: geminiBrowser, body: {
-      conversationId: original.conversationId,
+      provider: 'gemini', conversationId: original.conversationId,
       events: [
         { kind: 'user_message', time: secondAt, messageId: 'second-owned-user', text: 'Second, independent read' },
         { kind: 'turn_start', time: secondAt + 1, turnId: 'second-mcp' },
@@ -2815,9 +2842,10 @@ describe('MCP-over-DOM bridge gateway', () => {
   const PRIME_CORE_TOOLS = ['read', 'view_image', 'find', 'apply_patch', 'exec_command', 'write_stdin', 'ask_user_to_run',
     'update_plan', 'agents', 'delete_file'];
 
-  async function primeConfig(patch: { capabilities?: Partial<typeof DEFAULT_CAPABILITIES>; geminiWorkerWrites?: boolean } = {}) {
+  async function primeConfig(patch: { capabilities?: Partial<typeof DEFAULT_CAPABILITIES>; geminiWorkerWrites?: boolean; projectLock?: boolean } = {}) {
     await saveConfig({ ...suiteConfig, readOnly: false,
       capabilities: { ...ALL_CAPABILITIES, ...patch.capabilities },
+      ui: { ...suiteConfig.ui, projectLock: patch.projectLock ?? false },
       multiAgent: { ...suiteConfig.multiAgent, enabled: true, geminiWorkerWrites: patch.geminiWorkerWrites ?? false } });
   }
 
@@ -2835,7 +2863,7 @@ describe('MCP-over-DOM bridge gateway', () => {
 
   /** A top-level Gemini input delivered by one exact document, exactly as the extension acknowledges it. */
   async function deliverGeminiPrimeInput(options: { sessionId?: string | null; conversationId?: string;
-    tab?: number; documentId?: string; ackBrowser?: string; geminiProof?: string } = {}) {
+    tab?: number; documentId?: string; ackBrowser?: string; geminiProof?: string; unenrolledAck?: boolean } = {}) {
     const input = await import('../src/main/session/input.js');
     const id = randomUUID();
     const claimSource = { tab: options.tab ?? 61, documentId: options.documentId ?? 'gemini-prime-document', navigationEpoch: 0 };
@@ -2850,6 +2878,7 @@ describe('MCP-over-DOM bridge gateway', () => {
     expect((await request('POST', '/input/claim', { body: { id, owner, conversationId: target, authorize: true } })).body).toEqual({ ok: true });
     // Gemini moves /app to /app/<id> after Send: the receipt names the document's current epoch.
     const source = { ...claimSource, navigationEpoch: 1 };
+    if (options.unenrolledAck) delete process.env.COS_GEMINI_STAGING;
     const ack = await request('POST', '/input/ack', { browser: options.ackBrowser ?? geminiBrowser,
       ...(options.geminiProof ? { geminiProof: options.geminiProof } : {}),
       body: { id, owner, conversationId, messageId: `prime-native-user-${id.slice(0, 8)}`, provider: 'gemini', source } });
@@ -2893,6 +2922,12 @@ describe('MCP-over-DOM bridge gateway', () => {
         expect(catalog.body.surfaces[1].tools.map((tool: any) => tool.name)).toEqual(['browser_tabs']);
         expect((await request('POST', '/mcp-bridge/tools?surface=desktop', { browser: geminiBrowser, body: scope })).body)
           .toMatchObject({ surface: 'desktop', tools: [expect.objectContaining({ name: 'browser_tabs' })] });
+        // Project Lock pauses desktop control and omits the desktop surface from Gemini Prime discovery.
+        await primeConfig({ projectLock: true });
+        const lockedCatalog = await request('POST', '/mcp-bridge/tools', { browser: geminiBrowser, body: scope });
+        expect(lockedCatalog.status).toBe(200);
+        expect(lockedCatalog.body.surfaces.map((row: any) => row.surface)).toEqual(['core', 'plugins']);
+        await primeConfig({ projectLock: false });
         expect(await request('POST', '/mcp-bridge/tools', { browser: geminiBrowser,
           body: { ...scope, source: { ...prime.source, documentId: 'foreign-document' } } }))
           .toMatchObject({ status: 403, body: { error: 'gemini_prime_scope_unverified' } });
@@ -2964,6 +2999,10 @@ describe('MCP-over-DOM bridge gateway', () => {
         const second = await deliverGeminiPrimeInput({ sessionId: session!.id, conversationId: first.conversationId,
           tab: 62, documentId: 'gemini-prime-document-2' });
         expect(second.ack.body).toEqual({ ok: true, geminiPrime: true });
+        const replay = await request('POST', '/input/ack', { browser: geminiBrowser, body: {
+          id: first.id, owner: first.owner, conversationId: first.conversationId,
+          messageId: `prime-native-user-${first.id.slice(0, 8)}`, provider: 'gemini', source: first.source } });
+        expect(replay.body.geminiPrime).not.toBe(true);
         expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...call, callId: 'prime-read-stale' } }))
           .toMatchObject({ status: 409, body: { error: 'invalid_gemini_document_lease' } });
         const current = { ...call, agentCommandId: second.id, source: second.source };
@@ -2988,7 +3027,10 @@ describe('MCP-over-DOM bridge gateway', () => {
         delete process.env.COS_GEMINI_STAGING;
         expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { ...current, callId: 'prime-unenrolled' } }))
           .toMatchObject({ status: 409, body: { error: 'gemini_main_browser_not_enrolled' } });
-        const unproven = await deliverGeminiPrimeInput({ tab: 63, documentId: 'gemini-prime-document-3' });
+        // A claim accepted in staging still cannot mint a production lease on an
+        // unproved ACK. New production claims are now refused even earlier.
+        process.env.COS_GEMINI_STAGING = '1';
+        const unproven = await deliverGeminiPrimeInput({ tab: 63, documentId: 'gemini-prime-document-3', unenrolledAck: true });
         expect(unproven.ack.body).toEqual({ ok: true });
         process.env.COS_GEMINI_STAGING = '1';
         expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: { conversationId: unproven.conversationId,
@@ -3076,9 +3118,17 @@ describe('MCP-over-DOM bridge gateway', () => {
         .toMatchObject({ status: 403, body: { error: 'gemini_prime_scope_unverified' } });
       const destination = randomUUID().replaceAll('-', '').slice(0, 16);
       const routed = { ...source, navigationEpoch: 1 };
-      const ack = await request('POST', '/commands/ack', { browser: geminiBrowser, body: {
-        id: command.id, client, status: 'sent', conversationId: destination, provider: 'gemini', source: routed } });
-      expect(ack).toMatchObject({ status: 200, body: { committed: true } });
+      const checkpoint = { token, commandId: command.id, client, provider: 'gemini', source };
+      const ackBody = { id: command.id, client, status: 'sent', conversationId: destination, provider: 'gemini', source: routed };
+      expect(await request('POST', '/commands/ack', { browser: geminiBrowser, body: ackBody })).toMatchObject({ status: 409 });
+      expect(await request('POST', '/compact', { browser: geminiBrowser, body: { ...checkpoint, source: { ...source, documentId: 'foreign' }, destinationAttempt: true } })).toMatchObject({ status: 409 });
+      expect(await request('POST', '/compact', { browser: geminiBrowser, body: { ...checkpoint, destinationAttempt: true } })).toMatchObject({ status: 200, body: { allowed: true } });
+      expect(await request('POST', '/compact', { browser: geminiBrowser, body: { ...checkpoint, destinationDispatch: true } })).toMatchObject({ status: 200, body: { armed: true } });
+      expect(await request('POST', '/commands/ack', { browser: geminiBrowser, body: { ...ackBody, source: { ...routed, documentId: 'foreign' } } })).toMatchObject({ status: 409 });
+      const ack = await request('POST', '/commands/ack', { browser: geminiBrowser, body: ackBody });
+      expect(ack).toMatchObject({ status: 200, body: { committed: true, geminiPrime: true } });
+      expect(await request('POST', '/commands/ack', { browser: geminiBrowser, body: ackBody })).toMatchObject({ status: 200, body: { committed: true, geminiPrime: true } });
+      expect(await request('POST', '/commands/ack', { browser: geminiBrowser, body: { ...ackBody, source } })).toMatchObject({ status: 409 });
       expect(await findSessionByConversation(destination, { requireUnique: true })).toMatchObject({ id: session.id, provider: 'gemini' });
       const call = { conversationId: destination, provider: 'gemini', agentCommandId: command.id, source: routed,
         callId: 'resume-prime-exec', surface: 'core', name: 'exec_command', arguments: { cmd: 'node --version' } };
@@ -3145,6 +3195,780 @@ describe('MCP-over-DOM bridge gateway', () => {
     } finally {
       await stub.close();
     }
+  });
+
+  it('retrieves archived Gemini documents through the real MCP server after a committed resume and fences foreign sessions', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    await withCleanInputs(async () => {
+      const input = await import('../src/main/session/input.js');
+      const { stageInputAttachment } = await import('../src/main/session/input-attachments.js');
+      const { recordDeliveredInput } = await import('../src/main/session/input-history.js');
+      const { buildLocalHistoryBrief } = await import('../src/main/session/local-handoff.js');
+      const { longTextInstruction } = await import('../src/shared/input.js');
+      const from = randomUUID().replaceAll('-', '').slice(0, 16);
+      const session = await createSession({ conversationId: from, provider: 'gemini', title: 'Archived document HTTP fixture' });
+      const original = 'Original UTF8: ' + 'Vietnamese Tiếng Việt 🎈\r\n'.repeat(700) + 'LAST-SENTINEL';
+      const file = await stageInputAttachment({ text: original, automaticLongText: true }, new Set());
+      const id = randomUUID();
+      const source = { tab: 81, documentId: 'gemini-long-text-fixture', navigationEpoch: 0 };
+      const owner = '81:gemini-long-text-fixture:0';
+      const body = { id, owner, conversationId: from, provider: 'gemini', source };
+      const post = (route: string, payload: Record<string, unknown>) =>
+        request('POST', route, { browser: geminiBrowser, body: payload });
+      let canonicalReady = false;
+      input.configureInputDelivery({ changed: () => {}, applyAutomation: async () => {},
+        recordDelivered: async (...args) => canonicalReady ? recordDeliveredInput(...args) : false });
+      const endpoint = await startMcpServer(() => ({
+        roots: [{ name: 'workspace', path: dir }], caps: { ...DEFAULT_CAPABILITIES, read: true },
+        readOnly: false, sessionTools: true, agentTools: false
+      }));
+      publishBridgeMcpEndpoint(endpoint.urls);
+      try {
+        await input.enqueueInput({ id, sessionId: session.id, provider: 'gemini', text: longTextInstruction(file),
+          mode: 'auto', dueAt: 0, model: null, reasoningEffort: null, attachments: [file] });
+        expect((await post('/input/claim', { ...body, requiresAuthorization: true })).body.input).toMatchObject({ id, owner });
+        const chunk = { ...body, attachmentId: file.id, offset: 0 };
+        const foreign = { ...source, documentId: 'foreign-document' };
+        expect(await post('/input/attachment', { ...chunk, source: foreign })).toMatchObject({ status: 409 });
+        expect(await post('/input/attachment', chunk)).toMatchObject({ status: 200 });
+        expect(await post('/input/claim', { ...body, source: foreign, authorize: true })).toMatchObject({ body: { ok: false } });
+        expect(await post('/input/claim', { ...body, authorize: true })).toMatchObject({ body: { ok: true } });
+        const ack = { ...body, messageId: 'long-text-user-receipt' };
+        const proof = { id: file.id, sha256: file.longText!.sha256, bytes: file.size };
+        expect(await post('/input/ack', ack)).toMatchObject({ status: 409, body: { error: 'attachment_receipt_unconfirmed' } });
+        expect(await post('/input/ack', { ...ack, attachmentProof: { ...proof, sha256: '0'.repeat(64) } })).toMatchObject({ status: 409 });
+        expect(await post('/input/ack', { ...ack, attachmentProof: proof, source: foreign })).toMatchObject({ status: 409 });
+        expect(await post('/input/ack', { ...ack, attachmentProof: proof })).toMatchObject({
+          status: 503, body: { error: 'canonical_document_receipt_pending' } });
+        expect((await input.listInputs()).find(row => row.id === id)).toMatchObject({ state: 'sent' });
+        canonicalReady = true;
+        const receipt = await post('/input/ack', { ...ack, attachmentProof: proof });
+        expect(receipt).toMatchObject({ status: 200, body: { ok: true, geminiPrime: true } });
+        expect(await post('/input/ack', { ...ack, attachmentProof: proof })).toMatchObject({ status: 200, body: receipt.body });
+        expect((await readEvents(session.id)).filter(event => event.kind === 'user_message')).toHaveLength(1);
+        const brief = await buildLocalHistoryBrief(session.id);
+        expect(brief.text).toContain(file.id);
+        expect(brief.preservesDocuments).toBe(true);
+        const { openLocalHistoryResumeNow } = await import('../src/main/session/continuation.js');
+        const resume = await openLocalHistoryResumeNow(session.id, { reason: 'manual' });
+        expect(resume).not.toBeNull();
+        const resumeToken = resume!.token;
+        const command = queueResume(session.id, resumeToken)!;
+        await waitForOpened(1);
+        const client = 'gemini-long-text-resume-page';
+        const opening = { tab: 82, documentId: 'gemini-long-text-resume', navigationEpoch: 0 };
+        expect(await post('/commands/redeem', { id: command.id, client, provider: 'gemini', source: opening })).toMatchObject({ status: 200 });
+        const checkpoint = { token: resumeToken, commandId: command.id, client, provider: 'gemini', source: opening };
+        expect(await post('/compact', { ...checkpoint, destinationAttempt: true })).toMatchObject({ status: 200, body: { allowed: true } });
+        expect(await post('/compact', { ...checkpoint, destinationDispatch: true })).toMatchObject({ status: 200, body: { armed: true } });
+        const destination = randomUUID().replaceAll('-', '').slice(0, 16);
+        const routed = { ...opening, navigationEpoch: 1 };
+        expect(await post('/commands/ack', { id: command.id, client, status: 'sent', conversationId: destination,
+          provider: 'gemini', source: routed })).toMatchObject({ status: 200, body: { committed: true, geminiPrime: true } });
+        expect(await findSessionByConversation(destination, { requireUnique: true })).toMatchObject({ id: session.id });
+        const authority = { conversationId: destination, provider: 'gemini', agentCommandId: command.id, source: routed };
+        const catalog = await post('/mcp-bridge/tools?surface=core', { ...authority, scope: 'prime' });
+        expect(catalog.status, JSON.stringify(catalog.body)).toBe(200);
+        expect(catalog.body.tools.map((tool: { name: string }) => tool.name)).toContain('read_session_document');
+        const call = { ...authority, surface: 'core', name: 'read_session_document',
+          arguments: { attachment_id: file.id, offset: 0 }, callId: 'read-document-first' };
+        const first = await post('/mcp-bridge/call', call);
+        expect(first.status, JSON.stringify(first.body)).toBe(200);
+        expect(first.body.ok, JSON.stringify(first.body)).toBe(true);
+        expect(await post('/mcp-bridge/call', call)).toMatchObject({ status: 200, body: first.body });
+        expect(await post('/mcp-bridge/call', { ...call, arguments: { ...call.arguments, offset: 1 } }))
+          .toMatchObject({ status: 409, body: { error: 'call_id_conflict' } });
+        const requestId = `cosmcp_${createHash('sha256').update(`${destination}\0${call.callId}`).digest('hex')}`;
+        expect(requestCorrelation(requestId)).toMatchObject({ conversationId: destination, sessionId: session.id, tool: 'read_session_document' });
+        // A connector carrying a historical correlated id is not a live native
+        // bridge admission. It cannot use that identity to read this archive.
+        const replay = await fetch(endpoint.urls.core, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+            'x-request-id': requestId },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 'historical-doc-replay', method: 'tools/call',
+            params: { name: 'read_session_document', arguments: call.arguments } })
+        });
+        const replayBody = await replay.text();
+        expect(replay.status).toBe(200);
+        expect(replayBody).toMatch(/"isError"\s*:\s*true/);
+        expect(replayBody).not.toContain('Original UTF8:');
+        let offset: number | null = 0;
+        let reconstructed = '';
+        for (let i = 0; offset !== null && i < 100; i++) {
+          const result = i === 0 ? first : await post('/mcp-bridge/call', { ...call, callId: `read-document-${i}`,
+            arguments: { attachment_id: file.id, offset } });
+          expect(result.body.ok, JSON.stringify(result.body)).toBe(true);
+          const data = JSON.parse(result.body.content[0].text);
+          expect(data).toMatchObject({ attachmentId: file.id, sha256: proof.sha256, totalBytes: file.size, offset });
+          reconstructed += data.text;
+          offset = data.nextOffset;
+        }
+        expect(offset).toBeNull();
+        expect(reconstructed).toBe(original);
+        for (const [callId, change] of [
+          ['read-document-old-chat', { conversationId: from }],
+          ['read-document-old-epoch', { source: opening }],
+          ['read-document-foreign-doc', { source: { ...routed, documentId: 'foreign-document' } }]
+        ] as const) expect(await post('/mcp-bridge/call', { ...call, ...change, callId })).toMatchObject({ status: 409 });
+        const otherChat = randomUUID().replaceAll('-', '').slice(0, 16);
+        const otherSession = await createSession({ conversationId: otherChat, provider: 'gemini' });
+        const other = await deliverGeminiPrimeInput({ sessionId: otherSession.id, conversationId: otherChat, tab: 83, documentId: 'foreign-prime' });
+        expect(other.ack.body).toEqual({ ok: true, geminiPrime: true });
+        const forbidden = await post('/mcp-bridge/call', { ...call, callId: 'read-document-foreign-session',
+          conversationId: otherChat, agentCommandId: other.id, source: other.source });
+        expect(forbidden.body.ok, JSON.stringify(forbidden.body)).toBe(false);
+        expect(await post('/mcp-bridge/call', { ...call, callId: 'read-document-traversal',
+          arguments: { attachment_id: '../config', offset: 0 } })).toMatchObject({ body: { ok: false } });
+        const recordedConfig = getConfig();
+        try {
+          await saveConfig({ ...recordedConfig, sessions: { ...recordedConfig.sessions, record: false } });
+          // Legacy recording=false is normalized by the store to mandatory
+          // recording. The explicit read capability below is the denial gate.
+          expect(getConfig().sessions.record).toBe(true);
+        } finally { await saveConfig(recordedConfig); }
+        const asset = `${dir}/sessions/${session.id}/assets/${proof.sha256.slice(0, 32)}.txt`;
+        await fs.writeFile(asset, Buffer.alloc(file.size, 65));
+        expect(await post('/mcp-bridge/call', { ...call, callId: 'read-document-corrupt' })).toMatchObject({ body: { ok: false } });
+        await fs.unlink(asset);
+        expect(await post('/mcp-bridge/call', { ...call, callId: 'read-document-missing' })).toMatchObject({ body: { ok: false } });
+        await primeConfig({ capabilities: { read: false } });
+        expect(await post('/mcp-bridge/call', { ...call, callId: 'read-document-disabled' })).toMatchObject({ status: 403 });
+        expect(await post('/mcp-bridge/call', call)).toMatchObject({ status: 403 });
+      } finally {
+        input.configureInputDelivery(null as never);
+        publishBridgeMcpEndpoint(null);
+        await endpoint.stop();
+      }
+    });
+  });
+
+  it('G2 projects a complete local log through the real Prime bridge, retrieves exact bytes and fences revoked receipts', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    await withCleanInputs(async () => {
+      const { addProject, assignSessionProject } = await import('../src/main/projects.js');
+      const { moveSessionProject } = await import('../src/main/session/store.js');
+      const { recordedToolContextOriginal, archiveToolOverflowDocument } = await import('../src/main/session/input-history.js');
+      const projectPath = `${dir}/g2-project`;
+      const otherPath = `${dir}/g2-other`;
+      await fs.mkdir(projectPath, { recursive: true });
+      await fs.mkdir(otherPath, { recursive: true });
+      const config = getConfig();
+      await saveConfig({ ...config, roots: [{ name: 'workspace', path: dir }],
+        ui: { ...config.ui, geminiContextMode: true, secretsShield: true } });
+      const project = await addProject(projectPath);
+      const other = await addProject(otherPath);
+      const conversationId = randomUUID().replaceAll('-', '').slice(0, 16);
+      const session = await createSession({ conversationId, provider: 'gemini' });
+      await assignSessionProject(session.id, project.id);
+      const original = 'Starting log\r\n' + 'regular Tiếng Việt 🐢 output 0123456789\r\n'.repeat(180) +
+        'AssertionError: expected 42 actual 41\r\n' + 'xsk-' + 'a'.repeat(40) + '\r\n' + 'ordinary output 0123456789\r\n'.repeat(180) + 'exit code 1\r\n';
+      await fs.writeFile(`${projectPath}/build.log`, original, 'utf8');
+      const endpoint = await startMcpServer(() => ({
+        roots: [{ name: 'workspace', path: dir }], caps: { ...DEFAULT_CAPABILITIES, read: true },
+        readOnly: false, sessionTools: true, agentTools: false
+      }));
+      publishBridgeMcpEndpoint(endpoint.urls);
+      try {
+        const prime = await deliverGeminiPrimeInput({ sessionId: session.id, conversationId });
+        expect(prime.ack.body).toEqual({ ok: true, geminiPrime: true });
+        const authority = { conversationId, provider: 'gemini', agentCommandId: prime.id, source: prime.source };
+        const post = (route: string, body: Record<string, unknown>) =>
+          request('POST', route, { browser: geminiBrowser, body });
+        const read = { ...authority, surface: 'core', name: 'read', callId: 'g2-log-first',
+          arguments: { paths: ['/workspace/g2-project/build.log'] } };
+        const catalog = await post('/mcp-bridge/tools?surface=core', { ...authority, scope: 'prime' });
+        expect(catalog.body.tools.map((tool: { name: string }) => tool.name)).toContain('inspect_session_document');
+        const workerCatalog = await post('/mcp-bridge/tools?surface=core', {});
+        expect(workerCatalog.body.tools.map((tool: { name: string }) => tool.name)).not.toContain('inspect_session_document');
+        const result = await post('/mcp-bridge/call', read);
+        expect(result.status, JSON.stringify(result.body).slice(0, 1000)).toBe(200);
+        expect(result.body).toMatchObject({ ok: true, contextMode: true, contextDocument: true });
+        const outline = JSON.parse(result.body.content[0].text);
+        expect(outline).toMatchObject({ kind: 'gemforge-context-document', sourceFullyReturned: false, omittedErrorLikeLines: 0 });
+        expect(outline.excerpts.map((row: { text: string }) => row.text).join('')).toContain('AssertionError: expected 42 actual 41');
+        expect(Buffer.byteLength(result.body.content[0].text, 'utf8')).toBeLessThan(6144);
+        const attachmentId = outline.attachmentId;
+        const archived = await recordedToolContextOriginal(session.id, attachmentId);
+        expect(archived).not.toBeNull();
+        expect(createHash('sha256').update(archived!.text, 'utf8').digest('hex')).toBe(outline.sha256);
+        const inspect = { ...authority, surface: 'core', name: 'inspect_session_document', callId: 'g2-search',
+          arguments: { attachment_id: attachmentId, mode: 'search', queries: ['expected 42'] } };
+        const found = await post('/mcp-bridge/call', inspect);
+        expect(found.body.ok, JSON.stringify(found.body)).toBe(true);
+        const search = JSON.parse(found.body.content[0].text);
+        expect(search.scanComplete).toBe(true);
+        expect(search.excerpts).toHaveLength(1);
+        expect(search.excerpts[0].text).toContain('expected 42');
+        const exact = { ...authority, surface: 'core', name: 'read_session_document',
+          arguments: { attachment_id: attachmentId, offset: 0 }, callId: 'g2-exact' };
+        let rebuilt = '', offset: number | null = 0;
+        for (let i = 0; offset !== null && i < 30; i++) {
+          const reply = await post('/mcp-bridge/call', { ...exact, callId: i === 0 ? exact.callId : `g2-exact-${i}`,
+            arguments: { ...exact.arguments, offset } });
+          expect(reply.body.ok, JSON.stringify(reply.body)).toBe(true);
+          const page = JSON.parse(reply.body.content[0].text);
+          rebuilt += page.text; offset = page.nextOffset;
+        }
+        expect(offset).toBeNull(); expect(rebuilt).toBe(archived!.text);
+        const boundary = archived!.text.indexOf('xsk-' + 'a'.repeat(40)) + 1;
+        expect(boundary).toBeGreaterThan(0);
+        const boundaryRead = await post('/mcp-bridge/call', { ...exact, callId: 'g2-exact-boundary',
+          arguments: { ...exact.arguments, offset: boundary } });
+        expect(boundaryRead.body.ok).toBe(true);
+        const boundaryPage = JSON.parse(boundaryRead.body.content[0].text);
+        expect(boundaryPage.text).toBe(archived!.text.slice(boundary, boundaryPage.nextOffset ?? undefined));
+        // Dense diagnostics must fall back to the full result, but the
+        // canonical, already-shielded original must remain exact on paging.
+        const dense = 'Dense diagnostics\r\n' + 'FAIL diagnostic expected 42 actual 41\r\n'.repeat(350) +
+          'xsk-' + 'b'.repeat(40) + '\r\n' + 'ordinary output Tiếng Việt 🐢\r\n'.repeat(100);
+        await fs.writeFile(`${projectPath}/dense.log`, dense, 'utf8');
+        const denseRead = { ...read, callId: 'g2-dense-fallback', arguments: { paths: ['/workspace/g2-project/dense.log'] } };
+        const denseResult = await post('/mcp-bridge/call', denseRead);
+        expect(denseResult).toMatchObject({ status: 200, body: { ok: true, contextMode: true, contextDocument: true,
+          overflowDocument: { attachmentId: expect.any(String) } } });
+        const denseId = denseResult.body.overflowDocument.attachmentId;
+        const denseArchived = await recordedToolContextOriginal(session.id, denseId);
+        expect(denseArchived).not.toBeNull();
+        expect(denseResult.body.content[0].text).toBe(denseArchived!.text);
+        expect(denseArchived!.text).toContain('FAIL diagnostic expected 42 actual 41');
+        const denseBoundary = denseArchived!.text.indexOf('xsk-' + 'b'.repeat(40)) + 1;
+        expect(denseBoundary).toBeGreaterThan(0);
+        const denseExact = { ...exact, callId: 'g2-dense-exact', arguments: { attachment_id: denseId, offset: denseBoundary } };
+        const densePageResult = await post('/mcp-bridge/call', denseExact);
+        expect(densePageResult).toMatchObject({ status: 200, body: { ok: true } });
+        const densePage = JSON.parse(densePageResult.body.content[0].text);
+        expect(densePage.sha256).toBe(denseArchived!.sha256);
+        expect(densePage.text).toBe(denseArchived!.text.slice(denseBoundary, densePage.nextOffset ?? undefined));
+        const delivery = { ...authority, callIds: [read.callId, inspect.callId, exact.callId] };
+        expect(await post('/mcp-bridge/context-delivery', delivery)).toMatchObject({ status: 200, body: { ok: true } });
+        expect(await post('/mcp-bridge/context-delivery', { ...delivery, source: { ...prime.source, navigationEpoch: 0 } })).toMatchObject({ status: 403 });
+        const legacy = await archiveToolOverflowDocument(session.id, 'Legacy G1 original');
+        expect(await post('/mcp-bridge/call', { ...inspect, callId: 'g2-legacy', arguments: { attachment_id: legacy!.attachmentId, mode: 'outline' } })).toMatchObject({ status: 403 });
+        const enabled = getConfig();
+        await saveConfig({ ...enabled, capabilities: { ...enabled.capabilities, read: false } });
+        expect(await post('/mcp-bridge/call', inspect)).toMatchObject({ status: 403 });
+        expect(await post('/mcp-bridge/context-delivery', delivery)).toMatchObject({ status: 403 });
+        await saveConfig({ ...enabled, ui: { ...enabled.ui, geminiContextMode: false } });
+        expect(await post('/mcp-bridge/call', inspect)).toMatchObject({ status: 403 });
+        expect(await post('/mcp-bridge/call', exact)).toMatchObject({ status: 200, body: { ok: true } });
+        const ordinary = await post('/mcp-bridge/call', { ...read, callId: 'g2-off-log' });
+        expect(ordinary.body.contextMode).toBeUndefined();
+        expect(ordinary.body.content[0].text).toBe(archived!.text);
+        await saveConfig(enabled);
+        const asset = `${dir}/sessions/${session.id}/assets/${outline.sha256.slice(0, 32)}.txt`;
+        const bytes = await fs.readFile(asset);
+        await fs.writeFile(asset, Buffer.alloc(bytes.length, 65));
+        expect(await post('/mcp-bridge/call', inspect)).toMatchObject({ status: 403 });
+        expect(await post('/mcp-bridge/context-delivery', delivery)).toMatchObject({ status: 403 });
+        await fs.writeFile(asset, bytes);
+        await moveSessionProject(session.id, other.id);
+        expect(await post('/mcp-bridge/call', exact)).toMatchObject({ status: 403 });
+        expect(await post('/mcp-bridge/call', denseExact)).toMatchObject({ status: 403 });
+        await moveSessionProject(session.id, project.id);
+        expect(await post('/mcp-bridge/call', { ...denseExact, callId: 'g2-dense-moved-back' })).toMatchObject({ status: 403 });
+        expect(await post('/mcp-bridge/call', { ...exact, callId: 'g2-moved-back' })).toMatchObject({ status: 403 });
+        expect(await post('/mcp-bridge/context-delivery', delivery)).toMatchObject({ status: 403 });
+      } finally {
+        publishBridgeMcpEndpoint(null);
+        await endpoint.stop();
+      }
+    });
+  });
+
+  it('G2 fences a revoked project read before fallback and never redispatches an in-flight duplicate', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    const { addProject, assignSessionProject } = await import('../src/main/projects.js');
+    const { moveSessionProject } = await import('../src/main/session/store.js');
+    const projectPath = `${dir}/g2-race-a`, otherPath = `${dir}/g2-race-b`;
+    await fs.mkdir(projectPath, { recursive: true });
+    await fs.mkdir(otherPath, { recursive: true });
+    const config = getConfig();
+    await saveConfig({ ...config, roots: [{ name: 'workspace', path: dir }],
+      ui: { ...config.ui, geminiContextMode: true, secretsShield: true } });
+    const project = await addProject(projectPath), other = await addProject(otherPath);
+    const conversationId = randomUUID().replaceAll('-', '').slice(0, 16);
+    const session = await createSession({ conversationId, provider: 'gemini' });
+    await assignSessionProject(session.id, project.id);
+    let entered!: () => void, release!: () => void;
+    const admitted = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let dispatches = 0;
+    const stub = await startMcpBridgeStub(async ({ body }) => {
+      dispatches++;
+      entered();
+      await gate;
+      return { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'project-private-fixture\r\n'.repeat(2000) }] } };
+    });
+    try {
+      await withCleanInputs(async () => {
+        const prime = await deliverGeminiPrimeInput({ sessionId: session.id, conversationId });
+        const call = { conversationId, provider: 'gemini', agentCommandId: prime.id, source: prime.source,
+          surface: 'core', name: 'read', callId: 'g2-race-revoke', arguments: { paths: ['/workspace/g2-race-a/build.log'] } };
+        const send = () => request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: call });
+        const first = send();
+        await admitted;
+        const duplicate = send();
+        try {
+          await moveSessionProject(session.id, other.id);
+          await moveSessionProject(session.id, project.id);
+        } finally { release(); }
+        expect(await first).toMatchObject({ status: 403 });
+        expect(await duplicate).toMatchObject({ status: 403 });
+        expect(await send()).toMatchObject({ status: 403 });
+        expect(dispatches).toBe(1);
+        const refs = await fs.readdir(`${dir}/sessions/${session.id}/tool-documents`).catch(() => []);
+        expect(refs).toEqual([]);
+      });
+    } finally { release(); await stub.close(); }
+  });
+
+  it('G2 preserves a recoverable oversized completed mutation without redispatch and refuses unavailable recovery explicitly', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    const config = getConfig();
+    await saveConfig({ ...config, ui: { ...config.ui, geminiContextMode: true } });
+    const huge = 'mutation completed\r\n' + 'Tiếng Việt 🐢 \\ normal\r\n'.repeat(70000) + 'WORKER_REPORT_TAIL';
+    let dispatches = 0;
+    const stub = await startMcpBridgeStub(({ body }) => {
+      dispatches++;
+      const args = (body.params as { arguments?: { cmd?: string } }).arguments;
+      return { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text',
+        text: args?.cmd === 'over-archive-limit' ? 'x'.repeat(8 * 1024 * 1024 + 1) : huge }] } };
+    });
+    try {
+      await withCleanInputs(async () => {
+        const prime = await deliverGeminiPrimeInput();
+        const session = await findSessionByConversation(prime.conversationId, { requireUnique: true });
+        expect(session).not.toBeNull();
+        const call = { conversationId: prime.conversationId, provider: 'gemini', agentCommandId: prime.id, source: prime.source,
+          surface: 'core', name: 'exec_command', callId: 'g2-oversized-completed', arguments: { cmd: 'fixture' } };
+        const send = (body = call) => request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body });
+        const first = await send();
+        expect(first).toMatchObject({ status: 200, body: { ok: true, resultIncomplete: true } });
+        const pointer = JSON.parse(first.body.content[0].text);
+        expect(pointer).toMatchObject({ kind: 'gemforge-archived-result', totalChars: huge.length,
+          sha256: createHash('sha256').update(huge, 'utf8').digest('hex') });
+        const { recordedLongTextChunk } = await import('../src/main/session/input-history.js');
+        const tail = await recordedLongTextChunk(session!.id, pointer.attachmentId, huge.length - 18);
+        expect(tail?.text).toBe('WORKER_REPORT_TAIL');
+        expect(await send()).toMatchObject({ status: 200, body: first.body });
+        expect(dispatches).toBe(1);
+        // Recording is intentionally forced on by config normalization. An
+        // output beyond the original asset limit proves the no-recovery path.
+        const noRecovery = { ...call, callId: 'g2-no-recovery', arguments: { cmd: 'over-archive-limit' } };
+        const unrecorded = await send(noRecovery);
+        expect(unrecorded).toMatchObject({ status: 502, body: { error: 'tool_result_too_large', completed: true } });
+        expect(await send(noRecovery)).toMatchObject({ status: 502, body: unrecorded.body });
+        expect(dispatches).toBe(2);
+      });
+    } finally { await stub.close(); }
+  });
+
+  it('G2 acceptance: real non-read scoped command archives and retrieves exact pages; cached and fresh reads revoke', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    await withCleanInputs(async () => {
+      const { addProject, assignSessionProject } = await import('../src/main/projects.js');
+      const { moveSessionProject } = await import('../src/main/session/store.js');
+      const { recordedToolContextOriginal } = await import('../src/main/session/input-history.js');
+      const projectPath = path.join(dir, 'g2-accept-command-a'), otherPath = path.join(dir, 'g2-accept-command-b');
+      await fs.mkdir(projectPath, { recursive: true });
+      await fs.mkdir(otherPath, { recursive: true });
+      const config = getConfig();
+      await saveConfig({ ...config, roots: [{ name: 'workspace', path: dir }],
+        ui: { ...config.ui, geminiContextMode: true, secretsShield: true } });
+      const project = await addProject(projectPath), other = await addProject(otherPath);
+      const conversationId = randomUUID().replaceAll('-', '').slice(0, 16);
+      const session = await createSession({ conversationId, provider: 'gemini' });
+      await assignSessionProject(session.id, project.id);
+      const upstreamText = 'G2_NONREAD_BEGIN' + 'safe-fixture-\r\n'.repeat(1350) + 'G2_NONREAD_END';
+      let pagingEndpoint: Awaited<ReturnType<typeof startMcpServer>> | null = null;
+      const stub = await startMcpBridgeStub(({ body }) => ({
+        jsonrpc: '2.0', id: body.id,
+        result: body.method === 'tools/list'
+          ? { tools: [{ name: 'exec_command', inputSchema: { type: 'object' } },
+              { name: 'read_session_document', inputSchema: { type: 'object' } }] }
+          : { content: [{ type: 'text', text: upstreamText }] }
+      }));
+      const post = (route: string, body: Record<string, unknown>) =>
+        request('POST', route, { browser: geminiBrowser, body });
+      try {
+        const prime = await deliverGeminiPrimeInput({ sessionId: session.id, conversationId });
+        expect(prime.ack.body).toMatchObject({ ok: true, geminiPrime: true });
+        const authority = { conversationId, provider: 'gemini', agentCommandId: prime.id, source: prime.source };
+        const call = { ...authority, surface: 'core', name: 'exec_command', callId: 'g2-accept-real-nonread',
+          arguments: { cmd: "Write-Output ('G2_NONREAD_BEGIN' + ('safe-fixture-' * 1350) + 'G2_NONREAD_END')" } };
+        const result = await post('/mcp-bridge/call', call);
+        expect(result.status, JSON.stringify(result.body).slice(0, 600)).toBe(200);
+        expect(result.body).toMatchObject({ contextMode: true, contextDocument: true,
+          overflowDocument: { attachmentId: expect.any(String), totalChars: expect.any(Number),
+            sha256: expect.stringMatching(/^[a-f0-9]{64}$/), totalBytes: expect.any(Number) } });
+        const pointer = result.body.overflowDocument;
+        const original = await recordedToolContextOriginal(session.id, pointer.attachmentId);
+        expect(original).not.toBeNull();
+        expect(original!.text).toContain('G2_NONREAD_BEGIN');
+        expect(original!.text).toContain('G2_NONREAD_END');
+        expect(original).toMatchObject({ sha256: pointer.sha256, totalChars: pointer.totalChars,
+          totalBytes: pointer.totalBytes });
+        // The upstream MCP fixture has no kernel Secrets Shield witness.
+        // The bridge must retain its full result without claiming the strong
+        // exactRetrievalSafe bit that only the real dispatcher may produce.
+        expect(pointer.exactRetrievalSafe).toBeUndefined();
+        pagingEndpoint = await startMcpServer(() => ({
+          roots: [{ name: 'workspace', path: dir }], caps: { ...DEFAULT_CAPABILITIES },
+          readOnly: false, sessionTools: true, agentTools: false
+        }));
+        publishBridgeMcpEndpoint(pagingEndpoint.urls);
+        const exact = { ...authority, surface: 'core', name: 'read_session_document',
+          arguments: { attachment_id: pointer.attachmentId, offset: 0 }, callId: 'g2-accept-nonread-page' };
+        let rebuilt = '', offset: number | null = 0;
+        for (let page = 0; offset !== null && page < 25; page++) {
+          const response = await post('/mcp-bridge/call', { ...exact, callId: 'g2-accept-page-' + page,
+            arguments: { attachment_id: pointer.attachmentId, offset } });
+          expect(response.status, JSON.stringify(response.body).slice(0, 600)).toBe(200);
+          expect(response.body.ok).toBe(true);
+          const body = JSON.parse(response.body.content[0].text);
+          expect(body.sha256).toBe(pointer.sha256);
+          rebuilt += body.text;
+          offset = body.nextOffset;
+        }
+        expect(offset).toBeNull();
+        expect(rebuilt).toBe(original!.text);
+        const replay = await post('/mcp-bridge/call', call);
+        expect(replay).toMatchObject({ status: result.status, body: result.body });
+        const enabled = getConfig();
+        await saveConfig({ ...enabled, capabilities: { ...enabled.capabilities, read: false } });
+        expect(await post('/mcp-bridge/call', call)).toMatchObject({ status: 403 });
+        expect(await post('/mcp-bridge/call', { ...exact, callId: 'g2-accept-page-disabled' })).toMatchObject({ status: 403 });
+        await saveConfig(enabled);
+        await moveSessionProject(session.id, other.id);
+        expect(await post('/mcp-bridge/call', call)).toMatchObject({ status: 403 });
+        await moveSessionProject(session.id, project.id);
+        expect(await post('/mcp-bridge/call', call)).toMatchObject({ status: 403 });
+        expect(await post('/mcp-bridge/call', { ...exact, callId: 'g2-accept-page-moved-back' })).toMatchObject({ status: 403 });
+        expect(await recordedToolContextOriginal(session.id, pointer.attachmentId)).toBeNull();
+      } finally {
+        publishBridgeMcpEndpoint(null);
+        if (pagingEndpoint) await pagingEndpoint.stop();
+        await stub.close();
+      }
+    });
+  });
+
+  it.each(['desktop', 'plugins'] as const)('G2 acceptance: scoped %s archive loses authority when its live capability or plugin generation changes', async surface => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    await withCleanInputs(async () => {
+      const config = getConfig();
+      await saveConfig({ ...config, ui: { ...config.ui, geminiContextMode: true, secretsShield: true } });
+      const { pluginManager } = await import('../src/main/plugins/manager.js');
+      let revision = 10;
+      const pluginAuthority = vi.spyOn(pluginManager, 'contextArchiveRevision').mockImplementation(name =>
+        name === undefined || name === 'fixture_tool' ? revision : null);
+      const name = surface === 'desktop' ? 'browser_tabs' : 'fixture_tool';
+      const original = 'SAFE_ORIGINAL\r\n' + 'ordinary fixture text\r\n'.repeat(750) + 'SAFE_END';
+      const stub = await startMcpBridgeStub(({ body }) => ({ jsonrpc: '2.0', id: body.id,
+        result: { content: [{ type: 'text', text: original }] } }));
+      let pagingEndpoint: Awaited<ReturnType<typeof startMcpServer>> | null = null;
+      try {
+        const prime = await deliverGeminiPrimeInput();
+        expect(prime.ack.body).toMatchObject({ ok: true, geminiPrime: true });
+        const authority = { conversationId: prime.conversationId, provider: 'gemini', agentCommandId: prime.id, source: prime.source };
+        const post = (route: string, body: Record<string, unknown>) => request('POST', route, { browser: geminiBrowser, body });
+        const call = { ...authority, surface, name, callId: `g2-${surface}-archive`, arguments: {} };
+        const first = await post('/mcp-bridge/call', call);
+        expect(first.status, JSON.stringify(first.body).slice(0, 500)).toBe(200);
+        expect(first.body).toMatchObject({ contextDocument: true, overflowDocument: { sha256: createHash('sha256').update(original).digest('hex') } });
+        const pointer = first.body.overflowDocument;
+        const grant = { ...authority, callIds: [call.callId] };
+        expect(await post('/mcp-bridge/context-delivery', grant)).toMatchObject({ status: 200 });
+        pagingEndpoint = await startMcpServer(() => ({ roots: [], caps: { ...DEFAULT_CAPABILITIES }, readOnly: false,
+          sessionTools: true, agentTools: false }));
+        publishBridgeMcpEndpoint({ ...stub.urls, core: pagingEndpoint.urls.core });
+        const page = { ...authority, surface: 'core', name: 'read_session_document', callId: `g2-${surface}-page`,
+          arguments: { attachment_id: pointer.attachmentId, offset: 0 } };
+        const read = await post('/mcp-bridge/call', page);
+        expect(read.status, JSON.stringify(read.body).slice(0, 500)).toBe(200);
+        expect(JSON.parse(read.body.content[0].text).sha256).toBe(pointer.sha256);
+        expect(await post('/mcp-bridge/call', call)).toMatchObject({ status: 200, body: first.body });
+        if (surface === 'desktop') {
+          const current = getConfig();
+          await saveConfig({ ...current, capabilities: { ...current.capabilities, screen: false } });
+        } else revision++;
+        expect(await post('/mcp-bridge/context-delivery', grant)).toMatchObject({ status: 403 });
+        expect(await post('/mcp-bridge/call', call)).toMatchObject({ status: 403 });
+        expect(await post('/mcp-bridge/call', page)).toMatchObject({ status: 403 });
+        expect(await post('/mcp-bridge/call', { ...page, callId: `${page.callId}-new` })).toMatchObject({ status: 403 });
+        expect(stub.seen.filter(row => row.body.method === 'tools/call')).toHaveLength(1);
+      } finally {
+        pluginAuthority.mockRestore();
+        publishBridgeMcpEndpoint(null);
+        if (pagingEndpoint) await pagingEndpoint.stop();
+        await stub.close();
+      }
+    });
+  });
+
+  it('G2 acceptance: live HTTP Prime catalog reflects Context Mode OFF then ON in the same Gemini document', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    await withCleanInputs(async () => {
+      const config = getConfig();
+      await saveConfig({ ...config, ui: { ...config.ui, geminiContextMode: false, secretsShield: true } });
+      const stub = await startMcpBridgeStub(({ body }) => ({
+        jsonrpc: '2.0', id: body.id,
+        result: { tools: ['read', 'inspect_session_document', 'read_session_document'].map(name => ({
+          name, inputSchema: { type: 'object' }
+        })) }
+      }));
+      try {
+        const prime = await deliverGeminiPrimeInput();
+        expect(prime.ack.body).toMatchObject({ ok: true, geminiPrime: true });
+        const scope = { scope: 'prime', conversationId: prime.conversationId,
+          agentCommandId: prime.id, source: prime.source };
+        const post = () => request('POST', '/mcp-bridge/tools?surface=core', {
+          browser: geminiBrowser, body: scope
+        });
+        const off = await post();
+        expect(off.status).toBe(200);
+        expect(off.body.tools.map((row: { name: string }) => row.name)).not.toContain('inspect_session_document');
+        const enabled = getConfig();
+        await saveConfig({ ...enabled, ui: { ...enabled.ui, geminiContextMode: true } });
+        const on = await post();
+        expect(on.status).toBe(200);
+        expect(on.body.tools.map((row: { name: string }) => row.name)).toContain('inspect_session_document');
+        expect(prime.source).toEqual(scope.source);
+        expect(prime.id).toBe(scope.agentCommandId);
+        await saveConfig({ ...enabled, ui: { ...enabled.ui, geminiContextMode: false } });
+        const offAgain = await post();
+        expect(offAgain.status).toBe(200);
+        expect(offAgain.body.tools.map((row: { name: string }) => row.name)).not.toContain('inspect_session_document');
+        expect(stub.seen.filter(row => row.body.method === 'tools/list')).toHaveLength(3);
+      } finally { await stub.close(); }
+    });
+  });
+
+  it.each(['global-shield-revoke', 'project-shield-off-on'] as const)(
+    'G2 acceptance: pending exact HTTP retrieval and its duplicate refuse a %s during awaited asset verification',
+    async scenario => {
+      isolatedGeminiOpeningFixture();
+      await pair();
+      await primeConfig();
+      await withCleanInputs(async () => {
+        const { addProject, assignSessionProject, setProjectSecretsShieldOff } = await import('../src/main/projects.js');
+        const projectPath = path.join(dir, 'g2-held-read-' + scenario);
+        await fs.mkdir(projectPath, { recursive: true });
+        const config = getConfig();
+        await saveConfig({ ...config, roots: [{ name: 'workspace', path: dir }],
+          ui: { ...config.ui, geminiContextMode: true, secretsShield: true } });
+        const project = await addProject(projectPath);
+        const conversationId = randomUUID().replaceAll('-', '').slice(0, 16);
+        const session = await createSession({ conversationId, provider: 'gemini' });
+        await assignSessionProject(session.id, project.id);
+        const dense = 'G2_HELD_BEGIN\r\n' + 'line one with Unicode 🐢\r\n'.repeat(700) + 'G2_HELD_END';
+        const stub = await startMcpBridgeStub(({ body }) => ({
+          jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: dense }] }
+        }));
+        let endpoint: Awaited<ReturnType<typeof startMcpServer>> | null = null;
+        let gateRelease: (() => void) | null = null;
+        let entered: (() => void) | null = null;
+        const enteredPromise = new Promise<void>(resolve => { entered = resolve; });
+        const gate = new Promise<void>(resolve => { gateRelease = resolve; });
+        let blocked = false;
+        let probe: ReturnType<typeof vi.spyOn> | null = null;
+        try {
+          const prime = await deliverGeminiPrimeInput({ sessionId: session.id, conversationId });
+          expect(prime.ack.body).toMatchObject({ ok: true, geminiPrime: true });
+          const authority = { conversationId, provider: 'gemini', agentCommandId: prime.id, source: prime.source };
+          const post = (route: string, body: Record<string, unknown>) =>
+            request('POST', route, { browser: geminiBrowser, body });
+          const original = await post('/mcp-bridge/call', { ...authority, surface: 'core',
+            name: 'exec_command', callId: 'g2-held-origin-' + scenario, arguments: { cmd: 'fixture' } });
+          expect(original).toMatchObject({ status: 200,
+            body: { contextDocument: true, overflowDocument: { attachmentId: expect.any(String) } } });
+          const pointer = original.body.overflowDocument;
+          await stub.close();
+          endpoint = await startMcpServer(() => ({
+            roots: [{ name: 'workspace', path: dir }], caps: { ...DEFAULT_CAPABILITIES },
+            readOnly: false, sessionTools: true, agentTools: false
+          }));
+          publishBridgeMcpEndpoint(endpoint.urls);
+          const originalRead = sessionStoreModule.readAsset;
+          probe = vi.spyOn(sessionStoreModule, 'readAsset').mockImplementation(async (...args: Parameters<typeof originalRead>) => {
+            if (!blocked && args[0] === session.id &&
+                args[1] === pointer.sha256.slice(0, 32) + '.txt') {
+              blocked = true;
+              entered?.();
+              await gate;
+            }
+            return originalRead(...args);
+          });
+          const call = { ...authority, surface: 'core', name: 'read_session_document',
+            callId: 'g2-held-page-' + scenario,
+            arguments: { attachment_id: pointer.attachmentId, offset: 0 } };
+          const first = post('/mcp-bridge/call', call);
+          await Promise.race([enteredPromise, new Promise<void>((_, reject) => {
+            setTimeout(() => reject(new Error('asset verification gate never entered')), 3000);
+          })]);
+          const duplicate = post('/mcp-bridge/call', call);
+          if (scenario === 'global-shield-revoke') {
+            const before = getConfig();
+            await saveConfig({ ...before, ui: { ...before.ui, secretsShield: false } });
+          } else {
+            await setProjectSecretsShieldOff(project.id, true);
+            await setProjectSecretsShieldOff(project.id, false);
+          }
+          (gateRelease as (() => void) | null)?.();
+          expect(await first).toMatchObject({ status: 403 });
+          expect(await duplicate).toMatchObject({ status: 403 });
+          expect(await post('/mcp-bridge/call', call)).toMatchObject({ status: 403 });
+        } finally {
+          (gateRelease as (() => void) | null)?.();
+          probe?.mockRestore();
+          publishBridgeMcpEndpoint(null);
+          if (endpoint) await endpoint.stop();
+          await stub.close();
+        }
+      });
+    }
+  );
+
+  it('G2 acceptance: multi-ID HTTP delivery refuses project Shield OFF then ON during the second archived origin check', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    await withCleanInputs(async () => {
+      const { addProject, assignSessionProject, setProjectSecretsShieldOff } = await import('../src/main/projects.js');
+      const projectPath = path.join(dir, 'g2-held-multi-id');
+      await fs.mkdir(projectPath, { recursive: true });
+      const config = getConfig();
+      await saveConfig({ ...config, roots: [{ name: 'workspace', path: dir }],
+        ui: { ...config.ui, geminiContextMode: true, secretsShield: true } });
+      const project = await addProject(projectPath);
+      const conversationId = randomUUID().replaceAll('-', '').slice(0, 16);
+      const session = await createSession({ conversationId, provider: 'gemini' });
+      await assignSessionProject(session.id, project.id);
+      const textResult = 'G2_MULTI_ID\r\n' + 'content from fixed upstream\r\n'.repeat(600);
+      const stub = await startMcpBridgeStub(({ body }) => ({
+        jsonrpc: '2.0', id: body.id,
+        result: { content: [{ type: 'text', text: textResult }] }
+      }));
+      let release!: () => void, entered!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const arrived = new Promise<void>(resolve => { entered = resolve; });
+      let probe: ReturnType<typeof vi.spyOn> | null = null;
+      try {
+        const prime = await deliverGeminiPrimeInput({ sessionId: session.id, conversationId });
+        expect(prime.ack.body).toMatchObject({ ok: true, geminiPrime: true });
+        const authority = { conversationId, provider: 'gemini', agentCommandId: prime.id, source: prime.source };
+        const post = (route: string, body: Record<string, unknown>) =>
+          request('POST', route, { browser: geminiBrowser, body });
+        const callIds = ['g2-multi-first', 'g2-multi-second'];
+        const originals: Array<{ attachmentId: string }> = [];
+        for (const callId of callIds) {
+          const response = await post('/mcp-bridge/call', { ...authority,
+            surface: 'core', name: 'exec_command', callId, arguments: { cmd: callId } });
+          expect(response).toMatchObject({ status: 200, body: {
+            contextDocument: true, overflowDocument: { attachmentId: expect.any(String) } } });
+          originals.push(response.body.overflowDocument);
+        }
+        const delivery = { ...authority, callIds };
+        expect(await post('/mcp-bridge/context-delivery', delivery)).toMatchObject({
+          status: 200, body: { ok: true }
+        });
+        const originalRead = sessionStoreModule.readToolDocumentReference;
+        let blocked = false;
+        probe = vi.spyOn(sessionStoreModule, 'readToolDocumentReference')
+          .mockImplementation(async (...args: Parameters<typeof originalRead>) => {
+            if (!blocked && args[0] === session.id && args[1] === originals[1]!.attachmentId) {
+              blocked = true;
+              entered();
+              await gate;
+            }
+            return originalRead(...args);
+          });
+        const pending = post('/mcp-bridge/context-delivery', delivery);
+        await Promise.race([arrived, new Promise<void>((_, reject) => {
+          setTimeout(() => reject(new Error('second document validation never awaited')), 3000);
+        })]);
+        await setProjectSecretsShieldOff(project.id, true);
+        await setProjectSecretsShieldOff(project.id, false);
+        release();
+        expect(await pending).toMatchObject({ status: 403, body: { error: 'gemini_prime_tool_disabled' } });
+        // OFF→ON is a transient policy change, not a permanent project
+        // identity change. The request that crossed the change must fail,
+        // while a fresh authorized check may legitimately succeed afterward.
+        expect(await post('/mcp-bridge/context-delivery', delivery)).toMatchObject({
+          status: 200, body: { ok: true }
+        });
+      } finally {
+        release();
+        probe?.mockRestore();
+        await stub.close();
+      }
+    });
+  });
+
+  it('G2 acceptance: mixed upstream result plus user/worker suffix stays exact without an invented Shield witness', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    await withCleanInputs(async () => {
+      const { addProject, assignSessionProject, setProjectSecretsShieldOff } = await import('../src/main/projects.js');
+      const { recordedToolContextOriginal } = await import('../src/main/session/input-history.js');
+      const projectPath = path.join(dir, 'g2-mixed-shield');
+      await fs.mkdir(projectPath, { recursive: true });
+      const config = getConfig();
+      await saveConfig({ ...config, roots: [{ name: 'workspace', path: dir }],
+        ui: { ...config.ui, geminiContextMode: true, secretsShield: true } });
+      const project = await addProject(projectPath);
+      const conversationId = randomUUID().replaceAll('-', '').slice(0, 16);
+      const session = await createSession({ conversationId, provider: 'gemini' });
+      await assignSessionProject(session.id, project.id);
+      const own = 'OWN_RESULT_START\r\n' + 'safe-input-🧪\r\n'.repeat(1100) + 'OWN_RESULT_END';
+      const suffix = 'LATEST_USER_UPDATE\r\nWORKER_REPORT_COMPLETE';
+      const stub = await startMcpBridgeStub(({ body }) => ({
+        jsonrpc: '2.0', id: body.id,
+        result: { content: [{ type: 'text', text: own }, { type: 'text', text: suffix }] }
+      }));
+      try {
+        const prime = await deliverGeminiPrimeInput({ sessionId: session.id, conversationId });
+        expect(prime.ack.body).toMatchObject({ ok: true, geminiPrime: true });
+        const authority = { conversationId, provider: 'gemini', agentCommandId: prime.id, source: prime.source };
+        const post = (route: string, body: Record<string, unknown>) =>
+          request('POST', route, { browser: geminiBrowser, body });
+        const call = { ...authority, surface: 'core', name: 'exec_command', callId: 'g2-mixed-original',
+          arguments: { cmd: 'fixture-no-secret' } };
+        const reply = await post('/mcp-bridge/call', call);
+        expect(reply).toMatchObject({ status: 200, body: { contextMode: true, contextDocument: true,
+          overflowDocument: { attachmentId: expect.any(String) } } });
+        const pointer = reply.body.overflowDocument;
+        expect(pointer.exactRetrievalSafe).toBeUndefined();
+        const saved = await recordedToolContextOriginal(session.id, pointer.attachmentId);
+        expect(saved).not.toBeNull();
+        expect(saved!.text).toBe(own + '\n' + suffix);
+        expect(saved!.sha256).toBe(createHash('sha256').update(own + '\n' + suffix, 'utf8').digest('hex'));
+        const delivery = { ...authority, callIds: [call.callId] };
+        expect(await post('/mcp-bridge/context-delivery', delivery)).toMatchObject({
+          status: 200, body: { ok: true }
+        });
+        await setProjectSecretsShieldOff(project.id, true);
+        expect(await post('/mcp-bridge/context-delivery', delivery)).toMatchObject({ status: 403 });
+        expect(await post('/mcp-bridge/call', call)).toMatchObject({ status: 403 });
+        await setProjectSecretsShieldOff(project.id, false);
+      } finally { await stub.close(); }
+    });
   });
 
   it('uses the live MCP HTTP surface and preserves kernel attribution end to end', async () => {
@@ -3255,6 +4079,71 @@ describe('MCP-over-DOM bridge gateway', () => {
     }
   });
 
+  it('sanitizes oversized Gemini Prime image blobs and archives >1 MiB text instead of failing with 502 tool_result_too_large', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    const { recordedLongTextChunk } = await import('../src/main/session/input-history.js');
+    const hugeImageBase64 = 'A'.repeat(900_000);
+    const hugeText = 'HEADER_LINE\n' + '0123456789abcdef\n'.repeat(75_000) + 'TAIL_MARKER_999';
+    expect(hugeText.length).toBeGreaterThan(1_200_000);
+    const stub = await startMcpBridgeStub(({ body }) => {
+      if (body['method'] === 'tools/list') {
+        return { jsonrpc: '2.0', id: body['id'], result: { tools: [{ name: 'read', description: 'Read files', inputSchema: { type: 'object' } }] } };
+      }
+      const args = (body['params'] as { arguments?: { mode?: string } }).arguments ?? {};
+      if (args.mode === 'images') {
+        return {
+          jsonrpc: '2.0',
+          id: body['id'],
+          result: {
+            content: [
+              { type: 'text', text: '--- gatekeeper_report.json ---\n{"passed":true}' },
+              { type: 'image', data: hugeImageBase64, mimeType: 'image/webp' },
+              { type: 'image', data: hugeImageBase64, mimeType: 'image/png' }
+            ]
+          }
+        };
+      }
+      return { jsonrpc: '2.0', id: body['id'], result: { content: [{ type: 'text', text: hugeText }] } };
+    });
+    await withCleanInputs(async () => {
+      try {
+        const prime = await deliverGeminiPrimeInput();
+        const session = await findSessionByConversation(prime.conversationId, { requireUnique: true });
+        expect(session).not.toBeNull();
+        const base = { conversationId: prime.conversationId, provider: 'gemini', agentCommandId: prime.id, source: prime.source };
+
+        const imgReply = await request('POST', '/mcp-bridge/call', {
+          browser: geminiBrowser,
+          body: { ...base, callId: 'prime-img-read', surface: 'core', name: 'read', arguments: { mode: 'images' } }
+        });
+        expect(imgReply.status).toBe(200);
+        expect(imgReply.body.ok).toBe(true);
+        expect(imgReply.body.content).toHaveLength(3);
+        expect(imgReply.body.content[0]).toEqual({ type: 'text', text: '--- gatekeeper_report.json ---\n{"passed":true}' });
+        expect(imgReply.body.content[1].type).toBe('text');
+        expect(imgReply.body.content[1].text).toContain('Image omitted from text cos-mcp-result (image/webp');
+        expect(imgReply.body.content[2].text).toContain('Image omitted from text cos-mcp-result (image/png');
+        expect(JSON.stringify(imgReply.body)).not.toContain('A'.repeat(200));
+
+        const textReply = await request('POST', '/mcp-bridge/call', {
+          browser: geminiBrowser,
+          body: { ...base, callId: 'prime-huge-text-read', surface: 'core', name: 'read', arguments: { mode: 'text' } }
+        });
+        expect(textReply.status).toBe(200);
+        expect(textReply.body.ok).toBe(true);
+        expect(textReply.body.content[0].text.startsWith('HEADER_LINE\n')).toBe(true);
+        expect(textReply.body.content[0].text.length).toBeLessThanOrEqual(200_000);
+        expect(textReply.body.overflowDocument).toMatchObject({ totalChars: hugeText.length });
+        const tailChunk = await recordedLongTextChunk(session!.id, textReply.body.overflowDocument.attachmentId, hugeText.length - 100);
+        expect(tailChunk?.text).toContain('TAIL_MARKER_999');
+      } finally {
+        await stub.close();
+      }
+    });
+  });
+
   it('fails closed for missing endpoints, unknown sessions, invalid surfaces and oversized arguments', async () => {
     isolatedGeminiOpeningFixture();
     await pair();
@@ -3278,6 +4167,26 @@ describe('MCP-over-DOM bridge gateway', () => {
 // ------------------------------------------------------------------ events
 
 describe('observations', () => {
+  it('persists producer result provenance through HTTP/recorder and preserves literal marker prompts', async () => {
+    await pair();
+    const conversationId = 'f0f00003-1111-4111-8111-111111111120';
+    const message = { kind: 'user_message', time: Date.now(),
+      text: '```cos-mcp-result\n{"callId":"literal","ok":true}\n```' };
+    const send = (events: unknown[]) => request('POST', '/events', { body: { conversationId, events } });
+    const reply = await send([
+      { ...message, messageId: 'literal-person' },
+      { ...message, messageId: 'unproven-origin', mcpResult: true },
+      { ...message, messageId: 'receipt-proven', authoredNow: true, mcpResult: true }
+    ]);
+    expect(reply.status).toBe(200);
+    await send([{ ...message, messageId: 'receipt-proven' }]);
+    const rows = await readEvents(reply.body.sessionId, { kinds: ['user_message'] });
+    expect(rows).toHaveLength(3);
+    expect(rows.filter(isInternalMcpResultMessage)).toMatchObject([{ messageId: 'receipt-proven', mcpResult: true }]);
+    expect(rows.filter(event => !isInternalMcpResultMessage(event)).map(event =>
+      event.kind === 'user_message' ? event.message.text : '')).toEqual([message.text, message.text]);
+  });
+
   it('persists bounded native reactions on the exact canonical user message and preserves sparse replays', async () => {
     await pair();
     const conversationId = 'f0f00003-1111-4111-8111-111111111119';
@@ -7166,6 +8075,32 @@ describe('delivering a bootstrap', () => {
     } finally { clock.mockRestore(); }
   });
 
+  it('keeps a settled Gemini desktop chat out of automatic reuse and closure even after the idle deadline', async () => {
+    await pair();
+    const id = 'abcdef1234567890';
+    const session = await createSession({ conversationId: id, provider: 'gemini',
+      origin: { kind: 'desktop', fromSessionId: null, agentId: null, task: '' } });
+    const now = Date.now();
+    await recordChatObservations(id, [
+      { kind: 'user_message', time: now, messageId: 'gemini-user-first', text: 'Hello', authoredNow: true },
+      { kind: 'turn_start', time: now, turnId: 'gemini-first-turn' },
+      { kind: 'assistant_message', time: now + 1, turnId: 'gemini-first-turn', messageId: 'gemini-reply-first', text: 'Hi there', final: true, state: 'final' },
+      { kind: 'turn_end', time: now + 2, turnId: 'gemini-first-turn', outcome: 'completed' }
+    ], null, 'gemini');
+    const settled = await getSession(session.id);
+    expect(settled?.activeTurnId).toBeNull();
+    expect(settled?.lastTurnEndAt).toBeGreaterThan(0);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 600_000);
+    try {
+      const policy = (await request('POST', '/status', { body: { openConversations: [id] } })).body;
+      expect(session.provider).toBe('gemini');
+      expect(policy.managedConversations).not.toContain(id);
+      expect(policy.reusableConversations).not.toContain(id);
+      expect(policy.closableConversations).not.toContain(id);
+      expect(policy.retiredConversations).not.toContain(id);
+    } finally { clock.mockRestore(); }
+  });
+
   it('projects the proven worker opening even beyond the activity cursor, never a later visible question', async () => {
     await pair();
     const worker = '66666666-3333-2222-1111-000000000081';
@@ -10715,15 +11650,39 @@ ${SAMPLE_BRIEF}` }
   });
 
   it('includes the persisted provider in an extension-owned successor placement', async () => {
-    isolatedGeminiOpeningFixture();
-    await pair();
-    const source = 'c0c0c0c0-1111-4222-8333-000000000b04';
-    await createSession({ conversationId: source, provider: 'gemini' });
-
-    const stored = await captureFrom(source);
-
-    expect(stored.body.placement).toMatchObject({ provider: 'gemini', active: true, homeConversationId: source });
-    expect(opened).toEqual([]);
+    const priorStaging = process.env.COS_GEMINI_STAGING;
+    delete process.env.COS_GEMINI_STAGING;
+    const browser = 'geminisuccessorbrowser01';
+    const profile = path.join(dir, 'successor', 'gemini-staging-chrome-profile');
+    try {
+      await fs.mkdir(profile, { recursive: true });
+      await fs.writeFile(path.join(profile, '.cos-staging-profile.json'),
+        JSON.stringify({ owner: 'cos-gemini-smoke-v1', profile }));
+      await pair();
+      const proof = mainGeminiBrowserOwner.enrollAfterNativeApproval({ approved: true,
+        profilePath: profile, extensionOrigin: EXTENSION_ORIGIN,
+        browserId: browser, bridgePort: Number(new URL(base).port), tier: 'pro' });
+      expect(proof).toBeTruthy();
+      const owner = { browser, host: 'browser', geminiProof: proof! };
+      const source = 'c0c0c0c000000b04';
+      const session = await createSession({ conversationId: source, provider: 'gemini' });
+      expect((await request('POST', '/events', { ...owner, body: {
+        conversationId: source, provider: 'gemini', events: [
+          { kind: 'user_message', time: Date.now(), text: 'Build the site', messageId: 'gemini-source-question' }
+        ]
+      } })).status).toBe(200);
+      await request('POST', '/status', { ...owner, body: { openConversations: [source] } });
+      await compactSession(session.id);
+      expect((await request('POST', '/placement/poll', { ...owner, browser: 'foreignsuccessorbrowser01',
+        body: { windowReady: true } })).body.placement).toBeNull();
+      const stored = await request('POST', '/placement/poll', { ...owner, body: { windowReady: true } });
+      expect(stored.body.placement).toMatchObject({ provider: 'gemini', active: true, homeConversationId: source, resume: true });
+      expect(opened).toEqual([]);
+    } finally {
+      mainGeminiBrowserOwner.revoke();
+      if (priorStaging === undefined) delete process.env.COS_GEMINI_STAGING;
+      else process.env.COS_GEMINI_STAGING = priorStaging;
+    }
   });
 
   it('spends the placement on the reply that carries it, so one handoff is one tab', async () => {
@@ -11793,16 +12752,18 @@ describe('a worker chat that never opens', () => {
   });
 
   it('accepts the read-only Gemini catalog POST only with the exact enrolled browser, proof and native extension Origin', async () => {
+    const oldConfig = getConfig();
     const priorStaging = process.env.COS_GEMINI_STAGING;
     delete process.env.COS_GEMINI_STAGING;
     const browser = 'neoncatalogbrowser00001';
     const profile = path.join(dir, 'neon-catalog-origin-test', 'gemini-staging-chrome-profile');
-    const stub = await startMcpBridgeStub(({ body }) => ({
+    const stub = await startMcpBridgeStub(({ body, surface }) => ({
       jsonrpc: '2.0', id: body['id'],
-      result: { tools: ['read', 'agents', 'exec_command'].map(name =>
+      result: { tools: (surface === 'core' ? ['read', 'agents', 'exec_command', 'read_session_document'] : []).map(name =>
         ({ name, inputSchema: { type: 'object' } })) }
     }));
     try {
+      await saveConfig({ ...oldConfig, multiAgent: { ...oldConfig.multiAgent, geminiWorkerWrites: false } });
       await fs.mkdir(profile, { recursive: true });
       await fs.writeFile(path.join(profile, '.cos-staging-profile.json'),
         JSON.stringify({ owner: 'cos-gemini-smoke-v1', profile }));
@@ -11840,6 +12801,7 @@ describe('a worker chat that never opens', () => {
       })).status).toBe(400);
     } finally {
       mainGeminiBrowserOwner.revoke();
+      await saveConfig(oldConfig);
       await stub.close();
       if (priorStaging === undefined) delete process.env.COS_GEMINI_STAGING;
       else process.env.COS_GEMINI_STAGING = priorStaging;
@@ -15470,6 +16432,14 @@ describe('unattributed activity recovery', () => {
       const fresh = ['11111111-2222-4333-8444-555555555555', '66666666-7777-4888-8999-aaaaaaaaaaaa'];
       for (const inputId of fresh) await note({ note: 'input-held', reason: 'no-composer', inputId, conversationId: null });
       expect(held().slice(heldBefore + 1)).toEqual(fresh.map(id => `bridge: a ChatGPT page held queued message ${id} back: the page shows no message box`));
+      // Bounded Gemini MCP guard diagnostics are logged once per 10s and refuse non-allowlisted payloads.
+      const mcpLines = () => getLog().filter(entry => entry.message.includes('bridge: gemini-mcp ')).map(entry => entry.message);
+      const mcpBefore = mcpLines().length;
+      expect((await note({ note: 'gemini-mcp-diag', stage: 'owner-blocked', detail: 'cVis=1 cWrt=1 dEmp=0 dLen=4', conversationId: 'c001663cef465ae3' })).status).toBe(200);
+      expect((await note({ note: 'gemini-mcp-diag', stage: 'owner-blocked', detail: 'cVis=1 cWrt=1 dEmp=0 dLen=4', conversationId: 'c001663cef465ae3' })).status).toBe(200);
+      expect(mcpLines().slice(mcpBefore)).toEqual(['bridge: gemini-mcp [c001663cef465ae3] owner-blocked: cVis=1 cWrt=1 dEmp=0 dLen=4']);
+      expect((await note({ note: 'gemini-mcp-diag', stage: 'bad stage!', detail: 'ok=1', conversationId: 'c001663cef465ae3' })).status).toBe(400);
+      expect((await note({ note: 'gemini-mcp-diag', stage: 'owner-blocked', detail: '{"secret":"nope"}', conversationId: 'c001663cef465ae3' })).status).toBe(400);
     } finally { vi.useRealTimers(); }
   });
 
@@ -21751,6 +22721,176 @@ describe('app requests to stop one exact active turn', () => {
       ] } });
       expect(await sessionControlsFor(sessionId)).toMatchObject({ activeTurnId: null, heldTurnId: null });
     } finally { vi.useRealTimers(); }
+  });
+  it('routes Gemini stopTurns only to the enrolled Gemini browser and keeps ChatGPT and Gemini Stop commands isolated', async () => {
+    const { stopSessionTurn, sessionControlsFor } = await import('../src/main/bridge.js');
+    const chatGptConv = 'e8888888-1111-4bbb-8ccc-222222222222';
+    const geminiConv = '1274bf2f4e29f390';
+    const ordinaryBrowser = 'ordinarychatgptbrowser01';
+    const geminiBrowser = 'dedicatedgeminibrowser01';
+    const priorStaging = process.env.COS_GEMINI_STAGING;
+    delete process.env.COS_GEMINI_STAGING;
+    const profile = path.join(dir, 'gemini-stop-test', 'gemini-staging-chrome-profile');
+    await fs.mkdir(profile, { recursive: true });
+    await fs.writeFile(path.join(profile, '.cos-staging-profile.json'), JSON.stringify({ owner: 'cos-gemini-smoke-v1', profile }));
+    await pair();
+    const proof = mainGeminiBrowserOwner.enrollAfterNativeApproval({
+      approved: true, profilePath: profile, extensionOrigin: EXTENSION_ORIGIN,
+      browserId: geminiBrowser, bridgePort: Number(new URL(base).port), tier: 'pro'
+    });
+    expect(proof).toMatch(/^[a-f0-9]{64}$/);
+    const approved = { browser: geminiBrowser, host: 'browser' as const, geminiProof: proof! };
+    const ordinary = { browser: ordinaryBrowser, host: 'browser' as const };
+    try {
+      const gptSessionId = await active(chatGptConv, 'gpt-turn-1');
+      const mcpResultBody = '```cos-mcp-result\n{"callId":"3807b2f8","ok":true}\n```';
+      const geminiEvents = await request('POST', '/events', {
+        ...approved,
+        body: {
+          provider: 'gemini',
+          conversationId: geminiConv,
+          events: [
+            { kind: 'user_message', time: Date.now(), messageId: 'gemini-turn-oywgv30uxi-24:message', text: mcpResultBody, mcpResult: true },
+            { kind: 'turn_start', time: Date.now(), turnId: 'g-px5sm217r0g7e-0-2' },
+            { kind: 'assistant_message', time: Date.now(), messageId: 'gemini-turn-oywgv30uxi-26:message',
+              turnId: 'g-px5sm217r0g7e-0-2', text: 'Partial mid-stream Gemini output before Stop and Quit', state: 'streaming', final: false }
+          ]
+        }
+      });
+      expect(geminiEvents.status).toBe(200);
+      const geminiSessionId = geminiEvents.body.sessionId as string;
+
+      const beforeForeign = await getSession(geminiSessionId);
+      const foreignSelection = await request('POST', '/events', {
+        ...ordinary,
+        body: { provider: 'chatgpt', conversationId: geminiConv, events: [
+          { kind: 'model_selection', time: Date.now(), model: 'gpt-6-2', reasoningEffort: 'none' }
+        ] }
+      });
+      expect((await getSession(geminiSessionId))?.selectedModel).toEqual(beforeForeign?.selectedModel);
+      expect(foreignSelection.status).toBe(409);
+      expect(foreignSelection.body.error).toBe('observation_provider_mismatch');
+      const foreignGemini = await request('POST', '/events', {
+        ...approved,
+        body: { provider: 'gemini', conversationId: chatGptConv, events: [
+          { kind: 'model_selection', time: Date.now(), model: 'neon', reasoningEffort: 'high' }
+        ] }
+      });
+      expect(foreignGemini.status).toBe(409);
+      expect(foreignGemini.body.error).toBe('observation_provider_mismatch');
+
+      recoveryBrowserWake.mockClear();
+      await stopSessionTurn(gptSessionId, 'gpt-turn-1');
+      await stopSessionTurn(geminiSessionId, 'g-px5sm217r0g7e-0-2');
+      expect(recoveryBrowserWake.mock.calls.map(([url]) => url)).toEqual([
+        `https://chatgpt.com/c/${chatGptConv}`,
+        `https://gemini.google.com/app/${geminiConv}`
+      ]);
+
+      const ordinaryStatus = await request('POST', '/status', { ...ordinary, body: { openConversations: [chatGptConv] } });
+      expect(ordinaryStatus.body.stopTurns).toEqual([
+        expect.objectContaining({ conversationId: chatGptConv, turnId: 'gpt-turn-1' })
+      ]);
+
+      const geminiStatus = await request('POST', '/status', { ...approved, body: { openConversations: [geminiConv] } });
+      expect(geminiStatus.body.stopTurns).toEqual([
+        expect.objectContaining({ provider: 'gemini', conversationId: geminiConv, turnId: 'g-px5sm217r0g7e-0-2' })
+      ]);
+
+      const gptStop = ordinaryStatus.body.stopTurns[0];
+      const geminiStop = geminiStatus.body.stopTurns[0];
+      const geminiSource = { tab: 73, documentId: 'gemini-stop-doc-1', navigationEpoch: 2 };
+
+      // Strict cross-provider isolation on redeem:
+      expect((await request('POST', '/commands/redeem', {
+        ...ordinary, body: { id: geminiStop.id, client: 'gpt-page', conversationId: geminiConv }
+      })).status).toBe(409);
+      expect((await request('POST', '/commands/redeem', {
+        ...approved, body: { id: gptStop.id, client: 'gemini-page', conversationId: chatGptConv }
+      })).status).toBe(409);
+
+      // Simulate cold recorder reload: /activity must carry question digests + partial transcript anchor.
+      resetRecorderForTests();
+      const activity = await request('GET', `/activity?conversationId=${geminiConv}&since=0`, approved);
+      expect(activity.status).toBe(200);
+      expect(activity.body).toMatchObject({
+        activeTurnId: 'g-px5sm217r0g7e-0-2',
+        recordedTurnId: 'g-px5sm217r0g7e-0-2',
+        recordedQuestionId: 'gemini-turn-oywgv30uxi-24:message',
+        recordedQuestionDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+        recordedQuestionRenderDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+        stopTurn: {
+          turnId: 'g-px5sm217r0g7e-0-2',
+          userMessageId: 'gemini-turn-oywgv30uxi-24:message',
+          userMessageDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+          userMessageRenderDigest: expect.stringMatching(/^[0-9a-f]{64}$/)
+        }
+      });
+      expect(activity.body.geminiTranscriptAnchors).toEqual([
+        expect.objectContaining({ role: 'user', digest: expect.stringMatching(/^[0-9a-f]{64}$/) }),
+        expect.objectContaining({
+          role: 'assistant',
+          partial: true,
+          digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+          renderDigest: expect.stringMatching(/^[0-9a-f]{64}$/)
+        })
+      ]);
+
+      const redeemed = await request('POST', '/commands/redeem', {
+        ...approved,
+        body: { id: geminiStop.id, client: 'gemini-page', provider: 'gemini', source: geminiSource, conversationId: geminiConv }
+      });
+      expect(redeemed.status).toBe(200);
+      expect(redeemed.body.command).toMatchObject({
+        kind: 'stop-turn',
+        type: 'stop',
+        conversationId: geminiConv,
+        turnId: 'g-px5sm217r0g7e-0-2',
+        userMessageId: 'gemini-turn-oywgv30uxi-24:message',
+        userMessageDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+        userMessageRenderDigest: expect.stringMatching(/^[0-9a-f]{64}$/)
+      });
+
+      // A reload changes document custody; the same browser/client may not reuse
+      // this Stop lease or commit its ACK from the replacement document.
+      const replacementSource = { ...geminiSource, documentId: 'gemini-stop-doc-2', navigationEpoch: 3 };
+      expect((await request('POST', '/commands/redeem', {
+        ...approved,
+        body: { id: geminiStop.id, client: 'gemini-page', provider: 'gemini', source: replacementSource, conversationId: geminiConv }
+      })).status).toBe(409);
+      expect((await request('POST', '/commands/ack', {
+        ...approved,
+        body: { id: geminiStop.id, client: 'gemini-page', provider: 'gemini', source: replacementSource,
+          conversationId: geminiConv, turnId: 'g-px5sm217r0g7e-0-2', status: 'sent' }
+      })).status).toBe(409);
+
+      const acked = await request('POST', '/commands/ack', {
+        ...approved,
+        body: { id: geminiStop.id, client: 'gemini-page', provider: 'gemini', source: geminiSource,
+          conversationId: geminiConv, turnId: 'g-px5sm217r0g7e-0-2', status: 'sent' }
+      });
+      expect(acked.status).toBe(200);
+      const replayAck = (source: typeof geminiSource) => request('POST', '/commands/ack', {
+        ...approved,
+        body: { id: geminiStop.id, client: 'gemini-page', provider: 'gemini', source,
+          conversationId: geminiConv, turnId: 'g-px5sm217r0g7e-0-2', status: 'sent' }
+      });
+      expect((await replayAck(geminiSource)).status).toBe(200);
+      expect((await replayAck(replacementSource)).status).toBe(409);
+      expect((await request('POST', '/status', { ...approved, body: { openConversations: [geminiConv] } })).body.stopTurns).toEqual([]);
+
+      await request('POST', '/events', {
+        ...approved,
+        body: { provider: 'gemini', conversationId: geminiConv, events: [
+          { kind: 'turn_end', time: Date.now(), turnId: 'g-px5sm217r0g7e-0-2', outcome: 'stopped' }
+        ] }
+      });
+      expect(await sessionControlsFor(geminiSessionId)).toMatchObject({ activeTurnId: null, heldTurnId: null, stopPending: false });
+    } finally {
+      if (priorStaging === undefined) delete process.env.COS_GEMINI_STAGING;
+      else process.env.COS_GEMINI_STAGING = priorStaging;
+      mainGeminiBrowserOwner.revoke();
+    }
   });
 });
 

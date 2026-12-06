@@ -1,7 +1,9 @@
 import { toolDeclaration } from './tool-declarations.js';
 import { registerPlanTool } from './plan-tool.js';
 import { registerUserRequestTools } from './user-request-tools.js';
-import { goalWorkerChat, imageExportCapable } from '../bridge.js';
+import { currentGeminiDocumentChildAuthorized, currentGeminiDocumentRead, currentGeminiDocumentRequest, goalWorkerChat, imageExportCapable } from '../bridge.js';
+import { getGeminiPrimeExecGuard } from './gemini-prime-exec-guard.js';
+import { inboundIsLocalBridge } from './inbound.js';
 import { exportImage, ImageExportError } from '../image-export.js';
 import { awaitRequestCorrelation } from '../session/correlation.js';
 import { announceSessionFinish, sessionFinishDeadline } from '../session/finish.js';
@@ -41,7 +43,7 @@ import { logInfo, logWarn } from '../logger.js';
 import { SandboxError, isAbsoluteVirtualPath, isNativeWindowsPath, resolvePath, strayVirtualPath } from '../sandbox.js';
 import { currentWorkspace, primeWorkspace } from '../workspace.js';
 import { getSessionProject } from '../projects.js';
-import { acceptAgentMutation, measureSleepingWorkers, spawnAgentWorkers } from '../agent-admission.js';
+import { acceptAgentMutation, captureWorkerGitPorcelainSnapshot, measureSleepingWorkers, prepareDirtyWorktreeNotices, spawnAgentWorkers } from '../agent-admission.js';
 import { checkpointBeforePatch } from '../checkpoints/index.js';
 import { isProjectMemoryVirtualPath, PROJECT_MEMORY_VIRTUAL_PATH, sanitizeProjectMemoryFile } from '../project-memory.js';
 import { evaluateProjectLockCommands, projectLockEnabled } from '../project-lock.js';
@@ -154,6 +156,8 @@ import {
   recordAgentMessage
 } from '../session/recorder.js';
 import { findSessionByConversation, readRecentEvents } from '../session/store.js';
+import { currentToolContextReference, recordedLongTextChunk, recordedToolContextOriginal } from '../session/input-history.js';
+import { inspectContextOriginal } from '../session/context-inspection.js';
 import { requestCorrelation } from '../session/correlation.js';
 import {
   adoptAgent,
@@ -281,8 +285,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
   const virtualRoots = ctx.roots.map((root) => `/${root.name}`);
   const readPathDescription =
     virtualRoots.length > 0
-      ? `Paths inside the live approved roots: ${virtualRoots.join(', ')}. A root is an approved folder, usually a parent of the project rather than the project itself, so name every folder between the root and the file — the same path exec_command takes as workdir. Reading a root lists it one level deep. ` +
-        'Absolute native paths copied from command output are also accepted when they resolve inside one of these roots; globs work in either spelling.'
+      ? `Approved roots: ${virtualRoots.join(', ')}. A root may be a parent of the project; include intervening folders as with exec_command workdir. Root reads list one level. Native absolute paths inside approved roots and globs in either spelling are accepted.`
       : 'Paths require an approved virtual root in the form /<root>/...; no root is currently approved. Globs are supported after a root is approved.';
 
   // ------------------------------------------------------------------- read
@@ -296,12 +299,9 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
       toolDeclaration('read', () => ({
         title: 'Read files and folders',
         description:
-          'Read what is at one or more paths. A folder is listed one level deep, a text file comes back as numbered lines, ' +
-          'a PNG/JPEG/GIF/WebP comes back as an image, and anything else returns its metadata and why it was not decoded. ' +
-          'Paths may contain * ? and ** and are expanded here. Every result starts with a header giving size, timestamps and line count. ' +
-          `The line-number prefix is display metadata, not file content — strip it before quoting text into apply_patch. ` +
-          `start_line/end_line apply to every file the call resolves to; a path may instead carry its own range as path:12-40 or path:12, so several ranges of one file fit in one call. A typical 1,500-line source file fits in the default read: do not pre-paginate it. ` +
-          `Batch related paths in one call; only continue from a line when the returned header says more lines follow. Text is bounded at about ${formatBytes(MAX_READ_BYTES)}; images have a separate ${MAX_READ_IMAGES}-image, ${formatBytes(MAX_READ_IMAGE_BYTES)} base64 budget and view_image's per-file validation.`,
+          'Batch paths: folders list one level, text has numbered lines, PNG/JPEG/GIF/WebP return images, other files return metadata and decoding reason. ' +
+          'Globs (* ? **) expand locally. Headers report size, timestamps and line count. Strip display line numbers before apply_patch. ' +
+          `start_line/end_line apply to every file the call resolves to; path:12-40 (or path:12-12 for a single line; path:12 reads from line 12 onward) selects individual ranges. A typical 1,500-line source file fits by default: do not pre-paginate. Continue only if the header says more lines follow. Text cap ${formatBytes(MAX_READ_BYTES)}; images: ${MAX_READ_IMAGES}, ${formatBytes(MAX_READ_IMAGE_BYTES)} base64, view_image validation.`,
         inputSchema: z
           .object({
             paths: z
@@ -311,10 +311,10 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               .describe(readPathDescription),
             start_line: lineNumberArg
               .optional()
-              .describe('First line, 1-based. Applied to every file the call reads, so prefer one path when the range is file-specific.'),
+              .describe('First line, 1-based, for every file.'),
             end_line: lineNumberArg
               .optional()
-              .describe('Last line, inclusive. Applied to every file the call reads, so prefer one path when the range is file-specific.'),
+              .describe('Last line, inclusive, for every file.'),
             max_bytes: z
               .number()
               .int()
@@ -322,7 +322,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               .max(MAX_READ_BYTES)
               .optional()
               .describe(
-                `Per-text-file payload cap. Default ${formatBytes(DEFAULT_READ_BYTES)}; maximum ${formatBytes(MAX_READ_BYTES)}. Omit it for ordinary source files.`
+                `Per-file text cap: default ${formatBytes(DEFAULT_READ_BYTES)}, max ${formatBytes(MAX_READ_BYTES)}.`
               )
           })
           .strict(),
@@ -390,6 +390,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           }
           const sections: string[] = [];
           const images: Array<{ data: string; mimeType: string }> = [];
+          let contextFile: string | undefined;
           let remaining = MAX_READ_BYTES;
           let imageBytes = 0;
           let failures = 0;
@@ -413,6 +414,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               remaining -= section.bytes;
               successes++;
               sections.push(section.text);
+              contextFile = section.contextFile;
               if (section.image) {
                 images.push(section.image);
                 imageBytes += section.image.data.length;
@@ -435,6 +437,13 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           // reliability. `successes` advances only after readOne returned a real section.
           noteCount(successes);
           const text = [...sections, ...notes].join('\n\n');
+          // Only an unambiguous, successful, unrestricted local log read is a
+          // candidate. Never guess this from text emitted by the file or tool.
+          const call = currentCall();
+          if (call && contextFile && targets.length === 1 && paths.length === 1 &&
+              !ranged && !targets[0]?.range && !hasGlob(paths[0]!) &&
+              !failures && !notes.length && !images.length)
+            call.contextReadPath = contextFile;
           // Partial multi-read is intentionally useful: one stale path must not discard the
           // files that did resolve. But zero successful explicit targets is not a successful
           // read. Returning ok(text) in that case made Activity record the call as healthy
@@ -1252,6 +1261,94 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
 
   // ------------------------------------------------------- plan and finish
 
+  // The original document stays in its owning durable session across Compact
+  // & Resume. No caller-supplied path or session id; request correlation must
+  // prove the CURRENT top-level Gemini conversation before and after reading.
+  if (exposedCaps.read && reg.sessionToolsExposed) reg.register('read_session_document', toolDeclaration('read_session_document', () => ({
+    description: 'Read an exact chunk of a long-text attachment or archived overflow tool output in your current top-level Gemini session. Use the given attachment_id and follow nextOffset until null. No other session or path is accessible.',
+    inputSchema: z.object({ attachment_id: z.string().uuid(), offset: z.number().int().min(0).max(8 * 1024 * 1024).default(0) }).strict(),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  })), async ({ attachment_id, offset }) => guard('read_session_document', async () => {
+    if (!caps.read || !reg.sessionToolsLive || !getConfig().sessions.record) return fail('TOOL_DISABLED: original document reading is disabled');
+    const caller = currentCaller();
+    const proof = caller.requestId ? requestCorrelation(caller.requestId) : null;
+    const execNested = proof?.tool === 'exec' && getGeminiPrimeExecGuard(caller.requestId) !== null;
+    if (!caller.conversationId || !caller.sessionId || !proof || proof.conversationId !== caller.conversationId ||
+        proof.sessionId !== caller.sessionId || (!execNested && proof.tool !== 'read_session_document') || !inboundIsLocalBridge())
+      return failIdentity('Exact admitted local bridge request proof is required');
+    const current = async () => {
+      const session = await findSessionByConversation(caller.conversationId!, { requireUnique: true });
+      return !!session && session.id === caller.sessionId && session.conversationId === caller.conversationId &&
+        session.provider === 'gemini' && session.origin?.kind !== 'worker' && session.origin?.kind !== 'helper' &&
+        !goalWorkerChat(caller.conversationId!) && (execNested
+          ? await currentGeminiDocumentChildAuthorized(caller.requestId!, caller.conversationId!,
+              caller.sessionId!, 'read_session_document', { attachment_id, offset })
+          : currentGeminiDocumentRead(caller.requestId, caller.conversationId!,
+              caller.sessionId!, attachment_id, offset));
+    };
+    if (!await current()) return failIdentity('Only the current owning Gemini Prime may read its original documents');
+    const scoped = await currentToolContextReference(caller.sessionId, attachment_id);
+    const result = await recordedLongTextChunk(caller.sessionId, attachment_id, offset);
+    if (!await current()) return failIdentity('Session changed while reading its document');
+    if (!result) return fail('Original document unavailable in this session, or invalid offset');
+    const serialized = JSON.stringify(result);
+    if (scoped?.contextScope && scoped.sha256 === result.sha256 && currentCall())
+      currentCall()!.scopedContextResult = serialized;
+    if (scoped?.contextScope?.shieldedOriginal === true && scoped.sha256 === result.sha256 && currentCall())
+      currentCall()!.shieldedContextResult = serialized;
+    return { content: [{ type: 'text' as const, text: serialized }] };
+  }));
+
+  if (exposedCaps.read && reg.sessionToolsExposed && getConfig().ui.geminiContextMode === true)
+    reg.register('inspect_session_document', toolDeclaration('inspect_session_document', () => ({
+      description: 'Inspect a cited, archived G2 document in your current Gemini Prime project. Outline returns exact excerpts; search accepts 1-4 keywords and follows nextOffset. An incomplete scan is not evidence of absence. No caller-supplied paths or session IDs.',
+      inputSchema: z.object({
+        attachment_id: z.string().uuid(),
+        mode: z.enum(['outline', 'search']),
+        queries: z.array(z.string().min(1).max(160)).min(1).max(4).optional(),
+        offset: z.number().int().min(0).max(8 * 1024 * 1024).optional(),
+        case_sensitive: z.boolean().optional()
+      }).strict().refine(args => args.mode === 'outline'
+        ? args.queries === undefined && args.offset === undefined && args.case_sensitive === undefined
+        : args.queries !== undefined && args.queries.every(term => term.trim().length > 0),
+        'Outline takes only attachment_id/mode; search requires nonempty queries.'),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    })), async args => guard('inspect_session_document', async () => {
+      if (!caps.read || !reg.sessionToolsLive || !getConfig().sessions.record || getConfig().ui.geminiContextMode !== true)
+        return fail('TOOL_DISABLED: Context Mode inspection is disabled');
+      const caller = currentCaller();
+      const proof = caller.requestId ? requestCorrelation(caller.requestId) : null;
+      const execNested = proof?.tool === 'exec' && getGeminiPrimeExecGuard(caller.requestId) !== null;
+      if (!caller.conversationId || !caller.sessionId || !proof || proof.conversationId !== caller.conversationId ||
+          proof.sessionId !== caller.sessionId || (!execNested && proof.tool !== 'inspect_session_document') || !inboundIsLocalBridge())
+        return failIdentity('Exact admitted local bridge request proof is required');
+      const current = async () => {
+        const session = await findSessionByConversation(caller.conversationId!, { requireUnique: true });
+        return !!session?.projectId && session.id === caller.sessionId && session.conversationId === caller.conversationId &&
+          session.provider === 'gemini' && session.origin?.kind !== 'worker' && session.origin?.kind !== 'helper' &&
+          !goalWorkerChat(caller.conversationId!) && (execNested
+            ? await currentGeminiDocumentChildAuthorized(caller.requestId!, caller.conversationId!,
+                caller.sessionId!, 'inspect_session_document', args)
+            : currentGeminiDocumentRequest(caller.requestId, caller.conversationId!,
+                caller.sessionId!, 'inspect_session_document', args));
+      };
+      if (!await current()) return failIdentity('Only the current owning Gemini Prime may inspect its project documents');
+      const scoped = await currentToolContextReference(caller.sessionId, args.attachment_id);
+      const original = await recordedToolContextOriginal(caller.sessionId, args.attachment_id);
+      if (!original || !await current()) return fail('Original document unavailable in this project or authority changed');
+      const inspection = inspectContextOriginal(original, args.mode === 'outline' ? { mode: 'outline' } :
+        { mode: 'search', queries: args.queries!, offset: args.offset, caseSensitive: args.case_sensitive },
+        undefined, value => Buffer.byteLength(JSON.stringify({ result: JSON.stringify(value) }), 'utf8') + 512);
+      if (!await current()) return failIdentity('Session changed while inspecting its document');
+      if ('error' in inspection) return fail(`Document inspection failed: ${inspection.error}`);
+      const serialized = JSON.stringify(inspection);
+      if (scoped?.contextScope && scoped.sha256 === inspection.sha256 && currentCall())
+        currentCall()!.scopedContextResult = serialized;
+      if (scoped?.contextScope?.shieldedOriginal === true && scoped.sha256 === inspection.sha256 && currentCall())
+        currentCall()!.shieldedContextResult = serialized;
+      return { content: [{ type: 'text' as const, text: serialized }] };
+    }));
+
   if (reg.sessionToolsExposed) {
     registerPlanTool(reg);
   }
@@ -1346,7 +1443,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                 .max(80)
                 .optional()
                 .describe(
-                  'For ChatGPT use an exact account-observed model id. Gemini native mode: neon/hydrogen (Pro), legacy argon only if actually available, or carbon (Ultra); unavailable models are refused before Send.'
+                  'ChatGPT: observed model ID. Gemini native mode: neon/hydrogen, carbon, available argon, gemini-flagship/gemini-fast, or slot-observed Education ID. Unavailable models refused before Send.'
                 ),
               reasoning_effort: z
                 .enum(REASONING_EFFORTS)
@@ -1534,12 +1631,14 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           // Before any slot is reserved: a sleeping worker whose chat has since crossed the
           // context ceiling is not revivable, and this is the call that would otherwise wake it.
           const caller = await callerNow(startedAt, { runId: input.run_id, member: true });
+          const dirtyNotice = await prepareDirtyWorktreeNotices(caller, items);
+          const effectiveItems = dirtyNotice.items;
           // #1794: a message to a worker is a send the app makes by itself, so the person's send
           // check sees each one first. One held message holds the whole call: nothing is queued.
           if (getConfig().ui.sendCheckUrl) {
             // Unique or none: a chat current on two sessions must not hand the check another session's project.
             const source = caller.conversationId ? await findSessionByConversation(caller.conversationId, { requireUnique: true }) : null;
-            for (const item of items) {
+            for (const item of effectiveItems) {
               if (item.to === PRIME_ID) continue;
               const id = createHash('sha256').update(`${caller.conversationId}:${item.to}:${item.text}`).digest('hex').slice(0, 32);
               const verdict = await checkAutomaticSend({ kind: 'worker-message', id, attempt: 1, text: item.text,
@@ -1554,9 +1653,10 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           await measureSleepingWorkers(caller);
           // One call, one identity resolution, one all-or-nothing delivery: a prime
           // redirecting its whole run cannot end up with two of its three messages sent.
-          const staged = stageMessages(caller, items);
+          const staged = stageMessages(caller, effectiveItems);
           await acceptAgentMutation(staged,
             'The agent message could not cross its durable acceptance barrier. Nothing was queued; retry the same message request.');
+          dirtyNotice.commit();
           const sent = staged.messages;
           const woken = staged.waking;
           // Reopening a sleeping worker's chat is a browser side effect, so it happens only
@@ -1598,6 +1698,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               'The worker finish could not cross its durable acceptance barrier. Nothing was published; retry the same finish result.');
           }
           const { info, report, repeat } = staged;
+          if (!repeat && info.state === 'sleeping') await captureWorkerGitPorcelainSnapshot(info);
           if (report) await recordAgentMessage(report, 'sent', info.conversationId);
           // A retry is answered as a retry. Repeating "marked finished" would read as a
           // second finish and invite the model to keep going until it gets a different
@@ -2402,10 +2503,10 @@ interface ReadTarget {
  * a range that runs backwards is left on the path for the sandbox to refuse as before.
  */
 function splitLineRange(requested: string): { path: string; range: ReadTarget['range'] } {
-  const match = /^(.*[^\\/:]):(\d{1,9})(?:-(\d{1,9}))?$/.exec(requested);
+  const match = /^(.*[^\\/:]):(\d{1,9})(?:-(\d{1,9})?)?$/.exec(requested);
   if (!match) return { path: requested, range: null };
   const start = Number(match[2]);
-  const end = match[3] === undefined ? undefined : Number(match[3]);
+  const end = match[3] === undefined || match[3] === '' ? undefined : Number(match[3]);
   if (start < 1 || (end !== undefined && end < start)) return { path: requested, range: null };
   return { path: match[1]!, range: { start, end } };
 }
@@ -2486,7 +2587,7 @@ async function pathUnderNamedRoot(roots: Root[], requested: string): Promise<str
 async function readOne(
   requested: string,
   options: ReadOneOptions
-): Promise<{ text: string; bytes: number; image?: { data: string; mimeType: string } }> {
+): Promise<{ text: string; bytes: number; image?: { data: string; mimeType: string }; contextFile?: string }> {
   // The virtual root itself: a model that has not looked yet naturally starts at "/", and "Path
   // is empty" left it guessing the names. The shared folders are what "/" contains.
   if (typeof requested === 'string' && (process.platform === 'win32' ? /^[/\\]+$/ : /^\/+$/).test(requested.trim())) {
@@ -2628,6 +2729,9 @@ async function readOne(
   const text = `${header}${numbered.text === '' && visibleLastLine < result.firstLine ? '' : `\n${numbered.text}`}${note}`;
   return {
     text,
+    ...(!resolved.root.remote && /\.(?:log|out|err)$/i.test(resolved.virtual) && !note && result.firstLine === 1 &&
+      result.totalLines !== null && result.totalLines === visibleLastLine
+      ? { contextFile: resolved.real } : {}),
     // Charge the aggregate call budget for what is actually serialized, including headers and
     // line-number prefixes. Counting only raw file bytes let thousands of short lines amplify a
     // nominal 512 KiB cap into a multi-megabyte MCP response.

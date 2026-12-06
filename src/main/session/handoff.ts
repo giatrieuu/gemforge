@@ -15,13 +15,15 @@ import { logInfo } from '../logger.js';
 import { getSession, readSessionPlan, readSessionUserRequests, saveHandoff } from './store.js';
 import type { UserRequest } from '../../shared/user-requests.js';
 import { destinationContinuationMarker } from './handoff-prompt.js';
-import { MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-prompt.js';
+import { GEMINI_RESUME_PREFIX_CHARS, MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-prompt.js';
 import type { AgentPlan } from '../../shared/agent-plan.js';
 
 export interface PrepareHandoffInput {
   sessionId: string;
   /** The brief itself. */
   text: string;
+  /** A manifest of exact archived user documents cannot be clipped. */
+  preserveBody?: boolean;
   notes?: readonly string[];
   /** How the recording looked when the brief was written. Defaults to the session's own counts. */
   sourceEvents?: number;
@@ -90,10 +92,18 @@ export function resumeBootstrapText(summary: string, token = ''): string {
   const identity = destinationContinuationMarker(token);
   return (
     (identity ? `${identity}\n\n` : '') +
-    'Continuing a Chat On Steroids session that was compacted. This is the brief the previous chat wrote about ' +
+    'Continuing a GemForge session that was compacted. This is the brief the previous chat wrote about ' +
     'its own work; carry on from it rather than starting again.\n\n' +
     summary
   );
+}
+
+/** Reserve framing, full plan and outstanding user steps BEFORE selecting
+ * local-history evidence. prepareHandoff checks the actual snapshot again. */
+export async function geminiLocalBriefBudget(sessionId: string, token?: string): Promise<number> {
+  const notices = handoffPlanNotice(await readSessionPlan(sessionId)) +
+    handoffUserRequestsNotice(await readSessionUserRequests(sessionId));
+  return GEMINI_RESUME_PREFIX_CHARS - resumeBootstrapText('', token ?? 'x'.repeat(64)).length - notices.length;
 }
 
 /** Keep TASK and NEXT / DO NOT when a brief exceeds the replacement message budget. */
@@ -133,8 +143,14 @@ export function resumeBootstrapMatches(recorded: string, summary: string): boole
       ? prompt.slice(end + 2) : prompt;
   };
   const expected = canonical(resumeBootstrapText(summary));
+  const legacyExpected = expected.replace(
+    'Continuing a GemForge session that was compacted.',
+    'Continuing a Chat On Steroids session that was compacted.'
+  );
   const normalized = canonical(recorded);
-  return strip(normalized) === expected || strip(unescapeMarkdown(normalized)) === expected;
+  const direct = strip(normalized);
+  const unescaped = strip(unescapeMarkdown(normalized));
+  return direct === expected || direct === legacyExpected || unescaped === expected || unescaped === legacyExpected;
 }
 
 /**
@@ -202,7 +218,12 @@ export async function prepareHandoff(input: PrepareHandoffInput): Promise<Handof
   const planNotice = handoffPlanNotice(await readSessionPlan(input.sessionId)) +
     handoffUserRequestsNotice(await readSessionUserRequests(input.sessionId));
   const overhead = resumeBootstrapText('', input.continuationToken).length + planNotice.length;
-  text = boundBrief(text, MAX_CHATGPT_MESSAGE_CHARS - overhead);
+  const bodyBudget = (summary.provider === 'gemini' ? GEMINI_RESUME_PREFIX_CHARS : MAX_CHATGPT_MESSAGE_CHARS) - overhead;
+  if (bodyBudget < 1_000 && summary.provider === 'gemini')
+    throw new Error('Gemini resume has insufficient room for the complete plan, user steps and MCP bootstrap');
+  if (input.preserveBody && text.length > bodyBudget)
+    throw new Error('Handoff would omit original document references');
+  text = boundBrief(text, bodyBudget);
   // Checked again here, and not only at the bridge route that can word the refusal well,
   // because this is the one function that writes a handoff to disk. A stub that reaches the
   // store is indistinguishable from a real brief for the rest of its life.

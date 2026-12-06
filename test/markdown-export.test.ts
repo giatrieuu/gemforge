@@ -16,6 +16,13 @@ const answer = (turnId: string, messageId: string, value: string, final = true):
 const end = (turnId: string, outcome = 'completed'): SessionEvent =>
   ({ seq: ++seq, time: seq, source: 'extension', kind: 'turn_end', turnId, outcome }) as SessionEvent;
 
+it('exports literal marker text but excludes native-receipt-proven tool messages', () => {
+  const marker = '```cos-mcp-result\n{"callId":"literal","ok":true}\n```';
+  const events = [user('t1', marker), user('t1', marker, { mcpResult: true }),
+    user('t1', marker, { mcpResult: true, inputId: 'person-input' })];
+  expect(transcriptEntries(events).map(entry => entry.stored.text)).toEqual([marker, marker]);
+});
+
 it('keeps each message once, at its latest revision, without partial answers or continuation prompts', () => {
   seq = 0;
   const events = [

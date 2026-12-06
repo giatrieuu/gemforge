@@ -1,7 +1,7 @@
 /** Native-approved, profile-bound Gemini accounts. A shared bridge token never enrolls a profile. */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { geminiWorkerModel, requiredGeminiAccount, type GeminiAccountTier } from '../shared/gemini-account-routing.js';
-import type { GeminiModelCatalog } from '../shared/gemini-models.js';
+import { GEMINI_ACCOUNT_TIERS, geminiAccountTierLabel, isGeminiAccountTier, geminiWorkerModel, requiredGeminiAccount, type GeminiAccountTier } from '../shared/gemini-account-routing.js';
+import { resolveGeminiModel, type GeminiModelCatalog } from '../shared/gemini-models.js';
 import { sawGeminiProfileChallenge } from './gemini-profile-challenge.js';
 import { verifiedGeminiProfile, type VerifiedGeminiProfile } from './gemini-chrome-profiles.js';
 
@@ -10,7 +10,7 @@ const BROWSER_ID = /^[a-z0-9]{16,64}$/;
 const PROOF = /^[a-f0-9]{64}$/;
 const PAIRING_WINDOW_MS = 2 * 60 * 1000;
 const PROFILE_CHALLENGE_MS = 30_000;
-export const GEMINI_SLOT_PATTERN = /^(?:pro|ultra|slot-[a-z0-9]{12,32})$/;
+export const GEMINI_SLOT_PATTERN = /^(?:pro|ultra|education|slot-[a-z0-9]{12,32})$/;
 export type GeminiSlotId = string;
 export interface GeminiSlotInfo {
   id: string; label: string; tier: GeminiAccountTier; profile: string;
@@ -104,8 +104,8 @@ export class GeminiMainBrowserOwner {
     }));
   }
 
-  selectedSlots(): { pro: string | null; ultra: string | null } {
-    return { pro: this.activeSlots.pro ?? null, ultra: this.activeSlots.ultra ?? null };
+  selectedSlots(): { pro: string | null; ultra: string | null; education: string | null } {
+    return { pro: this.activeSlots.pro ?? null, ultra: this.activeSlots.ultra ?? null, education: this.activeSlots.education ?? null };
   }
 
   selectedSlot(): string | null { return this.displayedSlot; }
@@ -118,15 +118,15 @@ export class GeminiMainBrowserOwner {
       if (!grant || !this.validSlot(nextSlot)) throw new Error('Gemini account slot is not verified');
       active[grant.tier] = nextSlot;
     }
-    return JSON.stringify({ version: 1, pro: active.pro ?? null, ultra: active.ultra ?? null,
+    return JSON.stringify({ version: 1, pro: active.pro ?? null, ultra: active.ultra ?? null, education: active.education ?? null,
       selected: nextSlot ?? this.displayedSlot });
   }
 
   activeSlotsWithout(slotId: GeminiSlotId): string {
     const active = { ...this.activeSlots };
-    for (const tier of ['pro', 'ultra'] as const)
+    for (const tier of GEMINI_ACCOUNT_TIERS)
       if (active[tier] === slotId) delete active[tier];
-    return JSON.stringify({ version: 1, pro: active.pro ?? null, ultra: active.ultra ?? null,
+    return JSON.stringify({ version: 1, pro: active.pro ?? null, ultra: active.ultra ?? null, education: active.education ?? null,
       selected: this.displayedSlot === slotId ? null : this.displayedSlot });
   }
 
@@ -139,8 +139,8 @@ export class GeminiMainBrowserOwner {
   restoreActiveSlots(raw: string | null): boolean {
     if (!raw) {
       // Legacy permanent enrollments had one grant per tier and no selection key.
-      for (const tier of ['pro', 'ultra'] as const) if (this.grants.has(tier)) this.activeSlots[tier] = tier;
-      this.displayedSlot = this.activeSlots.pro ?? this.activeSlots.ultra ?? null;
+      for (const tier of GEMINI_ACCOUNT_TIERS) if (this.grants.has(tier)) this.activeSlots[tier] = tier;
+      this.displayedSlot = this.activeSlots.pro ?? this.activeSlots.ultra ?? this.activeSlots.education ?? null;
       return true;
     }
     try {
@@ -149,9 +149,9 @@ export class GeminiMainBrowserOwner {
       const row = parsed as Record<string, unknown>;
       if (row.version !== 1) return false;
       const next: Partial<Record<GeminiAccountTier, GeminiSlotId>> = {};
-      for (const tier of ['pro', 'ultra'] as const) {
+      for (const tier of GEMINI_ACCOUNT_TIERS) {
         const id = row[tier];
-        if (id === null) continue;
+        if (id === null || (tier === 'education' && id === undefined)) continue;
         if (typeof id !== 'string' || this.grants.get(id)?.tier !== tier) return false;
         next[tier] = id;
       }
@@ -159,7 +159,7 @@ export class GeminiMainBrowserOwner {
       if (selected !== undefined && selected !== null &&
           (typeof selected !== 'string' || !Object.values(next).includes(selected))) return false;
       this.activeSlots = next;
-      this.displayedSlot = typeof selected === 'string' ? selected : (next.pro ?? next.ultra ?? null);
+      this.displayedSlot = typeof selected === 'string' ? selected : (next.pro ?? next.ultra ?? next.education ?? null);
       return true;
     } catch { return false; }
   }
@@ -179,8 +179,19 @@ export class GeminiMainBrowserOwner {
   }
 
   /** Never redirect Carbon to Pro or Neon/Hydrogen/legacy Argon to another Google login. */
-  canServeModel(model: unknown, now = Date.now(), catalog?: GeminiModelCatalog | null): boolean {
-    return geminiWorkerModel(model, catalog) && this.isEnrolled(now, requiredGeminiAccount(model, catalog));
+  canServeModel(model: unknown, now = Date.now(), catalog?: GeminiModelCatalog | null, effort?: string | null): boolean {
+    if (!geminiWorkerModel(model, catalog)) return false;
+    const tier = requiredGeminiAccount(model, catalog);
+    const slot = this.activeGrant(tier);
+    if (!slot || !this.validSlot(slot.slotId, now)) return false;
+    const resolved = resolveGeminiModel(model, catalog, { activeTier: tier, slotId: slot.slotId });
+    if (resolved) return !effort || resolved.efforts.some(choice => choice === effort);
+    // A legacy native picker suggestion may survive cold start, but not a
+    // contradictory observation or a discovery belonging to another slot.
+    const row = catalog?.models.find(item => item.id === model);
+    return tier !== 'education' && ['neon', 'hydrogen', 'argon', 'carbon'].includes(model) &&
+      !Object.keys(row?.slots ?? {}).length && (!row || row.seeded || row.status === 'available') &&
+      (!effort || ['low', 'medium', 'high'].includes(effort));
   }
 
   /**
@@ -189,11 +200,11 @@ export class GeminiMainBrowserOwner {
    * dedicated browser's extension popup. Shared pairing alone is insufficient.
    */
   beginNativePairing(tier: GeminiAccountTier, profilePath: string, now = Date.now(),
-    slotId: GeminiSlotId = tier, label = tier === 'pro' ? 'Pro' : 'Ultra'):
+    slotId: GeminiSlotId = tier, label = geminiAccountTierLabel(tier)):
     { tier: GeminiAccountTier; slotId: string; code: string } | null {
     if (process.env.COS_GEMINI_STAGING === '1' || !GEMINI_SLOT_PATTERN.test(slotId) ||
-        (tier !== 'pro' && tier !== 'ultra') || (slotId === 'pro' && tier !== 'pro') ||
-        (slotId === 'ultra' && tier !== 'ultra') || !label.trim() || label.trim().length > 80) return null;
+        !isGeminiAccountTier(tier) || (isGeminiAccountTier(slotId) && slotId !== tier) ||
+        !label.trim() || label.trim().length > 80) return null;
     const profile = verifiedGeminiProfile(profilePath, tier);
     if (this.grants.get(slotId)?.tier && this.grants.get(slotId)!.tier !== tier) return null;
     if (!profile || [...this.grants.values()].some(grant =>
@@ -327,9 +338,9 @@ export class GeminiMainBrowserOwner {
         !Number.isInteger(input.bridgePort) || input.bridgePort < 1024 || input.bridgePort > 65535) return null;
     const tier = input.tier ?? 'pro';
     const slotId = input.slotId ?? tier;
-    const label = (input.label ?? (tier === 'pro' ? 'Pro' : 'Ultra')).trim();
-    if (!GEMINI_SLOT_PATTERN.test(slotId) || (slotId === 'pro' && tier !== 'pro') ||
-        (slotId === 'ultra' && tier !== 'ultra') || !label || label.length > 80) return null;
+    const label = (input.label ?? geminiAccountTierLabel(tier)).trim();
+    if (!isGeminiAccountTier(tier) || !GEMINI_SLOT_PATTERN.test(slotId) ||
+        (isGeminiAccountTier(slotId) && slotId !== tier) || !label || label.length > 80) return null;
     const profile = verifiedGeminiProfile(input.profilePath, tier);
     if (this.grants.get(slotId)?.tier && this.grants.get(slotId)!.tier !== tier) return null;
     if (!profile || [...this.grants.values()].some(grant => grant.slotId !== slotId &&
@@ -355,8 +366,7 @@ export class GeminiMainBrowserOwner {
   }
 
   authenticatedTier(evidence: MainGeminiBrowserEvidence, now = Date.now()): GeminiAccountTier | null {
-    if (this.verifyForTier(evidence, 'pro', now)) return 'pro';
-    return this.verifyForTier(evidence, 'ultra', now) ? 'ultra' : null;
+    return GEMINI_ACCOUNT_TIERS.find(tier => this.verifyForTier(evidence, tier, now)) ?? null;
   }
 
   /**
@@ -404,8 +414,8 @@ export class GeminiMainBrowserOwner {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
       const row = parsed as Record<string, unknown>;
       const tier = row.tier;
-      if ((tier !== 'pro' && tier !== 'ultra') || !GEMINI_SLOT_PATTERN.test(slotId) ||
-          (slotId === 'pro' && tier !== 'pro') || (slotId === 'ultra' && tier !== 'ultra') ||
+      if (!isGeminiAccountTier(tier) || !GEMINI_SLOT_PATTERN.test(slotId) ||
+          (isGeminiAccountTier(slotId) && slotId !== tier) ||
           !(row.version === 1 && slotId === tier || row.version === 2 && row.slotId === slotId && slotId !== tier &&
             typeof row.label === 'string' && row.label.trim().length > 0 && row.label.length <= 80) ||
           typeof row.profilePath !== 'string' || typeof row.profileDigest !== 'string' ||
@@ -449,7 +459,7 @@ export class GeminiMainBrowserOwner {
   }
 
   verifyForModel(evidence: MainGeminiBrowserEvidence, model: unknown, now = Date.now(), catalog?: GeminiModelCatalog | null): boolean {
-    return geminiWorkerModel(model, catalog) &&
+    return geminiWorkerModel(model, catalog) && this.canServeModel(model, now, catalog) &&
       this.verifyForTier(evidence, requiredGeminiAccount(model, catalog), now);
   }
 

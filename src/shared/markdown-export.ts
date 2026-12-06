@@ -1,5 +1,6 @@
 import { chronological, positionOf } from './chronology.js';
 import { continuationMarkerOf, type SessionEvent, type StoredText } from './session.js';
+import { isInternalMcpResultMessage } from './user-prompt.js';
 
 /* Copy and Markdown export of what was said in a chat. Selection is pure so the renderer (which
    decides where the actions appear) and main (which reads full texts and writes files) agree on
@@ -45,7 +46,7 @@ export function transcriptEntries(events: readonly SessionEvent[]): TranscriptEn
   chronological([...others, ...collapsed.map(entry => entry.placed)]).forEach((event, index) => place.set(event, index));
   const messages = collapsed.map(({ latest, placed }) => ({ latest, place: place.get(placed)! }));
   return messages
-    .filter(({ latest }) => !continuationMarkerOf(latest.message.text) && spoken(latest).text.trim())
+    .filter(({ latest }) => !isInternalMcpResultMessage(latest) && !continuationMarkerOf(latest.message.text) && spoken(latest).text.trim())
     .sort((a, b) => a.place - b.place || a.latest.seq - b.latest.seq)
     .map(({ latest }) => ({ role: latest.kind === 'user_message' ? 'user' as const : 'assistant' as const,
       stored: spoken(latest), turnId: latest.turnId ?? null, messageId: latest.messageId ?? null, seq: latest.seq,

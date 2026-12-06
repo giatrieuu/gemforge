@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   defaultGeminiCatalogModels,
   geminiModelDisplayLabel,
+  geminiSlotCapabilities,
   normalizeGeminiSuccessorMap,
   resolveGeminiModel
 } from '../src/shared/gemini-models.js';
@@ -46,6 +47,51 @@ afterEach(async () => {
 });
 
 describe('Gemini dynamic model catalog & slot-partitioned discovery', () => {
+  it.each(['pro', 'ultra', 'education'] as const)('keeps %s picker evidence slot-specific and provider entitlement unknown', (tier) => {
+    const a = 'slot-aaaaaaaaaaaaaaaa', b = 'slot-bbbbbbbbbbbbbbbb';
+    const label = tier === 'ultra' ? '4 Carbon' : '4 Neon';
+    expect(observeGeminiModels({ ok: true, modes: [{ label, modeId: 'a-mode', enabled: true, efforts: ['high'] }] },
+      { slotId: a, accountTier: tier, passive: true })).toBe(true);
+    expect(observeGeminiModels({ ok: true, modes: [{ label, modeId: 'b-mode', enabled: true, efforts: ['low'] }] },
+      { slotId: b, accountTier: tier, passive: true })).toBe(true);
+    const catalog = getGeminiModels();
+    expect(geminiSlotCapabilities(catalog, a, tier)).toMatchObject({
+      models: expect.arrayContaining([expect.objectContaining({ modeId: 'a-mode', efforts: ['high'], supportsThinking: null })]),
+      contextWindowTokens: null, maxOutputTokens: null, composerLimitChars: null, uploadLimitBytes: null, quota: null
+    });
+    expect(geminiSlotCapabilities(catalog, b, tier).models).toEqual(expect.arrayContaining([expect.objectContaining({ modeId: 'b-mode', efforts: ['low'] })]));
+    expect(geminiSlotCapabilities(catalog, a, tier).models.filter(model => model.status === 'available')).toHaveLength(1);
+    expect(geminiSlotCapabilities(catalog, b, tier).models.filter(model => model.status === 'available')).toHaveLength(1);
+    expect(geminiSlotCapabilities(catalog, 'unobserved', tier).models).toEqual([]);
+    expect(resolveGeminiModel('gemini-flagship', catalog, { activeTier: tier, slotId: a })?.efforts).toEqual(['high']);
+  });
+  it('discovers Education Neon only for the authenticated student slot and preserves per-slot effort', async () => {
+    const first = 'slot-eeeeeeeeeeeeeeee';
+    const second = 'slot-ffffffffffffffff';
+    const options = { activeTier: 'education' as const, slotId: first };
+    const observation = { ok: true, modes: [{ modeId: 'edu-neon', label: '4 Neon', enabled: true, efforts: ['high'] }] };
+    expect(resolveGeminiModel('gemini-flagship', getGeminiModels(), options)).toBeNull();
+    expect(observeGeminiModels({ ...observation, accountTier: 'education', slotId: first })).toBe(false);
+    expect(observeGeminiModels(observation, { slotId: first, accountTier: 'education', passive: true })).toBe(true);
+    expect(resolveGeminiModel('gemini-flagship', getGeminiModels(), options)).toMatchObject({
+      id: 'education-g4-neon', accountTier: 'education', modeId: 'edu-neon', efforts: ['high']
+    });
+    expect(resolveGeminiModel('neon', getGeminiModels(), options)).toBeNull();
+    expect(resolveGeminiModel('education-g4-neon', getGeminiModels(), { ...options, slotId: second })).toBeNull();
+    expect(observeGeminiModels({ ok: true, modes: [{ modeId: 'edu-other-neon', label: '4 Neon', enabled: true, efforts: ['low'] }] },
+      { slotId: second, accountTier: 'education', passive: true })).toBe(true);
+    expect(resolveGeminiModel('education-g4-neon', getGeminiModels(), options)).toMatchObject({ modeId: 'edu-neon', efforts: ['high'] });
+    expect(resolveGeminiModel('education-g4-neon', getGeminiModels(), { ...options, slotId: second })).toMatchObject({ modeId: 'edu-other-neon', efforts: ['low'] });
+    expect(resolveGeminiModel('education-g4-neon', getGeminiModels(), { activeTier: 'pro' })).toBeNull();
+    expect(observeGeminiModels({ ok: true, modes: [{ label: '4 Neon', enabled: false }] },
+      { slotId: first, accountTier: 'education', passive: true })).toBe(true);
+    expect(resolveGeminiModel('education-g4-neon', getGeminiModels(), options)).toBeNull();
+    expect(resolveGeminiModel('neon', getGeminiModels(), { activeTier: 'pro' })?.id).toBe('neon');
+    resetGeminiModelsForTests();
+    await restoreGeminiModels();
+    expect(resolveGeminiModel('education-g4-neon', getGeminiModels(), { ...options, slotId: second })).toMatchObject({ modeId: 'edu-other-neon', efforts: ['low'] });
+  });
+
   it('seeds cold-start defaults from GEMINI_APPROVED_MODELS with historical Argon retired', () => {
     const initial = getGeminiModels();
     expect(initial.state).toBe('unknown');

@@ -16,9 +16,9 @@ import { applyLoginStartup, supportsLoginStartup } from './window-lifecycle.js';
 import { startControlApi, stopControlApi } from './control-api.js';
 import { appearanceSchema } from './appearance-schema.js';
 import { mergeAppearance } from '../shared/appearance.js';
-import { prepareSessionPrompt, prepareSkillFollowup } from './session/prompt.js';
+import { commitDeliveredFollowupDirective, prepareSessionPrompt, prepareSkillFollowup } from './session/prompt.js';
 import { importSkillFile, importSkillPackage, listManagedSkills, listSkills, removeSkill } from './skills.js';
-import { checkGitHubSkillUpdates, importGitHubSkill, linkGitHubSkill, updateGitHubSkill } from './skill-github.js';
+import { checkGitHubSkillUpdates, importGitHubSkill, linkGitHubSkill, previewGitHubSkillImport, updateGitHubSkill } from './skill-github.js';
 import { SKILL_ID_PATTERN } from '../shared/skills.js';
 import { listSkillLibrary } from './skill-library.js';
 import { installRecommendedSkill, listRecommendedSkills } from './recommended-skills.js';
@@ -32,17 +32,18 @@ import { refreshKeepAwake } from './keep-awake.js';
 import { getChatModels, startChatModelDiscovery, configureChatModelDiscovery } from './chat-models.js';
 import { getGeminiModels, startGeminiModelDiscovery, configureGeminiModelDiscovery } from './gemini-models.js';
 import { normalizeGeminiSuccessorMap } from '../shared/gemini-models.js';
+import { GEMINI_ACCOUNT_TIERS, geminiAccountTierLabel } from '../shared/gemini-account-routing.js';
 import { releaseSessionFinish, requestSessionFinishGoal } from './session/finish.js';
 import { GOAL_MARKER_INSTRUCTION } from '../shared/goal-templates.js';
 import { validateInputImages } from './session/input-images.js';
 import { stageInputAttachment, stageInputAttachments, type AttachmentSource } from './session/input-attachments.js';
-import { recordDeliveredInput, recordedInputImage } from './session/input-history.js';
+import { recordDeliveredInput, recordedInputImage, recordedLongText } from './session/input-history.js';
 import { UI_BASE_ZOOM } from './window-layout.js';
 import { paintWindowTheme } from './theme.js';
 import { usageOverview } from './session/usage.js';
 import { exportUsageCsv } from './session/usage-export.js';
 import { readProviderUsage } from './provider-usage.js';
-import { inputArgs, deliveryProof, enqueueInput, listInputs, outboxRetainsAttachment, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, forgetOwnSent, type InputEntry } from './session/input.js';
+import { inputArgs, deliveryProof, enqueueInput, listInputs, outboxRetainsAttachment, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, forgetOwnSent, recoverUnsentLongText, type InputEntry } from './session/input.js';
 import { draftOpeningMessage, onGoalChange, nativeGoalFailure } from './goal.js';
 import { cancelTaskRequest, runTaskRequest } from './task-request.js';
 import { randomUUID } from 'node:crypto';
@@ -132,6 +133,7 @@ import {
   sessionInputActivity,
   recoveryHeldByCalls, recoveryInputAllowed,
   sessionControlsFor, userRequestViews, cancelAssistantRecovery, pickupNow, stopSessionTurn, endOwnWorkAfterStop, setSessionAutomation, setSessionObjective, compactSession, resumeFromSavedSummary, cancelSessionCompaction,
+  cancelAutomaticResumesNow,
   cancelWorkerCommands,
   revealChatInBrowser,
   pendingCommands,
@@ -338,6 +340,9 @@ const settingsPatch = z.object({
     geminiSuccessorMap: z.record(z.string().max(80), z.string().max(80)).optional(),
     geminiChatMode: z.enum(GEMINI_CHAT_MODES).optional(),
     dualBrainVerify: z.boolean().optional(),
+    geminiWorkerFirst: z.boolean().optional(),
+    geminiContextMode: z.boolean().optional(),
+    geminiCodeMode: z.boolean().optional(),
     geminiQuotaAutopilot: z.boolean().optional(),
     ghostBrowserMode: z.boolean().optional(),
     projectLock: z.boolean().optional(),
@@ -521,8 +526,14 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       // A form from before these switches sends nothing: it changes nothing about them.
       dualBrainVerify: wanted.ui.dualBrainVerify === undefined ? current.ui.dualBrainVerify
         : pick(current.ui.dualBrainVerify === true, base.ui.dualBrainVerify === true, wanted.ui.dualBrainVerify),
+      geminiWorkerFirst: wanted.ui.geminiWorkerFirst === undefined ? current.ui.geminiWorkerFirst
+        : pick(current.ui.geminiWorkerFirst === true, base.ui.geminiWorkerFirst === true, wanted.ui.geminiWorkerFirst),
+      geminiContextMode: wanted.ui.geminiContextMode === undefined ? current.ui.geminiContextMode
+        : pick(current.ui.geminiContextMode === true, base.ui.geminiContextMode === true, wanted.ui.geminiContextMode),
+      geminiCodeMode: wanted.ui.geminiCodeMode === undefined ? current.ui.geminiCodeMode
+        : pick(current.ui.geminiCodeMode === true, base.ui.geminiCodeMode === true, wanted.ui.geminiCodeMode),
       geminiQuotaAutopilot: wanted.ui.geminiQuotaAutopilot === undefined ? current.ui.geminiQuotaAutopilot
-        : pick(current.ui.geminiQuotaAutopilot !== false, base.ui.geminiQuotaAutopilot !== false, wanted.ui.geminiQuotaAutopilot),
+        : pick(current.ui.geminiQuotaAutopilot === true, base.ui.geminiQuotaAutopilot === true, wanted.ui.geminiQuotaAutopilot),
       projectLock: (base.ui.projectLock === true) === (wanted.ui.projectLock === true)
         ? current.ui.projectLock : (wanted.ui.projectLock === true),
       // Owned by `browser:ghostMode`, which also restores hidden windows; a settings save carries it through.
@@ -891,7 +902,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   // authorize itself, supply a browser ID, receive proof or pick a bridge port.
   // A paired extension must separately claim the one-time code in ITS popup.
   handle('gemini:enrollmentStart', async payload => {
-    const { tier, name } = z.object({ tier: z.enum(['pro', 'ultra']),
+    const { tier, name } = z.object({ tier: z.enum(GEMINI_ACCOUNT_TIERS),
       name: z.string().trim().min(1).max(80).optional() }).strict().parse(payload);
     if (process.env.COS_GEMINI_STAGING === '1')
       throw new Error('Enroll Gemini only from the main GemForge application');
@@ -906,7 +917,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const { response } = await dialog.showMessageBox({
       type: 'warning',
       title: mainText('Approve the Gemini browser profile?'),
-      message: mainText('Connect a Gemini {0} browser').replace('{0}', tier === 'ultra' ? 'Ultra / Carbon' : 'Pro / Neon & Hydrogen'),
+      message: mainText('Connect a Gemini {0} browser').replace('{0}', tier === 'education' ? 'Education / Student' : tier === 'ultra' ? 'Ultra / Carbon' : 'Pro / Neon & Hydrogen'),
       detail: mainText('Choose a registered Chrome profile. GemForge checks metadata and extension proof. CoS Profiles 3 and 7 are excluded. Pairing lasts until unpair or a Google account change.'),
       buttons: [mainText('Cancel'), mainText('Approve this exact Gemini profile')],
       defaultId: 0,
@@ -914,7 +925,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       noLink: true
     });
     if (response !== 1) return { state: 'cancelled' as const };
-    const label = name ?? `${tier === 'pro' ? 'Pro' : 'Ultra'} ${mainGeminiBrowserOwner.listSlots().filter(slot => slot.tier === tier).length + 1}`;
+    const label = name ?? `${geminiAccountTierLabel(tier)} ${mainGeminiBrowserOwner.listSlots().filter(slot => slot.tier === tier).length + 1}`;
     let slotId: string;
     do { slotId = `slot-${randomUUID().replace(/-/g, '').slice(0, 16)}`; }
     while (mainGeminiBrowserOwner.slotTier(slotId) !== null);
@@ -935,6 +946,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   const currentGeminiEnrollmentStatus = () => ({
     pro: mainGeminiBrowserOwner.isEnrolled(),
     ultra: mainGeminiBrowserOwner.isEnrolled(Date.now(), 'ultra'),
+    education: mainGeminiBrowserOwner.isEnrolled(Date.now(), 'education'),
     paused: mainGeminiWorkersPaused(),
     slots: mainGeminiBrowserOwner.listSlots(),
     activeSlots: mainGeminiBrowserOwner.selectedSlots(),
@@ -942,7 +954,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   });
   handle('gemini:enrollmentStatus', async () => currentGeminiEnrollmentStatus());
   handle('gemini:enrollmentSelect', async payload => {
-    const { slotId } = z.object({ slotId: z.string().regex(/^slot-[a-z0-9]{12,32}$|^pro$|^ultra$/) }).strict().parse(payload);
+    const { slotId } = z.object({ slotId: z.string().regex(GEMINI_SLOT_PATTERN) }).strict().parse(payload);
     await selectGeminiEnrollment(slotId);
     return currentGeminiEnrollmentStatus();
   });
@@ -952,7 +964,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return currentGeminiEnrollmentStatus();
   });
   handle('gemini:enrollmentRevoke', async payload => {
-    const { slotId } = z.object({ slotId: z.string().regex(/^slot-[a-z0-9]{12,32}$|^pro$|^ultra$/) }).strict().parse(payload);
+    const { slotId } = z.object({ slotId: z.string().regex(GEMINI_SLOT_PATTERN) }).strict().parse(payload);
     const slot = mainGeminiBrowserOwner.listSlots().find(item => item.id === slotId);
     if (!slot) throw new Error('Unknown Gemini account slot');
     const owner = getWindow();
@@ -1148,6 +1160,9 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const step = async (run: () => unknown): Promise<void> => {
       try { await run(); } catch (error) { runtimeError ??= error; }
     };
+    if (before.ui.geminiQuotaAutopilot === true && next.ui.geminiQuotaAutopilot !== true) {
+      await step(() => cancelAutomaticResumesNow(undefined, { trigger: 'quota_autopilot' }));
+    }
     // Recording, workers and direct browser tools share the same extension transport.
     // Startup and settings saves use one eligibility rule.
     await step(() => browserExtensionRequired(next) ? startBridge() : stopBridge());
@@ -1509,21 +1524,32 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     else await importSkillFile(selected.filePaths[0]);
     return listManagedSkills();
   });
-  handle('skills:githubImport', async payload => {
+  handle('skills:githubPreview', async payload => {
     const { url } = z.object({ url: z.string().trim().min(1).max(2048) }).strict().parse(payload);
-    return importGitHubSkill(url);
+    return previewGitHubSkillImport(url);
+  });
+  const githubSha = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/);
+  const githubSha256 = z.string().regex(/^[a-f0-9]{64}$/);
+  const githubApproval = z.object({ url: z.string().trim().min(1).max(2048), commit: githubSha,
+    revision: githubSha256, skillSha256: githubSha256,
+    license: z.string().regex(/^[A-Za-z0-9.+-]{1,80}$/), licenseBlobSha: githubSha }).strict();
+  handle('skills:githubImport', async payload => {
+    const { url, approval } = z.object({ url: z.string().trim().min(1).max(2048),
+      approval: githubApproval }).strict().parse(payload);
+    return importGitHubSkill(url, approval);
   });
   handle('skills:githubLink', async payload => {
-    const { id, url } = z.object({ id: z.string().regex(SKILL_ID_PATTERN), url: z.string().trim().min(1).max(2048) }).strict().parse(payload);
-    return linkGitHubSkill(id, url);
+    const { id, url, approval } = z.object({ id: z.string().regex(SKILL_ID_PATTERN), url: z.string().trim().min(1).max(2048),
+      approval: githubApproval }).strict().parse(payload);
+    return linkGitHubSkill(id, url, approval);
   });
   handle('skills:githubCheck', async payload => {
     const { id } = z.object({ id: z.string().regex(SKILL_ID_PATTERN) }).strict().parse(payload);
     return checkGitHubSkillUpdates(id);
   });
   handle('skills:githubUpdate', async payload => {
-    const { id } = z.object({ id: z.string().regex(SKILL_ID_PATTERN) }).strict().parse(payload);
-    return updateGitHubSkill(id, directory => shell.trashItem(directory));
+    const { id, approval } = z.object({ id: z.string().regex(SKILL_ID_PATTERN), approval: githubApproval }).strict().parse(payload);
+    return updateGitHubSkill(id, directory => shell.trashItem(directory), approval);
   });
   handle('skills:remove', async payload => {
     const { id } = z.object({ id: z.string().regex(SKILL_ID_PATTERN) }).strict().parse(payload);
@@ -2254,6 +2280,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const { id, assetId } = z.object({ id: z.string().min(8).max(64).regex(/^[0-9a-z-]+$/i), assetId: z.string().max(100).regex(/^[a-f0-9]{8,64}\.(?:bin|png|jpg)$/) }).parse(payload);
     return recordedInputImage(id, assetId);
   });
+  handle('sessions:saveLongText', async payload => {
+    const { id, attachmentId } = sessionIdArg.extend({ attachmentId: z.string().uuid() }).strict().parse(payload);
+    const original = await recordedLongText(id, attachmentId);
+    if (!original) throw new Error('Original text document is unavailable');
+    // The person chooses the destination; renderer-supplied paths never reach disk.
+    return saveCodeFile(original.text, 'GemForge-original.txt', getWindow());
+  });
   handle('sessions:imageStorage', async () => getImageStorage());
   handle('sessions:clearImageStorage', async (payload) => {
     const { mode } = z.object({ mode: z.enum(['oldest-gib', 'all']) }).parse(payload);
@@ -2296,6 +2329,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('sessions:attachText', async (payload, event) => {
     const { text } = z.object({ text: z.string().min(1).max(4 * 1024 * 1024) }).parse(payload);
     return (await stageFiles([{ text }], event))[0]!;
+  });
+  handle('sessions:stageLongText', async (payload, event) => {
+    const { text } = z.object({ text: z.string().min(12000).max(8 * 1024 * 1024) }).strict().parse(payload);
+    if (!getConfig().sessions.record) throw new Error('Enable local recording before sending automatic long text');
+    return (await stageFiles([{ text, automaticLongText: true }], event))[0]!;
   });
   handle('sessions:stopTurn', async payload => {
     const { id, expectedTurnId, expectedConversationId } = sessionIdArg.extend({ expectedTurnId: z.string().min(1).max(256),
@@ -2403,6 +2441,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return sendDesktopInput(input);
   });
   handle('sessions:outbox', async () => (await listInputs()).filter((row) => row.purpose !== 'decision'));
+  handle('sessions:recoverLongText', async payload => recoverUnsentLongText(z.object({ id: z.string().uuid() }).strict().parse(payload).id));
   handle('sessions:reorderInputs', async (payload) => {
     const { sessionId, ids } = z.object({ sessionId: z.string().min(8).max(64), ids: z.array(z.string().uuid()).min(1).max(10000) }).parse(payload);
     return reorderQueuedInputs(sessionId, ids);
@@ -2991,7 +3030,12 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       // The message that named a moved chat's folder went out: no other one repeats it (#1919).
       if (entry.sessionId && personsMessage(entry) && (await getSession(entry.sessionId))?.projectNotePending)
         await clearProjectNote(entry.sessionId).catch(error => logWarn(`projects: could not mark the folder note sent for ${entry.sessionId}: ${String(error)}`));
-      return getConfig().sessions.record ? recordDeliveredInput(entry, anchorCommitted) : true;
+      if (entry.state === 'sent' && entry.id) {
+        commitDeliveredFollowupDirective(entry.id, entry.sessionId ?? entry.deliveredSessionId, entry.conversationId, entry.deliveryText);
+      }
+      // An already accepted automatic document owns its archive even if recording
+      // preferences change after the native Send.
+      return getConfig().sessions.record || entry.attachments?.some(file => file.longText) ? recordDeliveredInput(entry, anchorCommitted) : true;
     },
     prepareText: async (entry, limits, authored) => {
       const control = entry.conversationId ? goalSwitchFor(entry.conversationId) : getConfig().goal;

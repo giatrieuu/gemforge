@@ -106,7 +106,7 @@ export function refreshUserTitle(summary: SessionSummary, events: Iterable<Sessi
   // A project page title never was the chat's name, whatever build stored it; only a title the
   // user typed is kept.
   if ((summary.titleSource === 'provider' && !replaceable) || (!automaticTitle(summary, first) && !(projectPage && summary.titleSource !== 'manual'))) return false;
-  const authored = first ? userTitle(first.message.text, first.authoredText) : '';
+  const authored = first ? userTitle(first.message.text, first.authoredText ?? (!first.inputId ? first.message.text : undefined)) : '';
   // Without a readable request, a provider title is still better than a placeholder.
   if (!authored && summary.titleSource === 'provider') return false;
   const title = authored || 'ChatGPT session';

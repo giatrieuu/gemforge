@@ -36,6 +36,23 @@ it('notifies once when a chat finishes a turn while the window is in the backgro
   expect(shown).toEqual([{ title: 'Chat a', body: 'Done. 53 devices are back.', sessionId: 'a' }]);
 });
 
+it('does not notify on a Gemini tool request, but notifies on the following actual answer', async () => {
+  let session = chat('gemini', { provider: 'gemini' });
+  let answer = 'JSON\n{"cos_mcp":true,"surface":"core","name":"read","arguments":{}}';
+  const shown: string[] = [], phone: string[] = [];
+  const notifier = createTurnNotifier({ getSession: async () => session, lastAnswer: async () => answer,
+    enabled: () => true, focused: () => false, automated: () => false, recentlyNotified: () => false,
+    show: (_title, body) => shown.push(body), phone: event => phone.push(event.detail) });
+  notifier.seed([session]);
+  session = { ...session, lastTurnEndAt: 150 };
+  await notifier.handle([session.id]);
+  expect(shown).toEqual([]); expect(phone).toEqual([]);
+  answer = 'The actual final heading.';
+  session = { ...session, lastTurnEndAt: 200 };
+  await notifier.handle([session.id]);
+  expect(shown).toEqual([answer]); expect(phone).toEqual([answer]);
+});
+
 it('stays quiet while you are looking, when switched off, for stops and errors, and for chats that go on by themselves', async () => {
   const { notifier, shown, state, end } = setup([chat('a'), chat('w', { origin: { kind: 'worker' } as SessionSummary['origin'] }), chat('g'), chat('f'), chat('s')]);
   state.focused = true; end('a'); await notifier.handle(['a']);

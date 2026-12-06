@@ -18,7 +18,7 @@ export interface ChromeProfileEnvironment {
   xdgConfigHome?: string;
 }
 
-const STAGING_PROFILES: Record<GeminiAccountTier, { directory: string; marker: string; owner: string }> = {
+const STAGING_PROFILES: Partial<Record<GeminiAccountTier, { directory: string; marker: string; owner: string }>> = {
   pro: { directory: 'gemini-staging-chrome-profile', marker: '.cos-staging-profile.json', owner: 'cos-gemini-smoke-v1' },
   ultra: { directory: 'gemini-ultra-chrome-profile', marker: '.cos-gemini-ultra-profile.json', owner: 'cos-gemini-ultra-v1' }
 };
@@ -92,6 +92,7 @@ export function verifiedGeminiProfile(
     if (!path.isAbsolute(candidate)) return null;
     const resolved = path.resolve(candidate);
     const identity = STAGING_PROFILES[tier];
+    if (!identity) return null;
     const platform = env.platform ?? process.platform;
     if (path.basename(resolved) !== identity.directory || !checkedDirectory(resolved, platform)) return null;
     const markerPath = path.join(resolved, identity.marker);

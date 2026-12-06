@@ -21,6 +21,13 @@ it('waits for the ordinary Chrome companion on a split Gemini install instead of
   expect(open).toHaveBeenCalledTimes(1);
 });
 
+it('never cold-launches an arbitrary Chrome profile for Gemini openings or follow-ups', async () => {
+  await wakeBrowserUrl('https://gemini.google.com/app?cos-input=first');
+  await wakeBrowserUrl('https://gemini.google.com/app/4f8a9b2c1d3e5f60', true);
+  expect(open).not.toHaveBeenCalled();
+  expect(running).not.toHaveBeenCalled();
+});
+
 it('starts the newly selected family without reusing the old attempt or overriding a connected companion', async () => {
   await wakeBrowserUrl('https://chatgpt.com/?cos-model-catalog=old');
   config.ui.chatBrowser = 'edge';

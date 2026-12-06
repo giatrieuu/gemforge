@@ -24,6 +24,11 @@ app.whenReady().then(async () => {
     })()`);
     await js(`(() => {
       const appearance = document.getElementById('uiLanguage').closest('.pane').cloneNode(true);
+      // Keep a deliberately short card for the top-layer overflow test. The
+      // full Appearance pane can grow as account settings are added, making
+      // an otherwise clickable option remain inside the card.
+      const language = appearance.querySelector('#uiLanguage').closest('.setting');
+      appearance.replaceChildren(language);
       const settings = document.getElementById('goalBackend').closest('.pane').cloneNode(true);
       document.body.innerHTML = '<div class="app" data-screen="settings" style="display:block;height:100%"><section class="panel appearance-panel is-active" style="height:100%;padding:50px"><div id="fixture"></div></section></div>';
       const fixture = document.getElementById('fixture'); fixture.append(appearance);

@@ -39,7 +39,9 @@ const {
   flushSessions,
   getSession,
   initSessionStore,
+  observeSessionModel,
   readSessionPlan,
+  rebindSession,
   resetSessionStoreForTests,
   updateSessionPlan,
   upsertMessageEvent
@@ -71,9 +73,11 @@ const { APP_VERSION, BRIDGE_PROTOCOL } = await import('../src/main/version.js');
 const {
   DEFAULT_PORTS,
   bridgePort,
+  cancelSessionCompaction,
   compactSession,
   queueWorkerRevival,
   resetBridgeForTests,
+  resumeFromSavedSummary,
   sessionControlsFor,
   setBrowserOpener,
   startBridge,
@@ -363,6 +367,30 @@ describe('Phase 2B / 4B / 5 Gemini cross-module wiring & cross-account local-his
     expect(restored.models.find(m => m.id === 'carbon')?.status).toBe('available');
   });
 
+  it('rejects an explicit High worker on the selected Pro slot when only another Pro slot supports High', async () => {
+    const highSlot = 'slot-prohigh0000001';
+    const lowSlot = 'slot-prolow00000002';
+    await enrollGeminiSlot({ slotId: highSlot, tier: 'pro', label: 'High Pro', browserId: 'prohighbrowser00001', select: true });
+    await enrollGeminiSlot({ slotId: lowSlot, tier: 'pro', label: 'Low Pro', browserId: 'prolowbrowser000002', select: false });
+    expect(observeGeminiModels({ ok: true, state: 'open', modes: [
+      { modeId: 'neon-high-slot', label: '4 Neon', enabled: true, efforts: ['high'] }
+    ] }, { slotId: highSlot, accountTier: 'pro', passive: true })).toBe(true);
+    expect(observeGeminiModels({ ok: true, state: 'open', modes: [
+      { modeId: 'neon-low-slot', label: '4 Neon', enabled: true, efforts: ['low'] }
+    ] }, { slotId: lowSlot, accountTier: 'pro', passive: true })).toBe(true);
+    const conversationId = 'a1b2c3d4e5f60099';
+    await createSession({ conversationId, provider: 'gemini' });
+    const workers = [{ task: 'Inspect a fixture', provider: 'gemini' as const, model: 'neon', reasoning_effort: 'high' as const }];
+    expect(mainGeminiBrowserOwner.selectSlot(lowSlot)).toBe(true);
+    expect(mainGeminiBrowserOwner.canServeModel('neon', Date.now(), getGeminiModels(), 'high')).toBe(false);
+    expect(() => spawn({ caller: { conversationId }, workers })).toThrow(/thinking|unavailable/i);
+    expect(mainGeminiBrowserOwner.selectSlot(highSlot)).toBe(true);
+    expect(mainGeminiBrowserOwner.canServeModel('neon', Date.now(), getGeminiModels(), 'high')).toBe(true);
+    expect(spawn({ caller: { conversationId }, workers }).created[0]).toMatchObject({
+      provider: 'gemini', model: 'neon', reasoningEffort: 'high'
+    });
+  });
+
   it('switches from a quota-exhausted Ultra session to a paired Pro backup account and resumes from local history preserving session, project, plan, and swarm', async () => {
     const ultraBrowser = 'ultrabrowserid000002';
     const proBackupSlot = 'slot-probackup00002';
@@ -526,15 +554,17 @@ describe('Phase 2B / 4B / 5 Gemini cross-module wiring & cross-account local-his
     const foreignRedeem = await request('POST', '/commands/redeem', {
       browser: ultraBrowser,
       geminiProof: ultraProof,
-      body: { id: resumePlacement.id, client: 'ultra-tab-client', provider: 'gemini' }
+      body: { id: resumePlacement.id, client: 'ultra-tab-client', provider: 'gemini',
+        source: { tab: 18, documentId: 'ultra-foreign-doc', navigationEpoch: 0 } }
     });
     expect(foreignRedeem).toMatchObject({ status: 409, body: { error: 'gemini_main_browser_not_enrolled' } });
 
     // Pro Backup #2 browser redeems, receives the synthesized local-history brief, and commits chat B!
+    const openingSource = { tab: 19, documentId: 'pro-backup-doc-1', navigationEpoch: 0 };
     const redeem = await request('POST', '/commands/redeem', {
       browser: proBackupBrowser,
       geminiProof: proBackupProof,
-      body: { id: resumePlacement.id, client: 'pro-backup-client', provider: 'gemini' }
+      body: { id: resumePlacement.id, client: 'pro-backup-client', provider: 'gemini', source: openingSource }
     });
     expect(redeem.status).toBe(200);
     expect(redeem.body.command).toMatchObject({
@@ -549,7 +579,15 @@ describe('Phase 2B / 4B / 5 Gemini cross-module wiring & cross-account local-his
     expect(redeem.body.command.text).toContain('[in_progress] Switch account & resume');
 
     const destConv = 'b2c3d4e5f6a70002';
-    const destSource = { tab: 19, documentId: 'pro-backup-doc-1', navigationEpoch: 1 };
+    const destSource = { ...openingSource, navigationEpoch: 1 };
+    const checkpoint = { token: continuationForSession(session.id)!.token,
+      commandId: resumePlacement.id, client: 'pro-backup-client', provider: 'gemini', source: openingSource };
+    expect(await request('POST', '/compact', { browser: ultraBrowser, geminiProof: ultraProof,
+      body: { ...checkpoint, destinationAttempt: true } })).toMatchObject({ status: 409 });
+    expect(await request('POST', '/compact', { browser: proBackupBrowser, geminiProof: proBackupProof,
+      body: { ...checkpoint, destinationAttempt: true } })).toMatchObject({ status: 200, body: { allowed: true } });
+    expect(await request('POST', '/compact', { browser: proBackupBrowser, geminiProof: proBackupProof,
+      body: { ...checkpoint, destinationDispatch: true } })).toMatchObject({ status: 200, body: { armed: true } });
     const ack = await request('POST', '/commands/ack', {
       browser: proBackupBrowser,
       geminiProof: proBackupProof,
@@ -563,7 +601,7 @@ describe('Phase 2B / 4B / 5 Gemini cross-module wiring & cross-account local-his
       }
     });
     expect(ack.status).toBe(200);
-    expect(ack.body).toMatchObject({ ok: true, committed: true });
+    expect(ack.body).toMatchObject({ ok: true, committed: true, geminiPrime: true });
 
     // Exact same Local Session ID, Project, saved Plan, and Sub-agent Prime ownership now live on destConv!
     const rebound = await getSession(session.id);
@@ -859,17 +897,24 @@ describe('Phase 2B / 4B / 5 Gemini cross-module wiring & cross-account local-his
       resume: true
     });
 
+    const openingSource = { tab: 42, documentId: 'gemini-manual-dest-doc', navigationEpoch: 0 };
     const redeem = await request('POST', '/commands/redeem', {
       browser: proBrowser,
       geminiProof: proProof,
-      body: { id: placement.id, client: 'gemini-manual-dest', provider: 'gemini' }
+      body: { id: placement.id, client: 'gemini-manual-dest', provider: 'gemini', source: openingSource }
     });
     expect(redeem.status).toBe(200);
     expect(redeem.body.command.text).toContain('GemForge local-history handoff (reason: manual)');
     expect(redeem.body.command.text).toContain('Implement manual local-history compaction for Gemini Prime');
 
     const destConv = 'f1a2b3c4d5e60011';
-    const destSource = { tab: 42, documentId: 'gemini-manual-dest-doc', navigationEpoch: 1 };
+    const destSource = { ...openingSource, navigationEpoch: 1 };
+    const checkpoint = { token: continuationForSession(session!.id)!.token,
+      commandId: placement.id, client: 'gemini-manual-dest', provider: 'gemini', source: openingSource };
+    expect(await request('POST', '/compact', { browser: proBrowser, geminiProof: proProof,
+      body: { ...checkpoint, destinationAttempt: true } })).toMatchObject({ status: 200, body: { allowed: true } });
+    expect(await request('POST', '/compact', { browser: proBrowser, geminiProof: proProof,
+      body: { ...checkpoint, destinationDispatch: true } })).toMatchObject({ status: 200, body: { armed: true } });
     const resumeAck = await request('POST', '/commands/ack', {
       browser: proBrowser,
       geminiProof: proProof,
@@ -883,7 +928,7 @@ describe('Phase 2B / 4B / 5 Gemini cross-module wiring & cross-account local-his
       }
     });
     expect(resumeAck.status).toBe(200);
-    expect(resumeAck.body).toMatchObject({ ok: true, committed: true });
+    expect(resumeAck.body).toMatchObject({ ok: true, committed: true, geminiPrime: true });
 
     const rebound = await getSession(session!.id);
     expect(rebound).toMatchObject({
@@ -896,6 +941,135 @@ describe('Phase 2B / 4B / 5 Gemini cross-module wiring & cross-account local-his
       browser: proBrowser,
       geminiProof: proProof,
       body: { scope: 'prime', conversationId: destConv, agentCommandId: placement.id, source: destSource }
+    })).status).toBe(503);
+
+    // LIVE-B6: Committed Gemini resume records selectedModel on destination conversation B, and a
+    // second consecutive Compact & Resume (B -> C) without a fresh desktop send still emits neon/high.
+    expect(rebound?.selectedModel).toMatchObject({
+      conversationId: destConv,
+      model: 'neon',
+      reasoningEffort: 'high'
+    });
+    const legacyConv = 'f1a2b3c4d5e60022';
+    // Simulate a legacy rebound session already on disk where conversationId moved to legacyConv
+    // while selectedModel.conversationId still points at ancestor destConv inside chatIds.
+    expect(await rebindSession(session!.id, destConv, legacyConv)).toBe(true);
+    expect((await getSession(session!.id))?.selectedModel?.conversationId).toBe(destConv);
+
+    await compactSession(session!.id);
+    const secondHandoffId = continuationForSession(session!.id)?.handoffId;
+    expect(secondHandoffId).toBeTruthy();
+    const secondPoll = await request('POST', '/placement/poll', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { windowReady: true }
+    });
+    expect(secondPoll.body.placement).toMatchObject({
+      provider: 'gemini',
+      model: 'neon',
+      reasoningEffort: 'high',
+      active: true,
+      homeConversationId: legacyConv,
+      resume: true,
+      targetSlotId: 'pro'
+    });
+
+    // Saved-summary resume on the same legacy rebound session also pins targetSlotId and neon/high,
+    // and survives a concurrent /compact destinationMessageId commit before /commands/ack without
+    // losing the Gemini Prime MCP lease or dropping selectedModel under a future ancestor observedAt.
+    await cancelSessionCompaction(session!.id);
+    await resumeFromSavedSummary(session!.id, secondHandoffId!);
+    const savedPoll = await request('POST', '/placement/poll', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { windowReady: true }
+    });
+    expect(savedPoll.body.placement).toMatchObject({
+      provider: 'gemini',
+      model: 'neon',
+      reasoningEffort: 'high',
+      active: true,
+      homeConversationId: legacyConv,
+      resume: true,
+      targetSlotId: 'pro'
+    });
+    const savedToken = continuationForSession(session!.id)!.token;
+    const thirdOpenSource = { tab: 43, documentId: 'gemini-manual-third-doc', navigationEpoch: 0 };
+    expect((await request('POST', '/commands/redeem', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { id: savedPoll.body.placement.id, client: 'gemini-manual-third', provider: 'gemini', source: thirdOpenSource }
+    })).status).toBe(200);
+    const thirdCheckpoint = {
+      token: savedToken,
+      commandId: savedPoll.body.placement.id,
+      client: 'gemini-manual-third',
+      provider: 'gemini',
+      source: thirdOpenSource
+    };
+    expect((await request('POST', '/compact', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { ...thirdCheckpoint, destinationAttempt: true }
+    })).status).toBe(200);
+    expect((await request('POST', '/compact', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { ...thirdCheckpoint, destinationDispatch: true }
+    })).status).toBe(200);
+    const thirdConv = 'f1a2b3c4d5e60033';
+    const thirdDestSource = { ...thirdOpenSource, navigationEpoch: 1 };
+    // Simulate POST /compact committing BEFORE POST /commands/ack (concurrent live race).
+    const compactRace = await request('POST', '/compact', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: {
+        token: savedToken,
+        commandId: savedPoll.body.placement.id,
+        client: 'gemini-manual-third',
+        provider: 'gemini',
+        source: thirdDestSource,
+        conversationId: thirdConv,
+        destinationMessageId: 'u-resume-race-3'
+      }
+    });
+    expect(compactRace.status).toBe(200);
+    expect(compactRace.body).toMatchObject({ committed: true, conversationId: thirdConv });
+    expect((await getSession(session!.id))?.selectedModel).toMatchObject({
+      conversationId: thirdConv,
+      model: 'neon',
+      reasoningEffort: 'high'
+    });
+    // Late /commands/ack still succeeds (not 404 no_such_command) and mints the Gemini Prime lease!
+    const lateAck = await request('POST', '/commands/ack', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: {
+        id: savedPoll.body.placement.id,
+        client: 'gemini-manual-third',
+        status: 'sent',
+        conversationId: thirdConv,
+        provider: 'gemini',
+        source: thirdDestSource
+      }
+    });
+    expect(lateAck.status).toBe(200);
+    expect(lateAck.body).toMatchObject({ ok: true, committed: true, geminiPrime: true });
+    expect((await request('POST', '/mcp-bridge/tools', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { scope: 'prime', conversationId: thirdConv, agentCommandId: savedPoll.body.placement.id, source: thirdDestSource }
+    })).status).toBe(503);
+
+    // Fail closed without mutating leases when an Ultra model has only a Pro slot enrolled.
+    await observeSessionModel(session!.id, thirdConv, 'carbon', Date.now() + 60_000, 'high');
+    await expect(compactSession(session!.id)).rejects.toThrow(/No paired Gemini ultra account slot|Cannot confirm Gemini model/i);
+    expect(continuationForSession(session!.id)).toBeNull();
+    // Source Prime lease stays intact after rejected compactSession.
+    expect((await request('POST', '/mcp-bridge/tools', {
+      browser: proBrowser,
+      geminiProof: proProof,
+      body: { scope: 'prime', conversationId: thirdConv, agentCommandId: savedPoll.body.placement.id, source: thirdDestSource }
     })).status).toBe(503);
   });
 
@@ -1041,7 +1215,8 @@ describe('Phase 2B / 4B / 5 Gemini cross-module wiring & cross-account local-his
     const redeem = await request('POST', '/commands/redeem', {
       browser: proBrowser,
       geminiProof: proProof,
-      body: { id: polled.body.placement.id, client: 'gemini-auto-dest', provider: 'gemini' }
+      body: { id: polled.body.placement.id, client: 'gemini-auto-dest', provider: 'gemini',
+        source: { tab: 43, documentId: 'gemini-auto-dest-doc', navigationEpoch: 0 } }
     });
     expect(redeem.status).toBe(200);
     expect(redeem.body.command.text).toContain('GemForge local-history handoff (reason: auto_compaction)');

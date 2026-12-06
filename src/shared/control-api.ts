@@ -28,9 +28,17 @@ export const CONTROL_API_ROUTES = [
  * Routes that change something. They are served only while the user has also switched on
  * `controlApi.allowActions`, and are listed apart from `CONTROL_API_ROUTES` for that reason.
  */
-export const CONTROL_API_ACTION_ROUTES = ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel',
-  'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/resume-queued', 'POST /v1/workers/{ownerId}/ack',
-  'POST /v1/sessions/{id}/stop'] as const;
+export const CONTROL_API_ACTION_ROUTES = [
+  'POST /v1/inputs',
+  'POST /v1/inputs/{id}/cancel',
+  'POST /v1/workers/{ownerId}/spawn',
+  'POST /v1/workers/{ownerId}/message',
+  'POST /v1/workers/{ownerId}/resume-queued',
+  'POST /v1/workers/{ownerId}/ack',
+  'POST /v1/sessions/{id}/stop',
+  'POST /v1/sessions/{id}/compact',
+  'POST /v1/app/quit'
+] as const;
 
 /** Written to `userData/control-api/endpoint.json` while the listener is up. */
 export interface ControlApiEndpoint {
@@ -398,4 +406,14 @@ export interface ControlApiStopResult {
    * request expires; only the recorded `turn_end` proves the answer ended.
    */
   live: ControlApiLive;
+}
+
+export interface ControlApiCompactResult {
+  /** The chat right after `compactSession` admitted a local-history or browser compaction job. */
+  live: ControlApiLive;
+}
+
+export interface ControlApiQuitResult {
+  ok: true;
+  quitting: true;
 }

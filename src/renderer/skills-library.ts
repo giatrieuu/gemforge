@@ -1,7 +1,8 @@
 import type { AppApi } from '../preload/index.js';
-import { parseGitHubSkillUrl, type GitHubSkillUpdateCheck, type ManagedSkill } from '../shared/skills.js';
+import { parseGitHubSkillUrl, type GitHubSkillPreview, type GitHubSkillUpdateCheck, type ManagedSkill } from '../shared/skills.js';
 import { $, el, icon, initCardMenuDismissal, run, toast } from './dom.js';
 import { t, tn, ui } from './i18n.js';
+import { recommendProjectSkillPack } from '../shared/project-skill-packs.js';
 
 /** The managed CoS library only; project and user-discovered skills stay in composer discovery. */
 export function initSkillsLibrary(api: AppApi): () => void {
@@ -60,7 +61,14 @@ export function initSkillsLibrary(api: AppApi): () => void {
     if (!section) return;
     const installed = new Set(skills.map(skill => skill.id));
     const query = $<HTMLInputElement>('skillsSearch').value.trim().toLocaleLowerCase();
+    const task = document.getElementById('projectSkillTask') as HTMLInputElement | null;
+    const pack = recommendProjectSkillPack(task?.value ?? '');
+    const hint = document.getElementById('projectSkillPackHint');
+    if (hint) hint.textContent = pack
+      ? `${pack.label}: ${pack.reason}. ${pack.skillIds.filter(id => installed.has(id)).length}/${pack.skillIds.length} installed. Bundled GemForge suggestions; installation is your choice.`
+      : 'Recommendations only. Review and install individual Skills below.';
     const available = recommended.filter(entry => !installed.has(entry.id) &&
+      (!pack || pack.skillIds.includes(entry.id)) &&
       `${entry.id} ${entry.name} ${entry.description} ${t(entry.description)}`.toLocaleLowerCase().includes(query));
     section.hidden = available.length === 0;
     ui($('skillsRecommendedCount'), 'textContent', () => tn('{0} skill', '{0} skills', available.length));
@@ -225,17 +233,45 @@ export function initSkillsLibrary(api: AppApi): () => void {
     body.append(el('p', '', () => t('Check this GitHub source for changes. If it changed, CoS can replace the whole skill folder and move the previous version to Trash. Updates are blocked when local files or resource folders have changed.')));
     body.append(el('p', 'skill-source-url', skill.origin.url));
     body.append(el('p', 'skill-source-revision', installedRevision(skill)));
+    const review = el('pre', 'muted');
+    review.hidden = true;
+    review.style.cssText = 'max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px;';
+    body.append(review);
+    let approval: GitHubSkillPreview | null = null;
     const actions = el('div', 'pet-delete-actions');
     const cancel = el('button', 'btn', () => t('Cancel')) as HTMLButtonElement;
     cancel.type = 'button'; cancel.addEventListener('click', () => dialog.close());
-    const submit = el('button', 'btn btn-solid', () => t('Check and update')) as HTMLButtonElement;
+    const submit = el('button', 'btn btn-solid', () => t('Review update')) as HTMLButtonElement;
     submit.type = 'button'; submit.addEventListener('click', () => void (async () => {
       submit.disabled = close.disabled = cancel.disabled = true;
       dialog.setAttribute('aria-busy', 'true'); ui(submit, 'textContent', () => t('Checking GitHub…'));
       const own = ++epoch;
       try {
-        const result = await run(api.skillsUpdateGithub(skill.id));
-        if (!result) return;
+        if (!approval) {
+          const response = await run(api.skillsPreviewGithub(skill.origin!.url));
+          if (!response || !dialog.open || !submit.isConnected) return;
+          // A replacement must be reviewed before it can be installed.
+          approval = response;
+          review.textContent = [response.url, `Commit: ${response.commit}`, `Package revision: ${response.revision}`,
+            `SKILL.md SHA-256: ${response.skillSha256}`, `Detected repository license: ${response.license}`,
+            'Review file-specific notices and all scripts before use. No scripts are run automatically.',
+            `${response.files.length} files / ${response.bytes} bytes`, ...response.files,
+            '\n--- Exact SKILL.md ---', response.markdown].join('\n');
+          review.hidden = false;
+          submit.textContent = t('Approve and update');
+          return;
+        }
+        const result = await run(api.skillsUpdateGithub(skill.id, { url: approval.url, commit: approval.commit,
+          revision: approval.revision, skillSha256: approval.skillSha256,
+          license: approval.license, licenseBlobSha: approval.licenseBlobSha }));
+        if (!result) {
+          // The source, license or local package may have changed after review.
+          // Never reuse that proof on retry, even if main rejected the request.
+          approval = null;
+          review.hidden = true;
+          review.textContent = '';
+          return;
+        }
         if (own === epoch) {
           checking.delete(skill.id);
           setSkills(result.skills);
@@ -249,11 +285,14 @@ export function initSkillsLibrary(api: AppApi): () => void {
         toast(result.warning ? t(result.warning) : t(result.status === 'current' ? 'Skill is already up to date' : 'Skill updated from GitHub'));
         dialog.close();
       } catch {
+        approval = null;
+        review.hidden = true;
+        review.textContent = '';
         toast(t('Could not reach GitHub. Try again.'));
       } finally {
         if (submit.isConnected) {
           submit.disabled = close.disabled = cancel.disabled = false;
-          dialog.removeAttribute('aria-busy'); ui(submit, 'textContent', () => t('Check and update'));
+          dialog.removeAttribute('aria-busy'); submit.textContent = t(approval ? 'Approve and update' : 'Review update');
         }
       }
     })());
@@ -289,6 +328,7 @@ export function initSkillsLibrary(api: AppApi): () => void {
   };
 
   $('skillsSearch').addEventListener('input', render);
+  document.getElementById('projectSkillTask')?.addEventListener('input', renderRecommended);
   const loadList = (): Promise<boolean> => update(api.listManagedSkills(), true);
   const refresh = (force: boolean): void => {
     void (async () => { if (await loadList()) await checkUpdates(force); })();
@@ -309,25 +349,39 @@ export function initSkillsLibrary(api: AppApi): () => void {
   const githubSubmit = $<HTMLButtonElement>('skillGithubSubmit');
   const githubClose = $<HTMLButtonElement>('skillGithubClose');
   const githubCancel = $<HTMLButtonElement>('skillGithubCancel');
+  let preview: { input: string; result: GitHubSkillPreview } | null = null;
+  const previewPanel = el('pre', 'muted');
+  previewPanel.hidden = true;
+  previewPanel.style.cssText = 'max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px;';
+  githubError.before(previewPanel);
+  const clearPreview = (): void => { preview = null; previewPanel.hidden = true; previewPanel.textContent = ''; };
+  const paintGithubButton = (): void => {
+    githubSubmit.textContent = t(preview ? (linkTarget ? 'Approve and link' : 'Approve and import') : 'Review source');
+  };
   const openGithubDialog = (target: ManagedSkill | null): void => {
     linkTarget = target;
+    clearPreview();
     ui($('skillGithubTitle'), 'textContent', () => t(target ? 'Link {0} to GitHub' : 'Import from GitHub', target ? [target.name] : []));
     ui($('skillGithubDescription'), 'textContent', () => t(target
-      ? 'Link only if the local SKILL.md matches the GitHub file. Your files stay in place; missing or changed resources will show as an available update.'
+      ? 'Review the pinned source, repository license and SKILL.md before linking. Only matching local files can be linked. Your files stay in place.'
       : 'Paste a public GitHub folder link or a link to its SKILL.md. The complete skill folder will be copied to your CoS library.'));
-    ui(githubSubmit, 'textContent', () => t(target ? 'Link source' : 'Import skill'));
+    if (!target) $('skillGithubDescription').textContent = 'Review the pinned source, detected repository license, file list and SKILL.md before importing. This does not certify package safety.';
+    paintGithubButton();
     $('skillsImportGithub').closest('details')?.removeAttribute('open');
     githubError.hidden = true; githubError.textContent = '';
     githubDialog.showModal(); githubInput.focus();
   };
   $('skillsImportGithub').addEventListener('click', () => openGithubDialog(null));
+  githubInput.addEventListener('input', () => { clearPreview(); paintGithubButton(); });
+  githubDialog.addEventListener('close', clearPreview);
   githubClose.addEventListener('click', () => githubDialog.close());
   githubCancel.addEventListener('click', () => githubDialog.close());
   githubDialog.addEventListener('click', event => { if (event.target === githubDialog && !githubSubmit.disabled) githubDialog.close(); });
   githubDialog.addEventListener('cancel', event => { if (githubSubmit.disabled) event.preventDefault(); });
   $('skillGithubForm').addEventListener('submit', event => void (async () => {
     event.preventDefault();
-    githubSubmit.disabled = githubClose.disabled = githubCancel.disabled = true;
+    if (githubSubmit.disabled) return;
+    githubSubmit.disabled = githubClose.disabled = githubCancel.disabled = githubInput.disabled = true;
     githubDialog.setAttribute('aria-busy', 'true');
     const target = linkTarget;
     ui(githubSubmit, 'textContent', () => t(target ? 'Linking…' : 'Importing…'));
@@ -335,10 +389,32 @@ export function initSkillsLibrary(api: AppApi): () => void {
     const own = ++epoch;
     const previous = new Set(skills.map(skill => skill.id));
     try {
+      const url = githubInput.value.trim();
+      if (!preview || preview.input !== url) {
+        const reviewed = await api.skillsPreviewGithub(url);
+        if (!reviewed.ok) { githubError.textContent = reviewed.error; githubError.hidden = false; return; }
+        if (!githubDialog.open || githubInput.value.trim() !== url) return;
+        preview = { input: url, result: reviewed.data };
+        const value = reviewed.data;
+        previewPanel.textContent = [
+          value.url, `Commit: ${value.commit}`, `Package revision: ${value.revision}`,
+          `SKILL.md SHA-256: ${value.skillSha256}`, `Detected repository license: ${value.license}`,
+          'Review file-specific notices and all scripts before use. Files stay inert; no new tools or permissions are granted.',
+          `${value.files.length} files / ${value.bytes} bytes`, ...value.files,
+          '\n--- Exact SKILL.md ---', value.markdown
+        ].join('\n');
+        previewPanel.hidden = false;
+        return;
+      }
+      const approval = preview?.result;
       const result = target
-        ? await api.skillsLinkGithub(target.id, githubInput.value.trim())
-        : await api.skillsImportGithub(githubInput.value.trim());
-      if (!result.ok) { githubError.textContent = t(result.error); githubError.hidden = false; return; }
+        ? await api.skillsLinkGithub(target.id, url, { url: approval!.url, commit: approval!.commit,
+          revision: approval!.revision, skillSha256: approval!.skillSha256,
+          license: approval!.license, licenseBlobSha: approval!.licenseBlobSha })
+        : await api.skillsImportGithub(url, { url: approval!.url, commit: approval!.commit,
+          revision: approval!.revision, skillSha256: approval!.skillSha256,
+          license: approval!.license, licenseBlobSha: approval!.licenseBlobSha });
+      if (!result.ok) { clearPreview(); githubError.textContent = t(result.error); githubError.hidden = false; return; }
       if (own === epoch) {
         setSkills(result.data);
         for (const skill of skills) {
@@ -358,9 +434,9 @@ export function initSkillsLibrary(api: AppApi): () => void {
     } catch {
       githubError.textContent = t('Could not reach GitHub. Try again.'); githubError.hidden = false;
     } finally {
-      githubSubmit.disabled = githubClose.disabled = githubCancel.disabled = false;
+      githubSubmit.disabled = githubClose.disabled = githubCancel.disabled = githubInput.disabled = false;
       githubDialog.removeAttribute('aria-busy');
-      ui(githubSubmit, 'textContent', () => t(linkTarget ? 'Link source' : 'Import skill'));
+      paintGithubButton();
     }
   })());
   void loadList();

@@ -3600,13 +3600,13 @@ describe('naming the chats this app opened', () => {
     expect((await getSession(opened.sessionId!))?.title).toBe('My manual title');
   });
 
-  it('keeps rendered instruction frames out of titles and repairs only their exact recorded fallback', async () => {
+  it('keeps unowned frame-like text literal in titles and repairs its fallback only with app provenance', async () => {
     const conversationId = 'conv-rendered-prompt-title';
     const rendered = '[[COS_CONTEXT:100]]\nGuidance whose Markdown whitespace changed.\n[[/COS_CONTEXT]]\n\nReal request';
     const opened = await recordChatObservations(conversationId, [
       { kind: 'user_message', time: Date.now(), text: rendered, messageId: 'framed-title-user' }
     ]);
-    expect((await getSession(opened.sessionId!))?.title).toBe('ChatGPT session');
+    expect((await getSession(opened.sessionId!))?.title).toContain('[[COS_CONTEXT:100]]');
     await upsertMessageEvent(opened.sessionId!, {
       time: Date.now(), source: 'app', kind: 'user_message', messageId: 'framed-title-user',
       authoredText: 'Real request', message: { text: rendered, chars: rendered.length, truncated: false }

@@ -46,12 +46,56 @@ async function fixture(skills: LibrarySkill[] = [skill], withCommands = false) {
 }
 const settle = async () => { await new Promise(resolve => setTimeout(resolve, 0)); };
 
+it('preserves pasted CRLF Unicode bytes through textarea normalization and draft switches', async () => {
+  const f = await fixture();
+  const original = 'Read this document\r\n' + 'Tiếng Việt 🐢\r\n'.repeat(1200) + 'end';
+  const paste = (text: string) => {
+    const event = new dom.window.Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', { value: { files: [], getData: () => text } });
+    const start = f.input.selectionStart, end = f.input.selectionEnd;
+    f.input.dispatchEvent(event);
+    f.input.value = f.input.value.slice(0, start) + text + f.input.value.slice(end);
+    f.input.dispatchEvent(new dom.window.InputEvent('input', { inputType: 'insertFromPaste', bubbles: true }));
+  };
+  paste(original);
+  expect(f.input.value).toBe(original.replace(/\r\n/g, '\n'));
+  expect(f.picker.authoredText()).toBe(original);
+  f.owner('b:2'); f.type('other draft');
+  expect(f.picker.authoredText()).toBe('other draft');
+  f.owner('a:3');
+  expect(f.picker.authoredText()).toBe(original);
+  const start = 'Read this document\n'.length;
+  f.input.setSelectionRange(start, start);
+  paste('inserted\r\n');
+  expect(f.picker.authoredText()).toBe(original.replace('document\r\n', 'document\r\ninserted\r\n'));
+  f.type('edited');
+  expect(f.picker.authoredText()).toBe('edited');
+  f.type('');
+  expect(f.picker.authoredText()).toBe('');
+});
+
 it('parses only leading commands, supports /prompt, and deduplicates without consuming prose', () => {
   expect(invokedSkills('/review\n/prompt audit\n/review\nDo this /other')).toEqual(['review', 'audit']);
   expect(invokedSkills('Do /review')).toEqual([]);
   expect(invokedSkills('```\n/review\n```')).toEqual([]);
   expect(invokedSkills('/project/file.md')).toEqual([]);
   expect(() => invokedSkills('/prompt')).toThrow(/Choose/);
+});
+
+it('shows an advisory project pack in a real existing project chat without selecting a skill', async () => {
+  const hint = document.createElement('div');
+  hint.id = 'composerProjectSkillPack'; hint.hidden = true; document.body.append(hint);
+  const f = await fixture(); // Scope contains both sessionId and projectId, as existing project chats do.
+  f.type('Build a React website');
+  expect(hint.hidden).toBe(false);
+  expect(hint.textContent).toContain('Website / web app');
+  expect(invokedSkills(f.picker.authoredText())).toEqual([]);
+  f.type('Build a React website, do not use skills');
+  expect(hint.hidden).toBe(true);
+  f.type('Build a React website, do not use code review');
+  expect(hint.hidden).toBe(true);
+  f.type('Tạo trang web React, đừng đề xuất kỹ năng');
+  expect(hint.hidden).toBe(true);
 });
 
 it('opens Skill completion at an inline slash while leaving paths, links and code literal', () => {

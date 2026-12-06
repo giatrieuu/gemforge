@@ -65,6 +65,7 @@ const connection = await import('../src/main/connection.js');
 const { setChatBlocked } = await import('../src/main/session/blocked-chats.js');
 const controlActions = await import('../src/main/control-actions.js');
 const chatModels = await import('../src/main/chat-models.js');
+const geminiModels = await import('../src/main/gemini-models.js');
 const controlApi = await import('../src/main/control-api.js');
 const { listInputs, resetInputForTests } = input;
 
@@ -230,6 +231,8 @@ describe('with actions switched off', () => {
         await post('/v1/inputs/ffffffff-ffff-4fff-8fff-ffffffffffff/cancel', { anything: 1 }),
         await post('/v1/inputs/not-even-an-id/cancel'),
         await post('/v1/sessions/' + chatSession + '/stop', { turnId: 'turn-1' }),
+        await post('/v1/sessions/' + chatSession + '/compact', {}),
+        await post('/v1/app/quit', {}),
         // Announces far more body than it sends, and names no content type.
         await call('POST', '/v1/inputs', { body: '{}', headers: { 'content-length': '5000000', 'content-type': '' } }),
         await call('POST', '/v1/inputs', { body: 'not json', headers: { 'content-type': 'text/plain' } })
@@ -255,7 +258,20 @@ describe('with actions switched off', () => {
     expect(refused.status).toBe(403);
     expect(refused.continued).toBe(false);
     expect((await call('GET', '/v1/inputs')).status).toBe(200);
-    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/sessions/{id}/stop'] });
+    expect((await call('GET', '/v1/health')).body.actions).toEqual({
+      enabled: false,
+      routes: [
+        'POST /v1/inputs',
+        'POST /v1/inputs/{id}/cancel',
+        'POST /v1/workers/{ownerId}/spawn',
+        'POST /v1/workers/{ownerId}/message',
+        'POST /v1/workers/{ownerId}/resume-queued',
+        'POST /v1/workers/{ownerId}/ack',
+        'POST /v1/sessions/{id}/stop',
+        'POST /v1/sessions/{id}/compact',
+        'POST /v1/app/quit'
+      ]
+    });
   });
 
   it('follows the switch on the next request without restarting the listener', async () => {
@@ -1182,5 +1198,169 @@ describe('logging', () => {
     expect(lines.some((message) => message.includes('admitted'))).toBe(true);
     expect(lines.some((message) => message.includes('cancelled'))).toBe(true);
     expect(lines.join('\n')).not.toContain(secret);
+  });
+});
+
+describe('Gemini provider inputs, compact & graceful quit', () => {
+  const sampleGeminiCatalog = () => ({
+    version: 1 as const,
+    state: 'ready' as const,
+    requestedAt: null,
+    observedAt: Date.now(),
+    models: [
+      {
+        id: 'neon',
+        candidateId: 'g4-neon',
+        modeId: 'e6fa609c3fa255c0',
+        label: '4 Neon',
+        generation: 4,
+        nativeName: 'Neon',
+        accountTier: 'pro' as const,
+        supportsThinking: true,
+        efforts: ['low', 'medium', 'high'] as Array<'low' | 'medium' | 'high'>,
+        status: 'available' as const,
+        seeded: false,
+        observedAt: Date.now(),
+        slots: {}
+      }
+    ]
+  });
+
+  const controls = (over: Partial<SessionControlsView> = {}): SessionControlsView => ({
+    sessionId: chatSession, conversationId: CHAT, plan: null, automation: 'off', objective: '',
+    activeTurnId: null, finishHeld: false, blocked: '', job: null, ...over
+  });
+
+  it('admits a new Gemini chat with validated model/effort, enforces replay identity, and rejects invalid Gemini selections', async () => {
+    const spy = vi.spyOn(geminiModels, 'getGeminiModels').mockReturnValue(sampleGeminiCatalog());
+    try {
+      const id = randomUUID();
+      const sent = await post('/v1/inputs', {
+        id,
+        provider: 'gemini',
+        model: 'neon',
+        reasoningEffort: 'high',
+        text: 'Hello Gemini Prime'
+      });
+      expect(sent.status).toBe(202);
+      expect(sent.body.replayed).toBe(false);
+      expect(sent.body.input).toMatchObject({ id, sessionId: id, model: 'neon', reasoningEffort: 'high' });
+
+      const replay = await post('/v1/inputs', {
+        id,
+        provider: 'gemini',
+        model: 'neon',
+        reasoningEffort: 'high',
+        text: 'Hello Gemini Prime'
+      });
+      expect(replay.status).toBe(200);
+      expect(replay.body.replayed).toBe(true);
+
+      const providerConflict = await post('/v1/inputs', {
+        id,
+        provider: 'chatgpt',
+        text: 'Hello Gemini Prime'
+      });
+      expect(providerConflict.status).toBe(409);
+      expect(providerConflict.body.error).toBe('id_conflict');
+
+      const unknownModel = await post('/v1/inputs', {
+        id: randomUUID(),
+        provider: 'gemini',
+        model: 'no-such-gemini-model',
+        reasoningEffort: 'high',
+        text: 'bad model'
+      });
+      expect(unknownModel.status).toBe(409);
+      expect(unknownModel.body.error).toBe('model_unknown');
+
+      const badEffort = await post('/v1/inputs', {
+        id: randomUUID(),
+        provider: 'gemini',
+        model: 'neon',
+        reasoningEffort: 'xhigh',
+        text: 'bad effort'
+      });
+      expect(badEffort.status).toBe(409);
+      expect(badEffort.body.error).toBe('effort_unavailable');
+
+      const mismatch = await post('/v1/inputs', sendBody({ provider: 'gemini' }));
+      expect(mismatch.status).toBe(409);
+      expect(mismatch.body.error).toBe('provider_mismatch');
+
+      const gemSession = (await createSession({ title: 'Gem follow-up', conversationId: '0123456789abcdef', provider: 'gemini' })).id;
+      const followUp = await post('/v1/inputs', {
+        id: randomUUID(),
+        sessionId: gemSession,
+        model: 'neon',
+        reasoningEffort: 'high',
+        text: 'Follow-up inheriting Gemini provider'
+      });
+      expect(followUp.status).toBe(202);
+      expect(followUp.body.input).toMatchObject({ sessionId: gemSession, model: 'neon', reasoningEffort: 'high' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('compacts an eligible session via single-owner compactSession and refuses invalid targets', async () => {
+    const compacts = vi.spyOn(bridge, 'compactSession').mockResolvedValue(controls());
+    try {
+      const ok = await post('/v1/sessions/' + chatSession + '/compact', {});
+      expect(ok.status).toBe(202);
+      expect(compacts).toHaveBeenCalledWith(chatSession);
+      expect(ok.body.live).toMatchObject({ activeTurnId: null, blocked: '' });
+
+      expect((await post('/v1/sessions/' + chatSession + '/compact', { extra: true })).body.error).toBe('invalid_body');
+      expect((await post('/v1/sessions/nosuchsession/compact', {})).body.error).toBe('session_not_found');
+      const unattached = await makeSession('Nothing to compact', null);
+      expect((await post('/v1/sessions/' + unattached + '/compact', {})).body.error).toBe('no_chat');
+      const worker = await makeSession('Worker compact', 'chat-worker-compact', {
+        kind: 'worker', fromSessionId: chatSession, agentId: 'worker-1', task: 't'
+      });
+      expect((await post('/v1/sessions/' + worker + '/compact', {})).body.error).toBe('session_not_controllable');
+      const get = await call('GET', '/v1/sessions/' + chatSession + '/compact');
+      expect(get.status).toBe(405);
+      expect(get.headers.allow).toBe('POST');
+
+      compacts.mockRejectedValueOnce(new Error('Wait for running tool calls to finish before compacting.'));
+      const refused = await post('/v1/sessions/' + chatSession + '/compact', {});
+      expect(refused.status).toBe(409);
+      expect(refused.body.error).toBe('compact_refused');
+
+      compacts.mockRejectedValueOnce(new Error('No Gemini model is available on the active paired account'));
+      const noModel = await post('/v1/sessions/' + chatSession + '/compact', {});
+      expect(noModel.status).toBe(409);
+      expect(noModel.body.error).toBe('compact_refused');
+    } finally {
+      compacts.mockRestore();
+    }
+  });
+
+  it('triggers graceful app quit asynchronously after answering 202, and answers 503 when unregistered', async () => {
+    controlActions.setControlApiQuitHandler(null);
+    const missing = await post('/v1/app/quit', {});
+    expect(missing.status).toBe(503);
+    expect(missing.body.error).toBe('quit_unavailable');
+
+    const get = await call('GET', '/v1/app/quit');
+    expect(get.status).toBe(405);
+    expect(get.headers.allow).toBe('POST');
+
+    const bad = await post('/v1/app/quit', { force: true });
+    expect(bad.status).toBe(400);
+    expect(bad.body.error).toBe('invalid_body');
+
+    const called = vi.fn();
+    controlActions.setControlApiQuitHandler(called);
+    try {
+      const reply = await post('/v1/app/quit', {});
+      expect(reply.status).toBe(202);
+      expect(reply.body).toEqual({ ok: true, quitting: true });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(called).toHaveBeenCalledTimes(1);
+    } finally {
+      controlActions.setControlApiQuitHandler(null);
+    }
   });
 });

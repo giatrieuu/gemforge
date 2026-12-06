@@ -54,6 +54,7 @@ import { randomBytes } from 'node:crypto';
 import { isProModel } from '../../shared/chat-models.js';
 import { normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
 import { continuationMarkerOf, isReasoningEffort, type Handoff, type ReasoningEffort } from '../../shared/session.js';
+import { getConfig } from '../config.js';
 import { logInfo, logWarn } from '../logger.js';
 import {
   PRIME_ID,
@@ -67,6 +68,7 @@ import {
 import { clearChatWorkspace, moveChatWorkspace, workspaceForChat } from '../workspace.js';
 import { clearGoalObjective, clearGoalSwitch, goalObjectiveFor, goalSwitchFor, moveGoalObjective, moveGoalSwitch, retireGoalDraftsFor } from '../goal.js';
 import { writeDurableNow, writeDurableSoon } from '../durable.js';
+import { isChatBlocked, setChatsBlocked } from './blocked-chats.js';
 import { handoffContinuationId, handoffMatchesContinuation, prepareHandoff, resumeBootstrapMatches } from './handoff.js';
 import { synthesizeLocalHistoryBrief, type LocalHandoffReason } from './local-handoff.js';
 import { ensureHandoffRecorded, recordHandoff, recordNote, rebindConversation } from './recorder.js';
@@ -75,6 +77,7 @@ import {
   ensureCommittedResumeHandoff,
   findSessionByConversation,
   getSession,
+  observeSessionModel,
   readEvents,
   readHandoff,
   refuseAutomaticCompactionNow,
@@ -209,6 +212,8 @@ function requestedModel(value: unknown): RequestedModel | null {
   return { model, reasoningEffort: isReasoningEffort(reasoningEffort) ? reasoningEffort : null };
 }
 
+export type ContinuationAutomaticTrigger = 'compaction' | 'quota_autopilot';
+
 interface Continuation {
   /** Frozen source selection intent; only the destination picker proves B's actual selection. */
   requestedModel: RequestedModel | null;
@@ -237,6 +242,10 @@ interface Continuation {
   sourceProgress: number;
   /** Auto-compaction ticket: survives page/retry clocks until commit or explicit Off/cancel. */
   automatic: boolean;
+  /** Distinguishes threshold compaction from opt-in quota autopilot. */
+  automaticTrigger?: ContinuationAutomaticTrigger;
+  /** Monotonic per-session handoff intent revision checked inside commit/publish fences. */
+  intentRevision: number;
   /** When the brief request first went on its way; the automatic clock starts here. */
   askedAt: number | null;
   state: ContinuationState;
@@ -276,6 +285,51 @@ interface Continuation {
 const byToken = new Map<string, Continuation>();
 const openingBySession = new Map<string, Promise<ContinuationView>>();
 const commitLocks = new Map<string, { to: string; promise: Promise<ContinuationCommitResult> }>();
+const intentRevisions = new Map<string, number>();
+
+export function sessionIntentRevision(sessionId: string): number {
+  return intentRevisions.get(sessionId) ?? 0;
+}
+
+/**
+ * Increments a session's monotonic intent revision immediately in memory and durably on disk.
+ * Used when cancelling, superseding, or disabling autopilot mid-flight so any older
+ * continuation loses its commit/publish authority even before checkpoint locks settle.
+ */
+export async function bumpSessionIntentRevisionNow(sessionId: string): Promise<number> {
+  const maxKnown = [...byToken.values()]
+    .filter((entry) => entry.sessionId === sessionId)
+    .reduce((highest, entry) => Math.max(highest, entry.intentRevision), 0);
+  const next = Math.max(intentRevisions.get(sessionId) ?? 0, maxKnown) + 1;
+  intentRevisions.set(sessionId, next);
+  await writeDurableNow(CONTINUATIONS_STATE, snapshotContinuations());
+  return next;
+}
+
+export function continuationFenceReason(
+  entry: Pick<Continuation, 'sessionId' | 'from' | 'intentRevision' | 'automatic' | 'automaticTrigger'>
+): string | null {
+  if (entry.intentRevision !== sessionIntentRevision(entry.sessionId)) {
+    return 'the resume intent was superseded by a newer request';
+  }
+  if (isChatBlocked(entry.from) || recoveryHooks.isStopRequested?.(entry.from)) {
+    return 'the session was stopped or blocked before the replacement committed';
+  }
+  if (
+    entry.automatic &&
+    entry.automaticTrigger === 'quota_autopilot' &&
+    getConfig().ui.geminiQuotaAutopilot !== true
+  ) {
+    return 'automatic Gemini quota failover was turned off before the replacement committed';
+  }
+  return null;
+}
+
+export function continuationCommitFenced(token: string): string | null {
+  const entry = byToken.get(token);
+  if (!entry) return 'the continuation no longer exists';
+  return continuationFenceReason(entry);
+}
 
 /** Both the in-process claimant and its restartable WAL reserve the exact destination. */
 export function resumeDestinationReserved(conversationId: string, exceptToken?: string): boolean {
@@ -306,6 +360,10 @@ interface ContinuationRecord {
   sourceProgress?: number;
   /** Absent in records written before durable auto-compaction tickets existed. */
   automatic?: boolean;
+  /** Distinguishes threshold compaction from opt-in quota autopilot. */
+  automaticTrigger?: ContinuationAutomaticTrigger;
+  /** Absent in records written before G6 monotonic intent revisions existed. */
+  intentRevision?: number;
   /** Absent in records written before automatic handovers had a deadline. */
   askedAt?: number | null;
   /** Absent in records written before Project affinity was carried; null means the site root. */
@@ -326,6 +384,7 @@ export interface ContinuationSnapshot {
   version: 1;
   savedAt: number;
   entries: ContinuationRecord[];
+  intentRevisions?: Record<string, number>;
 }
 
 function durableRecord(entry: Continuation): ContinuationRecord {
@@ -341,6 +400,8 @@ function durableRecord(entry: Continuation): ContinuationRecord {
     touchedAt: entry.touchedAt,
     sourceProgress: entry.sourceProgress,
     automatic: entry.automatic,
+    ...(entry.automatic && entry.automaticTrigger ? { automaticTrigger: entry.automaticTrigger } : {}),
+    intentRevision: entry.intentRevision,
     askedAt: entry.askedAt,
     project: entry.project,
     state: entry.state,
@@ -353,7 +414,11 @@ function durableRecord(entry: Continuation): ContinuationRecord {
   };
 }
 
-function snapshotWith(token?: string, replacement?: ContinuationRecord): ContinuationSnapshot {
+function snapshotWith(
+  token?: string,
+  replacement?: ContinuationRecord,
+  stagedRevisions?: Record<string, number>
+): ContinuationSnapshot {
   let replaced = false;
   const entries = [...byToken.values()].map((entry) => {
     if (entry.token === token && replacement) {
@@ -363,10 +428,15 @@ function snapshotWith(token?: string, replacement?: ContinuationRecord): Continu
     return durableRecord(entry);
   });
   if (replacement && token && !replaced) entries.push(replacement);
+  const revisions: Record<string, number> = {
+    ...Object.fromEntries(intentRevisions),
+    ...(stagedRevisions ?? {})
+  };
   return {
     version: 1,
     savedAt: Date.now(),
-    entries
+    entries,
+    ...(Object.keys(revisions).length > 0 ? { intentRevisions: revisions } : {})
   };
 }
 
@@ -397,6 +467,10 @@ function publishRecord(entry: Continuation, record: ContinuationRecord): void {
   entry.touchedAt = Math.max(entry.touchedAt, record.touchedAt ?? record.openedAt);
   entry.sourceProgress = record.sourceProgress ?? 0;
   entry.automatic = record.automatic === true;
+  entry.automaticTrigger = entry.automatic ? (record.automaticTrigger ?? 'compaction') : undefined;
+  if (typeof record.intentRevision === 'number' && Number.isSafeInteger(record.intentRevision)) {
+    entry.intentRevision = record.intentRevision;
+  }
   entry.state = record.state;
   entry.summary = record.summary;
   entry.handoffId = record.handoffId;
@@ -417,7 +491,8 @@ function publishRecord(entry: Continuation, record: ContinuationRecord): void {
 
 async function transitionNow(
   entry: Continuation,
-  derive: (current: ContinuationRecord) => ContinuationRecord
+  derive: (current: ContinuationRecord) => ContinuationRecord,
+  stagedRevisions?: Record<string, number>
 ): Promise<ContinuationRecord> {
   const current = durableRecord(entry);
   const next = derive(current);
@@ -429,7 +504,7 @@ async function transitionNow(
     // Persist the proposed semantic state before publishing it into the live transaction.
     // If the durable boundary rejects, callers still see the previous state and can retry or
     // abort safely instead of inheriting a half-published `committing`/handoff transition.
-    await writeDurableNow(CONTINUATIONS_STATE, snapshotWith(entry.token, next));
+    await writeDurableNow(CONTINUATIONS_STATE, snapshotWith(entry.token, next, stagedRevisions));
   } catch (err) {
     // writeDurableNow deliberately preserves a failed generation for retry. This staged
     // transaction rejected that generation, so supersede it with the still-authoritative
@@ -437,13 +512,18 @@ async function transitionNow(
     writeDurableSoon(CONTINUATIONS_STATE, snapshotContinuations());
     throw err;
   }
+  if (stagedRevisions) {
+    for (const [sid, rev] of Object.entries(stagedRevisions)) {
+      intentRevisions.set(sid, Math.max(intentRevisions.get(sid) ?? 0, rev));
+    }
+  }
   publishRecord(entry, next);
   return next;
 }
 
 export type ContinuationCommitResult =
-  | { status: 'committed'; conversationId: string }
-  | { status: 'already-committed'; conversationId: string }
+  | { status: 'committed'; conversationId: string; activationFenced?: string }
+  | { status: 'already-committed'; conversationId: string; activationFenced?: string }
   | { status: 'retryable'; reason: string }
   | { status: 'rejected'; reason: string };
 
@@ -456,6 +536,8 @@ export interface ContinuationRecoveryHooks {
   repairPrimeTransfer?: (fromConversationId: string, toConversationId: string) => boolean;
   /** Whether a sub-agent fleet is led from this chat: only then is a missed move worth a word. */
   hasPrimeFleet?: (conversationId: string) => boolean;
+  /** Whether a desktop Stop turn request is pending on `conversationId`. */
+  isStopRequested?: (conversationId: string) => boolean;
 }
 
 let recoveryHooks: ContinuationRecoveryHooks = {};
@@ -477,6 +559,8 @@ export interface ContinuationView {
   error: string | null;
   openedAt: number;
   automatic: boolean;
+  automaticTrigger?: ContinuationAutomaticTrigger;
+  intentRevision: number;
   /** When the brief request first went on its way, or null while it has not. */
   askedAt: number | null;
   /** The Project the replacement chat belongs in, or null for the site root. */
@@ -498,6 +582,8 @@ const view = (entry: Continuation): ContinuationView => ({
   error: entry.error,
   openedAt: entry.openedAt,
   automatic: entry.automatic,
+  ...(entry.automatic && entry.automaticTrigger ? { automaticTrigger: entry.automaticTrigger } : {}),
+  intentRevision: entry.intentRevision,
   askedAt: entry.askedAt,
   project: entry.project,
   sourceSend: { ...entry.sourceSend },
@@ -788,7 +874,14 @@ export async function repairPrimeFromResumeShadow(conversationId: string): Promi
  * one already running. That is deliberate — the previous design let each press become its
  * own handoff and its own fresh tab.
  */
-function makeContinuation(sessionId: string, fromConversationId: string, automatic: boolean, project: string | null): Continuation {
+function makeContinuation(
+  sessionId: string,
+  fromConversationId: string,
+  automatic: boolean,
+  project: string | null,
+  intentRevision: number,
+  automaticTrigger?: ContinuationAutomaticTrigger
+): Continuation {
   return {
     requestedModel: null,
     sourceTurnId: null,
@@ -800,6 +893,8 @@ function makeContinuation(sessionId: string, fromConversationId: string, automat
     touchedAt: Date.now(),
     sourceProgress: 0,
     automatic,
+    ...(automatic ? { automaticTrigger: automaticTrigger ?? 'compaction' } : {}),
+    intentRevision,
     askedAt: null,
     state: 'awaiting-summary',
     summary: '',
@@ -819,7 +914,8 @@ export async function openContinuationNow(
   sessionId: string,
   fromConversationId: string,
   automatic = false,
-  project: string | null = null
+  project: string | null = null,
+  options: { automaticTrigger?: ContinuationAutomaticTrigger } = {}
 ): Promise<ContinuationView> {
   sweep();
   const existing = [...byToken.values()].find((entry) => entry.sessionId === sessionId && isOpen(entry));
@@ -830,7 +926,15 @@ export async function openContinuationNow(
   const work = (async (): Promise<ContinuationView> => {
     const again = [...byToken.values()].find((entry) => entry.sessionId === sessionId && isOpen(entry));
     if (again) return view(again);
-    const entry = makeContinuation(sessionId, fromConversationId, automatic, normalizeProjectId(project));
+    const nextRevision = sessionIntentRevision(sessionId) + 1;
+    const entry = makeContinuation(
+      sessionId,
+      fromConversationId,
+      automatic,
+      normalizeProjectId(project),
+      nextRevision,
+      options.automaticTrigger
+    );
     const source = await getSession(sessionId);
     entry.sourceTurnId = source?.activeTurnId ?? null;
     if (normalizeChatProvider(source?.provider) === 'gemini') entry.provider = 'gemini';
@@ -838,13 +942,17 @@ export async function openContinuationNow(
       entry.requestedModel = requestedModel(source.selectedModel);
     }
     try {
-      await writeDurableNow(CONTINUATIONS_STATE, snapshotWith(entry.token, durableRecord(entry)));
+      await writeDurableNow(
+        CONTINUATIONS_STATE,
+        snapshotWith(entry.token, durableRecord(entry), { [sessionId]: nextRevision })
+      );
     } catch (err) {
       // Rejecting the staged open must supersede durable.ts's retained failed generation,
       // otherwise its retry could resurrect a token the bridge never returned to the page.
       writeDurableSoon(CONTINUATIONS_STATE, snapshotContinuations());
       throw err;
     }
+    intentRevisions.set(sessionId, Math.max(intentRevisions.get(sessionId) ?? 0, nextRevision));
     byToken.set(entry.token, entry);
     beginPrimeTransfer(fromConversationId);
     logInfo(`continuation ${entry.token.slice(0, 8)} durably opened for session ${sessionId} in chat ${fromConversationId}`);
@@ -1196,7 +1304,11 @@ export async function savedSummaryUsable(sessionId: string, handoffId: string): 
   return (await usableSummary(sessionId, handoffId)) !== null;
 }
 
-export async function reopenWithHandoffNow(sessionId: string, handoffId: string): Promise<ContinuationView | null> {
+export async function reopenWithHandoffNow(
+  sessionId: string,
+  handoffId: string,
+  options: { requestedModel?: RequestedModel | null } = {}
+): Promise<ContinuationView | null> {
   sweep();
   const session = await getSession(sessionId);
   if (!session?.conversationId) return null;
@@ -1213,7 +1325,12 @@ export async function reopenWithHandoffNow(sessionId: string, handoffId: string)
   if (!entry || opened.state !== 'awaiting-summary') return null;
   const marked = await withCheckpointLock(entry.token, async () => {
     if (!isOpen(entry) || entry.state !== 'awaiting-summary' || entry.sourceSend.state !== 'not-attempted') return false;
-    await transitionNow(entry, (current) => ({ ...current, sourceSend: { state: 'sent', messageId: null } }));
+    const override = options.requestedModel !== undefined ? requestedModel(options.requestedModel) : entry.requestedModel;
+    await transitionNow(entry, (current) => ({
+      ...current,
+      requestedModel: override,
+      sourceSend: { state: 'sent', messageId: null }
+    }));
     return true;
   });
   if (!marked) return null;
@@ -1237,13 +1354,26 @@ export async function reopenWithHandoffNow(sessionId: string, handoffId: string)
  */
 export async function openLocalHistoryResumeNow(
   sessionId: string,
-  options: { reason?: LocalHandoffReason; maxChars?: number; requestedModel?: RequestedModel | null; automatic?: boolean } = {}
+  options: {
+    reason?: LocalHandoffReason;
+    maxChars?: number;
+    requestedModel?: RequestedModel | null;
+    automatic?: boolean;
+    automaticTrigger?: ContinuationAutomaticTrigger;
+  } = {}
 ): Promise<ContinuationView | null> {
   sweep();
   const session = await getSession(sessionId);
   if (!session?.conversationId) return null;
   if ([...byToken.values()].some((entry) => entry.sessionId === sessionId && isOpen(entry))) return null;
-  const opened = await openContinuationNow(sessionId, session.conversationId, options.automatic === true, null);
+  const reason = options.reason ?? 'quota_failover';
+  const automaticTrigger =
+    options.automatic === true
+      ? (options.automaticTrigger ?? (reason === 'quota_failover' ? 'quota_autopilot' : 'compaction'))
+      : undefined;
+  const opened = await openContinuationNow(sessionId, session.conversationId, options.automatic === true, null, {
+    automaticTrigger
+  });
   const entry = byToken.get(opened.token);
   if (!entry || opened.state !== 'awaiting-summary') return null;
   const marked = await withCheckpointLock(entry.token, async () => {
@@ -1257,7 +1387,6 @@ export async function openLocalHistoryResumeNow(
     return true;
   });
   if (!marked) return null;
-  const reason = options.reason ?? 'quota_failover';
   const handoff = await capture(entry.token, '', async (current) => (await synthesizeLocalHistoryBrief(sessionId, {
     reason,
     maxChars: options.maxChars,
@@ -1401,6 +1530,7 @@ export async function claimContinuationNow(token: string, claimant: string): Pro
     const entry = byToken.get(token);
     if (!entry || !isOpen(entry)) return null;
     if (entry.state === 'awaiting-summary') return null;
+    if (continuationFenceReason(entry) !== null) return null;
     if (entry.claimedBy !== null && entry.claimedBy !== claimant) return null;
     if (entry.state === 'awaiting-chat') {
       await transitionNow(entry, (current) => ({ ...current, claimedBy: claimant, state: 'claimed' }));
@@ -1455,6 +1585,50 @@ function publishCommittedProjection(
   }
 }
 
+function propagateBlockedSourceToDestination(fromConversationId: string, toConversationId: string): void {
+  if (!isChatBlocked(fromConversationId)) return;
+  try {
+    setChatsBlocked([toConversationId], true);
+  } catch {
+    // Synthetic unit-test conversation ids outside validConversationId skip persistent block storage.
+  }
+}
+
+async function finalizeMovedCommit(
+  entry: Continuation,
+  toConversationId: string,
+  swarm: 'frozen' | 'absent' | 'recovery',
+  status: 'committed' | 'already-committed'
+): Promise<ContinuationCommitResult> {
+  publishCommittedProjection(entry, toConversationId, swarm);
+  propagateBlockedSourceToDestination(entry.from, toConversationId);
+  if (entry.provider === 'gemini' && entry.requestedModel?.model) {
+    const current = await getSession(entry.sessionId).catch(() => null);
+    if (current?.conversationId === toConversationId && current.selectedModel?.conversationId !== toConversationId) {
+      const observedAt = Math.max(Date.now(), (current.selectedModel?.observedAt ?? 0) + 1);
+      await observeSessionModel(
+        entry.sessionId,
+        toConversationId,
+        entry.requestedModel.model,
+        observedAt,
+        entry.requestedModel.reasoningEffort ?? undefined
+      ).catch(() => undefined);
+    }
+  }
+  const activationFenced = continuationFenceReason(entry) ?? undefined;
+  await finishCommittedRecord(entry, toConversationId);
+  if (!activationFenced && status === 'committed') {
+    logInfo(
+      `continuation ${entry.token.slice(0, 8)} committed: session ${entry.sessionId} is now chat ${toConversationId}`
+    );
+  }
+  return {
+    status,
+    conversationId: toConversationId,
+    ...(activationFenced ? { activationFenced } : {})
+  };
+}
+
 async function rollbackCommitting(
   entry: Continuation,
   error: string
@@ -1493,6 +1667,27 @@ async function finishCommittedRecord(entry: Continuation, toConversationId: stri
   }
 }
 
+async function abortFencedCommit(
+  entry: Continuation,
+  reason: string,
+  swarm: 'frozen' | 'absent' = 'absent'
+): Promise<ContinuationCommitResult> {
+  if (swarm === 'frozen') thawPrimeTransfer(entry.from);
+  try {
+    const nextRevision = Math.max(sessionIntentRevision(entry.sessionId), entry.intentRevision) + 1;
+    await transitionNow(
+      entry,
+      (current) => ({ ...current, state: 'aborted', to: null, error: reason }),
+      { [entry.sessionId]: nextRevision }
+    );
+    intentRevisions.set(entry.sessionId, nextRevision);
+    cancelPrimeTransfer(entry.from);
+    return { status: 'rejected', reason };
+  } catch {
+    return { status: 'retryable', reason };
+  }
+}
+
 async function reconcileCommitting(entry: Continuation, toConversationId: string): Promise<ContinuationCommitResult> {
   let session;
   try {
@@ -1515,10 +1710,11 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
         };
       }
     }
-    publishCommittedProjection(entry, toConversationId, 'recovery');
-    await finishCommittedRecord(entry, toConversationId);
-    return { status: 'already-committed', conversationId: toConversationId };
+    return finalizeMovedCommit(entry, toConversationId, 'recovery', 'already-committed');
   }
+
+  const preCheckFence = continuationFenceReason(entry);
+  if (preCheckFence) return abortFencedCommit(entry, preCheckFence);
   if (session.conversationId !== entry.from) {
     const reason = 'the local session is attached to an unexpected chat, so recovery refused to guess';
     try {
@@ -1544,6 +1740,9 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
     }
   }
 
+  const afterTargetCheckFence = continuationFenceReason(entry);
+  if (afterTargetCheckFence) return abortFencedCommit(entry, afterTargetCheckFence);
+
   const swarm = freezePrimeTransfer(entry.from, toConversationId);
   if (swarm === 'unavailable' || swarm === 'destination-taken') {
     const reason = swarm === 'destination-taken' ? 'the destination is already owned by a broker conversation'
@@ -1556,9 +1755,20 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
     return { status: 'retryable', reason };
   }
 
+  const preRebindFence = continuationFenceReason(entry);
+  if (preRebindFence) {
+    return abortFencedCommit(entry, preRebindFence, swarm === 'frozen' ? 'frozen' : 'absent');
+  }
+
   let moved = false;
   try {
-    moved = await rebindSession(entry.sessionId, entry.from, toConversationId, entry.handoffId ?? undefined);
+    moved = await rebindSession(
+      entry.sessionId,
+      entry.from,
+      toConversationId,
+      entry.handoffId ?? undefined,
+      { shouldCommit: () => continuationFenceReason(entry) === null }
+    );
   } catch (err) {
     logWarn(`continuation ${entry.token.slice(0, 8)} rebind threw: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -1582,9 +1792,7 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
           };
         }
       }
-      publishCommittedProjection(entry, toConversationId, swarm === 'frozen' ? 'frozen' : 'absent');
-      await finishCommittedRecord(entry, toConversationId);
-      return { status: 'committed', conversationId: toConversationId };
+      return finalizeMovedCommit(entry, toConversationId, swarm === 'frozen' ? 'frozen' : 'absent', 'committed');
     }
     if (swarm === 'frozen') thawPrimeTransfer(entry.from);
     if (after && after.conversationId !== entry.from) {
@@ -1597,19 +1805,17 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
       cancelPrimeTransfer(entry.from);
       return { status: 'rejected', reason };
     }
+    const afterMissFence = continuationFenceReason(entry);
+    if (afterMissFence) return abortFencedCommit(entry, afterMissFence);
     const reason = 'the local session could not be moved to the new chat';
     await rollbackCommitting(entry, reason);
     logWarn(`continuation ${entry.token.slice(0, 8)} could not rebind session ${entry.sessionId}`);
     return { status: 'retryable', reason };
   }
 
-  // --- publish. Total map work only, after the authoritative durable attachment says B.
-  publishCommittedProjection(entry, toConversationId, swarm === 'frozen' ? 'frozen' : 'absent');
-  await finishCommittedRecord(entry, toConversationId);
-  logInfo(
-    `continuation ${entry.token.slice(0, 8)} committed: session ${entry.sessionId} is now chat ${toConversationId}`
-  );
-  return { status: 'committed', conversationId: toConversationId };
+  // Once rebindSession wrote meta.json = B, always publish projections cleanly to prevent
+  // split-brain, propagating durable Stop blocks and withholding activation if fenced.
+  return finalizeMovedCommit(entry, toConversationId, swarm === 'frozen' ? 'frozen' : 'absent', 'committed');
 }
 
 /**
@@ -1641,7 +1847,13 @@ async function commitContinuationUnlocked(
         };
       }
     }
-    return { status: 'already-committed', conversationId: committedTo };
+    propagateBlockedSourceToDestination(entry.from, committedTo);
+    const activationFenced = continuationFenceReason(entry) ?? undefined;
+    return {
+      status: 'already-committed',
+      conversationId: committedTo,
+      ...(activationFenced ? { activationFenced } : {})
+    };
   }
   if (entry.state === 'committing') {
     if (entry.to !== toConversationId) {
@@ -1651,6 +1863,10 @@ async function commitContinuationUnlocked(
   }
   if (!isOpen(entry) || (entry.state !== 'awaiting-chat' && entry.state !== 'claimed')) {
     return { status: 'rejected', reason: 'the continuation is not ready to commit' };
+  }
+  const preCommitFence = continuationFenceReason(entry);
+  if (preCommitFence) {
+    return abortFencedCommit(entry, preCommitFence);
   }
 
   try {
@@ -1786,7 +2002,9 @@ export async function abortContinuationNow(token: string, reason: string): Promi
         await refuseAutomaticCompactionNow(entry.sessionId, entry.from, source.activeTurnId ?? entry.sourceTurnId);
       }
     }
-    await transitionNow(entry, (current) => ({ ...current, state: 'aborted', error: reason }));
+    await transitionNow(entry, (current) => ({ ...current, state: 'aborted', error: reason }), {
+      [entry.sessionId]: Math.max(sessionIntentRevision(entry.sessionId), entry.intentRevision) + 1
+    });
     cancelPrimeTransfer(entry.from);
     logWarn(`continuation ${entry.token.slice(0, 8)} durably abandoned — ${reason}`);
     noteAbandoned(entry, reason);
@@ -1812,7 +2030,15 @@ const SEND_STATES = new Set<ContinuationSendState>([
  */
 export async function restoreContinuations(snapshot: ContinuationSnapshot | null): Promise<void> {
   byToken.clear();
+  intentRevisions.clear();
   if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.entries)) return;
+  if (snapshot.intentRevisions && typeof snapshot.intentRevisions === 'object' && !Array.isArray(snapshot.intentRevisions)) {
+    for (const [sid, rev] of Object.entries(snapshot.intentRevisions)) {
+      if (/^[0-9a-z-]{8,64}$/i.test(sid) && typeof rev === 'number' && Number.isSafeInteger(rev) && rev >= 0) {
+        intentRevisions.set(sid, rev);
+      }
+    }
+  }
   const now = Date.now();
   const validStates = new Set<ContinuationState>([
     'awaiting-summary',
@@ -1841,6 +2067,15 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
     ) {
       continue;
     }
+    const rawRevision =
+      typeof raw.intentRevision === 'number' && Number.isSafeInteger(raw.intentRevision) && raw.intentRevision >= 0
+        ? raw.intentRevision
+        : 0;
+    const automaticTrigger: ContinuationAutomaticTrigger | undefined =
+      raw.automatic === true
+        ? (raw.automaticTrigger === 'quota_autopilot' ? 'quota_autopilot' : 'compaction')
+        : undefined;
+    intentRevisions.set(raw.sessionId, Math.max(intentRevisions.get(raw.sessionId) ?? 0, rawRevision));
     const entry: Continuation = {
       requestedModel: requestedModel(raw.requestedModel),
       ...(raw.provider === 'gemini' ? { provider: 'gemini' as const } : {}),
@@ -1855,6 +2090,8 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       sourceProgress: Number.isSafeInteger(raw.sourceProgress) && raw.sourceProgress! >= 0 && raw.sourceProgress! <= 4_000_000 ? raw.sourceProgress! : 0,
       touchedAt: Number.isFinite(raw.touchedAt) && raw.touchedAt! >= raw.openedAt && raw.touchedAt! <= now ? Number(raw.touchedAt) : raw.openedAt,
       automatic: raw.automatic === true,
+      ...(automaticTrigger ? { automaticTrigger } : {}),
+      intentRevision: rawRevision,
       askedAt: null,
       state: raw.state,
       summary: typeof raw.summary === 'string' ? raw.summary.slice(0, 512 * 1024) : '',
@@ -1964,6 +2201,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       }
     }
 
+    const restoreFence = continuationFenceReason(entry);
     if (entry.state === 'committing' || entry.state === 'committed') {
       let session = null;
       try {
@@ -1984,9 +2222,15 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
           }
         }
         publishCommittedProjection(entry, entry.to, 'recovery');
+        propagateBlockedSourceToDestination(entry.from, entry.to);
         entry.state = 'committed';
         entry.error = null;
         logInfo(`continuation ${entry.token.slice(0, 8)} recovered after durable commit`);
+      } else if (entry.state === 'committing' && restoreFence) {
+        entry.state = 'aborted';
+        entry.to = null;
+        entry.error = restoreFence;
+        cancelPrimeTransfer(entry.from);
       } else if (entry.state === 'committing' && session && session.conversationId === entry.from) {
         if (!entry.handoff) {
           entry.state = 'aborted';
@@ -2022,7 +2266,11 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
         cancelPrimeTransfer(entry.from);
       }
     } else if (entry.state !== 'aborted') {
-      if (waitingExpired) {
+      if (restoreFence) {
+        entry.state = 'aborted';
+        entry.error = restoreFence;
+        cancelPrimeTransfer(entry.from);
+      } else if (waitingExpired) {
         // Terminal records are retained up to 2× TTL so duplicate/replayed acknowledgements can
         // still be answered consistently, but a nonterminal wait gets only the actual 10-minute
         // lifetime. In particular, never mint a fresh prime-transfer lease on restart.
@@ -2068,6 +2316,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
 /** Test seam. */
 export function resetContinuationsForTests(): void {
   byToken.clear();
+  intentRevisions.clear();
   openingBySession.clear();
   commitLocks.clear();
   checkpointLocks.clear();

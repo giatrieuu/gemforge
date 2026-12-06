@@ -165,7 +165,9 @@ const slotObservationSchema = z
   .object({
     status: z.enum(['available', 'disabled', 'retired']),
     modeId: z.string().regex(MODE_ID_PATTERN).nullable(),
-    observedAt: z.number().finite().nonnegative()
+    observedAt: z.number().finite().nonnegative(),
+    supportsThinking: z.boolean().optional(),
+    efforts: z.array(z.enum(REASONING_EFFORTS)).min(1).max(REASONING_EFFORTS.length).optional()
   })
   .strict();
 
@@ -177,7 +179,7 @@ const persistedModelSchema = z
     label: z.string().trim().min(1).max(80),
     generation: z.number().int().min(2).max(99).nullable(),
     nativeName: z.string().trim().min(1).max(80),
-    accountTier: z.enum(['pro', 'ultra']),
+    accountTier: z.enum(['pro', 'ultra', 'education']),
     supportsThinking: z.boolean(),
     efforts: z.array(z.enum(REASONING_EFFORTS)).min(1).max(REASONING_EFFORTS.length),
     status: z.enum(['available', 'disabled', 'retired']),
@@ -253,7 +255,7 @@ const observationSchema = z
     state: z.enum(['open', 'closed', 'unreadable']).optional(),
     truncated: z.boolean().optional(),
     slotId: z.string().trim().regex(SLOT_ID_PATTERN).nullable().optional(),
-    accountTier: z.enum(['pro', 'ultra']).nullable().optional(),
+    accountTier: z.enum(['pro', 'ultra', 'education']).nullable().optional(),
     supportsThinking: z.boolean().optional(),
     efforts: z.array(z.enum(REASONING_EFFORTS)).min(1).max(REASONING_EFFORTS.length).optional(),
     error: z.string().trim().min(1).max(160).optional(),
@@ -339,7 +341,6 @@ function failed(error: string): void {
   catalog = {
     ...catalog,
     state: catalog.observedAt !== null ? 'ready' : 'unavailable',
-    requestedSlotId: null,
     waiting: undefined,
     error
   };
@@ -548,6 +549,9 @@ export function observeGeminiModels(
     meta?.accountTier ??
     data.accountTier ??
     (normalizedSlot && /^ultra(?:$|[-:])/i.test(normalizedSlot) ? 'ultra' : 'pro');
+  // Education entitlements belong to an authenticated exact account slot, not
+  // to a guessed tier or an unscoped discovery from a different browser.
+  if (accountTier === 'education' && (!normalizedSlot || meta?.accountTier !== 'education' || meta.slotId !== normalizedSlot)) return false;
   const slotKey = normalizedSlot ?? `tier:${accountTier}`;
 
   const rawModes = data.modes ?? [];
@@ -643,6 +647,12 @@ export function observeGeminiModels(
         : mode.identity.nativeName;
     const slotStatus: GeminiCatalogModelStatus = mode.enabled ? 'available' : 'disabled';
     const existingIndex = nextModels.findIndex(entry => entry.id === id);
+    const observedThinking = mode.supportsThinking ?? data.supportsThinking;
+    const observedEfforts = mode.efforts ?? data.efforts;
+    const slotObservation = {
+      ...(observedThinking === undefined ? {} : { supportsThinking: observedThinking }),
+      ...(observedEfforts === undefined ? {} : { efforts: [...observedEfforts] })
+    };
 
     if (existingIndex >= 0) {
       const existing = nextModels[existingIndex]!;
@@ -650,8 +660,9 @@ export function observeGeminiModels(
         ...(existing.slots ?? {}),
         [slotKey]: {
           status: slotStatus,
-          modeId: mode.modeId ?? existing.slots?.[slotKey]?.modeId ?? existing.modeId,
-          observedAt: now
+          modeId: mode.modeId ?? existing.slots?.[slotKey]?.modeId ?? null,
+          observedAt: now,
+          ...slotObservation
         }
       };
       nextModels[existingIndex] = {
@@ -679,7 +690,8 @@ export function observeGeminiModels(
         [slotKey]: {
           status: slotStatus,
           modeId: mode.modeId,
-          observedAt: now
+          observedAt: now,
+          ...slotObservation
         }
       };
       nextModels.push({

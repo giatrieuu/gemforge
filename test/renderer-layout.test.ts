@@ -13,7 +13,7 @@
  * not compete with actions for the same row, and nothing anywhere may scroll sideways.
  */
 
-import { promises as fs } from 'node:fs';
+import { promises as fs, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { JSDOM } from 'jsdom';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -25,6 +25,7 @@ import { contrastRatio, paletteTokens } from '../src/shared/appearance.js';
 let document: Document;
 let css = '';
 let chatSource = '';
+let mainSource = '';
 let menuSource = '';
 let browserPreferencesSource = '';
 
@@ -38,6 +39,7 @@ beforeAll(async () => {
   document = new JSDOM(html).window.document;
   css = styles + '\n' + await fs.readFile(path.join(process.cwd(), 'src/renderer/settings.css'), 'utf8');
   chatSource = chat;
+  mainSource = await fs.readFile(path.join(process.cwd(), 'src', 'renderer', 'main.ts'), 'utf8');
   menuSource = await fs.readFile(path.join(process.cwd(), 'src', 'renderer', 'row-menu.ts'), 'utf8');
 });
 
@@ -123,6 +125,27 @@ it('finds settings on every settings page by name, description and section, neve
   // Titles are the setting's name alone, never its description or the choices of its menu.
   const language = searchSettings(entries, 'language', 'en')[0]!;
   expect([language.title, language.section]).toEqual(['Language', 'Preferences']);
+});
+
+it('keeps G2 experiment controls discoverable as real Settings switches with explanatory OFF behavior', () => {
+  const entries = collectSettings(document);
+  for (const [id, phrase] of [
+    ['geminiWorkerFirst', 'Gemini Worker-first'],
+    ['geminiContextMode', 'Gemini Context Mode'],
+    ['geminiCodeMode', 'Gemini Code Mode']
+  ] as const) {
+    const input = document.getElementById(id) as HTMLInputElement | null;
+    expect(input?.type, id).toBe('checkbox');
+    expect(input?.closest('label')?.textContent, id).toContain(phrase);
+    expect(entries.some(entry => entry.target.contains(input!)), id).toBe(true);
+  }
+  const dual = document.getElementById('dualBrainVerify') as HTMLInputElement | null;
+  const control = document.getElementById('dualBrainToggle') as HTMLButtonElement | null;
+  expect(dual?.type).toBe('checkbox');
+  expect(control?.getAttribute('aria-pressed')).toBe('false');
+  expect(control?.getAttribute('title')).toContain('Dual-Brain Verify');
+  expect(control?.hidden).toBe(true); // Only a top-level Gemini Chat can expose this action.
+  expect(document.getElementById('geminiContextMode')?.closest('label')?.textContent).toContain('Off restores ordinary delivery');
 });
 
 it('splits Agents into five pages, each block on exactly one, each page with one title and no setting lost', async () => {
@@ -763,6 +786,14 @@ describe('the settings sheet', () => {
     const listened = /const CHAT_INPUTS[^=]*=\s*\[([^\]]*)\]/.exec(chatSource);
     expect(listened, 'CHAT_INPUTS is gone or renamed').not.toBeNull();
     for (const input of pane.querySelectorAll<HTMLInputElement>('.pane input')) {
+      // G2 experiment switches are Settings-owned rather than chat-owned. The
+      // renderer-state test drives each through its actual change and save flow.
+      if (input.id === 'geminiWorkerFirst' || input.id === 'geminiContextMode' || input.id === 'geminiCodeMode') {
+        expect(mainSource).toContain(`'${input.id}'`);
+        expect(mainSource).toContain(`$<HTMLInputElement>('${input.id}').checked`);
+        expect(mainSource).toContain("$(id).addEventListener('change', () => void save())");
+        continue;
+      }
       if (input.id === 'browserOverwrite' || input.id === 'browserDurations') {
         const variable = input.id === 'browserOverwrite' ? 'overwrite' : 'durations';
         expect(browserPreferencesSource).toContain(`('${input.id}')`);
@@ -848,6 +879,41 @@ describe('the window as a whole', () => {
     expect(css).not.toMatch(/overflow:\s*(auto|scroll)\s+/);
     // The one scrolling surface in the app is vertical only.
     expect(rule('.scroll')).toContain('overflow: hidden auto');
+  });
+
+  it('keeps composer primary controls overflow visible so popovers are not clipped', () => {
+    const primary = rule('.composer-primary-controls');
+    expect(primary).not.toMatch(/\boverflow\s*:\s*(?:hidden|clip)\b/);
+    expect(primary).not.toMatch(/\boverflow-y\s*:\s*(?:hidden|clip)\b/);
+    expect(document.getElementById('attachmentMenu')?.closest('.composer-primary-controls')).not.toBeNull();
+    expect(document.getElementById('composerSettings')?.closest('.composer-primary-controls')).not.toBeNull();
+  });
+
+  it('collapses Gemini toggle text labels when the account selector is visible inside the 860px composer (LIVE-F2)', () => {
+    expect(css).toContain('.composer:where(:has(#geminiChatModeSwitch:not([hidden])):has(#geminiComposerAccountWrap:not([hidden]))) button:is(#dualBrainToggle, #projectLockToggle) { width: 32px; padding: 0; }');
+    expect(css).toContain(':where(.composer:has(#geminiChatModeSwitch:not([hidden])):has(#geminiComposerAccountWrap:not([hidden]))) :is(#dualBrainLabel, #projectLockLabel) { display: none; }');
+    expect(css).toContain(':where(.composer:has(#geminiChatModeSwitch:not([hidden])):has(#geminiComposerAccountWrap:not([hidden]))) .composer-account-choice { min-width: 0; max-width: 112px; }');
+  });
+
+  it('registers every i-* icon id referenced anywhere in src/renderer inside dom.ts ICONS (LIVE-B2)', () => {
+    const domSrc = readFileSync(new URL('../src/renderer/dom.ts', import.meta.url), 'utf8');
+    const defined = new Set([...domSrc.matchAll(/'(i-[a-z0-9-]+)'\s*:/g)].map(m => m[1]));
+    const rendererRoot = new URL('../src/renderer/', import.meta.url);
+    const missing: string[] = [];
+    const scan = (dir: URL) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const next = new URL(`${entry.name}${entry.isDirectory() ? '/' : ''}`, dir);
+        if (entry.isDirectory()) scan(next);
+        else if (entry.isFile() && /\.(ts|tsx)$/.test(entry.name)) {
+          const text = readFileSync(next, 'utf8');
+          for (const m of text.matchAll(/['"](i-[a-z0-9-]+)['"]/g)) {
+            if (!defined.has(m[1]!)) missing.push(`${entry.name}:${m[1]}`);
+          }
+        }
+      }
+    };
+    scan(rendererRoot);
+    expect(missing).toEqual([]);
   });
 
   it('keeps setup and settings vertically reachable when the window is short', () => {

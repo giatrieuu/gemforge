@@ -16,8 +16,8 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentInfo, AgentMessage, AgentState, ReasoningEffort, SwarmState } from '../shared/session.js';
 import { normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
-import { geminiWorkerModel } from '../shared/gemini-account-routing.js';
-import { normalizeGeminiSuccessorMap, resolveGeminiModel } from '../shared/gemini-models.js';
+import { GEMINI_ACCOUNT_TIERS, geminiWorkerModel, requiredGeminiAccount } from '../shared/gemini-account-routing.js';
+import { isGeminiModelAlias, normalizeGeminiSuccessorMap, resolveGeminiModel } from '../shared/gemini-models.js';
 import { getGeminiModels } from './gemini-models.js';
 import { mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
 import { REASONING_EFFORTS, isReasoningEffort } from '../shared/session.js';
@@ -128,6 +128,8 @@ export const WORKER_THINKING_MAX_MS = 2 * 60 * 60_000;
  * at the end of it is `finished` instead.
  */
 export const WORKER_CONTEXT_CEILING_TOKENS = 400_000;
+/** Soft affinity reuse ceiling (70% of hard ceiling): above this, independent/Dual-Brain reviews require a fresh worker. */
+export const WORKER_AFFINITY_SOFT_CEILING_TOKENS = Math.floor(WORKER_CONTEXT_CEILING_TOKENS * 0.7);
 
 export class AgentError extends Error {}
 
@@ -329,6 +331,8 @@ interface Run {
   primeRequestId?: string;
   /** Trusted local control API principal; never a claimed ChatGPT conversation. */
   localOwnerId?: string;
+  /** Spawn-validated Local Project bound to a local control API worker family. */
+  localProjectId?: string;
   startedAt: number;
   agents: Map<string, Agent>;
   /**
@@ -401,6 +405,7 @@ interface DormantRun {
   primeConversationId: string | null;
   primeRequestId?: string;
   localOwnerId?: string;
+  localProjectId?: string;
   startedAt: number;
   parkedAt: number;
   agents: Map<string, Agent>;
@@ -783,6 +788,8 @@ export interface Caller {
   setupProfileId?: string | null;
   /** Optional family selection; ownership is checked independently. */
   runId?: string;
+  /** Durable provider resolved for this caller session/conversation; never a model argument. */
+  provider?: ChatProvider;
 }
 
 type Family = Run | DormantRun;
@@ -870,6 +877,10 @@ function hasCallerIdentity(caller: Caller): boolean {
 
 function validLocalOwner(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+}
+
+function validLocalProjectId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 }
 
 function ownsPrime(caller: Caller, owner: FamilyOwner): boolean {
@@ -1123,6 +1134,7 @@ function reactivateDormantRun(dormant: DormantRun, recoverLeasedRevival = false)
     primeConversationId: dormant.primeConversationId,
     primeRequestId: dormant.primeRequestId,
     localOwnerId: dormant.localOwnerId,
+    ...(dormant.localProjectId ? { localProjectId: dormant.localProjectId } : {}),
     // The browser-command fence gets a new incarnation id, but this is still the same prime's
     // worker history. Keep the original history start instead of pretending the workers were
     // created again when one of them wakes.
@@ -1521,11 +1533,12 @@ function makeWorker(id: string, label: string, task: string, model: string | nul
   };
 }
 
-function makePrime(conversationId: string | null): Agent {
+function makePrime(conversationId: string | null, provider: ChatProvider = 'chatgpt'): Agent {
   return {
     info: {
       id: PRIME_ID,
       role: 'prime',
+      provider: normalizeChatProvider(provider),
       label: 'Prime',
       task: 'Coordinates the workers',
       model: null,
@@ -1736,6 +1749,7 @@ function parkRun(run: Run | null, reason: string): boolean {
     primeConversationId: current.primeConversationId,
     primeRequestId: current.primeRequestId,
     localOwnerId: current.localOwnerId,
+    ...(current.localProjectId ? { localProjectId: current.localProjectId } : {}),
     startedAt: current.startedAt,
     parkedAt: Date.now(),
     agents: current.agents,
@@ -1827,6 +1841,8 @@ export interface SpawnInput {
    * Written here, this app puts it in front of each worker's own task instead.
    */
   context?: string | null;
+  /** Spawn-validated Local Project id for trusted local control API owners (`localOwnerId`). */
+  projectId?: string | null;
   caller: Caller;
 }
 
@@ -2244,11 +2260,26 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
       const successorMap = normalizeGeminiSuccessorMap(getConfig().ui.geminiSuccessorMap);
       const enrolledTiers = process.env.COS_GEMINI_STAGING === '1'
         ? []
-        : (['pro', 'ultra'] as const).filter(tier => mainGeminiBrowserOwner.isEnrolled(Date.now(), tier));
-      const resolved = resolveGeminiModel(model, geminiCatalog, {
+        : GEMINI_ACCOUNT_TIERS.filter(tier => mainGeminiBrowserOwner.isEnrolled(Date.now(), tier));
+      const selectedSlot = mainGeminiBrowserOwner.selectedSlot();
+      const selectedTier = selectedSlot ? mainGeminiBrowserOwner.slotTier(selectedSlot) : null;
+      const educationModel = typeof model === 'string' && model.startsWith('education-');
+      const educationAlias = isGeminiModelAlias(model) && (selectedTier === 'education' ||
+        (enrolledTiers.length === 1 && enrolledTiers[0] === 'education'));
+      const educationSlot = educationModel || educationAlias ? mainGeminiBrowserOwner.selectedSlots().education : null;
+      const aggregate = resolveGeminiModel(model, geminiCatalog, {
         successorMap,
-        ...(enrolledTiers.length > 0 ? { availableTiers: enrolledTiers } : {})
+        ...(enrolledTiers.length > 0 ? { availableTiers: enrolledTiers } : {}),
+        ...(educationModel || educationAlias ? { activeTier: 'education' as const, slotId: educationSlot } : {})
       });
+      const routeTier = aggregate?.accountTier ?? (geminiWorkerModel(model, geminiCatalog) ? requiredGeminiAccount(model, geminiCatalog) : null);
+      const routeSlot = routeTier && enrolledTiers.includes(routeTier) ? mainGeminiBrowserOwner.selectedSlots()[routeTier] : null;
+      const resolved = routeSlot && routeTier ? resolveGeminiModel(model, geminiCatalog, {
+        successorMap, activeTier: routeTier, slotId: routeSlot, availableTiers: enrolledTiers
+      }) : aggregate;
+      if ((educationModel || educationAlias) && (!educationSlot || !resolved ||
+          !mainGeminiBrowserOwner.canServeModel(resolved.id, Date.now(), geminiCatalog)))
+        throw new AgentError(`Worker ${index + 1}: Select a verified Education / Student account and refresh its available Gemini models first.`);
       if (resolved) {
         model = resolved.id;
         if (!reasoningEffort || !resolved.efforts.includes(reasoningEffort))
@@ -2257,10 +2288,12 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
         if (!reasoningEffort || !['low', 'medium', 'high'].includes(reasoningEffort))
           throw new AgentError(`Worker ${index + 1}: Gemini thinking must be low, medium, or high`);
       } else if (!geminiWorkerModel(model, geminiCatalog)) {
-        throw new AgentError(`Worker ${index + 1}: Gemini needs an explicit native model id or alias (gemini-flagship, gemini-fast, neon, hydrogen, carbon, or legacy argon)`);
+        throw new AgentError(`Worker ${index + 1}: Gemini needs an observed native model id or alias (gemini-flagship, gemini-fast, neon, hydrogen, carbon, or an Education model discovered in the paired account)`);
       } else if (!reasoningEffort || !['low', 'medium', 'high'].includes(reasoningEffort)) {
         throw new AgentError(`Worker ${index + 1}: Gemini thinking must be low, medium, or high`);
       }
+      if (routeSlot && !mainGeminiBrowserOwner.canServeModel(model, Date.now(), geminiCatalog, reasoningEffort))
+        throw new AgentError(`Worker ${index + 1}: Requested Gemini model/effort is unavailable in the selected account slot. Refresh its models or explicitly select a supported choice.`);
       if (process.env.COS_GEMINI_STAGING !== '1' && getConfig().ui.geminiWorkersPaused === true)
         throw new AgentError(`Worker ${index + 1}: Gemini Web workers are currently paused in GemForge. Resume Gemini workers in Settings or the Gemini extension popup, or spawn a ChatGPT worker instead.`);
     } else validateWorkerModel(index, model, reasoningEffort, observedModels);
@@ -2300,6 +2333,10 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
   if (input.caller.runId && !run && !dormantRunForCaller(input.caller)) throw busyFor(input.caller);
   const becamePrime = run === null;
   let resumedDormant: DormantRun | null = null;
+  const requestedLocalProjectId =
+    input.caller.localOwnerId && validLocalProjectId(input.projectId)
+      ? input.projectId.toLowerCase()
+      : undefined;
   let createdFreshRun = false;
   if (!run) {
     resumedDormant = dormantRunForCaller(input.caller);
@@ -2325,8 +2362,9 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
         primeConversationId: conversationId,
         primeRequestId: conversationId ? undefined : input.caller.requestId!,
         localOwnerId: input.caller.localOwnerId,
+        ...(requestedLocalProjectId ? { localProjectId: requestedLocalProjectId } : {}),
         startedAt: Date.now(),
-        agents: new Map([[PRIME_ID, makePrime(conversationId)]]),
+        agents: new Map([[PRIME_ID, makePrime(conversationId, input.caller.provider)]]),
         transfer: pendingHandoff
           ? { from: pendingHandoff.from, at: pendingHandoff.openedAt, frozen: pendingHandoff.state === 'committing' }
           : null,
@@ -2339,6 +2377,13 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
   }
   const activeRun = run;
   if (!activeRun) throw new AgentError('The worker history could not acquire the active run slot.');
+  if (input.caller.localOwnerId && requestedLocalProjectId && createdFreshRun) {
+    activeRun.localProjectId = requestedLocalProjectId;
+  }
+  if (input.caller.provider) {
+    const prime = activeRun.agents.get(PRIME_ID);
+    if (prime) prime.info.provider = normalizeChatProvider(input.caller.provider);
+  }
 
   // Slot accounting, not membership. Sleeping workers are part of the run and are not counted:
   // a run may own far more of them than it can ever have awake at once, and that is the point.
@@ -2821,6 +2866,23 @@ function stageMessagesActive(
       }
       if (labels.has(to) && labels.get(to) !== label) throw new AgentError('Conflicting labels for the same worker.');
       labels.set(to, label);
+    }
+    const effectiveLabel = labels.get(to) ?? item.label?.trim();
+    const isReviewWake = from.info.role === 'prime' && to.info.role === 'worker' && (
+      review === true ||
+      (effectiveLabel !== undefined && /\b(?:dual[- ]brain\s+reviewer|independent\s+reviewer)\b/i.test(effectiveLabel))
+    );
+    if (isReviewWake) {
+      if (to.info.reviewer !== true && !/\breviewer\b/i.test(to.info.label)) {
+        throw new AgentError(
+          `SELF_REVIEW_FORBIDDEN: ${toId} ("${to.info.label}") is an author/implementation worker and cannot be repurposed for independent or Dual-Brain review${where}. Spawn or wake a dedicated reviewer worker.`
+        );
+      }
+      if (to.info.state === 'sleeping' && to.info.contextTokens > WORKER_AFFINITY_SOFT_CEILING_TOKENS) {
+        throw new AgentError(
+          `WORKER_CONTEXT_ABOVE_AFFINITY_CEILING: ${toId} has ${to.info.contextTokens} context tokens (soft affinity ceiling ${WORKER_AFFINITY_SOFT_CEILING_TOKENS})${where}. Spawn a fresh reviewer worker instead of waking an overloaded chat.`
+        );
+      }
     }
     if (isOver(to.info.state)) {
       throw new AgentError(
@@ -5129,7 +5191,17 @@ function stateForAgents(agents: Map<string, Agent>, running: boolean, retainedHi
   const list = [...agents.values()]
     .filter((agent) => !unpublishedAgents.has(agent) &&
       !(agent.info.state === 'failed' && agent.info.clearedFailedAt !== undefined))
-    .map((agent) => ({ ...agent.info }));
+    .map((agent) => ({
+      ...agent.info,
+      ...(agent.info.role === 'worker'
+        ? {
+          affinityReusable:
+            agent.info.state === 'sleeping' &&
+            agent.info.revivable &&
+            agent.info.contextTokens <= WORKER_AFFINITY_SOFT_CEILING_TOKENS
+        }
+        : {})
+    }));
   list.sort((a, b) => (a.role === b.role ? a.id.localeCompare(b.id) : a.role === 'prime' ? -1 : 1));
   return {
     enabled: getConfig().multiAgent.enabled,
@@ -5189,8 +5261,14 @@ export interface WorkerPrimeOwner {
   owned: boolean;
   /** Null for ambiguous/provisional ownership: strict authorization must fail closed. */
   primeConversationId: string | null;
-  /** Current family incarnation, useful for diagnostics only; never an authorization token. */
+  /** Trusted local control API owner principal when this run has no browser prime chat. */
+  localOwnerId?: string | null;
+  /** Spawn-validated Local Project id for a `localOwnerId` worker family. */
+  localProjectId?: string | null;
+  /** Current family incarnation. The run ID alone grants no authority. */
   runId: string | null;
+  /** Exact published slot within that family, absent when the binding is ambiguous. */
+  agentId?: string;
   /** Connection provenance when this family was created; absent/null for legacy histories. */
   setupProfileId?: string | null;
 }
@@ -5202,21 +5280,39 @@ export interface WorkerPrimeOwner {
  * finished, slept or parked. Inspect the published families directly, exclude unpublished staged
  * runs, and refuse to guess if corrupted/restored state names the same worker chat twice.
  */
+/** Returns the immutable Local Project id bound to an existing `localOwnerId` family (active or dormant). */
+export function localOwnerRunProject(caller: Caller): { exists: boolean; projectId: string | null } {
+  try {
+    const normalized = exactCaller(caller);
+    if (!normalized.localOwnerId) return { exists: false, projectId: null };
+    const existing = runForCaller(normalized, true) ?? dormantRunForCaller(normalized);
+    if (!existing) return { exists: false, projectId: null };
+    return { exists: true, projectId: existing.localProjectId ?? null };
+  } catch {
+    return { exists: false, projectId: null };
+  }
+}
+
 export function workerPrimeOwner(conversationId: string): WorkerPrimeOwner {
   if (!conversationId) return { owned: false, primeConversationId: null, runId: null };
-  const owners = allFamilies().filter((owner) => {
-    if ('runId' in owner && unpublishedRuns.has(owner)) return false;
-    return [...owner.agents.values()].some(
-      (agent) => agent.info.role === 'worker' && agent.info.conversationId === conversationId
-    );
-  });
-  if (owners.length === 0) return { owned: false, primeConversationId: null, runId: null };
-  if (owners.length !== 1) return { owned: true, primeConversationId: null, runId: null };
-  const owner = owners[0]!;
+  const families = allFamilies().filter(owner => !unpublishedRuns.has(owner as Run));
+  const matches = families.flatMap(owner => [...owner.agents.values()]
+    .filter(agent => agent.info.role === 'worker' && agent.info.conversationId === conversationId)
+    .map(agent => ({ owner, agent })));
+  const match = matches[0];
+  if (!match) return { owned: false, primeConversationId: null, runId: null };
+  if (matches.length !== 1 || unpublishedAgents.has(match.agent) ||
+      families.some(owner => owner.primeConversationId === conversationId)) {
+    return { owned: true, primeConversationId: null, runId: null };
+  }
+  const { owner, agent } = match;
   return {
     owned: true,
     primeConversationId: owner.primeConversationId ?? null,
+    localOwnerId: owner.localOwnerId ?? null,
+    localProjectId: owner.localOwnerId ? (owner.localProjectId ?? null) : null,
     runId: familyKey(owner),
+    agentId: agent.info.id,
     setupProfileId: owner.setupProfileId ?? null
   };
 }
@@ -5604,6 +5700,7 @@ interface DormantRunSnapshot {
   primeConversationId: string | null;
   primeRequestId?: string;
   localOwnerId?: string;
+  localProjectId?: string;
   startedAt: number;
   parkedAt: number;
   agents: SerializedAgent[];
@@ -5619,7 +5716,7 @@ export interface SwarmSnapshot {
    * cannot honour.
    */
   version: 4 | 5 | 6 | 7;
-  activeRuns?: Array<{ runId: string; formerRunIds?: string[]; setupProfileId?: string; primeConversationId: string | null; primeRequestId?: string; localOwnerId?: string; startedAt: number; agents: SerializedAgent[] }>;
+  activeRuns?: Array<{ runId: string; formerRunIds?: string[]; setupProfileId?: string; primeConversationId: string | null; primeRequestId?: string; localOwnerId?: string; localProjectId?: string; startedAt: number; agents: SerializedAgent[] }>;
   savedAt: number;
   /** Top-level fields are the active incarnation; all are null/empty while only history remains. */
   runId: string | null;
@@ -5786,12 +5883,14 @@ function buildSwarmSnapshot(includeUnpublished: boolean): SwarmSnapshot | null {
       ...(r.setupProfileId ? { setupProfileId: r.setupProfileId } : {}), primeConversationId: r.primeConversationId,
       primeRequestId: r.primeRequestId,
       localOwnerId: r.localOwnerId,
+      ...(r.localProjectId ? { localProjectId: r.localProjectId } : {}),
       startedAt: r.startedAt, agents: serializeAgents(r.agents, includeUnpublished) })),
     ...(retiredManagedWorkerConversations.size ? { managedRetiredConversations: [...retiredManagedWorkerConversations] } : {}),
     dormantRuns: dormant.map(h => ({ ...(h.formerRunIds?.length ? { formerRunIds: h.formerRunIds } : {}),
       ...(h.setupProfileId ? { setupProfileId: h.setupProfileId } : {}), primeConversationId: h.primeConversationId, startedAt: h.startedAt,
       primeRequestId: h.primeRequestId,
       localOwnerId: h.localOwnerId,
+      ...(h.localProjectId ? { localProjectId: h.localProjectId } : {}),
       parkedAt: h.parkedAt, agents: serializeAgents(h.agents, includeUnpublished) })) };
   const offers = collectManagedWorktreeCleanupOffers([
     ...(snapshot.activeRuns ?? []).map(run => run.agents),
@@ -5993,6 +6092,9 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
         primeConversationId: saved.primeConversationId,
         primeRequestId: snapshot.version === 7 ? saved.primeRequestId : undefined,
         localOwnerId: saved.localOwnerId,
+        ...(validLocalOwner(saved.localOwnerId) && validLocalProjectId(saved.localProjectId)
+          ? { localProjectId: saved.localProjectId.toLowerCase() }
+          : {}),
         startedAt: Number.isFinite(saved.startedAt) ? saved.startedAt : snapshot.savedAt || Date.now(),
         parkedAt: Number.isFinite(saved.parkedAt) ? saved.parkedAt : snapshot.savedAt || Date.now(),
         agents: restored.agents,
@@ -6045,6 +6147,9 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
           primeConversationId,
           primeRequestId,
           localOwnerId: saved.localOwnerId,
+          ...(validLocalOwner(saved.localOwnerId) && validLocalProjectId((saved as { localProjectId?: unknown }).localProjectId)
+            ? { localProjectId: (saved as { localProjectId: string }).localProjectId.toLowerCase() }
+            : {}),
           startedAt: Number.isFinite(saved.startedAt) ? (saved.startedAt as number) : snapshot.savedAt || Date.now(),
           agents: restored.agents,
           transfer: null,
@@ -6086,6 +6191,36 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
   logInfo(
     `multi-agent: restored ${restoredActiveIds.length ? `active runs ${restoredActiveIds.join(', ')}` : 'no active run'} with ${dormantRuns.size} dormant owner histor${dormantRuns.size === 1 ? 'y' : 'ies'} and ${pending} active undelivered message(s)`
   );
+}
+
+/**
+ * Reconcile `prime.info.provider` for all restored active and dormant runs against the
+ * durable session store (repairs legacy snapshots where `makePrime` omitted `provider` and
+ * `deserializeAgents` defaulted it to `'chatgpt'`).
+ */
+export async function reconcileSwarmPrimeProviders(): Promise<number> {
+  const owners: Array<{ primeConversationId: string | null; agents: Map<string, Agent> }> = [
+    ...runs.values(),
+    ...dormantRuns.values()
+  ];
+  let updated = 0;
+  for (const owner of owners) {
+    if (!owner.primeConversationId) continue;
+    const prime = owner.agents.get(PRIME_ID);
+    if (!prime) continue;
+    const summary = await findSessionByConversation(owner.primeConversationId, { requireUnique: true }).catch(() => null);
+    if (!summary) continue;
+    const durableProvider = normalizeChatProvider(summary.provider);
+    if (prime.info.provider !== durableProvider) {
+      prime.info.provider = durableProvider;
+      updated++;
+    }
+  }
+  if (updated > 0) {
+    changed();
+    logInfo(`multi-agent: reconciled prime provider on ${updated} swarm run(s) from durable session store`);
+  }
+  return updated;
 }
 
 function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number): { agents: Map<string, Agent>; repaired: boolean } {

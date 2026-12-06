@@ -12,9 +12,10 @@ if (!process.versions.electron) {
   process.stdout.write(result.stdout || ''); process.stderr.write(result.stderr || ''); process.exit(result.status ?? 1);
 }
 const { app, BrowserWindow } = require('electron');
+const root = path.join(__dirname, '..'), output = path.join(root, 'outputs/settings-backup');
+fs.mkdirSync(output, { recursive: true });
+app.setPath('userData', fs.mkdtempSync(path.join(output, 'runtime-')));
 app.whenReady().then(async () => {
-  const root = path.join(__dirname, '..'), output = path.join(root, 'outputs/settings-backup');
-  fs.mkdirSync(output, { recursive: true });
   const code = (await require('esbuild').build({ stdin: { contents: `
       export { initSettingsBackup } from './src/renderer/settings-backup-dialog.ts';
       export { setLanguage, initLanguage } from './src/renderer/i18n.ts';`, resolveDir: root, loader: 'ts' },

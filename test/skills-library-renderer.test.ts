@@ -2,6 +2,21 @@ import { JSDOM } from 'jsdom';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { ManagedSkill } from '../src/shared/skills.js';
 
+it('renders the reviewed GitHub approval steps in Vietnamese', async () => {
+  dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'https://skills.test/' });
+  vi.stubGlobal('window', dom.window);
+  vi.stubGlobal('document', dom.window.document);
+  const { setLanguage, t } = await import('../src/renderer/i18n.js');
+  setLanguage('vi');
+  try {
+    expect(t('Review source')).toBe('Xem nguồn');
+    expect(t('Approve and import')).toBe('Duyệt và nhập');
+    expect(t('Approve and link')).toBe('Duyệt và liên kết');
+    expect(t('Review update')).toBe('Xem trước bản cập nhật');
+    expect(t('Approve and update')).toBe('Duyệt và cập nhật');
+  } finally { setLanguage('en'); }
+});
+
 let dom: JSDOM | null = null;
 afterEach(() => { dom?.window.close(); dom = null; vi.unstubAllGlobals(); vi.resetModules(); });
 
@@ -27,6 +42,10 @@ it('shows the managed library, imports both source shapes, filters and removes o
     return { ok: true as const, data: skills };
   });
   const githubOrigin = { kind: 'github' as const, url: 'https://github.com/acme/skills/tree/main/review', ref: 'main', directory: 'review', commit: 'a'.repeat(40), revision: 'b'.repeat(64), skillSha256: 'c'.repeat(64) };
+  const approval = { url: githubOrigin.url, commit: githubOrigin.commit, revision: githubOrigin.revision,
+    skillSha256: githubOrigin.skillSha256, license: 'MIT', licenseBlobSha: 'd'.repeat(40) };
+  const skillsPreviewGithub = vi.fn(async (_url: string) => ({ ok: true as const,
+    data: { ...approval, markdown: '# Review\nCheck the source.', files: ['SKILL.md'], bytes: 26 } }));
   const skillsImportGithub = vi.fn(async (_url: string) => {
     skills = [...skills, { id: 'review', name: 'Code Review', description: 'From GitHub.', path: '/skills/review/SKILL.md', origin: githubOrigin }];
     return { ok: true as const, data: skills };
@@ -39,7 +58,7 @@ it('shows the managed library, imports both source shapes, filters and removes o
     { id: 'review', originRevision: githubOrigin.revision, state: 'available' as const, checkedAt: Date.now() }
   ] }));
   const { initSkillsLibrary } = await import('../src/renderer/skills-library.js');
-  const open = initSkillsLibrary({ listManagedSkills, skillsImport, skillsRemove, skillsImportGithub, skillsCheckGithub, skillsUpdateGithub } as any);
+  const open = initSkillsLibrary({ listManagedSkills, skillsImport, skillsRemove, skillsPreviewGithub, skillsImportGithub, skillsCheckGithub, skillsUpdateGithub } as any);
   await vi.waitFor(() => expect(w.document.getElementById('skillsInstalled')!.textContent).toContain('No skills installed'));
   (w.document.getElementById('skillsImportFolder') as HTMLButtonElement).click();
   await vi.waitFor(() => expect(w.document.querySelectorAll('.skill-library-card')).toHaveLength(1));
@@ -69,7 +88,11 @@ it('shows the managed library, imports both source shapes, filters and removes o
   expect((w.document.getElementById('skillGithubDialog') as HTMLDialogElement).open).toBe(true);
   (w.document.getElementById('skillGithubUrl') as HTMLInputElement).value = githubOrigin.url;
   w.document.getElementById('skillGithubForm')!.dispatchEvent(new w.Event('submit', { cancelable: true, bubbles: true }));
-  await vi.waitFor(() => expect(skillsImportGithub).toHaveBeenCalledWith(githubOrigin.url));
+  await vi.waitFor(() => expect(w.document.querySelector('#skillGithubDialog pre')?.textContent).toContain('Detected repository license: MIT'));
+  expect(skillsImportGithub).not.toHaveBeenCalled();
+  expect(w.document.getElementById('skillGithubSubmit')?.textContent).toBe('Approve and import');
+  w.document.getElementById('skillGithubForm')!.dispatchEvent(new w.Event('submit', { cancelable: true, bubbles: true }));
+  await vi.waitFor(() => expect(skillsImportGithub).toHaveBeenCalledWith(githubOrigin.url, approval));
   await vi.waitFor(() => expect(w.document.querySelector('[data-skill-id="review"] .skill-library-source')).not.toBeNull());
   expect((w.document.getElementById('skillGithubDialog') as HTMLDialogElement).open).toBe(false);
   expect(w.document.querySelector('[data-skill-id="review"] .skill-library-source')!.textContent).toContain('Up to date');
@@ -92,7 +115,10 @@ it('shows the managed library, imports both source shapes, filters and removes o
   expect(skillsUpdateGithub).not.toHaveBeenCalled();
   (w.document.querySelector('[data-skill-id="review"] .plugin-menu-actions .btn') as HTMLButtonElement).click();
   (w.document.querySelector('#skillUpdateDialog .pet-delete-actions .btn-solid') as HTMLButtonElement).click();
-  await vi.waitFor(() => expect(skillsUpdateGithub).toHaveBeenCalledWith('review'));
+  await vi.waitFor(() => expect(w.document.querySelector('#skillUpdateDialog pre')?.textContent).toContain('Detected repository license: MIT'));
+  expect(skillsUpdateGithub).not.toHaveBeenCalled();
+  (w.document.querySelector('#skillUpdateDialog .pet-delete-actions .btn-solid') as HTMLButtonElement).click();
+  await vi.waitFor(() => expect(skillsUpdateGithub).toHaveBeenCalledWith('review', approval));
   await vi.waitFor(() => expect(w.document.querySelector('[data-skill-id="review"]')!.textContent).toContain('Updated from GitHub.'));
   expect(w.document.querySelector('[data-skill-id="review"] .skill-library-source')!.textContent).toContain('Up to date');
   skillsCheckGithub.mockResolvedValueOnce({ ok: false as const, error: 'GitHub API rate limit reached' } as any);
@@ -118,6 +144,9 @@ it('links a matching local skill from its card without replacing it or hiding Gi
   w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
   const local: ManagedSkill = { id: 'review', name: 'Review', description: 'Local instructions.', path: '/skills/review/SKILL.md', origin: null };
   const origin = { kind: 'github' as const, url: 'https://github.com/acme/skills/tree/main/review', ref: 'main', directory: 'review', commit: 'a'.repeat(40), revision: 'b'.repeat(64), skillSha256: 'c'.repeat(64) };
+  const skillsPreviewGithub = vi.fn(async (_url: string) => ({ ok: true as const,
+    data: { url: origin.url, commit: origin.commit, revision: origin.revision, skillSha256: origin.skillSha256,
+      license: 'MIT', licenseBlobSha: 'd'.repeat(40), markdown: '# Review', files: ['SKILL.md'], bytes: 8 } }));
   const listManagedSkills = vi.fn(async () => ({ ok: true as const, data: [local] }));
   const skillsLinkGithub = vi.fn().mockResolvedValueOnce({ ok: false, error: 'The local SKILL.md does not match this GitHub source' })
     .mockResolvedValueOnce({ ok: true, data: [{ ...local, origin }] });
@@ -125,17 +154,26 @@ it('links a matching local skill from its card without replacing it or hiding Gi
     { id: 'review', originRevision: origin.revision, state: 'available' as const, checkedAt: Date.now() }
   ] }));
   const { initSkillsLibrary } = await import('../src/renderer/skills-library.js');
-  initSkillsLibrary({ listManagedSkills, skillsLinkGithub, skillsCheckGithub } as any);
+  initSkillsLibrary({ listManagedSkills, skillsPreviewGithub, skillsLinkGithub, skillsCheckGithub } as any);
   await vi.waitFor(() => expect(w.document.querySelector('.skill-library-card')).not.toBeNull());
   (w.document.querySelector('[data-skill-id="review"] .plugin-menu-actions .btn') as HTMLButtonElement).click();
   expect(w.document.getElementById('skillGithubTitle')!.textContent).toContain('Link Review');
   expect(w.document.getElementById('skillGithubDescription')!.textContent).toContain('Your files stay in place');
   (w.document.getElementById('skillGithubUrl') as HTMLInputElement).value = origin.url;
   w.document.getElementById('skillGithubForm')!.dispatchEvent(new w.Event('submit', { cancelable: true, bubbles: true }));
+  await vi.waitFor(() => expect(w.document.getElementById('skillGithubSubmit')?.textContent).toBe('Approve and link'));
+  expect(skillsLinkGithub).not.toHaveBeenCalled();
+  w.document.getElementById('skillGithubForm')!.dispatchEvent(new w.Event('submit', { cancelable: true, bubbles: true }));
   await vi.waitFor(() => expect(w.document.getElementById('skillGithubError')!.textContent).toContain('does not match'));
   expect(w.document.querySelector('[data-skill-id="review"] .skill-library-source')!.textContent).toContain('Local');
+  await vi.waitFor(() => expect((w.document.getElementById('skillGithubSubmit') as HTMLButtonElement).disabled).toBe(false));
+  w.document.getElementById('skillGithubForm')!.dispatchEvent(new w.Event('submit', { cancelable: true, bubbles: true }));
+  await vi.waitFor(() => expect(w.document.getElementById('skillGithubSubmit')?.textContent).toBe('Approve and link'));
   w.document.getElementById('skillGithubForm')!.dispatchEvent(new w.Event('submit', { cancelable: true, bubbles: true }));
   await vi.waitFor(() => expect(skillsLinkGithub).toHaveBeenCalledTimes(2));
+  expect(skillsLinkGithub).toHaveBeenLastCalledWith('review', origin.url, { url: origin.url,
+    commit: origin.commit, revision: origin.revision, skillSha256: origin.skillSha256,
+    license: 'MIT', licenseBlobSha: 'd'.repeat(40) });
   await vi.waitFor(() => expect(w.document.querySelector('[data-skill-id="review"] .skill-library-source')!.textContent).toContain('Update available'));
   expect(skillsCheckGithub).toHaveBeenCalledWith('review');
 });
@@ -169,6 +207,51 @@ it('automatically checks an installed GitHub skill on page open without installi
   (w.document.querySelector('.skill-library-update') as HTMLButtonElement).click();
   expect(w.document.getElementById('skillUpdateDialog')).not.toBeNull();
   expect(skillsUpdateGithub).not.toHaveBeenCalled();
+});
+
+it('invalidates a reviewed update after backend mismatch and requires a fresh review before retry', async () => {
+  dom = new JSDOM(`<!doctype html><body>
+    <input id="skillsSearch"><button id="skillsRefresh"></button>
+    <button id="skillsImportFolder"></button><button id="skillsImportFile"></button><button id="skillsImportGithub"></button>
+    <dialog id="skillGithubDialog"><h2 id="skillGithubTitle"></h2><p id="skillGithubDescription"></p><button id="skillGithubClose"></button><form id="skillGithubForm"><input id="skillGithubUrl"><p id="skillGithubError" hidden></p><button id="skillGithubCancel"></button><button id="skillGithubSubmit"></button></form></dialog>
+    <span id="skillsCount"></span><div id="skillsInstalled"></div>
+  </body>`, { url: 'https://skills.test/' });
+  const w = dom.window;
+  for (const [key, value] of Object.entries({ window: w, document: w.document, HTMLElement: w.HTMLElement, HTMLButtonElement: w.HTMLButtonElement, HTMLDialogElement: w.HTMLDialogElement })) vi.stubGlobal(key, value);
+  w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
+  const origin = { kind: 'github' as const, url: 'https://github.com/acme/skills/tree/main/review',
+    ref: 'main', directory: 'review', commit: 'a'.repeat(40), revision: 'b'.repeat(64), skillSha256: 'c'.repeat(64) };
+  const installed: ManagedSkill[] = [{ id: 'review', name: 'Review', description: 'From GitHub.', path: '/skills/review/SKILL.md', origin }];
+  const approved = { url: origin.url, commit: 'd'.repeat(40), revision: 'e'.repeat(64),
+    skillSha256: 'f'.repeat(64), license: 'MIT', licenseBlobSha: '1'.repeat(40), markdown: '# reviewed', files: ['SKILL.md'], bytes: 10 };
+  const changed = { ...approved, commit: '2'.repeat(40), revision: '3'.repeat(64) };
+  const skillsPreviewGithub = vi.fn().mockResolvedValueOnce({ ok: true, data: approved })
+    .mockResolvedValueOnce({ ok: true, data: changed });
+  const skillsUpdateGithub = vi.fn().mockResolvedValueOnce({ ok: false, error: 'GitHub package changed after review' })
+    .mockResolvedValueOnce({ ok: true, data: { status: 'updated', skills: installed } });
+  const { initSkillsLibrary } = await import('../src/renderer/skills-library.js');
+  initSkillsLibrary({ listManagedSkills: async () => ({ ok: true, data: installed }),
+    skillsCheckGithub: async () => ({ ok: true, data: [] }), skillsPreviewGithub, skillsUpdateGithub } as any);
+  await vi.waitFor(() => expect(w.document.querySelector('[data-skill-id="review"]')).not.toBeNull());
+  (w.document.querySelector('[data-skill-id="review"] .plugin-menu-actions .btn') as HTMLButtonElement).click();
+  const submit = w.document.querySelector<HTMLButtonElement>('#skillUpdateDialog .btn-solid')!;
+  submit.click();
+  await vi.waitFor(() => expect(submit.textContent).toBe('Approve and update'));
+  expect(skillsUpdateGithub).not.toHaveBeenCalled();
+  submit.click();
+  await vi.waitFor(() => expect(skillsUpdateGithub).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(submit.textContent).toBe('Review update'));
+  expect(w.document.querySelector<HTMLElement>('#skillUpdateDialog pre')!.hidden).toBe(true);
+  submit.click();
+  await vi.waitFor(() => expect(skillsPreviewGithub).toHaveBeenCalledTimes(2));
+  expect(skillsUpdateGithub).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => expect(submit.textContent).toBe('Approve and update'));
+  submit.click();
+  await vi.waitFor(() => expect(skillsUpdateGithub).toHaveBeenLastCalledWith('review', {
+    url: changed.url, commit: changed.commit, revision: changed.revision, skillSha256: changed.skillSha256,
+    license: changed.license, licenseBlobSha: changed.licenseBlobSha
+  }));
 });
 
 it('offers recommended skills that are not installed yet and installs one on request', async () => {

@@ -738,9 +738,9 @@ code {
 .whats-new-hero { position: relative; margin-bottom: 22px; }
 .whats-new-tile { display: grid; place-items: center; width: 56px; height: 56px; border-radius: 16px; background: var(--ink); color: var(--page);
   box-shadow: 0 0 0 1px var(--line), 0 6px 16px -8px #000a; animation: whats-new-pop .5s cubic-bezier(.34, 1.4, .64, 1) .16s both; }
+/* GemForge's dual-polarity mark is rotationally symmetric around (12,12).
+   Do not carry over the old folder/speech-mark optical translation. */
 .whats-new-tile .ico { --ico: 30px; stroke-width: 1.6; }
-/* The mark's drawing carries its ink a pixel left of its box (the folder tab) and half a pixel low (the speech tail); centred in the tile. */
-.whats-new-tile .ico { translate: 1px -0.5px; }
 .whats-new-seal { position: absolute; right: -7px; bottom: -7px; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%;
   background: var(--accent); color: var(--whats-new-surface); box-shadow: 0 0 0 3px var(--whats-new-surface);
   animation: whats-new-pop .45s cubic-bezier(.34, 1.4, .64, 1) .42s both; }
@@ -2648,7 +2648,9 @@ input[readonly] {
    wrapping after width changes. Measuring scrollHeight while hidden yields zero. */
 .composer textarea { grid-column: 1 / -1; grid-row: 1; width: 100%; field-sizing: content; min-height: 24px; max-height: 220px; resize: none; border: 0; outline: 0; background: transparent; color: var(--ink); font: inherit; font-size: calc(15px * var(--text-scale, 1)); line-height: 1.6; padding: 0 2px 14px; }
 .composer-toolbar { display: contents; }
-.composer-primary-controls { grid-column: 1; grid-row: 2; display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
+/* Keep overflow visible so #attachmentMenu (+) and #composerSettings (Normal/Goal/Loop)
+   popovers can extend above the composer bar without being clipped. */
+.composer-primary-controls { grid-column: 1; grid-row: 2; display: flex; align-items: center; gap: 4px; min-width: 0; overflow: visible; }
 .composer-account-choice { display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: min(132px, 34%); }
 .composer-account-choice[hidden] { display: none; }
 .composer-account-choice select { max-width: 100%; min-width: 0; height: 30px; align-items: center; gap: 4px; border: 1px solid var(--edge); border-radius: 8px; padding: 0 6px; font: inherit; font-size: calc(11px * var(--text-scale, 1)); line-height: 28px; color: var(--soft); background: var(--card); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
@@ -4399,8 +4401,28 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
 .composer #createPlan[aria-pressed=true]:hover:not(:disabled) { color: var(--accent); background: color-mix(in srgb, var(--card) 66%, var(--accent)); }
 .composer .picker-chevron { width: 14px; height: 14px; flex: 0 0 14px; margin: 0; }
 .composer [open] > summary .picker-chevron { transform: rotate(270deg); }
+/* .composer itself is capped at 860px; when Gemini mode, toggles, account selector and
+   dictation all sit in column 1, collapse Dual-Brain/Project Lock text labels to icon pills
+   so the account dropdown never crushes onto the microphone button even in wide windows.
+   Wrapped in :where() so narrower @container chat-session breakpoints keep override priority. */
+.composer:where(:has(#geminiChatModeSwitch:not([hidden])):has(#geminiComposerAccountWrap:not([hidden]))) button:is(#dualBrainToggle, #projectLockToggle) { width: 32px; padding: 0; }
+:where(.composer:has(#geminiChatModeSwitch:not([hidden])):has(#geminiComposerAccountWrap:not([hidden]))) :is(#dualBrainLabel, #projectLockLabel) { display: none; }
+:where(.composer:has(#geminiChatModeSwitch:not([hidden])):has(#geminiComposerAccountWrap:not([hidden]))) .composer-account-choice { min-width: 0; max-width: 112px; }
 /* The composer action bar never stacks. Measure the chat card rather than the app viewport: the
    right work dock can make this column narrow even in a wide window. */
+@container chat-session (max-width: 900px) {
+  .composer:has(#geminiChatModeSwitch:not([hidden])) #dualBrainToggle,
+  .composer:has(#geminiChatModeSwitch:not([hidden])) #projectLockToggle { width: 32px; padding: 0; }
+  .composer:has(#geminiChatModeSwitch:not([hidden])) #dualBrainLabel,
+  .composer:has(#geminiChatModeSwitch:not([hidden])) #projectLockLabel { display: none; }
+  .composer:has(#geminiChatModeSwitch:not([hidden])) .composer-account-choice { max-width: 88px; }
+}
+@container chat-session (max-width: 740px) {
+  .composer:has(#geminiChatModeSwitch:not([hidden])) #attachmentMenu > summary,
+  .composer:has(#geminiChatModeSwitch:not([hidden])) #composerSettings > summary,
+  .composer:has(#geminiChatModeSwitch:not([hidden])) #createPlan { width: 32px; padding: 0; }
+  .composer:has(#geminiChatModeSwitch:not([hidden])) :is(#composerModeLabel, #composerSettings > summary .picker-chevron, #createPlan > span) { display: none; }
+}
 @container chat-session (max-width: 650px) {
   .composer { gap: 4px; }
   .composer-primary-controls { gap: 2px; }

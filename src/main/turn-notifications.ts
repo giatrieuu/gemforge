@@ -2,6 +2,7 @@ import type { SessionSummary } from '../shared/session.js';
 import { providerEntitiesAsMarkdown } from '../shared/content-reference.js';
 import { markdownVisibleText } from '../shared/markdown-text.js';
 import { mainText } from './main-texts.js';
+import { isGeminiToolRequest } from '../shared/user-prompt.js';
 
 /**
  * A notification when a chat finishes a turn while the window is in the background, like Codex's
@@ -63,7 +64,12 @@ export function createTurnNotifier(deps: TurnNotifierDeps) {
         if (session.conversationId && deps.automated(session.conversationId)) continue;
         const desktop = deps.enabled() && !deps.focused() && !deps.recentlyNotified(id);
         if (!desktop && !deps.phone) continue;
-        const body = noticeText(await deps.lastAnswer(id).catch(() => null));
+        const answer = await deps.lastAnswer(id).catch(() => null);
+        // A native message containing a tool request is an intermediate turn,
+        // not the Prime's completed answer. Do not emit a sound, phone or OS
+        // completion notice while the actual tool/result chain is outstanding.
+        if (session.provider === 'gemini' && answer !== null && isGeminiToolRequest(answer)) continue;
+        const body = noticeText(answer);
         if (deps.phone) {
           const started = await deps.turnStartedAt?.(id).catch(() => null) ?? null;
           deps.phone({ sessionId: id, chatTitle: session.title || 'GemForge', conversationId: session.conversationId ?? null,

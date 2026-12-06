@@ -42,6 +42,101 @@ it('asks for an extension reload only when the extension is older than this app'
   expect(action.hidden).toBe(true);
 });
 
+/** G2 Settings run through the real renderer event/save/apply boundary, not a copy of its helpers. */
+describe('G2 experimental Settings switches', () => {
+  const ids = ['dualBrainVerify', 'geminiWorkerFirst', 'geminiContextMode', 'geminiCodeMode'] as const;
+  const switchTo = (mounted: Awaited<ReturnType<typeof mountChat>>, id: typeof ids[number], checked: boolean) => {
+    const control = mounted.window.document.getElementById(id) as HTMLInputElement;
+    control.checked = checked;
+    control.dispatchEvent(new mounted.window.Event('change', { bubbles: true }));
+    return control;
+  };
+
+  it('saves each G2 switch ON then OFF and retains the other choices in the real settings snapshot', async () => {
+    const mounted = await mountChat();
+    for (const id of ids) {
+      const checkbox = mounted.window.document.getElementById(id) as HTMLInputElement;
+      expect(checkbox.type).toBe('checkbox');
+      expect(checkbox.checked).toBe(false);
+    }
+    for (const id of ids) {
+      switchTo(mounted, id, true);
+      await waitFor(() => expect(mounted.calls.at(-1)?.ui[id]).toBe(true));
+      await waitFor(() => expect(mounted.state.config.ui[id]).toBe(true));
+    }
+    expect(ids.map(id => mounted.state.config.ui[id])).toEqual([true, true, true, true]);
+    for (const id of ids) {
+      switchTo(mounted, id, false);
+      await waitFor(() => expect(mounted.calls.at(-1)?.ui[id]).toBe(false));
+      await waitFor(() => expect(mounted.state.config.ui[id]).toBe(false));
+    }
+    expect(ids.map(id => mounted.state.config.ui[id])).toEqual([false, false, false, false]);
+  });
+
+  it('rolls back refused G2 writes and never resends an unapproved ON state with an unrelated setting', async () => {
+    const attempts: any[] = [];
+    let refuse = true;
+    let mounted!: Awaited<ReturnType<typeof mountChat>>;
+    mounted = await mountChat({}, [], {
+      saveSettings: async (patch: any) => {
+        attempts.push(structuredClone(patch));
+        if (refuse) return { ok: false as const, error: 'G2 write rejected' };
+        mounted.state.config = { ...mounted.state.config, ...structuredClone(patch) };
+        return { ok: true as const, data: mounted.state };
+      }
+    });
+    for (const id of ids) {
+      const control = switchTo(mounted, id, true);
+      await waitFor(() => expect(attempts.at(-1)?.ui[id]).toBe(true));
+      await waitFor(() => expect(control.checked).toBe(false));
+      expect(mounted.state.config.ui[id]).not.toBe(true);
+    }
+    refuse = false;
+    const unrelated = mounted.window.document.getElementById('announceTurns') as HTMLInputElement;
+    unrelated.checked = true;
+    unrelated.dispatchEvent(new mounted.window.Event('change', { bubbles: true }));
+    await waitFor(() => expect(attempts.at(-1)?.ui.announceTurns).toBe(true));
+    const final = attempts.at(-1)!.ui;
+    expect(ids.map(id => final[id])).toEqual([false, false, false, false]);
+  });
+
+  it('retains pending G2 edits through stale status pushes, then follows a later authoritative change', async () => {
+    const pending: Array<(reply: any) => void> = [];
+    const saved: any[] = [];
+    const mounted = await mountChat({}, [], {
+      saveSettings: (patch: any) => {
+        saved.push(structuredClone(patch));
+        return new Promise(resolve => pending.push(resolve));
+      }
+    });
+    const worker = switchTo(mounted, 'geminiWorkerFirst', true);
+    await waitFor(() => expect(saved.length).toBe(1));
+    const context = switchTo(mounted, 'geminiContextMode', true);
+    const stale = structuredClone(mounted.state);
+    stale.config.ui.geminiWorkerFirst = false;
+    stale.config.ui.geminiContextMode = false;
+    mounted.push(stale);
+    expect(worker.checked).toBe(true);
+    expect(context.checked).toBe(true);
+    const first = saved[0]!;
+    pending.shift()!({ ok: true, data: { ...stale, config: { ...stale.config, ui: { ...stale.config.ui, ...first.ui } } } });
+    await waitFor(() => expect(saved.length).toBe(2));
+    expect(saved[1]!.ui).toMatchObject({ geminiWorkerFirst: true, geminiContextMode: true });
+    pending.shift()!({ ok: true, data: { ...stale, config: { ...stale.config, ui: { ...stale.config.ui, ...saved[1]!.ui } } } });
+    // Allow the saved reply to retire the final queued request before simulating
+    // an independent newer state. The controls already read true before it lands.
+    await settle();
+    await settle();
+    await waitFor(() => expect(worker.checked && context.checked).toBe(true));
+    const elsewhere = structuredClone(stale);
+    elsewhere.config.ui.geminiWorkerFirst = false;
+    elsewhere.config.ui.geminiContextMode = false;
+    mounted.push(elsewhere);
+    expect(worker.checked).toBe(false);
+    expect(context.checked).toBe(false);
+  });
+});
+
 // 2.1.39 release round: the VM's Firefox still ran the 2.1.38 add-on, and the notice told the person
 // to reload the extension from the app's folder. Firefox runs the signed add-on and updates it itself.
 it('tells a Firefox user how Firefox updates its add-on instead of pointing at the app folder', async () => {

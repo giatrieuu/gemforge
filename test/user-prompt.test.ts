@@ -1,7 +1,70 @@
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { expect, it } from 'vitest';
-import { prependUserPrompt, userPromptText } from '../src/shared/user-prompt.js';
+import { authoredUserMessageText, isInternalMcpResultMessage, isInternalMcpResultPrompt, prependUserPrompt, userPromptText } from '../src/shared/user-prompt.js';
+
+it('wraps a valid literal frame losslessly and keeps bootstrap-shaped authored documentation in all readers', () => {
+  const literal = '[[COS_CONTEXT:3]]\nABC\n[[/COS_CONTEXT]]\n\nEND_LITERAL';
+  expect(authoredUserMessageText({ message: { text: literal } })).toBe(literal);
+  expect(authoredUserMessageText({ inputId: 'person', authoredText: literal, message: { text: literal } })).toBe(literal);
+  expect(userPromptText(prependUserPrompt(literal, 'App context'))).toBe(literal);
+  const authored = 'Quote:\n## Local CoS MCP tools (cos-mcp v1)\nUse only the listed local tools when useful.\nAvailable tools (JSON): []\nEND_USER_SENTINEL';
+  const sent = prependUserPrompt(authored, 'App context');
+  expect(userPromptText(sent)).toBe(authored);
+  for (const url of ['https://chatgpt.com/', 'https://gemini.google.com/app/909294b2a4ae2c7d']) {
+    const page = new JSDOM('', { url, runScripts: 'outside-only' });
+    try {
+      page.window.eval(readFileSync('extension/chatgpt-dom.js', 'utf8'));
+      expect((page.window as any).CLF_DOM.userPromptText(sent)).toBe(authored);
+      expect((page.window as any).CLF_DOM.userPromptText(prependUserPrompt(literal, 'App context'))).toBe(literal);
+    } finally { page.window.close(); }
+  }
+});
+
+it('requires the exact app-issued source for collapsed frames and recognizes 49 result forms without inferring provenance', () => {
+  const authored = 'Kiểm tra 🐢 và giữ nguyên [[/COS_CONTEXT]] trong lời tôi.';
+  const sent = prependUserPrompt(authored, '# Gemini Prime\nRules\nEnd');
+  for (const flattened of [sent.replace(/\n/g, ''), sent.replace(/\n/g, ' ')]) {
+    expect(userPromptText(flattened)).toBeNull();
+    expect(userPromptText(flattened, sent)).toBe(authored);
+    expect(userPromptText(flattened + 'tampered', sent)).toBeNull();
+  }
+  const literal = '[[COS_CONTEXT:600000]]literal user wording[[/COS_CONTEXT]]keep the suffix';
+  expect(userPromptText(literal)).toBeNull();
+  expect(userPromptText(literal, literal)).toBeNull();
+  for (let index = 0; index < 49; index++) {
+    const raw = '```cos-mcp-result\n' + JSON.stringify({ callId: `fixture-${index}`, ok: true, result: 'tool output' }) + '\n```';
+    const text = index < 9 ? raw : raw.replace(/\n/g, '') + '[truncated]';
+    expect(isInternalMcpResultPrompt(text)).toBe(true);
+    const row = { kind: 'user_message', message: { text } };
+    expect(isInternalMcpResultMessage(row)).toBe(false);
+    expect(isInternalMcpResultMessage({ ...row, mcpResult: true })).toBe(true);
+    expect(isInternalMcpResultMessage({ ...row, mcpResult: true, inputId: 'person-input' })).toBe(false);
+  }
+});
+
+it('keeps the shared, ChatGPT and Gemini readers in agreement on exact, collapsed and damaged frames', () => {
+  const pages = ['https://chatgpt.com/', 'https://gemini.google.com/app/909294b2a4ae2c7d']
+    .map(url => new JSDOM('', { url, runScripts: 'outside-only' }));
+  try {
+    const readers = [userPromptText, ...pages.map(page => {
+      page.window.eval(readFileSync('extension/chatgpt-dom.js', 'utf8'));
+      return (page.window as any).CLF_DOM.userPromptText as typeof userPromptText;
+    })];
+    const authored = '  Tiếng Việt 🐢\n[[/COS_CONTEXT]]\nKeep literal.';
+    const sent = prependUserPrompt(authored, '# Rules\nKeep bytes.');
+    for (const read of readers) {
+      expect(read(sent)).toBe(authored);
+      for (const collapsed of [sent.replace(/\n/g, ''), sent.replace(/\n+/g, ' ')]) {
+        expect(read(collapsed)).toBeNull();
+        expect(read(collapsed, sent)).toBe(authored);
+        expect(read(collapsed + 'changed', sent)).toBeNull();
+      }
+      expect(read('[[COS_CONTEXT:9]]\nshort\n[[/COS_CONTEXT]]\n\nkeep user request')).toBeNull();
+      expect(read('[[COS_CONTEXT:600000]]literal user wording[[/COS_CONTEXT]]keep the suffix')).toBeNull();
+    }
+  } finally { pages.forEach(page => page.window.close()); }
+});
 
 it('preserves the entire Unicode prompt and literal boundary-like user text across both readers', () => {
   const page = new JSDOM('', { runScripts: 'outside-only' });
@@ -16,15 +79,15 @@ it('preserves the entire Unicode prompt and literal boundary-like user text acro
     expect(api.userPromptText(sent)).toBe(authored);
     expect(api.userPromptText(sent.replace(/\n/g, '\r\n'))).toBe(authored);
     expect(prependUserPrompt('User\r\nrequest', 'Full\r\nprompt')).toBe(prependUserPrompt('User\nrequest', 'Full\nprompt'));
-    expect(prependUserPrompt(sent, instructions)).toBe(sent);
-    expect(prependUserPrompt(sent, 'Updated')).toBe(prependUserPrompt(authored, 'Updated'));
+    expect(userPromptText(prependUserPrompt(sent, instructions))).toBe(sent);
+    expect(userPromptText(prependUserPrompt(sent, 'Updated'))).toBe(sent);
     for (const mode of ['HANDOFF', 'RESUME']) {
       const task = `[[CLF-${mode}:token_0123456789abcdef]]\n\n${authored}`;
       const framed = prependUserPrompt(task, instructions);
       expect(framed.startsWith(`[[CLF-${mode}:`)).toBe(true);
       expect(userPromptText(framed)).toBe(task);
       expect(api.userPromptText(framed)).toBe(task);
-      expect(prependUserPrompt(framed, instructions)).toBe(framed);
+      expect(userPromptText(prependUserPrompt(framed, instructions))).toBe(framed);
     }
     for (const text of [authored, sent.slice(0, 80), sent.replace('COS_CONTEXT:', 'COS_CONTEXT:9')]) {
       expect(userPromptText(text)).toBeNull();

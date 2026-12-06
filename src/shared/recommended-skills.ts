@@ -240,6 +240,18 @@ Check against WCAG 2.2 AA and report concrete fixes.
 
 For each problem: element, impact, fix.
 `),
+  skill('web-app-development', 'Web app development',
+    'Build accessible, responsive web interfaces with clear architecture and evidence-based validation.',
+    `
+# Web app development
+
+1. Establish the intended user flow, constraints and existing stack. Reuse the approved framework and dependencies; do not introduce a new runtime without agreement.
+2. Separate server-side authority from client state. Validate external inputs, enforce authorization at the server and never embed secrets in frontend bundles.
+3. Start with semantic HTML, responsive layouts, keyboard access and readable typography. Design loading, empty, error and success states.
+4. In React or a comparable component framework, keep state local where possible, use stable keys, avoid derived-state effects, and measure before optimizing.
+5. Test the real user flow, failure paths, mobile widths and keyboard navigation. Run the existing typecheck, lint and build; report what was not verified.
+6. Do not run scripts from unfamiliar repositories or install packages without the user's authorization. Use independent review for changes with security or deployment impact.
+`),
   skill('sql-queries', 'SQL queries',
     'Write, review or optimise SQL queries correctly and safely, with parameters, clear joins and a check of the results.',
     `

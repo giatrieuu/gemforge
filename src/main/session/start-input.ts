@@ -24,7 +24,64 @@ class SetupNotReady extends Error {}
 const startupError = (error: unknown): string =>
   (error instanceof SetupNotReady ? SETUP_PREFIX : BROWSER_PREFIX) + (error as Error).message;
 
+async function readyGeminiLocalMcp(signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  let connectSettled = false;
+  await new Promise<void>((resolve, reject) => {
+    let done = false;
+    let unsubscribe = () => {};
+    const finish = (error?: unknown) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      unsubscribe();
+      signal?.removeEventListener('abort', abort);
+      if (error === undefined) resolve();
+      else reject(error);
+    };
+    const timer = setTimeout(() => {
+      finish(new Error('The connector did not become ready. Check its connection status and try again.'));
+    }, 65000);
+    timer.unref?.();
+    const abort = () => finish(signal?.reason ?? new Error('Aborted'));
+    signal?.addEventListener('abort', abort, { once: true });
+    const inspect = () => {
+      if (done) return;
+      const status = getStatus();
+      // Gemini talks to the local loopback MCP server via the paired extension;
+      // do not block behind an optional remote ChatGPT tunnel once local MCP is ready.
+      if (status.localMcpReady === true) {
+        finish();
+        return;
+      }
+      if (!connectSettled) return;
+      if (['starting-server', 'connecting-tunnel', 'offline'].includes(status.state)) return;
+      finish(new SetupNotReady(status.detail || 'Finish connection setup before sending.'));
+    };
+    unsubscribe = onStatusChange(inspect);
+    let pending: unknown;
+    try {
+      pending = connect('gemini');
+    } catch (error) {
+      finish(error);
+      return;
+    }
+    inspect();
+    Promise.resolve(pending).then(
+      () => { connectSettled = true; inspect(); },
+      (error) => finish(error)
+    );
+  });
+}
+
 async function ready(provider: InputEntry['provider'], signal?: AbortSignal): Promise<void> {
+  if (provider === 'gemini') {
+    await readyGeminiLocalMcp(signal);
+    signal?.throwIfAborted();
+    if (!await startBridge()) throw new Error('The browser bridge could not start.');
+    signal?.throwIfAborted();
+    return;
+  }
   await connect(provider);
   signal?.throwIfAborted();
   // startTunnel returns a lifecycle handle before OpenAI /readyz or cloudflared's URL.
@@ -39,7 +96,7 @@ async function ready(provider: InputEntry['provider'], signal?: AbortSignal): Pr
       const status = getStatus();
       if (['starting-server', 'connecting-tunnel', 'offline'].includes(status.state)) return;
       clearTimeout(timer); unsubscribe(); signal?.removeEventListener('abort', abort);
-      if (provider === 'gemini' ? status.localMcpReady === true : status.state === 'connected') resolve();
+      if (status.state === 'connected') resolve();
       else reject(new SetupNotReady(status.detail || 'Finish connection setup before sending.'));
     };
     unsubscribe = onStatusChange(inspect); inspect();
@@ -58,7 +115,28 @@ async function deliver(entry: InputEntry, retry = false): Promise<InputEntry> {
 }
 // Only transient startup work lives here; the outbox owns accepted messages.
 const starting = new Map<string, AbortController>();
+const readinessControllers = new Set<AbortController>();
 let stopped = false;
+
+/** Bring up Gemini's local loopback MCP server + bridge before cold-start resume/handoff. */
+export async function ensureGeminiLocalMcpReady(timeoutMs = 15_000): Promise<void> {
+  if (stopped) throw new Error('The app is shutting down');
+  const boundedMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.min(Math.floor(timeoutMs), 65_000)
+    : 15_000;
+  const controller = new AbortController();
+  readinessControllers.add(controller);
+  const timer = setTimeout(() => {
+    controller.abort(new Error('Local MCP did not become ready before resuming. Check connection setup and try again.'));
+  }, boundedMs);
+  timer.unref?.();
+  try {
+    await ready('gemini', controller.signal);
+  } finally {
+    clearTimeout(timer);
+    readinessControllers.delete(controller);
+  }
+}
 export async function cancelDesktopInput(id: string): Promise<boolean> {
   const start = starting.get(id);
   start?.abort(new Error('Input cancelled'));
@@ -102,6 +180,8 @@ export function stopInputStartup(): void {
   stopped = true;
   for (const controller of starting.values()) controller.abort(new Error('The app is shutting down'));
   starting.clear();
+  for (const controller of readinessControllers) controller.abort(new Error('The app is shutting down'));
+  readinessControllers.clear();
 }
 export async function retryQueuedInputBrowser(id: string): Promise<InputEntry | null> {
   if (stopped || starting.has(id)) return null;

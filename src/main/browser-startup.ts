@@ -3,12 +3,16 @@ import { bridgeStatus, browserWakeConnected } from './bridge.js';
 import { isPreferredBrowserRunning, openInPreferredBrowser } from './browser.js';
 import { getConfig } from './config.js';
 import { splitGeminiExtensionBuild } from './extension-path.js';
+import { wakeBrowserWork } from './browser-wake.js';
 
 let waking: { lastSeenAt: number | null; selected: string; work: Promise<void>; failed: boolean; finished: boolean } | null = null;
 /** One browser startup per absence episode, shared by authored sends, discovery and owed recovery. */
 export async function wakeBrowserUrl(url: string, retry = false, backgroundStartup = false,
   authority?: { current(): boolean | Promise<boolean> }): Promise<void> {
   if (authority && !await authority.current()) return;
+  // The OS/default-profile launcher cannot prove the enrolled Gemini account.
+  // All Gemini tiers use the existing authenticated companion's one tab owner.
+  if (url.startsWith('https://gemini.google.com/')) { wakeBrowserWork(); return; }
   const browser = await bridgeStatus();
   if (browserWakeConnected()) { waking = null; return; }
   const selected = getConfig().ui.chatBrowser ?? 'chrome';

@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { Worker } from 'node:worker_threads';
 import { createRequire } from 'node:module';
 import { z } from 'zod';
@@ -14,9 +15,83 @@ export const CODE_MODE_LIMITS = Object.freeze({
 export const codeModeSchema = z.object({ code: z.string().min(1).max(CODE_MODE_LIMITS.codeChars)
   .describe('Raw JavaScript source with top-level await. Emit results with text(...) or image(...).') }).strict();
 export type CodeModeTool = { name: string; description: string };
-export type CodeModeOptions = { windowsDesktop?: boolean; surface?: import('./surfaces.js').SurfaceId };
+export type CodeModeOptions = {
+  windowsDesktop?: boolean;
+  surface?: import('./surfaces.js').SurfaceId;
+  allowedTools?: ReadonlySet<string> | readonly string[];
+};
 const requireRuntime = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);
+const IDLE_TTL_MS = 60_000;
 let activeRuns = 0;
+let nextJobId = 1;
+let idleWorker: Worker | null = null;
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
+let idleCleanup: (() => void) | null = null;
+let workerSpawnCount = 0;
+let warmReuses = 0;
+
+function clearIdleSlot(): Worker | null {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+  const w = idleWorker;
+  idleWorker = null;
+  const detach = idleCleanup;
+  idleCleanup = null;
+  detach?.();
+  return w;
+}
+
+function parkIdleWorker(worker: Worker): boolean {
+  if (idleWorker !== null) return false;
+  const drop = () => {
+    if (idleWorker !== worker) return;
+    clearIdleSlot();
+  };
+  worker.on('error', drop);
+  worker.on('exit', drop);
+  idleCleanup = () => {
+    worker.off('error', drop);
+    worker.off('exit', drop);
+  };
+  idleWorker = worker;
+  worker.unref();
+  idleTimer = setTimeout(() => { void disposeCodeModePool(); }, IDLE_TTL_MS);
+  idleTimer.unref();
+  return true;
+}
+
+function acquireWorker(): Worker {
+  const cached = clearIdleSlot();
+  if (cached) {
+    warmReuses++;
+    cached.ref();
+    return cached;
+  }
+  workerSpawnCount++;
+  return new Worker(CODE_MODE_WORKER_SOURCE, {
+    eval: true,
+    workerData: {
+      coreModule: requireRuntime.resolve('quickjs-emscripten-core'),
+      wasmModule: requireRuntime.resolve('@jitl/quickjs-wasmfile-release-sync')
+    },
+    resourceLimits: { maxOldGenerationSizeMb: 128, maxYoungGenerationSizeMb: 16, stackSizeMb: 4 }
+  });
+}
+
+/** Terminate the single warm idle QuickJS worker thread (if any). Safe to call repeatedly. */
+export async function disposeCodeModePool(): Promise<void> {
+  const w = clearIdleSlot();
+  if (w) {
+    await w.terminate().catch(() => {});
+  }
+}
+
+/** Read-only observability counters for the 1-slot warm QuickJS worker pool. */
+export function getCodeModePoolStats(): { hasIdleWorker: boolean; workerSpawnCount: number; warmReuses: number } {
+  return { hasIdleWorker: idleWorker !== null, workerSpawnCount, warmReuses };
+}
 
 /** Decode before emitting through the same image authority as view_image. Never fetch a URL. */
 async function emittedImage(value: unknown): Promise<ToolContent> {
@@ -39,8 +114,10 @@ async function emittedImage(value: unknown): Promise<ToolContent> {
   return { type: 'image', data: bytes.toString('base64'), mimeType: actual };
 }
 
-/** A fresh interpreter per call. Accepted child operations retain their dispatcher lifetime
- * after interpreter termination; this owner never pretends a filesystem/process action rolled back. */
+/** A fresh QuickJSRuntime + QuickJSContext per call inside a bounded 1-slot warm Worker pool.
+ * Any error, limit, unsettled child call, or unclean dispose terminates the Worker immediately.
+ * Accepted child operations retain their dispatcher lifetime after interpreter termination;
+ * this owner never pretends a filesystem/process action rolled back. */
 export async function runCodeMode(
   code: string, tools: CodeModeTool[], invoke: (name: string, args: unknown) => Promise<ToolResult>,
   limits: { [Key in keyof typeof CODE_MODE_LIMITS]: number } = CODE_MODE_LIMITS,
@@ -53,40 +130,54 @@ export async function runCodeMode(
   // ordinary exec_command/write_stdin already own long-running process continuations.
   if (/^\s*\/\/ @exec:/m.test(code)) return errorResult('UNSUPPORTED_PRAGMA: use plain JavaScript; execution is bounded to one call.');
   activeRuns++;
+  const jobId = nextJobId++;
   const pending = new Set<Promise<void>>();
   const emissions: Array<{ kind: 'text' | 'image'; json: string }> = [];
   let worker: Worker | undefined, ended = false, calls = 0, resultBytes = 0, emittedBytes = 0;
   let textBytes = 0, images = 0, textTruncated = false;
-  const allowed = new Set(tools.map(tool => tool.name));
+  let cleanDispose = false, workerExited = false, mustTerminate = false, finalStatus: string | null = 'RUNTIME_ERROR';
+  const cleanups: Array<() => void> = [];
+  const allowedTools = options.allowedTools
+    ? (options.allowedTools instanceof Set ? options.allowedTools : new Set(options.allowedTools))
+    : null;
+  const effectiveTools = allowedTools ? tools.filter(tool => allowedTools.has(tool.name)) : tools;
+  const allowed = new Set(effectiveTools.map(tool => tool.name));
+  const invokeBound = AsyncResource.bind(invoke);
   try {
     const status = await new Promise<string | null>(resolve => {
-      const finish = (reason: string | null) => {
+      const finish = (reason: string | null, disposedCleanly = false) => {
         if (ended) return;
-        ended = true; clearTimeout(timer);
-        void worker?.terminate();
+        ended = true;
+        clearTimeout(timer);
+        cleanDispose = disposedCleanly;
+        finalStatus = reason;
+        if (reason !== null || !disposedCleanly || pending.size > 0) {
+          mustTerminate = true;
+          void worker?.terminate();
+        }
         resolve(reason);
       };
-      const timer = setTimeout(() => finish('TIME_LIMIT'), limits.wallMs);
+      const timer = setTimeout(() => finish('TIME_LIMIT', false), limits.wallMs);
       try {
-        worker = new Worker(CODE_MODE_WORKER_SOURCE, { eval: true, workerData: {
-          code, tools, limits, windowsDesktop: options.windowsDesktop === true, coreModule: requireRuntime.resolve('quickjs-emscripten-core'),
-          wasmModule: requireRuntime.resolve('@jitl/quickjs-wasmfile-release-sync')
-        }, resourceLimits: { maxOldGenerationSizeMb: 128, maxYoungGenerationSizeMb: 16, stackSizeMb: 4 } });
-      } catch { finish('RUNTIME_ERROR'); return; }
-      worker.on('error', () => finish('RUNTIME_ERROR'));
-      worker.on('exit', code => { if (!ended) finish(code === 0 ? null : 'RUNTIME_ERROR'); });
-      worker.on('message', (message: { type: string; id?: number; json?: string; kind?: string; error?: string | null }) => {
-        if (ended) return;
-        if (message.type === 'done') { finish(message.error ?? null); return; }
-        if (typeof message.json !== 'string') { finish('BRIDGE_ERROR'); return; }
+        worker = acquireWorker();
+      } catch { finish('RUNTIME_ERROR', false); return; }
+      const onError = () => { workerExited = true; finish('RUNTIME_ERROR', false); };
+      const onExit = (exitCode: number) => {
+        workerExited = true;
+        if (!ended) finish(exitCode === 0 ? null : 'RUNTIME_ERROR', false);
+      };
+      const onMessage = (message: { type: string; jobId?: number; id?: number; json?: string; kind?: string; error?: string | null; cleanDispose?: boolean }) => {
+        if (ended || message.jobId !== jobId) return;
+        if (message.type === 'done') { finish(message.error ?? null, message.cleanDispose === true); return; }
+        if (typeof message.json !== 'string') { finish('BRIDGE_ERROR', false); return; }
         const bytes = Buffer.byteLength(message.json);
         if (message.type === 'emit') {
           if ((message.kind !== 'text' && message.kind !== 'image') || emissions.length >= limits.outputItems ||
-              bytes > limits.resultBytes || (emittedBytes += bytes) > limits.outputBytes) { finish('OUTPUT_LIMIT'); return; }
+              bytes > limits.resultBytes || (emittedBytes += bytes) > limits.outputBytes) { finish('OUTPUT_LIMIT', false); return; }
           if (message.kind === 'text') {
             let value: unknown;
-            try { value = JSON.parse(message.json); } catch { finish('OUTPUT_INVALID'); return; }
-            if (typeof value !== 'string') { finish('OUTPUT_INVALID'); return; }
+            try { value = JSON.parse(message.json); } catch { finish('OUTPUT_INVALID', false); return; }
+            if (typeof value !== 'string') { finish('OUTPUT_INVALID', false); return; }
             const buffer = Buffer.from(value, 'utf8');
             if (buffer.length > limits.textBytes - textBytes) {
               // This value was explicitly emitted. Preserve the available prefix instead of
@@ -95,32 +186,45 @@ export async function runCodeMode(
               while (end > 0 && (buffer[end]! & 0xc0) === 0x80) end--;
               if (end) emissions.push({ kind: 'text', json: JSON.stringify(buffer.subarray(0, end).toString('utf8')) });
               textTruncated = true;
-              finish('OUTPUT_LIMIT'); return;
+              finish('OUTPUT_LIMIT', false); return;
             }
             textBytes += buffer.length;
-          } else if (++images > limits.images) { finish('OUTPUT_LIMIT'); return; }
+          } else if (++images > limits.images) { finish('OUTPUT_LIMIT', false); return; }
           emissions.push({ kind: message.kind, json: message.json });
           return;
         }
         if (message.type !== 'call' || !Number.isSafeInteger(message.id) || calls >= limits.calls ||
-            pending.size >= limits.concurrentCalls || bytes > limits.argumentBytes) { finish('CALL_LIMIT'); return; }
+            pending.size >= limits.concurrentCalls || bytes > limits.argumentBytes) { finish('CALL_LIMIT', false); return; }
         const id = message.id;
         let request: { name: string; args?: unknown };
-        try { request = JSON.parse(message.json); } catch { finish('BRIDGE_ERROR'); return; }
-        if (!allowed.has(request.name)) { finish('UNKNOWN_TOOL'); return; }
+        try { request = JSON.parse(message.json); } catch { finish('BRIDGE_ERROR', false); return; }
+        if (!allowed.has(request.name)) { finish('UNKNOWN_TOOL', false); return; }
         // Admission is synchronous. No late worker message may start another action after finish.
         calls++;
-        const work = Promise.resolve().then(() => invoke(request.name, request.args)).then(result => {
+        const work = Promise.resolve().then(() => invokeBound(request.name, request.args)).then(result => {
           if (ended) return;
           const json = JSON.stringify(result);
           const bytes = Buffer.byteLength(json);
-          if (bytes > limits.resultBytes || (resultBytes += bytes) > limits.totalResultBytes) { finish('RESULT_LIMIT'); return; }
-          worker!.postMessage({ type: 'result', id, json });
-        }, () => { if (!ended) worker!.postMessage({ type: 'result', id, json: JSON.stringify(errorResult('TOOL_ERROR')) }); })
-          .catch(() => finish('RESULT_INVALID'));
+          if (bytes > limits.resultBytes || (resultBytes += bytes) > limits.totalResultBytes) { finish('RESULT_LIMIT', false); return; }
+          worker!.postMessage({ type: 'result', jobId, id, json });
+        }, () => { if (!ended) worker!.postMessage({ type: 'result', jobId, id, json: JSON.stringify(errorResult('TOOL_ERROR')) }); })
+          .catch(() => finish('RESULT_INVALID', false));
         pending.add(work);
         void work.then(() => pending.delete(work));
+      };
+      worker.on('error', onError);
+      worker.on('exit', onExit);
+      worker.on('message', onMessage);
+      cleanups.push(() => {
+        worker?.off('error', onError);
+        worker?.off('exit', onExit);
+        worker?.off('message', onMessage);
       });
+      try {
+        worker.postMessage({ type: 'exec', jobId, code, tools: effectiveTools, limits, windowsDesktop: options.windowsDesktop === true });
+      } catch {
+        finish('RUNTIME_ERROR', false);
+      }
     });
     const content: ToolContent[] = [];
     for (const emission of emissions) {
@@ -129,7 +233,10 @@ export async function runCodeMode(
         if (emission.kind === 'text' && typeof value === 'string') content.push({ type: 'text', text: value });
         else if (emission.kind === 'image') content.push(await emittedImage(value));
         else throw new Error('OUTPUT_INVALID');
-      } catch { return { content: [...errorResult('OUTPUT_INVALID: image or text could not be validated.').content, ...content], isError: true }; }
+      } catch {
+        mustTerminate = true;
+        return { content: [...errorResult('OUTPUT_INVALID: image or text could not be validated.').content, ...content], isError: true };
+      }
     }
     // Status must survive head-only logs and bounded history previews, even after a full emission.
     const diagnostics: ToolContent[] = [];
@@ -150,7 +257,13 @@ export async function runCodeMode(
     return { content: [...diagnostics, ...content], ...(status || pending.size ? { isError: true } : {}) };
   } finally {
     ended = true;
-    await worker?.terminate();
+    while (cleanups.length) cleanups.pop()?.();
+    const canReuse = !!worker && !mustTerminate && !workerExited && finalStatus === null && pending.size === 0 && cleanDispose;
+    if (canReuse && parkIdleWorker(worker!)) {
+      // Parked safely in the 1-slot warm pool (.unref()ed with IDLE_TTL_MS expiry).
+    } else {
+      await worker?.terminate();
+    }
     // Do not allow fire-and-forget scripts to evade the global host-work bound.
     if (pending.size) void Promise.allSettled([...pending]).then(() => { activeRuns--; });
     else activeRuns--;

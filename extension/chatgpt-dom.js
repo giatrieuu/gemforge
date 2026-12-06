@@ -177,8 +177,6 @@ var CLF_DOM = (() => {
         'quota exhausted',
         'exceeded your quota',
         'out of quota',
-        'too many requests',
-        'rate limit',
         'bạn đã đạt đến giới hạn',
         'bạn đã đạt giới hạn',
         'đã đạt đến giới hạn',
@@ -188,8 +186,7 @@ var CLF_DOM = (() => {
         'đạt hạn mức',
         'vượt quá hạn mức',
         'vượt quá giới hạn',
-        'giới hạn sử dụng',
-        'quá nhiều yêu cầu'
+        'giới hạn sử dụng'
       ],
       unfulfilledErrorPhrases: [
         'i encountered an error doing what you asked. could you try again?',
@@ -290,6 +287,9 @@ var CLF_DOM = (() => {
     const MAX_MESSAGE_TEXT = 64_000;
     const MAX_TOTAL_TEXT = 1024 * 1024;
     let nextTurnId = 1;
+    // A synthetic node id is not a provider UUID. Never recycle it across
+    // documents, where a different hydration order could overwrite an old row.
+    const geminiDocumentKey = Math.random().toString(36).slice(2, 12);
 
     const compact = value => String(value || '').replace(/\s+/g, '');
     const cleanText = value => String(value || '').replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n').trim();
@@ -358,7 +358,9 @@ var CLF_DOM = (() => {
       ];
       return combined.filter(node => {
         const role = roleOf(node);
-        if (!role || seen.has(node)) return false;
+        // A semantic component can contain another element with the same
+        // data-test-id. They are one native turn, not two authored messages.
+        if (!role || seen.has(node) || insideStandardTurn(node)) return false;
         seen.add(node);
         return true;
       }).slice(-MAX_TURNS);
@@ -366,7 +368,7 @@ var CLF_DOM = (() => {
     const ensureTurnId = (node, index) => {
       let id = String(node?.getAttribute?.('data-turn-key') || '').trim();
       if (!id && node?.id) id = `gemini-turn:${String(node.id).slice(0, 160)}`;
-      if (!id) id = `gemini-turn-${nextTurnId++}`;
+      if (!id) id = `gemini-turn-${geminiDocumentKey}-${nextTurnId++}`;
       if (id.length > 200) id = id.slice(0, 200);
       if (node?.getAttribute?.('data-turn-key') !== id) node?.setAttribute?.('data-turn-key', id);
       // Keep the positional index available only as display metadata, never as identity.
@@ -486,8 +488,18 @@ var CLF_DOM = (() => {
             if (summary) {
               const all = String(candidate.textContent ?? '');
               const label = String(summary.textContent ?? '');
-              if (candidate.firstElementChild !== summary || !label || !all.startsWith(label)) return '';
-              return cleanText(all.slice(label.length)).slice(0, MAX_MESSAGE_TEXT);
+              const trimmedAll = all.trimStart();
+              const trimmedLabel = label.trim();
+              if (candidate.firstElementChild !== summary || !trimmedLabel || !trimmedAll.startsWith(trimmedLabel)) return '';
+              return cleanText(trimmedAll.slice(trimmedLabel.length)).slice(0, MAX_MESSAGE_TEXT);
+            }
+            // Gemini collapses long user bubbles into a 4-line preview + expand chevron.
+            // CSS-hidden lines can be dropped from innerText while textContent still holds
+            // the complete authored prompt. Prefer textContent when no buttons live inside.
+            const rawInner = typeof candidate.innerText === 'string' ? candidate.innerText : '';
+            const rawText = typeof candidate.textContent === 'string' ? candidate.textContent : '';
+            if (rawText && compact(rawText).length > compact(rawInner).length && !candidate.querySelector?.('button')) {
+              return cleanText(rawText).slice(0, MAX_MESSAGE_TEXT);
             }
           }
           const value = cleanText(role === 'assistant'
@@ -555,40 +567,6 @@ var CLF_DOM = (() => {
       turnIdOf(node);
       return messageIdFor(node);
     }, null);
-    const GEMINI_MCP_BOOTSTRAP_SUFFIX =
-      /(?:^|\s+)## Local CoS MCP tools \(cos-mcp v1\)\s+Use only the listed local tools when useful\.[\s\S]*Available tools \(JSON\):[\s\S]*$/;
-    const stripGeminiBootstrap = text => {
-      const next = text.replace(GEMINI_MCP_BOOTSTRAP_SUFFIX, '');
-      return next.length !== text.length ? { text: next, stripped: true } : { text, stripped: false };
-    };
-    const userPromptText = value => {
-      const source = String(value || '').replace(/\r\n?/g, '\n');
-      const prefix = /^(?:\[\[CLF-(?:HANDOFF|RESUME):[A-Za-z0-9_-]{16,64}\]\]\n\n)?/.exec(source)?.[0] || '';
-      const header = /^\[\[COS_CONTEXT:(\d{1,6})\]\]\n/.exec(source.slice(prefix.length));
-      if (header) {
-        const end = prefix.length + header[0].length + Number(header[1]);
-        const boundary = '\n[[/COS_CONTEXT]]\n\n';
-        if (source.startsWith(boundary, end)) {
-          return stripGeminiBootstrap(prefix + source.slice(end + boundary.length)).text;
-        }
-      }
-      const collapsedIdentity = /^(?:\[\[CLF-(?:HANDOFF|RESUME):[A-Za-z0-9_-]{16,64}\]\]\s+)?/.exec(source)?.[0] || '';
-      const remainder = source.slice(collapsedIdentity.length);
-      const collapsedHeader = /^\[\[COS_CONTEXT:(\d{1,6})\]\]\s+/.exec(remainder);
-      if (collapsedHeader) {
-        const declared = Number(collapsedHeader[1]);
-        const closeToken = '[[/COS_CONTEXT]]';
-        const closeIdx = remainder.indexOf(closeToken, collapsedHeader[0].length);
-        if (closeIdx >= collapsedHeader[0].length && closeIdx - collapsedHeader[0].length <= declared + 128) {
-          const after = remainder.slice(closeIdx + closeToken.length);
-          if (after.length === 0 || /^\s/.test(after)) {
-            return stripGeminiBootstrap(collapsedIdentity + after.replace(/^\s+/, '')).text;
-          }
-        }
-      }
-      const stripped = stripGeminiBootstrap(source);
-      return stripped.stripped ? stripped.text : null;
-    };
     const messagesIn = (turn, index = 0, seen = new Set()) => safe(() => {
       if (!turn?.node || !['user', 'assistant'].includes(turn.role)) return [];
       const id = messageIdOf(turn.node);
@@ -706,7 +684,10 @@ var CLF_DOM = (() => {
       return code ? { code, reason: code, messageId: messageIdOf(node), conversationId: conversationFromPath(location.pathname) } : null;
     }, null);
     const composer = () => safe(() => document.querySelector(COMPOSER_SELECTOR), null);
-    const composerAuthoredText = () => safe(() => cleanText(composer()?.innerText ?? composer()?.textContent), '');
+    const composerAuthoredText = () => safe(() => {
+      const text = cleanText(composer()?.innerText ?? composer()?.textContent);
+      return /^[\u200b\ufeff]+$/.test(text) ? '' : text;
+    }, '');
     const composerVisible = () => visible(composer());
     const composerWritable = () => {
       const box = composer();
@@ -714,6 +695,351 @@ var CLF_DOM = (() => {
     };
     const stopButton = () => safe(() => safeQueryAll(document, STOP_SELECTOR).find(visible) || null, null);
     const sendButton = () => safe(() => safeQueryAll(document, SEND_SELECTOR).find(button => visible(button) && button !== stopButton()) || null, null);
+    // Only a native attachment control scoped to this exact composer may be used.
+    // Unknown Gemini layouts must fail closed; never use a page-global file picker.
+    const attachmentHost = () => safe(() => {
+      const box = composer();
+      const host = box?.closest?.('input-area-v2, input-area, [data-test-id="input-area"], form');
+      return host && safeQueryAll(host, SEND_SELECTOR).length === 1 ? host : null;
+    }, null);
+    // Dedicated layout visibility for attachment chips: read-only Angular Material
+    // chips (<mat-basic-chip>) set aria-disabled="true" in sent user turns, while
+    // display:contents hosts report 0 client rects even with visible children.
+    const tileLayoutVisible = (node, allowContents = true) => safe(() => {
+      if (!node || node.closest?.('[hidden], [aria-hidden="true"], [inert]')) return false;
+      const view = node.ownerDocument?.defaultView || (typeof globalThis !== 'undefined' ? globalThis : null);
+      const style = typeof view?.getComputedStyle === 'function' ? view.getComputedStyle(node) : null;
+      if (style?.display === 'none' || style?.visibility === 'hidden' || style?.visibility === 'collapse') return false;
+      if (typeof node.getClientRects === 'function' && node.getClientRects().length === 0) {
+        return allowContents && (style?.display === 'contents' || node.style?.display === 'contents') &&
+          safeQueryAll(node, '*').some(child => tileLayoutVisible(child, false));
+      }
+      return true;
+    }, false);
+    const tileVisible = node => tileLayoutVisible(node, true);
+    const attachmentSelector = 'file-preview, uploader-file-preview, user-query-file-preview, [data-test-id="file-preview"], [data-test-id="attachment-chip"], [data-test-id="uploaded-file"]';
+    const attachmentTiles = root => {
+      const primary = safeQueryAll(root, attachmentSelector).filter(node => tileVisible(node) &&
+        !safeQueryAll(node, attachmentSelector).some(tileVisible));
+      if (primary.length) return primary;
+      return safeQueryAll(root, 'gem-attachment').filter(node => tileVisible(node) &&
+        !safeQueryAll(node, 'gem-attachment').some(tileVisible));
+    };
+    const tileDescribedTexts = tile => {
+      const texts = [];
+      const doc = tile?.ownerDocument || (typeof document !== 'undefined' ? document : null);
+      if (!doc || typeof doc.getElementById !== 'function') return texts;
+      const seen = new Set();
+      for (const node of [tile, ...safeQueryAll(tile, '[aria-describedby]')]) {
+        if (!node || node.closest?.('[hidden], [aria-hidden="true"], [inert]')) continue;
+        const raw = String(node.getAttribute?.('aria-describedby') || '').trim();
+        if (!raw) continue;
+        for (const id of raw.split(/\s+/)) {
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          const desc = safe(() => doc.getElementById(id), null);
+          if (!desc) continue;
+          if (!tile.contains?.(desc) && desc.closest?.(
+            'user-query, [data-test-id="user-query"], model-response, [data-test-id="model-response"], message-content, code-block, pre, code, .markdown, .query-text'
+          )) continue;
+          const value = cleanText(desc.textContent);
+          if (value) texts.push(value);
+        }
+      }
+      return texts;
+    };
+    const tileHasName = (tile, name) => {
+      if (!tile || typeof name !== 'string' || !name) return false;
+      const extMatch = /^(.+)\.([A-Za-z0-9]{1,8})$/.exec(name);
+      const stem = extMatch ? extMatch[1] : null;
+      const extUpper = extMatch ? extMatch[2].toUpperCase() : null;
+      const extDotLower = extUpper ? `.${extUpper.toLowerCase()}` : null;
+      const stripWraps = value => String(value || '').replace(/^["'“”‘’«»「」『』()[\]]+|["'“”‘’«»「」『』()[\]]+$/g, '').trim();
+      const sameFileName = value => {
+        const cleaned = stripWraps(value);
+        if (cleaned === name) return true;
+        if (!stem || !extDotLower || cleaned.length !== name.length) return false;
+        return cleaned.startsWith(stem) && cleaned.slice(stem.length).toLowerCase() === extDotLower;
+      };
+      const isByteSize = token => /^\d+(?:[.,]\d+)?\s*[KMGT]?i?B$/i.test(token);
+      const isEllipsisFor = (value, requireExt) => {
+        const cleaned = stripWraps(value);
+        const markers = cleaned.match(/\.\.\.|\u2026/g);
+        if (!markers || markers.length !== 1) return false;
+        const ell = /^(.{6,})(?:\.\.\.|\u2026)(.{6,})$/.exec(cleaned);
+        if (!ell || !stem || !extDotLower) return false;
+        const [, prefix, suffix] = ell;
+        if (suffix.toLowerCase().endsWith(extDotLower)) {
+          const suffixStem = suffix.slice(0, suffix.length - extDotLower.length);
+          return suffixStem.length >= 6 && prefix.length + suffixStem.length < stem.length &&
+            stem.startsWith(prefix) && stem.endsWith(suffixStem);
+        }
+        return !requireExt && prefix.length + suffix.length < stem.length &&
+          stem.startsWith(prefix) && stem.endsWith(suffix);
+      };
+      const escRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const extCi = extUpper
+        ? [...extUpper].map(ch => /[A-Za-z]/.test(ch) ? `[${ch.toLowerCase()}${ch.toUpperCase()}]` : escRegex(ch)).join('')
+        : '';
+      const boundedNameRe = stem && extCi
+        ? new RegExp(`(?<![A-Za-z0-9._-])${escRegex(stem)}\\.${extCi}(?![A-Za-z0-9._-])`, 'g')
+        : new RegExp(`(?<![A-Za-z0-9._-])${escRegex(name)}(?![A-Za-z0-9._-])`, 'g');
+      const fileTokenRe = /^[^\s/\\:"'“”‘’«»「」『』()[\]<>|]+\.[A-Za-z][A-Za-z0-9]{0,7}$/;
+      const asciiIdRe = /^[A-Za-z0-9][A-Za-z0-9._-]{5,}$/;
+      const inspectText = (raw, allowStemMatch) => {
+        const cleaned = cleanText(raw);
+        if (!cleaned) return { matched: false, matchedStem: false, contradicted: false };
+        if (sameFileName(cleaned)) return { matched: true, matchedStem: false, contradicted: false };
+        const unwrapped = stripWraps(cleaned);
+        if (allowStemMatch && stem && unwrapped === stem) return { matched: false, matchedStem: true, contradicted: false };
+        boundedNameRe.lastIndex = 0;
+        const hasBoundedName = boundedNameRe.test(cleaned);
+        const remainder = hasBoundedName ? cleaned.replace(boundedNameRe, ' ') : cleaned;
+        const tokens = remainder.split(/[\s,;|·•:"'“”‘’«»「」『』()[\]<>]+/).filter(Boolean);
+        let contradicted = false;
+        for (const tok of tokens) {
+          if (isByteSize(tok) || sameFileName(tok) || isEllipsisFor(tok, true) || (stem && tok === stem)) continue;
+          if (/\.\.\.|\u2026/.test(tok)) {
+            if (isEllipsisFor(tok, false)) continue;
+            if (fileTokenRe.test(tok.replace(/\.\.\.|\u2026/g, 'x'))) contradicted = true;
+            continue;
+          }
+          if (fileTokenRe.test(tok)) { contradicted = true; continue; }
+        }
+        if (!contradicted && !hasBoundedName && allowStemMatch && stem && tokens.length === 1 &&
+            asciiIdRe.test(unwrapped) && /[-_.]|\d/.test(unwrapped) && !isByteSize(unwrapped) &&
+            !isEllipsisFor(unwrapped, false)) {
+          contradicted = true;
+        }
+        return { matched: hasBoundedName && !contradicted, matchedStem: false, contradicted };
+      };
+      const nodes = [tile, ...safeQueryAll(tile, '*')];
+      let exactMatch = false;
+      let describedExactStem = false;
+      for (const node of nodes) {
+        if (!tileVisible(node)) continue;
+        const dfn = cleanText(node.getAttribute?.('data-file-name'));
+        if (dfn) {
+          if (!sameFileName(dfn)) return false;
+          exactMatch = true;
+        }
+        for (const attr of ['title', 'aria-label']) {
+          const val = node.getAttribute?.(attr);
+          if (!val) continue;
+          const res = inspectText(val, false);
+          if (res.contradicted) return false;
+          if (res.matched) exactMatch = true;
+        }
+        if (!node.children?.length) {
+          const leaf = cleanText(node.textContent);
+          if (leaf && sameFileName(leaf)) exactMatch = true;
+        }
+      }
+      for (const value of tileDescribedTexts(tile)) {
+        const res = inspectText(value, true);
+        if (res.contradicted) return false;
+        if (res.matched) exactMatch = true;
+        if (res.matchedStem) describedExactStem = true;
+      }
+      if (exactMatch) return true;
+      if (!stem || !extUpper || !extDotLower) return false;
+      const visibleLeaves = nodes
+        .filter(node => tileVisible(node) && !node.children?.length)
+        .map(node => cleanText(node.textContent))
+        .filter(Boolean);
+      const hasExtBadge = visibleLeaves.some(label => label.toUpperCase() === extUpper);
+      if (describedExactStem && hasExtBadge) return true;
+      for (const label of visibleLeaves) {
+        if (hasExtBadge && stripWraps(label) === stem) return true;
+        if (isEllipsisFor(label, !hasExtBadge)) return true;
+      }
+      return false;
+    };
+    const attachmentBusy = host => Boolean(host && safeQueryAll(host, '[aria-busy="true"], [role="progressbar"], mat-progress-spinner, mat-progress-bar').some(visible));
+    const hasComposerAttachments = () => {
+      const host = attachmentHost();
+      return Boolean(host && (attachmentTiles(host).length || attachmentBusy(host) ||
+        safeQueryAll(host, 'input[type="file"]').some(input => input.files?.length)));
+    };
+    const composerAttachmentNames = () => attachmentTiles(attachmentHost()).map(tile =>
+      tile.getAttribute?.('data-file-name') || tile.getAttribute?.('title') || cleanText(tile.textContent));
+    const matchesUserAttachments = (node, names) => {
+      if (roleOf(node) !== 'user' || !Array.isArray(names)) return false;
+      const tiles = attachmentTiles(node);
+      return tiles.length === names.length && names.every((name, index) => tileHasName(tiles[index], name));
+    };
+    // A filename is only presentation evidence. Pin the actual native attachment
+    // nodes observed by the fresh Send receipt; never adopt a replacement tile
+    // just because it has the same label.
+    const captureUserAttachments = (node, names) => {
+      if (!node?.isConnected || !matchesUserAttachments(node, names)) return null;
+      return { names: [...names], tiles: attachmentTiles(node) };
+    };
+    const matchesUserAttachmentReceipt = (node, receipt) => {
+      if (!receipt || !node?.isConnected || !matchesUserAttachments(node, receipt.names)) return false;
+      const tiles = attachmentTiles(node);
+      return tiles.length === receipt.tiles.length && tiles.every((tile, index) =>
+        tile.isConnected && tile === receipt.tiles[index]);
+    };
+    let geminiUploadFailureWhy = null;
+    const failGeminiUpload = reason => { geminiUploadFailureWhy = reason; return false; };
+    const makeFileTransfer = file => {
+      const transfer = new DataTransfer();
+      transfer.items.add(file);
+      return transfer;
+    };
+    const buildTransferEvent = (Ctor, type, prop, transfer) => {
+      if (typeof Ctor !== 'function') return null;
+      try {
+        const init = { bubbles: true, cancelable: true };
+        init[prop] = transfer;
+        const ev = new Ctor(type, init);
+        if (!ev[prop]?.files?.length) {
+          try { Object.defineProperty(ev, prop, { value: transfer }); } catch { /* ignore */ }
+        }
+        return ev[prop]?.files?.length ? ev : null;
+      } catch { return null; }
+    };
+    const uploadImages = async (images, stillCurrent = () => true, draft = null, files = [], timeoutMs = 20_000) => {
+      geminiUploadFailureWhy = null;
+      if (!images?.length && !files.length) {
+        if (hasComposerAttachments()) return failGeminiUpload('unexpected-existing-attachments');
+        return stillCurrent() ? true : failGeminiUpload('stale-caller');
+      }
+      // The first supported transport is one immutable UTF-8 text document.
+      // No silent omission of images, additional files or an existing draft attachment.
+      if (images?.length || files.length !== 1) return failGeminiUpload('unsupported-attachment-count');
+      if (!stillCurrent()) return failGeminiUpload('stale-caller');
+      if (hasComposerAttachments()) return failGeminiUpload('existing-attachments');
+      if (!draft?.current()) return failGeminiUpload('draft-not-current');
+      const file = files[0];
+      if (file.type !== 'text/plain' || !/\.txt$/i.test(file.name) || !file.size || file.size > 12 * 1024 * 1024)
+        return failGeminiUpload('invalid-txt-file');
+      const host = attachmentHost(), box = composer();
+      if (!host || !box) return failGeminiUpload(!host ? 'no-composer-host' : 'no-composer-box');
+      if (typeof DataTransfer !== 'function') return failGeminiUpload('no-data-transfer');
+      const candidates = safeQueryAll(host, 'input[type="file"]').filter(input => !input.disabled &&
+        (!input.accept || input.accept.split(',').some(value => ['.txt', 'text/plain', 'text/*', '*/*'].includes(value.trim().toLowerCase()))));
+      if (candidates.length > 1) return failGeminiUpload(`ambiguous-file-input:${candidates.length}`);
+      const text = composerAuthoredText();
+      const current = () => stillCurrent() && attachmentHost() === host && composer() === box && composerAuthoredText() === text;
+      const readyTile = () => {
+        const tiles = attachmentTiles(host);
+        return tiles.length === 1 && tileHasName(tiles[0], file.name) && !attachmentBusy(host) && sendButtonEnabled(sendButton()) ? tiles[0] : null;
+      };
+      const tileTimeoutTag = method => {
+        const tiles = attachmentTiles(host);
+        const nameOk = tiles.length === 1 && tileHasName(tiles[0], file.name) ? 1 : 0;
+        return `tile-timeout:${method}:t=${tiles.length}:nm=${nameOk}:b=${attachmentBusy(host) ? 1 : 0}:s=${sendButtonEnabled(sendButton()) ? 1 : 0}`;
+      };
+      const finishWithTile = tile => {
+        draft.attachments([tile], [file.name]);
+        return draft.current() ? true : failGeminiUpload('draft-stale-after-upload');
+      };
+      if (candidates.length === 1) {
+        const input = candidates[0];
+        try {
+          const transfer = makeFileTransfer(file);
+          input.files = transfer.files;
+          if (input.files?.length !== 1 || input.files[0].name !== file.name || input.files[0].size !== file.size)
+            return failGeminiUpload('input-files-mismatch');
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        } catch { return failGeminiUpload('input-assign-failed'); }
+        const tile = await awaitNative(readyTile, current, timeoutMs);
+        if (!tile || !current()) {
+          // Reset only our own rejected input selection if no native tile mounted,
+          // leaving the composer clean for callers that support automatic fallback.
+          if (!attachmentTiles(host).length && input.files?.length === 1 && input.files[0]?.name === file.name) {
+            try { input.value = ''; } catch { /* ignore */ }
+            try {
+              if (input.files?.length) {
+                const empty = new DataTransfer();
+                input.files = empty.files;
+              }
+            } catch { /* ignore */ }
+          }
+          return failGeminiUpload(!current() ? 'draft-changed:input' : tileTimeoutTag('input'));
+        }
+        return finishWithTile(tile);
+      }
+      // Live Gemini input-area-v2 mounts zero <input type="file"> nodes until interaction.
+      // Try composer-scoped file paste FIRST (synchronous preventDefault gate), then
+      // composer-scoped drop LAST (final fallback — zero subsequent transfer can race
+      // or trigger a duplicate upload). Both require exact native tile + filename proof.
+      const startedAt = Date.now();
+      const remainingMs = () => Math.max(0, timeoutMs - (Date.now() - startedAt));
+      const activeNow = () => attachmentTiles(host).length > 0 || attachmentBusy(host);
+      const dropZone = safe(() => host.querySelector('[xapfileselectordropzone], [xap-file-selector-dropzone], uploader, .text-input-field'), null) || host;
+      const explicitZone = dropZone !== host;
+      let pasteAttempted = false;
+      if (!hasComposerAttachments() && typeof ClipboardEvent === 'function' && remainingMs() > 0) {
+        let pastePrevented = false;
+        try {
+          const transfer = makeFileTransfer(file);
+          const pasteEv = buildTransferEvent(ClipboardEvent, 'paste', 'clipboardData', transfer);
+          if (pasteEv) {
+            box.dispatchEvent(pasteEv);
+            pastePrevented = Boolean(pasteEv.defaultPrevented);
+          }
+        } catch { pastePrevented = false; }
+        if (composerAuthoredText() !== text) return failGeminiUpload('paste-mutated-text');
+        if (!current()) return failGeminiUpload('draft-changed:paste');
+        await Promise.resolve();
+        if (composerAuthoredText() !== text) return failGeminiUpload('paste-mutated-text');
+        if (!current()) return failGeminiUpload('draft-changed:paste');
+        if (pastePrevented || activeNow()) {
+          pasteAttempted = true;
+          const tile = await awaitNative(readyTile, current, remainingMs());
+          if (tile && current()) return finishWithTile(tile);
+          if (!current()) return failGeminiUpload('draft-changed:paste');
+          return failGeminiUpload(tileTimeoutTag('paste'));
+        }
+      }
+      let dropAttempted = false;
+      if (!hasComposerAttachments() && typeof DragEvent === 'function' && remainingMs() > 0) {
+        let dropPrevented = false;
+        let overPrevented = false;
+        let dragDispatched = false;
+        const leaveDropZone = () => {
+          if (!dragDispatched) return;
+          try { dropZone.dispatchEvent(new DragEvent('dragleave', { bubbles: true, cancelable: true })); } catch { /* ignore */ }
+        };
+        try {
+          const transfer = makeFileTransfer(file);
+          const enterEv = buildTransferEvent(DragEvent, 'dragenter', 'dataTransfer', transfer);
+          const overEv = buildTransferEvent(DragEvent, 'dragover', 'dataTransfer', transfer);
+          const dropEv = buildTransferEvent(DragEvent, 'drop', 'dataTransfer', transfer);
+          if (enterEv && overEv && dropEv) {
+            dragDispatched = true;
+            dropZone.dispatchEvent(enterEv);
+            dropZone.dispatchEvent(overEv);
+            dropZone.dispatchEvent(dropEv);
+            overPrevented = Boolean(overEv.defaultPrevented);
+            dropPrevented = Boolean(dropEv.defaultPrevented);
+          }
+        } catch { dropPrevented = false; overPrevented = false; }
+        if (!current()) { leaveDropZone(); return failGeminiUpload('draft-changed:drop'); }
+        const strongSignal = dropPrevented || overPrevented || activeNow();
+        if (strongSignal || explicitZone) {
+          let waitFull = strongSignal;
+          if (!waitFull) {
+            const sawActivity = await awaitNative(() => (readyTile() || activeNow()) ? true : null, current, Math.min(remainingMs(), 4_000));
+            if (!current()) { leaveDropZone(); return failGeminiUpload('draft-changed:drop'); }
+            waitFull = Boolean(sawActivity);
+          }
+          if (waitFull) {
+            dropAttempted = true;
+            const tile = await awaitNative(readyTile, current, remainingMs());
+            if (tile && current()) return finishWithTile(tile);
+            leaveDropZone();
+            if (!current()) return failGeminiUpload('draft-changed:drop');
+            return failGeminiUpload(tileTimeoutTag('drop'));
+          }
+        }
+        leaveDropZone();
+      }
+      return failGeminiUpload(`no-file-input-or-transfer-accepted:zone=${explicitZone ? 1 : 0}:paste=${pasteAttempted ? 1 : 0}:drop=${dropAttempted ? 1 : 0}`);
+    };
     const taskBusyActive = () => safe(() => {
       const indicators = safeRuleQueryAll(document, 'taskBusyIndicator')
         .filter(node => !hasForbiddenErrorAncestor(node) && visible(node));
@@ -809,27 +1135,53 @@ var CLF_DOM = (() => {
     };
     const clearPromptExact = value => safe(() => clearEditor(composer(), value), false);
     const captureComposerDraft = (value, stillCurrent = () => true) => {
-      let box = composer(), touched = false, rebound = false;
+      let box = composer(), touched = false, rebound = false, ownedAttachments = [], ownedAttachmentNames = [];
       const onEdit = event => { if (event?.isTrusted) touched = true; };
+      // A trusted edit on a replacement editor must be seen even before the
+      // one allowed rebind; otherwise a remount could hide the person's input.
+      const onDocumentEdit = event => {
+        const currentBox = composer();
+        if (event?.isTrusted && currentBox &&
+            (event.target === currentBox || currentBox.contains?.(event.target) || attachmentHost()?.contains?.(event.target))) touched = true;
+      };
       const events = ['input', 'change', 'keydown', 'pointerdown', 'paste', 'drop'];
-      for (const name of events) box?.addEventListener?.(name, onEdit, true);
-      const current = () => !touched && Boolean(stillCurrent()) && composer() === box && box?.isConnected !== false &&
-        compact(composerAuthoredText()) === compact(value);
+      for (const name of events) {
+        box?.addEventListener?.(name, onEdit, true);
+        document.addEventListener?.(name, onDocumentEdit, true);
+      }
+      const failureReason = () => {
+        if (!stillCurrent()) return 'draft-route-changed';
+        if (touched) return 'draft-user-edited';
+        const live = composer();
+        if (!live) return 'draft-editor-missing';
+        if (compact(composerAuthoredText()) !== compact(value)) return 'draft-text-mismatch';
+        if (live !== box || box?.isConnected === false) return 'draft-editor-remounted';
+        const tiles = attachmentTiles(attachmentHost());
+        if (tiles.length !== ownedAttachments.length || tiles.some((tile, index) => tile !== ownedAttachments[index] || !tileHasName(tile, ownedAttachmentNames[index])) ||
+            attachmentBusy(attachmentHost()) || (!ownedAttachments.length && hasComposerAttachments())) return 'draft-attachments-changed';
+        return null;
+      };
+      const current = () => failureReason() === null;
       const remove = () => { for (const name of events) box?.removeEventListener?.(name, onEdit, true); };
       return {
-        attachments() {},
+        attachments(nodes, names) { if (!touched && stillCurrent()) { ownedAttachments = [...nodes]; ownedAttachmentNames = [...names]; } },
         current,
-        async clear() { return current() && clearPromptExact(value); },
+        failureReason,
+        async clear() { return !ownedAttachments.length && current() && clearPromptExact(value); },
         rebind() {
-          if (rebound || touched || !stillCurrent()) return false;
+          if (rebound || touched || ownedAttachments.length || hasComposerAttachments() || !stillCurrent()) return false;
           const replacement = composer();
-          if (!replacement || replacement === box || compact(cleanText(replacement.innerText ?? replacement.textContent)) !== compact(value)) return false;
+          if (!replacement || replacement === box || box?.isConnected !== false || replacement.isConnected === false ||
+              compact(cleanText(replacement.innerText ?? replacement.textContent)) !== compact(value)) return false;
           remove(); box = replacement; rebound = true;
           for (const name of events) box?.addEventListener?.(name, onEdit, true);
           return current();
         },
-        dispose: remove,
-        withdraw() { return !touched && clearPromptExact(value); }
+        dispose() {
+          remove();
+          for (const name of events) document.removeEventListener?.(name, onDocumentEdit, true);
+        },
+        withdraw() { return !touched && !ownedAttachments.length && !hasComposerAttachments() && clearPromptExact(value); }
       };
     };
     const stopGeneration = stillCurrent => {
@@ -1265,7 +1617,7 @@ var CLF_DOM = (() => {
     const resolveRequestedGeminiTarget = (model, options = {}) => {
       const explicitModeId = safeModeId(options?.targetModeId);
       const raw = typeof model === 'string' ? model.trim() : '';
-      const prefixedModeId = /^(?:pro|ultra):([A-Za-z0-9._:-]{1,128})$/i.exec(raw);
+      const prefixedModeId = /^(?:pro|ultra|education):([A-Za-z0-9._:-]{1,128})$/i.exec(raw);
       const targetModeId = explicitModeId || (prefixedModeId ? safeModeId(prefixedModeId[1]) : null);
       const legacy = {
         neon: { generation: 4, slug: 'neon', requireArgonId: false },
@@ -1282,7 +1634,7 @@ var CLF_DOM = (() => {
           requireArgonId: item.requireArgonId
         };
       }
-      const tieredGen = /^(?:(?:pro|ultra)-)?g([0-9]{1,2})-([a-z][a-z0-9-]{1,47})$/i.exec(raw);
+      const tieredGen = /^(?:(?:pro|ultra|education)-)?g([0-9]{1,2})-([a-z][a-z0-9-]{1,47})$/i.exec(raw);
       if (tieredGen) {
         const gen = Number(tieredGen[1]);
         if (gen < 2) return null;
@@ -1290,7 +1642,7 @@ var CLF_DOM = (() => {
         if (GEMINI_LABEL_STOPWORDS.has(slug)) return null;
         return { targetModeId, generation: gen, slug, requireArgonId: false };
       }
-      const tieredGenless = /^(?:(?:pro|ultra)-)?ng-([a-z][a-z0-9-]{1,47})$/i.exec(raw);
+      const tieredGenless = /^(?:(?:pro|ultra|education)-)?ng-([a-z][a-z0-9-]{1,47})$/i.exec(raw);
       if (tieredGenless) {
         const slug = tieredGenless[1].toLowerCase();
         if (GEMINI_LABEL_STOPWORDS.has(slug)) return null;
@@ -1317,7 +1669,7 @@ var CLF_DOM = (() => {
           requireArgonId: false
         } : null;
       }
-      const strippedTier = /^(?:pro|ultra)-([a-z][a-z0-9-]{1,47})$/i.exec(raw)?.[1] ?? raw;
+      const strippedTier = /^(?:pro|ultra|education)-([a-z][a-z0-9-]{1,47})$/i.exec(raw)?.[1] ?? raw;
       const parsed = parseGeminiNativeModelLabel(strippedTier);
       if (!parsed) return targetModeId ? { targetModeId, generation: optGen, slug: optParsed?.slug ?? null, requireArgonId: false } : null;
       return {
@@ -1460,7 +1812,7 @@ var CLF_DOM = (() => {
       };
       const observer = typeof MutationObserver === 'function' ? new MutationObserver(check) : null;
       observer?.observe(document.documentElement, { childList: true, subtree: true, attributes: true,
-        attributeFilter: ['class', 'aria-expanded', 'aria-checked', 'aria-controls', 'aria-hidden', 'aria-pressed', 'aria-selected'] });
+        attributeFilter: ['class', 'data-visible', 'aria-expanded', 'aria-checked', 'aria-controls', 'aria-hidden', 'aria-pressed', 'aria-selected', 'aria-busy', 'aria-describedby', 'aria-label', 'disabled', 'aria-disabled', 'data-file-name', 'title'] });
       timer = setTimeout(() => finish(null), timeoutMs);
       // Angular can commit a state update after a menu re-render without a
       // matching mutation on the currently observed subtree. Bounded polling
@@ -1525,35 +1877,116 @@ var CLF_DOM = (() => {
       }, current, timeoutMs);
       return Boolean(confirmed && current());
     };
+    const isOverlayDialogOpen = () => safe(() => safeQueryAll(document,
+      '.cdk-overlay-container [role="dialog"], .cdk-overlay-container [role="alertdialog"]')
+      .some(node => visible(node) && node.isConnected !== false), false);
+    const isModeOverlayOpen = () => Boolean(
+      thinkingRoot() || nativeModeMenu() || nativeModeMenuState() === 'open' ||
+      geminiNativeModeRadios().length > 0
+    );
+    const clickUniqueModeBackdrop = () => safe(() => {
+      if (!isModeOverlayOpen() || isOverlayDialogOpen()) return false;
+      const backdrops = safeQueryAll(document, '.cdk-overlay-container .cdk-overlay-backdrop')
+        .filter(node => visible(node) && node.isConnected !== false);
+      if (backdrops.length !== 1) return false;
+      backdrops[0].click();
+      return true;
+    }, false);
+    const dispatchEscapeDismiss = ({ preferRootMenu = false } = {}) => safe(() => {
+      const target = (preferRootMenu ? null : thinkingRoot()) || nativeModeMenu() || modePicker() ||
+        document.activeElement || document.body || document;
+      const KeyEvent = target?.ownerDocument?.defaultView?.KeyboardEvent ||
+        (typeof KeyboardEvent === 'function' ? KeyboardEvent : null);
+      if (!target?.dispatchEvent || !KeyEvent) return;
+      target.dispatchEvent(new KeyEvent('keydown', {
+        key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true
+      }));
+    }, undefined);
+    // Non-destructively clears a stuck/empty mode overlay (e.g. stale aria-expanded="true"
+    // or leftover nested Thinking submenu with 0 visible [data-mode-id] radios). Never clicks
+    // any model or effort radio, and fails closed if a modal dialog is visible.
+    const resetStuckEmptyModeMenu = async current => {
+      if (!current() || isOverlayDialogOpen()) return false;
+      const populated = () => nativeModeMenuState() === 'open' && geminiNativeModeRadios().length > 0;
+      const closed = () => nativeModeMenuState() === 'closed' && !isModeOverlayOpen();
+      const settled = () => populated() || closed();
+      for (let esc = 0; esc < 2 && current() && !settled(); esc++) {
+        const hadThinking = Boolean(thinkingRoot());
+        dispatchEscapeDismiss({ preferRootMenu: esc > 0 });
+        if (settled()) break;
+        await awaitNative(
+          () => (settled() || (esc === 0 && hadThinking && !thinkingRoot())) ? true : null,
+          current, 250
+        );
+      }
+      if (!current()) return false;
+      if (!settled() && clickUniqueModeBackdrop()) {
+        await awaitNative(() => settled() ? true : null, current, 350);
+      }
+      if (!current()) return false;
+      if (!settled() && !isOverlayDialogOpen() && nativeModeMenuState() === 'open') {
+        const btn = modePicker();
+        if (btn && visible(btn) && btn.isConnected !== false) {
+          btn.click();
+          await awaitNative(() => settled() ? true : null, current, 400);
+        }
+      }
+      return Boolean(current() && settled());
+    };
     const openNativeModeMenu = async current => {
       if (!current()) return false;
       if (geminiNativeModeRadios().length > 0 && nativeModeMenuState() === 'open') return true;
+      // A prior turn (e.g. after Compact & Resume or Thinking submenu dismissal) can leave
+      // aria-expanded="true" or an empty/nested overlay with 0 visible mode radios. Briefly
+      // allow legitimate Angular population first; if still empty, dismiss non-destructively
+      // once before clicking the picker open.
+      if (isModeOverlayOpen() && geminiNativeModeRadios().length === 0) {
+        if (await awaitNative(() => nativeModeMenuState() === 'open' && geminiNativeModeRadios().length ? true : null, current, 450)) {
+          return true;
+        }
+        if (!current() || !await resetStuckEmptyModeMenu(current)) return false;
+        if (geminiNativeModeRadios().length > 0 && nativeModeMenuState() === 'open') return true;
+      }
       // Immediately after an Angular Thinking selection the native button can
       // report collapsed while its click handler is still settling. One click
-      // can be ignored. Retry only the *same provider-owned picker control*
-      // when it remains demonstrably collapsed; never toggle an open menu.
+      // can be ignored, or open an empty/nested overlay on a resumed/woken tab.
+      // Retry only the *same provider-owned picker control*; never click a radio.
+      let resetAfterEmptyClick = false;
       for (let attempt = 0; attempt < 2 && current(); attempt++) {
         const button = modePicker();
         if (!button || !visible(button) || button.isConnected === false) return false;
         if (nativeModeMenuState() === 'open') {
-          return !!await awaitNative(() => geminiNativeModeRadios().length ? true : null, current, 900);
+          if (await awaitNative(() => geminiNativeModeRadios().length ? true : null, current, 450)) return true;
+          if (!current() || resetAfterEmptyClick || !await resetStuckEmptyModeMenu(current)) return false;
+          resetAfterEmptyClick = true;
+          if (geminiNativeModeRadios().length > 0 && nativeModeMenuState() === 'open') return true;
+          continue;
         }
         if (nativeModeMenuState() !== 'closed') return false;
         button.click();
-        if (await awaitNative(() => nativeModeMenuState() === 'open' && geminiNativeModeRadios().length ? true : null, current, 1100)) return true;
-        if (!current() || nativeModeMenuState() !== 'closed') return false;
+        if (await awaitNative(() => nativeModeMenuState() === 'open' && geminiNativeModeRadios().length ? true : null, current, 1800)) return true;
+        if (!current()) return false;
+        if (nativeModeMenuState() !== 'closed' || isModeOverlayOpen()) {
+          if (attempt === 0 && !resetAfterEmptyClick && await resetStuckEmptyModeMenu(current)) {
+            resetAfterEmptyClick = true;
+            if (geminiNativeModeRadios().length > 0 && nativeModeMenuState() === 'open') return true;
+            await new Promise(resolve => setTimeout(resolve, 160));
+            continue;
+          }
+          return false;
+        }
         await new Promise(resolve => setTimeout(resolve, 160));
       }
       return false;
     };
     const openNativeThinkingMenu = async current => {
-      if (!await openNativeModeMenu(current)) return false;
       for (let attempt = 0; attempt < 2 && current(); attempt++) {
-        const trigger = nativeThinkingTrigger();
+        if (!await openNativeModeMenu(current)) return false;
+        const trigger = await awaitNative(() => nativeThinkingTrigger(), current, 1000);
         if (!trigger || trigger.getAttribute('aria-disabled') === 'true') return false;
         if (thinkingRoot() && nativeRadios(thinkingRoot()).length) return true;
         trigger.click();
-        if (await awaitNative(() => thinkingRoot() && nativeRadios(thinkingRoot()).length, current, 1500)) return true;
+        if (await awaitNative(() => thinkingRoot() && nativeRadios(thinkingRoot()).length, current, 1800)) return true;
         if (!current()) return false;
         await new Promise(resolve => setTimeout(resolve, 150));
       }
@@ -1562,26 +1995,72 @@ var CLF_DOM = (() => {
     // A Thinking radio can commit its checked state *before* Angular finishes
     // closing the popup. Never mistake the old still-mounted submenu for a
     // freshly reopened verification surface, or toggle its trigger mid-close.
-    const reopenNativeThinkingMenu = async current => {
+    const reopenNativeThinkingMenu = async (current, { expectAutoClose = true } = {}) => {
       if (!current()) return false;
       const closed = () => nativeModeMenuState() === 'closed' &&
-        geminiNativeModeRadios().length === 0;
-      if (!closed()) await awaitNative(() => closed() ? true : null, current, 650);
+        geminiNativeModeRadios().length === 0 &&
+        !thinkingRoot();
+      if (expectAutoClose && !closed()) {
+        await awaitNative(() => closed() ? true : null, current, 650);
+      }
       if (!current()) return false;
       if (!closed()) {
         const button = modePicker();
         // Only a uniquely mounted, visibly expanded native picker may be
         // dismissed by its own button. No model or effort radio is clicked.
-        if (!button || !visible(button) || nativeModeMenuState() !== 'open') return false;
-        button.click();
-        if (!await awaitNative(() => closed() ? true : null, current, 1400)) return false;
+        if (button && visible(button) && nativeModeMenuState() === 'open') {
+          button.click();
+          await awaitNative(() => closed() ? true : null, current, 1000);
+        }
       }
+      // In Angular Material CDK overlays with a nested Thinking submenu open,
+      // clicking modePicker() underneath the overlay backdrop can be ignored or
+      // close only the submenu. Send up to two non-destructive Escape keydowns
+      // (never clicking any model or effort radio), then check for a real close.
+      for (let esc = 0; esc < 2 && current() && !closed(); esc++) {
+        const hadThinking = Boolean(thinkingRoot());
+        dispatchEscapeDismiss({ preferRootMenu: esc > 0 });
+        await awaitNative(
+          () => (closed() || (esc === 0 && hadThinking && !thinkingRoot())) ? true : null,
+          current, 900
+        );
+        if (closed()) break;
+      }
+      if (!current()) return false;
+      if (!closed() && clickUniqueModeBackdrop()) {
+        await awaitNative(() => closed() ? true : null, current, 900);
+      }
+      if (!current() || !closed()) return false;
       return !!(await openNativeThinkingMenu(current));
     };
-    const dismissModePicker = () => safe(() => {
-      const button = modePicker();
-      button?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    }, undefined);
+    const dismissModePicker = async () => {
+      try {
+        if (!isModeOverlayOpen()) return;
+        const startPath = String(location.pathname || '');
+        const stillHere = () => String(location.pathname || '') === startPath;
+        for (let esc = 0; esc < 2 && stillHere() && isModeOverlayOpen(); esc++) {
+          const hadThinking = Boolean(thinkingRoot());
+          dispatchEscapeDismiss({ preferRootMenu: esc > 0 });
+          if (!isModeOverlayOpen()) return;
+          await awaitNative(
+            () => (!isModeOverlayOpen() || (esc === 0 && hadThinking && !thinkingRoot())) ? true : null,
+            stillHere, 120
+          );
+        }
+        if (!stillHere() || !isModeOverlayOpen()) return;
+        if (clickUniqueModeBackdrop()) {
+          await awaitNative(() => !isModeOverlayOpen() ? true : null, stillHere, 300);
+          return;
+        }
+        if (!isOverlayDialogOpen() && nativeModeMenuState() === 'open') {
+          const btn = modePicker();
+          if (btn && visible(btn) && btn.isConnected !== false) {
+            btn.click();
+            await awaitNative(() => !isModeOverlayOpen() ? true : null, stillHere, 250);
+          }
+        }
+      } catch { /* Non-destructive cleanup must never mask selection outcome. */ }
+    };
     let geminiModelSelectionWhy = '';
     const selectGeminiModelSettings = async (model, effort, stillCurrent = () => true, diagnostic, options = {}) => {
       geminiModelSelectionWhy = '';
@@ -1721,7 +2200,9 @@ var CLF_DOM = (() => {
           if (!await openNativeThinkingMenu(current)) return refuse('thinking_menu_unavailable');
           const desiredLevel = await awaitNative(() => nativeThinking(effort), current);
           if (!desiredLevel || desiredLevel.getAttribute('aria-disabled') === 'true' || !current()) return refuse('native_thinking_unavailable');
+          let thinkingClicked = false;
           if (desiredLevel.getAttribute('aria-checked') !== 'true') {
+            thinkingClicked = true;
             desiredLevel.click();
             report('thinking-clicked');
             await awaitNative(() => {
@@ -1730,7 +2211,7 @@ var CLF_DOM = (() => {
             }, current, 1200);
           }
           report('thinking-reopening');
-          if (!await reopenNativeThinkingMenu(current)) return refuse('thinking_menu_reopen_failed');
+          if (!await reopenNativeThinkingMenu(current, { expectAutoClose: thinkingClicked })) return refuse('thinking_menu_reopen_failed');
           const provenLevel = await awaitNative(() => {
             const level = nativeThinking(effort);
             return level?.getAttribute('aria-checked') === 'true' ? level : null;
@@ -1746,7 +2227,7 @@ var CLF_DOM = (() => {
         if (!composerWritable() || composerAuthoredText().trim()) return refuse('composer_changed_after_selection');
         report('verified');
         return true;
-      } finally { dismissModePicker(); }
+      } finally { await dismissModePicker(); }
     };
 
     // The request nonce and same-document checks mirror fiber.js. This reply is a bounded
@@ -1795,11 +2276,14 @@ var CLF_DOM = (() => {
       enterProject: no,
       visibleModelSelection: none,
       inspectModelSettings: async () => null,
-      uploadImages: async (images, stillCurrent = () => true, _draft = null, files = []) =>
-        (!images?.length && !files.length && stillCurrent()),
+      uploadImages,
+      uploadFailureReason: () => geminiUploadFailureWhy,
       captureComposerDraft,
-      hasComposerAttachments: no,
-      composerAttachmentNames: empty,
+      hasComposerAttachments,
+      composerAttachmentNames,
+      matchesUserAttachments,
+      captureUserAttachments,
+      matchesUserAttachmentReceipt,
       pluginRefreshView: async () => null,
       setConnectorNames: () => undefined,
       setConnectorApps: () => undefined,
@@ -1931,7 +2415,7 @@ var CLF_DOM = (() => {
   }
 
   // Wire framing matches shared/user-prompt.ts; neither reader changes provider text.
-  const promptContinuation = value => /^\[\[CLF-(?:HANDOFF|RESUME):[A-Za-z0-9_-]{16,64}\]\]\n\n/.exec(value)?.[0] ?? '';
+  function promptContinuation(value) { return /^\[\[CLF-(?:HANDOFF|RESUME):[A-Za-z0-9_-]{16,64}\]\]\n\n/.exec(value)?.[0] ?? ''; }
   // The composer treats what it is given as Markdown source and escapes it on readback: a
   // backslash before ASCII punctuation, and one before a newline for a hard line break. The
   // frame is punctuation and newlines almost entirely, so an escaped readback matches none of
@@ -1939,7 +2423,7 @@ var CLF_DOM = (() => {
   // exactly first, as everywhere else; only a frame that cannot be read as sent is read as one
   // the page escaped. It also writes an indented line's first space as `&#x20;` (#821).
   // Keep in sync with asTyped() in shared/user-prompt.ts.
-  const promptAsTyped = value => value.replace(/\\\n/g, '\n').replace(/\\([!-/:-@[-`{-~])/g, '$1').replace(/(^|\n)&#x20;/g, '$1 ');
+  function promptAsTyped(value) { return value.replace(/\\\n/g, '\n').replace(/\\([!-/:-@[-`{-~])/g, '$1').replace(/(^|\n)&#x20;/g, '$1 '); }
   function readPromptFrame(value) {
     const identity = promptContinuation(value);
     const header = /^\[\[COS_CONTEXT:(\d{1,6})\]\]\n/.exec(value.slice(identity.length));
@@ -1948,12 +2432,23 @@ var CLF_DOM = (() => {
     const boundary = '\n[[/COS_CONTEXT]]\n\n';
     return value.startsWith(boundary, end) ? identity + value.slice(end + boundary.length) : null;
   }
-  function userPromptText(value) {
+  // Shared by Gemini and ChatGPT, even though the Gemini shim returns earlier.
+  // Keep the contract in sync with shared/user-prompt.ts.
+  function userPromptText(value, knownSource) {
     value = value.replace(/\r\n?/g, '\n');
     const exact = readPromptFrame(value);
     if (exact !== null) return exact;
     const typed = promptAsTyped(value);
-    return typed === value ? null : readPromptFrame(typed);
+    const unescaped = typed === value ? null : readPromptFrame(typed);
+    if (unescaped !== null) return unescaped;
+    if (knownSource !== undefined && !value.includes('\n')) {
+      const source = knownSource.replace(/\r\n?/g, '\n');
+      const authored = readPromptFrame(source);
+      const folded = text => text.replace(/\s+/g, ' ').trim();
+      if (authored !== null && (folded(value) === folded(source) ||
+          folded(value) === folded(source.replace(/\n/g, '')))) return authored;
+    }
+    return null;
   }
   function presentUserPrompts(readUserText) {
     return safe(() => {
@@ -3783,7 +4278,7 @@ var CLF_DOM = (() => {
    * The closing sentence every worker wake ends with (src/main/agents.ts planRevivalText), compared
    * without whitespace: ProseMirror's textContent drops the paragraph break before it.
    */
-  const REVIVAL_RESIDUE = new RegExp('\\(ChatOnSteroids:youarestill[A-Za-z0-9_-]{1,40}inthesamerun,' +
+  const REVIVAL_RESIDUE = new RegExp('\\((?:GemForge|ChatOnSteroids):youarestill[A-Za-z0-9_-]{1,40}inthesamerun,' +
     'andthisistheprimeagenttalkingtoyouagaininthechatyoualreadyknow\\.' +
     'Pickupfromwhatyoudidherebeforeratherthanstartingover\\.' +
     // With a connector suffix the sentence names this computer's Core: "the agents tool of … (Windows): ".

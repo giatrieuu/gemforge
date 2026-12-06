@@ -20,12 +20,13 @@ const config = await import('../src/main/config.js');
 const api = await import('../src/main/control-api.js');
 const broker = await import('../src/main/agents.js');
 const durable = await import('../src/main/durable.js');
-const { addProject } = await import('../src/main/projects.js');
+const { addProject, ensureWorkerSessionProject } = await import('../src/main/projects.js');
+const { observeRequestCorrelation, resetCorrelationRegistryForTests } = await import('../src/main/session/correlation.js');
 const { resetWorkspaces } = await import('../src/main/workspace.js');
 const { createRegistrar } = await import('../src/main/mcp/kernel.js');
 const { registerCoreTools } = await import('../src/main/mcp/tools-core.js');
 const { emptyEvidence, runInCallContext } = await import('../src/main/mcp/call-context.js');
-const { appendEvent, createSession, initSessionStore, observeSessionModel, resetSessionStoreForTests, upsertMessageEvent } = await import('../src/main/session/store.js');
+const { appendEvent, createSession, getSession, initSessionStore, observeSessionModel, resetSessionStoreForTests, upsertMessageEvent } = await import('../src/main/session/store.js');
 const { initSecretsPath } = await import('../src/main/secrets.js');
 const ownerId = '11111111-1111-4111-8111-111111111111';
 let directory: string;
@@ -413,4 +414,116 @@ it.each(['actions', 'workers'])('withholds worker status if %s are revoked while
   });
   expect((await worker('reports', { ownerId, runId: spawn.runId })).body.messages)
     .toMatchObject([{ text: expect.stringContaining('retained after revocation') }]);
+});
+
+it('binds localOwnerId worker sessions to their spawn projectId under Project Lock and retains binding across restart', async () => {
+  const rootDir = path.join(directory, 'proj-lock-root');
+  const projDir = path.join(rootDir, 'demo');
+  await fs.mkdir(projDir, { recursive: true });
+  await fs.writeFile(path.join(projDir, 'hello.txt'), 'SENTINEL_OK\n', 'utf8');
+  const prev = config.getConfig();
+  await config.saveConfig({
+    ...prev,
+    roots: [{ name: 'project', path: rootDir }],
+    ui: { ...prev.ui, projectLock: true },
+    controlApi: { enabled: true, allowActions: true },
+    multiAgent: { ...prev.multiAgent, enabled: true, allowUnattributedCalls: false, autoWorktrees: false }
+  });
+  resetCorrelationRegistryForTests();
+  try {
+    const project = await addProject(projDir, { chatgpt: 'later' });
+    const spawn = await worker('spawn', {
+      ownerId,
+      projectId: project.id,
+      workers: [{ provider: 'chatgpt', model: 'gpt-6-2', reasoning_effort: 'xhigh', task: 'Read hello.txt' }]
+    });
+    expect(spawn.status, JSON.stringify(spawn.body)).toBe(202);
+    const runId = spawn.body.runId as string;
+    const convId = '6b149fee-025c-83ec-b16c-0fce752fce6d';
+    const reqId = '3744fbda-73c5-494b-b87c-91dc9a3988a0';
+    broker.bindConversation('worker-1', convId, runId);
+    const session = await createSession({ title: 'ChatGPT worker', conversationId: convId, provider: 'chatgpt' });
+    observeRequestCorrelation({
+      requestId: reqId,
+      conversationId: convId,
+      sessionId: session.id,
+      messageId: 'msg-1',
+      tool: 'read',
+      observedAt: Date.now()
+    });
+
+    await expect(ensureWorkerSessionProject({
+      conversationId: convId,
+      sessionId: session.id,
+      requestId: reqId,
+      runId,
+      setupProfileId: 'default'
+    })).resolves.toBeUndefined();
+
+    const bound = await getSession(session.id);
+    expect(bound?.projectId).toBe(project.id);
+    expect(bound?.origin).toMatchObject({ kind: 'worker', fromSessionId: null, agentId: 'worker-1' });
+
+    // Survives durable swarm snapshot & restore (active + dormant).
+    const snapshot = broker.snapshotSwarm();
+    broker.resetAgentsForTests();
+    broker.restoreSwarm(snapshot);
+    broker.onSwarmPersistNow(state => durable.writeDurableNow('swarm', state));
+    expect(broker.workerPrimeOwner(convId)).toMatchObject({
+      owned: true,
+      primeConversationId: null,
+      localOwnerId: ownerId,
+      localProjectId: project.id
+    });
+    await expect(ensureWorkerSessionProject({
+      conversationId: convId,
+      sessionId: session.id,
+      requestId: reqId,
+      runId,
+      setupProfileId: 'default'
+    })).resolves.toBeUndefined();
+
+    // Keeps the originally selected localProjectId immutable if a later spawn on the same run names another projectId.
+    const otherDir = path.join(rootDir, 'other');
+    await fs.mkdir(otherDir, { recursive: true });
+    const otherProject = await addProject(otherDir, { chatgpt: 'later' });
+    const repeated = await worker('spawn', {
+      ownerId,
+      runId,
+      projectId: otherProject.id,
+      workers: [{ provider: 'chatgpt', model: 'gpt-6-2', reasoning_effort: 'xhigh', task: 'Read hello.txt' }]
+    });
+    expect(repeated.status).toBe(202);
+    expect(broker.workerPrimeOwner(convId).localProjectId).toBe(project.id);
+
+    // Fails closed when spawned WITHOUT projectId and WITHOUT managed worktree while Project Lock is ON.
+    const ownerNoProj = '33333333-3333-4333-8333-333333333333';
+    const bareSpawn = await worker('spawn', {
+      ownerId: ownerNoProj,
+      workers: [{ task: 'No project bound' }]
+    });
+    expect(bareSpawn.status).toBe(202);
+    const bareConv = '6b149fee-025c-83ec-b16c-0fce752fce6e';
+    const bareReq = '3744fbda-73c5-494b-b87c-91dc9a3988a1';
+    broker.bindConversation('worker-1', bareConv, bareSpawn.body.runId);
+    const bareSession = await createSession({ title: 'Bare worker', conversationId: bareConv, provider: 'chatgpt' });
+    observeRequestCorrelation({
+      requestId: bareReq,
+      conversationId: bareConv,
+      sessionId: bareSession.id,
+      messageId: 'msg-2',
+      tool: 'read',
+      observedAt: Date.now()
+    });
+    await expect(ensureWorkerSessionProject({
+      conversationId: bareConv,
+      sessionId: bareSession.id,
+      requestId: bareReq,
+      runId: bareSpawn.body.runId,
+      setupProfileId: 'default'
+    })).rejects.toThrow(/PROJECT_LOCK_ACTIVE/);
+  } finally {
+    resetCorrelationRegistryForTests();
+    await config.saveConfig(prev);
+  }
 });

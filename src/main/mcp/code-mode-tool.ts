@@ -1,10 +1,22 @@
 import { currentCall, type CallContext } from './call-context.js';
 import { getConfig } from '../config.js';
 import { guard, failIdentity, type SurfaceRegistrar, type ToolResult } from './kernel.js';
+import { inboundIsLocalBridge } from './inbound.js';
+import { getGeminiPrimeExecGuard, type GeminiPrimeExecGuard } from './gemini-prime-exec-guard.js';
 import { codeModeSchema, runCodeMode, CODE_MODE_LIMITS, type CodeModeTool, type CodeModeOptions } from './code-mode-runtime.js';
 import { toolDeclaration } from './tool-declarations.js';
 import { SURFACES, surfaceDefinition, type SurfaceId } from './surfaces.js';
 import { connectorsSharingTunnel } from '../../shared/tunnel-ids.js';
+
+export type ExtraLocalBridgeCodeModeTool = {
+  description: CodeModeTool;
+  invoke: (args: unknown, parent: CallContext) => Promise<ToolResult>;
+};
+
+export type CodeModeHandlerOptions = CodeModeOptions & {
+  resolveChildPolicy?: (parent: CallContext) => GeminiPrimeExecGuard | null;
+  extraLocalBridgeTools?: () => ExtraLocalBridgeCodeModeTool[];
+};
 
 /** Contract checked against OpenAI Codex 634ebc1865c6ac840ed3ba118f040d527bf4b55d,
  * code-mode-protocol/src/description.rs and core/src/tools/code_mode/execute_spec.rs.
@@ -56,7 +68,7 @@ export function unknownToolNote(surface: SurfaceId, unknown: readonly string[]):
 
 export function codeModeHandler(
   getTools: () => CodeModeTool[], invoke: (name: string, args: unknown, parent: CallContext) => Promise<ToolResult>,
-  options: CodeModeOptions = {}
+  options: CodeModeHandlerOptions = {}
 ): (args: { code: string }) => Promise<ToolResult> {
   return ({ code }) => guard('exec', async () => {
     const parent = currentCall();
@@ -65,16 +77,64 @@ export function codeModeHandler(
       !allowUnattributed)) {
       return failIdentity('CALLER_IDENTITY_REQUIRED: code mode needs exact companion chat/session proof or Allow unattributed calls enabled in app settings. No JavaScript or nested tool ran.');
     }
-    const tools = getTools().filter(tool => tool.name !== 'exec');
-    const result = await runCodeMode(code, tools, (name, args) => invoke(name, args, parent), CODE_MODE_LIMITS, options);
+    const localBridgeCore = options.surface === 'core' && inboundIsLocalBridge();
+    const policy = options.resolveChildPolicy?.(parent) ??
+      (localBridgeCore ? getGeminiPrimeExecGuard(parent.caller.requestId) : null);
+    if (localBridgeCore && !policy) {
+      return failIdentity('GEMINI_PRIME_EXEC_GUARD_REQUIRED: Gemini Prime read-only code mode requires an active bridge policy guard.');
+    }
+    const baseTools = getTools().filter(tool => tool.name !== 'exec');
+    const extraTools = new Map<string, ExtraLocalBridgeCodeModeTool>();
+    if (localBridgeCore && policy && options.extraLocalBridgeTools) {
+      const existing = new Set(baseTools.map(tool => tool.name));
+      for (const extra of options.extraLocalBridgeTools()) {
+        if (extra.description.name === 'exec' || existing.has(extra.description.name)) continue;
+        if (!policy.allowedTools.has(extra.description.name)) continue;
+        existing.add(extra.description.name);
+        extraTools.set(extra.description.name, extra);
+      }
+    }
+    const tools = policy
+      ? [
+          ...baseTools.filter(tool => policy.allowedTools.has(tool.name)),
+          ...[...extraTools.values()].map(entry => entry.description)
+        ]
+      : baseTools;
+    const runtimeOptions: CodeModeOptions = policy
+      ? { windowsDesktop: options.windowsDesktop, surface: options.surface, allowedTools: policy.allowedTools }
+      : { windowsDesktop: options.windowsDesktop, surface: options.surface };
+    const guardedInvoke = policy
+      ? async (name: string, args: unknown): Promise<ToolResult> => {
+          const reason = await policy.validateChild(name, args);
+          if (reason !== null) {
+            return {
+              isError: true,
+              content: [{
+                type: 'text',
+                text: reason.startsWith('GEMINI_PRIME_EXEC_CHILD_REVOKED:')
+                  ? reason
+                  : `GEMINI_PRIME_EXEC_CHILD_REVOKED: ${reason}`
+              }]
+            };
+          }
+          const extra = extraTools.get(name);
+          return extra ? extra.invoke(args, parent) : invoke(name, args, parent);
+        }
+      : (name: string, args: unknown) => invoke(name, args, parent);
+    const result = await runCodeMode(code, tools, guardedInvoke, CODE_MODE_LIMITS, runtimeOptions);
     const unknown = options.surface ? unknownToolReferences(code, tools.map(tool => tool.name)) : [];
-    return unknown.length ? { ...result, content: [...result.content, { type: 'text', text: unknownToolNote(options.surface!, unknown) }] } : result;
+    if (!unknown.length) return result;
+    const note = policy
+      ? `UNKNOWN_TOOL_NAMES: this script used tools.${unknown.join(', tools.')}, which are not exposed in Gemini Prime read-only exec; ` +
+        'calling one fails with "not a function". ALL_TOOLS lists the allowed read-only tools; call write, command, plan, agents, desktop, or plugin tools directly.'
+      : unknownToolNote(options.surface!, unknown);
+    return { ...result, content: [...result.content, { type: 'text', text: note }] };
   });
 }
 
 export function registerCodeMode(
   reg: SurfaceRegistrar, invoke: (name: string, args: unknown, parent: CallContext) => Promise<ToolResult>,
-  options: CodeModeOptions = {}
+  options: CodeModeHandlerOptions = {}
 ): void {
   if (!canAddCodeMode(reg.descriptions())) return;
   reg.register('exec', codeModeDeclaration(options), codeModeHandler(() => reg.descriptions(), invoke, options));

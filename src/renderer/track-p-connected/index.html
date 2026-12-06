@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GemForge | Track P</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font: 15px/1.6 system-ui, sans-serif;
+      --background: #f4f7f6;
+      --surface: #fff;
+      --ink: #152e29;
+      --muted: #465b55;
+      --edge: #c9d7d2;
+      --accent: #176951;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --background: #13201d;
+        --surface: #1e2f2a;
+        --ink: #edf5f1;
+        --muted: #bacfc6;
+        --edge: #405b51;
+        --accent: #a0e5c6;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--background); color: var(--ink); }
+    main { max-width: 54rem; margin: 0 auto; padding: clamp(1rem, 4vw, 3rem); }
+    header { border-bottom: 3px solid var(--accent); padding-bottom: 1rem; }
+    h1 { font-size: clamp(1.65rem, 4vw, 2.25rem); line-height: 1.25; margin: 0; }
+    h2 { font-size: 1.15rem; margin: 0 0 .5rem; }
+    p { margin: .5rem 0; color: var(--muted); }
+    #status { color: var(--ink); font-weight: 600; margin: 1.25rem 0; }
+    section { background: var(--surface); border: 1px solid var(--edge); padding: 1.1rem; margin-top: 1rem; }
+    dl { margin: 0; }
+    dl > div { display: grid; grid-template-columns: minmax(7rem, 1fr) minmax(0, 2fr); gap: .75rem; padding: .5rem 0; }
+    dl > div + div { border-top: 1px solid var(--edge); }
+    dt { color: var(--muted); }
+    dd { margin: 0; overflow-wrap: anywhere; }
+    .lock-value { color: var(--accent); font-weight: 650; }
+    .preference-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .65rem 0; }
+    .preference-row select, .preference-row button { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--edge); padding: .35rem .6rem; }
+    #preference-save { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--accent); padding: .45rem .85rem; }
+    #preference-save:disabled { opacity: .6; }
+    [hidden] { display: none !important; }
+    @media (max-width: 420px) {
+      dl > div { grid-template-columns: 1fr; gap: .1rem; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>GemForge · Track P</h1>
+      <p>Local read-only status. No chat or connection controls are available.</p>
+    </header>
+    <p id="status" role="status" aria-live="polite" aria-atomic="true">Reading local status…</p>
+    <div id="details" hidden>
+      <section aria-labelledby="identity-heading">
+        <h2 id="identity-heading">Run identity</h2>
+        <dl>
+          <div><dt>Run ID</dt><dd id="run-id"></dd></div>
+          <div><dt>Project</dt><dd id="project-name"></dd></div>
+        </dl>
+      </section>
+      <section aria-labelledby="security-heading">
+        <h2 id="security-heading">Security</h2>
+        <dl>
+          <div><dt>Project Lock</dt><dd id="project-lock" class="lock-value"></dd></div>
+          <div><dt>Secrets Shield</dt><dd id="secrets-shield" class="lock-value"></dd></div>
+          <div><dt>Read-only</dt><dd id="read-only" class="lock-value"></dd></div>
+        </dl>
+      </section>
+      <section aria-labelledby="availability-heading">
+        <h2 id="availability-heading">Availability</h2>
+        <dl>
+          <div><dt>Transport</dt><dd id="transport">Unavailable in this lane.</dd></div>
+          <div><dt>Extension</dt><dd id="extension">Unavailable in this lane; transport not approved.</dd></div>
+          <div><dt>Model</dt><dd id="model">Unavailable; no model observed.</dd></div>
+          <div><dt>Enrollment</dt><dd id="enrollment">Unavailable; no pairing reported.</dd></div>
+          <div><dt>Settings</dt><dd id="settings">Preference writes not authorized.</dd></div>
+        </dl>
+      </section>
+      <div id="preference-host" hidden></div>
+      <template id="preference-template">
+        <section aria-labelledby="preference-heading">
+          <h2 id="preference-heading">Synthetic preferences</h2>
+          <p>Local fixture only. These settings do not enable connection, model or worker capabilities.</p>
+          <p id="preference-status" role="status" aria-live="polite" aria-atomic="true">Reading committed preferences…</p>
+          <p>Last acknowledged revision: <span id="preference-revision">Unavailable</span></p>
+          <div class="preference-row"><label for="preference-theme">Theme</label><select id="preference-theme" disabled><option value="dark">Dark</option><option value="light">Light</option><option value="system">System</option></select></div>
+          <div class="preference-row"><label for="preference-font">Font size</label><select id="preference-font" disabled><option value="default">Default (14)</option><option value="12">12</option><option value="13">13</option><option value="14">14</option><option value="15">15</option><option value="16">16</option><option value="17">17</option><option value="18">18</option></select></div>
+          <div class="preference-row"><label><input id="preference-dual" type="checkbox" disabled> Dual-Brain Verify — saved intent, inactive</label></div>
+          <div class="preference-row"><label><input id="preference-worker" type="checkbox" disabled> Worker-first — saved intent, inactive</label></div>
+          <div class="preference-row"><label><input id="preference-context" type="checkbox" disabled> Context Mode — saved intent, inactive</label></div>
+          <button id="preference-save" type="button" disabled>Save preferences</button>
+        </section>
+      </template>
+    </div>
+  </main>
+  <script type="module" src="./main.ts"></script>
+</body>
+</html>
+

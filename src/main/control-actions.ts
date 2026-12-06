@@ -1,11 +1,21 @@
 import { z } from 'zod';
 import { serveWorkerAction } from './control-workers.js';
 import { resolveChatModel } from '../shared/chat-models.js';
-import type { ControlApiCancelResult, ControlApiSendResult, ControlApiStopResult } from '../shared/control-api.js';
+import { CHAT_PROVIDERS, normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
+import type {
+  ControlApiCancelResult,
+  ControlApiCompactResult,
+  ControlApiQuitResult,
+  ControlApiSendResult,
+  ControlApiStopResult
+} from '../shared/control-api.js';
+import { normalizeGeminiSuccessorMap, resolveGeminiModel } from '../shared/gemini-models.js';
 import { REASONING_EFFORTS } from '../shared/session.js';
 import type { ReasoningEffort } from '../shared/session.js';
 import { getChatModels } from './chat-models.js';
-import { stopSessionTurn } from './bridge.js';
+import { getGeminiModels } from './gemini-models.js';
+import { mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
+import { compactSession, stopSessionTurn } from './bridge.js';
 import type { SessionControlsView } from './bridge.js';
 import { getConfig } from './config.js';
 import { projectInput, projectLive, RequestError } from './control-reads.js';
@@ -14,6 +24,7 @@ import { deliveryProof, listInputs, sessionInputPolicy } from './session/input.j
 import type { InputArgs, InputEntry } from './session/input.js';
 import { getProject } from './projects.js';
 import { readSession } from './session/read-model.js';
+import { getSession } from './session/store.js';
 import { cancelDesktopInput, sendDesktopInput } from './session/start-input.js';
 
 /**
@@ -45,17 +56,26 @@ const MAX_TEXT = 64_000;
 /** Ids are generated lowercase; another casing would name a second row for the same message. */
 const lowerUuid = z.string().uuid().refine((value) => value === value.toLowerCase(), 'id must be lowercase');
 
+let quitHandler: (() => void) | null = null;
+
+/** Registers the app's own graceful quit trigger (`quitting = true; app.quit()`). */
+export function setControlApiQuitHandler(handler: (() => void) | null): void {
+  quitHandler = handler;
+}
+
 const sendBody = z
   .object({
     id: lowerUuid,
     // Without a session the message starts a new chat (#1349), whose id is the message id.
     sessionId: z.string().regex(/^[0-9a-z-]{8,64}$/).optional(),
+    // Target provider for a new chat (defaults to 'chatgpt' when omitted for backward compatibility).
+    provider: z.enum(CHAT_PROVIDERS).optional(),
     // The project a new chat starts in. An existing chat keeps the one it has.
     projectId: lowerUuid.optional(),
     text: z.string().max(MAX_TEXT).refine((value) => value.trim().length > 0, 'text is empty'),
-    // Consent to a send that would stop the answer ChatGPT is writing right now.
+    // Consent to a send that would stop the answer the chat is writing right now.
     interrupt: z.boolean().optional(),
-    // A model and one of its thinking levels from GET /v1/models, always together, as the composer sends them.
+    // A model and one of its thinking levels, always together, as the composer sends them.
     model: z.string().min(1).max(80).optional(),
     reasoningEffort: z.enum(REASONING_EFFORTS).optional()
   })
@@ -64,17 +84,23 @@ const sendBody = z
   .refine((body) => (body.model === undefined) === (body.reasoningEffort === undefined), { path: ['reasoningEffort'], message: 'model and reasoningEffort go together' });
 
 const cancelBody = z.object({}).strict();
+const compactBody = z.object({}).strict();
+const quitBody = z.object({}).strict();
 
 // Stop names the exact answer it ends (`live.activeTurnId`), so a late request never stops a newer one.
 const stopBody = z.object({ turnId: z.string().min(1).max(256) }).strict();
 
 const CANCEL_ROUTE = /^\/v1\/inputs\/([0-9a-f-]{36})\/cancel$/;
 const STOP_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/stop$/;
+const COMPACT_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/compact$/;
 
 /** Every path an action can arrive on, whatever the id, so one gate can refuse them all alike. */
 export function isActionPath(route: string): boolean {
-  return route === '/v1/inputs' || /^\/v1\/inputs\/[^/]+\/cancel$/.test(route) || /^\/v1\/workers\/[^/]+\/(spawn|message|resume-queued|ack)$/.test(route) ||
-    /^\/v1\/sessions\/[^/]+\/stop$/.test(route);
+  return route === '/v1/inputs' ||
+    route === '/v1/app/quit' ||
+    /^\/v1\/inputs\/[^/]+\/cancel$/.test(route) ||
+    /^\/v1\/workers\/[^/]+\/(spawn|message|resume-queued|ack)$/.test(route) ||
+    /^\/v1\/sessions\/[^/]+\/(stop|compact)$/.test(route);
 }
 
 export interface ActionReply {
@@ -102,7 +128,9 @@ function refusal(error: unknown): RequestError | null {
   if (message.startsWith('One message is already awaiting delivery')) return new RequestError(409, 'busy', 'another message for this chat is still awaiting delivery');
   if (message === 'Message id already belongs to different input') return new RequestError(409, 'id_conflict');
   if (message === 'Unblock this conversation before sending') return new RequestError(409, 'chat_blocked');
-  if (message === 'This recording has no ChatGPT conversation') return new RequestError(409, 'no_chat');
+  if (message === 'This recording has no ChatGPT conversation' || message === 'This recording has no Gemini conversation') {
+    return new RequestError(409, 'no_chat');
+  }
   if (message === 'The message queue is full') return new RequestError(503, 'queue_full');
   if (error instanceof z.ZodError) return new RequestError(400, 'invalid_body');
   return null;
@@ -119,7 +147,7 @@ async function controllable(sessionId: string | null): Promise<void> {
  * The catalog id and a thinking level it offers, checked against the models the app last read from
  * ChatGPT's picker, exactly as the composer only offers those. Without them ChatGPT keeps its own selection.
  */
-function chosenModel(model: string | undefined, effort: ReasoningEffort | undefined): { model: string | null; reasoningEffort: ReasoningEffort | null } {
+function chosenChatModel(model: string | undefined, effort: ReasoningEffort | undefined): { model: string | null; reasoningEffort: ReasoningEffort | null } {
   if (model === undefined || effort === undefined) return { model: null, reasoningEffort: null };
   const catalog = getChatModels();
   if (catalog.state !== 'ready' || !catalog.models.length) {
@@ -131,17 +159,58 @@ function chosenModel(model: string | undefined, effort: ReasoningEffort | undefi
   return { model: choice.id, reasoningEffort: effort };
 }
 
+/** Resolves a Gemini model and thinking effort against the active slot/tier catalog. */
+function chosenGeminiModel(model: string | undefined, effort: ReasoningEffort | undefined): { model: string | null; reasoningEffort: ReasoningEffort | null } {
+  if (model === undefined || effort === undefined) return { model: null, reasoningEffort: null };
+  const catalog = getGeminiModels();
+  const slotId = mainGeminiBrowserOwner.selectedSlot();
+  const activeTier = slotId ? mainGeminiBrowserOwner.slotTier(slotId) : null;
+  const successorMap = normalizeGeminiSuccessorMap(getConfig().ui.geminiSuccessorMap);
+  const resolved = resolveGeminiModel(model, catalog, { activeTier, slotId, successorMap });
+  if (!resolved) {
+    throw new RequestError(409, 'model_unknown', 'the requested Gemini model is not available for the active account');
+  }
+  if (!resolved.efforts.includes(effort)) {
+    throw new RequestError(409, 'effort_unavailable', resolved.id + ' offers ' + resolved.efforts.join(', '));
+  }
+  return { model: resolved.id, reasoningEffort: effort };
+}
+
+function chosenModelForProvider(
+  provider: ChatProvider,
+  model: string | undefined,
+  effort: ReasoningEffort | undefined
+): { model: string | null; reasoningEffort: ReasoningEffort | null } {
+  return provider === 'gemini' ? chosenGeminiModel(model, effort) : chosenChatModel(model, effort);
+}
+
 async function send(rawBody: unknown): Promise<ActionReply> {
   const body = parse(sendBody, rawBody);
   const text = body.text.trim();
-  const selection = chosenModel(body.model, body.reasoningEffort);
+  const storedSession = body.sessionId !== undefined ? await getSession(body.sessionId) : null;
+  const existing = await find(body.id);
+
+  let effectiveProvider: ChatProvider;
+  if (storedSession) {
+    const sessionProvider = normalizeChatProvider(storedSession.provider);
+    if (body.provider !== undefined && body.provider !== sessionProvider) {
+      throw new RequestError(409, 'provider_mismatch', 'this session uses ' + sessionProvider);
+    }
+    effectiveProvider = sessionProvider;
+  } else if (body.sessionId === undefined) {
+    effectiveProvider = body.provider ?? 'chatgpt';
+  } else {
+    effectiveProvider = body.provider ?? (existing ? normalizeChatProvider(existing.provider) : 'chatgpt');
+  }
+
+  const selection = chosenModelForProvider(effectiveProvider, body.model, body.reasoningEffort);
 
   // A repeated id names the row that already exists. It is answered here because the outbox
   // compares the whole request, `dueAt` included, and a retry a moment later would not match.
-  const existing = await find(body.id);
   if (existing) {
     // A new chat's first message is filed under its own id.
     if (existing.purpose === 'decision' || existing.sessionId !== (body.sessionId ?? body.id) || existing.text !== text ||
+        normalizeChatProvider(existing.provider) !== effectiveProvider ||
         existing.model !== selection.model || existing.reasoningEffort !== selection.reasoningEffort) {
       throw new RequestError(409, 'id_conflict', 'this id belongs to a different message');
     }
@@ -155,10 +224,12 @@ async function send(rawBody: unknown): Promise<ActionReply> {
     const session = await readSession(body.sessionId);
     if (!session) throw new RequestError(404, 'session_not_found');
     await controllable(body.sessionId);
-    if (!session.conversationId) throw new RequestError(409, 'no_chat', 'this session has no ChatGPT chat to send to');
+    if (!session.conversationId) {
+      throw new RequestError(409, 'no_chat', `this session has no ${effectiveProvider === 'gemini' ? 'Gemini' : 'ChatGPT'} chat to send to`);
+    }
 
-    // A send into an answer being written ends that part of the turn: ChatGPT continues with the
-    // message. That is a decision for the caller, not a default.
+    // A send into an answer being written ends that part of the turn: the provider continues with
+    // the message. That is a decision for the caller, not a default.
     const interrupting = !!(await sessionInputPolicy(body.sessionId)).directTurn;
     if (interrupting && body.interrupt !== true) {
       throw new RequestError(409, 'would_interrupt', 'the chat is answering; pass interrupt:true to send into that answer');
@@ -169,6 +240,7 @@ async function send(rawBody: unknown): Promise<ActionReply> {
     id: body.id,
     // The outbox opens a chat for a message without a session, exactly as the composer's New chat does.
     sessionId: body.sessionId ?? null,
+    provider: effectiveProvider,
     ...(body.projectId !== undefined ? { projectId: body.projectId } : {}),
     text,
     mode: 'auto',
@@ -261,6 +333,69 @@ async function stop(sessionId: string, rawBody: unknown): Promise<ActionReply> {
   return { status: 202, body: reply };
 }
 
+function compactRefusal(error: unknown): RequestError | null {
+  const message = error instanceof Error ? error.message : '';
+  if (!message) return null;
+  if (message === 'session_not_recorded' || message === 'conversation_superseded' || message === 'conversation_changed') {
+    return new RequestError(409, 'no_chat', 'this session has no active conversation to compact');
+  }
+  if (message === 'chat_blocked') return new RequestError(409, 'chat_blocked');
+  if (message === 'worker_compaction_disabled') return new RequestError(409, 'session_not_controllable');
+  if (
+    message === 'tools_running' ||
+    message === 'resume_dispatch_in_flight' ||
+    message === 'automatic_compaction_disabled' ||
+    message.startsWith('Wait for running tool calls') ||
+    message.startsWith('Could not start local-history resume') ||
+    message.startsWith('Cannot compact') ||
+    message.startsWith('Cannot resume') ||
+    message.startsWith('No paired') ||
+    message.startsWith('Local MCP did not become ready') ||
+    message.startsWith('Local MCP bridge endpoint is not ready') ||
+    message.startsWith('No Gemini model is available') ||
+    message.startsWith('The active Gemini account ') ||
+    message.startsWith('This session') ||
+    message.startsWith('Select a Gemini') ||
+    message.startsWith('The app is shutting down')
+  ) {
+    return new RequestError(message.startsWith('The app is shutting down') ? 503 : 409,
+      message.startsWith('The app is shutting down') ? 'shutting_down' : 'compact_refused',
+      message);
+  }
+  return null;
+}
+
+async function compact(sessionId: string, rawBody: unknown): Promise<ActionReply> {
+  parse(compactBody, rawBody);
+  const session = await readSession(sessionId);
+  if (!session) throw new RequestError(404, 'session_not_found');
+  await controllable(sessionId);
+  if (!session.conversationId) throw new RequestError(409, 'no_chat', 'this session has no active conversation to compact');
+  if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+  let controls: SessionControlsView;
+  try {
+    controls = await compactSession(sessionId);
+  } catch (error) {
+    throw compactRefusal(error) ?? error;
+  }
+  logInfo('control API: compact requested for session ' + sessionId);
+  const reply: ControlApiCompactResult = { live: projectLive(controls) };
+  return { status: 202, body: reply };
+}
+
+async function quit(rawBody: unknown): Promise<ActionReply> {
+  parse(quitBody, rawBody);
+  if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+  if (!quitHandler) throw new RequestError(503, 'quit_unavailable', 'app quit handler is not registered');
+  const trigger = quitHandler;
+  logInfo('control API: graceful app quit requested');
+  setImmediate(() => {
+    try { trigger(); } catch { /* ignore late quit errors */ }
+  });
+  const reply: ControlApiQuitResult = { ok: true, quitting: true };
+  return { status: 202, body: reply };
+}
+
 /** Undefined when the method and path are not an action. */
 export async function serveAction(method: string, route: string, body: unknown): Promise<ActionReply | undefined> {
   if (method !== 'POST') return undefined;
@@ -269,9 +404,12 @@ export async function serveAction(method: string, route: string, body: unknown):
   });
   if (worker) return worker;
   if (route === '/v1/inputs') return send(body);
+  if (route === '/v1/app/quit') return quit(body);
   const match = CANCEL_ROUTE.exec(route);
   if (match) return cancel(match[1]!, body);
   const stopMatch = STOP_ROUTE.exec(route);
   if (stopMatch) return stop(stopMatch[1]!, body);
+  const compactMatch = COMPACT_ROUTE.exec(route);
+  if (compactMatch) return compact(compactMatch[1]!, body);
   return undefined;
 }

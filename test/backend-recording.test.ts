@@ -1,13 +1,14 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { createHash } from 'node:crypto';
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { defaultConfig, initConfigPath, saveConfig } from '../src/main/config.js';
 import { initDurableStore, flushDurable, resetDurableForTests } from '../src/main/durable.js';
 import { observeRequestCorrelation, requestCorrelation } from '../src/main/session/correlation.js';
 import { recordToolCall, recordChatObservations, recordRequestEvidence, sessionForConversation, flushRecorder, resetRecorderForTests } from '../src/main/session/recorder.js';
 import { NEW_CHAT, noteAutomaticReply, resetAutomaticRepliesForTests } from '../src/main/session/automatic-replies.js';
-import { appendEvent, createSession, flushSessions, initSessionStore, readActivityEvents, readAsset, readEvents, readRecentEvents, resetSessionStoreForTests, unsetSessionRootForTests, upsertMessageEvent } from '../src/main/session/store.js';
+import { appendEvent, createSession, flushSessions, initSessionStore, readActivityEvents, readAsset, readCompletedFinal, readEvents, readRecentEvents, resetSessionStoreForTests, unsetSessionRootForTests, upsertMessageEvent } from '../src/main/session/store.js';
 
 let dir = '';
 const gate = () => { let resolve!: () => void; const promise = new Promise<void>((done) => { resolve = done; }); return { promise, resolve }; };
@@ -165,6 +166,98 @@ it('reopened activity hydrates once and subsequent polls reuse the bounded commi
   expect((await readActivityEvents(session.id, 6)).events).toEqual([]);
   expect((await readActivityEvents(session.id, 0)).events).toEqual(expected);
   expect(spy).not.toHaveBeenCalled();
+});
+
+it('restores canonical Gemini transcript anchors across a cold activity cursor reset without granting tool authority', async () => {
+  const conversationId = '851636cc82cca563';
+  const session = await createSession({ conversationId, provider: 'gemini' });
+  const user = '[[COS_CONTEXT:4]]test[[/COS_CONTEXT]]Read the file';
+  const assistant = 'JSON\n{"cos_mcp":true,"surface":"core","name":"read","arguments":{"paths":["/project/gemforge/AGENTS.md"],"start_line":1,"end_line":1}}';
+  const stored = (text: string) => ({ text, chars: text.length, truncated: false });
+  await upsertMessageEvent(session.id, { kind: 'user_message', source: 'extension', time: 1, messageId: 'native-user', message: stored(user) });
+  await appendEvent(session.id, { kind: 'turn_start', source: 'extension', time: 2, turnId: 'native-turn' });
+  await upsertMessageEvent(session.id, { kind: 'assistant_message', source: 'extension', time: 3, turnId: 'native-turn', messageId: 'native-assistant', message: stored(assistant), final: true });
+  await appendEvent(session.id, { kind: 'turn_end', source: 'extension', time: 4, turnId: 'native-turn', outcome: 'completed' });
+  await flushSessions(); resetSessionStoreForTests();
+  const reply = await readActivityEvents(session.id, 0, 1);
+  expect(reply.reset).toBe(true);
+  expect(reply.geminiTranscriptAnchors).toEqual([user, assistant].map((text, index) => ({ role: index === 0 ? 'user' : 'assistant', digest: createHash('sha256').update(text).digest('hex') })));
+  expect(await readCompletedFinal(session.id, conversationId)).toBeNull();
+  expect((await readEvents(session.id, { kinds: ['user_message', 'assistant_message'] })).length).toBe(2);
+});
+
+it('projects reload anchors during an active Gemini turn and normalizes only attributed MCP results', async () => {
+  const session = await createSession({ conversationId: '851636cc82cca564', provider: 'gemini' });
+  const result = '```cos-mcp-result\n{\n  "ok": true\n}\n```';
+  const stored = (text: string) => ({ text, chars: text.length, truncated: false });
+  await upsertMessageEvent(session.id, { kind: 'user_message', source: 'extension', time: 1, messageId: 'auth-result',
+    mcpResult: true, message: stored(result) });
+  await upsertMessageEvent(session.id, { kind: 'user_message', source: 'extension', time: 2, messageId: 'legacy-echo', message: stored(result) });
+  await appendEvent(session.id, { kind: 'turn_start', source: 'extension', time: 3, turnId: 'still-active' });
+  await flushSessions(); resetSessionStoreForTests();
+  const reply = await readActivityEvents(session.id, 0);
+  expect(reply.geminiTranscriptAnchors).toEqual([
+    { role: 'user', digest: createHash('sha256').update(result).digest('hex'),
+      renderDigest: createHash('sha256').update(result.replace(/\s+/g, '')).digest('hex') },
+    { role: 'user', digest: createHash('sha256').update(result).digest('hex') }
+  ]);
+  expect((await readEvents(session.id, { kinds: ['user_message'] }))).toHaveLength(2);
+});
+
+it('keeps a confirmed Gemini native body across cold outbox replay and gives only attributed app inputs a render digest', async () => {
+  const session = await createSession({ conversationId: '851636cc82cca565', provider: 'gemini' });
+  const wire = '[[COS_CONTEXT:5]]\nmeta\n[[/COS_CONTEXT]]\n\nRead fixture';
+  const body = (text: string) => ({ text, chars: text.length, truncated: false });
+  await upsertMessageEvent(session.id, { kind: 'user_message', source: 'app', time: 1, messageId: 'native-input',
+    inputId: 'input-one', inputDelivery: 'confirmed', authoredText: 'Read fixture', message: body('Read fixture') });
+  await upsertMessageEvent(session.id, { kind: 'user_message', source: 'extension', time: 2, messageId: 'native-input', message: body(wire) });
+  await flushSessions(); resetSessionStoreForTests();
+  const replay = await upsertMessageEvent(session.id, { kind: 'user_message', source: 'app', time: 1, messageId: 'native-input',
+    inputId: 'input-one', inputDelivery: 'confirmed', authoredText: 'Read fixture', message: body('Read fixture') });
+  expect(replay.contentChanged).toBe(false);
+  expect(replay.event).toMatchObject({ kind: 'user_message', authoredText: 'Read fixture', message: body(wire) });
+  await upsertMessageEvent(session.id, { kind: 'user_message', source: 'extension', time: 3, messageId: 'literal', message: body(wire) });
+  const anchors = (await readActivityEvents(session.id, 0)).geminiTranscriptAnchors!;
+  expect(anchors[0]?.renderDigest).toBe(createHash('sha256').update(wire.replace(/\s+/g, '')).digest('hex'));
+  expect(anchors[1]?.renderDigest).toBeUndefined();
+});
+
+it('does not revise a fully recorded Gemini native shard on cold confirmed outbox replay', async () => {
+  const session = await createSession({ conversationId: '851636cc82cca566', provider: 'gemini' });
+  const body = (text: string) => ({ text, chars: text.length, truncated: false });
+  const outbox = { kind: 'user_message' as const, source: 'app' as const, time: 1, messageId: 'native-replay-id',
+    inputId: 'native-replay-input', inputDelivery: 'confirmed' as const, authoredText: 'Read fixture', message: body('Read fixture') };
+  await upsertMessageEvent(session.id, outbox);
+  const observed = await upsertMessageEvent(session.id, { kind: 'user_message', source: 'extension', time: 2,
+    messageId: outbox.messageId, turnId: 'native-page-turn', message: body('[[COS_CONTEXT:5]]\nmeta\n[[/COS_CONTEXT]]\n\nRead fixture') });
+  await flushSessions();
+  const file = path.join(dir, 'sessions', session.id, 'messages', createHash('sha256').update('user_message\u0000native-replay-id').digest('hex') + '.json');
+  const before = await fs.readFile(file);
+  resetSessionStoreForTests();
+  const replay = await upsertMessageEvent(session.id, outbox);
+  expect(replay.changed).toBe(false);
+  expect(replay.contentChanged).toBe(false);
+  expect(replay.event).toEqual(observed.event);
+  expect(await fs.readFile(file)).toEqual(before);
+});
+
+it('still repairs missing authored metadata without replacing Gemini native body or turn ownership', async () => {
+  const session = await createSession({ conversationId: '851636cc82cca567', provider: 'gemini' });
+  const body = (text: string) => ({ text, chars: text.length, truncated: false });
+  const nativeBody = body('[[COS_CONTEXT:5]]\nmeta\n[[/COS_CONTEXT]]\n\nRead fixture');
+  const native = await upsertMessageEvent(session.id, { kind: 'user_message', source: 'extension', time: 1,
+    messageId: 'legacy-native-input', turnId: 'legacy-native-turn', inputId: 'legacy-outbox-id', inputDelivery: 'confirmed', message: nativeBody });
+  const replay = { kind: 'user_message' as const, source: 'app' as const, time: 1, messageId: 'legacy-native-input',
+    inputId: 'legacy-outbox-id', inputDelivery: 'confirmed' as const, authoredText: 'Read fixture', message: body('Read fixture') };
+  const repaired = await upsertMessageEvent(session.id, replay);
+  expect(repaired.changed).toBe(true);
+  expect(repaired.contentChanged).toBe(false);
+  expect(repaired.event.seq).toBeGreaterThan(native.event.seq);
+  expect(repaired.event).toMatchObject({ source: 'extension', turnId: 'legacy-native-turn', authoredText: 'Read fixture', message: nativeBody });
+  await flushSessions(); resetSessionStoreForTests();
+  const again = await upsertMessageEvent(session.id, replay);
+  expect(again.changed).toBe(false);
+  expect(again.event).toEqual(repaired.event);
 });
 
 it('an old canonical message cannot hide a gap before a byte-bounded cold journal tail', async () => {

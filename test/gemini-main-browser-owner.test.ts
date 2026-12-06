@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { GeminiMainBrowserOwner } from '../src/main/gemini-main-browser-owner.js';
+import { defaultGeminiCatalogModels, type GeminiModelCatalog } from '../src/shared/gemini-models.js';
 
 const extensionOrigin = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
 const browserId = 'dedicatedgeminibrowser0001';
@@ -50,12 +51,12 @@ afterEach(() => {
 });
 
 describe('main Gemini browser owner cannot be inferred from ordinary extension pairing', () => {
-  it('retains three named Pro/Ultra slots independently, switches the active Pro without mixing proofs, and restores after restart', () => {
+  it('retains independent Pro/Ultra/Education slots, switches the active Pro without mixing proofs, and restores after restart', () => {
     if (process.platform !== 'win32') return;
     temp = mkdtempSync(path.join(process.cwd(), '.gemforge-owner-slots-'));
     const localAppData = path.join(temp, 'local');
     const userData = path.join(localAppData, 'Google', 'Chrome', 'User Data');
-    const folders = ['Profile 8', 'Profile 9', 'Profile 10'];
+    const folders = ['Profile 8', 'Profile 9', 'Profile 10', 'Profile 12'];
     for (const folder of folders) mkdirSync(path.join(userData, folder), { recursive: true });
     const statePath = path.join(userData, 'Local State');
     const emailMap: Record<string, { user_name: string }> = Object.fromEntries(folders.map((folder, i) =>
@@ -69,7 +70,8 @@ describe('main Gemini browser owner cannot be inferred from ordinary extension p
       const slots = [
         { id: `slot-${'a'.repeat(16)}`, tier: 'pro' as const, label: 'Primary Pro', profile: folders[0]!, browser: 'profileeightbrowser001' },
         { id: `slot-${'b'.repeat(16)}`, tier: 'pro' as const, label: 'Backup Pro', profile: folders[1]!, browser: 'profileninebrowser0002' },
-        { id: `slot-${'c'.repeat(16)}`, tier: 'ultra' as const, label: 'Ultra', profile: folders[2]!, browser: 'profiletenbrowser00003' }
+        { id: `slot-${'c'.repeat(16)}`, tier: 'ultra' as const, label: 'Ultra', profile: folders[2]!, browser: 'profiletenbrowser00003' },
+        { id: `slot-${'d'.repeat(16)}`, tier: 'education' as const, label: 'Student', profile: folders[3]!, browser: 'profiletwelvebrowser004' }
       ];
       const proofs = new Map<string, string>();
       for (const slot of slots) {
@@ -88,7 +90,7 @@ describe('main Gemini browser owner cannot be inferred from ordinary extension p
         expect(grant?.proof).toMatch(/^[a-f0-9]{64}$/);
         proofs.set(slot.id, grant!.proof);
       }
-      expect(isolated.listSlots()).toHaveLength(3);
+      expect(isolated.listSlots()).toHaveLength(4);
       expect(isolated.isEnrolled()).toBe(false); // named slots need explicit selection
       expect(isolated.selectSlot(slots[0]!.id)).toBe(true);
       expect(isolated.selectSlot(slots[2]!.id)).toBe(true);
@@ -101,6 +103,19 @@ describe('main Gemini browser owner cannot be inferred from ordinary extension p
       expect(isolated.authenticatedTier(evidence(2))).toBe('ultra');
       expect(isolated.verifyForModel(evidence(0), 'carbon')).toBe(false);
       expect(isolated.verifyForModel(evidence(2), 'neon')).toBe(false);
+      expect(isolated.selectSlot(slots[3]!.id)).toBe(true);
+      expect(isolated.authenticatedTier(evidence(3))).toBe('education');
+      expect(isolated.verifyForModel(evidence(3), 'neon')).toBe(false);
+      expect(isolated.canServeModel('education-g4-neon')).toBe(false);
+      const catalog: GeminiModelCatalog = { state: 'ready', requestedAt: null, observedAt: Date.now(), models: [
+        ...defaultGeminiCatalogModels(),
+        { id: 'education-g4-neon', candidateId: 'g4-neon', modeId: 'edu-neon', label: '4 Neon', generation: 4,
+          nativeName: 'Neon', accountTier: 'education', supportsThinking: true, efforts: ['high'], status: 'available', observedAt: Date.now(),
+          slots: { [slots[3]!.id]: { status: 'available', modeId: 'edu-neon', observedAt: Date.now(), efforts: ['high'] } } }
+      ] };
+      expect(isolated.verifyForModel(evidence(3), 'education-g4-neon', Date.now(), catalog)).toBe(true);
+      expect(isolated.verifyForModel(evidence(0), 'education-g4-neon', Date.now(), catalog)).toBe(false);
+      expect(isolated.selectSlot(slots[2]!.id)).toBe(true);
 
       const activeSnapshot = isolated.activeSlotsSnapshot();
       const restarted = new GeminiMainBrowserOwner();
@@ -117,6 +132,11 @@ describe('main Gemini browser owner cannot be inferred from ordinary extension p
       expect(restarted.authenticatedTier(evidence(0))).toBeNull();
       expect(restarted.authenticatedTier(evidence(1))).toBe('pro');
       expect(restarted.authenticatedTier(evidence(2))).toBe('ultra');
+      expect(restarted.authenticatedTier(evidence(3))).toBe('education');
+      expect(restarted.verifyForModel(evidence(3), 'education-g4-neon', Date.now(), catalog)).toBe(true);
+      expect(restarted.revoke(slots[3]!.id)).toBeUndefined();
+      expect(restarted.authenticatedTier(evidence(3))).toBeNull();
+      expect(restarted.canServeModel('education-g4-neon', Date.now(), catalog)).toBe(false);
       expect(restarted.restoreActiveSlots(JSON.stringify({ version: 1, pro: slots[2]!.id, ultra: slots[1]!.id }))).toBe(false);
 
       emailMap['Profile 9'] = { user_name: 'different@example.test' };

@@ -212,7 +212,7 @@ it('frames a top-level Gemini opening with the compact Gemini Prime protocol ins
   expect(userPromptText(prime)).toBe('Create the smoke file');
   expect(prime).toContain('# Gemini Prime in GemForge');
   expect(prime).toContain('"cos_mcp":true');
-  expect(prime).toMatch(/- core: read, view_image, apply_patch, exec_command, write_stdin, ask_user_to_run, update_plan, agents/);
+  expect(prime).toMatch(/- core: read, view_image, read_session_document, apply_patch, exec_command, write_stdin, ask_user_to_run, update_plan, agents/);
   expect(prime).toContain('agents action=spawn');
   expect(prime).toContain('- desktop:');
   expect(prime).toContain('STANDING_RULE_FOR_PRIME');

@@ -224,6 +224,16 @@ export function workspaceForChat(conversationId: string | null): Workspace | nul
   return workspaces.get(`chat:${conversationId}`) ?? null;
 }
 
+/** The workspace owned by a specific agent (isolated worktree first, then its conversation cwd). */
+export function workspaceForAgent(
+  runId: string | null | undefined,
+  agentId: string,
+  conversationId?: string | null
+): Workspace | null {
+  prune();
+  return (runId ? workspaces.get(`agent:${runId}:${agentId}`) : undefined) ?? workspaceForChat(conversationId ?? null);
+}
+
 /**
  * Moves a chat's learned workspace to the conversation replacing it.
  *

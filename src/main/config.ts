@@ -19,6 +19,8 @@ import { CUSTOM_CONTINUE_MAX_CHARS } from '../shared/recovery.js';
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import type { IsolationRun } from './native-isolation.js';
 import { z } from 'zod';
 import {
   CAPABILITIES,
@@ -373,8 +375,11 @@ const configSchema = z.object({
     ghostBrowserMode: z.boolean().optional().default(false).catch(false),
     /** Require Gemini Prime to verify code/plan edits with an adversarial ChatGPT reviewer worker. */
     dualBrainVerify: z.boolean().optional().default(false).catch(false),
+    geminiWorkerFirst: z.boolean().optional().default(false).catch(false),
+    geminiContextMode: z.boolean().optional().default(false).catch(false),
+    geminiCodeMode: z.boolean().optional().default(false).catch(false),
     /** Automatically failover to a backup paired Gemini account on quota exhaustion. */
-    geminiQuotaAutopilot: z.boolean().optional().default(true).catch(true),
+    geminiQuotaAutopilot: z.boolean().optional().default(false).catch(false),
     /** Unattended safe mode: confine file edits & shell commands to the chat's project and pause desktop control. */
     projectLock: z.boolean().optional().default(false).catch(false),
     defaultChatReasoning: z.enum(REASONING_EFFORTS).optional().catch(undefined),
@@ -728,10 +733,10 @@ export function defaultConfig(platform: NodeJS.Platform = process.platform, rele
     // Fresh installs refresh changed connector tools on their own: a permission chosen in Setup
     // changes the tool list, and nothing else tells a new user to refresh the plugin in ChatGPT.
     // Older configs keep the schema default (off).
-    ui: { minimizeToTray: true, autoConnect: false, startAtLogin: false, newChatProvider: 'gemini', geminiSuccessorMap: {}, geminiChatMode: 'chat', ghostBrowserMode: false, dualBrainVerify: false, geminiQuotaAutopilot: true, projectLock: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, localAppUsage: true, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', followUp: 'steer', enterSends: true, browserBridgePort: 'auto', autoContinue: true, followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
+    ui: { minimizeToTray: true, autoConnect: false, startAtLogin: false, newChatProvider: 'gemini', geminiSuccessorMap: {}, geminiChatMode: 'chat', ghostBrowserMode: false, dualBrainVerify: false, geminiQuotaAutopilot: false, projectLock: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, localAppUsage: true, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', followUp: 'steer', enterSends: true, browserBridgePort: 'auto', autoContinue: true, followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
       // The built-in browser is opt-in: Chrome with the companion stays the default for new and
       // existing installs alike, and the built-in one runs only once someone chooses it.
-      chatBrowser: 'chrome' },
+      chatBrowser: 'chrome', geminiWorkerFirst: false, geminiContextMode: false, geminiCodeMode: false },
     sessions: { ...DEFAULT_SESSIONS },
     compaction: { ...DEFAULT_COMPACTION },
     multiAgent: { ...FIRST_LAUNCH_MULTI_AGENT },
@@ -791,6 +796,79 @@ function adoptCurrentGoalPrompt(config: Config): Config {
 
 let configPath = '';
 let current: Config = defaultConfig();
+// Installed only by the disconnected entry, once, after its primary lock.
+// Normal startup/config transactions retain their original behavior.
+let disconnectedPolicy: { guard: (file: string) => void; baseline: Config } | null = null;
+const isolationUiKeys = ['theme', 'appearance', 'dualBrainVerify', 'geminiWorkerFirst', 'geminiContextMode'] as const;
+const jsonValue = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
+function immutableConfig(config: Config): Config {
+  const freeze = (value: unknown): void => {
+    if (value && typeof value === 'object') {
+      for (const child of Object.values(value)) freeze(child);
+      Object.freeze(value);
+    }
+  };
+  freeze(config);
+  return config;
+}
+function assertDisconnectedConfig(candidate: unknown, baseline: Config): void {
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) throw new Error('Isolated settings refused');
+  const value = candidate as Config;
+  if (!value.ui || typeof value.ui !== 'object' || Array.isArray(value.ui)) throw new Error('Isolated settings refused');
+  const allowed = { ...baseline.ui };
+  for (const key of isolationUiKeys) {
+    if (key === 'theme') {
+      if (!['dark', 'light', 'system'].includes(value.ui.theme)) throw new Error('Isolated theme refused');
+      allowed.theme = value.ui.theme;
+    } else if (key === 'appearance') {
+      const appearance = value.ui.appearance;
+      if (appearance !== undefined) {
+        const parsed = appearanceSchema.safeParse(appearance);
+        if (!parsed.success || !isDeepStrictEqual(jsonValue(parsed.data), jsonValue(appearance)))
+          throw new Error('Isolated appearance refused');
+      }
+      allowed.appearance = appearance;
+    } else {
+      if (typeof value.ui[key] !== 'boolean') throw new Error('Isolated preference refused');
+      allowed[key] = value.ui[key];
+    }
+  }
+  // Reject changes, rather than repair a malicious/wider snapshot through the
+  // normal migration defaults. Compare both before and after schema parsing.
+  if (!isDeepStrictEqual(jsonValue(value), jsonValue({ ...baseline, ui: allowed })))
+    throw new Error('Isolated settings exceed the approved ceiling');
+}
+export function initDisconnectedConfig(run: IsolationRun, guard: (file: string) => void): void {
+  if (disconnectedPolicy || configPath !== '') throw new Error('Config already initialized');
+  const file = path.join(run.userData, 'config.json');
+  guard(file);
+  const defaults = defaultConfig();
+  const baseline = configSchema.parse({
+    ...defaults,
+    roots: [{ name: 'project', path: run.project }],
+    capabilities: { ...DEFAULT_CAPABILITIES },
+    readOnly: true,
+    ui: {
+      ...defaults.ui, newChatProvider: 'gemini', geminiChatMode: 'chat',
+      projectLock: true, secretsShield: true, autoConnect: false, startAtLogin: false,
+      autoContinue: false, autoRefreshPlugins: false, autoRefreshPluginsAsked: true,
+      autoSelectSkills: false, geminiQuotaAutopilot: false, ghostBrowserMode: false,
+      backgroundChats: false, keepAwake: false, keepScreenAwake: false, minimizeToTray: false,
+      turnNotifications: false, sounds: false, localAppUsage: false, rotateTurnMinutes: 0,
+      rotateStopFallback: false, rotateStopFallbackAdopted: true, finishTool: false,
+      lastSeenVersion: APP_VERSION, tourDone: true
+    },
+    compaction: { ...defaults.compaction, auto: false },
+    multiAgent: { ...DEFAULT_MULTI_AGENT, strictChatAllowlist: true },
+    goal: { ...defaults.goal, enabled: false },
+    controlApi: { enabled: false, allowActions: false },
+    mcp: { instructions: '', persistentUrls: false },
+    projects: { codeCheckpoints: false }
+  });
+  disconnectedPolicy = { guard, baseline: immutableConfig(baseline) };
+  configPath = file;
+  current = disconnectedPolicy.baseline;
+}
 // This run started from conservativeRecoveryConfig. Setup says so beside its access choice, because
 // read-only with no reason given reads as a broken app. Lasts until read-only is switched off.
 let recovered = false;
@@ -804,6 +882,7 @@ export function settingsRecovered(): boolean {
 let mutationQueue: Promise<void> = Promise.resolve();
 
 export function initConfigPath(userDataDir: string): void {
+  if (disconnectedPolicy) throw new Error('Isolated config path is immutable');
   configPath = path.join(userDataDir, 'config.json');
 }
 
@@ -854,6 +933,22 @@ function withoutUnreadablePreferences(value: unknown): { config: Config; dropped
 }
 
 export async function loadConfig(): Promise<Config> {
+  if (disconnectedPolicy) {
+    const { guard, baseline } = disconnectedPolicy;
+    guard(configPath);
+    let raw: string;
+    try { raw = await fs.readFile(configPath, 'utf8'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return persistConfig(baseline);
+    }
+    const value: unknown = JSON.parse(raw);
+    assertDisconnectedConfig(value, baseline);
+    const parsed = configSchema.parse(value);
+    assertDisconnectedConfig(parsed, baseline);
+    current = immutableConfig(parsed);
+    return current;
+  }
   let raw: string | null = null;
   try {
     raw = await fs.readFile(configPath, 'utf8');
@@ -996,12 +1091,18 @@ export function effectiveCapabilities(
 
 async function persistConfig(parsed: Config): Promise<Config> {
   const tmp = `${configPath}.tmp`;
-  await fs.mkdir(path.dirname(configPath), { recursive: true });
-  await fs.writeFile(tmp, JSON.stringify(parsed, null, 2), 'utf8');
+  if (disconnectedPolicy) {
+    assertDisconnectedConfig(parsed, disconnectedPolicy.baseline);
+    disconnectedPolicy.guard(configPath);
+    await fs.writeFile(tmp, JSON.stringify(parsed, null, 2), { encoding: 'utf8', flag: 'wx' });
+  } else {
+    await fs.mkdir(path.dirname(configPath), { recursive: true });
+    await fs.writeFile(tmp, JSON.stringify(parsed, null, 2), 'utf8');
+  }
   await fs.rename(tmp, configPath);
   // Only publish the new in-memory state after the durable write succeeded. A disk
   // error must not leave the UI believing settings were saved when they were not.
-  current = parsed;
+  current = disconnectedPolicy ? immutableConfig(parsed) : parsed;
   if (!parsed.readOnly) recovered = false;
   return current;
 }
@@ -1022,7 +1123,11 @@ export function updateConfig(
   const operation = mutationQueue.then(async () => {
     const previous = current;
     // Validate before reserving external resources. The optional publisher owns their rollback.
-    const proposed = configSchema.parse(await update(previous));
+    if (disconnectedPolicy && (publish || afterPublish)) throw new Error('Isolated config runtime hooks refused');
+    const raw = await update(previous);
+    if (disconnectedPolicy) assertDisconnectedConfig(raw, disconnectedPolicy.baseline);
+    const proposed = configSchema.parse(raw);
+    if (disconnectedPolicy) assertDisconnectedConfig(proposed, disconnectedPolicy.baseline);
     const persist = () => persistConfig(proposed);
     const next = await (publish ? publish(proposed, previous, persist) : persist());
     // Keep dependent durable retirement inside the same settings transaction;

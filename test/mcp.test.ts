@@ -929,7 +929,7 @@ describe('surface boundaries', () => {
     everything();
     const names = toolNames(await core('tools/list'));
     // find is absent because exec_command is present — they are mutually exclusive.
-    expect(names).toEqual(['agents', 'apply_patch', 'ask_user_to_run', 'exec', 'exec_command', 'read', 'save_image', 'update_plan', 'usage', 'user_request_status', 'view_image', 'write_stdin']);
+    expect(names).toEqual(['agents', 'apply_patch', 'ask_user_to_run', 'exec', 'exec_command', 'read', 'read_session_document', 'save_image', 'update_plan', 'usage', 'user_request_status', 'view_image', 'write_stdin']);
     for (const name of surfaceDefinition('desktop').tools.filter(name => name !== 'exec')) expect(names, name).not.toContain(name);
   });
 
@@ -1048,7 +1048,7 @@ describe('surface boundaries', () => {
       'This worker\'s job: objective, relevant files, constraints and expected handoff.'
     );
     expect(worker.properties.model.description).toBe(
-      'For ChatGPT use an exact account-observed model id. Gemini native mode: neon/hydrogen (Pro), legacy argon only if actually available, or carbon (Ultra); unavailable models are refused before Send.'
+      'ChatGPT: observed model ID. Gemini native mode: neon/hydrogen, carbon, available argon, gemini-flagship/gemini-fast, or slot-observed Education ID. Unavailable models refused before Send.'
     );
     expect(worker.properties.reasoning_effort.description).toBe(
       'Only for an effort the user asked for; app settings supply the default. Selects reasoning only, never a model.'
@@ -1076,6 +1076,7 @@ describe('surface boundaries', () => {
     endpoint = await startMcpServer(() => ctx);
 
     expect(toolNames(await core('tools/list'))).not.toContain('agents');
+    expect(toolNames(await core('tools/list'))).toContain('read_session_document');
     // And with it every word of the multi-agent vocabulary: nothing is left for a model to
     // aim a spawn or a handoff at.
     for (const surface of [toolList(await core('tools/list')), toolList(await desktop('tools/list'))]) {
@@ -1260,7 +1261,7 @@ describe('surface boundaries', () => {
     const refusal = JSON.stringify(reply.body.result?.content);
     expect(refusal).toContain('could not tell which chat this save_image call came from');
     // It names the Core that answered, so a call sent to another computer's Core says so (#1097).
-    expect(refusal).toContain('Chat On Steroids Core could not tell');
+    expect(refusal).toContain('GemForge Core could not tell');
     expect(refusal).toContain('If the chat belongs to another computer');
     expect(refusal).toContain('calling it from an exec step is fine');
     expect(refusal).not.toMatch(/not from inside a/);
@@ -1272,7 +1273,7 @@ describe('surface boundaries', () => {
     const desktopTools = toolList(await desktop('tools/list'));
 
     // Each populated surface includes code mode; find and the shell exec pair remain exclusive.
-    expect(coreTools).toHaveLength(12);
+    expect(coreTools).toHaveLength(13);
     expect(desktopTools).toHaveLength(BROWSER_TOOLS.length + (IS_WINDOWS ? 16 : process.platform === 'darwin' ? 3 : 1));
 
     // And the size, which is what a discovery pull actually costs the model on every
@@ -1335,8 +1336,8 @@ describe('surface boundaries', () => {
 
   it('describes both surfaces well enough for a user to set them up and a model to find them', () => {
     for (const surface of SURFACE_LIST) {
-      expect(surface.serverName, surface.id).toMatch(/^chat-on-steroids-/);
-      expect(surface.connectorName, surface.id).toContain('Chat On Steroids');
+      expect(surface.serverName, surface.id).toMatch(/^gemforge-/);
+      expect(surface.connectorName, surface.id).toContain('GemForge');
       expect(surface.cardSummary.length, surface.id).toBeGreaterThan(20);
       // The description is the only thing the model has before discovery, so it has to
       // carry real vocabulary rather than a label.
@@ -1373,7 +1374,7 @@ describe('2025-era clients', () => {
       clientInfo: { name: 'test-client', version: '1.0.0' }
     });
     expect(reply.status).toBe(200);
-    expect(reply.body.result.serverInfo.name).toBe('chat-on-steroids-core');
+    expect(reply.body.result.serverInfo.name).toBe('gemforge-core');
     expect(reply.body.result.protocolVersion).toBeTruthy();
   });
 

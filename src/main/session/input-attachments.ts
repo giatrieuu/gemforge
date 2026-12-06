@@ -1,19 +1,20 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import sharp from 'sharp';
-import { sessionsRoot } from './store.js';
+import { readAsset, sessionsRoot, writeAsset } from './store.js';
 import { logInfo } from '../logger.js';
 import type { InputAttachment } from '../../shared/input.js';
-import { injectableAttachments, MAX_INPUT_IMAGES } from '../../shared/input.js';
+import { GEMINI_LONG_TEXT_MAX_BYTES, GEMINI_LONG_TEXT_THRESHOLD, injectableAttachments, MAX_INPUT_IMAGES } from '../../shared/input.js';
 import { normalizeInputImage } from './input-images.js';
 
 export const MAX_ATTACHMENT_BYTES = 512 * 1024 * 1024;
 export const ATTACHMENT_CHUNK_BYTES = 512 * 1024;
 export const attachmentSchema = z.object({ id: z.string().uuid(), name: z.string().min(1).max(255),
   size: z.number().int().nonnegative().max(MAX_ATTACHMENT_BYTES), mimeType: z.string().max(120).regex(/^[\w.+-]+\/[\w.+-]+$/),
-  preview: z.string().max(32768).regex(/^data:image\/webp;base64,[A-Za-z0-9+/]+={0,2}$/).optional() });
+  preview: z.string().max(32768).regex(/^data:image\/webp;base64,[A-Za-z0-9+/]+={0,2}$/).optional(),
+  longText: z.object({ sha256: z.string().regex(/^[a-f0-9]{64}$/), chars: z.number().int().min(GEMINI_LONG_TEXT_THRESHOLD).max(GEMINI_LONG_TEXT_MAX_BYTES), excerpt: z.string().max(2000) }).strict().optional() });
 function directory(): string {
   const root = sessionsRoot();
   if (!root) throw new Error('Session storage is not ready');
@@ -23,7 +24,7 @@ function fileFor(id: string): string { return path.join(directory(), z.string().
 /** Only explicit file selection, drop or clipboard paste writes here; bytes never inflate the durable outbox. */
 let staging: Promise<unknown> = Promise.resolve();
 type RetainedAttachments = Pick<ReadonlySet<string>, 'has'>;
-export type AttachmentSource = string | { text: string } | { name: string; bytes: Uint8Array };
+export type AttachmentSource = string | { text: string; automaticLongText?: true } | { name: string; bytes: Uint8Array };
 export function stageInputAttachment(source: AttachmentSource, retained: RetainedAttachments): Promise<InputAttachment> {
   return stageInputAttachments([source], retained).then((attachments) => attachments[0]!);
 }
@@ -61,12 +62,20 @@ async function stageBatch(sources: AttachmentSource[], retained: RetainedAttachm
 async function stageOne(source: AttachmentSource, used: number): Promise<InputAttachment> {
   const stat = typeof source === 'string' ? await fs.stat(source) : null;
   const size = typeof source === 'string' ? stat!.size : 'text' in source ? Buffer.byteLength(source.text) : source.bytes.byteLength;
+  const automatic = typeof source !== 'string' && 'text' in source && source.automaticLongText === true;
+  const original = automatic && typeof source !== 'string' && 'text' in source ? source.text : null;
+  if (original !== null && (original.length < GEMINI_LONG_TEXT_THRESHOLD || size > GEMINI_LONG_TEXT_MAX_BYTES ||
+      Buffer.from(original, 'utf8').toString('utf8') !== original)) {
+    throw new Error('Long text must be valid Unicode and no larger than 8 MiB in UTF-8; your draft was preserved');
+  }
   if (stat && !stat.isFile()) throw new Error('Attach files individually; folders cannot be uploaded');
   if (size > MAX_ATTACHMENT_BYTES) throw new Error('Each attachment must be 512 MB or smaller');
   if (used + size > 2 * 1024 * 1024 * 1024) throw new Error('Attachment storage is full; finish or remove pending messages first');
-  const name = typeof source === 'string' ? path.basename(source) : 'text' in source ? 'Attached text.txt' : path.basename(source.name);
+  const name = original !== null ? `GemForge-text-${randomUUID()}.txt` : typeof source === 'string' ? path.basename(source) : 'text' in source ? 'Attached text.txt' : path.basename(source.name);
   const types: Record<string, string> = { '.md': 'text/markdown', '.txt': 'text/plain', '.csv': 'text/csv', '.json': 'application/json', '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.mp4': 'video/mp4', '.mp3': 'audio/mpeg' };
-  const attachment = attachmentSchema.parse({ id: randomUUID(), name, size, mimeType: types[path.extname(name).toLowerCase()] ?? 'application/octet-stream' });
+  const attachment = attachmentSchema.parse({ id: randomUUID(), name, size, mimeType: types[path.extname(name).toLowerCase()] ?? 'application/octet-stream',
+    ...(original !== null ? { longText: { sha256: createHash('sha256').update(original, 'utf8').digest('hex'), chars: original.length,
+      excerpt: original.slice(0, 2000).replace(/[\uD800-\uDBFF]$/, '') } } : {}) });
   const destination = fileFor(attachment.id);
   try {
     if (typeof source === 'string') {
@@ -140,10 +149,41 @@ async function validate(attachments: InputAttachment[]): Promise<void> {
     const file = fileFor(attachment.id);
     const stored = attachmentSchema.parse(JSON.parse(await fs.readFile(file + '.json', 'utf8')));
     if (JSON.stringify(stored) !== JSON.stringify(attachmentSchema.parse(attachment)) || (await fs.stat(file)).size !== attachment.size) throw new Error('Attachment is missing or changed; attach it again');
+    if (stored.longText) await readStagedLongText(stored);
     // Renew the draft age under the same lock as pruning to cover admission
     // until the new outbox row is published.
     const now = new Date(); await fs.utimes(file, now, now);
   }
+}
+/** Exact immutable bytes, not the renderer's preview or filename. */
+export async function readStagedLongText(attachment: InputAttachment): Promise<Buffer> {
+  if (!attachment.longText || attachment.mimeType !== 'text/plain' || attachment.size > GEMINI_LONG_TEXT_MAX_BYTES)
+    throw new Error('Invalid long text attachment');
+  const data = await readImageBytes(attachment);
+  const text = data.toString('utf8');
+  if (createHash('sha256').update(data).digest('hex') !== attachment.longText.sha256 ||
+      text.length !== attachment.longText.chars || !text.startsWith(attachment.longText.excerpt) ||
+      !Buffer.from(text, 'utf8').equals(data)) throw new Error('Long text attachment integrity check failed');
+  return data;
+}
+/** Read only the content-addressed asset of the exact staged document. Callers
+ * granting renderer access must separately establish canonical/outbox membership. */
+export async function readArchivedLongText(sessionId: string, attachment: InputAttachment): Promise<Buffer | null> {
+  const original = attachment.longText;
+  if (!original || !/^[a-f0-9]{64}$/.test(original.sha256) ||
+      attachment.mimeType !== 'text/plain' || attachment.size > GEMINI_LONG_TEXT_MAX_BYTES) return null;
+  const bytes = await readAsset(sessionId, original.sha256.slice(0, 32) + '.txt', GEMINI_LONG_TEXT_MAX_BYTES);
+  if (!bytes || bytes.length !== attachment.size || createHash('sha256').update(bytes).digest('hex') !== original.sha256) return null;
+  const text = bytes.toString('utf8');
+  return text.length === original.chars && text.startsWith(original.excerpt) &&
+    Buffer.from(text, 'utf8').equals(bytes) ? bytes : null;
+}
+/** Reserve bytes before Send: a full asset store cannot silently lose the request. */
+export async function archiveLongText(sessionId: string, attachment: InputAttachment) {
+  const bytes = await readStagedLongText(attachment);
+  const asset = await writeAsset(sessionId, bytes, 'text/plain');
+  if (!(await readArchivedLongText(sessionId, attachment))?.equals(bytes)) throw new Error('Long text archive verification failed');
+  return asset;
 }
 /** Caller must first prove exact claimed input ownership and membership. */
 export async function readInputAttachmentChunk(attachment: InputAttachment, offset: number): Promise<string> {

@@ -1,5 +1,5 @@
 import { closeRemoteSessions } from './remote/ssh.js';
-import { sendDesktopInput, stopInputStartup } from './session/start-input.js';
+import { ensureGeminiLocalMcpReady, sendDesktopInput, stopInputStartup } from './session/start-input.js';
 import { steerFromTelegram } from './telegram-steer.js';
 import { browserExtensionRequired } from '../shared/types.js';
 import { requestSessionFinishGoal, setFinishNotifier } from './session/finish.js';
@@ -47,7 +47,8 @@ import { mainText, mainTextTranslations, onMainTextsChange, restoreMainTextTrans
 import { isMainText } from '../shared/main-texts.js';
 import { executableFingerprint, initKeychainNotice } from './keychain-notice.js';
 import { pluginManager } from './plugins/manager.js';
-import { onSessionAutomationChange, recoverGhostBrowserOnStartup, repositionGhostBrowser, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, shutdownGhostBrowser, startBridge, stopSessionTurn } from './bridge.js';
+import { disposeCodeModePool } from './mcp/code-mode-runtime.js';
+import { onSessionAutomationChange, recoverGhostBrowserOnStartup, repositionGhostBrowser, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setGeminiLocalMcpEnsurer, setSessionAutomation, shutdownBridge, shutdownGhostBrowser, startBridge, stopSessionTurn } from './bridge.js';
 import { setStuckNotifier } from './stuck-notice.js';
 import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
 import { runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
@@ -81,6 +82,7 @@ import {
   managedWorkerRecoveryIdentities,
   primeFleetIn, repairPrimeConversationAfterRecovery,
   reconcileAgentRequestOwners,
+  reconcileSwarmPrimeProviders,
   restoreRetiredWorkers,
   restoreSwarm,
   snapshotRetiredWorkers,
@@ -93,6 +95,7 @@ import { performance } from 'node:perf_hooks';
 import { createStartupTiming, installStartupTiming, markStartup, STARTUP_STATE } from './startup-timing.js';
 import { loadConnectorIdentity } from './connector-identity.js';
 import { initControlApiPath, shutdownControlApi, startControlApi } from './control-api.js';
+import { setControlApiQuitHandler } from './control-actions.js';
 import { restoreRequestCorrelations } from './session/correlation.js';
 import { restoreBlockedChats } from './session/blocked-chats.js';
 import { restoreTrustedChats } from './session/trusted-chats.js';
@@ -519,11 +522,11 @@ void app.whenReady().then(async () => {
     // Unknown/invalid snapshots and unavailable keychain reads cannot authorize a browser.
     const records: Record<string, string> = await readSecretsFor(key => key.startsWith('geminiOwner:'))
       .catch(() => ({} as Record<string, string>));
-    for (const tier of ['pro', 'ultra'] as const)
+    for (const tier of ['pro', 'ultra', 'education'] as const)
       mainGeminiBrowserOwner.restoreProtectedSnapshot(tier, records[`geminiOwner:${tier}`] ?? null);
     for (const [key, value] of Object.entries(records)) {
       const slotId = key.slice('geminiOwner:'.length);
-      if (slotId !== 'pro' && slotId !== 'ultra' && slotId !== 'active')
+      if (slotId !== 'pro' && slotId !== 'ultra' && slotId !== 'education' && slotId !== 'active')
         mainGeminiBrowserOwner.restoreProtectedSnapshot(slotId, value);
     }
     mainGeminiBrowserOwner.restoreActiveSlots(records['geminiOwner:active'] ?? null);
@@ -706,19 +709,25 @@ void app.whenReady().then(async () => {
   nativeTheme.themeSource = getConfig().ui.theme;
   // System (#1914): the window follows the operating system when it switches.
   watchSystemTheme(() => getConfig().ui, () => window, refreshPetOverlayAppearance);
-  const savedGoalObjectives = await readDurable<GoalObjectivesSnapshot>(GOAL_OBJECTIVES_STATE);
+  const [
+    savedGoalObjectives,
+    savedGoalSwitches,
+    savedGoalOutcomes,
+    savedGoalReplies,
+    savedGoalHelperSize
+  ] = await Promise.all([
+    readDurable<GoalObjectivesSnapshot>(GOAL_OBJECTIVES_STATE),
+    readDurable<GoalSwitchesSnapshot>(GOAL_SWITCHES_STATE),
+    readDurable<GoalOutcomesSnapshot>(GOAL_OUTCOMES_STATE),
+    readDurable<GoalRepliesSnapshot>(GOAL_REPLIES_STATE),
+    readDurable(GOAL_HELPER_SIZE_STATE)
+  ]);
   if (windowActivation.isDisabled()) return;
   restoreGoalObjectives(savedGoalObjectives);
-  const savedGoalSwitches = await readDurable<GoalSwitchesSnapshot>(GOAL_SWITCHES_STATE);
-  if (windowActivation.isDisabled()) return;
   restoreGoalSwitches(savedGoalSwitches);
-  const savedGoalOutcomes = await readDurable<GoalOutcomesSnapshot>(GOAL_OUTCOMES_STATE);
-  if (windowActivation.isDisabled()) return;
   restoreGoalOutcomes(savedGoalOutcomes);
-  const savedGoalReplies = await readDurable<GoalRepliesSnapshot>(GOAL_REPLIES_STATE);
-  if (windowActivation.isDisabled()) return;
   restoreGoalReplies(savedGoalReplies);
-  restoreGoalHelperSize(await readDurable(GOAL_HELPER_SIZE_STATE));
+  restoreGoalHelperSize(savedGoalHelperSize);
   // Request ownership must exist before either side of the bridge can race in. A request id
   // that was proved yesterday remains the same workflow today even if its ChatGPT tab closed.
   await restoreRequestCorrelations();
@@ -765,6 +774,7 @@ void app.whenReady().then(async () => {
       ? { browser: 'chrome', isolatedChromeProfile: isolated }
       : {});
   });
+  setGeminiLocalMcpEnsurer(() => ensureGeminiLocalMcpReady());
 
   // Persistence is a process-lifetime dependency of the broker, not a feature-toggle
   // dependency. Multi-agent can be enabled from Settings without restarting the process;
@@ -787,6 +797,7 @@ void app.whenReady().then(async () => {
   // history; in the background, since startup does not wait on presentation.
   void archiveWorkerAssignments(savedSwarm);
   restoreSwarm(savedSwarm);
+  await reconcileSwarmPrimeProviders();
   // Restore only marker-verified leases after broker identity is loaded and before any
   // browser/MCP worker can execute. An existing isolated worker retains its assigned
   // checkout even if autoWorktrees has subsequently been turned Off in Settings.
@@ -861,13 +872,12 @@ void app.whenReady().then(async () => {
   // The same quit the tray's Quit performs. It has to go through `quitting` for the window's
   // close-to-tray handler to let go: without it, quitting to install would hide the window and
   // leave the app running, which is exactly the trap the Install button exists to end.
-  registerIpc(
-    () => window,
-    () => {
-      quitting = true;
-      app.quit();
-    }
-  );
+  const requestGracefulQuit = (): void => {
+    quitting = true;
+    app.quit();
+  };
+  registerIpc(() => window, requestGracefulQuit);
+  setControlApiQuitHandler(requestGracefulQuit);
   // Chats are restored here; the window, once enabled, can ask for its state before the pet overlay is ready.
   markStartup('restored');
   windowActivation.enable();
@@ -998,6 +1008,7 @@ app.on('will-quit', (event) => {
         name: 'process cleanup',
         budgetMs: 15_000,
         run: () => [unifiedExecManager.terminateAllProcesses(), workspaceTerminalsExited(), stopComputerHelper(), shutdownPetOverlay(), pluginManager.close(),
+          Promise.resolve().then(() => disposeCodeModePool()),
           // SFTP sessions of projects on a server (#1469): their ssh would outlive the app on Windows.
           Promise.resolve().then(() => closeRemoteSessions()),
           Promise.resolve().then(() => loadedCosBrowser()?.stop())]

@@ -369,10 +369,10 @@
                   <div id="setupProfileMenu" popover aria-labelledby="setupProfileLabel"></div>
                 </div>
                 <div class="setting gemini-account-setting">
-                  <span class="setting-text"><b>Gemini accounts and Chrome profiles</b><em>Pair multiple independent Pro or Ultra accounts. Choose any registered Chrome profile on this computer, except CoS Profile 3/7. Selecting an account switches its active browser for that tier.</em></span>
+                  <span class="setting-text"><b>Gemini accounts and Chrome profiles</b><em>Pair independent Pro, Ultra, or Education / Student accounts. Choose a registered Chrome profile, except CoS Profile 3/7. Education models are discovered from that account's native picker.</em></span>
                   <div class="setup-profile-controls gemini-account-controls">
                     <label for="geminiEnrollTier" class="sr-only">Gemini account</label>
-                    <select id="geminiEnrollTier" class="language-select"><option value="pro">Pro</option><option value="ultra">Ultra / Carbon</option></select>
+                    <select id="geminiEnrollTier" class="language-select"><option value="pro">Pro</option><option value="ultra">Ultra / Carbon</option><option value="education">Education / Student</option></select>
                     <label for="geminiEnrollName" class="sr-only">New Gemini account label</label>
                     <input id="geminiEnrollName" type="text" maxlength="80" placeholder="Account name" aria-label="New Gemini account name" />
                     <button class="btn" id="geminiEnrollStart" type="button">Pair browser</button>
@@ -388,10 +388,10 @@
                 <p id="geminiEnrollStatus" role="status" aria-live="polite">Checking Gemini enrollment status…</p>
                 <label class="setting">
                   <span class="setting-text"><b>Zero-stop Gemini quota autopilot</b><em>Automatically switch to a paired backup Gemini account and resume from local history when a session hits its usage limit.</em></span>
-                  <input id="geminiQuotaAutopilot" type="checkbox" checked />
+                  <input id="geminiQuotaAutopilot" type="checkbox" />
                 </label>
                 <div class="setting">
-                  <span class="setting-text"><b>Available Gemini models</b><em id="geminiModelStatus">Read model choices from your paired Gemini account.</em></span>
+                  <span class="setting-text"><b>Available Gemini models</b><em id="geminiModelStatus">Read model choices from your paired Gemini account.</em><em id="geminiContextStatus">Provider context and quota unknown.</em></span>
                   <button class="btn" id="refreshGeminiModels" type="button">Refresh</button>
                 </div>
               </div>
@@ -427,6 +427,10 @@
           <div class="plugins-content">
             <header class="plugin-page-head"><div><h1>Skills</h1><p>Reusable instructions for the work you do in GemForge.</p></div><div class="plugin-search-actions"><label class="plugin-search"><i class="ico ph ph-magnifying-glass" aria-hidden="true"></i><input id="skillsSearch" type="search" placeholder="Search skills" aria-label="Search skills" /></label><details class="plugin-menu skill-import-menu"><summary class="btn plugin-add" aria-label="Import a skill" title="Import a skill"><i class="ico ph ph-plus" aria-hidden="true"></i></summary><div class="plugin-menu-actions"><button class="btn" id="skillsImportFolder" type="button">Import folder</button><button class="btn" id="skillsImportFile" type="button">Import SKILL.md</button><button class="btn" id="skillsImportGithub" type="button">Import from GitHub</button></div></details></div></header>
             <div class="plugin-refresh-guide pet-import-guide"><p>Import a folder, a standalone SKILL.md, or a public GitHub skill. Local skills can be linked to their GitHub source to check for updates; installing an update stays your choice.</p></div>
+            <div class="plugin-refresh-guide pet-import-guide">
+              <label class="plugin-field" for="projectSkillTask"><span>Project Skill Packs</span><input id="projectSkillTask" type="text" maxlength="12000" placeholder="Describe a project, e.g. build a React website" /></label>
+              <p id="projectSkillPackHint" role="status">Recommendations only. Review and install individual Skills below.</p>
+            </div>
             <dialog class="plugin-dialog pet-delete-dialog" id="skillGithubDialog" aria-labelledby="skillGithubTitle">
               <div class="plugin-dialog-head"><h2 id="skillGithubTitle">Import from GitHub</h2><button class="btn" id="skillGithubClose" type="button">Close</button></div>
               <form id="skillGithubForm" class="plugin-dialog-body">
@@ -1480,6 +1484,9 @@
                     <input id="strictChatAllowlist" type="checkbox" />
                   </label>
                   <label class="setting"><span class="setting-text"><b>Project Lock (unattended safe mode)</b><em>Confine file edits and terminal commands strictly to each chat's project folder, block destructive or outside-project paths, and pause native mouse and keyboard control.</em></span><input id="projectLockSetting" type="checkbox" /></label>
+                  <label class="setting"><span class="setting-text"><b>Gemini Worker-first (experimental)</b><em>Use GPT workers for independent multi-file work and concise evidence reports. Keeps configured models, permissions and Dual-Brain verification. New chats are best for comparing changes.</em></span><input id="geminiWorkerFirst" type="checkbox" /></label>
+                  <label class="setting"><span class="setting-text"><b>Gemini Context Mode (experimental)</b><em>Use focused document excerpts and exact retrieval in Gemini Prime project chats. Keeps original data and existing permissions. Off restores ordinary delivery.</em></span><input id="geminiContextMode" type="checkbox" /></label>
+                  <label class="setting"><span class="setting-text"><b>Gemini Code Mode (experimental)</b><em>Batch multiple read-only Core reads and searches in a local QuickJS sandbox in Gemini Prime chats. Off runs each tool call directly.</em></span><input id="geminiCodeMode" type="checkbox" /></label>
                 </div>
                 <header data-agents-page="tools" class="settings-section-head automation-section-head"><div><h2 class="settings-section-title">Skills</h2><p>Choose whether imported Skills can be matched to ordinary messages.</p></div></header>
                 <div data-agents-page="tools" class="settings-surface pane">
@@ -1589,7 +1596,8 @@
             <form class="composer" id="composer">
               <div id="skillPicker" class="skill-autocomplete" aria-label="Skills" hidden></div>
               <div id="composerSelectedSkills" class="composer-selected-skills" aria-label="Selected skills" hidden></div>
-              <label class="sr-only" for="chatInput">Message ChatGPT</label>
+              <div id="composerProjectSkillPack" class="composer-selected-skills muted" role="status" hidden></div>
+              <label class="sr-only" for="chatInput">Message box</label>
               <div id="composerImages" class="composer-images" hidden></div><textarea dir="auto" id="chatInput" rows="1" placeholder="Ask anything…"></textarea>
               <div class="composer-toolbar">
                 <div class="composer-primary-controls">

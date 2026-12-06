@@ -5,7 +5,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import { Client, SdkError, SdkErrorCode, SdkHttpError } from '@modelcontextprotocol/client';
 import { zipSync, strToU8 } from 'fflate';
 import sharp from 'sharp';
-import { makeTempDir, removeTempDir } from './helpers.js';
+import { faultGate, makeTempDir, removeTempDir } from './helpers.js';
 const secrets = vi.hoisted(() => new Map<string, string>());
 vi.mock('../src/main/secrets.js', () => ({
   getSecret: vi.fn(async (k: string) => secrets.get(k) ?? null),
@@ -145,7 +145,7 @@ describe('external plugin authority', () => {
     const text = JSON.stringify(result);
     expect(text).toContain('UNKNOWN_TOOL');
     expect(text).toContain('current Plugins catalog');
-    expect(text).toContain('Chat On Steroids Core');
+    expect(text).toContain('GemForge Core');
     expect(text).toContain('Discover or select');
     expect(text).not.toContain('PLUGIN_DISABLED');
     expect(text).not.toContain('is connected');
@@ -165,12 +165,12 @@ describe('external plugin authority', () => {
     try {
       suffix.mockReturnValue({ ...previous, connectorSuffix: 'Alpha' });
       const first = JSON.stringify(await manager.call('exec_command'));
-      expect(first).toContain('Chat On Steroids Core (Alpha)');
+      expect(first).toContain('GemForge Core (Alpha)');
       expect(first).toContain('UNKNOWN_TOOL');
       expect(first).toContain('This call was not dispatched.');
       suffix.mockReturnValue({ ...previous, connectorSuffix: 'Beta' });
       const second = JSON.stringify(await manager.call('write_stdin'));
-      expect(second).toContain('Chat On Steroids Core (Beta)');
+      expect(second).toContain('GemForge Core (Beta)');
       expect(second).not.toContain('Alpha');
       expect(second).toContain('UNKNOWN_TOOL');
       expect(second).not.toContain('is connected');
@@ -185,7 +185,7 @@ describe('external plugin authority', () => {
     const outcome = vi.fn();
     const text = JSON.stringify(await manager.call(name, {}, outcome));
     expect(text).toContain('UNKNOWN_TOOL: This tool name is not in the current Plugins catalog. It may be stale or belong to another connector. Check the current Plugins tool list.');
-    expect(text).not.toContain('Chat On Steroids Core');
+    expect(text).not.toContain('GemForge Core');
     expect(text).not.toContain('Discover or select');
     expect(text).toContain('This call was not dispatched.');
     expect(outcome).toHaveBeenCalledExactlyOnceWith('tool_rejected');
@@ -202,11 +202,55 @@ describe('external plugin authority', () => {
     const outcome = vi.fn();
     const disabled = JSON.stringify(await manager.call('exec_command', { value: 'blocked' }, outcome));
     expect(disabled).toContain('PLUGIN_DISABLED');
-    expect(disabled).not.toContain('Chat On Steroids Core');
+    expect(disabled).not.toContain('GemForge Core');
     expect(disabled).not.toContain('UNKNOWN_TOOL');
     expect(disabled).toContain('This call was not dispatched.');
     expect(outcome).toHaveBeenCalledExactlyOnceWith('tool_rejected');
     expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it('invalidates G2 archive authority when a plugin tool is disabled or re-enabled', async () => {
+    const row = (await manager.install({ name: 'Fixture', source: { kind: 'command', command: process.execPath, args: [entry] } })).plugins[0]!;
+    const initial = manager.contextArchiveRevision('Echo.Mixed');
+    expect(initial).not.toBeNull();
+    expect(manager.contextArchiveRevision('not_a_real_tool')).toBeNull();
+    await manager.setToolEnabled(row.id, 'Echo.Mixed', false);
+    expect(manager.contextArchiveRevision('Echo.Mixed')).toBeNull();
+    await manager.setToolEnabled(row.id, 'Echo.Mixed', true);
+    expect(manager.contextArchiveRevision('Echo.Mixed')).not.toBeNull();
+    expect(manager.contextArchiveRevision('Echo.Mixed')).not.toBe(initial);
+    await manager.setEnabled(row.id, false);
+    expect(manager.contextArchiveRevision('Echo.Mixed')).toBeNull();
+    expect(manager.contextArchiveRevision('exec')).toBeNull();
+  });
+
+  it('revokes G2 archive authority synchronously before asynchronous plugin restart retirement', async () => {
+    const row = (await manager.install({ name: 'Fixture', source: { kind: 'command', command: process.execPath, args: [entry] } })).plugins[0]!;
+    const initial = manager.contextArchiveRevision('Echo.Mixed');
+    const catalog = manager.contextArchiveRevision();
+    expect(initial).not.toBeNull();
+    expect((await manager.call('Echo.Mixed', { value: 'before' })).structuredContent).toEqual({ value: 'before' });
+    const gate = faultGate();
+    const retirement = manager as unknown as { closeLive: (live: unknown) => Promise<void> };
+    const close = retirement.closeLive.bind(manager);
+    const held = vi.spyOn(retirement, 'closeLive').mockImplementationOnce(async live => {
+      await gate.hold();
+      await close(live);
+    });
+    const restarting = manager.restart(row.id);
+    try {
+      await gate.entered;
+      expect(manager.contextArchiveRevision('Echo.Mixed')).toBeNull();
+      expect(manager.contextArchiveRevision('exec')).toBeNull();
+      expect(manager.contextArchiveRevision()).not.toBe(catalog);
+    } finally {
+      gate.release();
+      await restarting;
+      held.mockRestore();
+    }
+    expect(manager.contextArchiveRevision('Echo.Mixed')).not.toBeNull();
+    expect(manager.contextArchiveRevision('Echo.Mixed')).not.toBe(initial);
+    expect((await manager.call('Echo.Mixed', { value: 'after' })).structuredContent).toEqual({ value: 'after' });
   });
 
   it('uses exposure conflicts for refused calls even while either claimant is disabled', async () => {

@@ -1,11 +1,182 @@
+import { execFile } from 'node:child_process';
 import nodePath from 'node:path';
+import { promisify } from 'node:util';
+import type { AgentInfo } from '../shared/session.js';
 import { getConfig } from './config.js';
-import { noteAgentContextTokens, persistCriticalSwarmNow, stageSpawn, markStagedWorkerWorktree, swarmStateForCaller, type Caller, type SpawnInput } from './agents.js';
+import { MAX_MESSAGE_CHARS, noteAgentContextTokens, persistCriticalSwarmNow, stageSpawn, markStagedWorkerWorktree, swarmStateForCaller, type Caller, type SpawnInput } from './agents.js';
 import { logWarn } from './logger.js';
-import { setWorkspaceFor } from './workspace.js';
-import { findSessionByConversation } from './session/store.js';
+import { getSessionProject } from './projects.js';
+import { setWorkspaceFor, workspaceForAgent, workspaceForChat } from './workspace.js';
+import { findSessionByConversation, getSession } from './session/store.js';
 import { isGitRepository } from './toolchain.js';
 import { allocWorkerWorkspace, validateWorkerWorkspaceLease, WorkerWorktreeError, type WorkerWorktreeLease, type WorkerWorkspace } from './worktrees/index.js';
+
+const execFileAsync = promisify(execFile);
+const WORKER_GIT_SNAPSHOT_MAX = 64;
+const WORKER_GIT_STATUS_TIMEOUT_MS = 1_500;
+const WORKER_GIT_STATUS_MAX_BUFFER = 256 * 1024;
+const WORKER_DIRTY_NOTICE_MAX_PATHS = 8;
+
+const workerGitPorcelainByAgentKey = new Map<string, { cwd: string; entries: Map<string, string> }>();
+
+function workerSnapshotKey(info: Pick<AgentInfo, 'id' | 'runId' | 'workerAllocationRunId' | 'conversationId'>): string {
+  if (info.workerAllocationRunId) return `${info.workerAllocationRunId}\0${info.id}`;
+  if (info.conversationId) return `conv:${info.conversationId}`;
+  return `${info.runId ?? 'run'}\0${info.id}`;
+}
+
+async function readGitPorcelainEntries(cwd: string): Promise<Map<string, string> | null> {
+  if (!cwd) return null;
+  try {
+    if (!isGitRepository(cwd)) return null;
+    const { stdout } = await execFileAsync(
+      'git',
+      ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
+      { cwd, timeout: WORKER_GIT_STATUS_TIMEOUT_MS, windowsHide: true, maxBuffer: WORKER_GIT_STATUS_MAX_BUFFER, encoding: 'utf8' }
+    );
+    const entries = new Map<string, string>();
+    for (const line of String(stdout ?? '').split(/\r?\n/)) {
+      if (line.length < 4) continue;
+      const rest = line.slice(3).trim();
+      if (!rest) continue;
+      const arrow = rest.indexOf(' -> ');
+      const relPath = arrow >= 0 ? rest.slice(arrow + 4) : rest;
+      if (relPath) entries.set(relPath, line);
+    }
+    return entries;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveWorkerGitCwd(info: AgentInfo): Promise<string | null> {
+  const direct = workspaceForAgent(info.workerAllocationRunId ?? info.runId, info.id, info.conversationId)?.real ?? null;
+  if (direct) return direct;
+  const primeCwd = info.primeConversationId ? workspaceForChat(info.primeConversationId)?.real ?? null : null;
+  if (primeCwd) return primeCwd;
+  const convId = info.conversationId ?? info.primeConversationId ?? null;
+  if (!convId) return null;
+  const summary = await findSessionByConversation(convId, { requireUnique: true }).catch(() => null);
+  if (!summary) return null;
+  return (await getSessionProject(summary.id).catch(() => null))?.real ?? null;
+}
+
+export function resetWorkerGitSnapshotsForTest(): void {
+  workerGitPorcelainByAgentKey.clear();
+}
+
+/** Capture a sleeping worker's `git status --porcelain` baseline right after `finish` commits. */
+export async function captureWorkerGitPorcelainSnapshot(info: AgentInfo): Promise<void> {
+  if (info.role !== 'worker' || info.state !== 'sleeping') return;
+  try {
+    const cwd = await resolveWorkerGitCwd(info);
+    if (!cwd) return;
+    const entries = await readGitPorcelainEntries(cwd);
+    if (!entries) return;
+    const key = workerSnapshotKey(info);
+    if (workerGitPorcelainByAgentKey.has(key)) {
+      workerGitPorcelainByAgentKey.delete(key);
+    } else if (workerGitPorcelainByAgentKey.size >= WORKER_GIT_SNAPSHOT_MAX) {
+      const oldest = workerGitPorcelainByAgentKey.keys().next().value;
+      if (oldest !== undefined) workerGitPorcelainByAgentKey.delete(oldest);
+    }
+    workerGitPorcelainByAgentKey.set(key, { cwd, entries });
+  } catch {
+    // Advisory freshness hint only; never block worker completion.
+  }
+}
+
+function diffPorcelainPaths(before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>): string[] {
+  const changed: string[] = [];
+  for (const [relPath, line] of after) {
+    if (before.get(relPath) !== line) changed.push(relPath);
+  }
+  for (const relPath of before.keys()) {
+    if (!after.has(relPath)) changed.push(relPath);
+  }
+  changed.sort();
+  return changed;
+}
+
+/** Append a bounded dirty-worktree notice to messages waking sleeping workers whose repo status shifted.
+ * Call `commit()` only after the broker mutation is durably accepted so rejected sends keep the snapshot. */
+export async function prepareDirtyWorktreeNotices<T extends { to: string; text: string; label?: string }>(
+  caller: Caller,
+  items: readonly T[]
+): Promise<{ items: T[]; commit(): void }> {
+  if (workerGitPorcelainByAgentKey.size === 0 || items.length === 0) {
+    return { items: [...items], commit: () => {} };
+  }
+  let agents: AgentInfo[];
+  try {
+    agents = swarmStateForCaller(caller).agents;
+  } catch {
+    return { items: [...items], commit: () => {} };
+  }
+  const byId = new Map<string, AgentInfo>();
+  for (const info of agents) {
+    if (info.role === 'worker' && info.state === 'sleeping') byId.set(info.id, info);
+  }
+  if (byId.size === 0) return { items: [...items], commit: () => {} };
+
+  const consumedKeys = new Set<string>();
+  const noticeByKey = new Map<string, string | null>();
+  const out: T[] = [];
+  for (const item of items) {
+    const targetId = item.to.trim();
+    const info = byId.get(targetId);
+    if (!info) {
+      out.push(item);
+      continue;
+    }
+    const key = workerSnapshotKey(info);
+    const snapshot = workerGitPorcelainByAgentKey.get(key);
+    if (!snapshot) {
+      out.push(item);
+      continue;
+    }
+    consumedKeys.add(key);
+    let notice = noticeByKey.get(key);
+    if (notice === undefined) {
+      const current = await readGitPorcelainEntries(snapshot.cwd);
+      if (current) {
+        const changed = diffPorcelainPaths(snapshot.entries, current);
+        if (changed.length > 0) {
+          const shown = changed.length > WORKER_DIRTY_NOTICE_MAX_PATHS
+            ? `${changed.slice(0, WORKER_DIRTY_NOTICE_MAX_PATHS).join(', ')}, +${changed.length - WORKER_DIRTY_NOTICE_MAX_PATHS} more`
+            : changed.join(', ');
+          notice = `\n\n[GemForge workspace notice: files changed since your previous turn (${shown}) — re-read modified files before citing lines or editing.]`;
+        } else {
+          notice = null;
+        }
+      } else {
+        notice = null;
+      }
+      noticeByKey.set(key, notice);
+    }
+    if (notice && item.text.length + notice.length <= MAX_MESSAGE_CHARS) {
+      out.push({ ...item, text: `${item.text}${notice}` });
+    } else {
+      out.push(item);
+    }
+  }
+  return {
+    items: out,
+    commit: () => {
+      for (const key of consumedKeys) workerGitPorcelainByAgentKey.delete(key);
+    }
+  };
+}
+
+/** Convenience wrapper that prepares and immediately consumes matching dirty-worktree snapshots. */
+export async function consumeDirtyWorktreeNotice<T extends { to: string; text: string; label?: string }>(
+  caller: Caller,
+  items: readonly T[]
+): Promise<T[]> {
+  const prepared = await prepareDirtyWorktreeNotices(caller, items);
+  prepared.commit();
+  return prepared.items;
+}
 
 /**
  * Re-measures how full each sleeping worker's chat is before status or a possible wake.
@@ -89,7 +260,16 @@ export async function spawnAgentWorkers(
   admission?: { validate(): Promise<void>; assertCurrent(): void; workspace?: WorkerWorkspace | null }
 ) {
   admission?.assertCurrent();
-  const staged = stageSpawn(input);
+  let effectiveInput = input;
+  if (!input.caller.provider) {
+    const summary =
+      (input.caller.sessionId ? await getSession(input.caller.sessionId).catch(() => null) : null) ??
+      (input.caller.conversationId ? await findSessionByConversation(input.caller.conversationId, { requireUnique: true }).catch(() => null) : null);
+    if (summary) {
+      effectiveInput = { ...input, caller: { ...input.caller, provider: summary.provider } };
+    }
+  }
+  const staged = stageSpawn(effectiveInput);
   // Newly staged admissions alone may own Git branches. A repeated spawn may show
   // existing workers in `created`, but must never reallocate their checkouts.
   const allocated: WorkerWorktreeLease[] = [];

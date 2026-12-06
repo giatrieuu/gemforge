@@ -8,18 +8,25 @@ async function inkInsets(win, js, element) {
   await js('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
   const box = await js(`(() => { const el = ${element}, r = el.getBoundingClientRect(), s = getComputedStyle(el);
     return { x: r.left, y: r.top, width: r.width, height: r.height, border: parseFloat(s.borderTopWidth) || 0,
-      round: parseFloat(s.borderTopLeftRadius) >= r.width / 2 - 1 }; })()`);
-  const rect = { x: Math.floor(box.x), y: Math.floor(box.y) };
-  rect.width = Math.ceil(box.x + box.width) - rect.x; rect.height = Math.ceil(box.y + box.height) - rect.y;
-  const image = await win.webContents.capturePage(rect);
-  // The capture is in device pixels while its reported scale factor can stay 1.
-  const { width, height } = image.getSize(), bitmap = image.toBitmap(), scale = width / rect.width;
+      round: parseFloat(s.borderTopLeftRadius) >= r.width / 2 - 1,
+      viewportWidth: innerWidth, viewportHeight: innerHeight }; })()`);
+  // Electron's cropped capture rectangle is integer DIP coordinates, whereas
+  // getBoundingClientRect() uses CSS coordinates. Fractional DPI/zoom rounding
+  // at a crop boundary can shift a tiny glyph by several measured pixels.
+  // Capture the whole viewport once and map its CSS coordinates to that image.
+  const image = await win.webContents.capturePage(undefined, { stayHidden: true });
+  const { width, height } = image.getSize(), bitmap = image.toBitmap();
+  const scaleX = width / box.viewportWidth, scaleY = height / box.viewportHeight;
+  assert.ok(width > 0 && height > 0 && bitmap.length === width * height * 4, 'Valid viewport bitmap');
+  assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= box.viewportWidth + 1 &&
+    box.y + box.height <= box.viewportHeight + 1, 'Ink measurement target inside viewport: ' + element);
   const at = (x, y) => { const i = (y * width + x) * 4; return [bitmap[i], bitmap[i + 1], bitmap[i + 2]]; };
   // Inside the border; a round element is read inside its circle so the edge never counts as ink.
-  const left = (box.x - rect.x + box.border + 1) * scale, top = (box.y - rect.y + box.border + 1) * scale;
-  const right = (box.x - rect.x + box.width - box.border - 1) * scale, bottom = (box.y - rect.y + box.height - box.border - 1) * scale;
-  const cx = (left + right) / 2, cy = (top + bottom) / 2, radius = (right - left) / 2;
-  const inside = (x, y) => !box.round || (x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2 <= radius ** 2;
+  const left = (box.x + box.border + 1) * scaleX, top = (box.y + box.border + 1) * scaleY;
+  const right = (box.x + box.width - box.border - 1) * scaleX, bottom = (box.y + box.height - box.border - 1) * scaleY;
+  const cx = (left + right) / 2, cy = (top + bottom) / 2;
+  const inside = (x, y) => !box.round || ((x + 0.5 - cx) / ((right - left) / 2)) ** 2 +
+    ((y + 0.5 - cy) / ((bottom - top) / 2)) ** 2 <= 1;
   const counts = new Map();
   for (let y = Math.ceil(top); y < bottom; y++) for (let x = Math.ceil(left); x < right; x++) if (inside(x, y)) {
     const key = at(x, y).join(); counts.set(key, (counts.get(key) || 0) + 1);
@@ -33,7 +40,7 @@ async function inkInsets(win, js, element) {
     ink.left = Math.min(ink.left, x); ink.right = Math.max(ink.right, x + 1); ink.top = Math.min(ink.top, y); ink.bottom = Math.max(ink.bottom, y + 1);
   }
   assert.ok(Number.isFinite(ink.left), 'Something is drawn in ' + element);
-  return { left: (ink.left - left) / scale, right: (right - ink.right) / scale, top: (ink.top - top) / scale, bottom: (bottom - ink.bottom) / scale };
+  return { left: (ink.left - left) / scaleX, right: (right - ink.right) / scaleX, top: (ink.top - top) / scaleY, bottom: (bottom - ink.bottom) / scaleY };
 }
 
 /** Round, icon-only controls inside a root (no text of their own), as an expression list. */

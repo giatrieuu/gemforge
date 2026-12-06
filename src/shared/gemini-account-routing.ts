@@ -10,7 +10,15 @@ import type {
   GeminiModelCatalog
 } from './gemini-models.js';
 
-export type GeminiAccountTier = 'pro' | 'ultra';
+/** Enrollment category, not a claim about a Google subscription or entitlement. */
+export const GEMINI_ACCOUNT_TIERS = ['pro', 'ultra', 'education'] as const;
+export type GeminiAccountTier = (typeof GEMINI_ACCOUNT_TIERS)[number];
+export function isGeminiAccountTier(value: unknown): value is GeminiAccountTier {
+  return typeof value === 'string' && (GEMINI_ACCOUNT_TIERS as readonly string[]).includes(value);
+}
+export function geminiAccountTierLabel(tier: GeminiAccountTier): string {
+  return tier === 'education' ? 'Education / Student' : tier === 'ultra' ? 'Ultra' : 'Pro';
+}
 
 /**
  * Baseline approved Gemini identities preserved for cold start and historical
@@ -80,17 +88,19 @@ export function requiredGeminiAccount(
       if (hasPro) return 'pro';
       const hasUltra = entries.some(entry => entry.accountTier === 'ultra' && entry.status === 'available');
       if (hasUltra) return 'ultra';
+      if (entries.some(entry => entry.accountTier === 'education' && entry.status === 'available')) return 'education';
     }
     return 'pro';
   }
   if (entries) {
     const found = entries.find(entry => entry.id === model);
-    if (found && (found.accountTier === 'pro' || found.accountTier === 'ultra')) {
+    if (found && isGeminiAccountTier(found.accountTier)) {
       return found.accountTier;
     }
   }
   if (model.startsWith('ultra-') || model.startsWith('ultra:')) return 'ultra';
   if (model.startsWith('pro-') || model.startsWith('pro:')) return 'pro';
+  if (model.startsWith('education-') || model.startsWith('education:')) return 'education';
   throw new Error(`Unknown Gemini model: ${String(model)}`);
 }
 
@@ -106,6 +116,8 @@ export function geminiAccountRoute(
       !entries || entries.some(entry => entry.accountTier === tier && entry.status === 'available');
     if (available.has('pro') && tierHasModel('pro')) return { model, account: 'pro' };
     if (available.has('ultra') && tierHasModel('ultra')) return { model, account: 'ultra' };
+    // Education has no cold-start entitlement seed; only observed choices qualify.
+    if (entries && available.has('education') && tierHasModel('education')) return { model, account: 'education' };
     return null;
   }
   const account = requiredGeminiAccount(model, catalog);

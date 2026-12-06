@@ -109,9 +109,11 @@ app.whenReady().then(async () => {
       // As it opens: measuring scrolled the list; back to its top for the picture.
       await js(`document.getElementById('whatsNewList').scrollTop=0`); await pause(100);
       await shot(`whats-new-${theme}.png`);
-      // The release notes open externally, for this exact version.
+      // GemForge has no published releases page. Never route the user to
+      // the inherited CoS repository or open a hidden release-notes action.
+      assert.equal(await js(`document.getElementById('whatsNewNotes').hidden`), true);
       await js(`document.getElementById('whatsNewNotes').click()`);
-      assert.deepEqual(await js('window.openedLinks'),['https://github.com/totec448-spec/chat-on-steroids/releases/tag/v2.1.54']);
+      assert.deepEqual(await js('window.openedLinks'), []);
       // "Got it" closes it, with its motion.
       await js(`document.getElementById('whatsNewDone').click()`);
       await until(`!document.getElementById('whatsNewDialog').open`);
@@ -157,7 +159,7 @@ app.whenReady().then(async () => {
     assert.equal(await js(`document.getElementById('whatsNewDialog').open`),false,'No highlights: no dialog');
     assert.equal(await js('window.seenCalls'),1,'No highlights: the version is still recorded');
 
-    console.log('PASS: What\'s New opens once after an update, centred with centred icons in both themes, opens the exact release notes, closes by button and Escape, fits a short window, and stays away on the same version or one without highlights');
+    console.log('PASS: What\'s New opens once after an update, centred with centred icons in both themes, keeps unpublished release notes disabled, closes by button and Escape, fits a short window, and stays away on the same version or one without highlights');
   } finally {
     win?.destroy(); await server.close(); app.quit();
   }

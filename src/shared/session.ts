@@ -402,6 +402,8 @@ export type SessionEvent =
       via?: 'telegram';
       /** Tool handout remains unconfirmed until a later exact invocation proves receipt. */
       inputDelivery?: 'offered' | 'confirmed';
+      /** Extension-owned exact native Send receipt for an MCP result, never inferred from prose. */
+      mcpResult?: true;
       /** Original app-authored text, excluding transport-only control instructions. */
       authoredText?: string;
       /** Estimated token weight of the complete native payload actually sent to ChatGPT. */
@@ -703,6 +705,9 @@ export interface SessionSummary {
   selectedModel?: { conversationId: string; model: string; observedAt: number; reasoningEffort?: ReasoningEffort };
   /** Explicit local project; durable across frontend conversation replacement. */
   projectId?: string;
+  /** Changes when the durable project binding changes; old G2 references cannot
+   * regain access after a move away and back. Absent on legacy sessions. */
+  contextProjectEpoch?: string;
   /**
    * The person moved this chat to its project, or out of one (#1919). The app then never binds it
    * to a project by itself again, as it does for a chat started in a linked ChatGPT Project.
@@ -1038,6 +1043,8 @@ export interface AgentInfo {
   reviewer?: boolean;
   /** When the app last asked the reviewer for a review; the hold lasts at most REVIEW_MAX_MS from it. */
   reviewAskedAt?: number | null;
+  /** True when a sleeping revivable worker is at or below WORKER_AFFINITY_SOFT_CEILING_TOKENS (280k). */
+  affinityReusable?: boolean;
   /** Messages waiting for this agent, including offered-but-unacknowledged ones. */
   pending: number;
   /** Of those, how many have gone out at least once and are awaiting proof of receipt. */

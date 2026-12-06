@@ -3,6 +3,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { modelSelectionDiagnostic } from '../src/shared/model-selection-diagnostic.js';
+import { prependUserPrompt } from '../src/shared/user-prompt.js';
 
 let domSource = '';
 beforeAll(async () => {
@@ -23,6 +24,7 @@ class GeminiNode {
   events: string[] = [];
   clicked = 0;
   onClick: (() => void) | null = null;
+  onDispatchEvent: ((event: { type?: string; key?: string }) => void) | null = null;
 
   constructor(tagName: string, text = '', attrs: Record<string, string> = {}) {
     this.tagName = tagName.toUpperCase();
@@ -55,7 +57,11 @@ class GeminiNode {
   focus(): void {}
   addEventListener(): void {}
   removeEventListener(): void {}
-  dispatchEvent(event: { type?: string }): boolean { this.events.push(event.type || 'unknown'); return true; }
+  dispatchEvent(event: { type?: string; key?: string }): boolean {
+    this.events.push(event.type || 'unknown');
+    this.onDispatchEvent?.(event);
+    return true;
+  }
   click(): void { this.clicked++; this.onClick?.(); }
   cloneNode(): GeminiNode {
     const copy = new GeminiNode(this.tagName, this.textContent);
@@ -102,6 +108,13 @@ type NativePickerOptions = {
   ignoreFirstModeReopenAfterThinking?: boolean;
   responsiveModeWrapper?: boolean;
   thinkingTriggerWithoutValue?: boolean;
+  ignoreButtonDismissWhileThinkingOpen?: boolean;
+  escapeDismissSteps?: number;
+  backdropDismiss?: boolean;
+  overlayDialogOpen?: boolean;
+  thinkingTriggerDelayMs?: number;
+  initialStaleExpandedEmpty?: boolean;
+  emptyFirstModeOpen?: boolean;
 };
 
 function nativePickerFixture(options: NativePickerOptions = {}, location?: { pathname: string }, onModeClick?: () => void) {
@@ -115,11 +128,17 @@ function nativePickerFixture(options: NativePickerOptions = {}, location?: { pat
     modeOpens: 0,
     thinkingOpens: 0,
     ignoredModeReopens: 0,
+    escapeCount: 0,
+    backdropClicks: 0,
+    buttonClicks: 0,
+    emptyModeOpens: 0,
     rerenders: 0
   };
+  let emptyOverlayActive = options.initialStaleExpandedEmpty === true;
+  if (emptyOverlayActive) state.rootOpen = true;
   const button = new GeminiNode('button', state.mode, options.responsiveModeWrapper
     ? { 'aria-label': 'Mở công cụ chọn chế độ, hiện tại là Gemini Hydrogen' }
-    : { 'data-test-id': 'bard-mode-menu-button', 'aria-expanded': 'false' });
+    : { 'data-test-id': 'bard-mode-menu-button', 'aria-expanded': String(emptyOverlayActive) });
   const wrapper = options.responsiveModeWrapper
     ? new GeminiNode('gem-button', '', { 'data-test-id': 'bard-mode-menu-button' }) : button;
   if (wrapper !== button) wrapper.children.set('button', [button]);
@@ -270,7 +289,42 @@ function nativePickerFixture(options: NativePickerOptions = {}, location?: { pat
     nativeMenu.children.set('gem-menu-item[role="menuitemradio"]',
       state.thinkingOpen ? [...modes, ...levels] : modes);
   };
+    const handleEscape = (event: { type?: string; key?: string }) => {
+      if (event.type !== 'keydown' || event.key !== 'Escape') return;
+      state.escapeCount++;
+      if (!options.escapeDismissSteps) return;
+      if (options.escapeDismissSteps >= 2 && state.thinkingOpen) {
+        state.thinkingOpen = false;
+        trigger?.setAttribute('aria-expanded', 'false');
+        makeThinking();
+        return;
+      }
+      state.rootOpen = false;
+      state.thinkingOpen = false;
+      emptyOverlayActive = false;
+      setExpanded(false);
+      create();
+    };
+    panel.onDispatchEvent = handleEscape;
+    nativeMenu.onDispatchEvent = handleEscape;
+    button.onDispatchEvent = handleEscape;
+    const backdrop = new GeminiNode('div', '', { class: 'cdk-overlay-backdrop cdk-overlay-backdrop-showing' });
+    backdrop.onClick = () => {
+      state.backdropClicks++;
+      if (!options.backdropDismiss) return;
+      state.rootOpen = false;
+      state.thinkingOpen = false;
+      emptyOverlayActive = false;
+      setExpanded(false);
+      create();
+    };
+    const dialog = new GeminiNode('div', 'Confirm', { role: 'dialog' });
+    let triggerReadyAt = 0;
   button.onClick = () => {
+    state.buttonClicks++;
+    if (options.ignoreButtonDismissWhileThinkingOpen && state.rootOpen && state.thinkingOpen) {
+      return;
+    }
     if (options.ignoreFirstModeReopenAfterThinking && state.thinkingClicks > 0 &&
         !state.rootOpen && state.ignoredModeReopens === 0) {
       state.ignoredModeReopens++;
@@ -280,8 +334,21 @@ function nativePickerFixture(options: NativePickerOptions = {}, location?: { pat
     state.thinkingOpen = false;
     setExpanded(state.rootOpen);
     if (state.rootOpen) {
+      if (options.emptyFirstModeOpen && state.emptyModeOpens === 0) {
+        state.emptyModeOpens++;
+        emptyOverlayActive = true;
+        detach();
+        modes = [];
+        levels = [];
+        trigger = null;
+        return;
+      }
+      emptyOverlayActive = false;
       state.modeOpens++;
+      triggerReadyAt = options.thinkingTriggerDelayMs ? Date.now() + options.thinkingTriggerDelayMs : 0;
       create();
+    } else {
+      emptyOverlayActive = false;
     }
   };
   return {
@@ -289,9 +356,11 @@ function nativePickerFixture(options: NativePickerOptions = {}, location?: { pat
     button,
     wrapper,
     nativeMenu,
-    rootRadios: () => state.rootOpen ? modes : [],
-    trigger: () => state.rootOpen && trigger ? [trigger] : [],
-    controlledPanel: (id: string) => id === panel.id && state.rootOpen && state.thinkingOpen ? panel : null
+    backdrops: () => state.rootOpen && (options.backdropDismiss || options.overlayDialogOpen) ? [backdrop] : [],
+    dialogs: () => options.overlayDialogOpen ? [dialog] : [],
+    rootRadios: () => state.rootOpen && !emptyOverlayActive ? modes : [],
+    trigger: () => state.rootOpen && !emptyOverlayActive && trigger && Date.now() >= triggerReadyAt ? [trigger] : [],
+    controlledPanel: (id: string) => id === panel.id && state.rootOpen && !emptyOverlayActive && state.thinkingOpen ? panel : null
   };
 }
 
@@ -351,6 +420,10 @@ function loadGeminiDom(options: {
         return (picker?.trigger() || []).filter(node => node.getAttribute('value') === 'thinking_level');
       if (selector === 'gem-menu[data-test-id="gem-mode-menu"][role="menu"]')
         return picker?.state.rootOpen ? [picker.nativeMenu] : [];
+      if (selector === '.cdk-overlay-container .cdk-overlay-backdrop')
+        return picker?.backdrops() || [];
+      if (selector === '.cdk-overlay-container [role="dialog"], .cdk-overlay-container [role="alertdialog"]')
+        return picker?.dialogs() || [];
       return [];
     },
     querySelector(selector: string): GeminiNode | null {
@@ -390,6 +463,18 @@ function loadGeminiDom(options: {
     URL,
     Event: class { type: string; constructor(type: string) { this.type = type; } },
     InputEvent: class { type: string; constructor(type: string) { this.type = type; } },
+    KeyboardEvent: class {
+      type: string;
+      key: string;
+      code: string;
+      bubbles: boolean;
+      constructor(type: string, init: { key?: string; code?: string; bubbles?: boolean } = {}) {
+        this.type = type;
+        this.key = init.key || '';
+        this.code = init.code || '';
+        this.bubbles = Boolean(init.bubbles);
+      }
+    },
     setTimeout,
     clearTimeout,
     setInterval,
@@ -720,6 +805,17 @@ describe('Gemini DOM adapter', () => {
       nativePicker: { selectedMode: 'argon', carbonAvailable: true, selectedThinking: 'low' } });
     expect(await dom.selectModelSettings('carbon', 'high')).toBe(true);
     expect(fixture.picker?.state).toMatchObject({ mode: 'carbon', thinking: 'high', modeClicks: 1, thinkingClicks: 1 });
+  });
+
+  it('selects the discovered Education Neon and native High without substituting a model', async () => {
+    const { dom, fixture } = loadGeminiDom({ composer: pickerEditor(),
+      nativePicker: { selectedMode: 'hydrogen', neonAvailable: true, selectedThinking: 'low' } });
+    expect(await dom.selectModelSettings('education-g4-neon', 'high')).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({ mode: 'neon', thinking: 'high', modeClicks: 1, thinkingClicks: 1 });
+    const unavailable = loadGeminiDom({ composer: pickerEditor(), nativePicker: { neonAvailable: false } });
+    expect(await unavailable.dom.selectModelSettings('education-g4-neon', 'high')).toBe(false);
+    const noHigh = loadGeminiDom({ composer: pickerEditor(), nativePicker: { neonAvailable: true, highAvailable: false } });
+    expect(await noHigh.dom.selectModelSettings('education-g4-neon', 'high')).toBe(false);
   });
 
   it('refuses Carbon on non-Ultra picker, disabled option and ambiguous duplicate Carbon', async () => {
@@ -1453,11 +1549,12 @@ describe('Gemini DOM adapter', () => {
       })
     ]);
 
-    const collapsedPrompt =
-      '[[COS_CONTEXT:44]]  # Gemini Prime in GemForge  You own the goal  [[/COS_CONTEXT]]  hello  ' +
-      '## Local CoS MCP tools (cos-mcp v1)  Use only the listed local tools when useful.  ' +
-      'Available tools (JSON):  [{"surface":"core","name":"agents"}]';
-    expect(dom.userPromptText(collapsedPrompt)).toBe('hello');
+    const issued = prependUserPrompt('hello', '# Gemini Prime in GemForge\nYou own the goal') +
+      '\n\n## Local CoS MCP tools (cos-mcp v1)\nUse only the listed local tools when useful.\n' +
+      'Available tools (JSON):\n[{"surface":"core","name":"agents"}]';
+    const collapsedPrompt = issued.replace(/\n+/g, ' ');
+    expect(dom.userPromptText(collapsedPrompt)).toBeNull();
+    expect(dom.userPromptText(collapsedPrompt, issued)).toBe(issued.slice(issued.indexOf('\n[[/COS_CONTEXT]]\n\n') + '\n[[/COS_CONTEXT]]\n\n'.length));
     expect(dom.userPromptText('plain hello')).toBeNull();
   });
 
@@ -1492,4 +1589,201 @@ describe('Gemini DOM adapter', () => {
       Date.now = originalNow;
     }
   });
+
+  it('reads full textContent when a collapsed long user-query omits CSS-hidden lines from innerText', () => {
+    const query = new GeminiNode('user-query');
+    const queryText = new GeminiNode('div', 'Line 1\nLine 2\nLine 3\nLine 4\nFull hidden tail of 23995-char result');
+    queryText.innerText = 'Line 1\nLine 2\nLine 3\nLine 4';
+    query.children.set('.query-text', [queryText]);
+    const { dom } = loadGeminiDom({ turns: [query] });
+    const rows = dom.messages();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].role).toBe('user');
+    expect(rows[0].text).toBe('Line 1\nLine 2\nLine 3\nLine 4\nFull hidden tail of 23995-char result');
+  });
+
+  it('LIVE-B9: dismisses nested Thinking submenu via two-step Escape when already High and modePicker click is ignored', async () => {
+    const { dom, fixture } = loadGeminiDom({
+      composer: pickerEditor(),
+      nativePicker: {
+        language: 'vi',
+        neonAvailable: true,
+        selectedMode: 'neon',
+        selectedThinking: 'high',
+        ignoreButtonDismissWhileThinkingOpen: true,
+        escapeDismissSteps: 2
+      }
+    });
+    const ok = await dom.selectModelSettings('neon', 'high');
+    expect(ok, dom.modelSelectionFailure()).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({
+      mode: 'neon',
+      thinking: 'high',
+      modeClicks: 0,
+      thinkingClicks: 0,
+      modeOpens: 2,
+      thinkingOpens: 2,
+      rootOpen: false,
+      thinkingOpen: false
+    });
+    expect(fixture.picker?.state.escapeCount).toBeGreaterThanOrEqual(4);
+  });
+
+  it('LIVE-B9: falls back to clicking unique .cdk-overlay-backdrop when button.click and Escape both leave menu open', async () => {
+    const { dom, fixture } = loadGeminiDom({
+      composer: pickerEditor(),
+      nativePicker: {
+        language: 'vi',
+        neonAvailable: true,
+        selectedMode: 'neon',
+        selectedThinking: 'high',
+        ignoreButtonDismissWhileThinkingOpen: true,
+        backdropDismiss: true
+      }
+    });
+    const ok = await dom.selectModelSettings('neon', 'high');
+    expect(ok, dom.modelSelectionFailure()).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({
+      mode: 'neon',
+      thinking: 'high',
+      thinkingClicks: 0,
+      modeOpens: 2,
+      thinkingOpens: 2,
+      rootOpen: false,
+      thinkingOpen: false,
+      backdropClicks: 2
+    });
+  }, 10000);
+
+  it('LIVE-B9: fails closed without clicking backdrop when a modal dialog is visible in .cdk-overlay-container', async () => {
+    const { dom, fixture } = loadGeminiDom({
+      composer: pickerEditor(),
+      nativePicker: {
+        language: 'vi',
+        neonAvailable: true,
+        selectedMode: 'neon',
+        selectedThinking: 'high',
+        ignoreButtonDismissWhileThinkingOpen: true,
+        backdropDismiss: true,
+        overlayDialogOpen: true
+      }
+    });
+    const ok = await dom.selectModelSettings('neon', 'high');
+    expect(ok).toBe(false);
+    expect(dom.modelSelectionFailure()).toBe('thinking_menu_reopen_failed');
+    expect(fixture.picker?.state.backdropClicks).toBe(0);
+  }, 10000);
+
+  it('LIVE-B9: waits for delayed Thinking trigger hydration inside openNativeThinkingMenu instead of failing on frame 0', async () => {
+    const { dom, fixture } = loadGeminiDom({
+      composer: pickerEditor(),
+      nativePicker: {
+        language: 'vi',
+        neonAvailable: true,
+        selectedMode: 'neon',
+        selectedThinking: 'low',
+        thinkingTriggerDelayMs: 120
+      }
+    });
+    const ok = await dom.selectModelSettings('neon', 'high');
+    expect(ok, dom.modelSelectionFailure()).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({
+      mode: 'neon',
+      thinking: 'high',
+      thinkingClicks: 1,
+      modeOpens: 2,
+      thinkingOpens: 2
+    });
+  });
+
+  it('LIVE-B10: resets stale backdrop-less aria-expanded=true with 0 mode radios via button toggle and confirms Neon High', async () => {
+    const { dom, fixture } = loadGeminiDom({
+      composer: pickerEditor(),
+      nativePicker: {
+        language: 'vi',
+        neonAvailable: true,
+        selectedMode: 'neon',
+        selectedThinking: 'high',
+        initialStaleExpandedEmpty: true
+      }
+    });
+    const ok = await dom.selectModelSettings('neon', 'high');
+    expect(ok, dom.modelSelectionFailure()).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({
+      mode: 'neon',
+      thinking: 'high',
+      modeClicks: 0,
+      thinkingClicks: 0,
+      modeOpens: 2,
+      thinkingOpens: 2,
+      rootOpen: false,
+      thinkingOpen: false
+    });
+    expect(fixture.picker?.state.escapeCount).toBeGreaterThanOrEqual(2);
+  }, 10000);
+
+  it('LIVE-B10: recovers when attempt-0 modePicker click mounts an empty expanded overlay (0 mode radios)', async () => {
+    const { dom, fixture } = loadGeminiDom({
+      composer: pickerEditor(),
+      nativePicker: {
+        language: 'vi',
+        neonAvailable: true,
+        selectedMode: 'neon',
+        selectedThinking: 'high',
+        emptyFirstModeOpen: true,
+        escapeDismissSteps: 1
+      }
+    });
+    const ok = await dom.selectModelSettings('neon', 'high');
+    expect(ok, dom.modelSelectionFailure()).toBe(true);
+    expect(fixture.picker?.state).toMatchObject({
+      mode: 'neon',
+      thinking: 'high',
+      modeClicks: 0,
+      thinkingClicks: 0,
+      emptyModeOpens: 1,
+      modeOpens: 2,
+      thinkingOpens: 2,
+      rootOpen: false,
+      thinkingOpen: false
+    });
+  }, 10000);
+
+  it('LIVE-B10: fails closed on stale empty aria-expanded=true when a modal dialog is open (no backdrop or button click)', async () => {
+    const { dom, fixture } = loadGeminiDom({
+      composer: pickerEditor(),
+      nativePicker: {
+        language: 'vi',
+        neonAvailable: true,
+        selectedMode: 'neon',
+        selectedThinking: 'high',
+        initialStaleExpandedEmpty: true,
+        backdropDismiss: true,
+        overlayDialogOpen: true
+      }
+    });
+    const ok = await dom.selectModelSettings('neon', 'high');
+    expect(ok).toBe(false);
+    expect(dom.modelSelectionFailure()).toBe('mode_menu_unavailable');
+    expect(fixture.picker?.state.backdropClicks).toBe(0);
+    expect(fixture.picker?.state.buttonClicks).toBe(0);
+  }, 10000);
+
+  it('LIVE-B10: dismissModePicker closes a backdrop-less stuck root menu via button toggle so follow-up starts clean', async () => {
+    const { dom, fixture } = loadGeminiDom({
+      composer: pickerEditor(),
+      nativePicker: {
+        language: 'vi',
+        neonAvailable: true,
+        selectedMode: 'neon',
+        selectedThinking: 'high'
+      }
+    });
+    expect(await dom.selectModelSettings('neon', 'high')).toBe(true);
+    expect(fixture.picker?.state.rootOpen).toBe(false);
+    expect(fixture.picker?.button.getAttribute('aria-expanded')).toBe('false');
+    // Immediate consecutive follow-up on the exact same document without reload must succeed cleanly.
+    expect(await dom.selectModelSettings('neon', 'high'), dom.modelSelectionFailure()).toBe(true);
+    expect(fixture.picker?.state.rootOpen).toBe(false);
+  }, 10000);
 });

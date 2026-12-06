@@ -4,7 +4,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseGitHubSkillUrl } from '../src/shared/skills.js';
-import { checkGitHubSkillUpdates, importGitHubSkill, linkGitHubSkill, updateGitHubSkill } from '../src/main/skill-github.js';
+import { checkGitHubSkillUpdates, importGitHubSkill, linkGitHubSkill, previewGitHubSkillImport, updateGitHubSkill } from '../src/main/skill-github.js';
 import { importSkillPackage, initSkillsPath, linkSkillPackage, listManagedSkills, removeSkill, skillPackageRevision, updateSkillPackage } from '../src/main/skills.js';
 
 let userData = '';
@@ -36,6 +36,7 @@ function githubFixture() {
     }
     expect(url.origin).toBe('https://api.github.com');
     const files = contents[version]!;
+    if (url.pathname.endsWith('/license')) return json({ license: { spdx_id: 'MIT' }, sha: 'd'.repeat(40) });
     if (url.pathname.endsWith('/commits/main')) {
       if (blocked) { blocked(); await new Promise<void>(resolve => { release = resolve; }); blocked = null; }
       return json({ sha: ['a', 'b', 'c'][version]!.repeat(40) });
@@ -83,8 +84,8 @@ function githubFixture() {
 
 /** A realistic size for one genealogy Skill: metadata remains on the GitHub API,
  * while dozens of resource files must not exhaust its unauthenticated quota. */
-function largeGithubFixture(fileCount = 92, folder = 'kinship') {
-  const skill = Buffer.from('---\nname: Kinship\ndescription: Research family history.\n---\nUse the included references.\n');
+function largeGithubFixture(fileCount = 92, folder = 'kinship', markdown = '---\nname: Kinship\ndescription: Research family history.\n---\nUse the included references.\n') {
+  const skill = Buffer.from(markdown);
   const commit = 'a'.repeat(40);
   const resources = Array.from({ length: fileCount - 1 }, (_, index) => ({
     name: `resource-${String(index).padStart(3, '0')}.md`,
@@ -98,6 +99,7 @@ function largeGithubFixture(fileCount = 92, folder = 'kinship') {
     if (url.origin === 'https://api.github.com') {
       if (url.pathname === '/repos/acme/skills') return json({ default_branch: 'main' });
       if (url.pathname === '/repos/acme/skills/commits/main') return json({ sha: commit });
+      if (url.pathname === '/repos/acme/skills/license') return json({ license: { spdx_id: 'MIT' }, sha: 'd'.repeat(40) });
       if (url.pathname === `/repos/acme/skills/contents/${folder}`) return json(files.map(file => ({
         name: file.name, path: `${folder}/${file.name}`, type: 'file', sha: blobSha(file.content), size: file.content.length
       })));
@@ -173,6 +175,28 @@ it('links a locally installed SKILL.md against a 92-file GitHub package without 
   expect((await fs.readdir(path.join(userData, 'skills', 'kinship'))).sort()).toEqual(['.cos-github.json', 'SKILL.md']);
   expect(github.request.mock.calls.filter(([input]) => new URL(input).pathname.includes('/git/blobs/'))).toHaveLength(1);
   expect(await checkGitHubSkillUpdates('kinship')).toMatchObject([{ state: 'available' }]);
+});
+
+it('stores only bounded GitHub origin fields after reviewed link and update of a valid large SKILL.md', async () => {
+  const markdown = '---\nname: Kinship\ndescription: Research family history.\n---\n' + 'A long approved reference.\n'.repeat(300);
+  const github = largeGithubFixture(2, 'kinship', markdown);
+  vi.stubGlobal('fetch', github.request);
+  const url = 'https://github.com/acme/skills/tree/main/kinship';
+  const local = path.join(userData, 'sources/kinship');
+  await fs.mkdir(local, { recursive: true });
+  await fs.writeFile(path.join(local, 'SKILL.md'), github.skill);
+  await importSkillPackage(local);
+  const approved = await previewGitHubSkillImport(url);
+  expect(approved.markdown.length).toBeGreaterThan(4096);
+  const originFields = ['commit', 'directory', 'kind', 'license', 'licenseBlobSha', 'ref', 'revision', 'skillSha256', 'url'];
+  const linked = (await linkGitHubSkill('kinship', url, approved))[0]!;
+  expect(Object.keys(linked.origin!).sort()).toEqual(originFields);
+  const originPath = path.join(userData, 'skills/kinship/.cos-github.json');
+  expect((await fs.stat(originPath)).size).toBeLessThanOrEqual(4096);
+  const updated = await updateGitHubSkill('kinship', folder => fs.rename(folder, path.join(userData, 'previous-kinship')), approved);
+  expect(updated.status).toBe('updated');
+  expect(Object.keys(updated.skills[0]!.origin!).sort()).toEqual(originFields);
+  expect((await fs.stat(originPath)).size).toBeLessThanOrEqual(4096);
 });
 
 it('resolves a repository root containing exactly one nested SKILL.md and imports all 190 resources', async () => {
@@ -404,9 +428,12 @@ it('checks decoded raw bytes rather than compressed Content-Length headers', asy
 
 it('installs a complete public package, skips unchanged content and replaces changed content recoverably', async () => {
   const github = githubFixture(); vi.stubGlobal('fetch', github.request);
-  const installed = await importGitHubSkill('https://github.com/acme/skills/tree/main/pet');
+  const source = 'https://github.com/acme/skills/tree/main/pet';
+  const preview = await previewGitHubSkillImport(source);
+  expect(preview).toMatchObject({ url: source, license: 'MIT', licenseBlobSha: 'd'.repeat(40) });
+  const installed = await importGitHubSkill(source, preview);
   expect(installed).toHaveLength(1);
-  expect(installed[0]).toMatchObject({ id: 'pet', origin: { kind: 'github', ref: 'main', url: 'https://github.com/acme/skills/tree/main/pet' } });
+  expect(installed[0]).toMatchObject({ id: 'pet', origin: { kind: 'github', ref: 'main', url: source, license: 'MIT', licenseBlobSha: 'd'.repeat(40) } });
   expect(await fs.readFile(path.join(userData, 'skills/pet/references/guide.md'), 'utf8')).toBe('First guide');
   expect((await updateGitHubSkill('pet', async () => { throw new Error('unchanged skill should not be moved'); })).status).toBe('current');
   github.next();
@@ -420,6 +447,31 @@ it('installs a complete public package, skips unchanged content and replaces cha
   expect(await fs.readFile(path.join(userData, 'skills/pet/references/guide.md'), 'utf8')).toBe('Second guide');
   expect(await fs.readFile(path.join(userData, 'previous-pet/references/guide.md'), 'utf8')).toBe('First guide');
   expect((await listManagedSkills())[0]!.origin!.revision).not.toBe(installed[0]!.origin!.revision);
+  expect((await listManagedSkills())[0]!.origin).toMatchObject({ license: 'MIT', licenseBlobSha: 'd'.repeat(40) });
+});
+
+it('rejects stale GitHub link and update approvals before modifying a managed skill', async () => {
+  const github = githubFixture(); vi.stubGlobal('fetch', github.request);
+  const url = 'https://github.com/acme/skills/tree/main/pet';
+  const local = path.join(userData, 'local-pet');
+  await fs.mkdir(local, { recursive: true });
+  await fs.writeFile(path.join(local, 'SKILL.md'), '---\nname: Test Pet\ndescription: Version one.\n---\nUse guide.\n');
+  await importSkillPackage(local);
+  const reviewed = await previewGitHubSkillImport(url);
+  const forged = { ...reviewed, licenseBlobSha: 'e'.repeat(40) };
+  await expect(linkGitHubSkill('local-pet', url, forged)).rejects.toThrow(/changed after review/);
+  expect((await listManagedSkills())[0]!.origin).toBeNull();
+  const linked = await linkGitHubSkill('local-pet', url, reviewed);
+  expect(linked[0]!.origin).toMatchObject({ license: 'MIT', licenseBlobSha: reviewed.licenseBlobSha });
+  const linkedRevision = linked[0]!.origin!.revision;
+  github.next();
+  const update = await previewGitHubSkillImport(url);
+  await expect(updateGitHubSkill('local-pet', async () => { throw new Error('must not swap'); }, reviewed))
+    .rejects.toThrow(/changed after review/);
+  expect((await listManagedSkills())[0]!.origin!.revision).toBe(linkedRevision);
+  const result = await updateGitHubSkill('local-pet', directory => fs.rename(directory, path.join(userData, 'old-pet')), update);
+  expect(result.status).toBe('updated');
+  expect(result.skills[0]!.origin).toMatchObject({ revision: update.revision, license: update.license });
 });
 
 it('checks all skills from one repository with one metadata request and no downloads', async () => {
@@ -460,6 +512,7 @@ it('links an older local copy without replacing files, then offers its missing G
   expect((await listManagedSkills())[0]!.origin).toBeNull();
   const linked = (await linkGitHubSkill('pet', 'https://github.com/acme/skills/tree/main/pet'))[0]!;
   expect(linked.origin?.url).toBe('https://github.com/acme/skills/tree/main/pet');
+  expect(linked.origin).toMatchObject({ license: 'MIT', licenseBlobSha: 'd'.repeat(40) });
   expect(await fs.readFile(path.join(userData, 'skills/pet/SKILL.md'))).toEqual(skill);
   await expect(fs.stat(path.join(userData, 'skills/pet/references/guide.md'))).rejects.toMatchObject({ code: 'ENOENT' });
   expect(await checkGitHubSkillUpdates('pet')).toMatchObject([{ id: 'pet', state: 'available' }]);

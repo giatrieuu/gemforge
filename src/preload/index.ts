@@ -5,6 +5,7 @@ import type { ApprovalCardView } from '../shared/approval-wait.js';
 import type { DictationEvent } from '../shared/dictation.js';
 import type { ChatModelCatalog } from '../shared/chat-models.js';
 import type { GeminiModelCatalog } from '../shared/gemini-models.js';
+import type { GeminiAccountTier } from '../shared/gemini-account-routing.js';
 import type { GoalModel } from '../shared/goal-reasoning.js';
 import type { TaskProgress } from '../shared/task-progress.js';
 import type { BrowserPreferences } from '../shared/browser-preferences.js';
@@ -17,7 +18,7 @@ import type { ChatgptProjectChoice, LocalProject, ProjectColor, RelatedFolderVie
 import type { ProjectDirectoryListing, ProjectFileMutationResult, ProjectFilePreview, ProjectFileSaveResult, ProjectFilesChanged } from '../shared/project-files.js';
 import type { CheckpointRestoreResult, ProjectGitChanged, ProjectGitDiff, ProjectGitSnapshot } from '../shared/project-git.js';
 import type { PetLibraryState, PetOverlayControlState, PetRuntimeAsset } from '../shared/pets.js';
-import type { SkillSummary, ManagedSkill, GitHubSkillUpdateCheck, SkillLibrary, SkillsDraftScope } from '../shared/skills.js';
+import type { SkillSummary, ManagedSkill, GitHubSkillUpdateCheck, GitHubSkillApproval, GitHubSkillPreview, SkillLibrary, SkillsDraftScope } from '../shared/skills.js';
 import type { RunningToolActivity, SessionChange, SessionSearchReply, SessionSearchLocation, SessionBookmark, ChatEdits, ToolEditReview } from '../shared/session.js';
 import type { TurnTrace } from '../shared/turn-trace.js';
 import type { AgentOutputEvent, RunningExecProcess } from '../shared/background-exec.js';
@@ -55,14 +56,20 @@ import type {
 type Reply<T> = { ok: true; data: T } | { ok: false; error: string };
 
 export interface GeminiEnrollmentStatus {
-  pro: boolean; ultra: boolean; paused: boolean;
-  slots: Array<{ id: string; label: string; tier: 'pro' | 'ultra'; profile: string; active: boolean; valid: boolean }>;
-  activeSlots: { pro: string | null; ultra: string | null };
+  pro: boolean; ultra: boolean; education: boolean; paused: boolean;
+  slots: Array<{ id: string; label: string; tier: GeminiAccountTier; profile: string; active: boolean; valid: boolean }>;
+  activeSlots: Record<GeminiAccountTier, string | null>;
   selectedSlot: string | null;
 }
 
-const call = <T>(channel: string, payload?: unknown): Promise<Reply<T>> =>
-  ipcRenderer.invoke(channel, payload) as Promise<Reply<T>>;
+declare const __GF_NATIVE_ISOLATION_PRELOAD__: boolean;
+const disconnectedPreload = typeof __GF_NATIVE_ISOLATION_PRELOAD__ !== 'undefined' && __GF_NATIVE_ISOLATION_PRELOAD__;
+const call = <T>(channel: string, payload?: unknown): Promise<Reply<T>> => {
+  const result = ipcRenderer.invoke(channel, payload) as Promise<Reply<T>>;
+  // Unknown handlers really are absent from the isolated main process.
+  // Preserve the normal IPC response contract without inventing success.
+  return disconnectedPreload ? result.catch(() => ({ ok: false, error: 'Native isolation is disconnected; this operation is refused.' })) : result;
+};
 
 export interface SettingsPatch {
   capabilities: Capabilities;
@@ -125,6 +132,7 @@ export interface SessionDetail {
 }
 
 const api = {
+  ...(disconnectedPreload ? { nativeIsolationReady: () => call<boolean>('nativeIsolation:rendererReady') } : {}),
   /** System.Speech is available only through Windows PowerShell. */
   dictationSupported: process.platform === 'win32',
   /** Win32 Ghost Browser Mode hides GemForge-owned browser windows from screen, taskbar and Alt+Tab. */
@@ -146,8 +154,8 @@ const api = {
   terminalAck: (id: string, count: number) => call<void>('workspaceTerminal:request', { action: 'ack', id, count }),
   terminalClose: (id: string) => call<void>('workspaceTerminal:request', { action: 'close', id }),
   agentOutputOpen: (id: string, sessionId: string, processId: number, incarnation: number) =>
-    ipcRenderer.invoke('agentOutput:request', { action: 'open', id, sessionId, processId, incarnation }) as Promise<{ ok: true; data: true } | { ok: false; error: string }>,
-  agentOutputClose: (id: string) => ipcRenderer.invoke('agentOutput:request', { action: 'close', id }) as Promise<{ ok: true; data: true } | { ok: false; error: string }>,
+    call<true>('agentOutput:request', { action: 'open', id, sessionId, processId, incarnation }),
+  agentOutputClose: (id: string) => call<true>('agentOutput:request', { action: 'close', id }),
   onAgentOutput: (listener: (event: AgentOutputEvent) => void): (() => void) => {
     const wrapped = (_event: unknown, value: AgentOutputEvent): void => listener(value);
     ipcRenderer.on('agentOutput:event', wrapped);
@@ -246,10 +254,11 @@ const api = {
   listRecommendedSkills: () => call<Array<{ id: string; name: string; description: string; installed: boolean }>>('skills:recommended'),
   installRecommendedSkill: (id: string) => call<ManagedSkill[]>('skills:installRecommended', { id }),
   skillsImport: (kind: 'folder' | 'file') => call<ManagedSkill[] | null>('skills:import', { kind }),
-  skillsImportGithub: (url: string) => call<ManagedSkill[]>('skills:githubImport', { url }),
-  skillsLinkGithub: (id: string, url: string) => call<ManagedSkill[]>('skills:githubLink', { id, url }),
+  skillsPreviewGithub: (url: string) => call<GitHubSkillPreview>('skills:githubPreview', { url }),
+  skillsImportGithub: (url: string, approval: GitHubSkillApproval) => call<ManagedSkill[]>('skills:githubImport', { url, approval }),
+  skillsLinkGithub: (id: string, url: string, approval: GitHubSkillApproval) => call<ManagedSkill[]>('skills:githubLink', { id, url, approval }),
   skillsCheckGithub: (id: string) => call<GitHubSkillUpdateCheck[]>('skills:githubCheck', { id }),
-  skillsUpdateGithub: (id: string) => call<{ status: 'current' | 'updated'; skills: ManagedSkill[]; warning?: string }>('skills:githubUpdate', { id }),
+  skillsUpdateGithub: (id: string, approval: GitHubSkillApproval) => call<{ status: 'current' | 'updated'; skills: ManagedSkill[]; warning?: string }>('skills:githubUpdate', { id, approval }),
   skillsRemove: (id: string) => call<ManagedSkill[]>('skills:remove', { id }),
   skillLibrary: (scope: SkillsDraftScope) => call<SkillLibrary>('skills:library', scope),
   dropFiles: async (files: File[]): Promise<Reply<InputAttachment[]>> => {
@@ -285,6 +294,7 @@ const api = {
     } catch { return { ok: false, error: 'Could not read the attachment' }; }
   },
   attachText: (text: string) => call<InputAttachment>('sessions:attachText', { text }),
+  stageLongText: (text: string) => call<InputAttachment>('sessions:stageLongText', { text }),
   getUsage: () => call<UsageOverview>('usage:get'),
   /** Codex's and Claude Code's usage from their logs here; `fresh` skips the 30-second cache. */
   getProviderUsage: (fresh = false) => call<ProviderUsage>('usage:providers', { fresh }),
@@ -342,8 +352,8 @@ const api = {
   openChatGpt: () => call<boolean>('chatgpt:open'),
   signOutChatGpt: () => call<boolean>('chatgpt:signOut'),
   openSetupBrowser: (browser: 'chrome' | 'edge' | 'brave' | 'firefox', page: 'extensions' | 'chatgpt' | 'gemini') => call<boolean>('browser:setupOpen', { browser, page }),
-  startGeminiEnrollment: (tier: 'pro' | 'ultra', name?: string) =>
-    call<{ state: 'cancelled' | 'awaiting-extension'; tier?: 'pro' | 'ultra'; slotId?: string }>('gemini:enrollmentStart', { tier, ...(name ? { name } : {}) }),
+  startGeminiEnrollment: (tier: GeminiAccountTier, name?: string) =>
+    call<{ state: 'cancelled' | 'awaiting-extension'; tier?: GeminiAccountTier; slotId?: string }>('gemini:enrollmentStart', { tier, ...(name ? { name } : {}) }),
   geminiEnrollmentStatus: () => call<GeminiEnrollmentStatus>('gemini:enrollmentStatus'),
   selectGeminiEnrollment: (slotId: string) => call<GeminiEnrollmentStatus>('gemini:enrollmentSelect', { slotId }),
   setGeminiWorkersPaused: (paused: boolean) =>
@@ -420,6 +430,7 @@ const api = {
     return () => ipcRenderer.removeListener('projectGit:changed', wrapped);
   },
   getSessionImage: (id: string, assetId: string) => call<string | null>('sessions:image', { id, assetId }),
+  saveLongText: (id: string, attachmentId: string) => call<unknown>('sessions:saveLongText', { id, attachmentId }),
   getImageStorage: () => call<ImageStorageInfo>('sessions:imageStorage'),
   clearImageStorage: (mode: ImageStorageClearMode) => call<ImageStorageClearResult>('sessions:clearImageStorage', { mode }),
     getSession: (id: string, options?: { from?: number; before?: number; after?: number; limit?: number; actions?: boolean }) =>
@@ -468,6 +479,7 @@ const api = {
   draftTaskPlan: (text: string, backend: 'api' | 'chatgpt', requestId?: string) => call<string[]>('sessions:plan', { text, backend, requestId }),
   sendInput: (input: InputArgs) => call<InputEntry>('sessions:send', input),
   retryInputBrowser: (id: string) => call<InputEntry | null>('sessions:retryBrowser', { id }),
+  recoverLongText: (id: string) => call<string | null>('sessions:recoverLongText', { id }),
   listInputs: () => call<InputEntry[]>('sessions:outbox'),
   listPausedHelpers: () => call<Array<{ id: string; sourceSessionId: string }>>('sessions:pausedHelpers'),
   runningTools: (conversationIds: string[]) => call<RunningToolActivity[]>('sessions:runningTools', { conversationIds }),
@@ -559,7 +571,7 @@ const api = {
     const wrapped = (_event: unknown, kind: SoundCue): void => listener(kind);
     ipcRenderer.on('sound:cue', wrapped);
     // From now on a cue reaches this page; until then main does not count one as played.
-    ipcRenderer.send('sound:ready');
+    if (!disconnectedPreload) ipcRenderer.send('sound:ready');
     return () => ipcRenderer.removeListener('sound:cue', wrapped);
   },
   onWriteSession: (listener: (id: string) => void): (() => void) => {

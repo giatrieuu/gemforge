@@ -15,6 +15,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
+import { isGeminiToolRequest } from '../../shared/user-prompt.js';
 import sharp from 'sharp';
 import { userTitle } from './title.js';
 import type {
@@ -485,7 +486,7 @@ async function initializeSessionForConversation(
       conversationId,
       title: summary.title
     });
-    logInfo(`session started for a ChatGPT conversation (${summary.id})`);
+    logInfo(`session started for a ${summary.provider === 'gemini' ? 'Gemini' : 'ChatGPT'} conversation (${summary.id})`);
   }
   if (origin && known) await applyOrigin(summary.id, conversationId);
   if (known) await promoteGenericTitle(summary.id, title, extensionOrigin);
@@ -516,7 +517,7 @@ async function promoteGenericTitle(sessionId: string, title?: string, extensionO
   const next = title?.trim();
   if (!next) return;
   const summary = await getSession(sessionId);
-  if (!summary || summary.title !== 'ChatGPT session') return;
+  if (!summary || (summary.title !== 'ChatGPT session' && summary.title !== 'Gemini session')) return;
   await renameSession(sessionId, next, 'fallback');
   if (extensionOrigin) notifyExtensionChanged(sessionId);
   else notifyChanged(sessionId);
@@ -2250,6 +2251,8 @@ export interface ChatObservation {
   authoredAt?: number;
   /** True only for the newest DOM user row that this document proved was just sent. */
   authoredNow?: boolean;
+  /** Exact native Send receipt emitted by the extension's MCP result producer. */
+  mcpResult?: true;
   /** True only when the current page generation owns this assistant revision now. */
   activeNow?: boolean;
   text?: string;
@@ -2604,6 +2607,7 @@ async function recordSupersededMessages(
           ...base,
           kind: 'user_message',
           message: await storeText(sessionId, item.text ?? '', MAX_USER_MESSAGE_CHARS),
+          ...(item.mcpResult === true ? { mcpResult: true as const } : {}),
           ...(conversationId ? { conversationId } : {}),
           ...(item.attachments?.length ? { attachments: item.attachments } : {}),
           ...(item.reaction !== undefined ? { reaction: item.reaction } : {}),
@@ -2723,6 +2727,7 @@ async function recordChatObservationsNow(
           ...base,
           kind: 'user_message',
           message: await storeText(sessionId, item.text ?? '', MAX_USER_MESSAGE_CHARS),
+          ...(item.mcpResult === true ? { mcpResult: true as const } : {}),
           ...(item.attachments?.length ? { attachments: item.attachments } : {}),
           ...(item.reaction !== undefined ? { reaction: item.reaction } : {}),
           ...(item.model ? { model: item.model } : {}),
@@ -2796,7 +2801,8 @@ async function recordChatObservationsNow(
           live !== undefined &&
           uncertainTurnStartedAt !== null &&
           item.time >= uncertainTurnStartedAt;
-        const goalEligible = item.goalEligible === true || recoveredGoalEligible;
+        const geminiToolRequest = provider === 'gemini' && isGeminiToolRequest(item.text ?? '');
+        const goalEligible = !geminiToolRequest && (item.goalEligible === true || recoveredGoalEligible);
         // A progress note of a turn that already ended is not new work, even reported as just
         // appeared: ChatGPT draws a finished turn's steps as one collapsed group, and the note
         // written before its tool calls can reach the page only then (2.1.48 release round). As
@@ -2910,7 +2916,7 @@ async function recordChatObservationsNow(
         if (
           !rejectedRetracted &&
           written.event.kind === 'assistant_message' &&
-          written.event.goalEligible === true &&
+          !geminiToolRequest && written.event.goalEligible === true &&
           state === 'final' &&
           written.event.messageId
         ) {
@@ -2920,7 +2926,7 @@ async function recordChatObservationsNow(
             eventSeq: written.event.origin ?? written.event.seq
           });
         }
-        if (!rejectedRetracted && recoveredGoalEligible && live) {
+        if (!rejectedRetracted && !geminiToolRequest && recoveredGoalEligible && live) {
           // This is an in-memory verdict for later call/reload decisions, not a fabricated
           // turn_end. The canonical message keeps goalEligible monotonically, so an HTTP 503
           // can still replay the same obligation even after this stronger final evidence wins.

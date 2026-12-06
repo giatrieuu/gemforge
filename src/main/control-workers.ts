@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { acknowledgeLocalReports, offerMessagesForCaller, persistCriticalSwarmNow, requestWorkerBootstraps,
+import { acknowledgeLocalReports, localOwnerRunProject, offerMessagesForCaller, persistCriticalSwarmNow, requestWorkerBootstraps,
   requestWorkerRevivals, stageMessages, stageQueuedWorkerRevivalForCaller, statusForCaller, type Caller } from './agents.js';
 import { acceptAgentMutation, measureSleepingWorkers, spawnAgentWorkers } from './agent-admission.js';
 import { effectiveCapabilities, getConfig } from './config.js';
@@ -88,9 +88,12 @@ export async function serveWorkerAction(method: string, route: string, raw: unkn
     const body = parse(spawnBody, raw);
     const caller = { ...selected.caller, runId: body.runId };
     const roots = JSON.stringify(getConfig().roots);
-    const workspace = body.projectId ? await projectWorkspace(body.projectId) : null;
+    if (body.projectId) await projectWorkspace(body.projectId);
+    const existingRunProj = localOwnerRunProject(caller);
+    const effectiveProjectId = existingRunProj.exists ? (existingRunProj.projectId ?? undefined) : body.projectId;
+    const workspace = effectiveProjectId ? await projectWorkspace(effectiveProjectId) : null;
     const result = await spawnAgentWorkers(
-      { caller, context: body.context, workers: body.workers }, async () => workspace,
+      { caller, projectId: effectiveProjectId, context: body.context, workers: body.workers }, async () => workspace,
       () => {
         const caps = effectiveCapabilities(getConfig());
         return caps.command && caps.create && caps.edit;
@@ -100,7 +103,7 @@ export async function serveWorkerAction(method: string, route: string, raw: unkn
           authorizeCurrent();
           if (workspace && JSON.stringify(getConfig().roots) !== roots) throw new RequestError(409, 'project_roots_changed');
         },
-        validate: async () => { if (body.projectId) await projectWorkspace(body.projectId); }
+        validate: async () => { if (effectiveProjectId) await projectWorkspace(effectiveProjectId); }
       });
     requestWorkerBootstraps(result.created.map(worker => worker.id), result.runId);
     return { status: 202, body: { runId: result.runId, workers: result.created.map(worker => ({ id: worker.id, label: worker.label, state: worker.state })),

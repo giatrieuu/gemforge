@@ -45,7 +45,7 @@ import {
 } from '../sandbox.js';
 import { currentWorkspace, forgetMissingWorkspace, learnWorkspace, setCurrentWorkspace } from '../workspace.js';
 import { lookupWorkerWorkspace, validateWorkerWorkspaceLease } from '../worktrees/index.js';
-import { getSessionProject, sessionSecretsShieldOff } from '../projects.js';
+import { ensureWorkerSessionProject, getSessionProject, sessionSecretsShieldOff } from '../projects.js';
 import { shieldToolResult } from '../secrets-shield.js';
 import { firstTaskRoot, resolveLinkedSkillAlias } from '../skill-access.js';
 import { isUserSkillVirtualPath, resolveUserSkillPath } from '../user-skills.js';
@@ -132,7 +132,7 @@ import {
   offerBackgroundExecOutput
 } from '../codex/ownership.js';
 import { DEFAULT_MAX_OUTPUT_TOKENS } from '../codex/unified-exec-constants.js';
-import { unattributedRepairEta } from '../bridge.js';
+import { noteGeminiContextResult, unattributedRepairEta } from '../bridge.js';
 import {
   conversationAttachment,
   replacementOf,
@@ -522,9 +522,16 @@ function noteTransportIdentity(transportKey: string | null): void {
  * A project that cannot be read keeps the shield on. The log names what was hidden, never the value.
  */
 async function shieldOutput(context: CallContext, name: string, result: ToolResult): Promise<ToolResult> {
-  if (getConfig().ui.secretsShield === false) return result;
+  context.contextReadShielded = false;
+  if (getConfig().ui.secretsShield === false) {
+    context.contextShieldBypassed = true;
+    return result;
+  }
   const shielded = shieldToolResult(result);
-  if (!shielded.masked.length) return result;
+  if (!shielded.masked.length) {
+    context.contextReadShielded = true;
+    return result;
+  }
   const counts = new Map<string, number>();
   for (const kind of shielded.masked) counts.set(kind, (counts.get(kind) ?? 0) + 1);
   const what = [...counts].map(([kind, count]) => `${count} ${kind}${count > 1 ? 's' : ''}`).join(', ');
@@ -534,10 +541,12 @@ async function shieldOutput(context: CallContext, name: string, result: ToolResu
     return false;
   }) : false;
   if (projectOff) {
+    context.contextShieldBypassed = true;
     logInfo(`secrets shield: off for this chat's project; the ${name} result went out with ${what} unmasked`);
     return result;
   }
   logInfo(`secrets shield: hid ${what} in the ${name} result`);
+  context.contextReadShielded = true;
   return shielded.result;
 }
 
@@ -727,6 +736,11 @@ export async function dispatch(
       if (inboundPublication()) noteCallReleased(context);
     }
     throw error;
+  } finally {
+    if (parent && context.contextShieldBypassed) {
+      parent.contextShieldBypassed = true;
+      parent.contextReadShielded = false;
+    }
   }
 }
 
@@ -772,19 +786,15 @@ async function dispatchTracked(
   // Cheap, non-blocking ingress identity. When the page has already reported this exact
   // request id, identity-sensitive handlers (workspace/session/agents) see it before they
   // touch state. If the page is one tick late this stays null; only handlers that actually
-  // require identity wait for their own exact mate. Ordinary absolute reads/execs never wait.
+  // require identity wait for their own exact mate.
   if (!nested) setCallerConversation(context, callerConversation(name, startedAt, requestId));
   await reconcileAgentRequestOwners().catch(error => {
     logWarn(`Worker ownership recovery deferred: ${error instanceof Error ? error.message : String(error)}`);
   });
   if (!context.caller.conversationId) setCallerConversation(context, callerConversation(name, startedAt, requestId));
-  // Only calls that need an *existing* per-chat workspace before the handler runs are
-  // identity-sensitive here. An absolute read or an exec with an explicit absolute workdir is
-  // self-contained and must stay fast; if its exact page mate is late, workspace.ts simply
-  // declines to learn a guessed workspace. Relative paths, omitted exec workdir and a patch with
-  // no explicit base really do consume caller state, so they wait for their exact request-id
-  // mate while a swarm is active. Use the full exact-id window, not the shorter prime window:
-  // the live worker failure that motivated IDENTITY_EVIDENCE_MS arrived ~8 seconds late.
+  // Relative paths, omitted workdir and patches without a base need the exact chat's
+  // workspace while a swarm is active. Project Lock also needs the exact scope for absolute
+  // paths. The full identity window covers slow worker startup observations.
   const identitySensitive = needsWorkspaceIdentity(name, args);
   // update_plan and session_finish consume this exact session, even outside a swarm. Resolve it
   // before the shared blocked/superseded checks rather than guessing from selection.
@@ -807,7 +817,8 @@ async function dispatchTracked(
   // A step for the person (#1695) is shown in its own chat and refused without it, so it waits for
   // the page's proof like session_finish: ChatGPT can hand one before that proof arrives (VM, 2026-11-07).
   const stepForPerson = name === 'ask_user_to_run' || name === 'user_request_status';
-  const needsExactIdentity = name === 'session_finish' || stepForPerson || desktopContext || (!allowUnattributed && (
+  const needsExactIdentity = name === 'session_finish' || stepForPerson || desktopContext ||
+    (projectLockEnabled() && PROJECT_LOCK_TOOLS.has(name)) || (!allowUnattributed && (
     name === 'exec' || name === 'update_plan' || (identitySensitive && swarmRunning())
   ));
   if (!context.caller.conversationId && needsExactIdentity && requestId) {
@@ -1197,7 +1208,35 @@ async function dispatchTracked(
   // #1797: the tool's own output is masked once, on the outer call, before anything the app adds
   // (inbox, notices, the user's own new messages) — those are not tool output.
   const ownResult = surface === 'plugins' && !handlerRan ? pluginManager.redactResult(result) as ToolResult : result;
-  const baseResult = nested ? ownResult : await shieldOutput(context, name, ownResult);
+  // A scoped G2 original was already shielded in its canonical entirety.
+  // Re-shielding a substring can turn harmless boundary text into a false
+  // secret match and destroy exact offsets/hashes. This witness is internal,
+  // produced only by the authenticated retrieval handler, not by a tool result.
+  // For Gemini Prime read-only `core.exec`, also shield non-document nested
+  // children before QuickJS inspects them so JS string transforms cannot leak secrets.
+  const primeExecChild = nested && inboundIsLocalBridge() && surface === 'core';
+  const exactShieldedDocument = (!nested || primeExecChild) && !deliveryFenced && handlerRan && !ownResult.isError &&
+    surface === 'core' && inboundIsLocalBridge() &&
+    (name === 'read_session_document' || name === 'inspect_session_document') &&
+    typeof context.shieldedContextResult === 'string' && ownResult.content.length === 1 &&
+    ownResult.content[0]?.type === 'text' && ownResult.content[0].text === context.shieldedContextResult;
+  let baseResult = (nested && !primeExecChild) || exactShieldedDocument ? ownResult : await shieldOutput(context, name, ownResult);
+  if ((!nested || primeExecChild) && !exactShieldedDocument && !deliveryFenced && handlerRan &&
+      surface === 'core' && inboundIsLocalBridge() &&
+      (name === 'read_session_document' || name === 'inspect_session_document') &&
+      typeof context.scopedContextResult === 'string' &&
+      ownResult.content.length === 1 && ownResult.content[0]?.type === 'text' &&
+      ownResult.content[0].text === context.scopedContextResult &&
+      (baseResult.content.length !== 1 || baseResult.content[0]?.type !== 'text' ||
+        baseResult.content[0].text !== context.scopedContextResult)) {
+    baseResult = fail('The current Secrets Shield policy prevents an exact excerpt of this archived result. The original remains unchanged; review the recorded result in GemForge. Do not rerun the tool.');
+  }
+  if (!nested && !deliveryFenced && inboundIsLocalBridge() && handlerRan &&
+      name !== 'read_session_document' && name !== 'inspect_session_document')
+    noteGeminiContextResult(context.caller.requestId, context.caller.conversationId, context.caller.sessionId,
+      surface, name, context.contextReadShielded === true && !context.contextShieldBypassed,
+      !baseResult.isError && baseResult.content.length === 1 && baseResult.content[0]?.type === 'text'
+        ? baseResult.content[0].text : undefined, context.contextReadPath);
   // A tool that reads nothing belonging to a chat (usage) answers before the page's evidence
   // for its request arrives; the attribution notice would only add noise to every such answer.
   const identityFree = IDENTITY_FREE_TOOLS.has(name);
@@ -1231,6 +1270,9 @@ async function dispatchTracked(
   }
   if (!nested && handlerRan && !deliveryFenced) {
     delivered = await withBackgroundExecRecovery(context, delivered, name);
+    if (inboundIsLocalBridge() && context.contextShieldBypassed)
+      noteGeminiContextResult(context.caller.requestId, context.caller.conversationId, context.caller.sessionId,
+        surface, name, false);
   }
   if (!nested) delivered = await withIdentityRecoveredNotice(context, delivered);
   if (surface === 'plugins' && delivered.content.length > baseResult.content.length) {
@@ -1302,6 +1344,9 @@ async function dispatchTracked(
   return delivered;
 }
 
+// An absolute path still consumes the chat's scope under Project Lock.
+const PROJECT_LOCK_TOOLS = new Set(['read', 'find', 'view_image', 'save_image', 'apply_patch', 'exec_command', 'write_stdin']);
+
 /** Whether this handler must know which chat it is before resolving its paths. */
 function needsWorkspaceIdentity(name: string, args: unknown): boolean {
   const input = args && typeof args === 'object' ? (args as Record<string, unknown>) : {};
@@ -1371,10 +1416,15 @@ export async function validatedWorkspace() {
   return (await liveWorkspace()).workspace;
 }
 
+function ensureWorkerProjectForCall(call: CallContext): Promise<void> {
+  return call.workerProjectBinding ??= ensureWorkerSessionProject(call.caller);
+}
+
 /** The workspace, plus the virtual path of a learned one just dropped because its folder is gone. */
 async function liveWorkspace(): Promise<{ workspace: { virtual: string; real: string } | null; missing: string | null }> {
   const call = currentCall();
   const sessionId = call?.caller.sessionId;
+  if (call) await ensureWorkerProjectForCall(call);
   // Session project metadata is inherited by workers for grouping; the broker's exact
   // worktree allocation must take precedence, including after a restart or revival.
   // An evicted managed broker family is not permission to use the inherited Prime project.
@@ -1430,7 +1480,9 @@ export async function resolveIn(
   // Read tools and apply_patch both reach it; it is never learned as a workspace, and resolveCwd
   // refuses it as a command folder. An approved folder the user named `memory` keeps its name.
   if (isProjectMemoryNamespace(requested) && !roots.some(root => root.name.toLowerCase() === PROJECT_MEMORY_ROOT_NAME)) {
-    return resolveProjectMemoryForSession(requested, currentCall()?.caller.sessionId ?? null, {
+    const call = currentCall();
+    if (call) await ensureWorkerProjectForCall(call);
+    return resolveProjectMemoryForSession(requested, call?.caller.sessionId ?? null, {
       allowMissing: options.access !== 'read' && options.allowMissing === true
     });
   }

@@ -9,8 +9,11 @@ import {
   githubSkillUrl,
   MAX_GITHUB_SKILL_DIRECTORIES,
   MAX_GITHUB_SKILL_FILES,
+  MAX_SKILL_BYTES,
   parseGitHubSkillUrl,
   type GitHubSkillLocation,
+  type GitHubSkillApproval,
+  type GitHubSkillPreview,
   type GitHubSkillOrigin,
   type GitHubSkillUpdateCheck,
   type ManagedSkill
@@ -341,26 +344,78 @@ async function stageSkill(snapshot: Snapshot, signal: AbortSignal): Promise<{ fo
   }
 }
 
-export async function importGitHubSkill(url: string): Promise<ManagedSkill[]> {
+async function verifiedLicense(snapshot: Snapshot, signal: AbortSignal): Promise<{ license: string; licenseBlobSha: string }> {
+  const base = repositoryEndpoint(snapshot.location);
+  const metadata = await githubJson(`${base}/license?ref=${encodeURIComponent(snapshot.commit)}`, signal, 1024 * 1024, 'null') as
+    { license?: { spdx_id?: unknown }; sha?: unknown } | null;
+  const license = metadata?.license?.spdx_id;
+  if (typeof license !== 'string' || !/^[A-Za-z0-9.+-]{1,80}$/.test(license) ||
+      ['NOASSERTION', 'NONE', 'OTHER'].includes(license.toUpperCase()) ||
+      typeof metadata?.sha !== 'string' || !SHA.test(metadata.sha))
+    throw new Error('A recognized repository license could not be verified at the selected commit. Review permission to use the package before importing.');
+  return { license, licenseBlobSha: metadata.sha };
+}
+
+async function reviewedSnapshot(snapshot: Snapshot, signal: AbortSignal): Promise<GitHubSkillPreview> {
+  const base = repositoryEndpoint(snapshot.location);
+  const { license, licenseBlobSha } = await verifiedLicense(snapshot, signal);
+  const file = snapshot.files.find(file => file.relative === 'SKILL.md');
+  if (!file || file.size > MAX_SKILL_BYTES) throw new Error('GitHub SKILL.md exceeds the review limit');
+  const bytes = await downloadBlob(base, file, signal);
+  const markdown = bytes.toString('utf8');
+  if (!Buffer.from(markdown, 'utf8').equals(bytes)) throw new Error('GitHub SKILL.md is not valid UTF-8');
+  return { url: githubSkillUrl(snapshot.location), commit: snapshot.commit, revision: snapshot.revision,
+    skillSha256: createHash('sha256').update(bytes).digest('hex'), license, licenseBlobSha,
+    markdown, files: snapshot.files.map(file => file.relative), bytes: snapshot.files.reduce((n, file) => n + file.size, 0) };
+}
+
+/** Metadata and the exact SKILL.md only: preview cannot install or execute. */
+export async function previewGitHubSkillImport(url: string): Promise<GitHubSkillPreview> {
+  const signal = AbortSignal.timeout(120_000);
+  return reviewedSnapshot(await inspectGitHubSkill(parseGitHubSkillUrl(url), signal), signal);
+}
+
+/** Revalidate every reviewed field against the same commit-pinned package.
+ * This check runs again at the authority boundary, not only in the renderer. */
+async function verifyApprovedSnapshot(snapshot: Snapshot, approval: GitHubSkillApproval, signal: AbortSignal): Promise<GitHubSkillPreview> {
+  const actual = await reviewedSnapshot(snapshot, signal);
+  for (const key of ['url', 'commit', 'revision', 'skillSha256', 'license', 'licenseBlobSha'] as const)
+    if (actual[key] !== approval[key]) throw new Error('GitHub package or license changed after review. Preview it again before importing.');
+  return actual;
+}
+
+export async function importGitHubSkill(url: string, approval?: GitHubSkillApproval): Promise<ManagedSkill[]> {
   const signal = AbortSignal.timeout(120_000);
   const snapshot = await inspectGitHubSkill(parseGitHubSkillUrl(url), signal);
+  if (approval) {
+    await verifyApprovedSnapshot(snapshot, approval, signal);
+  }
   const stage = await stageSkill(snapshot, signal);
-  try { await importSkillPackage(stage.folder, stage.origin); }
+  try {
+    if (approval && stage.origin.skillSha256 !== approval.skillSha256) throw new Error('GitHub skill changed after review');
+    await importSkillPackage(stage.folder, { ...stage.origin,
+      ...(approval ? { license: approval.license, licenseBlobSha: approval.licenseBlobSha } : {}) });
+  }
   finally { await stage.cleanup(); }
   return listManagedSkills();
 }
 
-export async function linkGitHubSkill(id: string, url: string): Promise<ManagedSkill[]> {
+export async function linkGitHubSkill(id: string, url: string, approval?: GitHubSkillApproval): Promise<ManagedSkill[]> {
   const installed = (await listManagedSkills()).find(skill => skill.id === id);
   if (!installed || installed.origin) throw new Error('Only local skills can be linked to GitHub');
   const signal = AbortSignal.timeout(120_000);
   const snapshot = await inspectGitHubSkill(parseGitHubSkillUrl(url), signal);
+  // A reviewed preview includes the entire SKILL.md and resource listing. Keep
+  // only the two verified license fields in the persisted, bounded origin JSON.
+  const { license, licenseBlobSha } = approval
+    ? await verifyApprovedSnapshot(snapshot, approval, signal)
+    : await verifiedLicense(snapshot, signal);
   const skillFile = snapshot.files.find(file => file.relative === 'SKILL.md')!;
   const remoteSkill = await downloadBlob(repositoryEndpoint(snapshot.location), skillFile, signal);
   const origin: GitHubSkillOrigin = {
     kind: 'github', url: githubSkillUrl(snapshot.location), ref: snapshot.location.ref,
     directory: snapshot.location.directory, commit: snapshot.commit, revision: snapshot.revision,
-    skillSha256: createHash('sha256').update(remoteSkill).digest('hex')
+    skillSha256: createHash('sha256').update(remoteSkill).digest('hex'), license, licenseBlobSha
   };
   await linkSkillPackage(id, origin);
   return listManagedSkills();
@@ -368,16 +423,21 @@ export async function linkGitHubSkill(id: string, url: string): Promise<ManagedS
 
 export async function updateGitHubSkill(
   id: string,
-  moveToTrash: (directory: string) => Promise<void>
+  moveToTrash: (directory: string) => Promise<void>,
+  approval?: GitHubSkillApproval
 ): Promise<{ status: 'current' | 'updated'; skills: ManagedSkill[]; warning?: string }> {
   const installed = (await listManagedSkills()).find(skill => skill.id === id);
   if (!installed?.origin) throw new Error('Only GitHub-imported skills can be updated');
   const signal = AbortSignal.timeout(120_000);
   const snapshot = await inspectGitHubSkill(parseGitHubSkillUrl(installed.origin.url), signal);
+  const checked = approval ? await verifyApprovedSnapshot(snapshot, approval, signal) : null;
   if (snapshot.revision === installed.origin.revision) return { status: 'current', skills: await listManagedSkills() };
+  // The full preview is review-only data and must never be serialized as origin.
+  const { license, licenseBlobSha } = checked ?? await verifiedLicense(snapshot, signal);
   const stage = await stageSkill(snapshot, signal);
   try {
-    const result = await updateSkillPackage(id, installed.origin, stage.folder, stage.origin, moveToTrash);
+    const result = await updateSkillPackage(id, installed.origin, stage.folder,
+      { ...stage.origin, license, licenseBlobSha }, moveToTrash);
     return { status: result.updated ? 'updated' : 'current', skills: await listManagedSkills(), warning: result.warning };
   } finally { await stage.cleanup(); }
 }

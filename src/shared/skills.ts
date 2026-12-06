@@ -16,6 +16,24 @@ export interface GitHubSkillOrigin {
   commit: string;
   revision: string;
   skillSha256: string;
+  /** Repository-level license observed at approval; not a safety/legal certification. */
+  license?: string;
+  licenseBlobSha?: string;
+}
+
+export interface GitHubSkillApproval {
+  url: string;
+  commit: string;
+  revision: string;
+  skillSha256: string;
+  license: string;
+  licenseBlobSha: string;
+}
+
+export interface GitHubSkillPreview extends GitHubSkillApproval {
+  markdown: string;
+  files: string[];
+  bytes: number;
 }
 
 export interface ManagedSkill extends SkillSummary {
@@ -79,6 +97,9 @@ export function validGitHubSkillOrigin(value: unknown): value is GitHubSkillOrig
   if (source.kind !== 'github' || typeof source.url !== 'string' || typeof source.ref !== 'string' ||
       typeof source.directory !== 'string' || !/^[a-f0-9]{40,64}$/.test(source.commit ?? '') ||
       !/^[a-f0-9]{64}$/.test(source.revision ?? '') || !/^[a-f0-9]{64}$/.test(source.skillSha256 ?? '')) return false;
+  if ((source.license !== undefined || source.licenseBlobSha !== undefined) &&
+      (typeof source.license !== 'string' || !/^[A-Za-z0-9.+-]{1,80}$/.test(source.license) ||
+        !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(source.licenseBlobSha ?? ''))) return false;
   try {
     const location = parseGitHubSkillUrl(source.url);
     // A branch like "dev/main" reads from its link as branch "dev" and folder "main/…": what has

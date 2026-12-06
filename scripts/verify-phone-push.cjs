@@ -12,9 +12,10 @@ if (!process.versions.electron) {
   process.stdout.write(result.stdout || ''); process.stderr.write(result.stderr || ''); process.exit(result.status ?? 1);
 }
 const { app, BrowserWindow } = require('electron');
+const root = path.join(__dirname, '..'), output = path.join(root, 'outputs/phone-push');
+fs.mkdirSync(output, { recursive: true });
+app.setPath('userData', fs.mkdtempSync(path.join(output, 'runtime-')));
 app.whenReady().then(async () => {
-  const root = path.join(__dirname, '..'), output = path.join(root, 'outputs/phone-push');
-  fs.mkdirSync(output, { recursive: true });
   const code = (await require('esbuild').build({ stdin: { contents: `
       export { initPhonePushSettings, applyPhonePush } from './src/renderer/phone-push-settings.ts';
       export { setLanguage, initLanguage } from './src/renderer/i18n.ts';`, resolveDir: root, loader: 'ts' },

@@ -1,8 +1,7 @@
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync, writeSync, fstatSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
 import { spawn, spawnSync } from 'node:child_process';
 import { afterEach, expect, it, vi } from 'vitest';
 // @ts-expect-error Plain Node runner without type declarations.
@@ -18,16 +17,23 @@ const profileRoot = () => {
   directories.push(root);
   return root;
 };
-function fakeChild() {
+function fakeChild(log = '') {
   const child = Object.assign(new EventEmitter(), {
     pid: 12345, exitCode: null, signalCode: null,
-    stdout: new PassThrough(), stderr: new PassThrough(), unref: vi.fn()
+    stdout: null, stderr: null, unref: vi.fn()
   });
-  vi.mocked(spawn).mockReturnValueOnce(child as unknown as ReturnType<typeof spawn>);
+  vi.mocked(spawn).mockImplementationOnce(((_command: string, _args: string[], options: { stdio: unknown[] }) => {
+    expect(options.stdio[0]).toBe('ignore');
+    expect(options.stdio[1]).toBe(options.stdio[2]);
+    const fd = options.stdio[1] as number;
+    expect(fstatSync(fd).isFile()).toBe(true);
+    if (log) writeSync(fd, log, undefined, 'utf8');
+    return child as unknown as ReturnType<typeof spawn>;
+  }) as typeof spawn);
   return child;
 }
 const spawnedProfile = () => vi.mocked(spawn).mock.lastCall?.[2]?.env?.COS_TERMINAL_CHECK_PROFILE as string;
-const start = (root?: string) => runUiCheck('fixture', [], { env: {}, timeoutMs: 50, profileRoot: root });
+const start = (root?: string) => runUiCheck('fixture', [], { env: {}, timeoutMs: 50, profileRoot: root, logRoot: profileRoot() });
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -35,9 +41,9 @@ afterEach(() => {
   for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-it('releases inherited pipes after the close deadline and allows the next check', async () => {
+it('retains file-backed output after the close deadline and allows the next check', async () => {
   vi.useFakeTimers();
-  const child = fakeChild();
+  const child = fakeChild('diagnostic before timeout');
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   const pending = start(profileRoot());
   const leftBehind = spawnedProfile();
@@ -53,8 +59,10 @@ it('releases inherited pipes after the close deadline and allows the next check'
   }
   expect(settled).toBe(false);
   await vi.advanceTimersByTimeAsync(2_000);
-  expect(await pending).toMatchObject({ code: 'timeout', output: expect.stringMatching(/did not close/) });
-  expect(child.stdout.destroyed && child.stderr.destroyed).toBe(true);
+  const result = await pending;
+  expect(result).toMatchObject({ code: 'timeout', output: expect.stringMatching(/did not close/) });
+  expect(result.output).toContain('diagnostic before timeout');
+  expect(result.output).toContain('Child log: ');
   expect(child.unref).toHaveBeenCalledOnce();
   child.emit('close', null, 'SIGKILL');
   expect(existsSync(leftBehind)).toBe(true);
@@ -100,9 +108,12 @@ it.each([
 });
 
 it('keeps the check’s unhandled-rejection diagnostic even when it exits zero', async () => {
-  const child = fakeChild();
+  // Split both the rejection marker and a Unicode sequence across read chunks.
+  const child = fakeChild('x'.repeat(65530) + 'UnhandledPromiseRejection: fixture\n' + 'x'.repeat(65532) + '🐢 Tiếng Việt\n');
   const pending = start();
-  child.stderr.write('UnhandledPromiseRejection: fixture');
   child.emit('close', 0, null);
-  expect((await pending).code).toBe('unhandled rejection');
+  const result = await pending;
+  expect(result.code).toBe('unhandled rejection');
+  expect(result.output).toContain('🐢 Tiếng Việt');
+  expect(result.output.length).toBeLessThanOrEqual(4000);
 });

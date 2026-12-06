@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
-  appendEvent, createSession, flushSessions, initSessionStore, readHandoff, resetSessionStoreForTests,
+  appendEvent, createSession, flushSessions, initSessionStore, readHandoff, readLatestUserMessage, readRecoveryBoundary, resetSessionStoreForTests,
   updateSessionPlan, upsertMessageEvent
 } from '../src/main/session/store.js';
 import { flushDurable, initDurableStore, resetDurableForTests } from '../src/main/durable.js';
@@ -34,6 +34,25 @@ async function assistant(sessionId: string, id: string, text: string, final = tr
     final, state: final ? 'final' : 'streaming'
   });
 }
+
+it('excludes receipt-proven tool results from user requests and retains literal user marker text after sparse replay', async () => {
+  const session = await createSession({ title: 'Result provenance', provider: 'gemini' });
+  const text = '```cos-mcp-result\n{"callId":"literal","ok":true,"result":"literal person text"}\n```';
+  await user(session.id, 'literal-person', text);
+  const resultText = '```cos-mcp-result\n{"callId":"tool","ok":true,"result":"INTERNAL_OUTPUT_SENTINEL"}\n```';
+  const result = { kind: 'user_message' as const, source: 'extension' as const, time: at(), messageId: 'tool-native', message: stored(resultText) };
+  await upsertMessageEvent(session.id, result);
+  expect((await readLatestUserMessage(session.id))?.messageId).toBe('tool-native');
+  const receipt = await upsertMessageEvent(session.id, { ...result, mcpResult: true });
+  expect(receipt.changed).toBe(true);
+  await upsertMessageEvent(session.id, result);
+  expect((await readLatestUserMessage(session.id))?.messageId).toBe('literal-person');
+  expect((await readRecoveryBoundary(session.id))?.kind).toBe('user_message');
+  expect((await readRecoveryBoundary(session.id))?.seq).not.toBe(receipt.event.seq);
+  const brief = await buildLocalHistoryBrief(session.id);
+  expect(brief.text).toContain('literal person text');
+  expect(brief.text).not.toContain('INTERNAL_OUTPUT_SENTINEL');
+});
 async function tool(sessionId: string, callId: string, call: Partial<ToolCallRecord> & Pick<ToolCallRecord, 'tool' | 'summary'>): Promise<void> {
   await appendEvent(sessionId, { kind: 'tool_call', source: 'mcp', time: at(), call: {
     callId, attribution: 'agent', requestId: null, conversationId: null, attributionMethod: 'request_id',

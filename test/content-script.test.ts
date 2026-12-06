@@ -3419,7 +3419,8 @@ describe('desktop input delivery and helper ownership', () => {
     });
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', sent);
     expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: null })).toEqual({ ok: confirmed });
-    expect(selectSettings).toHaveBeenCalledWith('gpt-5.6-sol', 'high', expect.any(Function));
+    expect(selectSettings).toHaveBeenCalledTimes(1);
+    expect(selectSettings.mock.calls[0]?.slice(0, 3)).toEqual(['gpt-5.6-sol', 'high', expect.any(Function)]);
     expect(sent).toHaveBeenCalledTimes(confirmed ? 1 : 0);
     // A rejected choice carries a code the app reads in any page language (2.1.47 round).
     if (!confirmed) expect(live.sent.find(message => message.type === 'desktop_input' && message.fail)?.detail).toBe('model-unconfirmed');
@@ -21016,7 +21017,7 @@ describe('one live isolated-world recorder per document', () => {
     await settle();
     expect(live.sent.some(message => message.type === 'register_document')).toBe(true);
     expect(locks.request).toHaveBeenCalledTimes(1);
-    expect(locks.request.mock.calls[0]![0]).toMatch(/^chat-on-steroids-keep-awake-[a-z0-9]{8,}$/);
+    expect(locks.request.mock.calls[0]![0]).toMatch(/^gemforge-keep-awake-[a-z0-9]{8,}$/);
     expect(locks.held).toHaveLength(1);
   });
 
@@ -21174,7 +21175,7 @@ describe('one live isolated-world recorder per document', () => {
 
     await expect(live.runtimeMessage({ type: 'clf-recorder-ping' })).resolves.toEqual({
       ok: true,
-      recorderVersion: 22,
+      recorderVersion: 23,
       busy: false
     });
   });
@@ -25642,8 +25643,13 @@ describe('ordinary Continue native recovery', () => {
     });
     sendButton.addEventListener('click', send);
     const timed = win.setTimeout;
-    win.setTimeout = (fn: () => void, ms: number) => (ms === 1500 || ms === 30000)
-      ? globalThis.setTimeout(fn, 10) : timed(fn, ms);
+    win.setTimeout = (fn: () => void, ms: number) => {
+      // MAIN replies asynchronously; its reader deadline must follow those microtasks.
+      if (ms === 1500) return globalThis.setTimeout(fn, ms);
+      // Expire only the deliberately unavailable first Send.
+      if (ms === 30000 && claims === 1) return globalThis.setTimeout(fn, 10);
+      return timed(fn, ms);
+    };
     const offer = { type: 'clf-desktop-input', id, conversationId: chat, silenceTurnId: 'source-turn',
       recovery: { questionId: 'm-source', stop: false } };
 
@@ -25657,11 +25663,13 @@ describe('ordinary Continue native recovery', () => {
     ]);
 
     sendButton.removeAttribute('aria-disabled');
-    expect(await live.runtimeMessage(offer)).toEqual({ ok: true });
+    await settle(); // Finish the first draft withdrawal's native observer work before retry.
+    const retried = await live.runtimeMessage(offer);
     expect(claims).toBe(2);
     expect(live.sent.filter(message => message.type === 'desktop_input' && message.authorize)).toHaveLength(1);
     expect(send).toHaveBeenCalledTimes(1);
     expect(live.sent.filter(message => message.type === 'desktop_input' && message.ack)).toHaveLength(1);
+    expect(retried).toEqual({ ok: true });
   });
 
   it.each(['reader-only', 'paired'] as const)('recovers a Continue blocked by a cached recorder protocol (%s repair)', async repair => {
@@ -25674,7 +25682,9 @@ describe('ordinary Continue native recovery', () => {
     // Chrome's static content cache can precede the helper read from disk by repair.
     win.__CLF_CONTENT_RECORDER__.stop();
     win.CLF_TEST_HOOK = (api: Hook) => { live!.hook = api; };
-    win.eval(contentSource.replace('const RECORDER_VERSION = 22;', 'const RECORDER_VERSION = 13;')
+    const cachedContent = contentSource.replace(/const RECORDER_VERSION = \d+;/, 'const RECORDER_VERSION = 13;');
+    expect(cachedContent).not.toBe(contentSource);
+    win.eval(cachedContent
       .replace(`const FIBER_VERSION = ${fiberVersion};`, 'const FIBER_VERSION = 12;'));
     await settle();
     userTurn(live.document, 'source', 'Complete the task');

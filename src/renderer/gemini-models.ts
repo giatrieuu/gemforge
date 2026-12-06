@@ -4,15 +4,19 @@ import {
   GEMINI_REASONING_EFFORTS,
   defaultGeminiCatalogModels,
   geminiModelDisplayLabel,
+  geminiSlotCapabilities,
   isGeminiLegacyModelId,
   isGeminiModelAlias,
+  isAvailableForSlot,
   normalizeGeminiSuccessorMap,
   resolveGeminiModel,
   type GeminiModelCatalog,
   type GeminiSuccessorMap
 } from '../shared/gemini-models.js';
+import type { GeminiAccountTier } from '../shared/gemini-account-routing.js';
 import type { Config } from '../shared/types.js';
 import type { ReasoningEffort } from '../shared/session.js';
+import { GEMINI_LONG_TEXT_THRESHOLD, GEMINI_LONG_TEXT_MAX_BYTES } from '../shared/input.js';
 import { el, icon, run } from './dom.js';
 
 type GeminiReply<T> = { ok: true; data: T } | { ok: false; error: string };
@@ -37,7 +41,7 @@ let catalog: GeminiModelCatalog = {
 };
 let successorMap: GeminiSuccessorMap = {};
 let activeSlotId: string | null = null;
-let activeSlotTier: 'pro' | 'ultra' | null = null;
+let activeSlotTier: GeminiAccountTier | null = null;
 let generation = 0;
 let discovery: Promise<void> | null = null;
 let catalogSubscribed = false;
@@ -70,7 +74,7 @@ function currentSlotId(): string | null {
 
 const displayOptions = () => ({ activeTier: activeSlotTier, slotId: currentSlotId() });
 
-export function setGeminiActiveSlot(slotId: string | null | undefined, tier?: 'pro' | 'ultra' | null): void {
+export function setGeminiActiveSlot(slotId: string | null | undefined, tier?: GeminiAccountTier | null): void {
   activeSlotId = slotId?.trim() || null;
   if (tier !== undefined) activeSlotTier = tier ?? null;
   paintGeminiPair();
@@ -95,7 +99,7 @@ export function geminiModelChoices(): GeminiChoiceItem[] {
   const seenLabels = new Set<string>();
   const normalizeKey = (value: string | null | undefined): string =>
     (value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
-  const matchesActiveTier = (tier: 'pro' | 'ultra' | null | undefined): boolean =>
+  const matchesActiveTier = (tier: GeminiAccountTier | null | undefined): boolean =>
     !activeSlotTier || !tier || tier === activeSlotTier;
   const legacyTierFor = (id: (typeof LEGACY_RENDERED_IDS)[number]): 'pro' | 'ultra' =>
     id === 'carbon' ? 'ultra' : 'pro';
@@ -117,24 +121,31 @@ export function geminiModelChoices(): GeminiChoiceItem[] {
     choices.push({
       id,
       label: () => geminiModelDisplayLabel(id, catalog, successorMap, displayOptions()),
-      efforts: valid.length ? valid : [...GEMINI_REASONING_EFFORTS]
+      efforts: valid
     });
   };
 
   for (const alias of GEMINI_MODEL_ALIASES) {
-    add(alias, GEMINI_REASONING_EFFORTS);
+    const resolved = resolveGeminiModel(alias, catalog, { ...displayOptions(), successorMap });
+    if (resolved) add(alias, resolved.efforts);
+    else if (activeSlotTier !== 'education') add(alias, GEMINI_REASONING_EFFORTS);
   }
   for (const model of catalog.models) {
-    if (model.status === 'available' && !model.seeded && matchesActiveTier(model.accountTier)) {
-      add(model.id, model.supportsThinking === false ? ['high'] : model.efforts, {
+    if (!model.seeded && matchesActiveTier(model.accountTier) && isAvailableForSlot(model, currentSlotId()) &&
+        (model.accountTier !== 'education' || activeSlotTier === 'education')) {
+      const resolved = resolveGeminiModel(model.id, catalog, displayOptions());
+      if (!resolved) continue;
+      add(model.id, resolved.supportsThinking === false ? ['high'] : resolved.efforts, {
         candidateId: model.candidateId,
         label: model.label
       });
     }
   }
   for (const model of catalog.models) {
-    if (model.status === 'available' && model.seeded && matchesActiveTier(model.accountTier)) {
-      add(model.id, model.supportsThinking === false ? ['high'] : model.efforts, {
+    if (model.seeded && matchesActiveTier(model.accountTier) && isAvailableForSlot(model, currentSlotId())) {
+      const resolved = resolveGeminiModel(model.id, catalog, displayOptions());
+      if (!resolved) continue;
+      add(model.id, resolved.supportsThinking === false ? ['high'] : resolved.efforts, {
         candidateId: model.candidateId,
         label: model.label
       });
@@ -143,7 +154,10 @@ export function geminiModelChoices(): GeminiChoiceItem[] {
   for (const legacyId of LEGACY_RENDERED_IDS) {
     if (activeSlotTier && legacyTierFor(legacyId) !== activeSlotTier) continue;
     const entry = catalog.models.find(item => item.id === legacyId);
-    add(legacyId, entry ? (entry.supportsThinking === false ? ['high'] : entry.efforts) : GEMINI_REASONING_EFFORTS, {
+    const slot = currentSlotId();
+    const resolved = resolveGeminiModel(legacyId, catalog, { ...displayOptions(), successorMap });
+    if (slot && entry?.slots?.[slot] && !resolved) continue;
+    add(legacyId, resolved?.supportsThinking === false ? ['high'] : resolved?.efforts ?? GEMINI_REASONING_EFFORTS, {
       candidateId: entry?.candidateId ?? `g4-${legacyId}`,
       label: geminiModelDisplayLabel(legacyId, catalog, successorMap, displayOptions())
     });
@@ -168,7 +182,8 @@ export function geminiModelName(model: string, reasoningEffort?: string): string
 function syncSelect(
   select: HTMLSelectElement,
   choices: Array<{ id: string; label: () => string }>,
-  value: string
+  value: string,
+  unavailableLabel?: () => string
 ): void {
   const desired = choices.map(choice => {
     const node = el('option', '', choice.label) as HTMLOptionElement;
@@ -176,8 +191,9 @@ function syncSelect(
     return node;
   });
   if (value && !choices.some(choice => choice.id === value)) {
-    const extra = el('option', '', () => geminiModelDisplayLabel(value, catalog, successorMap, displayOptions())) as HTMLOptionElement;
+    const extra = el('option', '', unavailableLabel ?? (() => geminiModelDisplayLabel(value, catalog, successorMap, displayOptions()))) as HTMLOptionElement;
     extra.value = value;
+    if (unavailableLabel) extra.disabled = true;
     desired.push(extra);
   }
   if (
@@ -198,21 +214,28 @@ function paintGeminiPair(modelValue?: string, effortValue?: string): void {
   if (!modelSelect || !effortSelect) return;
 
   const choices = geminiModelChoices();
-  const nextModel = (modelValue ?? modelSelect.value) || ordinaryDefaults.model || 'gemini-flagship';
+  let nextModel = (modelValue ?? modelSelect.value) || ordinaryDefaults.model || 'gemini-flagship';
+  if (activeSlotTier === 'education' && !choices.some(choice => choice.id === nextModel)) {
+    // Old native observations may say 'neon' even though the selected account
+    // owns education-g4-neon. Preserve the native identity, not the Pro tier.
+    const legacyCandidate = isGeminiLegacyModelId(nextModel) ? `g4-${nextModel}` : null;
+    const matching = legacyCandidate && catalog.models.find(item => item.accountTier === 'education' &&
+      item.candidateId === legacyCandidate && choices.some(choice => choice.id === item.id));
+    nextModel = matching ? matching.id : '';
+  }
   const matched = choices.find(choice => choice.id === nextModel);
   const supported = matched?.efforts ?? [...GEMINI_REASONING_EFFORTS];
   const rawEffort = effortValue ?? effortSelect.value;
-  const nextEffort: ReasoningEffort = supported.includes(rawEffort as ReasoningEffort)
-    ? (rawEffort as ReasoningEffort)
-    : supported.includes('high')
-      ? 'high'
-      : supported[0] ?? 'high';
+  // Keep the person's requested effort even if the selected slot cannot serve
+  // it. Display it as unavailable; require an explicit change before Send.
+  const nextEffort: ReasoningEffort = isGeminiEffort(rawEffort) ? rawEffort : ordinaryDefaults.reasoningEffort;
 
   syncSelect(modelSelect, choices, nextModel);
   syncSelect(
     effortSelect,
     supported.map(id => ({ id, label: () => effortLabel(id) })),
-    nextEffort
+    nextEffort,
+    () => t('{0} (unavailable)', [effortLabel(nextEffort)])
   );
 }
 
@@ -247,6 +270,20 @@ export function geminiComposerSendModel(): { model: string; reasoningEffort: Rea
   const model = modelSelect?.value?.trim() || ordinaryDefaults.model || 'gemini-flagship';
   const effort = isGeminiEffort(effortSelect?.value) ? effortSelect.value : ordinaryDefaults.reasoningEffort;
   return { model, reasoningEffort: effort };
+}
+
+/** Education sends carry a concrete slot-observed ID, never an unscoped alias. */
+export function geminiComposerConfirmedModel(): { model: string; reasoningEffort: ReasoningEffort } | null {
+  const selection = geminiComposerSendModel();
+  const choice = geminiModelChoices().find(item => item.id === selection.model);
+  if (!choice || !choice.efforts.includes(selection.reasoningEffort)) return null;
+  if (activeSlotTier !== 'education') return selection.model.startsWith('education-') ? null : selection;
+  const model = (document.getElementById('geminiComposerModel') as HTMLSelectElement | null)?.value;
+  const slotId = currentSlotId();
+  if (!model || !slotId) return null;
+  const resolved = resolveGeminiModel(model, catalog, { ...displayOptions(), successorMap });
+  if (!resolved || resolved.accountTier !== 'education' || !resolved.efforts.includes(selection.reasoningEffort)) return null;
+  return { model: resolved.id, reasoningEffort: selection.reasoningEffort };
 }
 
 function paintComposerLabel(): void {
@@ -320,7 +357,7 @@ function paintComposerChoices(): void {
     button.dataset.keepMenu = 'true';
     button.dataset.effort = power;
     button.setAttribute('aria-pressed', String(power === effortSelect.value));
-    button.disabled = supported.length < 2;
+    button.disabled = supported.length < 2 && supported.includes(effortSelect.value as ReasoningEffort);
     button.addEventListener('click', event => {
       event.stopPropagation();
       if (effortSelect.value === power) return;
@@ -333,29 +370,40 @@ function paintComposerChoices(): void {
 
 function paintStatus(): void {
   paintComposerChoices();
+  const slotId = currentSlotId();
+  const capability = geminiSlotCapabilities(catalog, slotId, activeSlotTier);
+  const matchingDiscovery = (catalog.requestedSlotId ?? null) === slotId;
+  const contextStatus = document.getElementById('geminiContextStatus');
+  if (contextStatus) {
+    ui(contextStatus, 'textContent', () => t('Provider context, output, upload and quota unknown. GF local transport: .txt at {0} UTF-16 units, max {1} MiB UTF-8.', [GEMINI_LONG_TEXT_THRESHOLD.toLocaleString(), GEMINI_LONG_TEXT_MAX_BYTES / 1048576]));
+  }
   const error = () =>
     catalog.error?.startsWith('Model discovery timed out. ')
       ? t('Model discovery timed out. {0}', [t(catalog.error.slice('Model discovery timed out. '.length))])
       : t(catalog.error ?? '');
+  const needsEducationDiscovery = activeSlotTier === 'education' && geminiModelChoices().length === 0;
   const message = () =>
-    catalog.state === 'pending'
+    catalog.state === 'pending' && matchingDiscovery
       ? t(catalog.waiting ?? 'Reading your Gemini account’s model choices…')
-      : catalog.error
+      : catalog.error && matchingDiscovery
         ? catalog.models.length
           ? t('Refresh failed. Previously observed choices remain available. {0}', [error()])
           : error()
-        : catalog.state === 'ready' && catalog.observedAt
+        : needsEducationDiscovery
+          ? t('Refresh models for the selected Education / Student account.')
+        : capability.observedAt
           ? t('Available in your Gemini account · checked {0}', [
-              new Date(catalog.observedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+              new Date(capability.observedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
             ])
-          : t('Pair a Gemini account to load live models.');
+          : slotId ? t('Reload Gemini models') + ' — ' + t('Picker evidence unknown for this account.') : t('Pair a Gemini account to load live models.');
 
   for (const id of ['geminiModelStatus', 'geminiComposerModelStatus']) {
     const node = document.getElementById(id);
     if (node) {
       ui(node, 'textContent', message);
       if (id === 'geminiComposerModelStatus') {
-        node.hidden = (catalog.state === 'ready' || catalog.state === 'unknown') && !catalog.error;
+        node.hidden = !needsEducationDiscovery && !!capability.observedAt &&
+          !(matchingDiscovery && (catalog.state === 'pending' || catalog.error));
       }
     }
   }

@@ -3,6 +3,7 @@ import type { ProjectDirectoryListing, ProjectFileEntry } from '../shared/projec
 import { el, icon } from './dom.js';
 import { t, ui } from './i18n.js';
 import { skillDirectives } from '../shared/skill-invocation.js';
+import { recommendProjectSkillPack } from '../shared/project-skill-packs.js';
 
 type Completion = { start: number; end: number; query: string; kind: 'command' | 'skill' | 'file'; directory?: string };
 
@@ -135,9 +136,35 @@ export function initSkills(options: Options) {
   // This is only the current textarea projection. The existing draft map holds the
   // complete authored command block across navigation, failures and retries.
   let displayedPrefix = '', prefixOwner = options.owner();
+  // A textarea normalizes CRLF and CR to LF. Keep the raw authored body
+  // only while its visible projection still matches the current owner.
+  const normalize = (value: string): string => value.replace(/\r\n?/g, '\n');
+  let rawBody: { owner: string; text: string; visible: string } | undefined;
+  let pendingPaste: typeof rawBody;
+  const rememberBody = (text: string): void => {
+    const visible = normalize(text);
+    rawBody = text !== visible ? { owner: options.owner(), text, visible } : undefined;
+  };
+  const authoredBody = (): string => rawBody?.owner === options.owner() && rawBody.visible === input.value
+    ? rawBody.text : input.value;
+  const rawOffset = (text: string, offset: number): number => {
+    let raw = 0;
+    for (let shown = 0; shown < offset && raw < text.length; shown++, raw++) {
+      if (text[raw] === '\r' && text[raw + 1] === '\n') raw++;
+    }
+    return raw;
+  };
   const scopeKey = (): string => JSON.stringify(options.scope());
   const selectionKey = (): string => `${input.value}\0${input.selectionStart}\0${input.selectionEnd}`;
-  const authoredText = (): string => (prefixOwner === options.owner() ? displayedPrefix : '') + input.value;
+  const authoredText = (): string => (prefixOwner === options.owner() ? displayedPrefix : '') + authoredBody();
+  const paintProjectPack = (): void => {
+    const hint = document.getElementById('composerProjectSkillPack');
+    if (!hint) return;
+    const scope = options.scope();
+    const pack = scope.projectId ? recommendProjectSkillPack(authoredText()) : null;
+    hint.hidden = !pack;
+    hint.textContent = pack ? `Suggested Skill Pack: ${pack.label}. Review Project Skill Packs in Skills (nothing installed automatically).` : '';
+  };
   const fragment = () => skillCompletion(input.value, input.selectionStart, input.selectionEnd);
   const current = (): boolean => surfaceOwner === options.owner();
   const hideInline = (): void => {
@@ -165,7 +192,7 @@ export function initSkills(options: Options) {
       remove.addEventListener('click', () => {
         if (owner !== options.owner()) return;
         const retained = split(displayedPrefix).ids.filter(value => value !== id);
-        project(`${retained.map(value => `/${value}\n`).join('')}${input.value}`);
+        project(`${retained.map(value => `/${value}\n`).join('')}${authoredBody()}`);
         input.focus();
       });
       chip.append(icon(command ? 'i-copy' : 'i-skill', 'ico composer-selected-skill-icon'), el('span', 'composer-selected-skill-title', name), remove);
@@ -176,11 +203,14 @@ export function initSkills(options: Options) {
     close();
     const draft = split(options.draft() ?? input.value);
     displayedPrefix = draft.prefix; prefixOwner = options.owner(); input.value = draft.body;
+    pendingPaste = undefined; rememberBody(draft.body);
     renderSelected();
+    paintProjectPack();
   };
   const project = (authored: string, source: 'authored' | 'command' = 'authored', caret?: number): void => {
     options.saveDraft(authored);
     const draft = split(authored); displayedPrefix = draft.prefix; prefixOwner = options.owner(); input.value = draft.body;
+    pendingPaste = undefined; rememberBody(draft.body);
     const position = caret === undefined ? input.value.length : Math.max(0, Math.min(caret, input.value.length));
     renderSelected(); input.setSelectionRange(position, position);
     const view = input.ownerDocument.defaultView!;
@@ -325,6 +355,7 @@ export function initSkills(options: Options) {
   const update = (): void => {
     options.saveDraft(authoredText());
     if (composing) return;
+    paintProjectPack();
     const range = fragment();
     if (!range) { hideInline(); loadedKey = null; return; }
     if (range.kind === 'file' && !options.scope().projectId) { close(); return; }
@@ -350,8 +381,27 @@ export function initSkills(options: Options) {
       input.focus();
     });
   }
+  input.addEventListener('paste', event => {
+    pendingPaste = undefined;
+    const clipboard = event.clipboardData;
+    if (!clipboard || event.defaultPrevented || Array.from(clipboard.files ?? []).some(file => file.type.startsWith('image/'))) return;
+    const pasted = clipboard.getData('text/plain');
+    if (!pasted) return;
+    const body = authoredBody();
+    const text = body.slice(0, rawOffset(body, input.selectionStart)) + pasted + body.slice(rawOffset(body, input.selectionEnd));
+    pendingPaste = { owner: options.owner(), text, visible: normalize(text) };
+  });
   input.addEventListener('compositionend', () => { composing = false; update(); });
-  input.addEventListener('input', event => { if ((event as InputEvent).isComposing) { hideInline(); return; } update(); });
+  input.addEventListener('input', event => {
+    const paste = pendingPaste; pendingPaste = undefined;
+    if ((event as InputEvent).inputType === 'insertFromPaste' && paste?.owner === options.owner() && paste.visible === input.value) {
+      rememberBody(paste.text);
+    } else if (rawBody?.owner !== options.owner() || rawBody.visible !== input.value) {
+      rawBody = undefined;
+    }
+    if ((event as InputEvent).isComposing) { hideInline(); return; }
+    update();
+  });
   input.addEventListener('click', () => { if (!host.hidden) update(); });
   document.addEventListener('click', event => {
     if (!host.contains(event.target as Node) && event.target !== input) hideInline();
@@ -363,7 +413,7 @@ export function initSkills(options: Options) {
   const removeCommand = (name: string): void => {
     if (prefixOwner !== options.owner()) return;
     const retained = split(displayedPrefix).ids.filter(value => value !== name);
-    project(`${retained.map(value => `/${value}\n`).join('')}${input.value}`);
+    project(`${retained.map(value => `/${value}\n`).join('')}${authoredBody()}`);
   };
   return { close, restore, open: (): boolean => !host.hidden, authoredText, hasCommand, removeCommand, keydown: (event: KeyboardEvent): boolean => {
     if (host.hidden || !current() || composing || event.isComposing) return false;

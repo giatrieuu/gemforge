@@ -226,6 +226,10 @@ export interface UiPrefs {
   ghostBrowserMode?: boolean;
   /** Require Gemini Prime to run an adversarial ChatGPT reviewer worker before concluding code/plan work. */
   dualBrainVerify?: boolean;
+  /** Opt-in Gemini Prime playbook: delegate costly independent work through the existing broker. */
+  geminiWorkerFirst?: boolean;
+  geminiContextMode?: boolean;
+  geminiCodeMode?: boolean;
   /** Automatically switch to a paired backup Gemini account and resume from local history on quota limit. */
   geminiQuotaAutopilot?: boolean;
   /** Unattended safe mode: confine files and terminal commands to the chat's project and pause desktop control. */
@@ -986,6 +990,8 @@ export function browserExtensionRequired(_config: Pick<Config, 'sessions' | 'mul
 }
 
 export interface AppState {
+  /** Present only in the separate disconnected acceptance artifact. */
+  nativeIsolation?: { mode: 'disconnected'; runId: string; diagnosticPort: number; extensionStamp: string };
   config: Config;
   status: ConnectionStatus;
   /**

@@ -627,4 +627,71 @@ describe('Setup hybrid GemForge Core tunnel card & Composer Gemini wiring (Phase
       '4 Neon'
     ]);
   });
+
+  it('shows Education Neon High only for the discovered student profile and returns its concrete model ID', async () => {
+    localDom = new JSDOM(await readFile('src/renderer/index.html', 'utf8'), { url: 'https://local.test/' });
+    vi.stubGlobal('window', localDom.window);
+    vi.stubGlobal('document', localDom.window.document);
+    const studentSlot = 'slot-eeeeeeeeeeeeeeee';
+    const studentCatalog: GeminiModelCatalog = { state: 'ready', requestedAt: 100, observedAt: 200, models: [
+      { id: 'education-g4-neon', candidateId: 'g4-neon', modeId: 'edu-neon', label: '4 Neon', generation: 4,
+        nativeName: 'Neon', accountTier: 'education', supportsThinking: true, efforts: ['high'], status: 'available', observedAt: 200,
+        slots: { [studentSlot]: { status: 'available', modeId: 'edu-neon', observedAt: 200, efforts: ['high'] } } }
+    ] };
+    Object.assign(localDom.window, { api: {
+      getGeminiModels: vi.fn(async () => ({ ok: true, data: studentCatalog })),
+      onGeminiModelsChanged: () => () => undefined
+    } });
+    const mod = await import('../src/renderer/gemini-models.js');
+    mod.initGeminiModels();
+    mod.applyGeminiModels({ ui: {}, multiAgent: {}, goal: {} } as unknown as Config);
+    await waitFor(() => expect(mod.getGeminiCatalogSnapshot().state).toBe('ready'));
+    mod.setGeminiActiveSlot('slot-ffffffffffffffff', 'education');
+    expect(mod.geminiModelChoices()).toEqual([]);
+    expect(mod.geminiComposerConfirmedModel()).toBeNull();
+    mod.setGeminiActiveSlot(studentSlot, 'education');
+    expect(mod.geminiModelChoices().map(item => item.id)).toContain('education-g4-neon');
+    expect(mod.geminiModelChoices().map(item => item.id)).not.toContain('neon');
+    const select = localDom.window.document.getElementById('geminiComposerModel') as HTMLSelectElement;
+    select.value = 'education-g4-neon';
+    select.dispatchEvent(new localDom.window.Event('change', { bubbles: true }));
+    expect(mod.geminiComposerConfirmedModel()).toEqual({ model: 'education-g4-neon', reasoningEffort: 'high' });
+    mod.setGeminiActiveSlot('slot-ffffffffffffffff', 'education');
+    expect(mod.geminiComposerConfirmedModel()).toBeNull();
+  });
+
+  it.each(['pro', 'ultra', 'education'] as const)('keeps requested High when the selected %s slot only proves Low', async (tier) => {
+    localDom = new JSDOM(await readFile('src/renderer/index.html', 'utf8'), { url: 'https://local.test/' });
+    vi.stubGlobal('window', localDom.window);
+    vi.stubGlobal('document', localDom.window.document);
+    const a = 'slot-aaaaaaaaaaaaaaaa', b = 'slot-bbbbbbbbbbbbbbbb';
+    const id = `${tier}-g4-neon`;
+    const catalog: GeminiModelCatalog = { state: 'ready', requestedAt: 100, observedAt: 200, models: [{
+      id, candidateId: 'g4-neon', modeId: 'mode-b', label: '4 Neon', generation: 4,
+      nativeName: 'Neon', accountTier: tier, supportsThinking: true, efforts: ['low'], status: 'available', observedAt: 200,
+      slots: {
+        [a]: { status: 'available', modeId: 'mode-a', observedAt: 100, efforts: ['high'] },
+        [b]: { status: 'available', modeId: 'mode-b', observedAt: 200, efforts: ['low'] }
+      }
+    }] };
+    Object.assign(localDom.window, { api: {
+      getGeminiModels: vi.fn(async () => ({ ok: true, data: catalog })),
+      onGeminiModelsChanged: () => () => undefined
+    } });
+    const mod = await import('../src/renderer/gemini-models.js');
+    mod.initGeminiModels();
+    mod.applyGeminiModels({ ui: {}, multiAgent: {}, goal: {} } as unknown as Config);
+    await waitFor(() => expect(mod.getGeminiCatalogSnapshot().state).toBe('ready'));
+    mod.setGeminiActiveSlot(a, tier);
+    const model = localDom.window.document.getElementById('geminiComposerModel') as HTMLSelectElement;
+    const effort = localDom.window.document.getElementById('geminiComposerReasoning') as HTMLSelectElement;
+    model.value = id;
+    model.dispatchEvent(new localDom.window.Event('change', { bubbles: true }));
+    expect(mod.geminiComposerConfirmedModel()).toEqual({ model: id, reasoningEffort: 'high' });
+    mod.setGeminiActiveSlot(b, tier);
+    expect(effort.value).toBe('high');
+    expect(mod.geminiComposerConfirmedModel()).toBeNull();
+    mod.setGeminiActiveSlot(a, tier);
+    expect(mod.geminiComposerConfirmedModel()).toEqual({ model: id, reasoningEffort: 'high' });
+  });
 });

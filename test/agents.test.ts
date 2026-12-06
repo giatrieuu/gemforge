@@ -130,7 +130,8 @@ const { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurab
 const { createSession, getSession, findSessionByConversation, initSessionStore, readRecentEvents, requestTurnOwnershipCutoff, resetSessionStoreForTests } = await import(
   '../src/main/session/store.js'
 );
-const { recordChatObservations, resetRecorderForTests } = await import('../src/main/session/recorder.js');
+const { recordChatObservations, recordRequestEvidence, resetRecorderForTests } = await import('../src/main/session/recorder.js');
+const { addProject, assignSessionProject } = await import('../src/main/projects.js');
 const { resetWorkspaces, setWorkspaceFor, workspaceForChat } = await import('../src/main/workspace.js');
 const { DEFAULT_CAPABILITIES } = await import('../src/shared/types.js');
 const { makeTempDir, removeTempDir } = await import('./helpers.js');
@@ -2999,49 +3000,43 @@ describe('a worker that is sleeping', () => {
 });
 
 describe('restart', () => {
-  it('restores a migrated dormant R4 queue without reactivating it or expiring its custody', async () => {
-    // @ts-expect-error The operator's offline Node utility lives outside the application TS project.
-    const { prepareQuarantine } = await import('../../../scripts/cos-r5-legacy-native-custody-rehearsal.mjs');
-    // @ts-expect-error Use the very same incident plan validator that guards the offline copy.
-    const { LEGACY_INCIDENT, planLegacyCustody, sha256 } = await import('../../../scripts/cos-r5-legacy-native-custody-plan.mjs');
+  it('restores a migrated dormant R4 queue without reactivating it or expiring its custody', () => {
+    // GemForge must not import the operator's CoS incident utilities or inspect
+    // its actual protected queues. Exercise the persisted marker contract with
+    // an entirely synthetic post-migration snapshot.
+    const incidentConversation = 'a0b1c2d3e4f50009';
     startSwarm(2);
-    const incident = startWorker('worker-1', LEGACY_INCIDENT.conversationId);
+    const incident = startWorker('worker-1', incidentConversation);
     const sibling = startWorker('worker-2');
     finishAgent(incident.caller, 'Earlier assignment');
     finishAgent(sibling.caller, 'Independent assignment');
-    stageMessages(prime, [{ to: 'worker-1', text: `Synthetic \u0111 \r\n${LEGACY_INCIDENT.nonce}` }]).commit();
+    stageMessages(prime, [{ to: 'worker-1', text: 'Synthetic \u0111 \r\nGF-LEGACY-CUSTODY-FIXTURE' }]).commit();
     failWorkerRevival('worker-1', 'Pre-R5 ambiguous receipt');
     expect(releaseQuiescentRun()).toBe(true);
     const source = snapshotSwarm()!;
     const family = source.dormantRuns![0]!;
     family.parkedAt -= 8 * 24 * 60 * 60_000;
     const worker = family.agents.find(row => row.info.id === 'worker-1')!;
-    Object.assign(worker.info, { id: LEGACY_INCIDENT.workerId, provider: 'gemini', model: 'neon', reasoningEffort: 'high' });
-    Object.assign(worker.queue[0]!, { id: LEGACY_INCIDENT.queueId, to: LEGACY_INCIDENT.workerId });
-    for (const [id, queueId] of [['worker-23', 'b6215733'], ['worker-29', '1dc3d48d'], ['worker-30', '213d19ac'],
-      ['worker-31', '1f215bcf'], ['worker-32', '1db16f46'], ['worker-34', 'e551c4d5']] as const) {
-      family.agents.push({ info: { ...worker.info, id, conversationId: `fixture-${id}` },
-        queue: [{ ...worker.queue[0]!, id: queueId, to: id }] });
-    }
-    for (const row of family.agents) row.info.runId = LEGACY_INCIDENT.runId;
-    const original = Buffer.from(JSON.stringify(source));
-    const plan = { ...planLegacyCustody(source), sourceSha256: sha256(original), sourceBytes: original.length };
-    const { candidate } = prepareQuarantine(original, plan);
+    Object.assign(worker.info, { provider: 'gemini', model: 'neon', reasoningEffort: 'high' });
+    const marker = { kind: 'legacy-ambiguous-native-delivery' as const,
+      conversationId: incidentConversation, evidence: 'Synthetic reviewed migration; native delivery remains ambiguous' };
+    worker.queue[0]!.nativeSendQuarantine = marker;
+    const candidate = JSON.parse(JSON.stringify(source));
 
     resetAgentsForTests();
-    restoreSwarm(JSON.parse(candidate.toString('utf8')));
+    restoreSwarm(candidate);
     expect(reactivateDormantRunForConversation(incident.caller.conversationId)).toBe(false);
     expect(pendingWorkerRevivals()).toEqual([]);
     const restored = snapshotSwarm()!.dormantRuns![0]!;
     expect(restored.primeConversationId).toBe(prime.conversationId);
-    expect(restored.agents.find(row => row.info.id === LEGACY_INCIDENT.workerId)?.queue[0]).toMatchObject({
-      ...worker.queue[0], nativeSendQuarantine: plan.proposedMarker
+    expect(restored.agents.find(row => row.info.id === 'worker-1')?.queue[0]).toMatchObject({
+      ...worker.queue[0], nativeSendQuarantine: marker
     });
     const next = stageMessages(prime, [{ to: 'worker-2', text: 'New independent work' }]);
     expect(next.waking).toEqual(['worker-2']);
     next.commit();
     expect(noteAgentAlive(incident.caller.conversationId, 'turn')?.revived).toBe(false);
-    expect(offerMessages(LEGACY_INCIDENT.workerId)).toEqual([]);
+    expect(offerMessages('worker-1')).toEqual([]);
   });
 
   it('drops parked histories beyond the newest sixteen or older than a week, retiring their worker chats', async () => {
@@ -4187,6 +4182,114 @@ describe('through the MCP endpoint', () => {
 
   afterEach(async () => {
     await endpoint.stop();
+  });
+
+  describe('G1 worker project binding', () => {
+    let previousConfig: ReturnType<typeof getConfig>;
+    let projectId: string;
+    const workerReadProof = (conversationId: string, requestId: string) => recordRequestEvidence(conversationId, [{
+      kind: 'tool_evidence', time: Date.now(),
+      calls: [{ messageId: `msg-${requestId}`, tool: 'read', order: 0, answered: false, requestId }]
+    }]);
+
+    beforeEach(async () => {
+      previousConfig = getConfig();
+      const approved = await fs.mkdtemp(path.join(dir, 'g1-projects-'));
+      const selected = path.join(approved, 'selected');
+      const sibling = path.join(approved, 'sibling');
+      await fs.mkdir(selected);
+      await fs.mkdir(sibling);
+      await fs.writeFile(path.join(selected, 'notes.txt'), 'selected folder fixture');
+      await fs.writeFile(path.join(sibling, 'notes.txt'), 'unrelated folder fixture');
+      const roots = [{ name: 'projects', path: approved }];
+      await saveConfig({ ...previousConfig, roots, ui: { ...previousConfig.ui, projectLock: true },
+        multiAgent: { ...previousConfig.multiAgent, enabled: true, autoWorktrees: true } });
+      toolContext = { ...toolContext, roots };
+      projectId = (await addProject(selected, { chatgpt: 'later' })).id;
+    });
+
+    afterEach(async () => { await saveConfig(previousConfig); });
+
+    it('binds the first GPT read to the Gemini prime’s selected non-Git project before the worker ACK', async () => {
+      const parent = await createSession({ conversationId: 'g1-gemini-prime', provider: 'gemini' });
+      await assignSessionProject(parent.id, projectId);
+      const run = await structuredAsChat(parent.conversationId!, 'spawn', {
+        workers: [{ task: 'Read notes.txt in the selected project' }]
+      });
+      expect(typeof run.run_id).toBe('string');
+
+      // /correlations can bind the exact command lease and create the session before the
+      // bootstrap ACK or transcript has stamped the worker's origin.
+      const conversation = 'g1-gpt-worker';
+      expect(bindConversation('worker-1', conversation, run.run_id as string)).toBe(true);
+      const sessionId = (await recordRequestEvidence(conversation, []))!;
+      expect(await getSession(sessionId)).toMatchObject({ origin: null });
+      expect((await getSession(sessionId))?.projectId).toBeUndefined();
+      const requestId = 'wfr_g1_worker_first_read';
+      expect(await workerReadProof(conversation, requestId)).toBe(sessionId);
+      const firstRead = await ordinaryWithRequestId(requestId, 'read', { paths: ['/projects/selected/notes.txt'] });
+      expect(textOfReply(firstRead)).toContain('selected folder fixture');
+      expect(JSON.parse(await fs.readFile(path.join(dir, 'sessions', sessionId, 'meta.json'), 'utf8'))).toMatchObject({
+        projectId, origin: { kind: 'worker', fromSessionId: parent.id, agentId: 'worker-1' }
+      });
+      const outside = await ordinaryWithRequestId(requestId, 'read', { paths: ['/projects/sibling/notes.txt'] });
+      expect(textOfReply(outside)).toMatch(/PROJECT_LOCK_ACTIVE: .*outside this chat's project/);
+      expect(textOfReply(outside)).not.toContain('unrelated folder fixture');
+      expect(textOfReply(await ordinaryWithRequestId(requestId, 'read', { paths: ['notes.txt'] }))).toContain('selected folder fixture');
+    });
+
+    it('denies an unowned chat and a worker with an ambiguous parent even beside a bound prime', async () => {
+      const parent = await createSession({ conversationId: 'g1-ambiguous-prime', provider: 'gemini' });
+      await assignSessionProject(parent.id, projectId);
+      await createSession({ conversationId: parent.conversationId, provider: 'gemini' });
+      const run = spawn({ caller: { conversationId: parent.conversationId }, workers: [{ task: '/projects/selected/notes.txt' }] });
+      expect(bindConversation('worker-1', 'g1-ambiguous-worker', run.runId)).toBe(true);
+      for (const [conversation, requestId] of [['g1-outsider', 'wfr_g1_outsider'], ['g1-ambiguous-worker', 'wfr_g1_ambiguous']] as const) {
+        const sessionId = (await workerReadProof(conversation, requestId))!;
+        const reply = await ordinaryWithRequestId(requestId, 'read', { paths: ['/projects/selected/notes.txt'] });
+        expect(textOfReply(reply)).toMatch(/PROJECT_LOCK_ACTIVE/);
+        expect(textOfReply(reply)).not.toContain('selected folder fixture');
+        expect((await getSession(sessionId))?.projectId).toBeUndefined();
+      }
+    });
+
+    it('refuses already-recorded project metadata from an unrelated parent', async () => {
+      const prime = await createSession({ conversationId: 'g1-real-parent', provider: 'gemini' });
+      const unrelated = await createSession({ conversationId: 'g1-unrelated-parent', provider: 'gemini' });
+      await assignSessionProject(unrelated.id, projectId);
+      const run = spawn({ caller: { conversationId: prime.conversationId }, workers: [{ task: 'Read the selected project' }] });
+      const conversation = 'g1-wrong-origin-worker';
+      const origin = { kind: 'worker' as const, fromSessionId: unrelated.id, agentId: 'worker-1', task: 'Unrelated task' };
+      const worker = await createSession({ conversationId: conversation, origin });
+      expect(bindConversation('worker-1', conversation, run.runId)).toBe(true);
+      const requestId = 'wfr_g1_wrong_origin';
+      expect(await workerReadProof(conversation, requestId)).toBe(worker.id);
+      const reply = await ordinaryWithRequestId(requestId, 'read', { paths: ['/projects/selected/notes.txt'] });
+      expect(textOfReply(reply)).toMatch(/PROJECT_LOCK_ACTIVE: .*owning prime/);
+      expect(textOfReply(reply)).not.toContain('selected folder fixture');
+      expect(await getSession(worker.id)).toMatchObject({ origin, projectId });
+    });
+
+    it('waits for a late exact request and refuses access until the broker binding is durable', async () => {
+      const parent = await createSession({ conversationId: 'g1-late-proof-parent', provider: 'gemini' });
+      await assignSessionProject(parent.id, projectId);
+      const run = spawn({ caller: { conversationId: parent.conversationId }, workers: [{ task: 'Read the selected project' }] });
+      const conversation = 'g1-late-proof-worker';
+      expect(bindConversation('worker-1', conversation, run.runId)).toBe(true);
+      onSwarmPersistNow(null);
+      const requestId = 'wfr_g1_late_worker_proof';
+      const args = { paths: ['/projects/selected/notes.txt'] };
+      const pending = ordinaryWithRequestId(requestId, 'read', args);
+      await waitForRunningToolCall();
+      const sessionId = (await workerReadProof(conversation, requestId))!;
+      const refused = await pending;
+      expect(textOfReply(refused)).toMatch(/PROJECT_LOCK_ACTIVE: .*owning prime/);
+      expect((await getSession(sessionId))?.projectId).toBeUndefined();
+
+      onSwarmPersistNow(snapshot => writeDurableNow('g1-broker', snapshot));
+      expect(textOfReply(await ordinaryWithRequestId(requestId, 'read', args))).toContain('selected folder fixture');
+      expect((await getSession(sessionId))?.projectId).toBe(projectId);
+    });
   });
 
   // One flat tool with five actions. The names it replaced are gone outright, not aliased,

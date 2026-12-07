@@ -3514,14 +3514,14 @@ function paintDeliveryControls(): void {
   const planMode = taskPlans.has(draftKey()), preparedPlan = currentPreparedPlan();
   send.disabled = !!preparedPlan && (preparedPlan.sending || preparedPlan.stages.some(stage => !stage.trim()));
   send.dataset.action = stop ? 'stop' : 'send';
-  ui(send, 'aria-label', () => stop ? (controlledStopPending ? t("Stop requested") : t("Stop turn")) : t("Send message"));
+  ui(send, 'aria-label', () => stop ? (controlledStopPending ? t("Stop requested — click again to force stop") : t("Stop turn")) : t("Send message"));
   paintedPendingCancel = stop && !working && !held && pending ? { id: pending.id, target: selectedId, selection: selectionGeneration } : null;
   if (stop && !working && !held && pending) ui(send, 'aria-label', () => t("Cancel delivery"));
   const planAction = selectedId && !chatKnownIdle(selectedId) ? t("Queue plan at Session finish") : t("Start full plan");
   if (preparedPlan && !stop) send.setAttribute('aria-label', planAction);
   else if (planMode && !stop) ui(send, 'aria-label', () => t("Generate plan"));
   send.classList.toggle('is-plan-ready', !!preparedPlan && !stop);
-  ui(send, 'title', () => stop && !working && !held && pending ? t("Cancel delivery") : preparedPlan && !stop ? planAction : planMode && !stop ? t("Click to generate plan") : '');
+  ui(send, 'title', () => stop && !working && !held && pending ? t("Cancel delivery") : stop && controlledStopPending ? t("Stop requested — click again to force stop") : preparedPlan && !stop ? planAction : planMode && !stop ? t("Click to generate plan") : '');
   send.classList.toggle('is-stop', stop);
   for (const button of $('sendOptions').querySelectorAll<HTMLElement>('[data-delivery]')) {
     button.setAttribute('aria-checked', String(button.dataset.delivery === (nativeFiles && working && $<HTMLSelectElement>('sendMode').value !== 'tool' ? 'after-turn' : $<HTMLSelectElement>('sendMode').value)));
@@ -10843,12 +10843,17 @@ async function stopShownTurn(sessionId: string, turnId: string, conversationId: 
   const reply = await api.stopSessionTurn(sessionId, turnId, conversationId);
   if (!reply.ok && stillShown()) toast(t(reply.error));
 }
+let stopIpcInFlight = false;
 async function stopCurrentTurn(): Promise<void> {
   const id = selectedId, turnId = controlledTurnId ?? controlledHeldTurnId, generation = selectionGeneration;
-  if (!id || controlledSessionId !== id || controlledSelection !== generation || !turnId || controlledStopPending) return;
+  if (!id || controlledSessionId !== id || controlledSelection !== generation || !turnId || stopIpcInFlight) return;
+  stopIpcInFlight = true;
   controlledStopPending = true; paintDeliveryControls();
   try { await stopShownTurn(id, turnId, controlledConversationId, () => selectedId === id && selectionGeneration === generation); }
-  finally { if (selectedId === id && selectionGeneration === generation) { controlledStopPending = false; void refreshSessionControls(); } }
+  finally {
+    stopIpcInFlight = false;
+    if (selectedId === id && selectionGeneration === generation) { controlledStopPending = false; void refreshSessionControls(); }
+  }
 }
 let composerDiscoveryGeneration = 0;
 async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: string[], planObjective?: string, controlAction = false): Promise<boolean | void> {

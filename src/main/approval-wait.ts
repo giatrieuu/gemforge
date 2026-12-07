@@ -67,6 +67,62 @@ interface Wait {
 const waits = new Map<string, Wait>();
 /** The episode a page last reported answered, kept for `APPROVAL_GONE_MS` in case the card was only redrawn. */
 const answered = new Map<string, { wait: Wait; at: number; anchor: { seq: number; time: number } | null }>();
+/** Completed approval-card wait intervals per chat so turn rotation counts only active model work. */
+const completedWaits = new Map<string, Array<{ from: number; to: number }>>();
+const MAX_COMPLETED_WAITS_PER_CHAT = 32;
+const MAX_COMPLETED_WAIT_CHATS = 500;
+
+function recordCompletedWait(conversationId: string, from: number, to: number): void {
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return;
+  let list = completedWaits.get(conversationId);
+  if (!list) {
+    list = [];
+    completedWaits.set(conversationId, list);
+    if (completedWaits.size > MAX_COMPLETED_WAIT_CHATS) {
+      completedWaits.delete(completedWaits.keys().next().value!);
+    }
+  }
+  list.push({ from, to });
+  if (list.length > MAX_COMPLETED_WAITS_PER_CHAT) {
+    list.splice(0, list.length - MAX_COMPLETED_WAITS_PER_CHAT);
+  }
+}
+
+/** Total disjoint ms spent waiting on ChatGPT's tool approval card in `[sinceAt, now]` for `conversationId`. */
+export function approvalPausedMsSince(conversationId: string, sinceAt: number, now = Date.now()): number {
+  if (!Number.isFinite(sinceAt) || !Number.isFinite(now) || now <= sinceAt) return 0;
+  const intervals: Array<[number, number]> = [];
+  const list = completedWaits.get(conversationId);
+  if (list) {
+    for (const entry of list) {
+      const from = Math.max(entry.from, sinceAt);
+      const to = Math.min(entry.to, now);
+      if (to > from) intervals.push([from, to]);
+    }
+  }
+  const active = waits.get(conversationId);
+  if (active) {
+    const activeEnd = Math.min(now, active.seenAt + APPROVAL_FRESH_MS);
+    const from = Math.max(active.since, sinceAt);
+    if (activeEnd > from) intervals.push([from, activeEnd]);
+  }
+  if (intervals.length === 0) return 0;
+  intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let total = 0;
+  let [curFrom, curTo] = intervals[0]!;
+  for (let i = 1; i < intervals.length; i++) {
+    const [nextFrom, nextTo] = intervals[i]!;
+    if (nextFrom <= curTo) {
+      if (nextTo > curTo) curTo = nextTo;
+    } else {
+      total += curTo - curFrom;
+      curFrom = nextFrom;
+      curTo = nextTo;
+    }
+  }
+  total += curTo - curFrom;
+  return Math.min(total, now - sinceAt);
+}
 
 function sameWords(a: ApprovalCardFacts | null, b: ApprovalCardFacts | null | undefined): boolean {
   if (!a || !b) return !a && !b;
@@ -100,6 +156,8 @@ export async function noteApprovalCard(
   if (wait && (!waiting || now - wait.seenAt >= APPROVAL_FRESH_MS)) {
     waits.delete(conversationId);
     if (wait.stale) clearTimeout(wait.stale);
+    const endedAt = Math.min(now, wait.seenAt + APPROVAL_FRESH_MS);
+    recordCompletedWait(conversationId, wait.since, endedAt);
     deps.log(`bridge: ${conversationId} no longer shows ChatGPT's tool approval card`);
     try { deps.changed?.(); } catch { /* The list is reread on the next push. */ }
     // Only an answer seen on the page itself rewrites the row; a page that stopped reporting
@@ -108,7 +166,9 @@ export async function noteApprovalCard(
     if (anchor && wait.sessionId) await deps.record(wait.sessionId, wait.progressId, APPROVAL_ANSWERED_TEXT, anchor).catch(() => null);
     if (!waiting) {
       for (const [id, entry] of answered) if (now - entry.at >= APPROVAL_GONE_MS) answered.delete(id);
-      answered.set(conversationId, { wait, at: now, anchor });
+      if (!waits.has(conversationId) && (answered.get(conversationId)?.at ?? -Infinity) <= now) {
+        answered.set(conversationId, { wait, at: now, anchor });
+      }
     }
     wait = undefined;
   }
@@ -117,6 +177,12 @@ export async function noteApprovalCard(
   answered.delete(conversationId);
   if (!wait && before && now - before.at < APPROVAL_GONE_MS && sameWords(before.wait.card, card) && !waits.has(conversationId)) {
     // Only redrawn: the same episode goes on, its row says waiting again and no second notice comes.
+    // Remove the transient completed interval recorded when it disappeared so wait time is never double-counted.
+    const recorded = completedWaits.get(conversationId);
+    if (recorded && recorded.length > 0 && recorded[recorded.length - 1]!.from === before.wait.since) {
+      recorded.pop();
+      if (recorded.length === 0) completedWaits.delete(conversationId);
+    }
     wait = before.wait;
     wait.seenAt = now;
     waits.set(conversationId, wait);
@@ -245,4 +311,5 @@ export function resetApprovalWaits(): void {
   for (const wait of waits.values()) if (wait.stale) clearTimeout(wait.stale);
   waits.clear();
   answered.clear();
+  completedWaits.clear();
 }

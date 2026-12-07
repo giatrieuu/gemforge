@@ -2553,6 +2553,16 @@
   function stopQuestionMatches(userMessageId, digest = null, renderDigest = null) {
     return matchedStopQuestionId(userMessageId, digest, renderDigest) !== null;
   }
+  function foreignQuestionOnPage(expectedUserId) {
+    if (typeof expectedUserId !== 'string' || !expectedUserId) return false;
+    const rows = CLF_DOM.messages();
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i]?.role === 'user' && typeof rows[i].id === 'string' && rows[i].id) {
+        return rows[i].id !== expectedUserId;
+      }
+    }
+    return false;
+  }
   function requestNativeStop(current) {
     if (!current()) return false;
     const previous = stopRequestedAt, stopEpoch = epoch;
@@ -2611,7 +2621,8 @@
           if (generating) {
             stopRequestedAt = Date.now();
             stopped = true;
-            if (isGeminiProvider()) { observe(); void flush(); }
+            observe();
+            void flush();
           } else {
             stopped = restateStoppedEnd();
           }
@@ -2631,13 +2642,20 @@
       // An approval card also hides Stop; that turn waits for a person, it is not unseen. "Nothing of
       // it" is this generation's section as the page stands now, with or without an id, not an id
       // seen earlier: an answer can leave the page when its history stops loading (CodeRabbit).
-      const unseenHeld = () => current() && generating && !CLF_DOM.generating() && !CLF_DOM.approvalWaiting() && !generationTurn();
-      if (unseenHeld()) {
+      let redeemedCommand = undefined;
+      const redeemOnce = async () => {
+        if (redeemedCommand !== undefined) return redeemedCommand;
         const reply = await ask({ type: 'stop_redeem', id: commandId, client: RUN_ID, conversationId: target });
         await warmGeminiLatestQuestionDigest();
         observe();
-        const command = reply?.command;
-        if (!reply?.ok || command?.type !== 'stop' || command.turnId !== expected || command.conversationId !== target) return false;
+        const cmd = reply?.command;
+        redeemedCommand = (reply?.ok && cmd?.type === 'stop' && cmd.turnId === expected && cmd.conversationId === target) ? cmd : null;
+        return redeemedCommand;
+      };
+      const unseenHeld = () => current() && generating && !CLF_DOM.generating() && !CLF_DOM.approvalWaiting() && !generationTurn();
+      if (unseenHeld()) {
+        const command = await redeemOnce();
+        if (!command) return false;
         // Only for a turn the app itself no longer counts as running, and only if nothing of it shows
         // up for a few seconds: a remount can hide both the answer and ChatGPT's Stop for a moment
         // while the answer still runs (CodeRabbit).
@@ -2660,17 +2678,48 @@
         // expired): report no failure here. The command stays pending for ChatGPT's own Stop below or
         // a later delivery, as it did before this path existed (CodeRabbit).
       }
+      // An adopted/held turn whose shell section is still mounted while the page is already idle
+      // (neither generating nor showing Stop or an approval card), yet whose question cannot be
+      // matched because the page-model helper returned no message ids: settle briefly so a remount
+      // can resume native Stop, then close locally as stopped unless a foreign user question sits
+      // on the page. Never relaxes stopQuestionMatches while CLF_DOM.generating() is true.
+      const idleUnconfirmed = () => current() && generating && !CLF_DOM.generating() &&
+        !CLF_DOM.stopButton?.() && !CLF_DOM.approvalWaiting() && Boolean(generationTurn());
+      if (idleUnconfirmed()) {
+        const command = await redeemOnce();
+        if (!command) return false;
+        if ((command.held === true || unwitnessedGeneration) &&
+            !stopQuestionMatches(command.userMessageId, command.userMessageDigest, command.userMessageRenderDigest) &&
+            !foreignQuestionOnPage(command.userMessageId)) {
+          const expired = () => Number.isFinite(command.expiresAt) && Date.now() >= command.expiresAt;
+          const settledIdle = !(await waitUntil(() => {
+            observe();
+            return !idleUnconfirmed() ||
+              stopQuestionMatches(command.userMessageId, command.userMessageDigest, command.userMessageRenderDigest) ||
+              foreignQuestionOnPage(command.userMessageId);
+          }, UNSEEN_STOP_SETTLE_MS)) && idleUnconfirmed() &&
+            !stopQuestionMatches(command.userMessageId, command.userMessageDigest, command.userMessageRenderDigest) &&
+            !foreignQuestionOnPage(command.userMessageId) && !expired();
+          if (settledIdle) {
+            stopRequestedAt = Date.now();
+            finishGeneration(generationTurn(), { outcome: 'stopped', detail: t('content_turn_stop_unseen',
+              'Stopped here: ChatGPT no longer showed this answer running.') });
+            void flush();
+            stoppedAppCommands.add(commandId);
+            if (stoppedAppCommands.size > 100) stoppedAppCommands.delete(stoppedAppCommands.values().next().value);
+            await ask({ type: 'stop_ack', id: commandId, client: RUN_ID, conversationId: target, turnId: expected, status: 'sent' });
+            return true;
+          }
+        }
+      }
       const native = currentAssistantTurn();
       const nativeId = pageTurnIds.get(expected);
       const latestNative = () => CLF_DOM.turns().at(-1);
       const geminiPreAssistant = isGeminiProvider() && !nativeId &&
         (CLF_DOM.generating() || unwitnessedGeneration) && latestNative()?.role === 'user';
       if (!generating || (!geminiPreAssistant && (!nativeId || native?.id !== nativeId || latestNative()?.id !== nativeId))) return false;
-      const reply = await ask({ type: 'stop_redeem', id: commandId, client: RUN_ID, conversationId: target });
-      await warmGeminiLatestQuestionDigest();
-      observe();
-      const command = reply?.command;
-      if (!reply?.ok || command?.type !== 'stop' || command.turnId !== expected || command.conversationId !== target) return false;
+      const command = await redeemOnce();
+      if (!command) return false;
       const refreshedNativeId = pageTurnIds.get(expected);
       const canStop = () => current() && generating &&
         (!unwitnessedGeneration || stopQuestionMatches(command.userMessageId, command.userMessageDigest, command.userMessageRenderDigest)) &&
@@ -2682,7 +2731,7 @@
       if (stopped) {
         stoppedAppCommands.add(commandId);
         if (stoppedAppCommands.size > 100) stoppedAppCommands.delete(stoppedAppCommands.values().next().value);
-        if (isGeminiProvider() && !CLF_DOM.generating()) {
+        if (!CLF_DOM.generating()) {
           observe();
           void flush();
         }
@@ -18113,8 +18162,11 @@
           marked = id ? url.searchParams.get('cos-input') === id || hash.get('cos-input') === id
             : !!command && (url.searchParams.get('clf') === command || hash.get('clf') === command);
         } catch { marked = false; }
+        const rawComposer = (CLF_DOM.composerText() || '').trim();
+        const untouchedFailedCommandDraft = Boolean(command) && !id && !commandAttempt &&
+          /^\[\[(?:CLF-(?:HANDOFF|RESUME):[A-Za-z0-9_-]{16,64}\]\]\s*\[\[)?COS_CONTEXT:\d{1,6}\]\]/.test(rawComposer);
         sendResponse({ safe: marked && !CLF_DOM.conversationId() && !desktopInputBusy && !generating && !CLF_DOM.generating() &&
-          pendingTools === 0 && !CLF_DOM.hasComposerAttachments() && !(CLF_DOM.composerText() || '').trim() &&
+          pendingTools === 0 && !CLF_DOM.hasComposerAttachments() && (!rawComposer || untouchedFailedCommandDraft) &&
           CLF_DOM.messages().filter(row => row.role === 'user').length === 0 });
         return false;
       }

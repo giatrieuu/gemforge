@@ -24,6 +24,8 @@ export interface RotationDeps {
   minutes(): number;
   /** When this exact turn started, or null when that is not known. */
   turnStartedAt(sessionId: string, turnId: string): Promise<number | null>;
+  /** Optional paused duration in `[sinceAt, now]` (e.g. tool approval card waits) excluded from work minutes. */
+  pausedMs?(conversationId: string, sinceAt: number, now: number): number;
   /** Files the automatic continue into exactly this running turn; null when the outbox refused. */
   file(sessionId: string, turnId: string): Promise<unknown | null>;
   log(message: string): void;
@@ -57,13 +59,15 @@ export async function considerTurnRotation(conversationId: string, sessionId: st
   inFlight.add(conversationId);
   try {
     const startedAt = await deps.turnStartedAt(sessionId, turnId);
-    if (startedAt === null || now - startedAt < minutes * 60_000) return false;
+    const paused = startedAt !== null ? Math.max(0, deps.pausedMs?.(conversationId, startedAt, now) ?? 0) : 0;
+    const workedMs = startedAt !== null ? Math.max(0, now - startedAt - paused) : 0;
+    if (startedAt === null || workedMs < minutes * 60_000) return false;
     const row = await deps.file(sessionId, turnId);
     const filings = (last?.turnId === turnId ? last.filings : 0) + (row !== null ? 1 : 0);
     attempts.set(conversationId, { turnId, at: now, filed: row !== null, filings, declines: last?.turnId === turnId ? last.declines ?? 0 : 0 });
     if (attempts.size > 500) attempts.delete(attempts.keys().next().value!);
     if (row === null) return false;
-    deps.log(`turn rotation: ${conversationId} has worked ${Math.round((now - startedAt) / 60_000)} minutes in turn ${turnId} — continuing in a fresh turn after this tool result`);
+    deps.log(`turn rotation: ${conversationId} has worked ${Math.round(workedMs / 60_000)} minutes in turn ${turnId} — continuing in a fresh turn after this tool result`);
     return true;
   } finally {
     inFlight.delete(conversationId);

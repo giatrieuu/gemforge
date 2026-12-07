@@ -9060,15 +9060,34 @@ describe('staging Gemini native visibility preflight', () => {
     expect(context.chrome.tabs.update).toHaveBeenCalledExactlyOnceWith(81, { active: true });
     expect(ensureRender).toHaveBeenCalledExactlyOnceWith(source, '0123456789abcdef');
   });
-  it('refuses minimized main Gemini window without restoring or stealing OS focus', async () => {
+  it('restores enrolled unfocused minimized main Gemini window without stealing OS focus', async () => {
     const { handler, context } = fixture({ active: false, focused: false, minimized: true });
     context.PORTS = [8765];
     context.mainGeminiGrantPresent = () => true;
     context.verifiedGeminiOwnedWindow = async () => ({ id: 7 });
     expect(await handler({ id: '0123456789abcdef' }, null, source))
-      .toMatchObject({ ok: false, error: 'visibility_main_window_minimized' });
-    expect(context.chrome.tabs.update).not.toHaveBeenCalled();
-    expect(context.chrome.windows.update).not.toHaveBeenCalled();
+      .toMatchObject({ ok: true, active: true });
+    expect(context.chrome.windows.update).toHaveBeenCalledExactlyOnceWith(7, { state: 'normal', focused: false });
+    expect(context.chrome.tabs.update).toHaveBeenCalledExactlyOnceWith(81, { active: true });
+  });
+  it('refuses unowned or focused minimized main Gemini window without calling windows.update', async () => {
+    const unowned = fixture({ active: false, focused: false, minimized: true });
+    unowned.context.PORTS = [8765];
+    unowned.context.mainGeminiGrantPresent = () => true;
+    unowned.context.verifiedGeminiOwnedWindow = async () => ({ id: 99 });
+    expect(await unowned.handler({ id: '0123456789abcdef' }, null, source))
+      .toMatchObject({ ok: false, error: 'visibility_window_not_owned' });
+    expect(unowned.context.chrome.windows.update).not.toHaveBeenCalled();
+    expect(unowned.context.chrome.tabs.update).not.toHaveBeenCalled();
+
+    const focusedMin = fixture({ active: false, focused: true, minimized: true });
+    focusedMin.context.PORTS = [8765];
+    focusedMin.context.mainGeminiGrantPresent = () => true;
+    focusedMin.context.verifiedGeminiOwnedWindow = async () => ({ id: 7 });
+    expect(await focusedMin.handler({ id: '0123456789abcdef' }, null, source))
+      .toMatchObject({ ok: false, error: 'visibility_window_unavailable' });
+    expect(focusedMin.context.chrome.windows.update).not.toHaveBeenCalled();
+    expect(focusedMin.context.chrome.tabs.update).not.toHaveBeenCalled();
   });
   it('attaches FocusEmulation and 1280px desktop layout override on narrow unfocused main Gemini worker tabs', async () => {
     const geminiUrl = 'https://gemini.google.com/app?clf=0123456789abcdef&model=neon&reasoning_effort=high#clf=0123456789abcdef';

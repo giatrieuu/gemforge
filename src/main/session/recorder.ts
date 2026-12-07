@@ -3241,6 +3241,66 @@ export async function recordNote(sessionId: string, text: string, continuation?:
 }
 
 /**
+ * Closes an open turn as stopped directly from the app (e.g. after the browser reported
+ * a failed non-rotation Stop ACK or the user issued a repeated Force-Stop click).
+ * Serialized on the conversation's observation chain so it never races `/events` writes.
+ */
+export async function endTurnStoppedByApp(
+  sessionId: string,
+  conversationId: string,
+  turnId: string,
+  detail: string
+): Promise<boolean> {
+  if (!sessionId || !conversationId || !turnId || !recordingEnabled()) return false;
+  return serializeObservations(conversationId, async () => {
+    const summary = await getSession(sessionId);
+    if (!summary || !recordingEnabled() || summary.conversationId !== conversationId || summary.activeTurnId !== turnId) {
+      return false;
+    }
+    const now = Date.now();
+    await appendEvent(sessionId, {
+      time: now,
+      source: 'app',
+      kind: 'turn_end',
+      turnId,
+      outcome: 'stopped',
+      detail
+    });
+    const live = conversations.get(conversationId);
+    if (live && live.sessionId === sessionId) {
+      const endedStartedAt = live.turnId === turnId ? live.turnStartedAt : null;
+      live.knownTurnEnds.add(turnId);
+      live.openTurns.delete(turnId);
+      live.lastTurnOutcome = 'stopped';
+      live.lastTurnStartedAt = endedStartedAt;
+      if (live.turnId === turnId) {
+        live.recordingLineage = { turnId };
+        live.endedTurn = {
+          turnId,
+          startedAt: endedStartedAt,
+          endedAt: now,
+          requestIds: live.turnRequestIds,
+          outcome: 'stopped'
+        };
+        live.turnRequestIds = new Set<string>();
+        if (live.questionOrigin === undefined) {
+          delete live.questionId;
+          delete live.questionAt;
+        }
+        delete live.turnQuestionAt;
+        if (live.pageRequest && (live.pageRequest.turnId === turnId || live.pageRequest.at <= now)) {
+          delete live.pageRequest;
+        }
+        live.turnStartedAt = null;
+        live.turnId = null;
+      }
+    }
+    notifyChanged(sessionId);
+    return true;
+  });
+}
+
+/**
  * Records one app-owned status whose later snapshots replace its text in-place.
  *
  * The first durable snapshot owns chronology. Callers retain that anchor and reuse the

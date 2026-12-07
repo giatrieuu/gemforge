@@ -191,6 +191,7 @@ import type { UserRequestView } from '../shared/user-requests.js';
 import { markStartup } from './startup-timing.js';
 import {
   closeConversation,
+  endTurnStoppedByApp,
   liveConversations,
   noteChatOrigin,
   onNonExtensionSessionChange,
@@ -208,7 +209,7 @@ import {
 } from './session/recorder.js';
 import { noteRequestTraces, type RequestTrace } from './session/request-trace.js';
 import { noticeApprovalWaiting, noticeChatStopped } from './stuck-notice.js';
-import { approvalAnswerFor, approvalCardWaiting, noteApprovalCard, parseApprovalCard, parseApprovalResult, resetApprovalWaits, settleApprovalAnswer, type ApprovalWaitDeps } from './approval-wait.js';
+import { approvalAnswerFor, approvalCardWaiting, approvalPausedMsSince, noteApprovalCard, parseApprovalCard, parseApprovalResult, resetApprovalWaits, settleApprovalAnswer, type ApprovalWaitDeps } from './approval-wait.js';
 import { APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFERRED_TEXT, APPROVAL_WAITING_TEXT } from '../shared/approval-wait.js';
 import {
   autoCompactionReady,
@@ -635,6 +636,8 @@ interface Command {
   progress?: { opened?: 'browser' | 'os'; step?: CommandStep; stepAt?: number };
   /** Ephemeral picker telemetry: never persisted, replayed, or used to extend a deadline. */
   modelSelection?: ModelSelectionDiagnostic;
+  /** Timestamp when a user's Stop took over an aged automatic rotation Stop (memory only). */
+  userStopRequestedAt?: number;
 }
 
 /** Why a page held a queued message back, as the log says it (see `/page-note`, 2026-10-30). */
@@ -655,6 +658,12 @@ const HELD_INPUT_REASONS: Record<string, string> = {
 const pageNotesLogged = new Map<string, number>();
 /** Uninterrupted "question changed" refusals of one automatic Continue: since when, and the last one. */
 const recoveryQuestionChanged = new Map<string, { since: number; last: number }>();
+/** Uninterrupted "question unreadable" refusals of one automatic Continue: pause reload loops after Reload 1. */
+const recoveryQuestionUnreadable = new Map<string, { chat: string | null; since: number; last: number }>();
+/** Most recent failed Stop ACK per session so a repeated Stop click can immediately force-close the turn. */
+const failedStopReceipts = new Map<string, { turnId: string; at: number }>();
+const FORCE_STOP_REPEAT_AFTER_MS = 2_000;
+const FAILED_STOP_MEMORY_MS = 5 * 60_000;
 /** Refusals further apart than this are not one run; this long of one run retires the Continue. */
 let QUESTION_CHANGED_GAP_MS = 5 * 60_000;
 let QUESTION_CHANGED_RETIRE_MS = 30 * 60_000;
@@ -663,9 +672,15 @@ function questionChangedRefusalActive(inputId: string, now = Date.now()): boolea
   const run = recoveryQuestionChanged.get(inputId);
   return !!run && now - run.last <= QUESTION_CHANGED_GAP_MS;
 }
+/** Whether pages are refusing this automatic Continue because the latest question cannot be read. */
+function unreadableQuestionRefusalActive(inputId: string, now = Date.now()): boolean {
+  const run = recoveryQuestionUnreadable.get(inputId);
+  return !!run && now - run.last <= QUESTION_CHANGED_GAP_MS;
+}
 export function setQuestionChangedTimingForTests(gapMs = 5 * 60_000, retireMs = 30 * 60_000): void {
   QUESTION_CHANGED_GAP_MS = gapMs; QUESTION_CHANGED_RETIRE_MS = retireMs;
   recoveryQuestionChanged.clear();
+  recoveryQuestionUnreadable.clear();
 }
 /** When each repair-claim refusal was last logged, by chat and reason (#1922). */
 const claimRefusalsLogged = new Map<string, number>();
@@ -5701,6 +5716,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
         await conversationWasSuperseded(id) || await stoppableTurn(sessionId) !== expectedTurnId) throw new Error('active_turn_changed');
   };
   await assertCurrent();
+  let tookOverRotationStop = false;
   if (!options.rotation) {
     // A turn the stopped request reopened is the person's to stop: what the app still owed after its own
     // rotation Stop ends with theirs, or it would file a Continue behind the Stop they asked for (CodeRabbit on #2136).
@@ -5710,8 +5726,12 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
     // mark first, so a restart restores neither it nor its fence.
     const pendingRotation = commands.find(entry => entry.spec.type === 'stop' && entry.spec.sessionId === sessionId &&
       entry.spec.turnId === expectedTurnId && entry.spec.rotation === true);
-    if (pendingRotation && !await withdrawStopRotation(pendingRotation))
-      logWarn(`turn rotation: ${id} — the person's Stop over the fresh-turn Stop of turn ${expectedTurnId} could not be saved; a restart within ${Math.round(FENCE_MS / 1000)} s could still continue after it`);
+    if (pendingRotation) {
+      tookOverRotationStop = true;
+      pendingRotation.userStopRequestedAt = Date.now();
+      if (!await withdrawStopRotation(pendingRotation))
+        logWarn(`turn rotation: ${id} — the person's Stop over the fresh-turn Stop of turn ${expectedTurnId} could not be saved; a restart within ${Math.round(FENCE_MS / 1000)} s could still continue after it`);
+    }
     if (rotationFenceTurn(id) === expectedTurnId) {
       // On disk before their Stop goes out, so a restart cannot bring the fence back and continue
       // after it (CodeRabbit on #1954). Their Stop goes out even when the disk refuses: it is theirs.
@@ -5737,12 +5757,47 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   if (sessionProvider === 'agy') {
     throw new Error('active_turn_changed');
   }
+  const existingPendingStop = commands.find(entry => entry.spec.type === 'stop' && entry.spec.sessionId === sessionId &&
+    entry.spec.turnId === expectedTurnId);
+  const priorFailedStop = failedStopReceipts.get(sessionId);
+  const nowForStop = Date.now();
+  const existingStopAnchor = existingPendingStop
+    ? Math.max(existingPendingStop.createdAt, existingPendingStop.userStopRequestedAt ?? 0)
+    : 0;
+  const forceStop = !options.rotation && !tookOverRotationStop && runningToolCalls(id) === 0 && (
+    (existingPendingStop !== undefined && nowForStop - existingStopAnchor >= FORCE_STOP_REPEAT_AFTER_MS) ||
+    (priorFailedStop?.turnId === expectedTurnId && nowForStop - priorFailedStop.at < FAILED_STOP_MEMORY_MS)
+  );
+  if (forceStop) {
+    await releaseSessionFinish(sessionId, expectedTurnId, 'stop');
+    await revokeSilenceInputs(sessionId);
+    coalescedPrimeWakes.delete(id);
+    abortInFlightMcpBridgeCalls(id);
+    endActivity(id);
+    repairsInFlight.delete(id);
+    const closed = await endTurnStoppedByApp(sessionId, id, expectedTurnId, 'Force-stopped in GemForge after repeated Stop request.');
+    for (const entry of [...commands]) {
+      if (entry.spec.type === 'stop' && entry.spec.sessionId === sessionId && entry.spec.turnId === expectedTurnId) {
+        retire(entry, 'force-stopped by repeated user Stop request');
+      }
+    }
+    failedStopReceipts.delete(sessionId);
+    if (closed) {
+      clearOwedContinue(id);
+      retireGoalDraftsFor(id);
+      forgetGoalWatch(id);
+      await withdrawOwnContinuesAfterStop(sessionId, expectedTurnId).catch(() => undefined);
+    }
+    logInfo(`bridge: desktop (sent by ${options.from ?? 'the app'}) Force-Stop closed session ${sessionId}, conversation ${id}, turn ${expectedTurnId} locally (closed=${closed})`);
+    changed();
+    return sessionControlsFor(sessionId);
+  }
   const atQueue = await sessionControlsFor(sessionId);
   // A pending Stop makes the turn read as active, so a repeated Stop keeps the first one's marker.
   const pendingHeld = commands.some(entry => entry.spec.type === 'stop' && entry.spec.sessionId === sessionId &&
     entry.spec.turnId === expectedTurnId && entry.spec.held === true);
   const held = pendingHeld || (!atQueue.activeTurnId && atQueue.heldTurnId === expectedTurnId);
-  const alreadyQueued = commands.some(entry => entry.spec.type === 'stop' && entry.spec.sessionId === sessionId && entry.spec.turnId === expectedTurnId);
+  const alreadyQueued = existingPendingStop !== undefined;
   const command = queue({ type: 'stop', sessionId, conversationId: id, turnId: expectedTurnId,
     ...(sessionProvider === 'gemini' ? { provider: 'gemini' as const } : {}),
     ...(userMessageId ? { userMessageId } : {}),
@@ -7583,12 +7638,38 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (dedicated || chatHeldElsewhere(stop.conversationId, browser)) return [];
       return [{ id: stop.id, conversationId: stop.conversationId, turnId: stop.turnId, expiresAt: stop.expiresAt }];
     });
+    const geminiCatalogForStatus = getGeminiModels();
+    const geminiPaused = mainGeminiWorkersPaused();
+    const geminiNow = Date.now();
+    const activeTierSlotId = tier !== null ? mainGeminiBrowserOwner.selectedSlots()[tier] : null;
+    const isActiveTierSlot = authSlot !== null && activeTierSlotId !== null && authSlot.slotId === activeTierSlotId;
+    const geminiWindowWanted = takesWork && (authSlot !== null || process.env.COS_GEMINI_STAGING === '1') && (
+      pendingInputs.some(input => input.provider === 'gemini') ||
+      stopTurns.some(stop => 'provider' in stop && stop.provider === 'gemini') ||
+      (!geminiPaused && revivals.some(rev => /^[a-f0-9]{16}$/i.test(rev.conversationId))) ||
+      geminiModelCatalogRequest !== null ||
+      commands.some(entry => {
+        if (entry.spec.type === 'worker' && entry.spec.provider === 'gemini') {
+          if (geminiPaused) return false;
+          if (process.env.COS_GEMINI_STAGING === '1') return true;
+          if (tier === null || !isActiveTierSlot || !geminiWorkerModel(entry.spec.model, geminiCatalogForStatus)) return false;
+          if (requiredGeminiAccount(entry.spec.model, geminiCatalogForStatus) !== tier) return false;
+          return mainGeminiBrowserOwner.canServeModel(entry.spec.model, geminiNow, geminiCatalogForStatus, entry.spec.reasoningEffort);
+        }
+        if (entry.spec.type === 'resume' && entry.placement?.provider === 'gemini') {
+          if (entry.spec.targetSlotId) return entry.spec.targetSlotId === authSlot?.slotId;
+          return process.env.COS_GEMINI_STAGING === '1' || isActiveTierSlot;
+        }
+        return false;
+      })
+    );
     return json(
       res,
       200,
       {
         ok: true,
         dedicatedGemini: dedicated,
+        geminiWindowWanted,
         conversations: live,
         stopTurns,
         modelCatalogRequest: otherBrowser || dedicated ? null : pendingChatModelRequest(),
@@ -10276,6 +10357,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // never picked up a minute later (2026-11-03: the person's Continue, while ChatGPT still answered).
       if (await noteInputHeld(inputId, reason, chat).catch(() => null) === 'new') changed();
       if (reason !== 'recovery-question-changed') recoveryQuestionChanged.delete(inputId);
+      if (reason !== 'recovery-question-unreadable') recoveryQuestionUnreadable.delete(inputId);
+      if (reason === 'recovery-question-unreadable') {
+        const run = recoveryQuestionUnreadable.get(inputId);
+        const since = run && now - run.last <= QUESTION_CHANGED_GAP_MS ? run.since : now;
+        recoveryQuestionUnreadable.set(inputId, { chat, since, last: now });
+        if (recoveryQuestionUnreadable.size > 200) recoveryQuestionUnreadable.delete(recoveryQuestionUnreadable.keys().next().value!);
+      }
       if (reason === 'recovery-question-changed' && chat) {
         const run = recoveryQuestionChanged.get(inputId);
         const since = run && now - run.last <= QUESTION_CHANGED_GAP_MS ? run.since : now;
@@ -10584,6 +10672,30 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         committed: status === 'sent', error: status === 'sent' ? null : error || 'native_stop_unavailable', completedAt: Date.now(),
         ...(geminiStop && ownedCommand.geminiDocument ? { geminiStopDocument: ownedCommand.geminiDocument } : {}) };
       if (!await finalizeCommand(ownedCommand, receipt)) return json(res, 503, { error: 'command_receipt_not_durable' }, origin);
+      if (status !== 'sent') {
+        if (ownedCommand.spec.rotation !== true) {
+          failedStopReceipts.set(ownedCommand.spec.sessionId, { turnId: ownedCommand.spec.turnId, at: Date.now() });
+          if (failedStopReceipts.size > 200) failedStopReceipts.delete(failedStopReceipts.keys().next().value!);
+          if (runningToolCalls(conversation) === 0) {
+            const closed = await endTurnStoppedByApp(
+              ownedCommand.spec.sessionId,
+              conversation,
+              ownedCommand.spec.turnId,
+              'Stopped in GemForge after the browser could not confirm native cancellation.'
+            );
+            if (closed) {
+              failedStopReceipts.delete(ownedCommand.spec.sessionId);
+              clearOwedContinue(conversation);
+              retireGoalDraftsFor(conversation);
+              forgetGoalWatch(conversation);
+              endActivity(conversation);
+              await withdrawOwnContinuesAfterStop(ownedCommand.spec.sessionId, ownedCommand.spec.turnId).catch(() => undefined);
+            }
+          }
+        }
+      } else {
+        failedStopReceipts.delete(ownedCommand.spec.sessionId);
+      }
       changed();
       return json(res, 200, receiptReply(receipt), origin);
     }
@@ -15329,11 +15441,29 @@ const fiberHealth = new Map<string, {
   state: 'absent' | 'empty'; since: number; lastSeenAt: number; announced: 'absent' | 'empty' | null;
 }>();
 
+function chatFiberUnreadable(conversationId: string, now = Date.now()): 'absent' | 'empty' | null {
+  const seen = fiberHealth.get(conversationId);
+  if (!seen || now < seen.lastSeenAt || now - seen.lastSeenAt >= FIBER_HEALTH_GAP_MS) return null;
+  return seen.state;
+}
+
 function noteFiberHealth(conversationId: string, raw: string | null, now = Date.now()): void {
   if (raw !== 'absent' && raw !== 'empty' && raw !== 'ok') return;
   const seen = fiberHealth.get(conversationId);
   if (raw === 'ok') {
     fiberHealth.delete(conversationId);
+    let clearedUnreadable = false;
+    for (const [inputId, entry] of recoveryQuestionUnreadable) {
+      if (entry.chat === conversationId) {
+        recoveryQuestionUnreadable.delete(inputId);
+        clearedUnreadable = true;
+      }
+    }
+    const watch = pickupWatch.get(conversationId);
+    if (clearedUnreadable && watch && watch.dueAt === Number.POSITIVE_INFINITY) {
+      watch.dueAt = now;
+      delete watch.stoppedAt;
+    }
     if (!seen?.announced) return;
   } else {
     if (!seen || seen.state !== raw || now < seen.lastSeenAt || now - seen.lastSeenAt >= FIBER_HEALTH_GAP_MS) {
@@ -15554,7 +15684,6 @@ async function browserTabPolicy(
   for (const [conv, lease] of geminiPrimeLeases) {
     if (supersededSet.has(conv) || workerSet.has(conv)) continue;
     if (openConversations.size > 0 && !openConversations.has(conv)) continue;
-    primeSet.add(conv);
     leasedGeminiPrimes.push({ id: conv, score: lease.deliveredAt ?? 0 });
   }
   for (const id of retainedGemini) {
@@ -15588,8 +15717,8 @@ async function browserTabPolicy(
         score: Math.max(lastActivity.get(id) ?? 0, summariesByChat.get(id)?.updatedAt ?? 0)
       }));
     primeConversationId = pickBestPrime(primaryCandidates);
-    if (primeConversationId) primeSet.add(primeConversationId);
   }
+  if (primeConversationId) primeSet.add(primeConversationId);
 
   return {
     idleReuseAfterMs: 120_000,
@@ -16177,7 +16306,8 @@ async function inspectOwedPickups(now: number, focus?: PickupFocus): Promise<boo
     // happened in the chat or anything runs.
     // Not while its pages refuse it because the chat shows another last question: as an ordinary message it
     // would lose that check and answer the wrong question (CodeRabbit on #2030).
-    if (reply.queued && reply.inputId && now - reply.acceptedAt >= RECOVERY_ORDINARY_AFTER_MS && !questionChangedRefusalActive(reply.inputId, now)) {
+    if (reply.queued && reply.inputId && now - reply.acceptedAt >= RECOVERY_ORDINARY_AFTER_MS &&
+        !questionChangedRefusalActive(reply.inputId, now) && !unreadableQuestionRefusalActive(reply.inputId, now)) {
       const stuck = watch.stoppedAt || watch.attempts >= 1 ? `not claimed after ${watch.attempts} reload(s)` : await queuedInputOfferBlocker(reply.inputId);
       if (stuck) {
         const outcome = await continueAsOrdinaryMessage(reply.inputId, stuck, RECOVERY_ORDINARY_AFTER_MS);
@@ -16237,6 +16367,29 @@ async function inspectOwedPickups(now: number, focus?: PickupFocus): Promise<boo
         }
         continue;
       }
+    }
+    if (reply.queued && reply.inputId && watch.attempts >= 1 && unreadableQuestionRefusalActive(reply.inputId, now)) {
+      if (!watch.stoppedAt) {
+        const pausedState = { attempts: watch.attempts, stoppedAt: now };
+        await syncQueuedPickupRecoveryNow(reply.inputId, reply.replyId, pausedState).catch(() => null);
+        if (reply.goalReplyId) await syncGoalPickupRecoveryNow(reply.conversationId, reply.goalReplyId, pausedState).catch(() => null);
+        watch.stoppedAt = now;
+        watch.dueAt = Number.POSITIVE_INFINITY;
+        const canNotify = !isChatBlocked(reply.conversationId) && !stopRequestedFor(reply.conversationId) &&
+          (await getSession(reply.sessionId).catch(() => null))?.conversationId === reply.conversationId;
+        notifyChanged();
+        logWarn(`bridge: pausing pickup reloads in ${reply.conversationId} — page still reports recovery-question-unreadable after ${watch.attempts} reload(s)`);
+        if (canNotify) {
+          noticeChatStopped(
+            'Recovery slowed',
+            "The browser has not picked up this chat's next step. The app keeps trying; you can go on from the chat at once.",
+            reply.sessionId
+          );
+        }
+      } else {
+        watch.dueAt = Number.POSITIVE_INFINITY;
+      }
+      continue;
     }
     const nextAttempts = watch.attempts + 1;
     const wasStopped = !!watch.stoppedAt;
@@ -16686,6 +16839,24 @@ async function awaitRotationDelivery(conversationId: string, id: string): Promis
       return;
     }
     const waited = Date.now() - started;
+    if (state === 'pending') {
+      const fiberState = chatFiberUnreadable(conversationId);
+      const abortReason = approvalCardWaiting(conversationId)
+        ? 'an approval card is waiting for user confirmation'
+        : stopRequestedFor(conversationId)
+          ? 'a Stop request is pending'
+          : fiberState
+            ? `the page-model helper is ${fiberState}`
+            : null;
+      if (abortReason) {
+        const where = await withdrawUnsentRotation(id);
+        if (where) {
+          logInfo(`turn rotation: ${conversationId} — withdrew pending continue immediately because ${abortReason}; the call answers now`);
+          changed();
+        }
+        return;
+      }
+    }
     if (state === 'pending' && waited >= rotationHoldMs) {
       const where = await withdrawUnsentRotation(id);
       if (where) {
@@ -16713,6 +16884,7 @@ const turnStarts = new Map<string, number>();
 const turnRotationDeps: RotationDeps = {
   now: () => Date.now(),
   minutes: () => getConfig().ui.rotateTurnMinutes ?? 30,
+  pausedMs: (conversationId, sinceAt, now) => approvalPausedMsSince(conversationId, sinceAt, now),
   turnStartedAt: async (sessionId, turnId) => {
     const key = `${sessionId}\u0000${turnId}`;
     const known = turnStarts.get(key);
@@ -16842,7 +17014,7 @@ function noteCallAttribution(
           });
         }, ROTATION_STOP_DELAY_MS);
         timer.unref?.();
-      } else {
+      } else if (!approvalCardWaiting(conversationId)) {
       let filedId: string | null = null;
       const deps: RotationDeps = { ...turnRotationDeps, file: async (session, turn) => {
         const row = await fileRotationInput(session, turn);
@@ -19167,6 +19339,8 @@ export function resetBridgeForTests(): void {
   awaitingReturn.clear();
   lastAttributedCallAt.clear();
   fiberHealth.clear();
+  recoveryQuestionUnreadable.clear();
+  failedStopReceipts.clear();
   markedReplacementNotices.clear();
   refusalNoticedAt.clear();
   pickupWatch.clear();

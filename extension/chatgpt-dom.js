@@ -25,8 +25,8 @@
 var CLF_DOM = (() => {
   // @ehkogh/#318: an alternate exchange contains both roles. Keep the native
   // structure intact; the MAIN reader supplies exact message ids on its slots.
-  const LEGACY_TURN = 'section[data-testid^="conversation-turn"]';
-  const SHELL_TURN = '[data-app-shell-main-surface] [data-thread-find-target="conversation"] [data-turn-key]';
+  const LEGACY_TURN = 'section[data-testid^="conversation-turn"], [data-testid^="conversation-turn"]';
+  const SHELL_TURN = '[data-app-shell-main-surface] [data-thread-find-target="conversation"] [data-turn-key], [data-app-shell-main-surface] [data-turn-key], [data-thread-find-target="conversation"] [data-turn-key], main [data-turn-key]';
   const SHELL_UNIT = '[data-content-search-unit-key]';
   // September 2026 search-unit rollout: the user/assistant rows are direct children of a
   // data-turn-key container rather than section[data-testid] or data-content-search units.
@@ -2596,7 +2596,7 @@ var CLF_DOM = (() => {
   }
   function presentUserPrompts(readUserText) {
     return safe(() => {
-      for (const raw of document.querySelectorAll(`[data-message-author-role="user"] :is(.whitespace-pre-wrap, .markdown):not([data-clf-user-text]), ${SHELL_TURN} [data-content-search-unit-key$=":user"] [data-user-message-bubble] .whitespace-pre-wrap:not([data-clf-user-text])`)) {
+      for (const raw of document.querySelectorAll(`[data-message-author-role="user"] :is(.whitespace-pre-wrap, .markdown):not([data-clf-user-text]), :is(${SHELL_TURN}) [data-content-search-unit-key$=":user"] [data-user-message-bubble] .whitespace-pre-wrap:not([data-clf-user-text])`)) {
         // Both native renderers can consume Markdown bytes. Parse the same
         // exact-id source used by receipts/recording, never reconstructed HTML.
         const classic = raw.closest('[data-message-author-role="user"]');
@@ -2965,10 +2965,19 @@ var CLF_DOM = (() => {
     const target = record && record.target;
     if (!target) return;
     const element = target.nodeType === 1 ? target : target.parentElement;
-    const section = element && typeof element.closest === 'function' ? element.closest(TURN) : null;
-    if (section) sectionCache.delete(section);
-    const slot = element?.closest?.(SHELL_UNIT);
-    if (slot) sectionCache.delete(slot);
+    for (let cur = element; cur && typeof cur.closest === 'function'; cur = cur.parentElement) {
+      const section = cur.closest(TURN);
+      if (!section) break;
+      sectionCache.delete(section);
+      cur = section;
+    }
+    const slotSelector = `${SHELL_UNIT}, [data-chatgpt-search-unit-key], [data-message-author-role]`;
+    for (let cur = element; cur && typeof cur.closest === 'function'; cur = cur.parentElement) {
+      const slot = cur.closest(slotSelector);
+      if (!slot) break;
+      sectionCache.delete(slot);
+      cur = slot;
+    }
   }
 
   function ensureCacheObserver() {
@@ -3020,10 +3029,11 @@ var CLF_DOM = (() => {
     const memo = memoOf(section);
     if (memo && memo.rows) return memo.rows;
     const rows = [];
-    const directHolder = section.matches?.(`[data-message-id], ${SHELL_UNIT}, [data-chatgpt-search-message-ids], [data-chatgpt-selection-message-id]`);
+    const holderSelector = `[data-message-id], ${SHELL_UNIT}, [data-chatgpt-search-unit-key], [data-message-author-role], [data-chatgpt-search-message-ids], [data-chatgpt-selection-message-id]`;
+    const directHolder = section.matches?.(holderSelector);
     const holders = [
       ...(directHolder ? [section] : []),
-      ...section.querySelectorAll(`[data-message-id], ${SHELL_UNIT}, [data-chatgpt-search-message-ids], [data-chatgpt-selection-message-id]`)
+      ...section.querySelectorAll(holderSelector)
     ];
     const seen = new Set();
     for (const node of holders) {
@@ -3127,17 +3137,21 @@ var CLF_DOM = (() => {
       const out = [];
       let previous = null;
       for (const node of document.querySelectorAll(TURN)) {
-        if (node.closest?.(`${OWN_SURFACES},.markdown,[data-markdown-text-style],[data-content-search-unit-key],[contenteditable]`)) continue;
+        if (node.closest?.(`${OWN_SURFACES},.markdown,[data-markdown-text-style],[data-content-search-unit-key],[contenteditable],form,[role="dialog"],[role="menu"],nav,aside`)) continue;
         // An earlier page kept undisplayed in this tab (the source chat after a Project resume)
         // holds another conversation's turns; they are not this page's.
         if (onKeptPage(node)) continue;
         if (node.matches?.(SEARCH_TURN) && (node.closest?.(LEGACY_TURN) || node.closest?.(SHELL_TURN))) continue;
+        if (node.matches?.(LEGACY_TURN) && node.parentElement?.closest?.(LEGACY_TURN)) continue;
+        if (node.matches?.(SHELL_TURN) && node.parentElement?.closest?.('[data-turn-key]')) continue;
         const id = turnIdOf(node);
         if (node.matches?.(SHELL_TURN)) {
-          const users = [...node.querySelectorAll('[data-content-search-unit-key$=":user"]')].filter(slot => slot.closest('[data-turn-key]') === node);
+          const userSlotSelector = '[data-content-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":user"], [data-message-author-role="user"]';
+          const users = [...node.querySelectorAll(userSlotSelector)].filter(slot =>
+            slot.closest('[data-turn-key]') === node && !slot.parentElement?.closest?.(userSlotSelector));
           const answered = [...node.querySelectorAll(
-            '[data-chatgpt-agent-turn-start], [data-content-search-unit-key$=":assistant"], [class~="group/imagegen-image"], [class~="group/generated-image-preview"], [data-clf-fiber-image]'
-          )].find(el => el.closest('[data-turn-key]') === node && !el.closest('[data-content-search-unit-key$=":user"]') && !el.closest(OWN_SURFACES));
+            '[data-chatgpt-agent-turn-start], [data-content-search-unit-key$=":assistant"], [data-chatgpt-search-unit-key$=":assistant"], [data-message-author-role="assistant"], [class~="group/imagegen-image"], [class~="group/generated-image-preview"], [data-clf-fiber-image]'
+          )].find(el => el.closest('[data-turn-key]') === node && !el.closest(userSlotSelector) && !el.closest(OWN_SURFACES));
           // Two slots with the same key in one exchange are ambiguous and stay unread. Slots with
           // their own keys are not: in a chat's later turns ChatGPT keeps a message sent into the
           // running answer in the question's exchange, as its own slot (#1662). Skipping such an
@@ -3145,7 +3159,11 @@ var CLF_DOM = (() => {
           // ambiguous either: ChatGPT unmounts the question while its answer stays (#900), and
           // skipping the whole exchange then hid that answer's final, so its turn never ended (#910).
           // The answer keeps the exchange's own key; nothing here is joined by text or position.
-          const keys = users.map(slot => slot.getAttribute('data-content-search-unit-key'));
+          const keys = users.map(slot =>
+            slot.getAttribute('data-content-search-unit-key') ||
+            slot.getAttribute('data-chatgpt-search-unit-key') ||
+            slot.getAttribute('data-message-id') ||
+            slot.getAttribute('data-clf-fiber-message') || '');
           const unrendered = users.length ? null : unrenderedUserIdOf(node);
           if (new Set(keys).size !== keys.length || !id || (!users.length && !answered && !unrendered)) continue;
           if (users.length) for (const slot of users) out.push({ node: slot, nodes: [slot], id, role: 'user' });
@@ -3170,17 +3188,25 @@ var CLF_DOM = (() => {
       const nodes = document.querySelectorAll(TURN);
       for (let i = nodes.length - 1; i >= 0; i--) {
         const node = nodes[i];
-        if (node.closest?.(`${OWN_SURFACES},.markdown,[data-markdown-text-style],[data-content-search-unit-key],[contenteditable]`)) continue;
+        if (node.closest?.(`${OWN_SURFACES},.markdown,[data-markdown-text-style],[data-content-search-unit-key],[contenteditable],form,[role="dialog"],[role="menu"],nav,aside`)) continue;
         if (onKeptPage(node)) continue;
         if (node.matches?.(SEARCH_TURN) && (node.closest?.(LEGACY_TURN) || node.closest?.(SHELL_TURN))) continue;
+        if (node.matches?.(LEGACY_TURN) && node.parentElement?.closest?.(LEGACY_TURN)) continue;
+        if (node.matches?.(SHELL_TURN) && node.parentElement?.closest?.('[data-turn-key]')) continue;
         if (node.matches?.(SHELL_TURN)) {
           const id = turnIdOf(node);
           if (!id) continue;
-          const users = [...node.querySelectorAll('[data-content-search-unit-key$=":user"]')].filter(slot => slot.closest('[data-turn-key]') === node);
+          const userSlotSelector = '[data-content-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":user"], [data-message-author-role="user"]';
+          const users = [...node.querySelectorAll(userSlotSelector)].filter(slot =>
+            slot.closest('[data-turn-key]') === node && !slot.parentElement?.closest?.(userSlotSelector));
           const answered = [...node.querySelectorAll(
-            '[data-chatgpt-agent-turn-start], [data-content-search-unit-key$=":assistant"], [class~="group/imagegen-image"], [class~="group/generated-image-preview"], [data-clf-fiber-image]'
-          )].find(el => el.closest('[data-turn-key]') === node && !el.closest('[data-content-search-unit-key$=":user"]') && !el.closest(OWN_SURFACES));
-          const keys = users.map(slot => slot.getAttribute('data-content-search-unit-key'));
+            '[data-chatgpt-agent-turn-start], [data-content-search-unit-key$=":assistant"], [data-chatgpt-search-unit-key$=":assistant"], [data-message-author-role="assistant"], [class~="group/imagegen-image"], [class~="group/generated-image-preview"], [data-clf-fiber-image]'
+          )].find(el => el.closest('[data-turn-key]') === node && !el.closest(userSlotSelector) && !el.closest(OWN_SURFACES));
+          const keys = users.map(slot =>
+            slot.getAttribute('data-content-search-unit-key') ||
+            slot.getAttribute('data-chatgpt-search-unit-key') ||
+            slot.getAttribute('data-message-id') ||
+            slot.getAttribute('data-clf-fiber-message') || '');
           const unrendered = users.length ? null : unrenderedUserIdOf(node);
           if (new Set(keys).size !== keys.length || (!users.length && !answered && !unrendered)) continue;
           return node;
@@ -6861,8 +6887,8 @@ var CLF_DOM = (() => {
       // evidence an empty document has, and a layout that stops drawing it stops proving the
       // mode at all; React holds the answer either way. The stamp carries the pathname it was
       // made on, so one left behind by another route cannot answer for this one.
-      if ([...document.querySelectorAll(`${SHELL_TURN}[data-clf-temporary-chat]`)]
-        .some(node => node.getAttribute('data-clf-temporary-chat') === location.pathname)) return true;
+      if ([...document.querySelectorAll('[data-turn-key][data-clf-temporary-chat]')]
+        .some(node => node.matches?.(SHELL_TURN) && node.getAttribute('data-clf-temporary-chat') === location.pathname)) return true;
       // An empty document: the header toggle's own state, stamped by fiber.js on each scan.
       if (document.documentElement.getAttribute('data-clf-temporary-page') === location.pathname) return true;
       return [...document.querySelectorAll('button')].some(button => {

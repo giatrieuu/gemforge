@@ -2809,11 +2809,15 @@ async function reconcileBackgroundWindow(policy) {
     try {
       const url = new URL(tab.pendingUrl || tab.url || '');
       if (url.origin !== 'https://chatgpt.com') return false;
-      const inputId = url.searchParams.get('cos-input') || new URLSearchParams(url.hash.slice(1)).get('cos-input');
+      const hashParams = new URLSearchParams(url.hash.slice(1));
+      const inputId = url.searchParams.get('cos-input') || hashParams.get('cos-input');
+      const clfId = url.searchParams.get('clf') || hashParams.get('clf');
       // Catalog markers retain ownership across browser restart so the warm empty
       // document can be handed to the first authored input without another window.
       const catalogHelper = url.pathname === '/' && /^[a-f0-9-]{36}$/i.test(url.searchParams.get('cos-model-catalog') || '');
-      return (inputId && inputIds.has(inputId)) || catalogHelper;
+      const commandHelper = url.pathname === '/' && !conversationFromUrl(tab.pendingUrl || tab.url || '') &&
+        /^[a-f0-9]{8,64}$/i.test(clfId || '');
+      return (inputId && inputIds.has(inputId)) || catalogHelper || commandHelper;
     } catch { return false; }
   };
   // #128: group mode never moves tabs. Tabs the user dragged out stay out, and nothing is pulled
@@ -3144,10 +3148,25 @@ async function attachCommandRenderScope(cmdId, source, { fromRedeem = false } = 
   }
   return Boolean(activeTabs?.attached ? activeTabs.attached(source.tab) : activeTabs?.owns(source.tab));
 }
+/**
+ * Restores the enrolled, unfocused dedicated Gemini window from `minimized` to `normal`
+ * without stealing OS focus so background Gemini workers and revivals do not stall on
+ * `window-not-ready`. Kept strictly outside `placeMainGeminiWorker`.
+ */
+async function restoreMinimizedGeminiOwnedWindow() {
+  if (!mainGeminiGrantPresent()) return null;
+  const owned = await verifiedGeminiOwnedWindow();
+  if (!owned || owned.state !== 'minimized' || owned.focused === true) return owned;
+  await chrome.windows.update(owned.id, { state: 'normal', focused: false }).catch(() => null);
+  return verifiedGeminiOwnedWindow();
+}
 async function ensureMainGeminiTabRendering(source, scopeKey, { fromRedeem = false } = {}) {
   if (!scopeKey || !mainGeminiGrantPresent() || !sameUnretiredTabDocument(source)) return false;
   let latestTab = await chrome.tabs.get(source.tab).catch(() => null);
-  const owned = await verifiedGeminiOwnedWindow();
+  let owned = await verifiedGeminiOwnedWindow();
+  if (owned?.state === 'minimized') {
+    owned = await restoreMinimizedGeminiOwnedWindow();
+  }
   if (!latestTab || !owned || latestTab.windowId !== owned.id || !geminiWindowReady(owned)) return false;
   if (!latestTab.active) {
     latestTab = await chrome.tabs.update(source.tab, { active: true }).catch(() => latestTab) || latestTab;
@@ -4436,8 +4455,10 @@ const LEFTOVER_OPENING_MS = 5 * 60_000;
  * nothing typed, attached or sent.
  */
 async function closeLeftoverOpenings(tabs, listed, handed, liveCommands = null) {
+  const bgWin = await storedBackgroundWindow().catch(() => null);
+  const activeSafeInBg = candidate => !candidate.active || (Boolean(bgWin) && candidate.windowId === bgWin.id && bgWin.focused !== true);
   for (const tab of tabs) {
-    if (!Number.isInteger(tab.id) || tab.pinned || tab.active || tab.pendingUrl || conversationFromUrl(tab.url)) continue;
+    if (!Number.isInteger(tab.id) || tab.pinned || !activeSafeInBg(tab) || tab.pendingUrl || conversationFromUrl(tab.url)) continue;
     if (!Number.isFinite(tab.lastAccessed) || Date.now() - tab.lastAccessed < LEFTOVER_OPENING_MS) continue;
     let id = null, command = null;
     try {
@@ -4457,7 +4478,9 @@ async function closeLeftoverOpenings(tabs, listed, handed, liveCommands = null) 
       const proof = await tabReply(tab.id, leftoverInput ? { type: 'clf-close-cancelled-opening', id } : { type: 'clf-close-cancelled-opening', command },
         { documentId: source.documentId });
       const current = await chrome.tabs.get(tab.id);
-      if (proof?.safe === true && ownsDocument(source) && current && !current.pinned && !current.active &&
+      const currentBgWin = current?.active ? await chrome.windows.get(current.windowId).catch(() => null) : null;
+      const currentActiveSafe = !current?.active || (Boolean(bgWin) && current.windowId === bgWin.id && currentBgWin?.focused === false);
+      if (proof?.safe === true && ownsDocument(source) && current && !current.pinned && currentActiveSafe &&
           !current.pendingUrl && current.url === tab.url) await chrome.tabs.remove(tab.id);
     } catch { /* only the exact, still-owned, untouched start page closes */ }
   }
@@ -4745,6 +4768,129 @@ async function discardIdleGeminiTabs(tabs, policy = {}) {
         discardedIds.push(tab.id);
         if (enrolledWindowId !== null && tab.windowId === enrolledWindowId) loadedInEnrolled--;
       }
+    } catch { /* Unreadable draft state, navigation or discard refusal leaves the tab loaded. */ }
+  }
+  return discardedIds;
+}
+
+const CHATGPT_IDLE_DISCARD_MS = 10 * 60_000;
+const CHATGPT_KEEP_LOADED_RECENT = 2;
+
+/**
+ * Safely discards old, idle ChatGPT `/c/<id>` tabs beyond `nonDiscardableConversations`,
+ * focused active tabs, and the 2 most recently active/accessed ChatGPT tabs, reclaiming
+ * renderer RAM without closing tabs or losing unsent drafts / running turns.
+ */
+async function discardIdleChatGptTabs(tabs, policy = {}) {
+  if (typeof chrome?.tabs?.discard !== 'function' || !Array.isArray(tabs) || tabs.length === 0) return [];
+  const idleMs = Number.isFinite(policy?.chatGptIdleDiscardAfterMs) && policy.chatGptIdleDiscardAfterMs > 0
+    ? policy.chatGptIdleDiscardAfterMs
+    : CHATGPT_IDLE_DISCARD_MS;
+  const keepRecent = CHATGPT_KEEP_LOADED_RECENT;
+  const nonDiscardable = new Set(
+    (Array.isArray(policy?.nonDiscardableConversations) ? policy.nonDiscardableConversations : [])
+      .map(cleanConversationId)
+      .filter(Boolean)
+  );
+  const activity = policy?.conversationActivityAt && typeof policy.conversationActivityAt === 'object'
+    ? policy.conversationActivityAt
+    : {};
+  const openingMarker = rawUrl => /[?&#](?:clf|cos-input)=/.test(String(rawUrl || ''));
+  const hasActiveCommand = tabId => {
+    if (typeof inputOpenings !== 'undefined' && inputOpenings &&
+        Object.values(inputOpenings).some(row => row?.tab === tabId)) return true;
+    if (typeof stopOpenings !== 'undefined' && stopOpenings &&
+        Object.values(stopOpenings).some(row => row?.tab === tabId && (!Number.isFinite(row.expiresAt) || row.expiresAt > Date.now()))) return true;
+    return false;
+  };
+  const isProtected = tabId =>
+    (typeof activeTabs !== 'undefined' && Boolean(activeTabs?.owns?.(tabId))) ||
+    (typeof discardProtectedTabs !== 'undefined' && Boolean(discardProtectedTabs?.[String(tabId)]));
+
+  const windowCache = new Map();
+  const isWindowFocused = async (windowId) => {
+    if (!Number.isInteger(windowId) || typeof chrome?.windows?.get !== 'function') return true;
+    if (windowCache.has(windowId)) return windowCache.get(windowId);
+    const win = await chrome.windows.get(windowId).catch(() => null);
+    const focused = !win || win.focused !== false;
+    windowCache.set(windowId, focused);
+    return focused;
+  };
+
+  const conversationCounts = new Map();
+  const loadedChatGpt = [];
+  for (const tab of tabs) {
+    if (!tab || !Number.isInteger(tab.id) || tab.discarded === true) continue;
+    if (!isChatGptUrl(tab.url)) continue;
+    const convId = conversationFromUrl(tab.url);
+    if (convId) conversationCounts.set(convId, (conversationCounts.get(convId) || 0) + 1);
+    if (!convId) continue;
+    loadedChatGpt.push({ tab, convId });
+  }
+  if (loadedChatGpt.length <= keepRecent) return [];
+
+  const recencyOf = (tab, convId) => {
+    const tabAt = Number.isFinite(tab.lastAccessed) && tab.lastAccessed > 0 ? tab.lastAccessed : 0;
+    const convAt = Number.isFinite(activity[convId]) && activity[convId] > 0 ? activity[convId] : 0;
+    return Math.max(tabAt, convAt);
+  };
+
+  const eligible = [];
+  for (const entry of loadedChatGpt) {
+    const { tab, convId } = entry;
+    const activeFocused = tab.active === true && await isWindowFocused(tab.windowId);
+    if (nonDiscardable.has(convId) || activeFocused) continue;
+    eligible.push({ ...entry, recency: recencyOf(tab, convId) });
+  }
+  if (eligible.length <= keepRecent) return [];
+
+  eligible.sort((a, b) => b.recency - a.recency || b.tab.id - a.tab.id);
+  const candidates = eligible.slice(keepRecent).reverse(); // oldest first
+
+  const discardedIds = [];
+  for (const { tab, convId } of candidates) {
+    if (tab.active === true) continue;
+    if (tab.pinned || tab.incognito || tab.audible === true || tab.pendingUrl || tab.status === 'loading') continue;
+    if (tab.autoDiscardable === false) continue;
+    if (openingMarker(tab.pendingUrl || tab.url)) continue;
+    if ((conversationCounts.get(convId) || 0) > 1) continue;
+    if (nonDiscardable.has(convId) || isProtected(tab.id) || hasActiveCommand(tab.id)) continue;
+
+    const now = Date.now();
+    const lastAt = recencyOf(tab, convId);
+    if (lastAt <= 0 || now < lastAt || now - lastAt < idleMs) continue;
+
+    const source = { tab: tab.id, documentId: tabDocuments[String(tab.id)], navigationEpoch: tabEpochs[String(tab.id)] };
+    if (!ownsDocument(source) || journalCountForConversation(convId) > 0) continue;
+
+    try {
+      const current = await chrome.tabs.get(tab.id);
+      if (!current || current.discarded === true || current.active === true || current.pinned || current.incognito ||
+          current.audible === true || current.pendingUrl || current.status === 'loading' ||
+          current.autoDiscardable === false || !isChatGptUrl(current.url) ||
+          openingMarker(current.url) || conversationFromUrl(current.url) !== convId) continue;
+      const currentLastAt = recencyOf(current, convId);
+      const checkNow = Date.now();
+      if (currentLastAt <= 0 || checkNow < currentLastAt || checkNow - currentLastAt < idleMs) continue;
+
+      const proof = await tabReply(tab.id, { type: 'clf-tab-close-check', conversationId: convId }, { documentId: source.documentId });
+      if (proof?.safe !== true || proof.conversationId !== convId || proof.navigationEpoch !== source.navigationEpoch || !ownsDocument(source)) continue;
+
+      const didDiscard = await serializeTab(tab.id, async () => {
+        const latest = await chrome.tabs.get(tab.id);
+        if (!latest || latest.discarded === true || latest.active === true || latest.pinned || latest.incognito ||
+            latest.audible === true || latest.pendingUrl || latest.status === 'loading' ||
+            latest.autoDiscardable === false || !isChatGptUrl(latest.url) ||
+            openingMarker(latest.url) || conversationFromUrl(latest.url) !== convId) return false;
+        if (nonDiscardable.has(convId) || isProtected(tab.id) || hasActiveCommand(tab.id)) return false;
+        if (!ownsDocument(source) || journalCountForConversation(convId) > 0) return false;
+        const latestLastAt = recencyOf(latest, convId);
+        const discardNow = Date.now();
+        if (latestLastAt <= 0 || discardNow < latestLastAt || discardNow - latestLastAt < idleMs) return false;
+        const discardedTab = await chrome.tabs.discard(tab.id);
+        return Boolean(discardedTab && discardedTab.discarded !== false);
+      });
+      if (didDiscard) discardedIds.push(tab.id);
     } catch { /* Unreadable draft state, navigation or discard refusal leaves the tab loaded. */ }
   }
   return discardedIds;
@@ -5323,6 +5469,16 @@ async function maintainOnce() {
   // transferred its one-time placement authority to this authenticated browser.
   // Spend it before window layout, rendering leases, repairs or preference
   // reconciliation can block on Chrome and cause the deadline to expire.
+  if (reply.data.geminiWindowWanted === true && mainGeminiGrantPresent()) {
+    const ownedBefore = await verifiedGeminiOwnedWindow().catch(() => null);
+    if (ownedBefore?.state === 'minimized' && ownedBefore.focused !== true) {
+      const restored = await restoreMinimizedGeminiOwnedWindow().catch(() => null);
+      if (restored && geminiWindowReady(restored) && typeof collectWakePlacement === 'function') {
+        void collectWakePlacement().catch(() => undefined);
+      }
+    }
+  }
+  if (intent !== connectionEpoch || !token || disconnected) return;
   if (reply.data.placement) await placeSuccessorChat(reply.data.placement, null);
   if (intent !== connectionEpoch || !token || disconnected) return;
   await rememberBackgroundPlacement(reply.data.backgroundPlacement);
@@ -5502,7 +5658,9 @@ async function maintainOnce() {
   const managedWork = Array.isArray(reply.data.managedConversations) && reply.data.managedConversations.length > 0;
   const geminiDiscardWork = typeof chrome?.tabs?.discard === 'function' &&
     observedTabs.filter(tab => tab && tab.discarded !== true && isGeminiUrl(tab.url)).length > GEMINI_KEEP_LOADED_RECENT;
-  if (!protectionWork && !managedWork && closable.size === 0 && repairs.length === 0 && !geminiDiscardWork) return clearRetryIfIdle();
+  const chatGptDiscardWork = typeof chrome?.tabs?.discard === 'function' &&
+    observedTabs.filter(tab => tab && tab.discarded !== true && isChatGptUrl(tab.url) && Boolean(conversationFromUrl(tab.url))).length > CHATGPT_KEEP_LOADED_RECENT;
+  if (!protectionWork && !managedWork && closable.size === 0 && repairs.length === 0 && !geminiDiscardWork && !chatGptDiscardWork) return clearRetryIfIdle();
   let tabs = [];
   try {
     tabs = await chrome.tabs.query({ url: statusTabUrls });
@@ -5569,6 +5727,9 @@ async function maintainOnce() {
   }
   if (geminiDiscardWork) {
     await discardIdleGeminiTabs(tabs, reply.data).catch(() => undefined);
+  }
+  if (chatGptDiscardWork) {
+    await discardIdleChatGptTabs(tabs, reply.data).catch(() => undefined);
   }
   if (repairs.length === 0) return clearRetryIfIdle();
 }
@@ -6488,7 +6649,7 @@ const HANDLERS = {
     let window = await chrome.windows.get(tab.windowId).catch(() => null);
     if (!ownsDocument(source) || !window || window.incognito === true || window.type !== 'normal')
       return { ok: false, error: 'visibility_window_unavailable' };
-    if (mainMode && !geminiWindowReady(window))
+    if (mainMode && window.state !== 'minimized' && !geminiWindowReady(window))
       return { ok: false, error: 'visibility_main_window_minimized' };
     if (window.state === 'minimized') {
       // Background workers normally live in the app's own MINIMIZED window.
@@ -8460,7 +8621,10 @@ function recoverDeferredRevivals() {
       const nativeGemini = /^[a-f0-9]{16}$/i.test(entry.conversationId);
       const mainGemini = isMainGeminiRevival(entry.conversationId);
       const grant = geminiMainGrant;
-      const owned = mainGemini ? await verifiedGeminiOwnedWindow() : null;
+      let owned = mainGemini ? await verifiedGeminiOwnedWindow() : null;
+      if (mainGemini && owned?.state === 'minimized') {
+        owned = await restoreMinimizedGeminiOwnedWindow();
+      }
       const currentOwner = () => !mainGemini ||
         (grant === geminiMainGrant && mainGeminiGrantPresent() && geminiOwnedWindowId === owned?.id &&
           deferredRevivals.includes(entry));

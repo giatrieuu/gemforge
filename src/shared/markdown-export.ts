@@ -7,7 +7,7 @@ import { isInternalMcpResultMessage } from './user-prompt.js';
    exactly which messages a turn's answer or a session transcript contains. */
 
 /** `html`: an answer's recorded drawing, which can hold what its Markdown left out (#1477). */
-export type TranscriptEntry = { role: 'user' | 'assistant'; stored: StoredText; turnId: string | null; messageId: string | null; seq: number; html?: StoredText };
+export type TranscriptEntry = { role: 'user' | 'assistant'; stored: StoredText; turnId: string | null; messageId: string | null; seq: number; position?: number; html?: StoredText };
 
 type Said = Extract<SessionEvent, { kind: 'user_message' | 'assistant_message' }>;
 
@@ -35,21 +35,30 @@ export function transcriptEntries(events: readonly SessionEvent[]): TranscriptEn
     if (event.kind !== 'user_message' && event.kind !== 'assistant_message') continue;
     if (event.kind === 'assistant_message' && !event.final) continue;
     const id = event.messageId ? `${event.kind}\u0000${event.messageId}` : `anonymous\u0000${anonymous++}`;
-    revisions.set(id, [...(revisions.get(id) ?? []), event]);
+    const list = revisions.get(id);
+    if (list) list.push(event);
+    else revisions.set(id, [event]);
   }
   const collapsed = [...revisions.values()].map(list => {
-    const latest = list.reduce((newest, event) => event.seq > newest.seq ? event : newest);
-    return { latest, placed: { ...latest, origin: Math.min(...list.map(positionOf)) } as Said };
+    let latest = list[0]!;
+    let origin = positionOf(latest);
+    for (let i = 1; i < list.length; i++) {
+      const event = list[i]!;
+      if (event.seq > latest.seq) latest = event;
+      const pos = positionOf(event);
+      if (pos < origin) origin = pos;
+    }
+    return { latest, origin, placed: { ...latest, origin } as Said };
   });
   const place = new Map<SessionEvent, number>();
   const others = events.filter(event => event.kind !== 'user_message' && event.kind !== 'assistant_message');
   chronological([...others, ...collapsed.map(entry => entry.placed)]).forEach((event, index) => place.set(event, index));
-  const messages = collapsed.map(({ latest, placed }) => ({ latest, place: place.get(placed)! }));
+  const messages = collapsed.map(({ latest, origin, placed }) => ({ latest, origin, place: place.get(placed)! }));
   return messages
     .filter(({ latest }) => !isInternalMcpResultMessage(latest) && !continuationMarkerOf(latest.message.text) && spoken(latest).text.trim())
     .sort((a, b) => a.place - b.place || a.latest.seq - b.latest.seq)
-    .map(({ latest }) => ({ role: latest.kind === 'user_message' ? 'user' as const : 'assistant' as const,
-      stored: spoken(latest), turnId: latest.turnId ?? null, messageId: latest.messageId ?? null, seq: latest.seq,
+    .map(({ latest, origin }) => ({ role: latest.kind === 'user_message' ? 'user' as const : 'assistant' as const,
+      stored: spoken(latest), turnId: latest.turnId ?? null, messageId: latest.messageId ?? null, seq: latest.seq, position: origin,
       ...(latest.kind === 'assistant_message' && latest.renderedHtml ? { html: latest.renderedHtml } : {}) }));
 }
 

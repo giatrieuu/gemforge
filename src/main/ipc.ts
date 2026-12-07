@@ -64,7 +64,7 @@ import { registerPluginIpc } from './plugins-ipc.js';
 import { deletePet, importPet, loadPetAsset, petLibraryState, setPetEnabled, setPetFavorite } from './pet-library.js';
 import { assignChatGroup, chatGroupsState, createChatGroup, deleteChatGroup, forgetChatGroupMember, renameChatGroup } from './chat-groups.js';
 import { petOverlayControlState, refreshPetOverlayActivities, refreshPetOverlayAppearance, setPetOverlayVisible } from './pet-overlay.js';
-import { confirmedPluginSchemas, pluginRefreshPublications, pluginRefreshStatuses, onPluginRefreshChange, pluginRefreshUnreadable, resetPluginRefreshLedger } from './plugin-refresh.js';
+import { confirmedPluginSchemas, pluginRefreshSchemaIds, pluginRefreshStatuses, onPluginRefreshChange, pluginRefreshUnreadable, resetPluginRefreshLedger } from './plugin-refresh.js';
 /**
  * IPC surface.
  *
@@ -780,29 +780,46 @@ function resolvedBinary(config: Config): string | null {
 
 async function buildState(): Promise<AppState> {
   const config = getConfig();
+  const [
+    connectorRefresh,
+    refreshUnreadable,
+    secureStorage,
+    hasApiKey,
+    hasGoalKey,
+    hasCustomProviderKey,
+    hasPhonePushToken,
+    bridge
+  ] = await Promise.all([
+    pluginRefreshStatuses(),
+    pluginRefreshUnreadable(),
+    secureStorageStatus(),
+    hasSecret(setupApiKeySlot(config.tunnel.profileId)),
+    hasSecret('openRouterApiKey'),
+    hasSecret('customProviderApiKey'),
+    hasSecret('ntfyToken'),
+    bridgeStatus()
+  ]);
   return {
     config,
     status: getStatus(),
-    connectorSchemas: Object.fromEntries(
-      pluginRefreshPublications().map(({ surface, schemaId }) => [surface, schemaId])
-    ),
-    connectorRefresh: await pluginRefreshStatuses(),
+    connectorSchemas: pluginRefreshSchemaIds(),
+    connectorRefresh,
     confirmedConnectorSchemas: confirmedPluginSchemas(),
-    pluginRefreshUnreadable: await pluginRefreshUnreadable(),
+    pluginRefreshUnreadable: refreshUnreadable,
     recordingStorageFull: recordingStorageFull(),
     platform: hostPlatformInfo(),
     loginStartupAvailable: supportsLoginStartup(process.platform, app.isPackaged),
-    secureStorage: await secureStorageStatus(),
-    hasApiKey: await hasSecret(setupApiKeySlot(config.tunnel.profileId)),
-    hasGoalKey: await hasSecret('openRouterApiKey'),
-    hasCustomProviderKey: await hasSecret('customProviderApiKey'),
-    hasPhonePushToken: await hasSecret('ntfyToken'),
+    secureStorage,
+    hasApiKey,
+    hasGoalKey,
+    hasCustomProviderKey,
+    hasPhonePushToken,
     telegram: telegramView(),
     // After the reads above: only a read can find the file unreadable.
     credentialsUnreadable: storedSecretsUnreadable(),
     resolvedBinary: resolvedBinary(config),
     bundledTunnelVersion: bundledVersion(),
-    bridge: await bridgeStatus(),
+    bridge,
     ghostBrowser: getGhostBrowserStatus(),
     cosBrowserSignedIn: cosBrowserSignedIn(),
     update: updateStatus(),

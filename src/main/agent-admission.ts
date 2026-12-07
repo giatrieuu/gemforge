@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import nodePath from 'node:path';
 import { promisify } from 'node:util';
-import type { AgentInfo } from '../shared/session.js';
+import type { AgentInfo, SessionSummary } from '../shared/session.js';
 import { getConfig } from './config.js';
 import { MAX_MESSAGE_CHARS, noteAgentContextTokens, persistCriticalSwarmNow, stageSpawn, markStagedWorkerWorktree, swarmStateForCaller, type Caller, type SpawnInput } from './agents.js';
 import { logWarn } from './logger.js';
@@ -207,13 +207,31 @@ export async function consumeDirtyWorktreeNotice<T extends { to: string; text: s
  * the ceiling survive a crash rather than a restart quietly handing back a worker the prime
  * was already told was finished.
  */
-export async function measureSleepingWorkers(caller: Caller): Promise<void> {
+export async function measureSleepingWorkers(
+  caller: Caller,
+  sessionCache?: Map<string, SessionSummary | null>
+): Promise<Map<string, SessionSummary | null>> {
+  const measured = sessionCache ?? new Map<string, SessionSummary | null>();
   const state = swarmStateForCaller(caller);
-  if (state.agents.length === 0) return;
-  for (const info of state.agents) {
-    if (info.role !== 'worker' || info.state !== 'sleeping' || !info.conversationId) continue;
-    const summary = await findSessionByConversation(info.conversationId, { requireUnique: true }).catch(() => null);
-    if (summary) noteAgentContextTokens(info.conversationId, summary.contextTokens);
+  if (state.agents.length === 0) return measured;
+  const sleeping = state.agents.filter(
+    (info): info is AgentInfo & { conversationId: string } =>
+      info.role === 'worker' && info.state === 'sleeping' && Boolean(info.conversationId)
+  );
+  if (sleeping.length > 0) {
+    const results = await Promise.all(
+      sleeping.map(info =>
+        findSessionByConversation(info.conversationId, { requireUnique: true })
+          .then(summary => ({ ok: true as const, summary }))
+          .catch(() => ({ ok: false as const, summary: null }))
+      )
+    );
+    for (let i = 0; i < sleeping.length; i++) {
+      const convId = sleeping[i]!.conversationId;
+      const result = results[i]!;
+      if (result.ok) measured.set(convId, result.summary);
+      if (result.summary) noteAgentContextTokens(convId, result.summary.contextTokens);
+    }
   }
   // Measurement is usually telemetry, but crossing the worker ceiling revokes durable revival
   // authority and can terminalize a parked worker. `status` also calls this helper, so there is
@@ -228,6 +246,7 @@ export async function measureSleepingWorkers(caller: Caller): Promise<void> {
       `Worker context/revival state could not cross its durable barrier. Retry the agents call. (${error instanceof Error ? error.message : String(error)})`
     );
   }
+  return measured;
 }
 
 /** Publish a staged broker mutation only after its exact revision is durable. */

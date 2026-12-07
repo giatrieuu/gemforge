@@ -220,8 +220,8 @@ import {
   getSession,
   readSessionPlan,
   readSessionUserRequests,
-  indexedSessions,
-  listUsageSessions,
+  summariesForBrowserTabPolicy,
+  workerDescendantSessions,
   readRecentEvents,
   readToolDocumentReference,
   type ToolDocumentContextScope,
@@ -937,6 +937,8 @@ interface McpBridgeCallInput {
   surface: SurfaceId;
   name: string;
   args: Record<string, unknown>;
+  /** Pre-computed `canonicalJson(args)` from HTTP ingress to avoid redundant recursive walks. */
+  canonicalArgs?: string;
   agentCommandId?: string;
   provider?: ChatProvider;
   geminiChatMode?: GeminiChatMode;
@@ -1344,7 +1346,16 @@ const mcpBridgeCallsInFlight = new Map<string, { fingerprint: string; requestFin
   contextRead?: { sha256: string; realPath?: string }; contextShieldBypassed?: true }>();
 const mcpBridgeSessionCallLocks = new Map<string, Promise<unknown>>();
 let mcpBridgeLedgerLoaded: Promise<void> | null = null;
-let mcpBridgeLedgerWrite: Promise<void> = Promise.resolve();
+let mcpBridgeLedgerRevision = 0;
+let mcpBridgeLedgerPersistedRevision = 0;
+let mcpBridgeLedgerGeneration = 0;
+let mcpBridgeLedgerDrain: Promise<void> | null = null;
+interface McpBridgeLedgerWaiter {
+  target: number;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+}
+let mcpBridgeLedgerWaiters: McpBridgeLedgerWaiter[] = [];
 
 function mcpBridgeLedgerSnapshot(): McpBridgeCallLedger {
   return { version: 1, calls: [...mcpBridgeCallRecords.values()] };
@@ -1429,17 +1440,68 @@ async function ensureMcpBridgeLedger(): Promise<void> {
   await mcpBridgeLedgerLoaded;
 }
 
-function persistMcpBridgeLedger(): Promise<void> {
-  const write = mcpBridgeLedgerWrite.then(async () => {
-    const snapshot = mcpBridgeLedgerSnapshot();
-    if (snapshot.calls.length > MCP_BRIDGE_MAX_CALLS) throw new Error('MCP bridge call ledger exceeds its limit');
-    const raw = JSON.stringify(snapshot);
-    const bytes = Buffer.byteLength(raw, 'utf8');
-    if (bytes > MCP_BRIDGE_MAX_LEDGER_BYTES) throw new Error('MCP bridge call ledger exceeds its limit');
-    await writeDurableNow(MCP_BRIDGE_CALLS_STATE, raw, { preSerialized: true });
+function settleMcpBridgeLedgerWaiters(upToRev: number, failed: boolean, error?: unknown): void {
+  if (mcpBridgeLedgerWaiters.length === 0) return;
+  const remaining: McpBridgeLedgerWaiter[] = [];
+  for (const waiter of mcpBridgeLedgerWaiters) {
+    if (waiter.target <= upToRev) {
+      if (failed) waiter.reject(error);
+      else waiter.resolve();
+    } else {
+      remaining.push(waiter);
+    }
+  }
+  mcpBridgeLedgerWaiters = remaining;
+}
+
+function kickMcpBridgeLedgerDrain(): void {
+  if (mcpBridgeLedgerDrain) return;
+  const gen = mcpBridgeLedgerGeneration;
+  let lastAttemptedRev = mcpBridgeLedgerPersistedRevision;
+  const drain = (async () => {
+    while (gen === mcpBridgeLedgerGeneration && mcpBridgeLedgerPersistedRevision < mcpBridgeLedgerRevision) {
+      const snapRev = mcpBridgeLedgerRevision;
+      lastAttemptedRev = snapRev;
+      try {
+        const snapshot = mcpBridgeLedgerSnapshot();
+        if (snapshot.calls.length > MCP_BRIDGE_MAX_CALLS) {
+          throw new Error('MCP bridge call ledger exceeds its limit');
+        }
+        const raw = JSON.stringify(snapshot);
+        const bytes = Buffer.byteLength(raw, 'utf8');
+        if (bytes > MCP_BRIDGE_MAX_LEDGER_BYTES) {
+          throw new Error('MCP bridge call ledger exceeds its limit');
+        }
+        await writeDurableNow(MCP_BRIDGE_CALLS_STATE, raw, { preSerialized: true });
+        if (gen !== mcpBridgeLedgerGeneration) return;
+        mcpBridgeLedgerPersistedRevision = snapRev;
+        settleMcpBridgeLedgerWaiters(snapRev, false);
+      } catch (error) {
+        if (gen !== mcpBridgeLedgerGeneration) return;
+        settleMcpBridgeLedgerWaiters(snapRev, true, error);
+        if (mcpBridgeLedgerRevision <= snapRev) break;
+        // Yield one microtask so failed callers run in-memory rollback before the next batch snapshots.
+        await Promise.resolve();
+      }
+    }
+  })().finally(() => {
+    if (gen === mcpBridgeLedgerGeneration && mcpBridgeLedgerDrain === drain) {
+      mcpBridgeLedgerDrain = null;
+      if (mcpBridgeLedgerRevision > lastAttemptedRev) {
+        kickMcpBridgeLedgerDrain();
+      }
+    }
   });
-  mcpBridgeLedgerWrite = write.catch(() => undefined);
-  return write;
+  mcpBridgeLedgerDrain = drain;
+}
+
+function persistMcpBridgeLedger(): Promise<void> {
+  const target = ++mcpBridgeLedgerRevision;
+  const wait = new Promise<void>((resolve, reject) => {
+    mcpBridgeLedgerWaiters.push({ target, resolve, reject });
+  });
+  kickMcpBridgeLedgerDrain();
+  return wait;
 }
 
 function canonicalJson(value: unknown, depth = 0, budget = { nodes: 0 }): string {
@@ -1461,23 +1523,23 @@ function mcpBridgeCallKey(conversation: string, callId: string): string {
   return createHash('sha256').update(`${conversation}\0${callId}`).digest('hex');
 }
 
-function mcpBridgeFingerprint(input: McpBridgeCallInput): string {
-  const canonical = canonicalJson({
-    conversationId: input.conversationId,
-    surface: input.surface,
-    name: input.name,
-    args: input.args,
-    agentCommandId: input.agentCommandId ?? null,
-    provider: input.provider ?? null,
-    source: input.source ?? null
-  });
+function mcpBridgeFingerprint(input: McpBridgeCallInput, canonicalArgs?: string): string {
+  const argsJson = canonicalArgs ?? input.canonicalArgs ?? canonicalJson(input.args);
+  const canonical =
+    `{"agentCommandId":${canonicalJson(input.agentCommandId ?? null)}` +
+    `,"args":${argsJson}` +
+    `,"conversationId":${canonicalJson(input.conversationId)}` +
+    `,"name":${canonicalJson(input.name)}` +
+    `,"provider":${canonicalJson(input.provider ?? null)}` +
+    `,"source":${canonicalJson(input.source ?? null)}` +
+    `,"surface":${canonicalJson(input.surface)}}`;
   return createHash('sha256').update(canonical).digest('hex');
 }
 
-function mcpBridgeRequestFingerprint(input: McpBridgeCallInput): string {
-  return createHash('sha256')
-    .update(canonicalJson({ surface: input.surface, name: input.name, args: input.args }))
-    .digest('hex');
+function mcpBridgeRequestFingerprint(input: McpBridgeCallInput, canonicalArgs?: string): string {
+  const argsJson = canonicalArgs ?? input.canonicalArgs ?? canonicalJson(input.args);
+  const canonical = `{"args":${argsJson},"name":${canonicalJson(input.name)},"surface":${canonicalJson(input.surface)}}`;
+  return createHash('sha256').update(canonical).digest('hex');
 }
 
 const CORE_READ_ONLY_TOOLS = new Set([
@@ -2774,7 +2836,8 @@ async function performMcpBridgeCall(
       ...(result['isError'] === true ? { isError: true as const } : {}),
       ...(overflowDocument ? { overflowDocument } : {})
     };
-    if (gemini && !contextMode && combinedGeminiText !== null && Buffer.byteLength(JSON.stringify(body)) > MCP_BRIDGE_MAX_RESULT_BYTES) {
+    let bodyBytes = Buffer.byteLength(JSON.stringify(body));
+    if (gemini && !contextMode && combinedGeminiText !== null && bodyBytes > MCP_BRIDGE_MAX_RESULT_BYTES) {
       // Keep the persisted ledger entry strictly under 1 MiB while preserving full access via overflowDocument.
       let cut = Math.min(combinedGeminiText.length, MCP_BRIDGE_GEMINI_MAX_INLINE_TEXT_CHARS);
       if (cut > 0 && cut < combinedGeminiText.length && /[\uD800-\uDBFF]/.test(combinedGeminiText[cut - 1]!)) cut--;
@@ -2784,8 +2847,9 @@ async function performMcpBridgeCall(
         ...(result['isError'] === true ? { isError: true as const } : {}),
         ...(overflowDocument ? { overflowDocument } : {})
       };
+      bodyBytes = Buffer.byteLength(JSON.stringify(body));
     }
-    if (contextMode && Buffer.byteLength(JSON.stringify(body)) > MCP_BRIDGE_MAX_RESULT_BYTES && archivedOriginal) {
+    if (contextMode && bodyBytes > MCP_BRIDGE_MAX_RESULT_BYTES && archivedOriginal) {
       // The entire contiguous result is already durable. Publish an explicit
       // recovery envelope instead of a misleading prefix or a lost pointer.
       const { overflowDocument: _legacyPrefix, ...rest } = body;
@@ -2794,8 +2858,9 @@ async function performMcpBridgeCall(
         exactRetrievalSafe: overflowDocument?.exactRetrievalSafe === true,
         guidance: 'The tool completed. The complete original result (including any appended messages) is archived, not included here. Do not repeat the tool. Request core.read_session_document with attachment_id and offset 0, following nextOffset until null if authorized. If an exact page is refused by Secrets Shield or permissions, the local recording remains; do not rerun the operation.'
       }) }] };
+      bodyBytes = Buffer.byteLength(JSON.stringify(body));
     }
-    if (Buffer.byteLength(JSON.stringify(body)) > MCP_BRIDGE_MAX_RESULT_BYTES) {
+    if (bodyBytes > MCP_BRIDGE_MAX_RESULT_BYTES) {
       return completeMcpBridgeCall(record, { status: 502, body: { error: 'tool_result_too_large', callId: input.callId,
         ...(contextMode ? { completed: true } : {}) } });
     }
@@ -2837,8 +2902,9 @@ async function executeMcpBridgeCall(input: McpBridgeCallInput): Promise<McpBridg
   let fingerprint: string;
   let requestFingerprint: string;
   try {
-    fingerprint = mcpBridgeFingerprint(input);
-    requestFingerprint = mcpBridgeRequestFingerprint(input);
+    const canonicalArgs = input.canonicalArgs ?? canonicalJson(input.args);
+    fingerprint = mcpBridgeFingerprint(input, canonicalArgs);
+    requestFingerprint = mcpBridgeRequestFingerprint(input, canonicalArgs);
   } catch {
     return { status: 400, body: { error: 'invalid_arguments' } };
   }
@@ -2885,9 +2951,10 @@ async function executeMcpBridgeCall(input: McpBridgeCallInput): Promise<McpBridg
     return () => release(false);
   };
   const detachFirst = attachCaller(input.clientSignal);
+  const { canonicalArgs: _canonicalArgs, ...baseInput } = input;
   const sharedInput: McpBridgeCallInput = mutating
-    ? { ...input, suppressInbox: undefined, clientSignal: undefined }
-    : { ...input, ...(input.suppressInbox === true ? { suppressInbox: true as const } : { suppressInbox: undefined }), clientSignal: callerDisconnectAbort.signal };
+    ? { ...baseInput, suppressInbox: undefined, clientSignal: undefined }
+    : { ...baseInput, ...(baseInput.suppressInbox === true ? { suppressInbox: true as const } : { suppressInbox: undefined }), clientSignal: callerDisconnectAbort.signal };
   const work = Promise.resolve().then(() => performMcpBridgeCall(sharedInput, key, fingerprint, requestFingerprint, mutating));
   mcpBridgeCallsInFlight.set(key, { fingerprint, requestFingerprint, mutating, input: sharedInput, work, attachCaller });
   try {
@@ -2905,7 +2972,13 @@ function resetMcpBridgeCallsForTests(): void {
   mcpBridgeCallsInFlight.clear();
   mcpBridgeSessionCallLocks.clear();
   mcpBridgeLedgerLoaded = null;
-  mcpBridgeLedgerWrite = Promise.resolve();
+  mcpBridgeLedgerGeneration += 1;
+  mcpBridgeLedgerRevision = 0;
+  mcpBridgeLedgerPersistedRevision = 0;
+  mcpBridgeLedgerDrain = null;
+  const staleWaiters = mcpBridgeLedgerWaiters;
+  mcpBridgeLedgerWaiters = [];
+  for (const waiter of staleWaiters) waiter.reject(new Error('MCP bridge call ledger reset'));
 }
 /**
  * Worker/revival transports already removed from live delivery but still kept in durable
@@ -5067,18 +5140,14 @@ async function controlledConversation(sessionId: string): Promise<string> {
  * every step waiting for them in the chat they watch.
  */
 export async function userRequestViews(sessionId: string): Promise<UserRequestView[]> {
-  const own = await readSessionUserRequests(sessionId);
+  const [own, descendants] = await Promise.all([
+    readSessionUserRequests(sessionId),
+    workerDescendantSessions(sessionId, 50)
+  ]);
   const views: UserRequestView[] = await Promise.all(own.map(async request =>
     ({ ...request, found: request.state === 'open' ? await userRequestFound(request) : [] })));
-  const all = await indexedSessions();
-  const family = [sessionId];
-  for (let index = 0; index < family.length && family.length <= 50; index++) {
-    for (const child of all) {
-      if (child.origin?.kind === 'worker' && child.origin.fromSessionId === family[index] && !family.includes(child.id)) family.push(child.id);
-    }
-  }
-  for (const id of family.slice(1)) {
-    const title = all.find(entry => entry.id === id)?.title ?? '';
+  for (const { id, title } of descendants) {
+    if (id === sessionId) continue;
     const requests = await readSessionUserRequests(id).catch((error: NodeJS.ErrnoException) => {
       // Said once per read, with only the reason: no step text and no ids (CodeRabbit on #2049).
       logWarn(`steps for the person: a sub-agent's saved steps could not be read (${error?.code ?? 'error'}); they are left out of the main chat's list`);
@@ -5422,34 +5491,64 @@ async function geminiFailoverControls(
   };
 }
 
-export async function sessionControlsFor(sessionId: string): Promise<SessionControlsView> {
-  const id = await controlledConversation(sessionId);
-  const control = goalSwitchFor(id);
-  const blocked = goalBlockReason(id);
-  const session = await getSession(sessionId);
-  if (session?.conversationId !== id) throw new Error('conversation_changed');
+function resolveSessionTurnIds(
+  sessionId: string,
+  conversationId: string,
+  session: SessionSummary
+): { activeTurnId: string | null; heldTurnId: string | null } {
   // A persisted start is history, not proof that the provider is still generating.
   // Reuse the recorder's process-local observation (or an exact attributed running
   // tool) so opening old recordings after restart cannot resurrect Stop/Working.
-  const live = liveConversations().find(entry => entry.conversationId === id && entry.sessionId === sessionId);
+  const live = liveConversations().find(entry => entry.conversationId === conversationId && entry.sessionId === sessionId);
   const activityExpiry = sessionActivityExpiresAt(session);
   const agyTurnId = normalizeChatProvider(session.provider) === 'agy' ? activeAgyTurnId(sessionId) : null;
   const stopping = commands.some(c => c.spec.type === 'stop' && c.spec.sessionId === sessionId && c.spec.turnId === session.activeTurnId);
   const activeTurnId = agyTurnId
     ? agyTurnId
     : (session.browserRecoveryDismissedAt === undefined && session.activeTurnId &&
-      (stopping || runningToolCalls(id) > 0 || (activityExpiry !== undefined ? activityExpiry !== null && activityExpiry > Date.now() :
+      (stopping || runningToolCalls(conversationId) > 0 || (activityExpiry !== undefined ? activityExpiry !== null && activityExpiry > Date.now() :
         live?.activeTurnId === session.activeTurnId)) ? session.activeTurnId : null);
   // A worker chat may still be stopped (CodeRabbit); only the person's own Block refuses it.
-  const heldTurnId = !activeTurnId && sessionHoldsTurn(session) ? session.activeTurnId : null;
-  const finishHeld = !blocked && await sessionFinishHeld(sessionId, activeTurnId, id);
+  const heldTurnId = !activeTurnId && sessionHoldsTurn(session) ? (session.activeTurnId ?? null) : null;
+  return { activeTurnId, heldTurnId };
+}
+
+export async function sessionControlsFor(sessionId: string): Promise<SessionControlsView> {
+  const id = await controlledConversation(sessionId);
+  const control = goalSwitchFor(id);
+  const blocked = goalBlockReason(id);
+  const session = await getSession(sessionId);
+  if (session?.conversationId !== id) throw new Error('conversation_changed');
+  const { activeTurnId, heldTurnId } = resolveSessionTurnIds(sessionId, id, session);
   const draft = goalViewFor(id) ?? goalOutcomeFor(id);
-  const inputPolicy = await sessionInputPolicy(sessionId, sessionInputActivity(session));
-  const plan = await readSessionPlan(sessionId);
-  const userRequests = await userRequestViews(sessionId);
-  const finishWaiting = await sessionFinishWaiting(sessionId, activeTurnId, id);
-  const recovery = await sessionRecoveryCountdowns(sessionId, id);
-  const geminiFailover = await geminiFailoverControls(sessionId, session, id);
+  const recoveryPromise = sessionRecoveryCountdowns(sessionId, id);
+  const [
+    finishHeld,
+    inputPolicy,
+    plan,
+    userRequests,
+    finishWaiting,
+    recovery,
+    geminiFailover,
+    goalWait,
+    lastSummary
+  ] = await Promise.all([
+    blocked ? Promise.resolve(false) : sessionFinishHeld(sessionId, activeTurnId, id),
+    sessionInputPolicy(sessionId, sessionInputActivity(session)),
+    readSessionPlan(sessionId),
+    userRequestViews(sessionId),
+    sessionFinishWaiting(sessionId, activeTurnId, id),
+    recoveryPromise,
+    geminiFailoverControls(sessionId, session, id),
+    blocked || !goalActiveFor(id)
+      ? Promise.resolve(null)
+      : draft
+        ? Promise.resolve(draftReviewWait(id, draft.stage))
+        : recoveryPromise.then(countdowns =>
+            goalWaitFor(id, sessionId, Date.now(), session.browserRecoveryDismissedAt !== undefined, countdowns)
+          ),
+    stuckSummaryOffer(sessionId, session)
+  ]);
   return { sessionId, plan, userRequests, conversationId: id, activeTurnId, heldTurnId, finishHeld,
     recovery,
     queueAtFinish: !blocked && inputPolicy.queueAtFinish, canInject: !blocked && inputPolicy.canInject,
@@ -5457,15 +5556,14 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
     finishGoalDraft: getSessionFinishDraft(sessionId, activeTurnId),
     finishWaiting,
     goalDraft: draft ? { stage: draft.stage, model: draft.model, text: draft.text.slice(-8000), error: draft.error } : null,
-    goalWait: blocked || !goalActiveFor(id) ? null : draft ? draftReviewWait(id, draft.stage)
-      : await goalWaitFor(id, sessionId, Date.now(), session.browserRecoveryDismissedAt !== undefined),
+    goalWait,
     stopPending: commands.some(c => c.spec.type === 'stop' && c.spec.sessionId === sessionId && c.spec.turnId === activeTurnId),
     objective: goalObjectiveFor(id),
     loopAfterTurn: control.afterTurn,
     proLoopDelivery: control.enabled && getConfig().ui.finishTool === true && session.selectedModel?.conversationId === id &&
       supportsFinishAutomation(control.mode, session.selectedModel.model, session.selectedModel.reasoningEffort),
     automation: goalArmedFor(id) && !blocked ? control.enabled ? control.mode : 'goal' : 'off',
-    blocked, job: resumeJobFor(sessionId), lastSummary: await stuckSummaryOffer(sessionId, session), pageless: pagelessChats.has(id),
+    blocked, job: resumeJobFor(sessionId), lastSummary, pageless: pagelessChats.has(id),
     ...geminiFailover };
 }
 
@@ -5634,8 +5732,11 @@ const ROTATION_STOP_DELAY_MS = 500;
  */
 /** The turn Stop may name: the running one, or one the page still holds after its activity ended. */
 async function stoppableTurn(sessionId: string): Promise<string | null> {
-  const controls = await sessionControlsFor(sessionId);
-  return controls.activeTurnId ?? controls.heldTurnId ?? null;
+  const id = await controlledConversation(sessionId);
+  const session = await getSession(sessionId);
+  if (session?.conversationId !== id) throw new Error('conversation_changed');
+  const { activeTurnId, heldTurnId } = resolveSessionTurnIds(sessionId, id, session);
+  return activeTurnId ?? heldTurnId ?? null;
 }
 /**
  * The person pressed Stop, but the turn it named is no longer the page's running turn (Haz on #1883):
@@ -7236,9 +7337,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         (provider !== undefined && !CHAT_PROVIDERS.includes(provider as ChatProvider))) {
       return json(res, 400, { error: 'bad_request' }, origin);
     }
+    let canonicalArgs: string;
     let argumentBytes: number;
     try {
-      argumentBytes = Buffer.byteLength(canonicalJson(args));
+      canonicalArgs = canonicalJson(args);
+      argumentBytes = Buffer.byteLength(canonicalArgs);
     } catch {
       return json(res, 400, { error: 'invalid_arguments' }, origin);
     }
@@ -7267,6 +7370,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         surface: surface as SurfaceId,
         name,
         args: args as Record<string, unknown>,
+        canonicalArgs,
         ...(input['suppressInbox'] === true ? { suppressInbox: true as const } : {}),
         clientSignal: reqAbort.signal,
         ...(typeof agentCommandId === 'string' ? { agentCommandId } : {}),
@@ -7946,8 +8050,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const target = body.conversationId === null ? null : conversationId(body.conversationId);
     if (body.conversationId !== null && !target) return json(res, 400, { error: 'bad_conversation_id' }, origin);
+    let cachedInputRows: Awaited<ReturnType<typeof listInputs>> | null = null;
+    const getInputRows = async () => cachedInputRows ?? (cachedInputRows = await listInputs());
     if (route === '/input/claim') {
-      const entry = (await listInputs()).find(row => row.id === body.id);
+      const entry = (await getInputRows()).find(row => row.id === body.id);
       if (entry && !geminiInputPermitted(entry, target, mainGeminiRequestSlot(req)))
         return json(res, 200, { input: null }, origin);
     }
@@ -7975,7 +8081,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 200, { ok: deferred }, origin);
     }
     if (body.authorize === true) {
-      const entry = (await listInputs()).find(row => row.id === body.id && row.owner === body.owner);
+      const entry = (await getInputRows()).find(row => row.id === body.id && row.owner === body.owner);
       if (entry?.attachments?.some(file => file.longText) &&
           (!sameGeminiBridgeDocument(entry.geminiClaimDocument, geminiBridgeDocument(body.source, browserOf(req)) ?? undefined) ||
             (process.env.COS_GEMINI_STAGING !== '1' && !mainGeminiRequestPermitted(req))))
@@ -7999,13 +8105,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // A new chat of a project with a native ChatGPT Project is claimed only from that Project's
       // own page, which the page names; the root or another Project is never its destination.
       if (!target) {
-        const entry = (await listInputs()).find(row => row.id === body.id);
+        const entry = (await getInputRows()).find(row => row.id === body.id);
         // A branch (#482) is made where its source chat lives in ChatGPT, never on a Project's page.
         const link = entry?.projectId && entry.purpose !== 'decision' && !entry.lifetime && !entry.branch ? (await getProject(entry.projectId))?.chatgpt : undefined;
         if (link && (link.state !== 'linked' || body.project !== link.id)) return json(res, 200, { input: null }, origin);
       }
       // #1794: an automatic send is first checked with the person's send check, outside the queue's lock.
-      const automatic = (await listInputs()).find(row => row.id === body.id && row.state === 'queued');
+      const automatic = (await getInputRows()).find(row => row.id === body.id && row.state === 'queued');
       const kind = automatic ? automaticSendKind(automatic) : null;
       if (automatic && kind && getConfig().ui.sendCheckUrl) {
         // A held row is not asked about again before its next ask, however often a page claims it.
@@ -8028,13 +8134,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           return json(res, 200, { input: null }, origin);
         }
         // What was allowed is what goes: a row edited or withdrawn meanwhile is asked about again.
-        const now = (await listInputs()).find(row => row.id === body.id);
+        cachedInputRows = await listInputs();
+        const now = cachedInputRows.find(row => row.id === body.id);
         if (now?.state !== 'queued' || now.text !== automatic.text) return json(res, 200, { input: null }, origin);
       }
       // The send check can take seconds: an update allowed meanwhile closed the door behind it.
       if (extensionReloading(req)) return json(res, 200, { input: null }, origin);
       const authGeminiSlot = mainGeminiRequestSlot(req);
-      const longDocument = (await listInputs()).find(row => row.id === body.id)?.attachments?.some(file => file.longText);
+      const longDocument = (await getInputRows()).find(row => row.id === body.id)?.attachments?.some(file => file.longText);
       const claimDocument = longDocument ? geminiBridgeDocument(body.source, browserOf(req)) : null;
       if (longDocument && (body.provider !== 'gemini' || !claimDocument ||
           (process.env.COS_GEMINI_STAGING !== '1' && !authGeminiSlot)))
@@ -13755,10 +13862,16 @@ function supersededTurn(summary: SessionSummary | null | undefined, turnId: stri
 }
 
 /** Both UIs describe the same existing reply and work deadlines, without another clock owner. */
-async function goalWaitFor(conversationId: string, sessionId: string, now = Date.now(), closed = false): Promise<import('../shared/goal.js').GoalWait | null> {
+async function goalWaitFor(
+  conversationId: string,
+  sessionId: string,
+  now = Date.now(),
+  closed = false,
+  preloadedCountdowns?: import('../shared/recovery.js').RecoveryCountdown[]
+): Promise<import('../shared/goal.js').GoalWait | null> {
   const pending = goalPendingReplyFor(conversationId);
   if (!pending) {
-    const countdowns = await sessionRecoveryCountdowns(sessionId, conversationId);
+    const countdowns = preloadedCountdowns ?? await sessionRecoveryCountdowns(sessionId, conversationId);
     const visible = countdowns.find(row => row.kind === 'silence' && (row.visibleAt ?? 0) <= now && row.deadline > now);
     return visible ? { reason: 'silence', until: visible.deadline } : null;
   }
@@ -15510,28 +15623,67 @@ async function browserTabPolicy(
   openConversations: Set<string>,
   preloadedInputs?: Awaited<ReturnType<typeof listInputs>>
 ) {
-  // Existing cached metadata is the ownership index; never scan transcripts per browser poll.
-  const summaries = await listUsageSessions();
+  const inputs = preloadedInputs ?? await listInputs();
+  const swarm = swarmState();
+  const swarmAgents = swarm.agents;
+  const retainedWorkers = swarm.retainedWorkers ?? [];
+  const closableWorkers = closableWorkerConversations(0);
+  const supersededList = supersededSourceConversations();
+  const supersededSet = new Set(supersededList);
+  const extraConversations: string[] = [];
+  for (const agent of swarmAgents) {
+    if (agent.role === 'prime' && agent.conversationId && !openConversations.has(agent.conversationId)) {
+      extraConversations.push(agent.conversationId);
+    }
+  }
+  for (const worker of retainedWorkers) {
+    const owner = worker.primeConversationId;
+    if (owner && worker.revivable && worker.state === 'sleeping' && !openConversations.has(owner)) {
+      extraConversations.push(owner);
+    }
+  }
+  const summaryConversations: ReadonlySet<string> = extraConversations.length > 0
+    ? new Set([...openConversations, ...extraConversations])
+    : openConversations;
+  const decisionCandidates = inputs.filter(row => row.purpose === 'decision' && !row.lifetime &&
+    row.state === 'cancelled' && row.owner && row.conversationId && openConversations.has(row.conversationId) &&
+    isGoalDecisionChat(row.conversationId));
+  const extraDecisionIds = new Set<string>();
+  for (const row of decisionCandidates) {
+    if (row.decisionSourceSessionId) extraDecisionIds.add(row.decisionSourceSessionId);
+  }
+  const extraDecisionList = [...extraDecisionIds];
+  // Existing cached metadata is the ownership index; look up only open/swarm tabs in O(|openTabs|).
+  const summaries = await summariesForBrowserTabPolicy(summaryConversations, extraDecisionList[0] ?? null);
+  const summaryById = new Map(summaries.map(row => [row.id, row]));
+  if (extraDecisionList.length > 1) {
+    const missing = extraDecisionList.slice(1).filter(id => !summaryById.has(id));
+    if (missing.length > 0) {
+      const loaded = await Promise.all(missing.map(id => getSession(id)));
+      for (const source of loaded) if (source) summaryById.set(source.id, source);
+    }
+  }
   // A Compact & Resume destination is stamped `resume`, but it is the user's own chat moved to a
   // new conversation, not a page this app owns: idle cleanup must never close it (#1012). The
   // superseded source chat stays closable through supersededSourceConversations() below.
   const managed = new Set(summaries.filter(row => row.origin && row.origin.kind !== 'resume' && row.conversationId &&
     openConversations.has(row.conversationId)).map(row => row.conversationId!));
-  for (const id of [...supersededSourceConversations(), ...closableWorkerConversations(0)]) if (openConversations.has(id)) managed.add(id);
-  for (const agent of swarmState().agents) if (agent.conversationId && openConversations.has(agent.conversationId)) managed.add(agent.conversationId);
+  for (const id of supersededList) if (openConversations.has(id)) managed.add(id);
+  for (const id of closableWorkers) if (openConversations.has(id)) managed.add(id);
+  for (const agent of swarmAgents) if (agent.conversationId && openConversations.has(agent.conversationId)) managed.add(agent.conversationId);
   const protectedChats = new Set(nonDiscardableAgentConversations());
   for (const entry of pendingContinuations()) protectedChats.add(entry.from);
   // Recorder history can restore an unclosed old turn. Only the existing live-work grant,
   // running tools, automation/broker obligation and fresh page proof protect pruning.
   for (const [id, grant] of activeUntil) if (grant.until > Date.now()) protectedChats.add(id);
-  const inputs = preloadedInputs ?? await listInputs();
   // A cancelled send remains a tombstone, not a renderer lease. Only the durable
   // dedicated-helper role and exact claim permit retirement. Opening helpers have no
   // source yet; established helpers must still name a distinct existing source.
-  const cancelledDecisionClaims = inputs.filter(row => row.purpose === 'decision' && !row.lifetime &&
-    row.state === 'cancelled' && row.owner && row.conversationId && openConversations.has(row.conversationId) &&
-    isGoalDecisionChat(row.conversationId) && (!row.decisionSourceSessionId ||
-      summaries.some(source => source.id === row.decisionSourceSessionId && source.conversationId !== row.conversationId)));
+  const cancelledDecisionClaims = decisionCandidates.filter(row => {
+    if (!row.decisionSourceSessionId) return true;
+    const source = summaryById.get(row.decisionSourceSessionId);
+    return Boolean(source && source.conversationId !== row.conversationId);
+  });
   for (const row of cancelledDecisionClaims) managed.add(row.conversationId!);
   for (const row of inputs) if (!row.sessionId && row.purpose !== 'decision' && row.deliveredAt !== undefined && row.conversationId && openConversations.has(row.conversationId)) managed.add(row.conversationId);
   // A Gemini Prime/ordinary chat is the person's persistent workspace, not a
@@ -15542,7 +15694,7 @@ async function browserTabPolicy(
     row.conversationId && openConversations.has(row.conversationId) && normalizeChatProvider(row.provider) === 'gemini' &&
     row.origin?.kind !== 'worker' && row.origin?.kind !== 'helper' &&
     agentInfoForOwnedConversation(row.conversationId)?.role !== 'worker').map(row => row.conversationId!));
-  for (const agent of swarmState().agents) if (agent.role === 'prime' && agent.conversationId &&
+  for (const agent of swarmAgents) if (agent.role === 'prime' && agent.conversationId &&
       normalizeChatProvider(agent.provider) === 'gemini') retainedGemini.add(agent.conversationId);
   for (const id of retainedGemini) managed.delete(id);
   for (const id of [...managed, ...retainedGemini]) if (runningToolCalls(id) > 0 || goalActiveFor(id)) protectedChats.add(id);
@@ -15632,11 +15784,6 @@ async function browserTabPolicy(
   });
   const quietFor = (id: string, ms: number) => now - lastActivity.get(id)! >= ms;
   const idlePages = [...available, ...closableSleepingNonRevivable].filter(id => quietFor(id, 300_000));
-  const supersededList = supersededSourceConversations();
-  const supersededSet = new Set(supersededList);
-  const swarm = swarmState();
-  const swarmAgents = swarm.agents;
-  const retainedWorkers = swarm.retainedWorkers ?? [];
   const workerSet = new Set<string>();
   for (const agent of swarmAgents) {
     if (agent.role === 'worker' && agent.conversationId) workerSet.add(agent.conversationId);
@@ -15644,7 +15791,7 @@ async function browserTabPolicy(
   for (const worker of retainedWorkers) {
     if (worker.conversationId) workerSet.add(worker.conversationId);
   }
-  for (const id of closableWorkerConversations(0)) workerSet.add(id);
+  for (const id of closableWorkers) workerSet.add(id);
   for (const row of summaries) {
     if (!row.conversationId || !openConversations.has(row.conversationId)) continue;
     if (row.origin?.kind === 'worker' || agentInfoForOwnedConversation(row.conversationId)?.role === 'worker') {

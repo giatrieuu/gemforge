@@ -123,6 +123,10 @@ interface AttachmentCatalog {
   orderedIds: string[];
   current: Map<string, Set<string>>;
   historical: Map<string, Set<string>>;
+  /** Worker session ids grouped by `origin.fromSessionId` for O(children) descendant traversal. */
+  workerChildrenByParentSession: Map<string, Set<string>>;
+  /** Active or non-worker/non-helper Gemini session ids with a bound conversation id. */
+  geminiRetainedIds: Set<string>;
   /**
    * Whether this pass actually read every folder it enumerated.
    *
@@ -270,6 +274,20 @@ interface OpenSession {
   lastAccessedAt: number;
   /** Last validated serialized `meta.json` text written for this session (reused for `meta.backup.json`). */
   lastWrittenMetaJson?: string;
+  /** Cached `/activity` user-message headers keyed on `questionRevision` and active `conversationId`. */
+  activityHeaderCache?: {
+    questionRevision: number;
+    conversationId: string | null;
+    openingUserMessage: Extract<SessionEvent, { kind: 'user_message' }> | null;
+    resumeUserMessage: Extract<SessionEvent, { kind: 'user_message' }> | null;
+    resumeBoundary: number;
+  };
+  /** Stat-validated cache for `plan.json` (`plan: null` means absent or invalid at `stat`). */
+  planCache?: { stat: SessionFileStatSnapshot | null; plan: AgentPlan | null };
+  /** Stat-validated cache for `requests.json` (`unreadable: true` forces disk quarantine on write). */
+  userRequestsCache?: { stat: SessionFileStatSnapshot | null; requests: UserRequest[]; unreadable: boolean };
+  /** True once `messages/` directory creation succeeded for this live session entry. */
+  messagesDirReady?: boolean;
   /** Canonical messages and background calls, replaced by stable message/call identity. */
   messages: Map<string, CanonicalEvent>;
   /** Latest positive observation watermark per assistant message key, for turn_messages fencing. */
@@ -583,14 +601,26 @@ async function writeFileDurably(file: string, contents: string): Promise<void> {
  * Split out so a *staged* summary can be written before it is published into memory. That
  * ordering is what makes the compaction rebind safe to fail: see rebindSession.
  */
+function clearPendingMetaFlush(entry: OpenSession): void {
+  entry.metaDirty = false;
+  if (entry.metaTimer) {
+    clearTimeout(entry.metaTimer);
+    entry.metaTimer = null;
+  }
+}
+
 async function writeSummary(summary: SessionSummary, historySeq: number, cachedCurrentJson?: string): Promise<string> {
+  const persisted: PersistedSummary = { ...summary, [META_HISTORY_SEQ]: historySeq, [META_CANONICAL_PROJECTION]: 1, [META_TOKEN_ESTIMATE]: 1 };
+  const serialized = JSON.stringify(persisted, null, 2);
+  if (cachedCurrentJson !== undefined && serialized === cachedCurrentJson) {
+    return serialized;
+  }
   const dir = sessionDir(summary.id);
   const target = path.join(dir, 'meta.json');
   const backup = path.join(dir, 'meta.backup.json');
   const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
-  const persisted: PersistedSummary = { ...summary, [META_HISTORY_SEQ]: historySeq, [META_CANONICAL_PROJECTION]: 1, [META_TOKEN_ESTIMATE]: 1 };
-  const serialized = JSON.stringify(persisted, null, 2);
   await fs.mkdir(dir, { recursive: true });
+  let renamed = false;
   try {
     await writeFileDurably(tmp, serialized);
     // Preserve the last validated checkpoint. Never copy arbitrary corrupt bytes over the
@@ -606,22 +636,25 @@ async function writeSummary(summary: SessionSummary, historySeq: number, cachedC
       }
       if (backupJson !== null) {
         const backupTmp = `${backup}.${process.pid}.${randomUUID()}.tmp`;
+        let backupRenamed = false;
         try {
           await writeFileDurably(backupTmp, backupJson);
           await fs.rename(backupTmp, backup);
+          backupRenamed = true;
         } finally {
-          await fs.rm(backupTmp, { force: true }).catch(() => undefined);
+          if (!backupRenamed) await fs.rm(backupTmp, { force: true }).catch(() => undefined);
         }
       }
     } catch {
       // First write, or an already damaged primary. Keep any existing valid backup.
     }
     await fs.rename(tmp, target);
+    renamed = true;
     const liveEntry = open.get(summary.id);
     if (liveEntry) liveEntry.lastWrittenMetaJson = serialized;
     return serialized;
   } finally {
-    await fs.rm(tmp, { force: true }).catch(() => undefined);
+    if (!renamed) await fs.rm(tmp, { force: true }).catch(() => undefined);
   }
 }
 
@@ -632,7 +665,7 @@ async function writeMeta(entry: OpenSession): Promise<void> {
   // written keep the cached durable projection current too. Do not rebuild attachment maps:
   // rename/end/token changes do not change conversation ownership.
   publishCachedSummary(entry.summary, false);
-  entry.metaDirty = false;
+  clearPendingMetaFlush(entry);
 }
 
 function enqueueSessionOperation<T>(
@@ -1034,20 +1067,41 @@ async function readCanonicalMessages(id: string, aliasesCollapsed?: () => void):
 }
 
 async function writeCanonicalMessage(id: string, key: string, event: CanonicalEvent): Promise<void> {
-  const dir = path.join(sessionDir(id), 'messages');
-  await fs.mkdir(dir, { recursive: true });
-  const name = `${createHash('sha256').update(key).digest('hex')}.json`;
-  const target = path.join(dir, name);
-  const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
-  const text = JSON.stringify(event);
-  if (Buffer.byteLength(text, 'utf8') > MAX_CANONICAL_MESSAGE_BYTES) {
+  const payload = Buffer.from(JSON.stringify(event), 'utf8');
+  if (payload.byteLength > MAX_CANONICAL_MESSAGE_BYTES) {
     throw new Error('Canonical message is too large');
   }
+  const dir = path.join(sessionDir(id), 'messages');
+  const live = open.get(id);
+  const ensureDir = async (): Promise<void> => {
+    if (live?.messagesDirReady) return;
+    await fs.mkdir(dir, { recursive: true });
+    if (live) live.messagesDirReady = true;
+  };
+  const name = `${createHash('sha256').update(key).digest('hex')}.json`;
+  const target = path.join(dir, name);
+  const writeOnce = async (): Promise<void> => {
+    const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+    let renamed = false;
+    try {
+      await fs.writeFile(tmp, payload);
+      await fs.rename(tmp, target);
+      renamed = true;
+    } finally {
+      if (!renamed) await fs.rm(tmp, { force: true }).catch(() => undefined);
+    }
+  };
+  await ensureDir();
   try {
-    await fs.writeFile(tmp, text, 'utf8');
-    await fs.rename(tmp, target);
-  } finally {
-    await fs.rm(tmp, { force: true }).catch(() => undefined);
+    await writeOnce();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' && live?.messagesDirReady) {
+      live.messagesDirReady = false;
+      await ensureDir();
+      await writeOnce();
+      return;
+    }
+    throw error;
   }
 }
 
@@ -1070,10 +1124,42 @@ async function rebuildSummaryFromHistory(
   const rebuilt = emptySummary(id, 'Recovered session', null);
   let sawProjected = false;
   let historicalReturnReduction = 0;
-  const canonicalKeys = new Set(messages.keys());
   // Canonical shards are applied after the journal for token accounting. Response identity
   // instead follows original authored order; retain only the small identity fields here.
   const identities: Chronological[] = [];
+  const endedTurns = new Set<string>();
+  const finishAssistants: Array<{
+    event: Chronological;
+    workSeq: number;
+    finishTurnId: string;
+    activeTurnId: string | null;
+    lastTurnOutcome: SessionSummary['lastTurnOutcome'];
+    endedAtReplay: boolean;
+  }> = [];
+  const trackFinishAssistant = (event: SessionEvent): void => {
+    if (event.kind === 'turn_end' && event.turnId) endedTurns.add(event.turnId);
+    else if (event.kind === 'turn_start' && event.turnId) endedTurns.delete(event.turnId);
+    else if (event.kind === 'assistant_message' && rebuilt.finishTurn) {
+      finishAssistants.push({
+        event: {
+          seq: event.seq,
+          origin: event.origin,
+          time: event.time,
+          kind: event.kind,
+          turnId: event.turnId,
+          final: event.final,
+          state: event.state,
+          contentSeq: event.contentSeq,
+          settledAtSeq: event.settledAtSeq
+        },
+        workSeq: workSequence(event),
+        finishTurnId: rebuilt.finishTurn.turnId,
+        activeTurnId: rebuilt.activeTurnId ?? null,
+        lastTurnOutcome: rebuilt.lastTurnOutcome,
+        endedAtReplay: event.turnId ? endedTurns.has(event.turnId) : false
+      });
+    }
+  };
   const collectIdentity = (event: SessionEvent): void => {
     if (!['user_message', 'turn_start', 'turn_end', 'tool_call'].includes(event.kind)) return;
     identities.push({ seq: event.seq, origin: positionOf(event), time: event.time, kind: event.kind,
@@ -1092,10 +1178,8 @@ async function rebuildSummaryFromHistory(
       if (!event || typeof event.seq !== 'number' || typeof event.kind !== 'string') return;
       // Once a stable website message has a canonical shard, any old append-only snapshot with
       // the same identity is legacy storage for that same logical event, not another event.
-      if (
-        messageKey(event) &&
-        canonicalKeys.has(messageKey(event)!)
-      ) {
+      const key = messageKey(event);
+      if (key && messages.has(key)) {
         return;
       }
       if (!sawProjected) {
@@ -1114,7 +1198,8 @@ async function rebuildSummaryFromHistory(
           event.call.conversationId && event.call.conversationId !== checkpoint.conversationId) {
         historicalReturnReduction += Math.max(0, storedTextTokens(event.call.result) - MAX_TOOL_RESULT_TOKENS);
       }
-      applyToSummary(rebuilt, event);
+      applyToSummary(rebuilt, event, { skipTurnIdentity: true });
+      trackFinishAssistant(event);
       collectIdentity(event);
       sawProjected = true;
     } catch {
@@ -1150,7 +1235,8 @@ async function rebuildSummaryFromHistory(
       rebuilt.startedAt = message.time;
       rebuilt.updatedAt = message.time;
     }
-    applyToSummary(rebuilt, message);
+    applyToSummary(rebuilt, message, { skipTurnIdentity: true });
+    trackFinishAssistant(message);
     collectIdentity(message);
     sawProjected = true;
   }
@@ -1159,7 +1245,24 @@ async function rebuildSummaryFromHistory(
   }
 
   rebuilt.timelineTurns = {}; rebuilt.requestTurns = {}; rebuilt.nativeQuestion = null;
-  for (const event of identities.sort((a, b) => positionOf(a) - positionOf(b))) applyTurnIdentity(rebuilt, event);
+  for (const event of identities.sort((a, b) => positionOf(a) - positionOf(b))) applyTurnIdentity(rebuilt, event, true);
+  if (rebuilt.finishTurn && finishAssistants.length > 0) {
+    const orderedTurns = Object.entries(rebuilt.timelineTurns).sort(([, a], [, b]) => a.origin - b.origin);
+    for (const item of finishAssistants) {
+      if (item.finishTurnId !== rebuilt.finishTurn.turnId) continue;
+      const resolvedTurn = effectiveFinalTurnId(rebuilt.timelineTurns, item.event, orderedTurns);
+      if (resolvedTurn && resolvedTurn !== rebuilt.finishTurn.turnId) continue;
+      const isPartial = item.event.final !== true && item.event.state !== 'final';
+      const ended = resolvedTurn
+        ? (resolvedTurn === item.event.turnId ? item.endedAtReplay : rebuilt.timelineTurns[resolvedTurn]?.endOrigin !== undefined)
+        : false;
+      if (isPartial && resolvedTurn && item.activeTurnId !== resolvedTurn && ended &&
+          (item.lastTurnOutcome === 'completed' || item.lastTurnOutcome === 'stopped')) continue;
+      if (item.workSeq > rebuilt.finishTurn.workSeq) {
+        rebuilt.finishTurn = { ...rebuilt.finishTurn, workSeq: item.workSeq };
+      }
+    }
+  }
 
   const summary = checkpoint
     ? {
@@ -1377,7 +1480,11 @@ function noteFinishWork(summary: SessionSummary, event: SessionEvent): void {
 
 /** The first line of an answer with its Markdown marks taken off, at most 200 characters, or null. */
 export function answerLine(text: string): string | null {
-  for (const raw of text.split('\n')) {
+  let pos = 0;
+  while (pos <= text.length) {
+    const nl = text.indexOf('\n', pos);
+    const raw = nl < 0 ? text.slice(pos) : text.slice(pos, nl);
+    pos = nl < 0 ? text.length + 1 : nl + 1;
     // A code fence's marker, on the raw line: stripping inline marks first would turn ``` into `.
     if (/^\s*(?:```|~~~)/.test(raw)) continue;
     const line = raw
@@ -1397,8 +1504,8 @@ function sessionAnswerLine(summary: SessionSummary, text: string): string | null
     : answerLine(text);
 }
 
-function applyToSummary(summary: SessionSummary, event: SessionEvent): void {
-  applyTurnIdentity(summary, event);
+function applyToSummary(summary: SessionSummary, event: SessionEvent, options?: { skipTurnIdentity?: boolean }): void {
+  if (!options?.skipTurnIdentity) applyTurnIdentity(summary, event);
   summary.events += 1;
   // Never backwards. A tool call is written once the app knows which chat it belongs to,
   // which can be after the page has already reported the end of the turn it ran in, and
@@ -1482,7 +1589,7 @@ function applyToSummary(summary: SessionSummary, event: SessionEvent): void {
     if (event.finishControl) finish.conversationId = event.finishControl.conversationId;
     if (event.finishControl?.state === 'released') finish.released = true;
   }
-  noteFinishWork(summary, event);
+  if (!options?.skipTurnIdentity || event.kind !== 'assistant_message') noteFinishWork(summary, event);
   if (event.kind === 'turn_end' && (!event.turnId || summary.activeTurnId === event.turnId)) summary.activeTurnId = null;
   if (event.kind === 'handoff') {
     summary.lastHandoffId = event.handoffId;
@@ -1560,8 +1667,9 @@ export async function refuseAutomaticCompactionNow(id: string, conversationId: s
     if (entry.summary.conversationId !== conversationId ||
         (entry.summary.activeTurnId && entry.summary.activeTurnId !== turnId)) return;
     const staged = { ...entry.summary, autoCompactionRefusal: { conversationId, turnId } };
-    await writeSummary(staged, entry.historySeq);
+    entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     entry.summary = staged;
+    clearPendingMetaFlush(entry);
     publishAttachmentSummary(staged);
   });
 }
@@ -1651,13 +1759,15 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
       }
       entry.nextSeq += 1;
       entry.tail.push(full);
+      let evictedUser = false;
       if (entry.tail.length > MAX_EVENT_TAIL) {
         const removed = entry.tail.splice(0, entry.tail.length - MAX_EVENT_TAIL);
         entry.tailFrom = removed[removed.length - 1]!.seq + 1;
+        evictedUser = removed.some(event => event.kind === 'user_message');
       }
       entry.journalWriting = false;
       applyToSummary(entry.summary, full);
-      if (full.kind === 'user_message' || entry.summary.timelineTurns !== prevTurns) {
+      if (evictedUser || full.kind === 'user_message' || entry.summary.timelineTurns !== prevTurns) {
         entry.questionRevision = allocateQuestionRevision();
       }
       entry.historySeq = full.seq;
@@ -1693,12 +1803,20 @@ export function upsertMessageEvent(
       // UUID stays identical. Preserve the first canonical anchor on that exact
       // evidence; never collapse distinct authored segments by working-turn tuple
       // or matching text. Legacy observations without a provider UUID keep their key.
-      const providerMessageId = event.kind === 'assistant_message' ? event.providerMessageId : undefined;
-      const providerMatches = providerMessageId
-        ? [...entry.messages.entries()].filter(([, candidate]) => candidate.kind === 'assistant_message' &&
-            candidate.providerMessageId === providerMessageId)
-        : [];
-      const key = !entry.messages.has(directKey) && providerMatches.length === 1 ? providerMatches[0]![0] : directKey;
+      let key = directKey;
+      if (!entry.messages.has(directKey) && event.kind === 'assistant_message' && event.providerMessageId) {
+        const providerMessageId = event.providerMessageId;
+        let matchKey: string | undefined;
+        let matchCount = 0;
+        for (const [candidateKey, candidate] of entry.messages) {
+          if (candidate.kind === 'assistant_message' && candidate.providerMessageId === providerMessageId) {
+            matchKey = candidateKey;
+            matchCount += 1;
+            if (matchCount > 1) break;
+          }
+        }
+        if (matchCount === 1 && matchKey) key = matchKey;
+      }
       const candidate = entry.messages.get(key);
       const previous = candidate?.kind === 'tool_call' ? undefined : candidate;
       // Confirmation follows a history read. A native revision may have queued since
@@ -1958,9 +2076,17 @@ export function upsertMessageEvent(
           const wasFinal = previous.kind === 'assistant_message' && (previous.final === true || previous.state === 'final');
           // Same first line is not same owner: an older message with an identical line must not take over the
           // dock's line from a newer final answer (CodeRabbit on #2099), so it also has to be the newest final.
-          const newestFinal = !([...entry.messages.values()].some(other => other !== full && other.kind === 'assistant_message' &&
-            (other.final === true || other.state === 'final') && other.time > full.time));
-          const showsThis = newestFinal && previous.kind === 'assistant_message' && entry.summary.lastAnswerLine === sessionAnswerLine(entry.summary, previous.message.text);
+          let newestFinal = true;
+          if (wasFinal) {
+            for (const other of entry.messages.values()) {
+              if (other !== full && other.kind === 'assistant_message' &&
+                  (other.final === true || other.state === 'final') && other.time > full.time) {
+                newestFinal = false;
+                break;
+              }
+            }
+          }
+          const showsThis = wasFinal && newestFinal && previous.kind === 'assistant_message' && entry.summary.lastAnswerLine === sessionAnswerLine(entry.summary, previous.message.text);
           if (wasFinal ? showsThis : nextEvent.time >= (entry.summary.lastAssistantFinalAt ?? 0)) {
             entry.summary.lastAnswerLine = sessionAnswerLine(entry.summary, full.message.text);
           }
@@ -2295,11 +2421,13 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
   );
   if (active && ((options.from !== undefined && (from >= active.nextSeq || from >= active.tailFrom)) || activeTailVerified)) {
     if (options.from !== undefined && from >= active.nextSeq) return [];
-    const canonicalKeys = new Set(active.messages.keys());
     const cached: SessionEvent[] = [];
     for (const parsed of active.tail) {
       if (parsed.seq < from) continue;
-      if (options.from === undefined && messageKey(parsed) && canonicalKeys.has(messageKey(parsed)!)) continue;
+      if (options.from === undefined) {
+        const key = messageKey(parsed);
+        if (key && active.messages.has(key)) continue;
+      }
       if (options.kinds && !options.kinds.includes(parsed.kind)) continue;
       if (options.agent && parsed.agent !== options.agent) continue;
       cached.push(parsed);
@@ -2345,11 +2473,11 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
   // Read the canonical overlay after the asynchronous scan, just as after the old whole-file
   // read. A message revised while the journal is read must still replace its legacy snapshots.
   const messages = active?.messages ?? (await readCanonicalMessages(sessionId));
-  const canonicalKeys = new Set(messages.keys());
   const out = journal.filter(parsed => {
     // Once a message has a canonical record, a pre-1.8 append-only snapshot with the same
     // ChatGPT identity is legacy journal history, not another transcript item.
-    if (messageKey(parsed) && canonicalKeys.has(messageKey(parsed)!)) {
+    const key = messageKey(parsed);
+    if (key && messages.has(key)) {
       return false;
     }
     return true;
@@ -2441,29 +2569,52 @@ function selectRecentFromTail(
     !options.kinds || options.kinds.includes('user_message') || options.kinds.includes('assistant_message') ||
     options.kinds.includes('native_image') || options.kinds.includes('tool_call');
   const messages = needsMessages ? active.messages : new Map<string, CanonicalEvent>();
-  const canonicalKeys = new Set(messages.keys());
   const legacyMessageKeys = new Set<string>();
   const rawTail: SessionEvent[] = [];
   let replaced = 0;
+  let oldestIndex = -1;
+  let oldestSeq = Number.POSITIVE_INFINITY;
+  const recomputeOldest = (): void => {
+    oldestIndex = 0;
+    oldestSeq = sequence(rawTail[0]!);
+    for (let j = 1; j < rawTail.length; j++) {
+      const s = sequence(rawTail[j]!);
+      if (s <= oldestSeq) {
+        oldestSeq = s;
+        oldestIndex = j;
+      }
+    }
+  };
   for (let i = active.tail.length - 1; i >= 0; i--) {
     const parsed = active.tail[i]!;
-    const oldest = !forward && rawTail.length === cap
-      ? rawTail.reduce((a, b) => sequence(a) < sequence(b) ? a : b) : undefined;
-    if (oldest && parsed.seq < sequence(oldest)) break;
+    const full = !forward && rawTail.length === cap;
+    if (full && parsed.seq < oldestSeq) break;
     if (forward && parsed.seq <= options.after!) break;
-    if (options.before !== undefined && sequence(parsed) >= options.before) continue;
-    if (forward && sequence(parsed) <= options.after!) continue;
+    const parsedSeq = sequence(parsed);
+    if (full && parsedSeq <= oldestSeq) continue;
+    if (options.before !== undefined && parsedSeq >= options.before) continue;
+    if (forward && parsedSeq <= options.after!) continue;
     if (options.kinds && !options.kinds.includes(parsed.kind)) continue;
     if (options.agent && parsed.agent !== options.agent) continue;
     if (options.acceptEvent && !options.acceptEvent(parsed)) continue;
     const key = messageKey(parsed);
     if (key) {
-      if (canonicalKeys.has(key) || legacyMessageKeys.has(key)) continue;
+      if (messages.has(key) || legacyMessageKeys.has(key)) continue;
       legacyMessageKeys.add(key);
     }
-    if (rawTail.length < cap) rawTail.push(parsed);
-    else if (forward) rawTail[replaced++ % cap] = parsed;
-    else if (oldest && sequence(parsed) > sequence(oldest)) rawTail[rawTail.indexOf(oldest)] = parsed;
+    if (rawTail.length < cap) {
+      const idx = rawTail.length;
+      rawTail.push(parsed);
+      if (!forward && parsedSeq <= oldestSeq) {
+        oldestSeq = parsedSeq;
+        oldestIndex = idx;
+      }
+    } else if (forward) {
+      rawTail[replaced++ % cap] = parsed;
+    } else if (parsedSeq > oldestSeq) {
+      rawTail[oldestIndex] = parsed;
+      recomputeOldest();
+    }
   }
   const candidates: SessionEvent[] = [...rawTail];
   for (const message of messages.values()) {
@@ -3042,7 +3193,6 @@ async function readRecentEventsFromDisk(
     !options.kinds || options.kinds.includes('user_message') || options.kinds.includes('assistant_message') ||
     options.kinds.includes('native_image') || options.kinds.includes('tool_call');
   const messages = needsMessages ? active?.messages ?? (await readCanonicalMessages(sessionId)) : new Map<string, CanonicalEvent>();
-  const canonicalKeys = new Set(messages.keys());
   // Pre-canonical sessions could append every streaming revision of one stable website
   // message to events.jsonl. This reader builds a *presentation* tail, so those revisions are
   // one logical row here just as a canonical message is one row today. Because the journal is
@@ -3053,6 +3203,19 @@ async function readRecentEventsFromDisk(
   const sequence = options.byResidence ? residenceOf : options.orderByOrigin ? positionOf : workSequence;
   const forward = options.after !== undefined;
   let replaced = 0;
+  let oldestIndex = -1;
+  let oldestSeq = Number.POSITIVE_INFINITY;
+  const recomputeOldest = (): void => {
+    oldestIndex = 0;
+    oldestSeq = sequence(rawTail[0]!);
+    for (let j = 1; j < rawTail.length; j++) {
+      const s = sequence(rawTail[j]!);
+      if (s <= oldestSeq) {
+        oldestSeq = s;
+        oldestIndex = j;
+      }
+    }
+  };
   let reachedStart = false;
   const scanning = () => !reachedStart;
   let damaged = 0;
@@ -3085,27 +3248,36 @@ async function readRecentEventsFromDisk(
     }
     // A late label/status revision can have an old work sequence. Filling the
     // row cap with it is not proof that we reached the newest actual work.
-    const oldest = !forward && rawTail.length === cap
-      ? rawTail.reduce((a, b) => sequence(a) < sequence(b) ? a : b) : undefined;
-    if (oldest && parsed.seq < sequence(oldest)) { reachedStart = true; return; }
+    const full = !forward && rawTail.length === cap;
+    if (full && parsed.seq < oldestSeq) { reachedStart = true; return; }
     // Journal sequence is append ordered. Canonical revisions are joined below;
     // crossing the forward origin boundary retires this backwards scan.
     if (forward && parsed.seq <= options.after!) { reachedStart = true; return; }
-    if (options.before !== undefined && sequence(parsed) >= options.before) return;
-    if (forward && sequence(parsed) <= options.after!) return;
+    const parsedSeq = sequence(parsed);
+    if (full && parsedSeq <= oldestSeq) return;
+    if (options.before !== undefined && parsedSeq >= options.before) return;
+    if (forward && parsedSeq <= options.after!) return;
     if (options.kinds && !options.kinds.includes(parsed.kind)) return;
     if (options.agent && parsed.agent !== options.agent) return;
     if (options.acceptEvent && !options.acceptEvent(parsed)) return;
-    if (messageKey(parsed)) {
-      const key = messageKey(parsed);
-      if (key) {
-        if (canonicalKeys.has(key) || legacyMessageKeys.has(key)) return;
-        legacyMessageKeys.add(key);
-      }
+    const key = messageKey(parsed);
+    if (key) {
+      if (messages.has(key) || legacyMessageKeys.has(key)) return;
+      legacyMessageKeys.add(key);
     }
-    if (rawTail.length < cap) rawTail.push(parsed);
-    else if (forward) rawTail[replaced++ % cap] = parsed;
-    else if (oldest && sequence(parsed) > sequence(oldest)) rawTail[rawTail.indexOf(oldest)] = parsed;
+    if (rawTail.length < cap) {
+      const idx = rawTail.length;
+      rawTail.push(parsed);
+      if (!forward && parsedSeq <= oldestSeq) {
+        oldestSeq = parsedSeq;
+        oldestIndex = idx;
+      }
+    } else if (forward) {
+      rawTail[replaced++ % cap] = parsed;
+    } else if (parsedSeq > oldestSeq) {
+      rawTail[oldestIndex] = parsed;
+      recomputeOldest();
+    }
   };
 
   const file = path.join(sessionDir(sessionId), 'events.jsonl');
@@ -3170,12 +3342,80 @@ async function readRecentEventsFromDisk(
 /** Browser projection joins committed writes without forcing the debounced metadata to disk.
  * A cold store hydrates one bounded journal tail. Thereafter the existing append/message owners
  * maintain it, including revisions whose origin is older than the browser cursor. */
+function resolveActivityHeaders(entry: OpenSession): NonNullable<OpenSession['activityHeaderCache']> {
+  const cached = entry.activityHeaderCache;
+  if (cached && cached.questionRevision === entry.questionRevision && cached.conversationId === entry.summary.conversationId) {
+    return cached;
+  }
+  let openingUserMessage: Extract<SessionEvent, { kind: 'user_message' }> | null = null;
+  let resumeUserMessage: Extract<SessionEvent, { kind: 'user_message' }> | null = null;
+  const considerUser = (event: SessionEvent): void => {
+    if (event.kind !== 'user_message') return;
+    const position = event.origin ?? event.seq;
+    if (!openingUserMessage) {
+      openingUserMessage = event;
+    } else {
+      const openPos = openingUserMessage.origin ?? openingUserMessage.seq;
+      if (position < openPos || (position === openPos && event.seq < openingUserMessage.seq)) {
+        openingUserMessage = event;
+      }
+    }
+    if (continuationMarkerOf(event.message.text)?.kind === 'RESUME') {
+      if (!resumeUserMessage) {
+        resumeUserMessage = event;
+      } else {
+        const resumePos = resumeUserMessage.origin ?? resumeUserMessage.seq;
+        if (position > resumePos || (position === resumePos && event.seq < resumeUserMessage.seq)) {
+          resumeUserMessage = event;
+        }
+      }
+    }
+  };
+  for (const event of entry.tail) considerUser(event);
+  for (const event of entry.messages.values()) considerUser(event);
+  const resumeRow = resumeUserMessage as Extract<SessionEvent, { kind: 'user_message' }> | null;
+  const header: NonNullable<OpenSession['activityHeaderCache']> = {
+    questionRevision: entry.questionRevision,
+    conversationId: entry.summary.conversationId,
+    openingUserMessage,
+    resumeUserMessage: resumeRow,
+    resumeBoundary: resumeRow ? resumeRow.origin ?? resumeRow.seq : 0
+  };
+  entry.activityHeaderCache = header;
+  return header;
+}
+
 export async function readActivityEvents(sessionId: string, since: number, limit = 1200): Promise<{
   events: SessionEvent[]; reset: boolean; resumeBoundary: number;
   geminiTranscriptAnchors?: Array<{ role: 'user' | 'assistant'; digest: string; renderDigest?: string; partial?: true }>;
   openingUserMessage: Extract<SessionEvent, { kind: 'user_message' }> | null;
   resumeUserMessage: Extract<SessionEvent, { kind: 'user_message' }> | null;
 }> {
+  const cursor = Number.isFinite(since) ? Math.max(0, since) : 0;
+  const openEntry = open.get(sessionId);
+  if (
+    openEntry &&
+    openEntry.activityHydrated &&
+    openEntry.journalStatKnown &&
+    !openEntry.tailHydration &&
+    openEntry.pendingWrites === 0 &&
+    cursor > 0 &&
+    cursor >= openEntry.nextSeq &&
+    cursor >= openEntry.tailFrom &&
+    openEntry.activityHeaderCache &&
+    openEntry.activityHeaderCache.questionRevision === openEntry.questionRevision &&
+    openEntry.activityHeaderCache.conversationId === openEntry.summary.conversationId
+  ) {
+    openEntry.lastAccessedAt = Date.now();
+    const header = openEntry.activityHeaderCache;
+    return {
+      events: [],
+      reset: false,
+      resumeBoundary: header.resumeBoundary,
+      openingUserMessage: header.openingUserMessage,
+      resumeUserMessage: header.resumeUserMessage
+    };
+  }
   const entry = await ensureOpen(sessionId);
   return enqueueSessionOperation(entry, 'activity read', async () => {
     if (entry.tailHydration) await entry.tailHydration;
@@ -3183,23 +3423,37 @@ export async function readActivityEvents(sessionId: string, since: number, limit
       await hydrateEntryTail(sessionId, entry, { populateOnUnstable: true });
     }
     const cap = Math.max(1, Math.min(MAX_EVENT_TAIL, Math.floor(limit)));
-    const cursor = Number.isFinite(since) ? Math.max(0, since) : 0;
-    const candidates = [...entry.tail, ...entry.messages.values()].sort((a, b) => a.seq - b.seq);
     const reset = cursor < entry.tailFrom && !(cursor === 0 && entry.tailFrom === 1);
-    const selected = reset || cursor === 0
-      ? candidates.filter((event) => !(event.kind === 'assistant_message' && event.retracted === true)).slice(-cap)
-      : candidates.filter((event) => event.seq >= cursor).slice(0, cap);
     // All canonical messages remain authoritative after tail eviction and message revision.
-    let openingUserMessage: Extract<SessionEvent, { kind: 'user_message' }> | null = null;
-    let resumeUserMessage: Extract<SessionEvent, { kind: 'user_message' }> | null = null;
-    for (const event of candidates) {
-      if (event.kind !== 'user_message') continue;
-      const position = event.origin ?? event.seq;
-      if (!openingUserMessage || position < (openingUserMessage.origin ?? openingUserMessage.seq)) openingUserMessage = event;
-      if (continuationMarkerOf(event.message.text)?.kind === 'RESUME' &&
-          (!resumeUserMessage || position > (resumeUserMessage.origin ?? resumeUserMessage.seq))) resumeUserMessage = event;
+    const { openingUserMessage, resumeUserMessage, resumeBoundary } = resolveActivityHeaders(entry);
+    if (cursor > 0 && !reset) {
+      const delta: SessionEvent[] = [];
+      let low = 0;
+      let high = entry.tail.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (entry.tail[mid]!.seq < cursor) low = mid + 1;
+        else high = mid;
+      }
+      for (let i = low; i < entry.tail.length; i++) delta.push(entry.tail[i]!);
+      for (const message of entry.messages.values()) {
+        if (message.seq >= cursor) delta.push(message);
+      }
+      const selected = delta.length > 1
+        ? delta.sort((a, b) => a.seq - b.seq).slice(0, cap)
+        : delta.slice(0, cap);
+      return {
+        events: selected.length === 0
+          ? []
+          : chronological(projectTimeline(selected, entry.summary.timelineTurns, entry.summary.requestTurns, entry.messages.values())),
+        reset: false,
+        resumeBoundary,
+        openingUserMessage,
+        resumeUserMessage
+      };
     }
-    const resumeBoundary = resumeUserMessage ? resumeUserMessage.origin ?? resumeUserMessage.seq : 0;
+    const candidates = [...entry.tail, ...entry.messages.values()].sort((a, b) => a.seq - b.seq);
+    const selected = candidates.filter((event) => !(event.kind === 'assistant_message' && event.retracted === true)).slice(-cap);
     // The activity cursor covers the journal suffix, not canonical message
     // shards. A reset can therefore be true even for a two-message chat.
     // Derive the complete ordered prefix from canonical rows, independently
@@ -3455,7 +3709,7 @@ export function rewriteUnattributedToolCalls(
       entry.journalStat = rewrittenStat;
       entry.journalStatKnown = true;
     }
-    entry.metaDirty = false;
+    clearPendingMetaFlush(entry);
     return { retained: retainedCalls.length, deleted: false };
   });
 }
@@ -3726,10 +3980,25 @@ function removeAttachment(map: Map<string, Set<string>>, conversationId: string,
   if (ids.size === 0) map.delete(conversationId);
 }
 
+function workerParentOf(summary: SessionSummary): string | null {
+  return summary.origin?.kind === 'worker' && summary.origin.fromSessionId
+    ? summary.origin.fromSessionId
+    : null;
+}
+
+function isGeminiRetainedSummary(summary: SessionSummary): boolean {
+  if (!summary.conversationId || normalizeChatProvider(summary.provider) !== 'gemini') return false;
+  return summary.endedAt === null || summary.activeTurnId !== null ||
+    (summary.origin?.kind !== 'worker' && summary.origin?.kind !== 'helper');
+}
+
 function indexSummary(catalog: AttachmentCatalog, summary: SessionSummary): void {
   catalog.summaries.set(summary.id, { ...summary, chatIds: [...summary.chatIds], agents: [...summary.agents] });
   if (summary.conversationId) addAttachment(catalog.current, summary.conversationId, summary.id);
   for (const chatId of summary.chatIds) addAttachment(catalog.historical, chatId, summary.id);
+  const parentId = workerParentOf(summary);
+  if (parentId) addAttachment(catalog.workerChildrenByParentSession, parentId, summary.id);
+  if (isGeminiRetainedSummary(summary)) catalog.geminiRetainedIds.add(summary.id);
 }
 
 function unindexSummary(catalog: AttachmentCatalog, summary: SessionSummary): void {
@@ -3738,6 +4007,9 @@ function unindexSummary(catalog: AttachmentCatalog, summary: SessionSummary): vo
   if (orderedAt >= 0) catalog.orderedIds.splice(orderedAt, 1);
   if (summary.conversationId) removeAttachment(catalog.current, summary.conversationId, summary.id);
   for (const chatId of summary.chatIds) removeAttachment(catalog.historical, chatId, summary.id);
+  const parentId = workerParentOf(summary);
+  if (parentId) removeAttachment(catalog.workerChildrenByParentSession, parentId, summary.id);
+  catalog.geminiRetainedIds.delete(summary.id);
 }
 
 function insertSummaryOrder(catalog: AttachmentCatalog, summary: SessionSummary): void {
@@ -3756,6 +4028,15 @@ function insertSummaryOrder(catalog: AttachmentCatalog, summary: SessionSummary)
 function publishCachedSummary(summary: SessionSummary, reorder: boolean): void {
   const catalog = attachmentCatalog;
   if (!catalog) return;
+  const previous = catalog.summaries.get(summary.id);
+  const prevParent = previous ? workerParentOf(previous) : null;
+  const nextParent = workerParentOf(summary);
+  if (prevParent !== nextParent) {
+    if (prevParent) removeAttachment(catalog.workerChildrenByParentSession, prevParent, summary.id);
+    if (nextParent) addAttachment(catalog.workerChildrenByParentSession, nextParent, summary.id);
+  }
+  if (isGeminiRetainedSummary(summary)) catalog.geminiRetainedIds.add(summary.id);
+  else catalog.geminiRetainedIds.delete(summary.id);
   const clone = { ...summary, chatIds: [...summary.chatIds], agents: [...summary.agents] };
   catalog.summaries.set(summary.id, clone);
   if (!reorder) return;
@@ -3794,7 +4075,15 @@ function publishClosedSummary(summary: SessionSummary): void {
 }
 
 function newAttachmentCatalog(): AttachmentCatalog {
-  return { summaries: new Map(), orderedIds: [], current: new Map(), historical: new Map(), complete: true };
+  return {
+    summaries: new Map(),
+    orderedIds: [],
+    current: new Map(),
+    historical: new Map(),
+    workerChildrenByParentSession: new Map(),
+    geminiRetainedIds: new Set(),
+    complete: true
+  };
 }
 
 /**
@@ -4013,6 +4302,92 @@ export async function listAllSessions(): Promise<SessionSummary[]> {
 /** Uncapped authoritative catalog plus live projections, without reopening every metadata file. */
 export async function indexedSessions(): Promise<SessionSummary[]> {
   return readEverySummary();
+}
+
+/**
+ * Targeted slice of authoritative summaries for `browserTabPolicy`, resolved directly from
+ * `attachmentCatalog` + the live `open` overlay without cloning or sorting closed historical
+ * ChatGPT/AGY sessions.
+ */
+export async function summariesForBrowserTabPolicy(
+  openConversations: ReadonlySet<string>,
+  extraSessionId?: string | null,
+): Promise<SessionSummary[]> {
+  const catalog = await ensureAttachmentCatalog();
+  const selected = new Map<string, SessionSummary>();
+  const includeById = (id: string, requireOpenConversation = false): void => {
+    if (!id || selected.has(id)) return;
+    const summary = open.get(id)?.summary ?? catalog.summaries.get(id);
+    if (!summary) return;
+    if (requireOpenConversation && (!summary.conversationId || !openConversations.has(summary.conversationId))) return;
+    selected.set(id, summary);
+  };
+  for (const conversationId of openConversations) {
+    const ids = catalog.current.get(conversationId);
+    if (!ids) continue;
+    for (const id of ids) includeById(id, true);
+  }
+  if (extraSessionId) includeById(extraSessionId);
+  for (const id of catalog.geminiRetainedIds) {
+    if (selected.has(id)) continue;
+    const summary = open.get(id)?.summary ?? catalog.summaries.get(id);
+    if (summary && isGeminiRetainedSummary(summary)) selected.set(id, summary);
+  }
+  for (const entry of open.values()) {
+    const summary = entry.summary;
+    if (selected.has(summary.id)) continue;
+    if ((summary.conversationId && openConversations.has(summary.conversationId)) ||
+        isGeminiRetainedSummary(summary)) {
+      selected.set(summary.id, summary);
+    }
+  }
+  return [...selected.values()].map((summary) => ({ ...summary })).sort(compareSummariesNewestFirst);
+}
+
+/**
+ * Breadth-first descendant worker sessions rooted at `rootSessionId`, using the incremental
+ * `workerChildrenByParentSession` index plus the live `open` overlay (O(actual worker children)).
+ * Matches `bridge.ts` `family.slice(1)` semantics (up to `limit` descendants, newest-first per level).
+ */
+export async function workerDescendantSessions(
+  rootSessionId: string,
+  limit = 50,
+): Promise<Array<{ id: string; title: string }>> {
+  const cap = Math.max(0, Math.floor(limit));
+  if (!rootSessionId || cap === 0) return [];
+  const catalog = await ensureAttachmentCatalog();
+  const seen = new Set<string>([rootSessionId]);
+  const family: string[] = [rootSessionId];
+  const out: Array<{ id: string; title: string }> = [];
+  for (let index = 0; index < family.length && out.length < cap; index++) {
+    const parentId = family[index]!;
+    const catalogIds = catalog.workerChildrenByParentSession.get(parentId);
+    let childIds: Set<string> | undefined = catalogIds ? new Set(catalogIds) : undefined;
+    for (const entry of open.values()) {
+      const origin = entry.summary.origin;
+      if (origin?.kind === 'worker' && origin.fromSessionId === parentId) {
+        if (!childIds) childIds = new Set();
+        childIds.add(entry.summary.id);
+      }
+    }
+    if (!childIds || childIds.size === 0) continue;
+    const children: SessionSummary[] = [];
+    for (const childId of childIds) {
+      if (seen.has(childId)) continue;
+      const summary = open.get(childId)?.summary ?? catalog.summaries.get(childId);
+      if (summary?.origin?.kind === 'worker' && summary.origin.fromSessionId === parentId) {
+        children.push(summary);
+      }
+    }
+    if (children.length > 1) children.sort(compareSummariesNewestFirst);
+    for (const child of children) {
+      if (out.length >= cap) break;
+      seen.add(child.id);
+      family.push(child.id);
+      out.push({ id: child.id, title: child.title ?? '' });
+    }
+  }
+  return out;
 }
 
 /**
@@ -4235,10 +4610,30 @@ async function readPlanFile(id: string): Promise<AgentPlan | null> {
   }
 }
 
+function clonePlan(plan: AgentPlan | null): AgentPlan | null {
+  return plan ? structuredClone(plan) : null;
+}
+
 export async function readSessionPlan(id: string): Promise<AgentPlan | null> {
   assertSessionId(id);
   await open.get(id)?.queue;
-  return readPlanFile(id);
+  const entry = open.get(id);
+  const target = path.join(sessionDir(id), 'plan.json');
+  if (entry?.planCache) {
+    const currentStat = await statRegularFileStrict(target);
+    if (currentStat !== 'error' && sameFileStat(currentStat, entry.planCache.stat)) {
+      return clonePlan(entry.planCache.plan);
+    }
+  }
+  const statBefore = entry ? await statRegularFileStrict(target) : 'error';
+  const plan = await readPlanFile(id);
+  if (entry && open.get(id) === entry && statBefore !== 'error') {
+    const statAfter = await statRegularFileStrict(target);
+    entry.planCache = statAfter !== 'error' && sameFileStat(statBefore, statAfter)
+      ? { stat: statAfter, plan: clonePlan(plan) }
+      : undefined;
+  }
+  return plan;
 }
 
 export async function updateSessionPlan(
@@ -4258,16 +4653,28 @@ export async function updateSessionPlan(
         typeof retiredAt !== 'number' || !Number.isFinite(recovery.storedAt) || recovery.storedAt < 0 ||
         Math.max(startedAt, recovery.storedAt) >= retiredAt) return false;
     }
-    const previous = await readPlanFile(id);
-    if (previous && previous.updatedAt > startedAt) return false;
     const target = path.join(sessionDir(id), 'plan.json');
+    let previous: AgentPlan | null;
+    if (entry.planCache) {
+      const currentStat = await statRegularFileStrict(target);
+      previous = currentStat !== 'error' && sameFileStat(currentStat, entry.planCache.stat)
+        ? entry.planCache.plan
+        : await readPlanFile(id);
+    } else {
+      previous = await readPlanFile(id);
+    }
+    if (previous && previous.updatedAt > startedAt) return false;
     const temporary = `${target}.${randomUUID()}.tmp`;
+    let renamed = false;
     try {
       await fs.writeFile(temporary, bytes, 'utf8');
       await fs.rename(temporary, target);
+      renamed = true;
     } finally {
-      await fs.rm(temporary, { force: true }).catch(() => undefined);
+      if (!renamed) await fs.rm(temporary, { force: true }).catch(() => undefined);
     }
+    const writtenStat = await statRegularFileStrict(target);
+    entry.planCache = writtenStat !== 'error' ? { stat: writtenStat, plan: clonePlan(plan) } : undefined;
     return true;
   });
 }
@@ -4287,7 +4694,11 @@ const MAX_USER_REQUESTS_BYTES = 32 * 1024 * 1024;
 /** Sessions whose damaged steps file was already reported; the screen reads it every few hundred ms. */
 const unreadableUserRequests = new Set<string>();
 
-async function readUserRequestsFile(id: string, quarantine = false): Promise<UserRequest[]> {
+function cloneUserRequests(requests: UserRequest[]): UserRequest[] {
+  return requests.length === 0 ? [] : structuredClone(requests);
+}
+
+async function readUserRequestsFile(id: string, quarantine = false): Promise<{ requests: UserRequest[]; unreadable: boolean; quarantined: boolean }> {
   const target = path.join(sessionDir(id), 'requests.json');
   let text: string;
   try {
@@ -4295,13 +4706,13 @@ async function readUserRequestsFile(id: string, quarantine = false): Promise<Use
     if (stat.size > MAX_USER_REQUESTS_BYTES) throw new SyntaxError('too large');
     text = await fs.readFile(target, 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') { unreadableUserRequests.delete(id); return []; }
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') { unreadableUserRequests.delete(id); return { requests: [], unreadable: false, quarantined: false }; }
     if (!(error instanceof SyntaxError)) throw error;
     text = '';
   }
   try {
     const parsed = userRequestsFileSchema.safeParse(JSON.parse(text));
-    if (parsed.success) { unreadableUserRequests.delete(id); return parsed.data.requests; }
+    if (parsed.success) { unreadableUserRequests.delete(id); return { requests: parsed.data.requests, unreadable: false, quarantined: false }; }
   } catch { /* unreadable: kept aside below */ }
   if (!quarantine) {
     // Once per damaged file, not on every read (CodeRabbit on #2049).
@@ -4310,7 +4721,7 @@ async function readUserRequestsFile(id: string, quarantine = false): Promise<Use
       unreadableUserRequests.add(id);
       logWarn(`session ${id}: steps for the person are unreadable; showing none until the next change keeps the file aside`);
     }
-    return [];
+    return { requests: [], unreadable: true, quarantined: false };
   }
   // Kept aside rather than overwritten, so a damaged file can still be looked at. If it cannot be
   // moved, nothing new is written over it.
@@ -4323,17 +4734,50 @@ async function readUserRequestsFile(id: string, quarantine = false): Promise<Use
   }
   unreadableUserRequests.delete(id);
   logWarn(`session ${id}: steps for the person were unreadable; kept as ${path.basename(aside)} and started empty`);
-  return [];
+  return { requests: [], unreadable: false, quarantined: true };
 }
 
-async function writeUserRequestsFile(id: string, requests: UserRequest[]): Promise<void> {
+async function readCachedUserRequests(id: string, entry: OpenSession | undefined, quarantine: boolean): Promise<UserRequest[]> {
+  const target = path.join(sessionDir(id), 'requests.json');
+  if (entry?.userRequestsCache && (!quarantine || !entry.userRequestsCache.unreadable)) {
+    const currentStat = await statRegularFileStrict(target);
+    if (currentStat !== 'error' && sameFileStat(currentStat, entry.userRequestsCache.stat)) {
+      return cloneUserRequests(entry.userRequestsCache.requests);
+    }
+  }
+  const statBefore = entry ? await statRegularFileStrict(target) : 'error';
+  const result = await readUserRequestsFile(id, quarantine);
+  if (entry && open.get(id) === entry) {
+    if (result.quarantined) {
+      entry.userRequestsCache = { stat: null, requests: [], unreadable: false };
+    } else if (statBefore !== 'error') {
+      const statAfter = await statRegularFileStrict(target);
+      entry.userRequestsCache = statAfter !== 'error' && sameFileStat(statBefore, statAfter)
+        ? { stat: statAfter, requests: cloneUserRequests(result.requests), unreadable: result.unreadable }
+        : undefined;
+    } else {
+      entry.userRequestsCache = undefined;
+    }
+  }
+  return result.requests;
+}
+
+async function writeUserRequestsFile(id: string, requests: UserRequest[], entry?: OpenSession): Promise<void> {
   const target = path.join(sessionDir(id), 'requests.json');
   const temporary = `${target}.${randomUUID()}.tmp`;
+  let renamed = false;
   try {
     await fs.writeFile(temporary, JSON.stringify({ version: 1, requests }), 'utf8');
     await fs.rename(temporary, target);
+    renamed = true;
   } finally {
-    await fs.rm(temporary, { force: true }).catch(() => undefined);
+    if (!renamed) await fs.rm(temporary, { force: true }).catch(() => undefined);
+  }
+  if (entry && open.get(id) === entry) {
+    const writtenStat = await statRegularFileStrict(target);
+    entry.userRequestsCache = writtenStat !== 'error'
+      ? { stat: writtenStat, requests: cloneUserRequests(requests), unreadable: false }
+      : undefined;
   }
 }
 
@@ -4355,7 +4799,7 @@ export async function fileUserRequest(
 ): Promise<FileUserRequestResult> {
   const entry = await ensureOpen(id);
   return enqueueSessionOperation(entry, 'user-request', async () => {
-    const requests = await readUserRequestsFile(id, true);
+    const requests = await readCachedUserRequests(id, entry, true);
     const existing = requests.find(request => request.state === 'open' && sameUserRequest(request, input));
     if (existing) return { request: existing, existing: true };
     if (requests.filter(request => request.state === 'open').length >= USER_REQUEST_LIMITS.open) return { refused: 'open-limit' };
@@ -4367,7 +4811,7 @@ export async function fileUserRequest(
       if (oldest < 0) break;
       kept.splice(oldest, 1);
     }
-    await writeUserRequestsFile(id, kept);
+    await writeUserRequestsFile(id, kept, entry);
     return { request, existing: false };
   });
 }
@@ -4378,14 +4822,14 @@ export async function answerUserRequest(
 ): Promise<{ request: UserRequest; changed: boolean } | null> {
   const entry = await ensureOpen(id);
   return enqueueSessionOperation(entry, 'user-request', async () => {
-    const requests = await readUserRequestsFile(id, true);
+    const requests = await readCachedUserRequests(id, entry, true);
     const index = requests.findIndex(request => request.id === requestId);
     const current = requests[index];
     if (!current) return null;
     if (current.state !== 'open') return { request: current, changed: false };
     const request: UserRequest = { ...current, state: answer, answeredAt: now };
     requests[index] = request;
-    await writeUserRequestsFile(id, requests);
+    await writeUserRequestsFile(id, requests, entry);
     return { request, changed: true };
   });
 }
@@ -4393,7 +4837,7 @@ export async function answerUserRequest(
 export async function readSessionUserRequests(id: string): Promise<UserRequest[]> {
   assertSessionId(id);
   await open.get(id)?.queue;
-  return readUserRequestsFile(id);
+  return readCachedUserRequests(id, open.get(id), false);
 }
 
 /**
@@ -4474,12 +4918,14 @@ export async function writeTurnTrace(id: string, turnId: string, input: unknown,
     const folder = path.join(sessionDir(id), 'traces');
     const target = path.join(folder, `${turnId}.json`);
     const temporary = `${target}.${randomUUID()}.tmp`;
+    let renamed = false;
     try {
       await fs.mkdir(folder, { recursive: true });
       await fs.writeFile(temporary, json, 'utf8');
       await fs.rename(temporary, target);
+      renamed = true;
     } finally {
-      await fs.rm(temporary, { force: true }).catch(() => undefined);
+      if (!renamed) await fs.rm(temporary, { force: true }).catch(() => undefined);
     }
     rememberTrace(traceCacheKey(id, turnId), { json, trace });
     return true;
@@ -4608,8 +5054,9 @@ export async function observeSessionModel(
     const selectedModel = { conversationId, model, observedAt, ...(reasoningEffort ? { reasoningEffort } : {}) };
     if (JSON.stringify(entry.summary.selectedModel) === JSON.stringify(selectedModel)) return;
     const staged = { ...entry.summary, selectedModel };
-    await writeSummary(staged, entry.historySeq);
+    entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     entry.summary = staged;
+    clearPendingMetaFlush(entry);
     publishAttachmentSummary(staged);
   });
 }
@@ -4622,8 +5069,9 @@ export async function bindSessionProject(id: string, projectId: string): Promise
     if (entry.summary.projectId === projectId) return;
     if (entry.summary.projectId) throw new Error('Session already belongs to another project');
     const staged = { ...entry.summary, projectId, contextProjectEpoch: randomUUID() };
-    await writeSummary(staged, entry.historySeq);
+    entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     entry.summary = staged;
+    clearPendingMetaFlush(entry);
     publishAttachmentSummary(staged);
   });
 }
@@ -4642,8 +5090,9 @@ export async function moveSessionProject(id: string, projectId: string | null): 
     const subAgent = rest.origin?.kind === 'worker' || rest.origin?.kind === 'helper';
     const staged: SessionSummary = { ...rest, ...(projectId ? { projectId, ...(subAgent ? {} : { projectNotePending: true as const }) } : {}), projectChosen: true,
       ...(entry.summary.projectId !== (projectId ?? undefined) ? { contextProjectEpoch: randomUUID() } : {}) };
-    await writeSummary(staged, entry.historySeq);
+    entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     entry.summary = staged;
+    clearPendingMetaFlush(entry);
     publishAttachmentSummary(staged);
   });
 }
@@ -4658,8 +5107,9 @@ export async function markProjectNote(id: string, projectId: string): Promise<bo
     const subAgent = entry.summary.origin?.kind === 'worker' || entry.summary.origin?.kind === 'helper';
     if (entry.summary.projectId !== projectId || subAgent || entry.summary.projectNotePending) return false;
     const staged: SessionSummary = { ...entry.summary, projectNotePending: true };
-    await writeSummary(staged, entry.historySeq);
+    entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     entry.summary = staged;
+    clearPendingMetaFlush(entry);
     publishAttachmentSummary(staged);
     return true;
   });
@@ -4671,8 +5121,9 @@ export async function clearProjectNote(id: string): Promise<void> {
   await enqueueSessionOperation(entry, 'project note', async () => {
     if (!entry.summary.projectNotePending) return;
     const { projectNotePending: _done, ...staged } = entry.summary;
-    await writeSummary(staged, entry.historySeq);
+    entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     entry.summary = staged;
+    clearPendingMetaFlush(entry);
     publishAttachmentSummary(staged);
   });
 }
@@ -4699,8 +5150,9 @@ export async function setSessionOrigin(id: string, origin: SessionOrigin, title:
     const staged = { ...entry.summary, origin, ...(named ? { autoTitle: { title: title.slice(0, 120), source: 'fallback' as const } } : { title: title.slice(0, 120) }),
       ...(inheritedProject ? { projectId: inheritedProject,
         ...(entry.summary.projectId !== inheritedProject ? { contextProjectEpoch: randomUUID() } : {}) } : {}) };
-    await writeSummary(staged, entry.historySeq);
+    entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     entry.summary = staged;
+    clearPendingMetaFlush(entry);
     publishAttachmentSummary(staged);
   });
   // A worker or helper follows its main chat: if that chat moved to another project while this was
@@ -4711,8 +5163,9 @@ export async function setSessionOrigin(id: string, origin: SessionOrigin, title:
     if ((entry.summary.projectId ?? undefined) !== written) return;
     const { projectId: _previous, ...rest } = entry.summary;
     const staged: SessionSummary = { ...rest, ...(now ? { projectId: now } : {}), contextProjectEpoch: randomUUID() };
-    await writeSummary(staged, entry.historySeq);
+    entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     entry.summary = staged;
+    clearPendingMetaFlush(entry);
     publishAttachmentSummary(staged);
   });
 }
@@ -4733,8 +5186,9 @@ export async function recordWorkerAssignment(assignment: WorkerAssignmentSummary
         (previous.conversationId === assignment.conversationId && previous.label === assignment.label &&
          previous.task === assignment.task))) return;
     const staged = { ...current, workerAssignment: { ...assignment } };
-    await writeSummary(staged, entry.historySeq);
+    entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     entry.summary = staged;
+    clearPendingMetaFlush(entry);
     publishAttachmentSummary(staged);
   });
 }
@@ -4834,7 +5288,7 @@ export async function rebindSession(
 
     // Past this point nothing can fail: the durable record already says chat B.
     Object.assign(entry.summary, staged);
-    entry.metaDirty = false;
+    clearPendingMetaFlush(entry);
     missingCurrentConversations.delete(toConversationId);
     publishAttachmentSummary(entry.summary);
     // A new chat gets its first id here; "moved from conversation null" read like a fault in Activity.
@@ -4875,9 +5329,9 @@ export async function ensureCommittedResumeHandoff(
       // Preserve the original recency rather than making an app restart reorder old sessions.
       lastCommittedResumeHandoffId: handoffId
     };
-    await writeSummary(staged, entry.historySeq);
+    entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     Object.assign(entry.summary, staged);
-    entry.metaDirty = false;
+    clearPendingMetaFlush(entry);
     publishCachedSummary(entry.summary, false);
     return true;
   });
@@ -5527,6 +5981,7 @@ async function retireSessionAssets(sessionId: string, images: ReadonlySet<string
       entry.messages.set(key, full);
       entry.nextSeq += 1;
       entry.historySeq = full.seq;
+      if (full.kind === 'user_message') entry.questionRevision = allocateQuestionRevision();
     }
     if (rewritten.length) scheduleMeta(entry);
   });
@@ -5689,15 +6144,20 @@ export async function statSessionAsset(
   }
 }
 
-/** Strict metadata check for `events.jsonl`: returns `null` only on `ENOENT`, `'error'` on symlinks/hardlinks/I/O errors. */
-async function statSessionEventsLogStrict(sessionId: string): Promise<EventsLogStat> {
-  assertSessionId(sessionId);
+/** Strict metadata check for a regular unlinked file: `null` only on `ENOENT`, `'error'` on symlinks/hardlinks/I/O errors. */
+async function statRegularFileStrict(file: string): Promise<EventsLogStat> {
   try {
-    const stat = await fs.lstat(path.join(sessionDir(sessionId), 'events.jsonl'), { bigint: true });
+    const stat = await fs.lstat(file, { bigint: true });
     return regularUnlinkedStatSnapshot(stat) ?? 'error';
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'ENOENT' ? null : 'error';
   }
+}
+
+/** Strict metadata check for `events.jsonl`: returns `null` only on `ENOENT`, `'error'` on symlinks/hardlinks/I/O errors. */
+async function statSessionEventsLogStrict(sessionId: string): Promise<EventsLogStat> {
+  assertSessionId(sessionId);
+  return statRegularFileStrict(path.join(sessionDir(sessionId), 'events.jsonl'));
 }
 
 /** Lightweight metadata check for validating cached reads derived from a session's `events.jsonl`. */

@@ -989,6 +989,28 @@
   let questionsAtGenerationOpen = new Set();
   let since = 0;
   let streamEntries = [];
+  let streamEntriesRevision = 0;
+  let transcriptRenderRevision = 0;
+  let lastObservedTurnCount = -1;
+  let lastCompletedRenderStreamsKey = null;
+  let hasPendingStreamGrace = false;
+  const renderStreamsIdleKey = () => [
+    streamEntriesRevision,
+    transcriptRenderRevision,
+    lastObservedTurnCount,
+    fiberScanToken ?? '',
+    fiberPresent === true ? 1 : 0,
+    RENDER_STREAM ? 1 : 0,
+    renderPreferenceReady ? 1 : 0,
+    SHOW_TIMES ? 1 : 0,
+    status?.connected === true ? 1 : 0,
+    status?.paired === true ? 1 : 0,
+    generating ? 1 : 0,
+    turnId ?? '',
+    epoch,
+    conversationId ?? '',
+    CLF_DOM.conversationId() ?? ''
+  ].join('|');
   /** Exact request id -> one durable local turn, null when the retained stream conflicts. */
   const streamRequestTurnOwners = new Map();
   let pulling = false;
@@ -2237,6 +2259,7 @@
     }
     if (newest && !userAnchorByMessage.has(newest)) {
       userAnchorByMessage.set(newest, { seq: -1, time: Date.now(), messageId: newest });
+      streamEntriesRevision++;
     }
   }
 
@@ -2391,6 +2414,10 @@
     liveFiberClosingProof = null;
     questionsAtGenerationOpen.clear();
     streamEntries = [];
+    streamEntriesRevision++;
+    lastObservedTurnCount = -1;
+    lastCompletedRenderStreamsKey = null;
+    hasPendingStreamGrace = false;
     streamRequestTurnOwners.clear();
     since = 0;
     job = null;
@@ -3315,7 +3342,10 @@
     quietOutcome = null;
     if (ended && endedTurnId) {
       for (const node of ended.nodes || [ended.node]) {
-        if (node) settledGenerations.set(node, { turnId: endedTurnId, mark: sectionMark(node) });
+        if (node) {
+          settledGenerations.set(node, { turnId: endedTurnId, mark: sectionMark(node) });
+          transcriptRenderRevision++;
+        }
       }
     }
     // Interrupted/stopped/failed turns can leave partial assistant prose visible. Publishing
@@ -3568,6 +3598,7 @@
     // script watched while on this conversation, and it is the whole basis on which
     // retireVisible() later decides which sections the tab is leaving behind.
     const observedTurns = turnsNow();
+    lastObservedTurnCount = observedTurns.length;
     for (const seen of observedTurns) {
       if (seen.id) seenTurns.add(seen.id);
     }
@@ -3772,7 +3803,7 @@
     // which is the exact thing that comparison exists to prevent.
     if (generating && turnId && turnSelection?.turnId !== turnId && modelSelection &&
         !modelCatalogBusy && !desktopInputBusy && !bootstrapModelRestoreBusy) turnSelection = { turnId, ...modelSelection };
-    const visibleErrors = CLF_DOM.errors();
+    const visibleErrors = CLF_DOM.errors(observedTurns);
     for (const error of visibleErrors) {
       if (!errorFirstSeen.has(error.node)) errorFirstSeen.set(error.node, turnId);
     }
@@ -4229,6 +4260,7 @@
         return false;
       });
       if (!relevant) return;
+      transcriptRenderRevision++;
       if (!idlePresentationPending && !generating) {
         const authoredSelector = CLF_DOM.AUTHORED_SELECTOR;
         const nativeAuthoredNode = (node) => {
@@ -7962,6 +7994,16 @@
    * undo what it did, or our labels stay frozen on the page for the life of the tab.
    */
   function unpaint() {
+    if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+      let hasPainted = false;
+      for (const node of document.querySelectorAll('[data-clf-call], [data-clf-page]')) {
+        if (!(node && typeof node.closest === 'function' && node.closest('.clf-stream'))) {
+          hasPainted = true;
+          break;
+        }
+      }
+      if (!hasPainted) return;
+    }
     for (const turn of CLF_DOM.turns()) {
       if (turn.role !== 'assistant') continue;
       for (const block of CLF_DOM.toolBlocks(turn)) {
@@ -8083,6 +8125,7 @@
       for (const entry of bySequence.slice(0, bySequence.length - 4000)) streamBySeq.delete(entry.seq);
     }
     streamEntries = chronological(bySequence.slice(-4000));
+    streamEntriesRevision++;
     // Fiber refresh runs every second while generating. Its settled-turn join used to scan
     // all 4,000 retained stream rows once per visible Fiber turn just to answer one request-id
     // ownership lookup. Build that exact fail-closed relation once when the stream changes.
@@ -9569,15 +9612,19 @@
       syncNativeActivity(turn, coveredNativeBlocks(turn, gaps), websiteRender ? placement : null);
       painted.add(streamKey);
     }
+    let pendingGrace = false;
     for (const [key, record] of streamRootsByKey) {
       if (seenStreamKeys.has(key)) continue;
       // React can replace a section one paint before Fiber identifies its successor.
       // Keep detached disclosure state for the existing bounded grace; reclaiming
       // still requires exact call/message proof in remountedStreamRecord above.
       if (!enabled || Date.now() - record.completeAt >= REPLACEMENT_GRACE_MS) releaseRoot(key);
+      else pendingGrace = true;
     }
+    hasPendingStreamGrace = pendingGrace;
     renderRepairNotices(sourceTurns);
     restorePresentationViewport(viewportAnchor);
+    lastCompletedRenderStreamsKey = renderStreamsIdleKey();
   }
 
   /**
@@ -9739,6 +9786,7 @@
         // The app deliberately bounded an old/reload cursor to its newest presentation
         // window. Replace, never merge, or stale rows from before the gap would survive
         // beside the authoritative tail and appear to jump across turns.
+        if (streamBySeq.size > 0 || userAnchorByMessage.size > 0) streamEntriesRevision++;
         streamBySeq.clear();
         streamMessageSeq.clear();
         userAnchorByMessage.clear();
@@ -9749,13 +9797,19 @@
         const seq = Number(anchor && anchor.seq);
         const messageId = typeof (anchor && anchor.messageId) === 'string' ? anchor.messageId : '';
         if (!Number.isFinite(seq) || !messageId) continue;
-        userAnchorByMessage.set(messageId, { seq, time: Number(anchor.time) || 0, messageId });
+        const anchorTime = Number(anchor.time) || 0;
+        const priorAnchor = userAnchorByMessage.get(messageId);
+        if (!priorAnchor || priorAnchor.seq !== seq || priorAnchor.time !== anchorTime) {
+          userAnchorByMessage.set(messageId, { seq, time: anchorTime, messageId });
+          streamEntriesRevision++;
+        }
       }
       if (userAnchorByMessage.size > 2000) {
         const oldest = [...userAnchorByMessage.values()]
           .sort((a, b) => Number(a.seq) - Number(b.seq))
           .slice(0, userAnchorByMessage.size - 2000);
         for (const anchor of oldest) userAnchorByMessage.delete(anchor.messageId);
+        if (oldest.length > 0) streamEntriesRevision++;
       }
       const freshStream = Array.isArray(data.stream) ? data.stream : [];
       let streamAdded = 0;
@@ -18334,7 +18388,10 @@
     // already known here, and ChatGPT rendering a block a second after we heard about
     // its call used to mean waiting for the next poll to see the real label.
     paint();
-    renderStreams();
+    if (generating || hasPendingStreamGrace ||
+        renderStreamsIdleKey() !== lastCompletedRenderStreamsKey || CLF_DOM.generating()) {
+      renderStreams();
+    }
     foldBootstrap();
   });
   scheduleActivityPull(ACTIVITY_MS);

@@ -5,7 +5,7 @@ import { completedDilText } from '../shared/dil-tables.js';
 import { markdownCodeRanges } from '../shared/markdown-code.js';
 import { markdownVisibleText } from '../shared/markdown-text.js';
 import { providerEntitiesAsMarkdown } from '../shared/content-reference.js';
-import { initChatSearch, type PaletteSetting, type ChatSearch } from './chat-search.js';
+import type { PaletteSetting, ChatSearch, ChatSearchOptions } from './chat-search.js';
 import { type PaletteAction } from './palette.js';
 import { shortcutGroups } from './shortcuts-dialog.js';
 import { initChatFind } from './chat-find.js';
@@ -29,8 +29,8 @@ import type { ChatGroup, ChatGroupsState } from '../shared/chat-groups.js';
 import { chatGroupName, chatGroupOf } from '../shared/chat-groups.js';
 import { requestName } from './name-dialog.js';
 import { KIND_ICON } from './agent-activity.js';
-import { createFilePanel } from './file-panel.js';
-import { initCommitDialog } from './commit-dialog.js';
+import type { createFilePanel } from './file-panel.js';
+import type { initCommitDialog } from './commit-dialog.js';
 import { renderAgentPlan } from './agent-plan.js';
 import { keepStepFocus, renderUserRequestsDock, userRequestCard, type UserRequestActions } from './user-requests.js';
 import { USER_REQUEST_ID, type UserRequestView } from '../shared/user-request-types.js';
@@ -125,15 +125,14 @@ import { APPROVAL_ANSWERED_TEXT, APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFER
 import { STRICT_REFUSAL_PROGRESS_PREFIX, UNPROVEN_WORKER_NOTICE, UNTRUSTED_NOTICE, UNTRUSTED_WORKER_NOTICE } from '../shared/trust-notices.js';
 import { closeRowMenu, onRowMenuChange, openRowMenu, rowMenuOpenFor, toggleRowMenu, type RowMenuItem, type RowMenuOptions } from './row-menu.js';
 import { createSearchPopup } from './search-popup.js';
-import { holdToTalkShortcut, holdToTalkSupported, primaryShortcut } from './shortcuts.js';
-import { initSshProjectDialog } from './ssh-project-dialog.js';
+import { holdToTalkShortcut, holdToTalkSupported, isMac, primaryShortcut } from './shortcuts.js';
+import type { initSshProjectDialog } from './ssh-project-dialog.js';
 import { keyBelongsElsewhere, nextOwnMessage } from './message-jumps.js';
 import { indexTurnEvents, renderTurnChanges } from './turn-changes.js';
-import { initSharePage } from './share-page.js';
-import { initFeedbackDialog } from './feedback-dialog.js';
+import type { initSharePage } from './share-page.js';
+import type { initFeedbackDialog } from './feedback-dialog.js';
 import { createChatgptProjectPicker } from './chatgpt-project-picker.js';
-import { openRelatedFolders } from './related-folders-dialog.js';
-import { initScheduleDialog } from './schedule-dialog.js';
+import type { initScheduleDialog } from './schedule-dialog.js';
 import { nextRunAfter, sameLocalDay, type ScheduleRepeat } from '../shared/schedule.js';
 import { localToolDetail, localToolMetric, localToolTitle } from './tool-titles.js';
 
@@ -458,9 +457,11 @@ function projectMenuItems(id: string): RowMenuItem[] {
       title: () => t('Other approved folders this work also uses'),
       run: () => {
         const project = projects.find(row => row.id === id);
-        if (project) void openRelatedFolders(api, project, message => toast(t(message)),
-          // The project's own ⋯ button in the tree or the Inbox layout (CodeRabbit on #2092).
-          () => rowMenuButton(`project:${id}`));
+        if (project) void loadRelatedFoldersDialog()
+          .then(({ openRelatedFolders }) => openRelatedFolders(api, project, message => toast(t(message)),
+            // The project's own ⋯ button in the tree or the Inbox layout (CodeRabbit on #2092).
+            () => rowMenuButton(`project:${id}`)))
+          .catch(() => undefined);
       }
     },
     // #1797: on unless this project or Settings turned it off; Settings wins, so the switch waits there.
@@ -649,10 +650,97 @@ function replaceComposerDraft(): void {
   $('turnAnnounce').textContent = ''; turnAnnounceWrite++;
 }
 let pendingNewInput: { id: string; generation: number } | null = null;
+type FilePanel = ReturnType<typeof createFilePanel>;
+type FilePanelOptions = Parameters<typeof createFilePanel>[0];
+let filePanelModPromise: Promise<typeof import('./file-panel.js')> | null = null;
+function loadFilePanelModule(): Promise<typeof import('./file-panel.js')> {
+  return (filePanelModPromise ??= import('./file-panel.js').catch(error => {
+    filePanelModPromise = null;
+    throw error;
+  }));
+}
+function createLazyFilePanel(options: FilePanelOptions): FilePanel {
+  let real: FilePanel | null = null;
+  let initPromise: Promise<FilePanel> | null = null;
+  let pendingMount: HTMLElement | null = options.mount ?? null;
+  let pendingProject: LocalProject | null = null;
+  let pendingChat: string | null = null;
+  let hasUpdate = false;
+  let visibilitySeq = 0;
+  let pendingRefreshChatEdits = false;
+  let pendingInvalidateChatEdits = false;
+  const ensure = (): Promise<FilePanel> => {
+    if (real) return Promise.resolve(real);
+    return (initPromise ??= loadFilePanelModule()
+      .then(({ createFilePanel }) => {
+        const panel = createFilePanel(options);
+        real = panel;
+        if (pendingMount) panel.mountAt(pendingMount);
+        if (hasUpdate) panel.update(pendingProject, pendingChat);
+        if (pendingInvalidateChatEdits) {
+          pendingInvalidateChatEdits = false;
+          pendingRefreshChatEdits = false;
+          panel.invalidateChatEdits();
+        } else if (pendingRefreshChatEdits) {
+          pendingRefreshChatEdits = false;
+          void panel.refreshChatEdits();
+        }
+        return panel;
+      })
+      .catch(error => {
+        initPromise = null;
+        throw error;
+      }));
+  };
+  return {
+    hide(): void { visibilitySeq++; real?.hide(); },
+    show(): Promise<void> {
+      const seq = ++visibilitySeq;
+      if (real) return real.show();
+      return ensure().then(panel => (seq === visibilitySeq ? panel.show() : undefined)).catch(() => undefined);
+    },
+    mountAt(parent: HTMLElement): void { pendingMount = parent; real?.mountAt(parent); },
+    openReview(projectId, sessionId, callId, indices): Promise<boolean> {
+      const seq = ++visibilitySeq;
+      if (real) return real.openReview(projectId, sessionId, callId, indices);
+      return ensure()
+        .then(panel => (seq === visibilitySeq ? panel.openReview(projectId, sessionId, callId, indices) : false))
+        .catch(() => false);
+    },
+    visible: () => real?.visible() ?? false,
+    refreshChatEdits(): Promise<void> {
+      if (real) return real.refreshChatEdits();
+      pendingRefreshChatEdits = true;
+      return Promise.resolve();
+    },
+    invalidateChatEdits(): void {
+      if (real) { real.invalidateChatEdits(); return; }
+      pendingInvalidateChatEdits = true;
+    },
+    update(next: LocalProject | null, nextChat: string | null = null): void {
+      pendingProject = next;
+      pendingChat = nextChat;
+      hasUpdate = true;
+      if (options.toggle) {
+        options.toggle.hidden = next === null;
+        ui(options.toggle, 'title', () => next ? t('Files · {0}', [next.name]) : t('Files'));
+      }
+      real?.update(next, nextChat);
+    }
+  };
+}
+let relatedFoldersModPromise: Promise<typeof import('./related-folders-dialog.js')> | null = null;
+function loadRelatedFoldersDialog(): Promise<typeof import('./related-folders-dialog.js')> {
+  return (relatedFoldersModPromise ??= import('./related-folders-dialog.js').catch(error => {
+    relatedFoldersModPromise = null;
+    throw error;
+  }));
+}
 let agentPanel: ReturnType<typeof createAgentPanel> | null = null;
-let filePanel: ReturnType<typeof createFilePanel> | null = null;
-let reviewPanel: ReturnType<typeof createFilePanel> | null = null;
+let filePanel: FilePanel | null = null;
+let reviewPanel: FilePanel | null = null;
 let commitDialog: ReturnType<typeof initCommitDialog> | null = null;
+let commitDialogPromise: Promise<ReturnType<typeof initCommitDialog>> | null = null;
 const expandedWorkers = new Set<string>();
 const inputDrafts = createComposerDrafts({
   // A chat's row shows whether it holds a draft, so a draft that comes or goes in a chat other
@@ -1127,6 +1215,18 @@ let activeDetailDirty = false;
 let activeDetailPushSeq = 0;
 let detailSatisfiedPushSeq = -1;
 let controlsRefreshNeeded = false;
+/** Monotonic count of non-transcript pushes (payload-less, global, or new/opening session IDs) requiring projects/queue refresh. */
+let catalogPushSeq = 1;
+let catalogSatisfiedSeq = 0;
+function isTranscriptOnlyPush(change?: SessionChange): boolean {
+  if (!change || change.allTranscripts || !change.sessionIds?.length) return false;
+  for (const id of change.sessionIds) {
+    const existing = sessionsById.get(id);
+    if (!existing || existing.conversationId === null) return false;
+    if (pendingComposerInputs.some(row => row.opening && row.sessionId === id && (row.state === 'queued' || row.state === 'browser'))) return false;
+  }
+  return true;
+}
 /** Transcript owners named by `session:changed` pushes that no catalog refresh has consumed yet. */
 let changedTranscripts: { all: boolean; ids: Set<string> } = { all: false, ids: new Set() };
 /** Summary values the selected transcript's latest live-tail read was requested against. */
@@ -1323,87 +1423,68 @@ function sessionRowTitle(summary: SessionSummary, pinned: boolean, badges: Badge
     ...badges.map((badge) => t(badge.text)), ago(summary.updatedAt)].join(' · ');
 }
 
-function sessionRow(summary: SessionSummary): HTMLElement {
-  const row = el('div', 'sess');
-  row.dataset.id = summary.id;
-  if (summary.id === selectedId) row.classList.add('is-sel');
-  if (summary.id === activeId && summary.endedAt === null) row.classList.add('is-live');
+type SidebarRowVariant = 'tree' | 'inbox-card' | 'inbox-settled';
+const sidebarRowCache = new Map<string, { sig: string; row: HTMLElement }>();
+const projectGroupCache = new Map<string, { section: HTMLDetailsElement; headSig: string; heading: HTMLElement }>();
+const chatGroupCache = new Map<string, { section: HTMLDetailsElement; headSig: string; heading: HTMLElement }>();
+const workerGroupBoxCache = new Map<string, HTMLElement>();
+let inboxCardsBox: HTMLElement | null = null;
+let inboxSettledBox: HTMLDetailsElement | null = null;
+let workerHistoryBox: HTMLDetailsElement | null = null;
+let unattributedBox: HTMLDetailsElement | null = null;
+let sidebarCacheLanguage = '';
+let workspaceSyncSig = '';
 
-  const top = el('div', 'sess-top');
-  top.setAttribute('role', 'button');
-  if (summary.id === selectedId) top.setAttribute('aria-current', 'true');
-  top.tabIndex = 0;
-  top.dataset.sessionSelect = '';
-  top.dataset.sortHandle = '';
-  if (renaming?.id === summary.id) top.append(renameField(summary));
-  else {
-    const title = el('b', '', () => shownSessionTitle(summary)); title.dir = 'auto';
-    // Double-click names the chat, like the pencil does (#1107).
-    if (summary.conversationId) title.addEventListener('dblclick', (event) => { event.stopPropagation(); startRename(summary); });
-    top.append(title);
+function sidebarWorkerSig(workers: SessionSummary[] | undefined, expanded: boolean, includeCrew: boolean): string {
+  if (!workers?.length) return '';
+  let active = 0, attention = 0, running = 0, sleeping = 0;
+  for (const worker of workers) {
+    if (sessionWorking(worker)) active++;
+    const st = workerState(worker);
+    if (st === 'attention') attention++;
+    else if (includeCrew && st === 'running') running++;
+    else if (includeCrew && st === 'sleeping') sleeping++;
   }
+  return includeCrew
+    ? `${expanded ? 1 : 0}:${workers.length}:${active}:${attention}:${running}:${sleeping}`
+    : `${expanded ? 1 : 0}:${workers.length}:${active}:${attention}`;
+}
+
+function cachedSessionRow(
+  summary: SessionSummary,
+  opts: { variant: SidebarRowVariant; sortScope?: string; workers?: SessionSummary[] }
+): { row: HTMLElement; reused: boolean } {
+  const layout = sidebarLayout();
   const badges = sessionBadges(summary);
   const pinned = pinnedChat(summary);
-  if (pinned) {
-    row.classList.add('is-pinned');
-    const mark = icon('i-pinned', 'ico sess-pin-mark');
-    top.append(mark);
+  const expanded = Boolean(opts.workers?.length && expandedWorkers.has(summary.id));
+  const unattributed = isUnattributedSession(summary);
+  const strictAllowlist = deps.state()?.config.multiAgent?.strictChatAllowlist === true;
+  let extra = '';
+  if (opts.variant !== 'tree') {
+    const projId = projectGroup(summary.projectId) ?? '';
+    const proj = projId ? projects.find(entry => entry.id === projId) : undefined;
+    const attention = chatAttention(summary) ?? '';
+    const model = opts.variant === 'inbox-card' ? summary.selectedModel : undefined;
+    extra = `\u0000${inboxProject ?? ''}\u0000${projId}\u0000${proj?.name ?? ''}\u0000${proj?.color ?? ''}\u0000${proj?.remote ? 1 : 0}\u0000${attention}\u0000${model?.model ?? ''}\u0000${model?.reasoningEffort ?? ''}`;
   }
-  if (draftedChat(summary)) {
-    // The row's tooltip says "Draft" to a pointer; the mark says it to a screen reader on the focused chat.
-    const mark = icon('i-pencil', 'ico sess-draft-mark');
-    mark.removeAttribute('aria-hidden'); mark.setAttribute('role', 'img');
-    ui(mark, 'aria-label', () => t('Draft'));
-    top.append(mark);
-  }
-  ui(row, 'title', () => sessionRowTitle(summary, pinned, badges));
-  const showTip = () => {
-    if (sessionTooltipDismissed === summary.id) return;
-    // The same chat's tooltip, from before a repaint, stays as it is: recreating it would blink.
-    const current = document.getElementById('sessionTooltip');
-    if (current?.dataset.for === summary.id) { placeSessionTooltip(current, row); return; }
-    current?.remove();
-    // An open row menu is what the pointer is reading; the tooltip would cover it.
-    if (document.querySelector('.row-menu')) return;
-    const tip = el('div', 'session-tooltip');
-    tip.id = 'sessionTooltip'; tip.setAttribute('role', 'tooltip'); tip.dataset.for = summary.id;
-    placeSessionTooltip(tip, row);
-    document.body.append(tip);
-  };
-  row.addEventListener('pointerenter', showTip);
-  // Repainted under the pointer while this chat's tooltip shows: the new row hands it its title too.
-  if (document.getElementById('sessionTooltip')?.dataset.for === summary.id) requestAnimationFrame(() => {
-    const current = document.getElementById('sessionTooltip');
-    if (current?.dataset.for === summary.id && row.isConnected) placeSessionTooltip(current, row);
-  });
-  row.addEventListener('pointerleave', () => {
-    if (sessionTooltipDismissed === summary.id) sessionTooltipDismissed = null;
-    removeSessionTooltip();
-    giveBackTitle(row);
-  });
-  // A pointer's click puts the tooltip away until the pointer leaves the row, through the repaint that
-  // follows. A keyboard's click puts nothing away: no pointer would leave to bring the tooltip back.
-  row.addEventListener('click', () => {
-    if (row.matches(':hover')) sessionTooltipDismissed = summary.id;
-    removeSessionTooltip();
-    giveBackTitle(row);
-  });
-  // Unseen is presentation only and is appended last, so every existing lifecycle tone keeps
-  // its previous priority (blocked/active/worker finished/failed).
-  const status = badges.find((badge) => badge.tone);
-  if (status) {
-    const indicator = el('span', `session-status ${status.tone}`);
-    if (status.tone === 'is-active') syncSessionSpinner(indicator);
-    ui(indicator, 'title', () => t(status.text));
-    ui(indicator, 'aria-label', () => t(status.text));
-    top.append(indicator);
-  }
-  if (sidebarLayout() === 'inbox') {
-    row.classList.toggle('is-unseen', status?.tone === 'is-unseen');
-    // A spinner already says "now"; every other row says how long it has been quiet.
-    if (status?.tone !== 'is-active') top.append(el('span', 'sess-age', () => compactAge(summary.updatedAt)));
-  }
-  // One button for the chat's actions, as in ChatGPT; a right click on the row opens the same menu.
+  const renameSig = renaming?.id === summary.id ? `${renaming.value}\u0001${renaming.start}\u0001${renaming.end}` : '';
+  const sig = `${currentLanguage()}\u0000${opts.variant}\u0000${layout}\u0000${summary.id === selectedId ? 1 : 0}\u0000${summary.id === activeId && summary.endedAt === null ? 1 : 0}\u0000${renameSig}\u0000${shownSessionTitle(summary)}\u0000${summary.conversationId ?? ''}\u0000${summary.provider ?? ''}\u0000${summary.origin?.kind ?? ''}\u0000${summary.origin?.agentId ?? ''}\u0000${pinned ? 1 : 0}\u0000${draftedChat(summary) ? 1 : 0}\u0000${badges.map(b => `${b.tone}:${b.text}`).join(',')}\u0000${ago(summary.updatedAt)}\u0000${layout === 'inbox' ? compactAge(summary.updatedAt) : ''}\u0000${rowMenuOpenFor(`chat:${summary.id}`) ? 1 : 0}\u0000${opts.sortScope ?? ''}\u0000${unattributed ? `${unattributedBlocked() ? 1 : 0}:${strictAllowlist ? 1 : 0}` : ''}\u0000${sidebarWorkerSig(opts.workers, expanded, opts.variant === 'inbox-card')}${extra}`;
+  const prev = sidebarRowCache.get(summary.id);
+  if (prev && prev.sig === sig) return { row: prev.row, reused: true };
+  const row = opts.variant === 'inbox-card'
+    ? inboxCard(summary, opts.workers)
+    : opts.variant === 'inbox-settled'
+      ? inboxSettledRow(summary)
+      : sessionRow(summary);
+  if (opts.sortScope !== undefined) row.dataset.sortScope = opts.sortScope;
+  sidebarRowCache.set(summary.id, { sig, row });
+  return { row, reused: false };
+}
+
+function buildSessionMenuItems(id: string, fallback: SessionSummary): RowMenuItem[] {
+  const summary = sessionById(id) ?? fallback;
+  const pinned = pinnedChat(summary);
   const owner = `chat:${summary.id}`;
   const items: RowMenuItem[] = [];
   const remove: RowMenuItem = {
@@ -1515,13 +1596,99 @@ function sessionRow(summary: SessionSummary): HTMLElement {
     }
   }
   items.push(remove);
+  return items;
+}
+
+function sessionRow(summary: SessionSummary): HTMLElement {
+  const row = el('div', 'sess');
+  row.dataset.id = summary.id;
+  if (summary.id === selectedId) row.classList.add('is-sel');
+  if (summary.id === activeId && summary.endedAt === null) row.classList.add('is-live');
+
+  const top = el('div', 'sess-top');
+  top.setAttribute('role', 'button');
+  if (summary.id === selectedId) top.setAttribute('aria-current', 'true');
+  top.tabIndex = 0;
+  top.dataset.sessionSelect = '';
+  top.dataset.sortHandle = '';
+  if (renaming?.id === summary.id) top.append(renameField(summary));
+  else {
+    const title = el('b', '', () => shownSessionTitle(summary)); title.dir = 'auto';
+    // Double-click names the chat, like the pencil does (#1107).
+    if (summary.conversationId) title.addEventListener('dblclick', (event) => { event.stopPropagation(); startRename(sessionById(summary.id) ?? summary); });
+    top.append(title);
+  }
+  const badges = sessionBadges(summary);
+  const pinned = pinnedChat(summary);
+  if (pinned) {
+    row.classList.add('is-pinned');
+    const mark = icon('i-pinned', 'ico sess-pin-mark');
+    top.append(mark);
+  }
+  if (draftedChat(summary)) {
+    // The row's tooltip says "Draft" to a pointer; the mark says it to a screen reader on the focused chat.
+    const mark = icon('i-pencil', 'ico sess-draft-mark');
+    mark.removeAttribute('aria-hidden'); mark.setAttribute('role', 'img');
+    ui(mark, 'aria-label', () => t('Draft'));
+    top.append(mark);
+  }
+  ui(row, 'title', () => sessionRowTitle(summary, pinned, badges));
+  const showTip = () => {
+    if (sessionTooltipDismissed === summary.id) return;
+    // The same chat's tooltip, from before a repaint, stays as it is: recreating it would blink.
+    const current = document.getElementById('sessionTooltip');
+    if (current?.dataset.for === summary.id) { placeSessionTooltip(current, row); return; }
+    current?.remove();
+    // An open row menu is what the pointer is reading; the tooltip would cover it.
+    if (document.querySelector('.row-menu')) return;
+    const tip = el('div', 'session-tooltip');
+    tip.id = 'sessionTooltip'; tip.setAttribute('role', 'tooltip'); tip.dataset.for = summary.id;
+    placeSessionTooltip(tip, row);
+    document.body.append(tip);
+  };
+  row.addEventListener('pointerenter', showTip);
+  // Repainted under the pointer while this chat's tooltip shows: the new row hands it its title too.
+  if (document.getElementById('sessionTooltip')?.dataset.for === summary.id) requestAnimationFrame(() => {
+    const current = document.getElementById('sessionTooltip');
+    if (current?.dataset.for === summary.id && row.isConnected) placeSessionTooltip(current, row);
+  });
+  row.addEventListener('pointerleave', () => {
+    if (sessionTooltipDismissed === summary.id) sessionTooltipDismissed = null;
+    removeSessionTooltip();
+    giveBackTitle(row);
+  });
+  // A pointer's click puts the tooltip away until the pointer leaves the row, through the repaint that
+  // follows. A keyboard's click puts nothing away: no pointer would leave to bring the tooltip back.
+  row.addEventListener('click', () => {
+    if (row.matches(':hover')) sessionTooltipDismissed = summary.id;
+    removeSessionTooltip();
+    giveBackTitle(row);
+  });
+  // Unseen is presentation only and is appended last, so every existing lifecycle tone keeps
+  // its previous priority (blocked/active/worker finished/failed).
+  const status = badges.find((badge) => badge.tone);
+  if (status) {
+    const indicator = el('span', `session-status ${status.tone}`);
+    if (status.tone === 'is-active') syncSessionSpinner(indicator);
+    ui(indicator, 'title', () => t(status.text));
+    ui(indicator, 'aria-label', () => t(status.text));
+    top.append(indicator);
+  }
+  if (sidebarLayout() === 'inbox') {
+    row.classList.toggle('is-unseen', status?.tone === 'is-unseen');
+    // A spinner already says "now"; every other row says how long it has been quiet.
+    if (status?.tone !== 'is-active') top.append(el('span', 'sess-age', () => compactAge(summary.updatedAt)));
+  }
+  // One button for the chat's actions, as in ChatGPT; a right click on the row opens the same menu.
+  const owner = `chat:${summary.id}`;
   const more = el('button', 'btn row-menu-button sess-menu') as HTMLButtonElement;
   more.type = 'button'; more.dataset.rowMenu = owner; more.append(icon('i-more-vertical'));
   more.setAttribute('aria-haspopup', 'menu'); more.setAttribute('aria-expanded', String(rowMenuOpenFor(owner)));
   ui(more, 'title', () => t('More options'));
   ui(more, 'aria-label', () => t('More options'));
   const menu = (at?: { x: number; y: number }) => ({
-    owner, at, label: () => shownSessionTitle(summary), anchor: () => rowMenuButton(owner), items: () => items
+    owner, at, label: () => shownSessionTitle(sessionById(summary.id) ?? summary), anchor: () => rowMenuButton(owner),
+    items: () => buildSessionMenuItems(summary.id, summary)
   });
   more.addEventListener('click', (event) => { event.stopPropagation(); removeSessionTooltip(); toggleRowMenu(menu()); });
   row.addEventListener('contextmenu', (event) => { event.preventDefault(); removeSessionTooltip(); openRowMenu(menu({ x: event.clientX, y: event.clientY })); });
@@ -1606,9 +1773,15 @@ function prefillComposer(text: string): void {
   input.focus();
 }
 let feedbackDialog: ReturnType<typeof initFeedbackDialog> | null = null;
+let feedbackDialogPromise: Promise<ReturnType<typeof initFeedbackDialog>> | null = null;
 /** Send feedback: from /feedback and from Activity's button. */
 export function openFeedback(): void {
-  (feedbackDialog ??= initFeedbackDialog(api, { update: () => deps.state()?.update ?? null, openActivity: () => openSettingsTab('activity') })).open();
+  if (feedbackDialog) { feedbackDialog.open(); return; }
+  void (feedbackDialogPromise ??= import('./feedback-dialog.js')
+    .then(({ initFeedbackDialog }) => (feedbackDialog = initFeedbackDialog(api, { update: () => deps.state()?.update ?? null, openActivity: () => openSettingsTab('activity') })))
+    .catch(error => { feedbackDialogPromise = null; throw error; }))
+    .then(dialog => dialog.open())
+    .catch(() => undefined);
 }
 function openSettingsTab(tab: string): void {
   $('workspaceSettings').click();
@@ -1657,8 +1830,14 @@ function runSlashCommand(name: string): void {
 }
 
 let sharePage: ReturnType<typeof initSharePage> | null = null;
+let sharePagePromise: Promise<ReturnType<typeof initSharePage>> | null = null;
 function openSharePage(sessionId: string): void {
-  (sharePage ??= initSharePage(api, name => toast(t('Saved {0}', [name])))).open(sessionId);
+  if (sharePage) { sharePage.open(sessionId); return; }
+  void (sharePagePromise ??= import('./share-page.js')
+    .then(({ initSharePage }) => (sharePage = initSharePage(api, name => toast(t('Saved {0}', [name])))))
+    .catch(error => { sharePagePromise = null; throw error; }))
+    .then(dialog => dialog.open(sessionId))
+    .catch(() => undefined);
 }
 
 function startRename(summary: SessionSummary): void {
@@ -1766,6 +1945,7 @@ async function deleteSession(id: string): Promise<void> {
     selectedId = null;
     requestSelectedTabFollow(null);
     events = [];
+    invalidateDetailStructure();
     totalEvents = 0;
     detailFor = null;
     detailCursor = null;
@@ -1806,7 +1986,12 @@ function requestSelectedTabFollow(id: string | null): void {
  */
 async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<void> {
   const generation = ++sessionsLoadGeneration;
-  const [list, catalog] = await Promise.all([run(api.listSessions({ limit: SESSION_PAGE_SIZE })), run(api.listProjects())]);
+  const targetCatalogSeq = catalogPushSeq;
+  const needCatalog = detail === 'reread' || targetCatalogSeq > catalogSatisfiedSeq;
+  const [list, catalog] = await Promise.all([
+    run(api.listSessions({ limit: SESSION_PAGE_SIZE })),
+    needCatalog ? run(api.listProjects()) : Promise.resolve(null)
+  ]);
   if (!list || generation !== sessionsLoadGeneration) return;
   if (catalog) setProjects(catalog);
   let fallbackId = selectedCatalogFallback?.id === selectedId ? selectedId : null;
@@ -1838,6 +2023,13 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   // Take the pushed invalidations only now, after the last await that can hand this read over to a newer one:
   // a read that is superseded must leave them for its successor (CodeRabbit on #2063).
   if (detail === 'changed' && !visible) return;
+  if (needCatalog) catalogSatisfiedSeq = Math.max(catalogSatisfiedSeq, targetCatalogSeq);
+  const catalogTopologyChanged =
+    list.sessions.some(entry => {
+      const prev = sessionsById.get(entry.id);
+      return !prev || (prev.conversationId === null && entry.conversationId !== null);
+    }) ||
+    (!loadedOlderSessions && sessions.some(entry => !present.has(entry.id)));
   const changed = changedTranscripts;
   changedTranscripts = { all: false, ids: new Set() };
   const consumedPushSeq = activeDetailPushSeq;
@@ -1924,7 +2116,7 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   if (detail === 'reread' || selectedId === null || detailFor !== selectedId || activeUnseenPush ||
       latestRow?.updatedAt !== detailStamp?.updatedAt || latestRow?.events !== detailStamp?.events) await loadDetail();
   else if (controlsRefreshNeeded) void refreshSessionControls();
-  void refreshInputQueue();
+  if (needCatalog || catalogTopologyChanged) void refreshInputQueue();
 }
 
 function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<void> {
@@ -2335,17 +2527,19 @@ function paintInbox(): void {
   top.append(head, filters);
   const rows: HTMLElement[] = [top];
   // Each chat's sub-agents sit under it, behind the same arrow the project tree draws.
-  const withWorkers = (entries: SessionSummary[], draw: (entry: SessionSummary) => HTMLElement): HTMLElement[] => {
+  const withWorkers = (entries: SessionSummary[], variant: 'inbox-card' | 'inbox-settled'): HTMLElement[] => {
     const items: HTMLElement[] = [];
     for (const entry of entries) {
-      const row = draw(entry); items.push(row);
-      const workers = children.get(entry.id); if (workers) workerGroup(entry.id, workers, row, items);
+      const workers = children.get(entry.id);
+      const { row, reused } = cachedSessionRow(entry, { variant, workers });
+      items.push(row);
+      if (workers) workerGroup(entry.id, workers, row, items, !reused);
     }
     return items;
   };
   if (cardsShown.length) {
-    const cards = el('div', 'inbox-cards');
-    cards.append(...withWorkers(cardsShown, entry => inboxCard(entry, children.get(entry.id))));
+    const cards = (inboxCardsBox ??= el('div', 'inbox-cards'));
+    reconcileChildren(cards, withWorkers(cardsShown, 'inbox-card'));
     rows.push(cards);
   }
   const id = inboxProject;
@@ -2364,15 +2558,26 @@ function paintInbox(): void {
     showMore = more;
   }
   if (settled.length) {
-    const box = document.createElement('details');
-    box.className = 'inbox-settled';
+    let box = inboxSettledBox;
+    if (!box) {
+      box = document.createElement('details');
+      box.className = 'inbox-settled';
+      box.addEventListener('toggle', () => { if (box!.isConnected) inboxSettledOpen = box!.open; });
+      inboxSettledBox = box;
+    }
     box.open = inboxSettledOpen;
-    const heading = el('summary', 'inbox-settled-heading');
-    heading.dataset.inboxControl = 'settled';
+    const heading = (box.firstElementChild as HTMLElement | null)?.classList.contains('inbox-settled-heading')
+      ? (box.firstElementChild as HTMLElement)
+      : (() => {
+          const summaryEl = el('summary', 'inbox-settled-heading');
+          summaryEl.dataset.inboxControl = 'settled';
+          summaryEl.append(el('span', '', () => t('Settled')), el('span', 'inbox-count'));
+          return summaryEl;
+        })();
     // The lines drawn under it, not every settled chat: the rest wait behind "Show more".
-    heading.append(el('span', '', () => t('Settled')), el('span', 'inbox-count', () => String(settled.length)));
-    box.append(heading, ...withWorkers(settled, inboxSettledRow));
-    box.addEventListener('toggle', () => { inboxSettledOpen = box.open; });
+    const countNode = heading.querySelector('.inbox-count');
+    if (countNode) countNode.textContent = String(settled.length);
+    reconcileChildren(box, [heading, ...withWorkers(settled, 'inbox-settled')]);
     rows.push(box);
   }
   // After both groups, outside Settled: it reads on in the whole list, and Settled may be closed.
@@ -2383,8 +2588,9 @@ function paintInbox(): void {
   const unattributed = unattributedActivity(diagnostics);
   if (unattributed) rows.push(unattributed);
   if (!chats.length && !diagnostics.length) rows.push(inboxEmpty(id));
-  $('projectList').replaceChildren();
-  list.replaceChildren(...rows);
+  for (const key of workerGroupBoxCache.keys()) if (!expandedWorkers.has(key) || !children.has(key)) workerGroupBoxCache.delete(key);
+  reconcileChildren($('projectList'), []);
+  reconcileChildren(list, rows);
   restoreRowFocus(); restoreControlFocus();
   // A header control that went with the repaint (the menu of a project just removed) hands focus to the filter.
   if (hadControlFocus && !list.contains(document.activeElement)) inboxPickerTrigger()?.focus({ preventScroll: true });
@@ -2493,40 +2699,53 @@ type ProjectTask = { entry: SessionSummary; workers?: SessionSummary[]; selected
  * list. A group holding the open chat shows open whatever the person last chose for it.
  */
 function chatGroupSection(group: ChatGroup, tasks: ProjectTask[]): HTMLElement {
-  const section = document.createElement('details'); section.className = 'chat-group'; section.dataset.groupId = group.id;
-  section.dataset.sortId = group.id; section.dataset.sortScope = chatGroupsScope(group.projectId);
+  const cached = chatGroupCache.get(group.id);
+  const section = cached?.section ?? document.createElement('details');
+  if (!cached) {
+    section.className = 'chat-group';
+    section.dataset.groupId = group.id;
+    section.dataset.sortId = group.id;
+  }
+  section.dataset.sortScope = chatGroupsScope(group.projectId);
   const holdsSelected = tasks.some(task => task.selected);
+  section.dataset.holdsSelected = holdsSelected ? '1' : '0';
   section.open = holdsSelected || !collapsedGroups.has(group.id);
-  const heading = el('summary', 'chat-group-heading');
-  heading.dataset.sortHandle = '';
-  heading.setAttribute('aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown');
-  const name = el('span', 'chat-group-name', group.name); name.dir = 'auto';
-  heading.append(icon('i-group'), name, el('span', 'chat-group-count', String(tasks.length)));
-  heading.title = group.name;
-  // Like a project's disclosure: committed synchronously, so an activity repaint cannot lose the click.
-  heading.addEventListener('click', event => {
-    event.preventDefault();
-    const open = collapsedGroups.has(group.id);
-    if (open) collapsedGroups.delete(group.id); else collapsedGroups.add(group.id);
-    section.open = open || holdsSelected;
-  });
   const owner = `group:${group.id}`;
-  const more = el('button', 'btn row-menu-button chat-group-menu') as HTMLButtonElement;
-  more.type = 'button'; more.dataset.rowMenu = owner; more.append(icon('i-more-vertical'));
-  more.setAttribute('aria-haspopup', 'menu'); more.setAttribute('aria-expanded', String(rowMenuOpenFor(owner)));
-  ui(more, 'title', () => t('More options'));
-  ui(more, 'aria-label', () => t('More options'));
-  const menu = (at?: { x: number; y: number }): RowMenuOptions => ({
-    owner, at, label: () => group.name, anchor: () => rowMenuButton(owner), items: () => [
-      { action: 'rename', icon: 'i-pencil', label: () => t('Rename'), title: () => t('Rename this group'), run: () => void renameChatGroup(group) },
-      { action: 'delete', icon: 'i-trash', danger: true, separated: true, label: () => t('Delete group'),
-        title: () => t('Delete this group; its chats stay in the project'), run: () => void deleteChatGroup(group) }
-    ]
-  });
-  more.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); toggleRowMenu(menu()); });
-  heading.addEventListener('contextmenu', event => { event.preventDefault(); openRowMenu(menu({ x: event.clientX, y: event.clientY })); });
-  heading.append(more);
-  section.append(heading);
+  const headSig = `${currentLanguage()}\u0000${group.name}\u0000${tasks.length}\u0000${rowMenuOpenFor(owner) ? 1 : 0}`;
+  let heading = cached?.heading;
+  if (!cached || cached.headSig !== headSig || !heading) {
+    heading = el('summary', 'chat-group-heading');
+    heading.dataset.sortHandle = '';
+    heading.setAttribute('aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown');
+    const name = el('span', 'chat-group-name', group.name); name.dir = 'auto';
+    heading.append(icon('i-group'), name, el('span', 'chat-group-count', String(tasks.length)));
+    heading.title = group.name;
+    // Like a project's disclosure: committed synchronously, so an activity repaint cannot lose the click.
+    heading.addEventListener('click', event => {
+      event.preventDefault();
+      const open = collapsedGroups.has(group.id);
+      if (open) collapsedGroups.delete(group.id); else collapsedGroups.add(group.id);
+      section.open = open || section.dataset.holdsSelected === '1';
+    });
+    const more = el('button', 'btn row-menu-button chat-group-menu') as HTMLButtonElement;
+    more.type = 'button'; more.dataset.rowMenu = owner; more.append(icon('i-more-vertical'));
+    more.setAttribute('aria-haspopup', 'menu'); more.setAttribute('aria-expanded', String(rowMenuOpenFor(owner)));
+    ui(more, 'title', () => t('More options'));
+    ui(more, 'aria-label', () => t('More options'));
+    const liveGroup = (): ChatGroup => chatGroups.groups.find(entry => entry.id === group.id) ?? group;
+    const menu = (at?: { x: number; y: number }): RowMenuOptions => ({
+      owner, at, label: () => liveGroup().name, anchor: () => rowMenuButton(owner), items: () => [
+        { action: 'rename', icon: 'i-pencil', label: () => t('Rename'), title: () => t('Rename this group'), run: () => void renameChatGroup(liveGroup()) },
+        { action: 'delete', icon: 'i-trash', danger: true, separated: true, label: () => t('Delete group'),
+          title: () => t('Delete this group; its chats stay in the project'), run: () => void deleteChatGroup(liveGroup()) }
+      ]
+    });
+    more.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); toggleRowMenu(menu()); });
+    heading.addEventListener('contextmenu', event => { event.preventDefault(); openRowMenu(menu({ x: event.clientX, y: event.clientY })); });
+    heading.append(more);
+    chatGroupCache.set(group.id, { section, headSig, heading });
+  }
+  const sectionChildren: HTMLElement[] = [heading];
   // Pinned chats lead the group, then the person's own order within it.
   const order = (pinned: boolean): ProjectTask[] => {
     const members = tasks.filter(task => pinnedChat(task.entry) === pinned).map(task => ({ ...task, id: task.entry.id }));
@@ -2535,58 +2754,75 @@ function chatGroupSection(group: ChatGroup, tasks: ProjectTask[]): HTMLElement {
   const ordered = [...order(true), ...order(false)];
   const limit = groupVisibleCounts.get(group.id) ?? PROJECT_TASK_PAGE_SIZE;
   const shown = ordered.filter((task, index) => index < limit || task.selected);
-  const rows: HTMLElement[] = [];
   for (const task of shown) {
-    const row = sessionRow(task.entry);
-    row.dataset.sortScope = pinnedSortScope(chatGroupScope(group.id), pinnedChat(task.entry));
-    rows.push(row);
-    if (task.workers) workerGroup(task.entry.id, task.workers, row, rows);
+    const sortScope = pinnedSortScope(chatGroupScope(group.id), pinnedChat(task.entry));
+    const { row, reused } = cachedSessionRow(task.entry, { variant: 'tree', sortScope, workers: task.workers });
+    sectionChildren.push(row);
+    if (task.workers) workerGroup(task.entry.id, task.workers, row, sectionChildren, !reused);
   }
-  section.append(...rows);
-  if (!tasks.length) section.append(el('p', 'chat-group-empty', () => t("Drag a chat here, or move it from its menu.")));
+  if (!tasks.length) {
+    const existingEmpty = section.querySelector<HTMLElement>(':scope > p.chat-group-empty');
+    sectionChildren.push(existingEmpty ?? el('p', 'chat-group-empty', () => t("Drag a chat here, or move it from its menu.")));
+  }
   if (shown.length < ordered.length) {
     const showMore = el('button', 'btn project-show-more chat-group-show-more', () => t("Show more")) as HTMLButtonElement;
     showMore.type = 'button'; ui(showMore, 'aria-label', () => t("Show more chats in {0}", [group.name]));
     showMore.addEventListener('click', () => { setBoundedMap(groupVisibleCounts, group.id, limit + PROJECT_TASK_PAGE_INCREMENT); paintSessions(); });
-    section.append(showMore);
+    sectionChildren.push(showMore);
   }
+  reconcileChildren(section, sectionChildren);
   return section;
 }
 
-function workerGroup(key: string, workers: SessionSummary[], parentRow: HTMLElement | undefined, target: HTMLElement[]): void {
-  const button = el('button', 'worker-toggle');
-  button.append(disclosureChevron());
-  ui(button, 'title', () => `${tn("{0} sub-agent", "{0} sub-agents", workers.length)} · ${tn("{0} active", "{0} active", workers.filter(sessionWorking).length)}`);
-  ui(button, 'aria-label', () => tn("{0} {1} sub-agent", "{0} {1} sub-agents", workers.length, [expandedWorkers.has(key) ? t("Collapse") : t("Expand"), workers.length]));
-  button.setAttribute('type', 'button'); button.setAttribute('aria-expanded', String(expandedWorkers.has(key)));
-  button.addEventListener('click', (event) => { event.stopPropagation(); expandedWorkers.has(key) ? expandedWorkers.delete(key) : expandedWorkers.add(key); paintSessions(); });
-  if (parentRow) { parentRow.append(button); parentRow.title += ` · ${button.title}`; } else target.push(button);
-  // Folded away, a sub-agent that needs the person (an approval card, a block, a failure) marks the
-  // chat itself, over its own spinner: needing someone outranks working, as in the Inbox's order.
-  const needing = workers.filter(worker => workerState(worker) === 'attention').length;
-  const top = parentRow?.querySelector<HTMLElement>('.sess-top');
-  if (needing && top && !expandedWorkers.has(key)) {
-    const label = () => tn('{0} sub-agent needs attention', '{0} sub-agents need attention', needing);
-    const mark = el('span', 'session-status is-failed');
-    ui(mark, 'title', label); ui(mark, 'aria-label', label);
-    const own = top.querySelector('.session-status');
-    if (own) own.replaceWith(mark); else top.append(mark);
-    parentRow!.title += ` · ${label()}`;
+function workerGroup(key: string, workers: SessionSummary[], parentRow: HTMLElement | undefined, target: HTMLElement[], decorateParent = true): void {
+  if (!parentRow || decorateParent) {
+    const button = el('button', 'worker-toggle');
+    button.append(disclosureChevron());
+    ui(button, 'title', () => `${tn("{0} sub-agent", "{0} sub-agents", workers.length)} · ${tn("{0} active", "{0} active", workers.filter(sessionWorking).length)}`);
+    ui(button, 'aria-label', () => tn("{0} {1} sub-agent", "{0} {1} sub-agents", workers.length, [expandedWorkers.has(key) ? t("Collapse") : t("Expand"), workers.length]));
+    button.setAttribute('type', 'button'); button.setAttribute('aria-expanded', String(expandedWorkers.has(key)));
+    button.addEventListener('click', (event) => { event.stopPropagation(); expandedWorkers.has(key) ? expandedWorkers.delete(key) : expandedWorkers.add(key); paintSessions(); });
+    if (parentRow) { parentRow.append(button); parentRow.title += ` · ${button.title}`; } else target.push(button);
+    // Folded away, a sub-agent that needs the person (an approval card, a block, a failure) marks the
+    // chat itself, over its own spinner: needing someone outranks working, as in the Inbox's order.
+    const needing = workers.filter(worker => workerState(worker) === 'attention').length;
+    const top = parentRow?.querySelector<HTMLElement>('.sess-top');
+    if (needing && top && !expandedWorkers.has(key)) {
+      const label = () => tn('{0} sub-agent needs attention', '{0} sub-agents need attention', needing);
+      const mark = el('span', 'session-status is-failed');
+      ui(mark, 'title', label); ui(mark, 'aria-label', label);
+      const own = top.querySelector('.session-status');
+      if (own) own.replaceWith(mark); else top.append(mark);
+      parentRow!.title += ` · ${label()}`;
+    }
   }
-  if (expandedWorkers.has(key)) { const box = el('div', 'worker-group'); box.append(...workers.map(sessionRow)); target.push(box); }
+  if (expandedWorkers.has(key)) {
+    let box = workerGroupBoxCache.get(key);
+    if (!box) { box = el('div', 'worker-group'); workerGroupBoxCache.set(key, box); }
+    reconcileChildren(box, workers.map(worker => cachedSessionRow(worker, { variant: 'tree' }).row));
+    target.push(box);
+  }
 }
 
 /** Workers whose chat is not loaded, behind one quiet disclosure at the end of the list. */
 function workerHistory(workers: SessionSummary[]): HTMLElement | null {
   if (!workers.length) return null;
-  const history = document.createElement('details'); history.className = 'session-diagnostics';
+  let history = workerHistoryBox;
+  if (!history) {
+    history = document.createElement('details'); history.className = 'session-diagnostics';
+    history.addEventListener('toggle', () => { if (history!.isConnected) history!.open ? expandedWorkers.add('other-workers') : expandedWorkers.delete('other-workers'); });
+    workerHistoryBox = history;
+  }
   history.open = expandedWorkers.has('other-workers');
   // Named like the Inbox header's controls, so a live repaint keeps the keyboard on it.
-  const summary = el('summary', '', () => t("Sub-agent history · {0}", [workers.length]));
-  summary.dataset.inboxControl = 'sub-agent-history';
-  history.append(summary);
-  history.append(...workers.map(sessionRow));
-  history.addEventListener('toggle', () => { if (history.isConnected) history.open ? expandedWorkers.add('other-workers') : expandedWorkers.delete('other-workers'); });
+  let summary = history.querySelector<HTMLElement>(':scope > summary');
+  if (!summary) {
+    summary = el('summary', '');
+    summary.dataset.inboxControl = 'sub-agent-history';
+  }
+  const count = workers.length;
+  ui(summary, 'textContent', () => t("Sub-agent history · {0}", [count]));
+  reconcileChildren(history, [summary, ...workers.map(worker => cachedSessionRow(worker, { variant: 'tree' }).row)]);
   return history;
 }
 
@@ -2596,14 +2832,22 @@ function workerHistory(workers: SessionSummary[]): HTMLElement | null {
  */
 function unattributedActivity(entries: SessionSummary[]): HTMLElement | null {
   if (!entries.length) return null;
-  const disclosure = document.createElement('details');
-  disclosure.className = 'session-diagnostics';
+  let disclosure = unattributedBox;
+  if (!disclosure) {
+    disclosure = document.createElement('details');
+    disclosure.className = 'session-diagnostics';
+    disclosure.addEventListener('toggle', () => { if (disclosure!.isConnected) diagnosticsExpanded = disclosure!.open; });
+    unattributedBox = disclosure;
+  }
   disclosure.open = diagnosticsExpanded;
-  const summary = el('summary', '', () => t("Unattributed activity · {0}", [entries.length]));
-  summary.dataset.inboxControl = 'unattributed';
-  disclosure.append(summary);
-  disclosure.append(...entries.map(sessionRow));
-  disclosure.addEventListener('toggle', () => { diagnosticsExpanded = disclosure.open; });
+  let summary = disclosure.querySelector<HTMLElement>(':scope > summary');
+  if (!summary) {
+    summary = el('summary', '');
+    summary.dataset.inboxControl = 'unattributed';
+  }
+  const count = entries.length;
+  ui(summary, 'textContent', () => t("Unattributed activity · {0}", [count]));
+  reconcileChildren(disclosure, [summary, ...entries.map(entry => cachedSessionRow(entry, { variant: 'tree' }).row)]);
   return disclosure;
 }
 
@@ -2620,6 +2864,15 @@ function paintSessions(): void {
   // Nor replace the name field mid-word: an input method's composition (Chinese, Japanese,
   // Korean) lives in that exact node. The edit's end repaints with everything that changed.
   if (renaming && (document.activeElement as HTMLElement | null)?.classList.contains('sess-rename')) return;
+  const lang = currentLanguage();
+  if (sidebarCacheLanguage !== lang) {
+    sidebarCacheLanguage = lang;
+    sidebarRowCache.clear();
+    projectGroupCache.clear();
+    chatGroupCache.clear();
+    workerGroupBoxCache.clear();
+  }
+  for (const key of sidebarRowCache.keys()) if (!sessionsById.has(key)) sidebarRowCache.delete(key);
   const layout = sidebarLayout();
   paintedLayout = layout;
   // The header's Mark all as seen shows only while a chat shows New response.
@@ -2689,9 +2942,10 @@ function paintSessions(): void {
     } else {
       const heading = pinnedChat(entry) ? null : chatSection(entry.updatedAt);
       if (heading) rows.push(dateHeading(heading));
-      const row = sessionRow(entry); rows.push(row);
-      row.dataset.sortScope = pinnedSortScope('', pinnedChat(entry));
-      if (workers) workerGroup(entry.id, workers, row, rows);
+      const sortScope = pinnedSortScope('', pinnedChat(entry));
+      const { row, reused } = cachedSessionRow(entry, { variant: 'tree', sortScope, workers });
+      rows.push(row);
+      if (workers) workerGroup(entry.id, workers, row, rows, !reused);
     }
   }
   const history = workerHistory(children.get('other-workers') ?? []);
@@ -2699,47 +2953,62 @@ function paintSessions(): void {
   const projectEntries = projectSortEntries(groupOf);
   const orderedProjects = sidebarOrder?.ordered(SIDEBAR_PROJECT_SCOPE, projectEntries) ?? projectEntries;
   const projectSections: HTMLElement[] = [];
+  const liveProjectIds = new Set<string>();
+  const liveGroupIds = new Set<string>();
   for (const { id } of orderedProjects) {
+    liveProjectIds.add(id);
     const project = projects.find(row => row.id === id);
-    const section = document.createElement('details'); section.className = 'project-group'; section.dataset.projectId = id;
+    const cachedProject = projectGroupCache.get(id);
+    const section = cachedProject?.section ?? document.createElement('details');
+    if (!cachedProject) {
+      section.className = 'project-group';
+      section.dataset.projectId = id;
+      section.dataset.sortId = id;
+      section.dataset.sortScope = SIDEBAR_PROJECT_SCOPE;
+    }
     if (project?.color) section.dataset.projectColor = project.color;
-    section.dataset.sortId = id; section.dataset.sortScope = SIDEBAR_PROJECT_SCOPE;
+    else delete section.dataset.projectColor;
     section.open = expandedProjects.has(id);
-    const heading = el('summary', 'project-heading');
-    heading.dataset.sortHandle = '';
-    heading.setAttribute('aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown');
-    const label = el('span', 'project-name', () => project?.name ?? t("Unavailable project"));
-    ui(heading, 'title', () => project ? projectTooltip(project) : t("Unavailable project"));
-    heading.append(icon('i-folder'), label);
-    if (project?.remote) {
-      // A folder on a server (#1469): the address is the hover text, the badge says how it is reached.
-      const badge = el('span', 'project-badge', () => 'SSH');
-      ui(badge, 'title', () => project.remote ? `${project.remote.host}${project.remote.port ? `:${project.remote.port}` : ''}` : '');
-      heading.append(badge);
+    const projectHeadSig = `${lang}\u0000${project ? `${project.name}\u0000${project.path}\u0000${(project.relatedFolders ?? []).join('\u0001')}\u0000${project.remote?.host ?? ''}:${project.remote?.port ?? ''}` : ''}\u0000${rowMenuOpenFor(`project:${id}`) ? 1 : 0}`;
+    let heading = cachedProject?.heading;
+    if (!cachedProject || cachedProject.headSig !== projectHeadSig || !heading) {
+      heading = el('summary', 'project-heading');
+      heading.dataset.sortHandle = '';
+      heading.setAttribute('aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown');
+      const label = el('span', 'project-name', () => project?.name ?? t("Unavailable project"));
+      ui(heading, 'title', () => project ? projectTooltip(project) : t("Unavailable project"));
+      heading.append(icon('i-folder'), label);
+      if (project?.remote) {
+        // A folder on a server (#1469): the address is the hover text, the badge says how it is reached.
+        const badge = el('span', 'project-badge', () => 'SSH');
+        ui(badge, 'title', () => project.remote ? `${project.remote.host}${project.remote.port ? `:${project.remote.port}` : ''}` : '');
+        heading.append(badge);
+      }
+      // Native `toggle` is queued after activation. A concurrent activity repaint can replace
+      // this node first and lose the click. Commit the summary's pointer/keyboard click to the
+      // one disclosure owner synchronously, then project it onto this details element.
+      heading.addEventListener('click', event => {
+        event.preventDefault();
+        const open = !expandedProjects.has(id);
+        if (open) expandedProjects.add(id); else expandedProjects.delete(id);
+        section.open = open;
+        if (open) void loadProjectHistory(id);
+      });
+      if (project) {
+        // One button for the project's actions, as in ChatGPT; a right click on the row opens the same menu.
+        const { button: more, menu } = projectMenu(id, 'btn row-menu-button project-menu');
+        heading.addEventListener('contextmenu', event => { event.preventDefault(); openRowMenu(menu({ x: event.clientX, y: event.clientY })); });
+        // The project's primary action, beside its menu rather than inside it: one click, as in ChatGPT.
+        const create = el('button', 'btn row-menu-button project-new') as HTMLButtonElement;
+        create.type = 'button'; create.dataset.newProject = id; create.append(icon('i-plus'));
+        ui(create, 'title', () => t('New chat in this project'));
+        ui(create, 'aria-label', () => t('New chat in this project'));
+        create.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); selectNewChat(id); });
+        heading.append(create, more);
+      }
+      projectGroupCache.set(id, { section, headSig: projectHeadSig, heading });
     }
-    section.append(heading);
-    // Native `toggle` is queued after activation. A concurrent activity repaint can replace
-    // this node first and lose the click. Commit the summary's pointer/keyboard click to the
-    // one disclosure owner synchronously, then project it onto this details element.
-    heading.addEventListener('click', event => {
-      event.preventDefault();
-      const open = !expandedProjects.has(id);
-      if (open) expandedProjects.add(id); else expandedProjects.delete(id);
-      section.open = open;
-      if (open) void loadProjectHistory(id);
-    });
-    if (project) {
-      // One button for the project's actions, as in ChatGPT; a right click on the row opens the same menu.
-      const { button: more, menu } = projectMenu(id, 'btn row-menu-button project-menu');
-      heading.addEventListener('contextmenu', event => { event.preventDefault(); openRowMenu(menu({ x: event.clientX, y: event.clientY })); });
-      // The project's primary action, beside its menu rather than inside it: one click, as in ChatGPT.
-      const create = el('button', 'btn row-menu-button project-new') as HTMLButtonElement;
-      create.type = 'button'; create.dataset.newProject = id; create.append(icon('i-plus'));
-      ui(create, 'title', () => t('New chat in this project'));
-      ui(create, 'aria-label', () => t('New chat in this project'));
-      create.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); selectNewChat(id); });
-      heading.append(create, more);
-    }
+    const sectionChildren: HTMLElement[] = [heading];
     // The project's chat groups lead its list (#1038); each holds its own chats, in its own order.
     const tasks: ProjectTask[] = [];
     const groupedTasks = new Map<string, ProjectTask[]>();
@@ -2749,20 +3018,21 @@ function paintSessions(): void {
       const members = groupedTasks.get(group.id);
       if (members) members.push(task); else groupedTasks.set(group.id, [task]);
     }
-    for (const group of projectChatGroups(id)) section.append(chatGroupSection(group, groupedTasks.get(group.id) ?? []));
+    for (const group of projectChatGroups(id)) {
+      liveGroupIds.add(group.id);
+      sectionChildren.push(chatGroupSection(group, groupedTasks.get(group.id) ?? []));
+    }
     const count = projectVisibleCounts.get(id) ?? PROJECT_TASK_PAGE_SIZE;
     const shown = tasks.filter((task, index) => index < count || task.selected);
-    const shownRows: HTMLElement[] = [];
     const projectSection = dateSections();
     for (const task of shown) {
-      const heading = pinnedChat(task.entry) ? null : projectSection(task.entry.updatedAt);
-      if (heading) shownRows.push(dateHeading(heading));
-      const row = sessionRow(task.entry);
-      row.dataset.sortScope = pinnedSortScope(id, pinnedChat(task.entry));
-      shownRows.push(row);
-      if (task.workers) workerGroup(task.entry.id, task.workers, row, shownRows);
+      const dateHead = pinnedChat(task.entry) ? null : projectSection(task.entry.updatedAt);
+      if (dateHead) sectionChildren.push(dateHeading(dateHead));
+      const sortScope = pinnedSortScope(id, pinnedChat(task.entry));
+      const { row, reused } = cachedSessionRow(task.entry, { variant: 'tree', sortScope, workers: task.workers });
+      sectionChildren.push(row);
+      if (task.workers) workerGroup(task.entry.id, task.workers, row, sectionChildren, !reused);
     }
-    section.append(...shownRows);
     // The project's own older chats count as "more" too, once it is known to have some (#1190).
     const older = !!projectHistory.get(id)?.cursor;
     if (shown.length < tasks.length || older) {
@@ -2773,26 +3043,31 @@ function paintSessions(): void {
         if (older && count + PROJECT_TASK_PAGE_INCREMENT > tasks.length) void loadProjectHistory(id);
         paintSessions();
       });
-      section.append(more);
+      sectionChildren.push(more);
     }
+    reconcileChildren(section, sectionChildren);
     projectSections.push(section);
   }
+  for (const key of projectGroupCache.keys()) if (!liveProjectIds.has(key)) projectGroupCache.delete(key);
+  for (const key of chatGroupCache.keys()) if (!liveGroupIds.has(key)) chatGroupCache.delete(key);
+  for (const key of workerGroupBoxCache.keys()) if (!expandedWorkers.has(key) || !children.has(key)) workerGroupBoxCache.delete(key);
   const unattributed = unattributedActivity(diagnostics);
   if (unattributed) rows.push(unattributed);
   // A new node is not :hover until the pointer moves again: the row under it would lose its hover
   // look for a moment, and a sub-agent arrow would jump back to the menu's column and slide out again.
   // The row under the pointer is born pointed (until the pointer leaves), keeps its tooltip, and an
   // arrow that changed turns from where it was.
-  const pointedId = [projectList, chatList].map(list => list.querySelector<HTMLElement>('.sess:hover')?.dataset.id).find(Boolean);
+  const prevPointed = [projectList, chatList].map(list => list.querySelector<HTMLElement>('.sess:hover')).find(Boolean);
+  const pointedId = prevPointed?.dataset.id;
   const arrowsBefore = new Map([...projectList.querySelectorAll<HTMLElement>('.sess > .worker-toggle'), ...chatList.querySelectorAll<HTMLElement>('.sess > .worker-toggle')]
     .map(toggle => [toggle.parentElement!.dataset.id, toggle.getAttribute('aria-expanded')]));
   // Both scopes keep the existing sessionList drag/order owner and durable project binding.
-  projectList.replaceChildren(...projectSections);
-  chatList.replaceChildren(...rows);
+  reconcileChildren(projectList, projectSections);
+  reconcileChildren(chatList, rows);
   const pointed = pointedId
     ? [...projectList.querySelectorAll<HTMLElement>('.sess'), ...chatList.querySelectorAll<HTMLElement>('.sess')].find(row => row.dataset.id === pointedId)
     : undefined;
-  if (pointed) {
+  if (pointed && pointed !== prevPointed) {
     pointed.classList.add('is-pointed');
     pointed.addEventListener('pointerleave', () => pointed.classList.remove('is-pointed'), { once: true });
   }
@@ -2822,15 +3097,30 @@ function paintSessions(): void {
 
 /** The panels beside the chat follow the selected chat whichever sidebar drew it. */
 function syncSelectedWorkspace(): void {
-  const workers = sessions.filter(entry => entry.origin?.kind === 'worker' && entry.origin.fromSessionId === selectedId && selectedId !== null);
-  agentPanel?.update(selectedId, workers);
-  filePanel?.update(selectedLocalProject());
-  const project = selectedLocalProject();
-  reviewPanel?.update(project, project && !project.remote && openChatSummary()?.projectId === project.id ? selectedId : null);
-  workspaceDocks?.sync();
-  workspaceTerminal?.update(selectedLocalProject());
-  rightWorkspaceTerminal?.update(selectedLocalProject());
   badgeKey = badgeSignature();
+  const project = selectedLocalProject();
+  const openSummary = openChatSummary();
+  const selected = !newChatSelected && selectedId ? sessionById(selectedId) : undefined;
+  const workers = selectedId !== null
+    ? sessions.filter(entry => entry.origin?.kind === 'worker' && entry.origin.fromSessionId === selectedId)
+    : [];
+  const workerSummarySig = workers
+    .map(w => `${w.id}:${w.conversationId ?? ''}:${w.title}:${w.endedAt ?? ''}:${w.activeTurnId ?? ''}:${w.updatedAt}:${w.events}:${w.selectedModel?.model ?? ''}:${w.selectedModel?.reasoningEffort ?? ''}:${w.workerAssignment?.recordedAt ?? ''}:${w.lastToolActivity?.title ?? ''}:${w.lastAnswerLine ?? ''}:${sessionBadges(w).map(b => `${b.tone}:${b.text}`).join(',')}`)
+    .join('|');
+  const lockSetting = document.getElementById('projectLockSetting') as HTMLInputElement | null;
+  const projectLockOn = lockSetting ? lockSetting.checked === true : deps?.state()?.config.ui.projectLock === true;
+  const branchDraftAlive = Boolean(newChatBranch && sessionsById.has(newChatBranch.sessionId));
+  const branchOf = selected?.origin?.branchOf;
+  const branchSource = branchOf && selected?.origin?.fromSessionId ? sessionById(selected.origin.fromSessionId) : undefined;
+  const sig = `${currentLanguage()}\u0000${selectedId ?? ''}\u0000${selectionGeneration}\u0000${newChatSelected ? 1 : 0}\u0000${project ? `${project.id}:${project.name}:${project.path}:${project.remote?.host ?? ''}:${project.remote?.port ?? ''}` : ''}\u0000${openSummary?.projectId ?? ''}\u0000${openSummary?.origin?.kind ?? ''}\u0000${workerSummarySig}\u0000${projectLockOn ? 1 : 0}\u0000${currentBriefing?.files.length ?? 0}\u0000${newChatBranch ? `${newChatBranch.sessionId}:${newChatBranch.messageId}:${branchDraftAlive ? 1 : 0}` : ''}\u0000${branchOf ? `${branchOf.messageId}:${branchSource?.id ?? ''}:${branchSource ? shownSessionTitle(branchSource) : ''}` : ''}\u0000${editingQuestion ? `${editingQuestion.sessionId}:${editingQuestion.messageId}:${editingQuestion.later}` : ''}\u0000${bookmarks ? `${bookmarks.sessionId}:${bookmarks.marks.map(m => m.messageId).join(',')}` : ''}`;
+  if (sig === workspaceSyncSig) return;
+  workspaceSyncSig = sig;
+  agentPanel?.update(selectedId, workers);
+  filePanel?.update(project);
+  reviewPanel?.update(project, project && !project.remote && openSummary?.projectId === project.id ? selectedId : null);
+  workspaceDocks?.sync();
+  workspaceTerminal?.update(project);
+  rightWorkspaceTerminal?.update(project);
   // Branch in new chat and Edit: the composer notices and the link back follow the selection in either layout.
   paintComposerPills();
   paintBriefingReviewAction();
@@ -3282,11 +3572,29 @@ function announceFinishedTurns(delta: readonly SessionEvent[]): void {
 }
 
 const retractedResidentKeys = new Set<string>();
+let eventsStructuralRev = 0;
+interface DetailStructureMemo {
+  key: string;
+  duplicateErrors: Set<number>;
+  anchors: Map<string, number>;
+  looseAnchors: Map<string, number>;
+  steeredAsks: Set<number>;
+  workedSegments: Map<number, ExchangeSegment>;
+  turnIndex: ReturnType<typeof indexTurnEvents>;
+  replacedQuestionIds: Set<string>;
+}
+let detailStructureCache: DetailStructureMemo | null = null;
+function invalidateDetailStructure(): void {
+  eventsStructuralRev++;
+  detailStructureCache = null;
+}
 
 /** Merge one sequence-cursor delta without letting canonical message revisions duplicate rows. */
 function mergeDetailDelta(delta: SessionEvent[]): boolean {
   if (delta.length === 0) return false;
   let changed = false;
+  let structuralChanged = false;
+  const prevLength = events.length;
   const merged = [...events];
   const floor = events.length ? Math.min(...events.map(residenceOf)) : 0;
   const messageRows = new Map<string, number>();
@@ -3299,6 +3607,20 @@ function mergeDetailDelta(delta: SessionEvent[]): boolean {
     const key = canonicalMessageKey(event);
     const index = key ? messageRows.get(key) : undefined;
     if (index !== undefined) {
+      const prev = merged[index]!;
+      const pureStreamingGrowth =
+        !retracted &&
+        prev.kind === 'assistant_message' &&
+        event.kind === 'assistant_message' &&
+        !prev.final &&
+        !event.final &&
+        prev.state === event.state &&
+        prev.turnId === event.turnId &&
+        prev.messageId === event.messageId &&
+        prev.time === event.time &&
+        positionOf(prev) === positionOf(event) &&
+        Boolean(prev.retracted) === Boolean(event.retracted);
+      if (!pureStreamingGrowth) structuralChanged = true;
       if (retracted && key) retractedResidentKeys.add(key);
       else if (!retracted && key) retractedResidentKeys.delete(key);
       merged[index] = event;
@@ -3313,6 +3635,7 @@ function mergeDetailDelta(delta: SessionEvent[]): boolean {
         messageRows.set(key, merged.length);
       }
       merged.push(event);
+      structuralChanged = true;
       changed = true;
     }
   }
@@ -3320,6 +3643,7 @@ function mergeDetailDelta(delta: SessionEvent[]): boolean {
   const active = merged.filter(event => !(event.kind === 'assistant_message' && event.retracted === true));
   const folded = chronological(foldProgress(active));
   events = retainTimelinePage(folded, 'newer');
+  if (structuralChanged || events.length !== prevLength) invalidateDetailStructure();
   return true;
 }
 
@@ -4197,14 +4521,17 @@ function paintGeminiFailover(sessionId: string | null, controls: GeminiControlsP
   if (!host) return;
   const targets = quotaExhausted ? (controls?.geminiFailoverTargets ?? []) : [];
   if (!sessionId || !targets.length) {
+    if (host.dataset.failoverSig === '' && host.hidden && host.childElementCount === 0) return;
     host.hidden = true;
+    host.dataset.failoverSig = '';
     delete host.dataset.signature;
     host.replaceChildren();
     return;
   }
-  const signature = JSON.stringify([sessionId, targets, geminiFailoverBusy]);
-  if (host.dataset.signature === signature) return;
-  host.dataset.signature = signature;
+  const failoverSig = JSON.stringify([sessionId, targets, geminiFailoverBusy]);
+  if (host.dataset.failoverSig === failoverSig) return;
+  host.dataset.failoverSig = failoverSig;
+  host.dataset.signature = failoverSig;
   host.hidden = false;
   const label = el('span', 'gemini-failover-label', () => t('Gemini quota reached'));
   const buttons = targets.map(target => {
@@ -4359,6 +4686,25 @@ async function refreshSessionControls(): Promise<void> {
     : controls.job?.busy ? t("Compaction is running in ChatGPT.") : '');
 }
 
+const CONTROL_LIFECYCLE_KINDS = new Set<SessionEvent['kind']>([
+  'session_start', 'turn_start', 'turn_end', 'user_message', 'handoff', 'chat_error', 'note'
+]);
+const CONTROL_TOOL_NAMES = new Set([
+  'update_plan', 'ask_user_to_run', 'user_request_status', 'session_finish', 'keep_astra_on_forever'
+]);
+function isControlLifecycleEvent(event: SessionEvent): boolean {
+  if (CONTROL_LIFECYCLE_KINDS.has(event.kind)) return true;
+  if (event.kind === 'assistant_message' && (event.final === true || event.state === 'final')) return true;
+  if (event.kind === 'tool_call' && (CONTROL_TOOL_NAMES.has(event.call.tool) || event.call.endsActivity === true)) return true;
+  if (
+    event.kind === 'progress' &&
+    (event.finishControl !== undefined ||
+      event.progressId?.startsWith('approval') ||
+      event.progressId?.startsWith('finish'))
+  ) return true;
+  return false;
+}
+
 async function loadDetail(navigate = false, olderBefore?: number, newerFrom?: number): Promise<boolean> {
   const prepend = olderBefore !== undefined;
   const wanted = selectedId;
@@ -4372,11 +4718,13 @@ async function loadDetail(navigate = false, olderBefore?: number, newerFrom?: nu
     void refreshSessionControls(); paintDetail(); return false;
   }
   const generation = ++detailLoadGeneration;
-  void refreshSessionControls();
+  const isIncremental = wanted !== null && !prepend && newerFrom === undefined && historyBefore === null && detailFor === wanted && detailCursor !== null;
+  if (!isIncremental) void refreshSessionControls();
   if (wanted === null) {
     handoffLoadGeneration++;
     historyBefore = null;
     events = [];
+    invalidateDetailStructure();
     retractedResidentKeys.clear();
     traces = {};
     tracesFor = null;
@@ -4431,6 +4779,7 @@ async function loadDetail(navigate = false, olderBefore?: number, newerFrom?: nu
         const retained = events.filter(event => residenceOf(event) >= boundary);
         events = retainTimelinePage(chronological(foldProgress([...folded, ...retained])), 'older');
       } else events = chronological([...folded].sort((a, b) => residenceOf(a) - residenceOf(b)).slice(-MAX_TIMELINE_ROWS));
+      invalidateDetailStructure();
       detailFor = wanted;
     }
     detailCursor = Math.max(opening ? 0 : detailCursor ?? 0,
@@ -4443,19 +4792,57 @@ async function loadDetail(navigate = false, olderBefore?: number, newerFrom?: nu
     const stampSummary = detail.summary ?? observedCompletion;
     if (!prepend && newerFrom === undefined)
       detailStamp = stampSummary ? { updatedAt: stampSummary.updatedAt, events: stampSummary.events } : null;
+    if (incremental && (controlsRefreshNeeded || detail.events.some(isControlLifecycleEvent))) {
+      void refreshSessionControls();
+    }
     // The outlines arrive with the rows they structure. A failed read keeps the last ones of this
     // chat: rounds fall back to recorded order, nothing is lost.
-    const outlined = await api.turnTraces(wanted, traceTurnIds(events)).catch(() => null);
-    if (generation !== detailLoadGeneration || selection !== selectionGeneration || selectedId !== wanted) return false;
-    if (outlined?.ok) traces = outlined.data ?? {};
-    else if (tracesFor !== wanted) traces = {};
-    tracesFor = wanted;
+    if (incremental && tracesFor === wanted) {
+      const openTurn = openTurnId(events);
+      if (deltaChanged || openTurn) {
+        const deltaTurnIds: string[] = [];
+        const seenTurns = new Set<string>();
+        const addTurn = (turnId: string | undefined | null): void => {
+          if (!turnId || seenTurns.has(turnId)) return;
+          seenTurns.add(turnId);
+          deltaTurnIds.push(turnId);
+        };
+        addTurn(openTurn);
+        for (const event of detail.events) {
+          if (event.turnId && ['turn_start', 'turn_end', 'tool_call', 'assistant_message', 'page_tool'].includes(event.kind)) {
+            addTurn(event.turnId);
+          }
+        }
+        if (deltaTurnIds.length > 0) {
+          const requested = deltaTurnIds.slice(-64);
+          const outlined = await api.turnTraces(wanted, requested).catch(() => null);
+          if (generation !== detailLoadGeneration || selection !== selectionGeneration || selectedId !== wanted) return false;
+          if (outlined?.ok) {
+            const nextTraces: Record<string, TurnTrace> = { ...traces };
+            const returned = outlined.data ?? {};
+            for (const turnId of requested) {
+              if (Object.hasOwn(returned, turnId)) nextTraces[turnId] = returned[turnId]!;
+              else delete nextTraces[turnId];
+            }
+            const liveIds = new Set(traceTurnIds(events));
+            for (const key of Object.keys(nextTraces)) if (!liveIds.has(key)) delete nextTraces[key];
+            traces = nextTraces;
+          }
+        }
+      }
+    } else {
+      const outlined = await api.turnTraces(wanted, traceTurnIds(events)).catch(() => null);
+      if (generation !== detailLoadGeneration || selection !== selectionGeneration || selectedId !== wanted) return false;
+      if (outlined?.ok) traces = outlined.data ?? {};
+      else if (tracesFor !== wanted) traces = {};
+      tracesFor = wanted;
+    }
     if (opening) $('timelineContent').style.removeProperty('--timeline-scroll-reserve');
     // History paged in is not new work: only rounds that arrive live enter with a fade.
     if (prepend || newerFrom !== undefined) roundsEnter = false;
     // Only live growth follows to the bottom; an empty or off-window incremental check must not pull a scrolled pane down.
     paintDetail(!prepend && newerFrom === undefined && historyBefore === null && (!incremental || deltaChanged));
-    if (incremental && deltaChanged && detail.events.some(event => event.kind === 'user_message')) void refreshInputQueue();
+    if (incremental && deltaChanged && detail.events.some(event => event.kind === 'user_message' || event.kind === 'turn_end')) void refreshInputQueue();
     if (!prepend && newerFrom === undefined && !(incremental && detail.events.length === TIMELINE_BATCH_SIZE)) {
       detailSatisfiedPushSeq = Math.max(detailSatisfiedPushSeq, capturedPushSeq);
     }
@@ -5078,12 +5465,244 @@ export function finishedBlocks(text: string): string {
   return text.slice(0, end);
 }
 
+const LINK_REF_DEF = /^[ \t]{0,3}\[[^\]]+\]:/m;
+const HTML_BLOCK_OPEN = /^ {0,3}<(?:[a-zA-Z]|!--|\?|!\[CDATA\[)/;
+const codePanelLanguages = new WeakMap<Element, string | undefined>();
+
+interface StreamingMarkdownCache {
+  key: string;
+  prefix: string;
+  /** Sanitized top-level nodes for `prefix`; always cloned via `cloneNode(true)` before DOM insertion. */
+  nodes: Node[];
+  codeLangs: Array<string | undefined>;
+}
+let streamingMarkdownCache: StreamingMarkdownCache | null = null;
+let activeStreamMarkdownKey: string | null = null;
+
+/** Conservative split point for incremental streaming markdown: only after closed top-level blocks with no open fence/list/code/math/quote/table/HTML. */
+function safeStreamPrefixEnd(text: string): number {
+  if (!text.includes('\n') || text.includes('[^') || text.includes(':::writing') || LINK_REF_DEF.test(text)) return 0;
+  const lines = text.split('\n');
+  let fence: RegExp | null = null;
+  let math: string | null = null;
+  let hold: 'list' | 'code' | null = null;
+  let gap: number | null = null;
+  let inQuote = false;
+  let inTable = false;
+  let safeEnd = 0;
+  let at = 0;
+  let afterBlank = true;
+  for (const raw of lines.slice(0, -1)) {
+    at += raw.length + 1;
+    const line = raw.replace(/\r$/, '');
+    const trimmed = line.trim();
+    if (hold && trimmed) {
+      if (hold === 'list' ? gap !== null && !LIST_LINE.test(line) : !CODE_LINE.test(line)) {
+        if (gap !== null) safeEnd = gap;
+        hold = null;
+      }
+      gap = null;
+    }
+    const opens = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (fence.test(line)) { fence = null; if (!hold && !inQuote && !inTable) safeEnd = at; }
+    } else if (hold === 'code') {
+      if (!trimmed) gap = at;
+    } else if (opens) {
+      fence = new RegExp(`^ {0,3}${opens[0]}{${opens.length},}[ \\t]*$`);
+    } else if (math) {
+      const closeIdx = line.indexOf(math);
+      if (closeIdx >= 0) {
+        if (line.slice(closeIdx + math.length).trim()) return 0;
+        math = null;
+        if (!hold && !inQuote && !inTable) safeEnd = at;
+      }
+    } else if (!trimmed) {
+      inQuote = false;
+      inTable = false;
+      if (hold) gap = at;
+      else safeEnd = at;
+    } else if (HTML_BLOCK_OPEN.test(line)) {
+      return 0;
+    } else if ((hold === 'list' ? /^\s*(?:\\\[|\$\$)/ : /^ {0,3}(?:\\\[|\$\$)/).test(line)) {
+      const lead = line.trimStart();
+      const closer = lead.startsWith('$$') ? '$$' : '\\]';
+      const rest = lead.slice(2);
+      const closeIdx = rest.indexOf(closer);
+      if (closeIdx < 0) math = closer;
+      else if (rest.slice(closeIdx + closer.length).trim()) return 0;
+    } else if (/^ {0,3}>/.test(line)) {
+      inQuote = true;
+    } else if (!hold && afterBlank && CODE_LINE.test(line)) {
+      hold = 'code';
+    } else if (!hold && LIST_ITEM.test(line)) {
+      hold = 'list';
+    } else if (!hold && line.includes('|')) {
+      inTable = true;
+    }
+    afterBlank = !trimmed;
+  }
+  if (gap !== null && (hold === 'list' ? /^[^\s\d*+-]/ : /^\S/).test(lines.at(-1)!)) safeEnd = gap;
+  return safeEnd;
+}
+
+function attachRenderedLinkHandlers(box: HTMLElement): void {
+  const openLink = (event: MouseEvent): void => {
+    if (event.type === 'auxclick' && event.button !== 1) return;
+    const anchor = (event.target as Element | null)?.closest?.('a[href]');
+    if (!anchor || !box.contains(anchor)) return;
+    const href = safeRenderedHref(anchor.getAttribute('href') ?? '');
+    event.preventDefault();
+    if (!href) return;
+    if (href.startsWith('#')) { document.getElementById(href.slice(1))?.scrollIntoView(); return; }
+    // Electron deliberately denies arbitrary renderer navigation/window.open. A user
+    // activation crosses the existing, independently validated main-process link API.
+    void run(api.openLink(href));
+  };
+  box.addEventListener('click', openLink);
+  box.addEventListener('auxclick', openLink);
+}
+
+function wireCodePanelButtons(panel: HTMLElement, copy: HTMLButtonElement, wrap: HTMLButtonElement, save: HTMLButtonElement, value: string, language: string | undefined): void {
+  copy.addEventListener('click', () => void (async () => {
+    if (await run(api.writeClipboard(value))) ui(copy, 'textContent', () => t('Copied'));
+    else toast(t('Could not copy text.'));
+  })());
+  wrap.addEventListener('click', () => {
+    wrap.setAttribute('aria-pressed', String(panel.classList.toggle('is-wrapped')));
+  });
+  save.addEventListener('click', () => void (async () => {
+    const name = `snippet.${CODE_EXTENSIONS.get(language?.toLowerCase() ?? '') ?? 'txt'}`;
+    const result = await run(api.saveCode({ text: value, name }));
+    if (result?.done === 'saved') toast(t('Saved {0}', [result.name]));
+  })());
+}
+
+function collectCodePanelLangs(nodes: readonly Node[]): Array<string | undefined> {
+  const langs: Array<string | undefined> = [];
+  for (const node of nodes) {
+    if (!(node instanceof Element)) continue;
+    if (node.classList.contains('markdown-code')) langs.push(codePanelLanguages.get(node));
+    for (const panel of node.querySelectorAll('.markdown-code')) langs.push(codePanelLanguages.get(panel));
+  }
+  return langs;
+}
+
+function cloneCachedMarkdownNodes(cache: StreamingMarkdownCache): Node[] {
+  let langIndex = 0;
+  const rebind = (panel: HTMLElement): void => {
+    const language = cache.codeLangs[langIndex++];
+    const value = panel.querySelector('pre')?.textContent ?? '';
+    const buttons = panel.querySelectorAll<HTMLButtonElement>(':scope > .tool-output-header > button.tool-copy');
+    const copy = buttons[0], wrap = buttons[1], save = buttons[2];
+    if (copy && wrap && save) wireCodePanelButtons(panel, copy, wrap, save, value, language);
+  };
+  return cache.nodes.map(source => {
+    const cloned = source.cloneNode(true);
+    if (cloned instanceof HTMLElement) {
+      if (cloned.classList.contains('markdown-code')) rebind(cloned);
+      for (const panel of cloned.querySelectorAll<HTMLElement>('.markdown-code')) rebind(panel);
+    }
+    return cloned;
+  });
+}
+
+function renderPlainMarkdownChunk(chunk: string): HTMLElement {
+  const math: MathSlots = { formulas: [] };
+  const parser = new Marked({ gfm: true, breaks: true, extensions: [...mathExtensions(math)] });
+  const html = parser.parse(separateDisplayMath(chunk), { async: false });
+  const box = renderedMessage({ text: html, chars: html.length, truncated: html.length > MAX_RENDERED_HTML_CHARS }, chunk);
+  drawMath(box, math);
+  return box;
+}
+
 export function renderedMarkdown(source: string, capture?: StoredText, references?: readonly MessageReference[]): HTMLElement {
   // Fiber's canonical text can be complete while a background provider tab still
   // paints its first words. Render this revision directly; captured DOM HTML is
   // never evidence that it contains the current message revision.
   // A table ChatGPT drew in full but wrote with only its header (#1477) gets its recorded rows.
   let text = completedDilText(withoutMessageReaction(source), capture).slice(0, MAX_RENDERED_HTML_CHARS);
+  if (activeStreamMarkdownKey !== null) {
+    const eligible =
+      !capture?.text &&
+      !references?.length &&
+      text.length < MAX_RENDERED_HTML_CHARS &&
+      !text.includes('\uE200') &&
+      !text.includes('chatgpt-content-reference{') &&
+      !hasProviderDirective(text) &&
+      !text.includes(':::writing') &&
+      !text.includes('[^') &&
+      !LINK_REF_DEF.test(text);
+    if (!eligible) {
+      streamingMarkdownCache = null;
+    } else {
+      const splitEnd = safeStreamPrefixEnd(text);
+      const cached = streamingMarkdownCache;
+      if (cached && cached.key === activeStreamMarkdownKey && cached.prefix.length > 0 && text.startsWith(cached.prefix)) {
+        let valid = true;
+        if (splitEnd > cached.prefix.length) {
+          const middle = text.slice(cached.prefix.length, splitEnd);
+          if (middle.trim()) {
+            const middleBox = renderPlainMarkdownChunk(middle);
+            if (middleBox.classList.contains('rich')) {
+              const middleNodes = [...middleBox.childNodes];
+              cached.codeLangs.push(...collectCodePanelLangs(middleNodes));
+              cached.nodes.push(...middleNodes.map(node => node.cloneNode(true)));
+              cached.prefix = text.slice(0, splitEnd);
+            } else {
+              valid = false;
+            }
+          } else {
+            cached.prefix = text.slice(0, splitEnd);
+          }
+        }
+        if (valid) {
+          const tail = text.slice(cached.prefix.length);
+          const box = el('div', 'msg rich');
+          box.setAttribute('dir', 'auto');
+          attachRenderedLinkHandlers(box);
+          box.append(...cloneCachedMarkdownNodes(cached));
+          if (tail.trim()) {
+            const tailBox = renderPlainMarkdownChunk(tail);
+            if (!tailBox.classList.contains('rich')) {
+              streamingMarkdownCache = null;
+              return renderPlainMarkdownChunk(text);
+            }
+            box.append(...tailBox.childNodes);
+          }
+          return box;
+        }
+        streamingMarkdownCache = null;
+      } else if (splitEnd > 0) {
+        const prefix = text.slice(0, splitEnd);
+        if (prefix.trim()) {
+          const prefixBox = renderPlainMarkdownChunk(prefix);
+          if (prefixBox.classList.contains('rich')) {
+            const prefixNodes = [...prefixBox.childNodes];
+            streamingMarkdownCache = {
+              key: activeStreamMarkdownKey,
+              prefix,
+              nodes: prefixNodes.map(node => node.cloneNode(true)),
+              codeLangs: collectCodePanelLangs(prefixNodes)
+            };
+            const tail = text.slice(splitEnd);
+            if (tail.trim()) {
+              const tailBox = renderPlainMarkdownChunk(tail);
+              if (!tailBox.classList.contains('rich')) {
+                streamingMarkdownCache = null;
+                return renderPlainMarkdownChunk(text);
+              }
+              prefixBox.append(...tailBox.childNodes);
+            }
+            return prefixBox;
+          }
+        }
+        streamingMarkdownCache = null;
+      } else {
+        streamingMarkdownCache = null;
+      }
+    }
+  }
   const charts: HTMLElement[] = [];
   const codeExamples = text.includes('\uE200genui\uE202') ? markdownCodeRanges(text) : [];
   // This provider chart carries its own data in the canonical answer. Unlike a captured
@@ -5516,20 +6135,7 @@ export function renderedMessage(html: StoredText | null | undefined, fallback: s
   // Only reapply our own presentation class, after the capture's untrusted classes are gone.
   for (const prompt of prompts) prompt.card.classList.add('native-prompt-readonly');
   box.append(template.content);
-  const openLink = (event: MouseEvent): void => {
-    if (event.type === 'auxclick' && event.button !== 1) return;
-    const anchor = (event.target as Element | null)?.closest?.('a[href]');
-    if (!anchor || !box.contains(anchor)) return;
-    const href = safeRenderedHref(anchor.getAttribute('href') ?? '');
-    event.preventDefault();
-    if (!href) return;
-    if (href.startsWith('#')) { document.getElementById(href.slice(1))?.scrollIntoView(); return; }
-    // Electron deliberately denies arbitrary renderer navigation/window.open. A user
-    // activation crosses the existing, independently validated main-process link API.
-    void run(api.openLink(href));
-  };
-  box.addEventListener('click', openLink);
-  box.addEventListener('auxclick', openLink);
+  attachRenderedLinkHandlers(box);
   // Tables wrap to the transcript column. Extremely wide structural tables retain
   // their own horizontal scroll instead of widening/clipping the whole conversation.
   for (const table of box.querySelectorAll('table')) {
@@ -5550,28 +6156,18 @@ export function renderedMessage(html: StoredText | null | undefined, fallback: s
       const value = pre.textContent ?? '';
       const language = languages.get(pre);
       const panel = el('div', 'markdown-code');
+      codePanelLanguages.set(panel, language);
       const header = el('div', 'tool-output-header');
       header.append(icon('i-terminal', 'ico'), el('strong', '', language ?? (() => t('Code'))));
       const copy = el('button', 'tool-copy', () => t('Copy')) as HTMLButtonElement;
       copy.type = 'button';
-      copy.addEventListener('click', () => void (async () => {
-        if (await run(api.writeClipboard(value))) ui(copy, 'textContent', () => t('Copied'));
-        else toast(t('Could not copy text.'));
-      })());
       // Long lines scroll by default, as ChatGPT draws them; Wrap folds this block's lines to the column.
       const wrap = el('button', 'tool-copy code-wrap', () => t('Wrap')) as HTMLButtonElement;
       wrap.type = 'button';
       wrap.setAttribute('aria-pressed', 'false');
-      wrap.addEventListener('click', () => {
-        wrap.setAttribute('aria-pressed', String(panel.classList.toggle('is-wrapped')));
-      });
       const save = el('button', 'tool-copy code-save', () => t('Save')) as HTMLButtonElement;
       save.type = 'button';
-      save.addEventListener('click', () => void (async () => {
-        const name = `snippet.${CODE_EXTENSIONS.get(language?.toLowerCase() ?? '') ?? 'txt'}`;
-        const result = await run(api.saveCode({ text: value, name }));
-        if (result?.done === 'saved') toast(t('Saved {0}', [result.name]));
-      })());
+      wireCodePanelButtons(panel, copy, wrap, save, value, language);
       header.append(copy, wrap, save);
       pre.replaceWith(panel);
       panel.append(header, pre);
@@ -5836,6 +6432,7 @@ async function revealChatLocation(id: string, location: ChatLocation): Promise<v
     // Marked as history before the read, so a live update meanwhile cannot land in this page.
     const boundary = location.position + Math.ceil(TIMELINE_BATCH_SIZE / 2);
     events = [];
+    invalidateDetailStructure();
     historyStart = null;
     historyBefore = boundary;
     const loaded = await loadDetail(true, boundary);
@@ -5928,6 +6525,8 @@ function roundWorkers(ids: string[], button = el('button', 'activity-workers') a
 function forgetTimelineRows(): void {
   openTools.clear();
   rowCache.clear();
+  streamingMarkdownCache = null;
+  invalidateDetailStructure();
 }
 
 /** Line deltas split so removed lines read in red; any other metric stays one text node. */
@@ -7221,8 +7820,16 @@ function foldRoutineActivity(rows: HTMLElement[]): HTMLElement[] {
 }
 /** The event each painted row was drawn from, so rounds can be read from the rows on screen. */
 const rowEvents = new WeakMap<HTMLElement, SessionEvent>();
+type SayRowCacheEntry = {
+  text: string;
+  done: boolean;
+  finished: string;
+  row: HTMLElement;
+  mdBox: HTMLElement | null;
+  tailNode: HTMLElement | null;
+};
 /** Sentences a turn's outline holds and no recorded message does, by their round key. */
-const sayRows = new Map<string, { text: string; row: HTMLElement }>();
+const sayRows = new Map<string, SayRowCacheEntry>();
 /** Rounds drawn after a chat's first paint enter with a short fade; opening a chat does not animate. */
 let roundsEnter = false;
 
@@ -7282,11 +7889,79 @@ function reviseAnswerRow(row: HTMLElement, next: HTMLElement): boolean {
   return true;
 }
 
+function sayPartDone(
+  part: Extract<RoundPart, { kind: 'say' }>,
+  outlines: Readonly<Record<string, TurnTrace>>,
+  working: boolean,
+  liveTurn: string | null
+): boolean {
+  if (!working || !part.turnId || part.turnId !== liveTurn) return true;
+  const trace = outlines[part.turnId];
+  if (!trace) return true;
+  const prefix = `say:${part.turnId}:`;
+  if (!part.key.startsWith(prefix)) return true;
+  const token = part.key.slice(prefix.length);
+  const match = trace.find((item, index): item is Extract<TurnTrace[number], { kind: 'say' }> => item.kind === 'say' && String(item.id ?? index) === token);
+  return match ? match.done === true : true;
+}
+
 /** What the model said between steps, as the outline holds it: its own words, never a "partial" answer. */
-function sayRow(part: Extract<RoundPart, { kind: 'say' }>, cache: Map<string, { text: string; row: HTMLElement }>): HTMLElement {
+function sayRow(part: Extract<RoundPart, { kind: 'say' }>, cache: Map<string, SayRowCacheEntry>, done = true): HTMLElement {
   const text = part.text ?? '';
   const held = cache.get(part.key);
-  if (held?.text === text) return held.row;
+  if (held && held.done === done && held.text === text) return held.row;
+  if (!done) {
+    const finished = finishedBlocks(text);
+    const trailing = text.slice(finished.length);
+    if (held && !held.done) {
+      const said = held.row.querySelector<HTMLElement>('.said')!;
+      let mdBox = held.mdBox;
+      if (held.finished !== finished) {
+        const nextMd = finished ? renderedMarkdown(finished) : null;
+        if (mdBox && nextMd) mdBox.replaceWith(nextMd);
+        else if (mdBox) mdBox.remove();
+        else if (nextMd) said.prepend(nextMd);
+        mdBox = nextMd;
+      }
+      let tailNode = held.tailNode;
+      if (trailing) {
+        if (!tailNode) {
+          tailNode = el('p', 'msg say-tail');
+          tailNode.setAttribute('dir', 'auto');
+          tailNode.style.whiteSpace = 'pre-wrap';
+          said.append(tailNode);
+        }
+        tailNode.textContent = trailing;
+      } else if (tailNode) {
+        tailNode.remove();
+        tailNode = null;
+      }
+      cache.set(part.key, { text, done: false, finished, row: held.row, mdBox, tailNode });
+      return held.row;
+    }
+    const row = held?.row ?? el('div', 'ev ev-assistant_message is-interim');
+    const said = el('div', 'said is-interim');
+    const mdBox = finished ? renderedMarkdown(finished) : null;
+    if (mdBox) said.append(mdBox);
+    let tailNode: HTMLElement | null = null;
+    if (trailing) {
+      tailNode = el('p', 'msg say-tail');
+      tailNode.setAttribute('dir', 'auto');
+      tailNode.style.whiteSpace = 'pre-wrap';
+      tailNode.textContent = trailing;
+      said.append(tailNode);
+    }
+    if (held) row.querySelector('.ev-body')!.replaceChildren(said);
+    else {
+      const body = el('div', 'ev-body');
+      body.append(said);
+      row.append(body);
+      row.dataset.timelineKey = part.key;
+      enter(row);
+    }
+    cache.set(part.key, { text, done: false, finished, row, mdBox, tailNode });
+    return row;
+  }
   const row = held?.row ?? el('div', 'ev ev-assistant_message is-interim');
   const said = el('div', 'said is-interim');
   said.append(renderedMarkdown(text));
@@ -7298,7 +7973,7 @@ function sayRow(part: Extract<RoundPart, { kind: 'say' }>, cache: Map<string, { 
     row.dataset.timelineKey = part.key;
     enter(row);
   }
-  cache.set(part.key, { text, row });
+  cache.set(part.key, { text, done: true, finished: text, row, mdBox: null, tailNode: null });
   return row;
 }
 
@@ -7384,7 +8059,7 @@ function roundGroup(part: Extract<RoundPart, { kind: 'work' }>, members: HTMLEle
  * place; a round's sentences stand as prose and its activity folds under one title.
  */
 function renderRounds(rows: HTMLElement[], outlines: Readonly<Record<string, TurnTrace>>, working: boolean, liveTurn: string | null,
-  scope: string | null, groups: Map<string, HTMLElement>, says: Map<string, { text: string; row: HTMLElement }>, workerBadges: boolean): HTMLElement[] {
+  scope: string | null, groups: Map<string, HTMLElement>, says: Map<string, SayRowCacheEntry>, workerBadges: boolean): HTMLElement[] {
   const keyOf = (row: HTMLElement, index: number) => row.dataset.timelineKey ?? `line:${index}`;
   const byKey = new Map(rows.map((row, index) => [keyOf(row, index), row]));
   const parts = structureTimeline(rows.map((row, index) => ({ key: keyOf(row, index), event: rowEvents.get(row), tail: row === turnNow })), outlines, working, liveTurn);
@@ -7393,7 +8068,7 @@ function renderRounds(rows: HTMLElement[], outlines: Readonly<Record<string, Tur
     // A message read as a sentence before it was known to be the answer reads as the answer now.
     if (part.kind === 'row') { const row = byKey.get(part.key)!; row.classList.remove('is-interim'); out.push(row); continue; }
     if (part.kind === 'say') {
-      const row = part.rowKey ? byKey.get(part.rowKey)! : sayRow(part, says);
+      const row = part.rowKey ? byKey.get(part.rowKey)! : sayRow(part, says, sayPartDone(part, outlines, working, liveTurn));
       row.classList.add('is-interim');
       kept.add(part.key);
       out.push(row);
@@ -7565,23 +8240,31 @@ function paintDetail(followBottom = historyBefore === null): void {
       timelineRows.push(row);
     }
   };
-  const duplicateErrors = duplicateChatErrors(events);
-  // Completed turns and the answer message that carries their copy/export actions.
-  const anchors = answerAnchors(events);
-  const looseAnchors = messageAnswerAnchors(events);
-  const steeredAsks = steeredUserMessages(events);
-  const workedSegments = exchangeSegments(events, steeredAsks);
-  const turnIndex = indexTurnEvents(events);
-  const replacedQuestionIds = new Set<string>();
-  for (const event of events) {
-    if (event.kind === 'user_message' && event.replaces) replacedQuestionIds.add(event.replaces);
+  const eventsStructuralKey = `${detailFor ?? ''}\u0000${events.length}\u0000${eventsStructuralRev}`;
+  let structure = detailStructureCache?.key === eventsStructuralKey ? detailStructureCache : null;
+  if (!structure) {
+    const duplicateErrors = duplicateChatErrors(events);
+    // Completed turns and the answer message that carries their copy/export actions.
+    const anchors = answerAnchors(events);
+    const looseAnchors = messageAnswerAnchors(events);
+    const steeredAsks = steeredUserMessages(events);
+    const workedSegments = exchangeSegments(events, steeredAsks);
+    const turnIndex = indexTurnEvents(events);
+    const replacedQuestionIds = new Set<string>();
+    for (const event of events) {
+      if (event.kind === 'user_message' && event.replaces) replacedQuestionIds.add(event.replaces);
+    }
+    structure = { key: eventsStructuralKey, duplicateErrors, anchors, looseAnchors, steeredAsks, workedSegments, turnIndex, replacedQuestionIds };
+    detailStructureCache = structure;
   }
+  const { duplicateErrors, anchors, looseAnchors, steeredAsks, workedSegments, turnIndex, replacedQuestionIds } = structure;
   const retiredBefore = summary ? Math.max(0, ...Object.values(summary.retiredChatAt ?? {})) : 0;
   const devMode = config?.ui.developerMode === true;
   const workers = sessions.filter(entry => entry.origin?.kind === 'worker' && entry.origin.fromSessionId === selectedId && selectedId !== null);
   const items = timelineItems(shown);
   const latestCompaction = items.filter(item => item.kind === 'compaction').at(-1);
   const writing = messageBeingWritten();
+  if (!writing) streamingMarkdownCache = null;
   heldAtPaint = writing?.seq ?? null;
   const laterMessages = laterMessageCounts(items);
   for (const item of items) {
@@ -7633,8 +8316,13 @@ function paintDetail(followBottom = historyBefore === null): void {
       timelineRows.push(cached.row);
       continue;
     }
-    const built = item.kind === 'compaction' ? compactionRow(item.block, cached?.row, item === latestCompaction)
-      : item.kind === 'earlier' ? earlierVersionsRow(item.fold, key) : eventRow(held ?? item.event);
+    let built: HTMLElement;
+    if (item.kind === 'compaction') built = compactionRow(item.block, cached?.row, item === latestCompaction);
+    else if (item.kind === 'earlier') built = earlierVersionsRow(item.fold, key);
+    else if (held) {
+      activeStreamMarkdownKey = `${detailFor ?? ''}\u0000${held.messageId || held.turnId || key}`;
+      try { built = eventRow(held); } finally { activeStreamMarkdownKey = null; }
+    } else built = eventRow(item.event);
     if (answerTurn || looseAnswer) built.querySelector('.said')?.append(answerActions(answerTurn,
       item.kind === 'event' && item.event.kind === 'assistant_message' ? item.event.messageId : undefined,
       item.kind === 'event' && item.event.kind === 'assistant_message' ? { text: item.event.message.text, time: item.event.time } : undefined));
@@ -10027,6 +10715,8 @@ function queuedWaitReason(entry: InputEntry): 'send-check' | 'extension' | 'tool
   return null;
 }
 
+let lastControlsApplySig: string | null = null;
+
 export function chatApply(state: AppState, previous?: Config): void {
   const { config, bridge } = state;
   if (previous && JSON.stringify(previous.roots) !== JSON.stringify(config.roots)) reviewPanel?.invalidateChatEdits();
@@ -10034,7 +10724,36 @@ export function chatApply(state: AppState, previous?: Config): void {
   if (bridgePresent !== bridge.present) { bridgePresent = bridge.present; paintPendingInputs(); }
   selectedTabFollow?.observe(sessions.find(row => row.id === selectedId));
   if (sendCheckConfigured !== !!config.ui.sendCheckUrl) { sendCheckConfigured = !!config.ui.sendCheckUrl; paintPendingInputs(); }
-  if (visible && selectedId) void refreshSessionControls();
+  const controlsApplySig = JSON.stringify([
+    bridge.present,
+    bridge.running,
+    bridge.paired,
+    bridge.externalExtension?.present ?? null,
+    bridge.externalExtension?.signedIn ?? null,
+    bridge.cosExtension?.present ?? null,
+    bridge.automaticPauseUntil ?? null,
+    config.readOnly,
+    config.ui.finishTool === true,
+    config.ui.chatBrowser ?? 'chrome',
+    config.ui.developerMode === true,
+    config.ui.projectLock === true,
+    Boolean(config.ui.sendCheckUrl),
+    config.goal.enabled === true,
+    config.goal.backend ?? 'chatgpt',
+    config.goal.loopBackend ?? 'chatgpt',
+    config.goal.model ?? '',
+    config.goal.reviewerModel ?? '',
+    config.multiAgent.enabled === true,
+    config.multiAgent.strictChatAllowlist === true,
+    config.multiAgent.allowUnattributedCalls === true,
+    config.compaction.auto === true,
+    config.compaction.autoTokens
+  ]);
+  if (!previous || controlsApplySig !== lastControlsApplySig) {
+    lastControlsApplySig = controlsApplySig;
+    if (visible && selectedId) void refreshSessionControls();
+    else controlsRefreshNeeded = true;
+  }
   applyChatModels(config, previous);
   applyGeminiModels(config);
   const uiCfg = config.ui as Config['ui'] & { geminiChatMode?: 'chat' | 'task' };
@@ -10162,7 +10881,14 @@ export function chatApply(state: AppState, previous?: Config): void {
   void showExtensionPath();
 
   // A changed layout redraws even with nothing loaded yet: its own controls are the list's head.
-  if (sessions.length > 0 || sidebarLayout() !== paintedLayout) paintSessions();
+  const shouldPaintSessions = !previous ||
+    sidebarLayout() !== paintedLayout ||
+    previous.multiAgent.allowUnattributedCalls !== config.multiAgent.allowUnattributedCalls ||
+    previous.multiAgent.strictChatAllowlist !== config.multiAgent.strictChatAllowlist ||
+    previous.ui.language !== config.ui.language ||
+    previous.ui.projectLock !== config.ui.projectLock;
+  if (shouldPaintSessions && (sessions.length > 0 || sidebarLayout() !== paintedLayout)) paintSessions();
+  else if (previous && previous.ui.projectLock !== config.ui.projectLock) paintComposerPills();
 }
 
 /** Called when the Chat tab becomes visible or is left, so it only polls when shown. */
@@ -10186,6 +10912,7 @@ export function chatVisible(next: boolean): void {
 }
 
 async function refreshAll(): Promise<void> {
+  controlsRefreshNeeded = true;
   await loadSessions();
   const swarmNow = await run(api.getSwarm());
   if (swarmNow) paintSwarm(swarmNow);
@@ -10234,19 +10961,7 @@ function scheduleActiveDetailRefresh(sessionId: string): void {
   }, delay);
 }
 
-/** Sessions change on every recorded event, so the reload is coalesced. */
-function scheduleReload(change?: SessionChange): void {
-  if (!visible) return;
-  if (change?.allTranscripts) changedTranscripts.all = true;
-  for (const id of change?.sessionIds ?? []) changedTranscripts.ids.add(id);
-  controlsRefreshNeeded = true;
-  if (selectedId !== null && (change?.allTranscripts || change?.sessionIds?.includes(selectedId))) {
-    activeDetailPushSeq++;
-    if (targetsSelectedLiveTail(change)) scheduleActiveDetailRefresh(selectedId);
-  }
-  // One refresh owns the timer until its asynchronous read completes. Starting a
-  // newer read frequently can invalidate every result on a busy/slower store.
-  if (listTimer !== undefined) { listRefreshDirty = true; return; }
+function armListReloadTimer(): void {
   const owner = ++listTimerSeq;
   listTimer = window.setTimeout(() => {
     if (owner !== listTimerSeq) return;
@@ -10258,9 +10973,48 @@ function scheduleReload(change?: SessionChange): void {
     void loadSessions('changed').finally(() => {
       if (owner !== listTimerSeq) return;
       listTimer = undefined;
-      if (listRefreshDirty && visible) scheduleReload();
+      if (listRefreshDirty && visible) armListReloadTimer();
     });
   }, LIST_RELOAD_MS);
+}
+
+function isWorkerDescendantOf(id: string, ancestorId: string): boolean {
+  let cursor: string | undefined = id;
+  const seen = new Set<string>();
+  while (cursor && seen.size < 50 && !seen.has(cursor)) {
+    seen.add(cursor);
+    const parent: SessionSummary | undefined = sessionsById.get(cursor);
+    const origin = parent?.origin;
+    if (origin?.kind !== 'worker' || !origin.fromSessionId) return false;
+    if (origin.fromSessionId === ancestorId) return true;
+    cursor = origin.fromSessionId;
+  }
+  return false;
+}
+
+/** Sessions change on every recorded event, so the reload is coalesced. */
+function scheduleReload(change?: SessionChange): void {
+  if (!visible) return;
+  if (change?.allTranscripts) changedTranscripts.all = true;
+  for (const id of change?.sessionIds ?? []) changedTranscripts.ids.add(id);
+  const currentSelectedId = selectedId;
+  const targetsSelectedWorker =
+    currentSelectedId !== null &&
+    (change?.sessionIds ?? []).some(id => id !== currentSelectedId && isWorkerDescendantOf(id, currentSelectedId));
+  if (!isTranscriptOnlyPush(change)) {
+    catalogPushSeq++;
+    controlsRefreshNeeded = true;
+  } else if (targetsSelectedWorker) {
+    controlsRefreshNeeded = true;
+  }
+  if (selectedId !== null && (change?.allTranscripts || change?.sessionIds?.includes(selectedId))) {
+    activeDetailPushSeq++;
+    if (targetsSelectedLiveTail(change)) scheduleActiveDetailRefresh(selectedId);
+  }
+  // One refresh owns the timer until its asynchronous read completes. Starting a
+  // newer read frequently can invalidate every result on a busy/slower store.
+  if (listTimer !== undefined) { listRefreshDirty = true; return; }
+  armListReloadTimer();
 }
 
 /**
@@ -10587,6 +11341,8 @@ async function paintScheduleLine(): Promise<void> {
   edit.onclick = () => void scheduleDialog?.open(schedule.sessionId, '');
 }
 
+let latestQueuedOrderIds: string[] = [];
+
 async function refreshInputQueue(): Promise<void> {
   void paintScheduleLine();
   const request = ++inputQueueGeneration;
@@ -10613,9 +11369,10 @@ async function refreshInputQueue(): Promise<void> {
     queuedTasks.push({ ...entry, id, text, mode: 'finish', state: 'browser', stages: undefined });
   }
   const queueSession = selectedId;
+  latestQueuedOrderIds = queuedTasks.filter(row => row.state === 'queued' && !row.recovery).map(row => row.id);
   const reorder = async (from: string, to: string, after: boolean) => {
     if (!queueSession || selectedId !== queueSession) return;
-    const ids = queuedTasks.filter(row => row.state === 'queued' && !row.recovery).map(row => row.id);
+    const ids = [...latestQueuedOrderIds];
     if (from === to || !ids.includes(from) || !ids.includes(to)) return;
     ids.splice(ids.indexOf(from), 1);
     ids.splice(ids.indexOf(to) + Number(after), 0, from);
@@ -10626,18 +11383,34 @@ async function refreshInputQueue(): Promise<void> {
   const taskList = $('finishQueue'); taskList.hidden = queuedTasks.length === 0;
   const oldCards = new Map([...taskList.children].map(node => [(node as HTMLElement).dataset.inputId, node as HTMLElement]));
   const dragging = !!taskList.querySelector('.is-dragging');
+  const queueLang = currentLanguage();
+  const canSendNow = canSendQueuedNow();
+  const queueSessionSummary = sessions.find(row => row.id === selectedId);
+  const modelSelection = queueSessionSummary?.selectedModel;
+  const isAstraSession = modelSelection?.conversationId === queueSessionSummary?.conversationId && isAstraModel(modelSelection?.model, modelSelection?.reasoningEffort);
   reconcileChildren(taskList, queuedTasks.map(entry => {
     const existing = oldCards.get(entry.id);
     if (dragging && existing) return existing;
     if (entry.state === 'queued' && existing?.classList.contains('is-editing')) return existing;
-    const card = el('div', 'queued-input'); card.dataset.inputId = entry.id;
-    if (projectedIds.has(entry.id)) ui(card, 'aria-label', () => t("Plan stage · waiting for the first message to be sent"));
+    const holdText = sendCheckHold(entry) ?? '';
+    const projected = projectedIds.has(entry.id);
+    const hasExtras = Boolean(entry.attachments?.length || entry.images?.length || entry.stages?.length);
+    const queueSig = JSON.stringify([
+      queueLang, selection, queueSession ?? '', entry.id, entry.state, entry.mode, entry.text,
+      Boolean(entry.recovery), entry.scheduled ? `${entry.scheduled.dueAt}:${entry.scheduled.late}` : '',
+      entry.via ?? '', projected, holdText, hasExtras,
+      entry.state === 'queued' && entry.mode === 'after-turn' && !hasExtras ? canSendNow : false,
+      entry.mode === 'finish' && isAstraSession, entry.afterTurn === true
+    ]);
+    if (existing && existing.dataset.queueSig === queueSig) return existing;
+    const card = el('div', 'queued-input'); card.dataset.inputId = entry.id; card.dataset.queueSig = queueSig;
+    if (projected) ui(card, 'aria-label', () => t("Plan stage · waiting for the first message to be sent"));
     if (entry.recovery) ui(card, 'aria-label', () => t('Automatic Continue'));
     // Held by the send check: the card says so in place of the text, which stays in the tooltip.
     const label = el('span', 'queue-label', entry.recovery ? () => `${t('Automatic Continue')} · ${sendCheckHold(entry) ?? entry.text}`
       : entry.scheduled ? () => `${scheduledLabel(entry)} · ${sendCheckHold(entry) ?? entry.text}`
       : entry.via === 'telegram' ? () => `${t('From Telegram')} · ${sendCheckHold(entry) ?? entry.text}` : entry.text);
-    card.classList.toggle('is-held', !!sendCheckHold(entry));
+    card.classList.toggle('is-held', !!holdText);
     ui(label, 'title', () => `${entry.recovery
       ? t('Resumes without a final answer. If ChatGPT is still generating, the silent turn is stopped before Continue is sent.')
       : entry.state === 'queued' ? (entry.mode === 'after-turn' ? t("After the next completed answer") : t("At Session finish or after a completed answer")) : t("Awaiting receipt")} · ${entry.text}`);
@@ -10660,11 +11433,11 @@ async function refreshInputQueue(): Promise<void> {
       };
       if (entry.recovery) { card.append(cancel); return card; }
       // Like Codex's Steer: send a message that waits for the end of the turn into the turn now.
-      if (entry.mode === 'after-turn' && !entry.attachments?.length && !entry.images?.length && !entry.stages?.length) {
+      if (entry.mode === 'after-turn' && !hasExtras) {
         const now = dockAction(() => t("Send now"), 'i-arrow-up', () => {});
         now.classList.add('queue-send-now');
         ui(now, 'title', () => t("Send into the running turn now"));
-        now.hidden = !canSendQueuedNow();
+        now.hidden = !canSendNow;
         now.onclick = async () => {
           if (now.disabled || !card.isConnected || selection !== selectionGeneration) return;
           now.disabled = true;
@@ -10677,9 +11450,7 @@ async function refreshInputQueue(): Promise<void> {
         };
         card.append(now);
       }
-      const queueSessionSummary = sessions.find(row => row.id === selectedId);
-      const modelSelection = queueSessionSummary?.selectedModel;
-      if (entry.mode === 'finish' && modelSelection?.conversationId === queueSessionSummary?.conversationId && isAstraModel(modelSelection?.model, modelSelection?.reasoningEffort)) {
+      if (entry.mode === 'finish' && isAstraSession) {
         const delivery = el('button', 'btn queue-delivery', () => entry.afterTurn === true ? t("Also after turn") : t("Finish only")) as HTMLButtonElement;
         delivery.type = 'button';
         ui(delivery, 'aria-label', () => t("Also send this task as a new message after Astra finishes its turn"));
@@ -10715,13 +11486,14 @@ async function refreshInputQueue(): Promise<void> {
       label.onkeydown = event => {
         if (!event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
         event.preventDefault();
-        const ids = queuedTasks.filter(row => row.state === 'queued' && !row.recovery).map(row => row.id);
+        const ids = latestQueuedOrderIds;
         const next = ids[ids.indexOf(entry.id) + (event.key === 'ArrowDown' ? 1 : -1)];
         if (next) void reorder(entry.id, next, event.key === 'ArrowDown');
       };
       const edit = dockAction(() => t("Edit queued task"), 'i-pencil', () => {});
       edit.onclick = () => {
         if (!card.isConnected || selection !== selectionGeneration) return;
+        delete card.dataset.queueSig;
         const field = document.createElement('textarea'); field.dir = 'auto'; field.value = entry.text; ui(field, 'aria-label', () => t("Queued task"));
         const contents = [...card.childNodes];
         const save = el('button', 'btn', () => t("Save")) as HTMLButtonElement; save.type = 'button';
@@ -10737,6 +11509,7 @@ async function refreshInputQueue(): Promise<void> {
               // The durable edit receipt ends editing, regardless of focus or a slower
               // queue refresh. Refreshes preserve drafts; they do not own Save completion.
               entry.text = value.trim(); label.textContent = entry.text;
+              delete card.dataset.queueSig;
               card.classList.remove('is-editing'); card.replaceChildren(...contents);
               inputQueueGeneration++;
               void refreshInputQueue();
@@ -11124,6 +11897,7 @@ function selectSession(id: string): void {
     // Reading away from a sent message belongs to the chat it happened in.
     sendAnchor = null; readingAfterSend = false; readerAtEnd = true;
     events = [];
+    invalidateDetailStructure();
     totalEvents = 0;
     historyBefore = null;
     detailFor = null;
@@ -11150,6 +11924,7 @@ function selectSession(id: string): void {
     // With Background chats on, the chat's tab becomes the selected one in that window (#1249).
     requestSelectedTabFollow(id);
   }
+  controlsRefreshNeeded = true;
   void loadDetail();
   void refreshInputQueue();
 }
@@ -11247,7 +12022,7 @@ export function initChat(next: Deps): void {
   const docks = createWorkspaceDocks(chatHost);
   workspaceDocks = docks;
   const agentToolGroups = new Map<string, HTMLElement>();
-  const agentSays = new Map<string, { text: string; row: HTMLElement }>();
+  const agentSays = new Map<string, SayRowCacheEntry>();
   agentPanel = createAgentPanel({
     host: chatHost, mount: docks.body,
     onShow: () => { filePanel?.hide(); docks.adopt('agents'); },
@@ -11579,7 +12354,7 @@ export function initChat(next: Deps): void {
     setDraftAttachments(owner.key, combined); paintComposerImages();
     return true;
   };
-  filePanel = createFilePanel({
+  filePanel = createLazyFilePanel({
     host: chatHost, mount: docks.body,
     onShow: () => { agentPanel?.hide(); docks.adopt('files'); },
     onOpenChanges: () => docks.activate('review'),
@@ -11590,13 +12365,19 @@ export function initChat(next: Deps): void {
     }
   });
   filePanel.update(selectedLocalProject());
-  reviewPanel = createFilePanel({
+  const loadCommitDialog = (): Promise<ReturnType<typeof initCommitDialog>> => {
+    if (commitDialog) return Promise.resolve(commitDialog);
+    return (commitDialogPromise ??= import('./commit-dialog.js')
+      .then(({ initCommitDialog }) => (commitDialog = initCommitDialog(api, {
+        flow: () => deps.state()?.config.ui.commitFlow,
+        // The chat Review belongs to; its task starts the message.
+        task: id => { const chat = openChatSummary(); return selectedLocalProject()?.id === id && chat?.title?.trim() ? chat.title : null; }
+      })))
+      .catch(error => { commitDialogPromise = null; throw error; }));
+  };
+  reviewPanel = createLazyFilePanel({
     host: chatHost, mount: docks.body, reviewOnly: true,
-    onCommit: projectId => (commitDialog ??= initCommitDialog(api, {
-      flow: () => deps.state()?.config.ui.commitFlow,
-      // The chat Review belongs to; its task starts the message.
-      task: id => { const chat = openChatSummary(); return selectedLocalProject()?.id === id && chat?.title?.trim() ? chat.title : null; }
-    })).open(projectId),
+    onCommit: projectId => { void loadCommitDialog().then(dialog => dialog.open(projectId)).catch(() => undefined); },
     onShow: () => docks.adopt('review'),
     onEditSource: (id, edit) => {
       if (id !== selectedId) return;
@@ -11751,12 +12532,29 @@ export function initChat(next: Deps): void {
   };
   // The composer's Share a folder means a folder on this computer: straight to the picker.
   $('composerFolder').addEventListener('click', () => void addLocalProject());
-  scheduleDialog = initScheduleDialog(api, () => void paintScheduleLine());
+  let scheduleDialogInstance: ReturnType<typeof initScheduleDialog> | null = null;
+  let scheduleDialogPromise: Promise<ReturnType<typeof initScheduleDialog>> | null = null;
+  const loadScheduleDialog = (): Promise<ReturnType<typeof initScheduleDialog>> => {
+    if (scheduleDialogInstance) return Promise.resolve(scheduleDialogInstance);
+    return (scheduleDialogPromise ??= import('./schedule-dialog.js')
+      .then(({ initScheduleDialog }) => (scheduleDialogInstance = initScheduleDialog(api, () => void paintScheduleLine())))
+      .catch(error => { scheduleDialogPromise = null; throw error; }));
+  };
+  scheduleDialog = {
+    open: (sessionId, draft) => loadScheduleDialog().then(dialog => dialog.open(sessionId, draft)).catch(() => undefined)
+  };
   let sshDialogGeneration = 0;
-  const sshProjectDialog = initSshProjectDialog(api, (project, known, asked) => {
-    showAddedProject(project, sshDialogGeneration);
-    offerChatgptProject(project, known, asked);
-  }, async () => ({ asked: await chatgptProjectPicker.hasChoices(), known: new Set(projects.map(row => row.id)) }));
+  let sshProjectDialogInstance: ReturnType<typeof initSshProjectDialog> | null = null;
+  let sshProjectDialogPromise: Promise<ReturnType<typeof initSshProjectDialog>> | null = null;
+  const loadSshProjectDialog = (): Promise<ReturnType<typeof initSshProjectDialog>> => {
+    if (sshProjectDialogInstance) return Promise.resolve(sshProjectDialogInstance);
+    return (sshProjectDialogPromise ??= import('./ssh-project-dialog.js')
+      .then(({ initSshProjectDialog }) => (sshProjectDialogInstance = initSshProjectDialog(api, (project, known, asked) => {
+        showAddedProject(project, sshDialogGeneration);
+        offerChatgptProject(project, known, asked);
+      }, async () => ({ asked: await chatgptProjectPicker.hasChoices(), known: new Set(projects.map(row => row.id)) }))))
+      .catch(error => { sshProjectDialogPromise = null; throw error; }));
+  };
   // A folder on this computer, or one on a server (#1469).
   $('addProject').addEventListener('click', event => {
     event.preventDefault();
@@ -11767,7 +12565,7 @@ export function initChat(next: Deps): void {
       label: () => t('Add a project folder'),
       items: () => [
         { action: 'add-local-project', label: () => t('Folder on this computer…'), icon: 'i-folder', run: () => void addLocalProject() },
-        { action: 'add-ssh-project', label: () => t('Folder on a server (SSH)…'), icon: 'i-terminal', run: () => { sshDialogGeneration = selectionGeneration; sshProjectDialog.open(); } }
+        { action: 'add-ssh-project', label: () => t('Folder on a server (SSH)…'), icon: 'i-terminal', run: () => { sshDialogGeneration = selectionGeneration; void loadSshProjectDialog().then(dialog => dialog.open()).catch(() => undefined); } }
       ]
     });
   });
@@ -11970,7 +12768,7 @@ export function initChat(next: Deps): void {
     row: rowForLocation
   });
   quoteSelection = initQuoteSelection({ timeline: $('timeline'), input: $<HTMLTextAreaElement>('chatInput'), blocked: () => !!currentPreparedPlan() });
-  chatSearch = initChatSearch({
+  const chatSearchOptions: ChatSearchOptions = {
     select: (id, match) => {
       if (id !== selectedId) { pendingNewInput = null; selectSession(id); }
       if (match) void revealSearchMatch(id, match);
@@ -12001,7 +12799,43 @@ export function initChat(next: Deps): void {
     settings: query => deps.palette?.settings(query) ?? [],
     // An action chosen for one chat never runs for the next one (CodeRabbit on #1890).
     epoch: () => `${selectionGeneration}:${selectedId ?? ''}:${selectedProjectId ?? ''}`
+  };
+  let chatSearchInstance: ChatSearch | null = null;
+  let chatSearchPromise: Promise<ChatSearch> | null = null;
+  let chatSearchOpening = false;
+  const searchDialog = $<HTMLDialogElement>('searchDialog');
+  const searchOpener = $<HTMLButtonElement>('searchChatsButton');
+  ui(searchOpener, 'title', () => `${t("Search chats")} (${primaryShortcut('K')})`);
+  ui(searchOpener, 'aria-label', () => t("Search chats"));
+  const openLazyChatSearch = (): void => {
+    if (chatSearchInstance) { chatSearchInstance.open(); return; }
+    if (chatSearchOpening) return;
+    chatSearchOpening = true;
+    void (chatSearchPromise ??= import('./chat-search.js')
+      .then(({ initChatSearch }) => (chatSearchInstance = initChatSearch(chatSearchOptions)))
+      .catch(error => { chatSearchPromise = null; throw error; }))
+      .then(instance => instance.open())
+      .catch(() => undefined)
+      .finally(() => { chatSearchOpening = false; });
+  };
+  document.addEventListener('keydown', (event) => {
+    if (chatSearchInstance) return;
+    if (event.key.toLowerCase() !== 'k' || event.shiftKey || event.altKey || event.repeat) return;
+    if (isMac() ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey) return;
+    if ((event.target as Element | null)?.closest?.('.xterm')) return;
+    if ([...document.querySelectorAll('dialog[open]')].some(other => other !== searchDialog)) return;
+    event.preventDefault();
+    openLazyChatSearch();
   });
+  searchOpener.addEventListener('click', () => {
+    if (chatSearchInstance) return;
+    openLazyChatSearch();
+  });
+  chatSearch = {
+    open: openLazyChatSearch,
+    refresh: () => { chatSearchInstance?.refresh(); },
+    get active() { return chatSearchInstance?.active ?? false; }
+  };
   $('sessionList').addEventListener('click', (event) => {
     const row = (event.target as HTMLElement).closest<HTMLElement>('[data-id]');
     if (!row?.dataset.id || row.dataset.id === selectedId) return;

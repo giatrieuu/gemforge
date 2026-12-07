@@ -81,7 +81,9 @@ import {
   readEvents,
   readHandoff,
   refuseAutomaticCompactionNow,
-  rebindSession
+  rebindSession,
+  sessionAttachmentFence,
+  sessionsRoot
 } from './store.js';
 
 /**
@@ -349,6 +351,40 @@ export function resumeDestinationReserved(conversationId: string, exceptToken?: 
   return false;
 }
 const checkpointLocks = new Map<string, Promise<unknown>>();
+const MAX_VERIFIED_NON_SHADOW_CHATS = 1000;
+const verifiedNonShadowChats = new Set<string>();
+let verifiedNonShadowFence = -1;
+let verifiedNonShadowRoot = '';
+
+function syncVerifiedNonShadowFence(): { fence: number; root: string } {
+  const fence = sessionAttachmentFence();
+  const root = sessionsRoot();
+  if (fence !== verifiedNonShadowFence || root !== verifiedNonShadowRoot) {
+    verifiedNonShadowChats.clear();
+    verifiedNonShadowFence = fence;
+    verifiedNonShadowRoot = root;
+  }
+  return { fence, root };
+}
+
+function clearVerifiedNonShadowChats(): void {
+  verifiedNonShadowChats.clear();
+}
+
+function rememberVerifiedNonShadowChat(conversationId: string, expected: { fence: number; root: string }): void {
+  if (sessionAttachmentFence() !== expected.fence || sessionsRoot() !== expected.root) return;
+  if (verifiedNonShadowFence !== expected.fence || verifiedNonShadowRoot !== expected.root) {
+    verifiedNonShadowChats.clear();
+    verifiedNonShadowFence = expected.fence;
+    verifiedNonShadowRoot = expected.root;
+  }
+  if (verifiedNonShadowChats.has(conversationId)) return;
+  if (verifiedNonShadowChats.size >= MAX_VERIFIED_NON_SHADOW_CHATS) {
+    const oldest = verifiedNonShadowChats.values().next().value as string | undefined;
+    if (oldest !== undefined) verifiedNonShadowChats.delete(oldest);
+  }
+  verifiedNonShadowChats.add(conversationId);
+}
 export const CONTINUATIONS_STATE = 'continuations';
 const RESUME_SHADOW_COLLISION = 'the replacement chat already belongs to another local session';
 
@@ -460,6 +496,7 @@ async function changedNow(): Promise<void> {
 }
 
 function publishRecord(entry: Continuation, record: ContinuationRecord): void {
+  clearVerifiedNonShadowChats();
   // Terminal either way, so nothing is still opening a chat for this transaction. The gate
   // self-expires regardless; releasing it here just stops an unrelated brand-new chat from
   // waiting out a window that is already over.
@@ -748,6 +785,8 @@ export function pendingContinuations(): ContinuationView[] {
  */
 export async function repairPrimeFromResumeShadow(conversationId: string): Promise<boolean> {
   if (!conversationId) return false;
+  const expectedFence = syncVerifiedNonShadowFence();
+  if (verifiedNonShadowChats.has(conversationId)) return false;
   // A resume shadow is prime/solo history. Even otherwise convincing old provenance must never
   // move Goal/workspace into a conversation the broker knows belongs to a worker.
   const targetOwner = agentForOwnedConversation(conversationId);
@@ -762,7 +801,10 @@ export async function repairPrimeFromResumeShadow(conversationId: string): Promi
     target?.origin?.kind === 'resume' && typeof target.origin.fromSessionId === 'string'
       ? target.origin.fromSessionId
       : '';
-  if (!target || !sourceSessionId || target.id === sourceSessionId) return false;
+  if (!target || !sourceSessionId || target.id === sourceSessionId) {
+    if (target) rememberVerifiedNonShadowChat(conversationId, expectedFence);
+    return false;
+  }
 
   const source = await getSession(sourceSessionId).catch(() => null);
   if (!source?.conversationId) return false;
@@ -924,6 +966,7 @@ export async function openContinuationNow(
   project: string | null = null,
   options: { automaticTrigger?: ContinuationAutomaticTrigger; targetProvider?: BrowserProvider } = {}
 ): Promise<ContinuationView> {
+  clearVerifiedNonShadowChats();
   sweep();
   const existing = [...byToken.values()].find((entry) => entry.sessionId === sessionId && isOpen(entry));
   if (existing) return view(existing);
@@ -1904,6 +1947,7 @@ export async function commitContinuationResult(
   token: string,
   toConversationId: string
 ): Promise<ContinuationCommitResult> {
+  clearVerifiedNonShadowChats();
   sweep();
   const entry = byToken.get(token);
   if (!entry) return { status: 'rejected', reason: 'the continuation no longer exists' };
@@ -1946,6 +1990,7 @@ export async function recoverContinuationFromRecordedBootstrap(
   recorded: string
 ): Promise<ContinuationCommitResult | null> {
   if (!toConversationId || !messageId || messageId.length > 200 || !recorded) return null;
+  clearVerifiedNonShadowChats();
   const marker = continuationMarkerOf(recorded);
   if (marker?.kind !== 'RESUME') return null;
   sweep();
@@ -1986,6 +2031,7 @@ export function abortContinuation(token: string, reason: string): boolean {
   if (entry.state === 'committed' || entry.state === 'aborted') return false;
   entry.state = 'aborted';
   entry.error = reason;
+  clearVerifiedNonShadowChats();
   endResumeClaim(entry.token);
   cancelPrimeTransfer(entry.from);
   changed();
@@ -2046,6 +2092,7 @@ const SEND_STATES = new Set<ContinuationSendState>([
 export async function restoreContinuations(snapshot: ContinuationSnapshot | null): Promise<void> {
   byToken.clear();
   intentRevisions.clear();
+  clearVerifiedNonShadowChats();
   if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.entries)) return;
   if (snapshot.intentRevisions && typeof snapshot.intentRevisions === 'object' && !Array.isArray(snapshot.intentRevisions)) {
     for (const [sid, rev] of Object.entries(snapshot.intentRevisions)) {
@@ -2339,6 +2386,9 @@ export function resetContinuationsForTests(): void {
   openingBySession.clear();
   commitLocks.clear();
   checkpointLocks.clear();
+  clearVerifiedNonShadowChats();
+  verifiedNonShadowFence = -1;
+  verifiedNonShadowRoot = '';
   recoveryHooks = {};
   // The gate is part of this module's state even though it lives next door, and a claim
   // outlives a cleared transaction by RESUME_CLAIM_WINDOW_MS. Left behind, it makes the

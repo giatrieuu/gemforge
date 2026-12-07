@@ -391,6 +391,8 @@ async function rememberGeminiDomRules(value, knownTabs = null) {
 function load() {
   if (loaded) return Promise.resolve();
   if (!loading) {
+    lastLiveSessionJson = null;
+    lastLiveLocalJson = null;
     loading = loadOnce().finally(() => {
       // Only ever cleared after loadOnce() has run to completion or thrown. A throw leaves
       // `loaded` false, so the next caller genuinely retries rather than proceeding on
@@ -518,6 +520,8 @@ async function loadOnce() {
   if (live.delivery && typeof live.delivery === 'object' && !Array.isArray(live.delivery)) {
     delivery = { ...delivery, ...live.delivery };
   }
+  lastLiveSessionJson = null;
+  lastLiveLocalJson = null;
   loaded = true;
 }
 
@@ -526,35 +530,88 @@ async function persist() {
 }
 
 let liveWriteQueue = Promise.resolve();
+/** The live write queued behind the one in flight; it has not taken its snapshot yet. */
+let queuedLiveWrite = null;
+const liveWriteOutcomes = new WeakMap();
+let deferredRevivalQueue = Promise.resolve();
+let lastLiveSessionJson = null;
+let lastLiveLocalJson = null;
+
+function withDeferredRevivalLock(fn) {
+  const run = deferredRevivalQueue.then(fn);
+  deferredRevivalQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+async function persistLiveNow(outcome) {
+  const ackOutbox = commandAckOutbox.slice(-200);
+  const sessionPayload = {
+    settled: settled.slice(-40),
+    tabConversations,
+    tabDocuments,
+    tabEpochs,
+    retiredDocuments,
+    terminalDocuments,
+    closeOutbox: closeOutbox.slice(-200),
+    tabRemovals,
+    tabReuses,
+    commandAckOutbox: ackOutbox,
+    recoveryMonitoring,
+    discardProtectedTabs,
+    delivery
+  };
+  // Only small command-control metadata crosses browser restarts. No transcript and no
+  // revival text is duplicated into extension storage.
+  const localPayload = {
+    commandAckOutbox: ackOutbox,
+    inputOpenings,
+    stopOpenings,
+    deferredRevivals: deferredRevivals.slice(-100)
+  };
+  const sessionJson = JSON.stringify(sessionPayload);
+  const localJson = JSON.stringify(localPayload);
+  const ops = [];
+  if (sessionJson !== lastLiveSessionJson) {
+    ops.push((async () => {
+      try {
+        await chrome.storage.session.set(sessionPayload);
+        lastLiveSessionJson = sessionJson;
+      } catch (err) {
+        lastLiveSessionJson = null;
+        throw err;
+      }
+    })());
+  }
+  if (localJson !== lastLiveLocalJson) {
+    ops.push((async () => {
+      try {
+        await chrome.storage.local.set(localPayload);
+        lastLiveLocalJson = localJson;
+      } catch (err) {
+        if (outcome) outcome.localFailed = true;
+        lastLiveLocalJson = null;
+        throw err;
+      }
+    })());
+  }
+  if (ops.length === 0) return;
+  const results = await Promise.allSettled(ops);
+  const failed = results.find(result => result.status === 'rejected');
+  if (failed) throw failed.reason;
+}
 
 function persistLive() {
-  const write = liveWriteQueue.then(() =>
-    Promise.all([
-      chrome.storage.session.set({
-        settled: settled.slice(-40),
-        tabConversations,
-        tabDocuments,
-        tabEpochs,
-        retiredDocuments,
-        terminalDocuments,
-        closeOutbox: closeOutbox.slice(-200),
-        tabRemovals,
-        tabReuses,
-        commandAckOutbox: commandAckOutbox.slice(-200),
-        recoveryMonitoring,
-        discardProtectedTabs,
-        delivery
-      }),
-      // Only small command-control metadata crosses browser restarts. No transcript and no
-      // revival text is duplicated into extension storage.
-      chrome.storage.local.set({
-        commandAckOutbox: commandAckOutbox.slice(-200),
-        inputOpenings,
-        stopOpenings,
-        deferredRevivals: deferredRevivals.slice(-100)
-      })
-    ])
-  );
+  if (queuedLiveWrite) return queuedLiveWrite;
+  const outcome = { localFailed: false };
+  const write = liveWriteQueue.then(() => {
+    queuedLiveWrite = null;
+    return persistLiveNow(outcome);
+  });
+  liveWriteOutcomes.set(write, outcome);
+  queuedLiveWrite = write;
   liveWriteQueue = write.then(
     () => undefined,
     () => undefined
@@ -1762,45 +1819,70 @@ async function rememberDeferredRevival(idValue, conversationValue, openingSpent 
   const id = deferredRevivalId(idValue);
   const conversationId = cleanConversationId(conversationValue);
   if (!id || !conversationId) return false;
-  const existing = deferredRevivals.find((entry) => entry?.id === id && cleanConversationId(entry.conversationId) === conversationId);
-  if (existing) {
-    if (openingSpent) existing.openingSpent = true;
-    await persistLive();
+  const runLocked = typeof withDeferredRevivalLock === 'function' ? withDeferredRevivalLock : (fn) => fn();
+  return runLocked(async () => {
+    const existing = deferredRevivals.find((entry) => entry?.id === id && cleanConversationId(entry.conversationId) === conversationId);
+    if (existing) {
+      const prevOpeningSpent = existing.openingSpent;
+      if (openingSpent) existing.openingSpent = true;
+      const write = persistLive();
+      try {
+        await write;
+      } catch (err) {
+        if (liveWriteOutcomes.get(write)?.localFailed) existing.openingSpent = prevOpeningSpent;
+        throw err;
+      }
+      return true;
+    }
+    // There can only be one not-yet-redeemed wake for one existing conversation. Seeing a newer
+    // marker for the same chat is app-side proof that an older extension-only recovery marker is
+    // obsolete. Keeping both is worse than redundant: recoverDeferredRevivals() can put the old
+    // marker into the exact document's pre-redeem wait and make the current wake bounce off `busy`.
+    const previousRevivals = deferredRevivals;
+    const retiredOffers = [];
+    const retiredIds = deferredRevivals
+      .filter((entry) => entry && entry.id !== id && cleanConversationId(entry.conversationId) === conversationId)
+      .map((entry) => deferredRevivalId(entry.id))
+      .filter(Boolean);
+    for (const retiredId of retiredIds) {
+      if (deferredRevivalOffers.has(retiredId)) retiredOffers.push([retiredId, deferredRevivalOffers.get(retiredId)]);
+      deferredRevivalOffers.delete(retiredId);
+    }
+    deferredRevivals = [
+      ...deferredRevivals.filter(
+        (entry) =>
+          entry &&
+          entry.id !== id &&
+          cleanConversationId(entry.conversationId) !== conversationId
+      ),
+      { id, conversationId, queuedAt: Date.now(), openingSpent }
+    ].slice(-100);
+    const write = persistLive();
+    try {
+      await write;
+    } catch (err) {
+      if (liveWriteOutcomes.get(write)?.localFailed) {
+        deferredRevivals = previousRevivals;
+        for (const [retiredId, tab] of retiredOffers) deferredRevivalOffers.set(retiredId, tab);
+      }
+      throw err;
+    }
     return true;
-  }
-  // There can only be one not-yet-redeemed wake for one existing conversation. Seeing a newer
-  // marker for the same chat is app-side proof that an older extension-only recovery marker is
-  // obsolete. Keeping both is worse than redundant: recoverDeferredRevivals() can put the old
-  // marker into the exact document's pre-redeem wait and make the current wake bounce off `busy`.
-  const retiredIds = deferredRevivals
-    .filter((entry) => entry && entry.id !== id && cleanConversationId(entry.conversationId) === conversationId)
-    .map((entry) => deferredRevivalId(entry.id))
-    .filter(Boolean);
-  for (const retiredId of retiredIds) {
-    deferredRevivalOffers.delete(retiredId);
-  }
-  deferredRevivals = [
-    ...deferredRevivals.filter(
-      (entry) =>
-        entry &&
-        entry.id !== id &&
-        cleanConversationId(entry.conversationId) !== conversationId
-    ),
-    { id, conversationId, queuedAt: Date.now(), openingSpent }
-  ].slice(-100);
-  await persistLive();
-  return true;
+  });
 }
 
 async function forgetDeferredRevival(idValue) {
   await load();
   const id = deferredRevivalId(idValue);
   if (!id) return false;
-  const before = deferredRevivals.length;
-  deferredRevivals = deferredRevivals.filter((entry) => entry && entry.id !== id);
-  deferredRevivalOffers.delete(id);
-  if (deferredRevivals.length !== before) await persistLive();
-  return deferredRevivals.length !== before;
+  const runLocked = typeof withDeferredRevivalLock === 'function' ? withDeferredRevivalLock : (fn) => fn();
+  return runLocked(async () => {
+    const before = deferredRevivals.length;
+    deferredRevivals = deferredRevivals.filter((entry) => entry && entry.id !== id);
+    deferredRevivalOffers.delete(id);
+    if (deferredRevivals.length !== before) await persistLive();
+    return deferredRevivals.length !== before;
+  });
 }
 
 /**
@@ -3358,9 +3440,15 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
   // Only the app's complete outbox projection retires spent opening authority.
   if (Array.isArray(activeIds)) {
     const active = new Set(activeIds);
-    for (const id of Object.keys(inputOpenings)) if (!active.has(id)) delete inputOpenings[id];
+    let changedOpenings = false;
+    for (const id of Object.keys(inputOpenings)) {
+      if (!active.has(id)) {
+        delete inputOpenings[id];
+        changedOpenings = true;
+      }
+    }
     for (const id of [...desktopInputOfferRetries.keys()]) if (!active.has(id)) clearDesktopInputRetry(id);
-    await persistLive();
+    if (changedOpenings) await persistLive();
   } else {
     const offered = new Set(inputs.map(input => input?.id).filter(Boolean));
     for (const id of [...desktopInputOfferRetries.keys()]) if (!offered.has(id)) clearDesktopInputRetry(id);
@@ -8571,11 +8659,14 @@ async function reconcileDeferredRevivalsWithApp() {
 
   const checked = new Set(entries.map(entry => entry.id));
   const pending = new Set(result.data.pending.filter(id => checked.has(id)));
-  const before = deferredRevivals.length;
-  // A poll can deliver a newer marker while this batch is being checked. Keep
-  // it for its own validation, instead of treating absence as rejection.
-  deferredRevivals = deferredRevivals.filter(entry => !checked.has(entry.id) || pending.has(entry.id));
-  if (deferredRevivals.length !== before) await persistLive();
+  const runLocked = typeof withDeferredRevivalLock === 'function' ? withDeferredRevivalLock : (fn) => fn();
+  await runLocked(async () => {
+    const before = deferredRevivals.length;
+    // A poll can deliver a newer marker while this batch is being checked. Keep
+    // it for its own validation, instead of treating absence as rejection.
+    deferredRevivals = deferredRevivals.filter(entry => !checked.has(entry.id) || pending.has(entry.id));
+    if (deferredRevivals.length !== before) await persistLive();
+  });
   return pending;
 }
 
@@ -8601,14 +8692,17 @@ function recoverDeferredRevivals() {
     // browser restart between ChatGPT accepting the message and the app accepting the ACK.
     // Also purge any stale cross-provider revival markers persisted before v16 upgrade.
     const ackIds = new Set(commandAckOutbox.map((entry) => deferredRevivalId(entry?.id)).filter(Boolean));
-    const before = deferredRevivals.length;
-    deferredRevivals = deferredRevivals.filter((entry) => {
-      if (!deferredRevivalId(entry?.id) || !cleanConversationId(entry?.conversationId) || ackIds.has(entry.id)) return false;
-      if (isStaging) return true;
-      const geminiRevival = isMainGeminiRevival(entry.conversationId);
-      return dedicated ? geminiRevival : !geminiRevival;
+    const runLocked = typeof withDeferredRevivalLock === 'function' ? withDeferredRevivalLock : (fn) => fn();
+    await runLocked(async () => {
+      const before = deferredRevivals.length;
+      deferredRevivals = deferredRevivals.filter((entry) => {
+        if (!deferredRevivalId(entry?.id) || !cleanConversationId(entry?.conversationId) || ackIds.has(entry.id)) return false;
+        if (isStaging) return true;
+        const geminiRevival = isMainGeminiRevival(entry.conversationId);
+        return dedicated ? geminiRevival : !geminiRevival;
+      });
+      if (deferredRevivals.length !== before) await persistLive();
     });
-    if (deferredRevivals.length !== before) await persistLive();
     if (deferredRevivals.length === 0) return;
 
     const pending = await reconcileDeferredRevivalsWithApp();

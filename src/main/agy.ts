@@ -106,10 +106,13 @@ interface CachedProbe {
   detail: string | null;
 }
 
+/** `AgyToolStep` extended with an optional retry `attempt` index (`> 0` after CLI retry). */
+export type AgyTrackedToolStep = AgyToolStep & { attempt?: number };
+
 export interface AgyStreamCallbacks {
   onInit?: (info: { conversationId: string | null; model: string | null; permissionMode: string | null }) => void;
   onTextDelta?: (delta: string, accumulated: string) => void;
-  onToolStep?: (step: AgyToolStep) => void;
+  onToolStep?: (step: AgyTrackedToolStep) => void;
 }
 
 export interface AgyInternalRuntimeOptions {
@@ -131,6 +134,7 @@ interface ActiveRun {
 
 let customSpawner: Spawner | null = null;
 let cachedProbe: CachedProbe | null = null;
+let cachedBinaryPath: { key: string; at: number; value: string | null } | null = null;
 let probeInFlight: { full: boolean; includeUsage: boolean; promise: Promise<CachedProbe> } | null = null;
 let probeGeneration = 0;
 const activeRuns = new Map<string, ActiveRun>();
@@ -149,6 +153,7 @@ export function setAgySpawnerForTests(spawner: Spawner | null): void {
 export function resetAgyForTests(): void {
   customSpawner = null;
   cachedProbe = null;
+  cachedBinaryPath = null;
   probeInFlight = null;
   probeGeneration += 1;
   activeRuns.clear();
@@ -186,8 +191,19 @@ export function resolveAgyBinaryPath(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env
 ): string | null {
+  const rawPath = String(env.PATH ?? env.Path ?? '');
+  const cacheKey = `${platform}\u0000${env.GF_AGY_BIN ?? ''}\u0000${env.LOCALAPPDATA ?? ''}\u0000${rawPath}`;
+  const now = Date.now();
+  if (cachedBinaryPath && cachedBinaryPath.key === cacheKey && now >= cachedBinaryPath.at && now - cachedBinaryPath.at < PROBE_TTL_MS) {
+    return cachedBinaryPath.value;
+  }
+  const store = (value: string | null): string | null => {
+    cachedBinaryPath = { key: cacheKey, at: now, value };
+    return value;
+  };
+
   const override = String(env.GF_AGY_BIN ?? '').trim();
-  if (override) return isExistingFile(override) ? override : null;
+  if (override) return store(isExistingFile(override) ? override : null);
 
   const candidates: string[] = [];
   if (platform === 'win32') {
@@ -200,20 +216,19 @@ export function resolveAgyBinaryPath(
   }
 
   for (const candidate of candidates) {
-    if (isExistingFile(candidate)) return candidate;
+    if (isExistingFile(candidate)) return store(candidate);
   }
 
-  const rawPath = String(env.PATH ?? env.Path ?? '');
-  if (!rawPath) return null;
+  if (!rawPath) return store(null);
   const dirs = rawPath.split(path.delimiter).map(item => item.trim()).filter(Boolean);
   const names = platform === 'win32' ? ['agy.exe', 'agy'] : ['agy'];
   for (const dir of dirs) {
     for (const name of names) {
       const full = path.join(dir, name);
-      if (isExistingFile(full)) return full;
+      if (isExistingFile(full)) return store(full);
     }
   }
-  return null;
+  return store(null);
 }
 
 /** Parses `agy models` stdout (`<id>\t<label>` lines as printed by `agy v1.5+`). */
@@ -407,6 +422,7 @@ function projectStatus(probe: CachedProbe): AgyStatusView {
 export async function probeAgyStatus(options?: { refresh?: boolean; includeUsage?: boolean }): Promise<AgyStatusView> {
   const forceRefresh = options?.refresh === true;
   const includeUsage = options?.includeUsage !== false;
+  if (forceRefresh) cachedBinaryPath = null;
   const now = Date.now();
   const resolvedBin = resolveAgyBinaryPath();
 
@@ -897,13 +913,17 @@ export async function admitAgyTurn(
     !agyModelSupportsEffort(presetCheck.canonicalModel) ||
     (canonicalKey !== null && unsupportedEffortModels.has(canonicalKey));
   const initialCliMode: AgyMode | 'accept-edits' = mode === 'auto' && autoModeUnavailable ? 'accept-edits' : mode;
-  const argsFor = (omitEffort: boolean, cliMode: AgyMode | 'accept-edits') => buildAgyArgs({
+  const argsFor = (
+    omitEffort: boolean,
+    cliMode: AgyMode | 'accept-edits',
+    convOverride: string | null = conversationIdArg
+  ) => buildAgyArgs({
     prompt,
     mode,
     cliMode,
     effort,
     model: presetCheck.canonicalModel,
-    conversationId: conversationIdArg,
+    conversationId: convOverride,
     timeoutMs,
     omitEffort
   });
@@ -950,6 +970,7 @@ export async function admitAgyTurn(
     let timedOut = false;
     let spawnError: string | null = null;
     let observedConversationId: string | null = conversationIdArg;
+    let currentConvIdArg: string | null = conversationIdArg;
     let confirmedPermissionMode: string | null = null;
     let confirmedModel: string | null = presetCheck.canonicalModel;
     let containmentViolation: string | null = null;
@@ -959,8 +980,23 @@ export async function admitAgyTurn(
     let terminalError: string | null = null;
     let deniedActions: string[] = [];
     let sawAutoModeUnavailable = false;
+    let sawInitBeforeAutoFallback = false;
+    let attempt = 0;
+    let currentOmitEffort = initialOmitEffort;
+    let currentCliMode: AgyMode | 'accept-edits' = initialCliMode;
+    let retriedWithoutEffort = initialOmitEffort;
+    let retriedWithAcceptEdits = mode !== 'auto' || initialCliMode === 'accept-edits';
+    let restartingForAcceptEdits = false;
     let usage: AgyUsage | null = null;
-    const toolSteps = new Map<number, AgyToolStep>();
+    const toolSteps = new Map<number, AgyTrackedToolStep>();
+    const suppressAutoCallbacks = (): boolean =>
+      restartingForAcceptEdits ||
+      (sawAutoModeUnavailable &&
+        mode === 'auto' &&
+        !retriedWithAcceptEdits &&
+        !sawInitBeforeAutoFallback &&
+        toolSteps.size === 0 &&
+        streamedResponse.length === 0);
 
     const handleJsonLine = (rawLine: string): void => {
       const trimmed = rawLine.trim();
@@ -985,7 +1021,7 @@ export async function admitAgyTurn(
           const allowedModes = mode === 'plan' ? PLAN_ALLOWED_PERMISSION_MODES : AUTO_ALLOWED_PERMISSION_MODES;
           if (pm === 'always-proceed' || !allowedModes.has(pm)) {
             containmentViolation = `AGY reported disallowed permission_mode="${pm}" for ${mode} mode; aborted to preserve sandbox containment.`;
-            killProcessTree(child);
+            killProcessTree(entry.child);
           }
         }
         if (!containmentViolation && Array.isArray(init.expanded_commands)) {
@@ -994,7 +1030,7 @@ export async function admitAgyTurn(
             .filter(name => name && (mode === 'plan' ? name !== 'plan' : true));
           if (disallowed.length > 0) {
             containmentViolation = `AGY expanded disallowed slash command(s) (${disallowed.join(', ')}); aborted to preserve ${mode} containment.`;
-            killProcessTree(child);
+            killProcessTree(entry.child);
           }
         }
         if (typeof init.model === 'string' && init.model.trim()) {
@@ -1009,14 +1045,17 @@ export async function admitAgyTurn(
             }
           }
         }
-        if (!containmentViolation && runtimeOptions?.callbacks?.onInit) {
-          try {
-            runtimeOptions.callbacks.onInit({
-              conversationId: observedConversationId,
-              model: confirmedModel,
-              permissionMode: confirmedPermissionMode
-            });
-          } catch { /* never break stream parser */ }
+        if (!containmentViolation && !suppressAutoCallbacks()) {
+          sawInitBeforeAutoFallback = true;
+          if (runtimeOptions?.callbacks?.onInit) {
+            try {
+              runtimeOptions.callbacks.onInit({
+                conversationId: observedConversationId,
+                model: confirmedModel,
+                permissionMode: confirmedPermissionMode
+              });
+            } catch { /* never break stream parser */ }
+          }
         }
         return;
       }
@@ -1030,7 +1069,7 @@ export async function admitAgyTurn(
           if (streamedResponse.length < MAX_RESPONSE_CHARS) {
             const slice = step.text_delta.slice(0, MAX_RESPONSE_CHARS - streamedResponse.length);
             streamedResponse += slice;
-            if (slice && runtimeOptions?.callbacks?.onTextDelta) {
+            if (slice && !suppressAutoCallbacks() && runtimeOptions?.callbacks?.onTextDelta) {
               try {
                 runtimeOptions.callbacks.onTextDelta(slice, streamedResponse);
               } catch { /* never break stream parser */ }
@@ -1059,11 +1098,17 @@ export async function admitAgyTurn(
               }
             }
           }
-          const recordedStep: AgyToolStep = detail
-            ? { stepIndex, name, state, durationSeconds, hasError, detail }
-            : { stepIndex, name, state, durationSeconds, hasError };
+          const recordedStep: AgyTrackedToolStep = {
+            stepIndex,
+            name,
+            state,
+            durationSeconds,
+            hasError,
+            ...(detail ? { detail } : {}),
+            ...(attempt > 0 ? { attempt } : {})
+          };
           toolSteps.set(stepIndex, recordedStep);
-          if (runtimeOptions?.callbacks?.onToolStep) {
+          if (!suppressAutoCallbacks() && runtimeOptions?.callbacks?.onToolStep) {
             try {
               runtimeOptions.callbacks.onToolStep(recordedStep);
             } catch { /* never break stream parser */ }
@@ -1113,11 +1158,6 @@ export async function admitAgyTurn(
     };
     signal?.addEventListener('abort', onSignalAbort, { once: true });
 
-    let currentOmitEffort = initialOmitEffort;
-    let currentCliMode: AgyMode | 'accept-edits' = initialCliMode;
-    let retriedWithoutEffort = initialOmitEffort;
-    let retriedWithAcceptEdits = mode !== 'auto' || initialCliMode === 'accept-edits';
-    let restartingForAcceptEdits = false;
     const wireChild = (proc: ChildProcess): void => {
       proc.stdout?.setEncoding('utf8');
       proc.stderr?.setEncoding('utf8');
@@ -1191,11 +1231,15 @@ export async function admitAgyTurn(
         ) {
           retriedWithAcceptEdits = true;
           restartingForAcceptEdits = false;
+          attempt += 1;
           currentCliMode = 'accept-edits';
+          const retryConvId = conversationIdArg ?? (sawInitBeforeAutoFallback ? observedConversationId : null);
+          currentConvIdArg = retryConvId;
+          sawInitBeforeAutoFallback = false;
           stdoutBuf = '';
           stderr = '';
           spawnError = null;
-          observedConversationId = conversationIdArg;
+          observedConversationId = retryConvId;
           confirmedPermissionMode = null;
           confirmedModel = presetCheck.canonicalModel;
           streamedResponse = '';
@@ -1207,7 +1251,7 @@ export async function admitAgyTurn(
           toolSteps.clear();
           logInfo(`agy: --mode auto unavailable on this OS build; retrying run ${runId} with --mode accept-edits --sandbox`);
           try {
-            const retryProc = spawnChild(binaryPath!, argsFor(currentOmitEffort, currentCliMode), {
+            const retryProc = spawnChild(binaryPath!, argsFor(currentOmitEffort, currentCliMode, retryConvId), {
               cwd: cwdRes.cwd,
               windowsHide: true,
               stdio: ['ignore', 'pipe', 'pipe'],
@@ -1238,7 +1282,10 @@ export async function admitAgyTurn(
           EFFORT_NOT_SUPPORTED_RE.test(diag)
         ) {
           retriedWithoutEffort = true;
+          attempt += 1;
           currentOmitEffort = true;
+          sawInitBeforeAutoFallback = false;
+          observedConversationId = currentConvIdArg;
           if (canonicalKey !== null) {
             if (unsupportedEffortModels.size >= MAX_RETAINED_RUNS) {
               const oldest = unsupportedEffortModels.values().next().value;
@@ -1254,7 +1301,7 @@ export async function admitAgyTurn(
           deniedActions = [];
           logInfo(`agy: model ${presetCheck.canonicalModel ?? 'default'} rejected --effort; retrying run ${runId} without --effort`);
           try {
-            const retryProc = spawnChild(binaryPath!, argsFor(currentOmitEffort, currentCliMode), {
+            const retryProc = spawnChild(binaryPath!, argsFor(currentOmitEffort, currentCliMode, currentConvIdArg), {
               cwd: cwdRes.cwd,
               windowsHide: true,
               stdio: ['ignore', 'pipe', 'pipe'],

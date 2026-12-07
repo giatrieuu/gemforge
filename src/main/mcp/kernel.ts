@@ -62,6 +62,7 @@ import {
   acknowledgeOffersForCaller,
   currentRunForCaller,
   agentFamiliesForCaller,
+  hasUnresolvedAgentRequestOwners,
   reconcileAgentRequestOwners,
   dormantWorkerNotice,
   reactivateDormantRunForConversation,
@@ -790,9 +791,11 @@ async function dispatchTracked(
   // require identity wait for their own exact mate.
   if (!nested) {
     setCallerConversation(context, callerConversation(name, startedAt, requestId));
-    await reconcileAgentRequestOwners().catch(error => {
-      logWarn(`Worker ownership recovery deferred: ${error instanceof Error ? error.message : String(error)}`);
-    });
+    if (hasUnresolvedAgentRequestOwners()) {
+      await reconcileAgentRequestOwners().catch(error => {
+        logWarn(`Worker ownership recovery deferred: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
   }
   if (!context.caller.conversationId) setCallerConversation(context, callerConversation(name, startedAt, requestId));
   // Relative paths, omitted workdir and patches without a base need the exact chat's
@@ -1141,7 +1144,7 @@ async function dispatchTracked(
     const resolved = callerConversation(name, startedAt, requestId);
     if (resolved) setCallerConversation(context, resolved);
   }
-  if (!nested) {
+  if (!nested && hasUnresolvedAgentRequestOwners()) {
     await reconcileAgentRequestOwners().catch(error => {
       logWarn(`Worker ownership recovery deferred after tool completion: ${error instanceof Error ? error.message : String(error)}`);
     });

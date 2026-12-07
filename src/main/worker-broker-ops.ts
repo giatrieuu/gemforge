@@ -9,7 +9,12 @@
 
 import { z } from 'zod';
 import { geminiWorkerModel, requiredGeminiAccount } from '../shared/gemini-account-routing.js';
-import { acceptAgentMutation, measureSleepingWorkers, spawnAgentWorkers } from './agent-admission.js';
+import {
+  acceptAgentMutation,
+  measureSleepingWorkers,
+  prepareDirtyWorktreeNotices,
+  spawnAgentWorkers
+} from './agent-admission.js';
 import {
   acknowledgeLocalReports,
   hasOfferableAgentMessages,
@@ -27,6 +32,7 @@ import {
 import { effectiveCapabilities, getConfig } from './config.js';
 import { projectWorkspace } from './projects.js';
 import { redactSecretText } from './redaction.js';
+import { recordAgentMessage } from './session/recorder.js';
 import { findSessionByConversation } from './session/store.js';
 
 export type HttpErrorFactory = (status: number, code: string) => Error;
@@ -124,16 +130,18 @@ export async function listBrokerWorkers(
   assertCurrent: () => void,
   opts: { includeWorkerMeta: boolean }
 ) {
-  await measureSleepingWorkers(caller);
+  const measuredSessions = await measureSleepingWorkers(caller);
   assertCurrent();
   const current = statusForCaller(caller);
   const workerAgents = current.state.agents.filter(agent => agent.role === 'worker');
   const sessions = await Promise.all(
-    workerAgents.map(worker =>
-      worker.conversationId
-        ? findSessionByConversation(worker.conversationId, { requireUnique: true })
-        : Promise.resolve(null)
-    )
+    workerAgents.map(worker => {
+      if (!worker.conversationId) return Promise.resolve(null);
+      if (measuredSessions.has(worker.conversationId)) {
+        return Promise.resolve(measuredSessions.get(worker.conversationId) ?? null);
+      }
+      return findSessionByConversation(worker.conversationId, { requireUnique: true });
+    })
   );
   assertCurrent();
   const workers = workerAgents.map((worker, index) => ({
@@ -231,12 +239,20 @@ export async function messageBrokerWorkers(
 ) {
   await measureSleepingWorkers(caller);
   assertCurrent();
-  const staged = stageMessages(caller, messages);
+  const dirtyNotice = await prepareDirtyWorktreeNotices(caller, messages);
+  assertCurrent();
+  const staged = stageMessages(caller, dirtyNotice.items);
   await acceptAgentMutation(staged, 'Worker message admission failed.', undefined, {
     validate: async () => undefined,
     assertCurrent
   });
+  dirtyNotice.commit();
   requestWorkerRevivals(staged.waking, staged.runId);
+  if (caller.conversationId || !caller.localOwnerId) {
+    for (const msg of staged.messages) {
+      await recordAgentMessage(msg, 'sent', caller.conversationId);
+    }
+  }
   return {
     runId: staged.runId,
     queued: staged.messages.map(message => ({ id: message.id, to: message.to })),
@@ -254,13 +270,15 @@ export async function checkQueuedGeminiRevivalEligible(
   workerId: string,
   assertCurrent: () => void
 ): Promise<QueuedRevivalEligibility> {
-  await measureSleepingWorkers(caller);
+  const measuredSessions = await measureSleepingWorkers(caller);
   assertCurrent();
   const workerInfo = statusForCaller(caller).state.agents.find(info => info.id === workerId && info.role === 'worker');
   if (!workerInfo?.conversationId || workerInfo.state !== 'sleeping' || !workerInfo.revivable || workerInfo.pending < 1) {
     return 'queued_revival_not_eligible';
   }
-  const native = await findSessionByConversation(workerInfo.conversationId, { requireUnique: true });
+  const native = measuredSessions.has(workerInfo.conversationId)
+    ? (measuredSessions.get(workerInfo.conversationId) ?? null)
+    : await findSessionByConversation(workerInfo.conversationId, { requireUnique: true });
   assertCurrent();
   // The saved broker model is the immutable requirement for this worker.
   // Native UI proof must match the exact Neon/Hydrogen/legacy Argon High pair;
@@ -305,6 +323,11 @@ export async function ackBrokerReports(
   assertCurrent();
   const acknowledged = acknowledgeLocalReports(caller, messageIds);
   if (!(await persistCriticalSwarmNow())) throw makeError(503, 'broker_persistence_failed');
+  if (caller.conversationId || !caller.localOwnerId) {
+    for (const msg of acknowledged) {
+      await recordAgentMessage(msg, 'delivered', caller.conversationId);
+    }
+  }
   return { acknowledged: acknowledged.map(message => message.id) };
 }
 

@@ -369,6 +369,150 @@ interface Run {
 
 const runs = new Map<string, Run>();
 
+const RESOLVED_VOID: Promise<void> = Promise.resolve();
+const DUPLICATE_AGENT_IN_RUN = Symbol('duplicate-agent-in-run');
+type ActiveOwnerSlot = { run: Run; agent: Agent } | typeof DUPLICATE_AGENT_IN_RUN | null;
+
+interface SwarmConversationIndex {
+  activeRunByConversation: Map<string, Run | null>;
+  conversationOwnerIndex: Map<string, ActiveOwnerSlot>;
+  publishedActivePrimes: Set<string>;
+  publishedPrimesByConversation: Map<string, Agent[]>;
+  dormantOwnerByConversation: Map<string, { owner: DormantRun; agent: Agent } | null>;
+  workerConversations: Set<string>;
+  hasUnresolvedPrimeOwner: boolean;
+}
+
+let swarmChangeGeneration = 1;
+let swarmIndexGeneration = 0;
+let cachedSwarmIndex: SwarmConversationIndex = {
+  activeRunByConversation: new Map(),
+  conversationOwnerIndex: new Map(),
+  publishedActivePrimes: new Set(),
+  publishedPrimesByConversation: new Map(),
+  dormantOwnerByConversation: new Map(),
+  workerConversations: new Set(),
+  hasUnresolvedPrimeOwner: false
+};
+
+function markSwarmIndexDirty(): void {
+  swarmChangeGeneration += 1;
+}
+
+function recordActiveRunConv(map: Map<string, Run | null>, convId: string, owner: Run): void {
+  const existing = map.get(convId);
+  if (existing === undefined) map.set(convId, owner);
+  else if (existing !== owner) map.set(convId, null);
+}
+
+function ensureSwarmIndex(): SwarmConversationIndex {
+  if (swarmIndexGeneration === swarmChangeGeneration) return cachedSwarmIndex;
+  const activeRunByConversation = new Map<string, Run | null>();
+  const conversationOwnerIndex = new Map<string, ActiveOwnerSlot>();
+  const publishedActivePrimes = new Set<string>();
+  const publishedPrimesByConversation = new Map<string, Agent[]>();
+  const dormantOwnerByConversation = new Map<string, { owner: DormantRun; agent: Agent } | null>();
+  const workerConversations = new Set<string>();
+  let hasUnresolvedPrimeOwner = false;
+
+  for (const owner of runs.values()) {
+    const published = !unpublishedRuns.has(owner);
+    if (published && !owner.primeConversationId && owner.primeRequestId) {
+      hasUnresolvedPrimeOwner = true;
+    }
+    if (owner.primeConversationId) {
+      const primeConv = owner.primeConversationId;
+      recordActiveRunConv(activeRunByConversation, primeConv, owner);
+      const prime = owner.agents.get(PRIME_ID);
+      if (published) {
+        publishedActivePrimes.add(primeConv);
+        if (prime) {
+          const list = publishedPrimesByConversation.get(primeConv);
+          if (list) list.push(prime);
+          else publishedPrimesByConversation.set(primeConv, [prime]);
+        }
+      }
+      if (prime) {
+        const prev = conversationOwnerIndex.get(primeConv);
+        if (prev === undefined) {
+          conversationOwnerIndex.set(primeConv, { run: owner, agent: prime });
+        } else if (prev !== null && prev !== DUPLICATE_AGENT_IN_RUN && prev.run === owner) {
+          conversationOwnerIndex.set(primeConv, { run: owner, agent: prime });
+        } else {
+          conversationOwnerIndex.set(primeConv, null);
+        }
+      } else {
+        const prev = conversationOwnerIndex.get(primeConv);
+        if (prev !== undefined && (prev === null || prev === DUPLICATE_AGENT_IN_RUN || prev.run !== owner)) {
+          conversationOwnerIndex.set(primeConv, null);
+        }
+      }
+    }
+    for (const agent of owner.agents.values()) {
+      const convId = agent.info.conversationId;
+      if (!convId) continue;
+      if (agent.info.role === 'worker') workerConversations.add(convId);
+      recordActiveRunConv(activeRunByConversation, convId, owner);
+      if (convId === owner.primeConversationId) continue;
+      const prev = conversationOwnerIndex.get(convId);
+      if (prev === undefined) {
+        conversationOwnerIndex.set(convId, { run: owner, agent });
+      } else if (prev === null) {
+        // already ambiguous across runs
+      } else if (prev === DUPLICATE_AGENT_IN_RUN) {
+        if (activeRunByConversation.get(convId) === null) conversationOwnerIndex.set(convId, null);
+      } else if (prev.run === owner) {
+        conversationOwnerIndex.set(convId, DUPLICATE_AGENT_IN_RUN);
+      } else {
+        conversationOwnerIndex.set(convId, null);
+      }
+    }
+  }
+
+  for (const dormant of dormantRuns.values()) {
+    if (!dormant.primeConversationId && dormant.primeRequestId) {
+      hasUnresolvedPrimeOwner = true;
+    }
+    if (dormant.primeConversationId) {
+      const primeConv = dormant.primeConversationId;
+      const prime = dormant.agents.get(PRIME_ID);
+      if (prime) {
+        const list = publishedPrimesByConversation.get(primeConv);
+        if (list) list.push(prime);
+        else publishedPrimesByConversation.set(primeConv, [prime]);
+      }
+      if (!prime || dormantOwnerByConversation.has(primeConv)) {
+        dormantOwnerByConversation.set(primeConv, null);
+      } else {
+        dormantOwnerByConversation.set(primeConv, { owner: dormant, agent: prime });
+      }
+    }
+    for (const agent of dormant.agents.values()) {
+      if (agent.info.role !== 'worker' || !agent.info.conversationId) continue;
+      const convId = agent.info.conversationId;
+      workerConversations.add(convId);
+      if (convId === dormant.primeConversationId) continue;
+      if (dormantOwnerByConversation.has(convId)) {
+        dormantOwnerByConversation.set(convId, null);
+      } else {
+        dormantOwnerByConversation.set(convId, { owner: dormant, agent });
+      }
+    }
+  }
+
+  cachedSwarmIndex = {
+    activeRunByConversation,
+    conversationOwnerIndex,
+    publishedActivePrimes,
+    publishedPrimesByConversation,
+    dormantOwnerByConversation,
+    workerConversations,
+    hasUnresolvedPrimeOwner
+  };
+  swarmIndexGeneration = swarmChangeGeneration;
+  return cachedSwarmIndex;
+}
+
 /** No implicit selection when more than one owner is executing. */
 function scopedRun(runId?: string): Run | null {
   if (runId !== undefined) return runs.get(runId) ?? null;
@@ -376,13 +520,7 @@ function scopedRun(runId?: string): Run | null {
 }
 function runForConversation(conversationId: string | null | undefined): Run | null {
   if (!conversationId) return null;
-  let found: Run | null = null;
-  for (const owner of runs.values()) {
-    if (owner.primeConversationId !== conversationId && ![...owner.agents.values()].some(a => a.info.conversationId === conversationId)) continue;
-    if (found) return null;
-    found = owner;
-  }
-  return found;
+  return ensureSwarmIndex().activeRunByConversation.get(conversationId) ?? null;
 }
 function runForAgent(agent: Agent): Run | null {
   for (const owner of runs.values()) if (owner.agents.get(agent.info.id) === agent) return owner;
@@ -449,6 +587,12 @@ let retiredPersist: (() => void) | null = null;
 let retiredPersistNow: ((snapshot: RetiredWorkersSnapshot) => Promise<void>) | null = null;
 const RETIRED_WORKER_TTL_MS = 30 * 60_000;
 const retiredWorkers = new Map<string, RetiredChat>();
+let earliestRetiredWorkerAt = Number.POSITIVE_INFINITY;
+
+function setRetiredWorker(worker: RetiredChat): void {
+  retiredWorkers.set(worker.conversationId, worker);
+  if (worker.retiredAt < earliestRetiredWorkerAt) earliestRetiredWorkerAt = worker.retiredAt;
+}
 /**
  * Denial-only worker identity after managed families leave bounded broker history.
  * Recording may be Off, so SessionOrigin cannot be the only durable fence.
@@ -592,6 +736,7 @@ export function onSwarmChange(listener: () => void): () => void {
 type SwarmMutationDurability = 'critical' | 'telemetry';
 
 function changed(durability: SwarmMutationDurability = 'critical', options?: { bumpWaitSeq?: boolean }): void {
+  markSwarmIndexDirty();
   if (options?.bumpWaitSeq !== false) swarmChangeSeq += 1;
   if (durability === 'critical') criticalMutationRevision += 1;
   persist?.();
@@ -958,10 +1103,16 @@ let requestOwnerRecovery: Promise<void> | null = null;
 let requestOwnerRecoveryAgain = false;
 let requestOwnerEpoch = 0;
 
+/** Fast O(1) guard for MCP kernel ingress/egress before awaiting request-owner reconciliation. */
+export function hasUnresolvedAgentRequestOwners(): boolean {
+  return requestOwnerRecovery !== null || ensureSwarmIndex().hasUnresolvedPrimeOwner;
+}
+
 /** Rebuild the fleet projection from exact request proof and the durable current frontend.
  * No request is relabelled as a newer turn. Workers discovered after an anonymous spawn keep
  * their worker role; their already-accepted fleet is entrusted to the real root prime. */
 export function reconcileAgentRequestOwners(): Promise<void> {
+  if (!requestOwnerRecovery && !ensureSwarmIndex().hasUnresolvedPrimeOwner) return RESOLVED_VOID;
   requestOwnerRecoveryAgain = true;
   if (requestOwnerRecovery) return requestOwnerRecovery;
   const epoch = requestOwnerEpoch;
@@ -1032,6 +1183,7 @@ export function reconcileAgentRequestOwners(): Promise<void> {
         owner.primeConversationId = target;
         owner.agents.get(PRIME_ID)!.info.conversationId = target;
         for (const agent of owner.agents.values()) agent.info.primeConversationId = target;
+        markSwarmIndexDirty();
         // A handoff already in progress owns fleets discovered before its commit too.
         const transfer = allFamilies().find(family => family !== owner && family.primeConversationId === target && family.transfer)?.transfer;
         if (transfer) owner.transfer = { ...transfer };
@@ -1075,11 +1227,19 @@ function requireEnabled(): void {
 
 /** The live agent bound to a conversation, prime included. */
 function agentForConversationId(conversationId: string): Agent | null {
-  const run = runForConversation(conversationId);
+  const idx = ensureSwarmIndex();
+  const run = idx.activeRunByConversation.get(conversationId) ?? null;
   if (!run) return null;
-  if (conversationId === run.primeConversationId) return run.agents.get(PRIME_ID) ?? null;
-  for (const agent of run.agents.values()) {
-    if (agent.info.conversationId === conversationId && !isOver(agent.info.state)) return agent;
+  const slot = idx.conversationOwnerIndex.get(conversationId);
+  if (slot && slot !== DUPLICATE_AGENT_IN_RUN) {
+    if (conversationId === run.primeConversationId) return slot.agent;
+    return !isOver(slot.agent.info.state) ? slot.agent : null;
+  }
+  if (slot === DUPLICATE_AGENT_IN_RUN) {
+    if (conversationId === run.primeConversationId) return run.agents.get(PRIME_ID) ?? null;
+    for (const agent of run.agents.values()) {
+      if (agent.info.conversationId === conversationId && !isOver(agent.info.state)) return agent;
+    }
   }
   return null;
 }
@@ -1095,21 +1255,7 @@ function dormantAgentForConversation(
   conversationId: string | null | undefined
 ): { owner: DormantRun; agent: Agent } | null {
   if (!conversationId) return null;
-  let found: { owner: DormantRun; agent: Agent } | null = null;
-  for (const dormant of dormantRuns.values()) {
-    if (dormant.primeConversationId === conversationId) {
-      const prime = dormant.agents.get(PRIME_ID);
-      if (!prime || found) return null;
-      found = { owner: dormant, agent: prime };
-      continue;
-    }
-    for (const agent of dormant.agents.values()) {
-      if (agent.info.role !== 'worker' || agent.info.conversationId !== conversationId) continue;
-      if (found) return null;
-      found = { owner: dormant, agent };
-    }
-  }
-  return found;
+  return ensureSwarmIndex().dormantOwnerByConversation.get(conversationId) ?? null;
 }
 
 /**
@@ -1152,6 +1298,7 @@ function reactivateDormantRun(dormant: DormantRun, recoverLeasedRevival = false)
   };
   runs.set(run.runId, run);
   stampOwner(run);
+  markSwarmIndexDirty();
   if (!recoverLeasedRevival) {
     logInfo(`multi-agent: reactivated workers owned by conversation ${dormant.primeConversationId} as run ${run.runId}`);
     changed();
@@ -1751,7 +1898,7 @@ function endRun(run: Run, reason: string): void {
       reason,
       retiredAt: Date.now()
     }));
-  for (const worker of retired) retiredWorkers.set(worker.conversationId, worker);
+  for (const worker of retired) setRetiredWorker(worker);
   for (const agent of run.agents.values()) {
     if (agent.info.role === 'worker' && agent.info.managedWorktree && agent.info.conversationId)
       retiredManagedWorkerConversations.add(agent.info.conversationId);
@@ -1759,6 +1906,7 @@ function endRun(run: Run, reason: string): void {
   retiredPersist?.();
   const what = `${run.runId} (${[...run.agents.keys()].join(', ')})`;
   runs.delete(run.runId);
+  markSwarmIndexDirty();
   for (const worker of retired) { consecutiveWakeFailures.delete(worker.conversationId); transientWakeRetries.delete(worker.conversationId); }
   logInfo(`multi-agent: ended run ${what} — ${reason}`);
   for (const listener of endListeners) listener(reason, retired, run.runId);
@@ -1787,6 +1935,7 @@ function parkRun(run: Run | null, reason: string): boolean {
     transfer: current.transfer
   });
   runs.delete(run.runId);
+  markSwarmIndexDirty();
   logInfo(
     `multi-agent: parked run ${current.runId} for conversation ${current.primeConversationId} — ${reason}`
   );
@@ -1818,7 +1967,7 @@ function pruneDormantRuns(now = Date.now()): boolean {
     for (const agent of dormant.agents.values()) {
       if (agent.info.role !== 'worker' || !agent.info.conversationId) continue;
       if (agent.info.managedWorktree) retiredManagedWorkerConversations.add(agent.info.conversationId);
-      retiredWorkers.set(agent.info.conversationId, {
+      setRetiredWorker({
         id: agent.info.id,
         conversationId: agent.info.conversationId,
         reason: 'its parked worker history was dropped',
@@ -1828,6 +1977,7 @@ function pruneDormantRuns(now = Date.now()): boolean {
     }
     logInfo(`multi-agent: dropped the parked worker history of ${dormant.primeConversationId ? `conversation ${dormant.primeConversationId}` : 'a prime chat that never got a conversation'}`);
   }
+  markSwarmIndexDirty();
   retiredPersist?.();
   // These workers are retired for good too: the archive setting (#1460) must hear about them.
   announceRetired(expired);
@@ -1835,14 +1985,24 @@ function pruneDormantRuns(now = Date.now()): boolean {
 }
 
 function pruneRetiredWorkers(): void {
-  const cutoff = Date.now() - RETIRED_WORKER_TTL_MS;
-  let changed = false;
-  for (const [conversationId, worker] of retiredWorkers) {
-    if (worker.retiredAt >= cutoff) continue;
-    retiredWorkers.delete(conversationId);
-    changed = true;
+  if (retiredWorkers.size === 0) {
+    earliestRetiredWorkerAt = Number.POSITIVE_INFINITY;
+    return;
   }
-  if (changed) retiredPersist?.();
+  const cutoff = Date.now() - RETIRED_WORKER_TTL_MS;
+  if (earliestRetiredWorkerAt >= cutoff) return;
+  let pruned = false;
+  let nextEarliest = Number.POSITIVE_INFINITY;
+  for (const [conversationId, worker] of retiredWorkers) {
+    if (worker.retiredAt < cutoff) {
+      retiredWorkers.delete(conversationId);
+      pruned = true;
+    } else if (worker.retiredAt < nextEarliest) {
+      nextEarliest = worker.retiredAt;
+    }
+  }
+  earliestRetiredWorkerAt = nextEarliest;
+  if (pruned) retiredPersist?.();
 }
 
 export function retiredWorkerForConversation(conversationId: string | null | undefined): RetiredChat | null {
@@ -1917,6 +2077,7 @@ function settleSpawnStage(stage: SpawnStageState, accepted: boolean): void {
   if (activeSpawnStages.get(stage.run) === stage) activeSpawnStages.delete(stage.run);
   for (const agent of stage.created) unpublishedAgents.delete(agent);
   unpublishedRuns.delete(stage.run);
+  markSwarmIndexDirty();
 
   if (accepted) {
     // The exact topology already crossed the immediate durable barrier. Publishing it changes
@@ -1945,6 +2106,7 @@ function settleSpawnStage(stage: SpawnStageState, accepted: boolean): void {
       });
       runs.delete(run.runId);
     }
+    markSwarmIndexDirty();
     // A failed write generation can remain queued for retry in durable.ts. This newer public
     // snapshot supersedes it so a rejected spawn cannot resurrect after restart.
     changed();
@@ -2403,6 +2565,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
       };
       runs.set(run.runId, run);
       stampOwner(run);
+      markSwarmIndexDirty();
       createdFreshRun = true;
     }
   }
@@ -2437,7 +2600,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
   if (live.length + planned.length > max) {
     const total = live.length + planned.length;
     if (resumedDormant) parkRun(run, 'a new spawn was rejected before changing its dormant history');
-    else if (createdFreshRun) runs.delete(run.runId);
+    else if (createdFreshRun) { runs.delete(run.runId); markSwarmIndexDirty(); }
     throw new AgentError(`That would make ${total} live workers; the limit set in the app is ${max}.`);
   }
 
@@ -2445,7 +2608,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
   const globalTotal = globalOccupiedWorkerSlots() + planned.length;
   if (globalMax > 0 && globalTotal > globalMax) {
     if (resumedDormant) parkRun(run, 'a new spawn was rejected by the global worker admission cap');
-    else if (createdFreshRun) runs.delete(run.runId);
+    else if (createdFreshRun) { runs.delete(run.runId); markSwarmIndexDirty(); }
     throw new AgentError(
       `GLOBAL_WORKER_LIMIT: that would make ${globalTotal} live workers across all prime families; ` +
         `the global worker admission limit set in the app is ${globalMax}. Wait for a worker to stop and try again.`
@@ -2468,7 +2631,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
   const chatsAtOnce = workerSlotsRefusal(conversationId, ids.map(id => workerSlotKey(activeRun.runId, id)));
   if (chatsAtOnce) {
     if (resumedDormant) parkRun(run, 'a new spawn was refused by the chats-at-once limit');
-    else if (createdFreshRun) runs.delete(run.runId);
+    else if (createdFreshRun) { runs.delete(run.runId); markSwarmIndexDirty(); }
     logInfo(`agents: spawn of ${planned.length} worker(s) refused: ${chatsAtOnce}`);
     throw new AgentError(
       `CHATS_AT_ONCE: ${chatsAtOnce} ("Chats working at once" in the app). No workers were created. ` +
@@ -3804,7 +3967,7 @@ export function adoptLateWorker(id: string, conversationId: string, runId: strin
 
 function strayLateWorker(family: Family | null, id: string, conversationId: string, why: string, fence: boolean): LateStart {
   if (fence) {
-    retiredWorkers.set(conversationId, {
+    setRetiredWorker({
       id,
       conversationId,
       reason: `its chat received its task after the app had given up on it, and ${why}`,
@@ -4903,11 +5066,16 @@ export function noteAgentAlive(
 
 /** Every agent bound to a conversation, terminal ones included. Revival has to see those. */
 function boundAgent(conversationId: string): Agent | null {
-  const run = runForConversation(conversationId);
+  const idx = ensureSwarmIndex();
+  const run = idx.activeRunByConversation.get(conversationId) ?? null;
   if (!run) return null;
-  if (conversationId === run.primeConversationId) return run.agents.get(PRIME_ID) ?? null;
-  for (const agent of run.agents.values()) {
-    if (agent.info.conversationId === conversationId) return agent;
+  const slot = idx.conversationOwnerIndex.get(conversationId);
+  if (slot && slot !== DUPLICATE_AGENT_IN_RUN) return slot.agent;
+  if (slot === DUPLICATE_AGENT_IN_RUN) {
+    if (conversationId === run.primeConversationId) return run.agents.get(PRIME_ID) ?? null;
+    for (const agent of run.agents.values()) {
+      if (agent.info.conversationId === conversationId) return agent;
+    }
   }
   return null;
 }
@@ -5299,14 +5467,13 @@ export function agentConversation(id: string, runId?: string): string | null {
 
 /** Reverse lookup used to file a recorded event into the right session. */
 export function agentForConversation(conversationId: string): string | null {
-  if ([...runs.values()].some(owner => !unpublishedRuns.has(owner) && owner.primeConversationId === conversationId)) return PRIME_ID;
-  const run = runForConversation(conversationId);
+  if (!conversationId) return null;
+  const idx = ensureSwarmIndex();
+  if (idx.publishedActivePrimes.has(conversationId)) return PRIME_ID;
+  const run = idx.activeRunByConversation.get(conversationId) ?? null;
   if (!run) return null;
   if (conversationId === run.primeConversationId) return PRIME_ID;
-  for (const agent of run.agents.values()) {
-    if (agent.info.conversationId === conversationId) return agent.info.id;
-  }
-  return null;
+  return boundAgent(conversationId)?.info.id ?? null;
 }
 
 /**
@@ -5318,7 +5485,13 @@ export function agentForConversation(conversationId: string): string | null {
  * current run-id fence so old transport rows can never attach to dormant history.
  */
 export function agentForOwnedConversation(conversationId: string): string | null {
-  return agentInfoForOwnedConversation(conversationId)?.id ?? null;
+  if (!conversationId) return null;
+  const idx = ensureSwarmIndex();
+  const primes = idx.publishedPrimesByConversation.get(conversationId);
+  if (primes && primes.length > 0) return primes[0]!.info.id;
+  const active = agentForConversationId(conversationId);
+  if (active) return active.info.id;
+  return idx.dormantOwnerByConversation.get(conversationId)?.agent.info.id ?? null;
 }
 
 /** Exact prime identity for presentation; does not activate or adopt a parked run. */
@@ -5398,18 +5571,25 @@ export function liveAgentForOwnedConversation(conversationId: string): AgentInfo
 
 /** Read-only exact owner metadata for recorder/origin reconstruction across parked histories. */
 export function agentInfoForOwnedConversation(conversationId: string): AgentInfo | null {
-  const primes = allFamilies().filter(owner => !unpublishedRuns.has(owner as Run) && owner.primeConversationId === conversationId)
-    .map(owner => owner.agents.get(PRIME_ID)!.info);
-  if (primes.length) return { ...primes[0]!, runId: primes.length === 1 ? primes[0]!.runId : undefined,
-    pending: primes.reduce((sum, prime) => sum + prime.pending, 0),
-    awaitingAck: primes.reduce((sum, prime) => sum + prime.awaitingAck, 0),
-    delivered: primes.reduce((sum, prime) => sum + prime.delivered, 0) };
-  const run = runForConversation(conversationId);
-  if (run) {
-    const active = agentForConversationId(conversationId);
-    if (active) return { ...active.info };
+  if (!conversationId) return null;
+  const idx = ensureSwarmIndex();
+  const primes = idx.publishedPrimesByConversation.get(conversationId);
+  if (primes && primes.length > 0) {
+    const first = primes[0]!.info;
+    if (primes.length === 1) return { ...first };
+    let pending = 0;
+    let awaitingAck = 0;
+    let delivered = 0;
+    for (const prime of primes) {
+      pending += prime.info.pending;
+      awaitingAck += prime.info.awaitingAck;
+      delivered += prime.info.delivered;
+    }
+    return { ...first, runId: undefined, pending, awaitingAck, delivered };
   }
-  const dormant = dormantAgentForConversation(conversationId)?.agent ?? null;
+  const active = agentForConversationId(conversationId);
+  if (active) return { ...active.info };
+  const dormant = idx.dormantOwnerByConversation.get(conversationId)?.agent ?? null;
   return dormant ? { ...dormant.info } : null;
 }
 
@@ -5426,12 +5606,7 @@ export function agentInfoForOwnedConversation(conversationId: string): AgentInfo
  * reloaded each working page five times before giving up.
  */
 export function isWorkerConversation(conversationId: string): boolean {
-  if (!conversationId) return false;
-  const owns = (agents: Map<string, Agent>): boolean =>
-    [...agents.values()].some((agent) => agent.info.role === 'worker' && agent.info.conversationId === conversationId);
-  for (const run of runs.values()) if (owns(run.agents)) return true;
-  for (const dormant of dormantRuns.values()) if (owns(dormant.agents)) return true;
-  return false;
+  return Boolean(conversationId) && ensureSwarmIndex().workerConversations.has(conversationId);
 }
 
 /**
@@ -5527,6 +5702,7 @@ function bindWorkerConversation(agent: Agent, conversationId: string): boolean {
     return false;
   }
   agent.info.conversationId = conversationId;
+  markSwarmIndexDirty();
   return true;
 }
 
@@ -5544,7 +5720,7 @@ export function resetSwarm(): void {
     for (const agent of dormant.agents.values()) {
       if (agent.info.role !== 'worker' || !agent.info.conversationId) continue;
       if (agent.info.managedWorktree) retiredManagedWorkerConversations.add(agent.info.conversationId);
-      retiredWorkers.set(agent.info.conversationId, {
+      setRetiredWorker({
         id: agent.info.id,
         conversationId: agent.info.conversationId,
         reason,
@@ -5555,6 +5731,7 @@ export function resetSwarm(): void {
     }
   }
   dormantRuns.clear();
+  markSwarmIndexDirty();
   if (retiredDormant) retiredPersist?.();
   announceRetired(dormantChats);
   changed();
@@ -5732,6 +5909,7 @@ export function snapshotRetiredWorkers(): RetiredWorkersSnapshot {
 
 export function restoreRetiredWorkers(snapshot: RetiredWorkersSnapshot | null): void {
   retiredWorkers.clear();
+  earliestRetiredWorkerAt = Number.POSITIVE_INFINITY;
   if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.workers)) return;
   const cutoff = Date.now() - RETIRED_WORKER_TTL_MS;
   // Every still-live lease is authority state. The old `slice(-64)` matched the previous
@@ -5750,7 +5928,7 @@ export function restoreRetiredWorkers(snapshot: RetiredWorkersSnapshot | null): 
     ) {
       continue;
     }
-    retiredWorkers.set(worker.conversationId, { ...worker });
+    setRetiredWorker({ ...worker });
   }
 }
 
@@ -6057,6 +6235,7 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
   managedWorktreeHistoryPossible = false;
   managedWorktreeCleanupHistory.clear();
   unpublishedRuns.clear();
+  markSwarmIndexDirty();
   activeSpawnStages.clear();
   activeFinishStages.clear();
   stagedFailedRetirements.clear();
@@ -6245,6 +6424,7 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
 
   // This process has been watching for exactly no time. Every `lastSeenAt` that came back
   // from disk predates the restart and cannot be evidence of silence since it.
+  markSwarmIndexDirty();
   livenessFloor = Date.now();
 
   // A crash can land after the final worker's sleeping snapshot but before the cheap parking
@@ -6458,6 +6638,8 @@ export function resetAgentsForTests(): void {
   stagedFailedRetirements.clear();
   failedRetirementFlight = null;
   retiredWorkers.clear();
+  earliestRetiredWorkerAt = Number.POSITIVE_INFINITY;
+  markSwarmIndexDirty();
   livenessFloor = 0;
   spawnRequest = null;
   reviveRequest = null;

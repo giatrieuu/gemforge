@@ -456,6 +456,11 @@ export function hasEligibleToolInput(sessionId: string, finishBoundary = false):
   });
 }
 let entries: InputEntry[] | null = null;
+const EXPIRE_SWEEP_GUARD_MS = 250;
+let outboxMutationEpoch = 0;
+let lastExpireEpoch = -1;
+let lastExpireAt = 0;
+let nextExpireDueAt = 0;
 let chain: Promise<unknown> = Promise.resolve();
 // A timestamp written before the claim commit cannot prove that its response was
 // available. Restart discards this evidence and repeats the stable message id.
@@ -576,7 +581,14 @@ async function migrateLegacyOpeningOwners(current: InputEntry[]): Promise<boolea
 }
 
 async function load(): Promise<InputEntry[]> {
-  if (entries) return expireQueued(entries);
+  if (entries !== null) {
+    const now = Date.now();
+    if (lastExpireEpoch === outboxMutationEpoch && now >= lastExpireAt &&
+        now - lastExpireAt < EXPIRE_SWEEP_GUARD_MS && now < nextExpireDueAt) {
+      return entries;
+    }
+    return expireQueued(entries);
+  }
   // The outbox is authoritative: a transient read or damaged JSON must never look like an empty
   // queue, or the next enqueue could replace messages we have not been able to inspect. ENOENT
   // remains the normal first-run case and strict durable reads return null for it.
@@ -627,6 +639,9 @@ async function load(): Promise<InputEntry[]> {
     if (agyInterruptedRepaired > 0) logInfo(`input: marked ${agyInterruptedRepaired} interrupted AGY message(s) as failed on load`);
   }
   entries = routed;
+  outboxMutationEpoch += 1;
+  lastExpireEpoch = -1;
+  nextExpireDueAt = 0;
   const legacyOpeningRepair = await migrateLegacyOpeningOwners(entries);
   // One failed/deleted project must not prevent unrelated accepted work loading.
   let openingRepair = legacyOpeningRepair;
@@ -642,7 +657,7 @@ async function load(): Promise<InputEntry[]> {
   if (openingRepair) await commit(entries);
   for (const row of entries) await removeWithdrawnOpening(row, entries);
   try { await retireRemovedSessionReceipts(entries); }
-  catch (error) { entries = null; throw error; }
+  catch (error) { entries = null; lastExpireEpoch = -1; nextExpireDueAt = 0; throw error; }
   // Old receipts are recovery evidence, not a reason to replay every already-stamped
   // transcript before the sidebar appears. The existing catalog proves an origin is
   // durable; only missing/ambiguous rows need the normal origin repair path below.
@@ -686,7 +701,7 @@ async function load(): Promise<InputEntry[]> {
     ? { ...row, state: 'cancelled' } : row);
   if (recovered.some((row, i) => row !== entries![i])) {
     try { await commit(recovered); }
-    catch (error) { entries = null; throw error; }
+    catch (error) { entries = null; lastExpireEpoch = -1; nextExpireDueAt = 0; throw error; }
   }
   return expireQueued(entries);
 }
@@ -725,8 +740,13 @@ async function heldUntil(row: InputEntry): Promise<number> {
 }
 
 /** Mirrors every main-process gate before counting a scheduled browser pickup second. */
-async function scheduledPickupEligible(row: InputEntry, current: InputEntry[]): Promise<boolean> {
-  if (!row.scheduled || row.state !== 'queued' || row.dueAt > Date.now() || heldBySendCheck(row) || companionOf(current, row)) return false;
+async function scheduledPickupEligible(
+  row: InputEntry,
+  current: InputEntry[],
+  rootByCompanionId?: ReadonlyMap<string, InputEntry>
+): Promise<boolean> {
+  if (!row.scheduled || row.state !== 'queued' || row.dueAt > Date.now() || heldBySendCheck(row) ||
+      (rootByCompanionId ? rootByCompanionId.has(row.id) : companionOf(current, row))) return false;
   try {
     if (row.sessionId && hasPendingUserInput(current, row.sessionId)) return false;
     if (queuedFollowup(row) && !await completedStageBoundary(row, current)) return false;
@@ -745,18 +765,77 @@ async function scheduledPickupEligible(row: InputEntry, current: InputEntry[]): 
   }
 }
 
+function computeNextExpireDueAt(current: InputEntry[]): number {
+  let byId: Map<string, InputEntry> | undefined;
+  let companionIds: Set<string> | undefined;
+  for (const row of current) {
+    if (row.companionInputId) {
+      if (!byId) byId = new Map(current.map(entry => [entry.id, entry]));
+      if (!companionIds) companionIds = new Set();
+      companionIds.add(row.companionInputId);
+    }
+  }
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const row of current) {
+    if (companionIds?.has(row.id)) continue;
+    if (row.scheduled && row.state !== 'queued' && row.scheduledPickupSince !== undefined) return 0;
+    if (terminal(row)) continue;
+    if (row.recovery || row.continuesQuestionId || row.finishOwner) return 0;
+    if (row.purpose === 'decision') continue;
+    if (row.state === 'queued' && row.delivery === 'tool' && row.toolTurnId) return 0;
+    if (row.state === 'tool') return 0;
+    if (row.state === 'queued' && row.scheduled) return 0;
+    if (row.state === 'queued' && row.mode === 'auto' && !row.scheduled && !row.opening && !row.finishOwner && !row.silenceBoundary &&
+        (row.transportIntent === 'browser' || (!row.transportIntent && !row.sessionId)) &&
+        !row.error?.startsWith('Message queued. ')) {
+      if (row.pageHold && row.pageHold.conversationId !== undefined) return 0;
+      const base = Math.max(row.createdAt, row.dueAt, row.sendCheck?.nextAt ?? 0, row.pageHold?.at ?? 0, row.slotHold?.at ?? 0);
+      earliest = Math.min(earliest, base + 60_000);
+      continue;
+    }
+    if (row.state === 'browser' && row.sendAuthorizedAt === undefined && row.requiresAuthorization === true) {
+      const companion = row.companionInputId ? byId?.get(row.companionInputId) : undefined;
+      const timeoutMs = row.attachments?.length || companion?.attachments?.length
+        ? 720_000
+        : row.images?.length || companion?.images?.length ? 120_000 : 60_000;
+      earliest = Math.min(earliest, (row.offeredAt ?? row.createdAt) + timeoutMs);
+      continue;
+    }
+    if (row.state === 'browser' && row.sendAuthorizedAt !== undefined) {
+      const timeoutMs = !row.recovery && !row.companionInputId && manualInput(row)
+        ? Math.min(UNCERTAIN_SEND_MS, ABANDONED_SEND_MS)
+        : ABANDONED_SEND_MS;
+      earliest = Math.min(earliest, row.sendAuthorizedAt + timeoutMs);
+    }
+  }
+  return earliest;
+}
+
 async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
+  const byId = new Map<string, InputEntry>();
+  const rootByCompanionId = new Map<string, InputEntry>();
+  let hasQueuedScheduled = false;
+  for (const row of current) {
+    byId.set(row.id, row);
+    if (row.companionInputId && !rootByCompanionId.has(row.companionInputId)) {
+      rootByCompanionId.set(row.companionInputId, row);
+    }
+    if (row.scheduled && row.state === 'queued') hasQueuedScheduled = true;
+  }
   // Slot admission is ordered and stateful, so inspect scheduled rows serially in the
   // same queue order as pendingBrowserInputs before calculating their eligible time.
   const releasedScheduledClaims: string[] = [];
   const scheduledEligibility = new Map<string, boolean>();
-  for (const row of ordered(current)) if (row.scheduled && row.state === 'queued')
-    scheduledEligibility.set(row.id, await scheduledPickupEligible(row, current));
+  if (hasQueuedScheduled) {
+    for (const row of ordered(current)) if (row.scheduled && row.state === 'queued')
+      scheduledEligibility.set(row.id, await scheduledPickupEligible(row, current, rootByCompanionId));
+  }
   const next = await Promise.all(current.map(async (storedRow): Promise<InputEntry> => {
     let row = storedRow;
-    if (companionOf(current, row)) return row;
+    if (rootByCompanionId.has(row.id)) return row;
     if (row.scheduled && row.state !== 'queued' && row.scheduledPickupSince !== undefined)
       row = { ...row, scheduledPickupSince: undefined };
+    if (terminal(row)) return row;
     if (row.recovery && row.state === 'browser' && row.sendAuthorizedAt !== undefined &&
         row.sessionId && row.conversationId && row.silenceBoundary?.conversationId === row.conversationId &&
         !row.companionInputId) {
@@ -829,7 +908,7 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
     // Preparation can expire before Send. Once authorized, this exact claim owns
     // the uncertain outcome until receipt or explicit cancellation, regardless of
     // how long ChatGPT takes to assign its durable conversation identity.
-    const companion = current.find(other => other.id === row.companionInputId);
+    const companion = row.companionInputId ? byId.get(row.companionInputId) : undefined;
     if (row.state === 'browser' && row.sendAuthorizedAt === undefined && row.requiresAuthorization === true &&
         Date.now() - (row.offeredAt ?? row.createdAt) >= (row.attachments?.length || companion?.attachments?.length ? 720_000 : row.images?.length || companion?.images?.length ? 120_000 : 60_000)) {
       // A never-authorized Continue still owes delivery. Retain its ticket and
@@ -881,9 +960,17 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
       return { ...row, state: 'cancelled', error: UNCONFIRMED_SEND };
     return row;
   }));
-  for (let i = 0; i < next.length; i++) {
-    const root = companionOf(next, next[i]!);
-    if (root && root.state !== next[i]!.state) next[i] = { ...next[i]!, state: root.state, error: root.error };
+  if (rootByCompanionId.size > 0) {
+    const nextRootByCompanionId = new Map<string, InputEntry>();
+    for (const row of next) {
+      if (row.companionInputId && !nextRootByCompanionId.has(row.companionInputId)) {
+        nextRootByCompanionId.set(row.companionInputId, row);
+      }
+    }
+    for (let i = 0; i < next.length; i++) {
+      const root = nextRootByCompanionId.get(next[i]!.id);
+      if (root && root.state !== next[i]!.state) next[i] = { ...next[i]!, state: root.state, error: root.error };
+    }
   }
   if (next.some((row, index) => row !== current[index])) {
     const notify = next.some((row, index) => {
@@ -914,7 +1001,11 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
       current[index]?.state !== 'cancelled')
       logInfo(`input ${row.id}: ${row.error ?? 'Automatic Continue wait retired after its session left the chat.'} conversation=${row.conversationId} turn=${row.silenceBoundary?.turnId}`);
   }
-  return entries!;
+  const settled = entries!;
+  lastExpireAt = Date.now();
+  lastExpireEpoch = outboxMutationEpoch;
+  nextExpireDueAt = computeNextExpireDueAt(settled);
+  return settled;
 }
 /** Requeue the same durable row once when the browser never claimed it. */
 export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
@@ -963,6 +1054,7 @@ async function commit(next: InputEntry[], options: InputCommitOptions = {}): Pro
     throw error;
   }
   entries = next;
+  outboxMutationEpoch += 1;
   wakeBrowserWork();
   for (const listener of inputListeners) { try { listener(); } catch { /* observer only */ } }
   if (options.notify !== false) {
@@ -1461,8 +1553,8 @@ export function listInputs(): Promise<InputEntry[]> {
       if (entry.state === 'sent') next = materializeStages(next, entry);
     }
     if (next.length !== current.length || next.some((entry, index) => entry !== current[index])) await commit(next);
-    await publishHistory();
-    return ordered(await load()).map((entry) => {
+    const published = await publishHistory(next);
+    return ordered(published).map((entry) => {
       const slot = entry.state === 'queued' ? slotWaits.get(entry.id) : undefined;
       return slot ? { ...entry, slotWait: slot.startsWith('ChatGPT asked to slow down') ? 'paused' as const : 'slots' as const } : { ...entry };
     });
@@ -1543,27 +1635,39 @@ export function recordQueuedPickupAttemptNow(inputId: string, sourceTurnId: stri
 }
 /** A sent receipt survives a recorder failure. Existing outbox reads retry publication,
  * never transport; the stable canonical key makes a lost recording ACK idempotent. */
-async function publishHistory(): Promise<void> {
-  const current = await load();
+async function publishHistory(preloaded?: InputEntry[]): Promise<InputEntry[]> {
+  const current = preloaded ?? await load();
+  if (!current.some(needsHistory)) return current;
   const recorded = new Set<string>();
   const anchored = new Map<string, number>();
+  const byId = new Map<string, InputEntry>();
+  const companionIds = new Set<string>();
   for (const row of current) {
-    if (!needsHistory(row) || companionOf(current, row)) continue;
+    byId.set(row.id, row);
+    if (row.companionInputId) companionIds.add(row.companionInputId);
+  }
+  for (const row of current) {
+    if (!needsHistory(row) || companionIds.has(row.id)) continue;
     const anchorCommitted = (seq: number) => {
       anchored.set(row.id, seq);
       if (row.companionInputId) anchored.set(row.companionInputId, seq);
     };
-    try { if (deliveryHooks?.recordDelivered && await deliveryHooks.recordDelivered(combinedInput(row, current.find(other => other.id === row.companionInputId)), anchorCommitted)) {
+    try { if (deliveryHooks?.recordDelivered && await deliveryHooks.recordDelivered(combinedInput(row, row.companionInputId ? byId.get(row.companionInputId) : undefined), anchorCommitted)) {
       recorded.add(row.id);
       if (row.companionInputId) recorded.add(row.companionInputId);
     } }
     catch { /* delivered, retained, and still visible until canonical recording succeeds */ }
   }
   if (recorded.size || current.some(row => anchored.has(row.id) && (!row.historyAnchored || row.historySeq !== anchored.get(row.id)))) {
-    try { await commit(current.map(row => recorded.has(row.id) || anchored.has(row.id)
-      ? { ...row, ...(recorded.has(row.id) ? { historyRecorded: true } : {}), ...(anchored.has(row.id) ? { historyAnchored: true, historySeq: anchored.get(row.id) } : {}) } : row)); }
+    const updated = current.map(row => recorded.has(row.id) || anchored.has(row.id)
+      ? { ...row, ...(recorded.has(row.id) ? { historyRecorded: true } : {}), ...(anchored.has(row.id) ? { historyAnchored: true, historySeq: anchored.get(row.id) } : {}) } : row);
+    try {
+      await commit(updated);
+      return updated;
+    }
     catch { /* the durable delivery receipt remains; canonical retry is idempotent */ }
   }
+  return current;
 }
 export function cancelInput(id: string): Promise<boolean> {
   return serial(async () => {
@@ -2518,8 +2622,13 @@ const OWN_UNSENT_MAX = 5;
  * text after the composer changes under it, and every later message for that chat was then refused as if
  * it were the person's draft. A page that finds exactly one of these in the composer replaces it.
  */
-export async function ownUnsentTexts(conversationId: string, exceptId: string, now = Date.now()): Promise<string[]> {
-  const rows = await listInputs();
+export async function ownUnsentTexts(
+  conversationId: string,
+  exceptId: string,
+  now = Date.now(),
+  preloadedRows?: readonly InputEntry[]
+): Promise<string[]> {
+  const rows = preloadedRows ?? await listInputs();
   // A claim that combined a message with a queued companion went out as one composer text; neither row
   // alone is what was inserted, so neither is listed (CodeRabbit on #2028).
   const companions = new Set(rows.flatMap(row => row.companionInputId ? [row.companionInputId] : []));
@@ -2984,22 +3093,32 @@ function toolInputReceipt(entry: InputEntry, sessionId: string, conversationId: 
 }
 /** Commit incoming receipt evidence before a handler decides whether user work remains. */
 export function acknowledgeToolInput(sessionId: string | null | undefined, conversationId: string | null | undefined, requestId: string | null | undefined, startedAt: number): Promise<void> {
+  if (!sessionId || !conversationId || !requestId || isChatBlocked(conversationId)) return Promise.resolve();
+  if (entries !== null && offered.size === 0) return Promise.resolve();
   return serial(async () => {
     if (!sessionId || !conversationId || !requestId || isChatBlocked(conversationId)) return;
+    if (entries !== null && offered.size === 0) return;
     if ((await getSession(sessionId))?.conversationId !== conversationId) return;
     const current = await load();
     const next = current.map(entry => toolInputReceipt(entry, sessionId, conversationId, startedAt));
     if (!next.some((entry, index) => entry !== current[index])) return;
     await commit(next);
     for (const entry of next) if (terminal(entry)) offered.delete(entry.id);
-    await publishHistory();
+    await publishHistory(next);
   });
 }
 
 export function offerToolInput(sessionId: string | null | undefined, conversationId: string | null | undefined, requestId: string | null | undefined, startedAt: number, finishBoundary = false): Promise<ToolInputBatch> {
+  if (!sessionId || !conversationId || !requestId || isChatBlocked(conversationId)) {
+    return Promise.resolve({ messages: [], reminder: '' });
+  }
+  if (entries !== null && !entries.some(row => !terminal(row) || needsHistory(row))) {
+    return Promise.resolve({ messages: [], reminder: '' });
+  }
   return serial(async () => {
     const batch: ToolInputBatch = { messages: [], reminder: '' };
     if (!sessionId || !conversationId || !requestId || isChatBlocked(conversationId)) return batch;
+    if (entries !== null && !entries.some(row => !terminal(row) || needsHistory(row))) return batch;
     const session = await getSession(sessionId);
     if (session?.conversationId !== conversationId) return batch;
     const finishSettings = getConfig().ui;
@@ -3063,20 +3182,25 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
     };
     const next: InputEntry[] = [];
     for (const entry of ordered(current).sort((a, b) => Number(a.mode === 'finish' || !!a.finishOwner) - Number(b.mode === 'finish' || !!b.finishOwner))) next.push(await prepareEntry(entry));
+    let latest = current;
     if (next.some((entry, index) => entry !== current[index])) {
       const automated = next.filter((entry) => entry.state === 'tool' && entry.automation && current.some((row) => row.id === entry.id && row.state === 'queued'));
       await transition(current, next, automated, 'before-send');
+      latest = entries ?? next;
     }
     for (const id of delivered) if (!offered.has(id)) offered.set(id, Date.now());
-    for (const entry of next) if (terminal(entry)) offered.delete(entry.id);
-    await publishHistory();
+    for (const entry of latest) if (terminal(entry)) offered.delete(entry.id);
+    await publishHistory(latest);
     return batch;
   });
 }
 
 export function resetInputForTests(): void {
   ownSentStore = null; ownSentLoad = null; ownSentChain = Promise.resolve(); ownSentUnsaved = [];
-  if (ownSentPruneTimer) { clearInterval(ownSentPruneTimer); ownSentPruneTimer = null; } entries = null; chain = Promise.resolve(); offered.clear(); decisionWaiters.clear(); declinedRotations.clear(); slotWaits.clear(); }
+  if (ownSentPruneTimer) { clearInterval(ownSentPruneTimer); ownSentPruneTimer = null; }
+  entries = null; outboxMutationEpoch = 0; lastExpireEpoch = -1; lastExpireAt = 0; nextExpireDueAt = 0;
+  chain = Promise.resolve(); offered.clear(); decisionWaiters.clear(); declinedRotations.clear(); slotWaits.clear();
+}
 
 export async function pausedBrowserHelpers(): Promise<Array<{ id: string; sourceSessionId: string }>> {
   return (await listInputs()).filter(row => row.purpose === 'decision' && row.state === 'cancelled' && row.cancelledByUser === true && !row.conversationId && row.decisionSourceSessionId)

@@ -3,7 +3,6 @@ import { sendCheckUrl } from '../shared/send-check.js';
 import { applyPhonePush, initPhonePushSettings, readPhonePush } from './phone-push-settings.js';
 import { initBrowserSetup } from './setup-browser.js';
 import { currentLanguage, ensureLanguage, ui, uiText, t, tn, initLanguage, onLanguageChange, setLanguage, type Language } from './i18n.js';
-import { initSettingsBackup } from './settings-backup-dialog.js';
 import { initLayoutPreviews } from './layout-previews.js';
 import { workerName } from './agent-panel.js';
 import { primaryShiftShortcut, primaryShortcut } from './shortcuts.js';
@@ -36,8 +35,6 @@ import { initScheduled } from './scheduled.js';
 import { agyModelRequiredEffort, agyModelSupportsEffort, normalizeAgyMode } from '../shared/agy.js';
 import { normalizePrimeRotationOrder } from '../shared/chat-provider.js';
 import { getLastAgyStatus, paintAgySettingsStatus, populateAgyModelSelect, setLastAgyStatus } from './agy-ui.js';
-import { initWhatsNew } from './whats-new.js';
-import { initTour } from './tour.js';
 import { playSoundCue } from './sound-cues.js';
 import { inQuietHours } from '../shared/phone-push.js';
 import { collectSettings, initSettingsSearch, searchSettings } from './settings-search.js';
@@ -324,15 +321,37 @@ const publishUiLanguage = (): void => { void Promise.resolve(api.setUiLanguage?.
 publishUiLanguage();
 onLanguageChange(publishUiLanguage);
 const pet = initPet(api, () => showTab('pets'));
-initSettingsBackup(api, {
-  imported: next => {
-    apply(next);
-    // The language lives in this page; a backup in another one switches it here too.
-    const language = next.config.ui.language;
-    if (language && language !== currentLanguage()) setLanguage(language as Language);
-  },
-  toast
-});
+let settingsBackupReady = false;
+let settingsBackupPromise: Promise<void> | null = null;
+let settingsBackupOpening = false;
+const ensureSettingsBackup = (): Promise<void> => (settingsBackupPromise ??= import('./settings-backup-dialog.js')
+  .then(({ initSettingsBackup }) => {
+    initSettingsBackup(api, {
+      imported: next => {
+        apply(next);
+        // The language lives in this page; a backup in another one switches it here too.
+        const language = next.config.ui.language;
+        if (language && language !== currentLanguage()) setLanguage(language as Language);
+      },
+      toast
+    });
+    settingsBackupReady = true;
+  })
+  .catch(error => {
+    settingsBackupPromise = null;
+    throw error;
+  }));
+for (const id of ['exportSettings', 'importSettings'] as const) {
+  const button = $<HTMLButtonElement>(id);
+  button.addEventListener('click', () => {
+    if (settingsBackupReady || settingsBackupOpening) return;
+    settingsBackupOpening = true;
+    void ensureSettingsBackup()
+      .then(() => { button.click(); })
+      .catch(() => undefined)
+      .finally(() => { settingsBackupOpening = false; });
+  });
+}
 initPhonePushSettings(api, { save: () => save(), applied: next => apply(next), toast });
 const settingsSearch = initSettingsSearch({
   open: tab => showTab(tab === 'gemini' ? 'chat' : tab),
@@ -3505,25 +3524,47 @@ $('wizConnect').addEventListener('click', () => void toggleConnection());
 // #1833: Setup's last step offers the first-run tour once; Settings replays it.
 // The answer counts in this window at once, before the saved setting comes back in a state push.
 let tourAnswered = false;
-const tour = initTour({ markDone: async () => {
-  tourAnswered = true;
-  const reply = await api.markTourDone().catch(() => null);
-  if (reply?.ok) return true;
-  toast(t("The tour choice couldn't be saved, so it may be offered again."));
-  return false;
-} });
+type TourController = { offer(): void; start(): void; stop(): void };
+let tourInstance: TourController | null = null;
+let tourPromise: Promise<TourController> | null = null;
+let tourEpoch = 0;
+const loadTour = (): Promise<TourController> => {
+  if (tourInstance) return Promise.resolve(tourInstance);
+  return (tourPromise ??= import('./tour.js')
+    .then(({ initTour }) => {
+      tourInstance = initTour({ markDone: async () => {
+        tourAnswered = true;
+        const reply = await api.markTourDone().catch(() => null);
+        if (reply?.ok) return true;
+        toast(t("The tour choice couldn't be saved, so it may be offered again."));
+        return false;
+      } });
+      return tourInstance;
+    })
+    .catch(error => {
+      tourPromise = null;
+      throw error;
+    }));
+};
 // A replay from Settings starts on the next frame; leaving chat before it cancels it too (CodeRabbit).
 let tourFrame = 0;
-stopTour = () => { if (tourFrame) cancelAnimationFrame(tourFrame); tourFrame = 0; tour.stop(); };
+stopTour = () => { tourEpoch++; if (tourFrame) cancelAnimationFrame(tourFrame); tourFrame = 0; tourInstance?.stop(); };
 $('readyStart').addEventListener('click', () => {
   showTab('chat');
-  if (state && state.config.ui.tourDone !== true && !tourAnswered) tour.offer();
+  if (state && state.config.ui.tourDone !== true && !tourAnswered) {
+    const epoch = tourEpoch;
+    void loadTour().then(tour => { if (epoch === tourEpoch && !tourAnswered) tour.offer(); }).catch(() => undefined);
+  }
 });
 $('takeTour').addEventListener('click', () => {
   showTab('chat');
   // After the chat view has laid out, so each step finds its control on screen.
   if (tourFrame) cancelAnimationFrame(tourFrame);
-  tourFrame = requestAnimationFrame(() => { tourFrame = 0; tour.start(); });
+  const epoch = tourEpoch;
+  tourFrame = requestAnimationFrame(() => {
+    tourFrame = 0;
+    void loadTour().then(tour => { if (epoch === tourEpoch) tour.start(); }).catch(() => undefined);
+  });
 });
 $('showCosBrowser').addEventListener('click', event => void run(
   (event.currentTarget as HTMLElement).dataset.signedIn === 'true' ? api.signOutChatGpt() : api.showCosBrowser()));
@@ -3844,7 +3885,11 @@ void (async () => {
   showTab((state as AppState | null)?.nativeIsolation ? 'appearance' : state && missingStep(state)?.step === 'folder' ? 'setup' : 'chat');
   // What's New after a real update (#1172); a first run on the Setup wizard has nothing new to show.
   const started = state as AppState | null;
-  if (started && missingStep(started)?.step !== 'folder') initWhatsNew(started.update.current, started.config.ui.lastSeenVersion);
+  if (started && missingStep(started)?.step !== 'folder' && started.update.current && started.update.current !== started.config.ui.lastSeenVersion) {
+    void import('./whats-new.js')
+      .then(({ initWhatsNew }) => initWhatsNew(started.update.current, started.config.ui.lastSeenVersion))
+      .catch(() => undefined);
+  }
   const entries = await run(api.getLog());
   const key = (entry: LogEntry): string => `${entry.time}\0${entry.level}\0${entry.agent ?? ''}\0${entry.message}`;
   const shown = new Map<string, number>();

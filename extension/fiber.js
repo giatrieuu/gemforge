@@ -2799,12 +2799,14 @@
       // content.js will simply leave local turn ownership unset when the page turn id is null.
       if (entry) out.push(entry);
     }
-    const cleanupSections = new Set();
-    try {
-      for (const section of document.querySelectorAll(`${LEGACY_TURN_SECTION}, ${SHELL_TURN}, ${SEARCH_TURN_UNIT}, [data-clf-fiber-turn]`)) cleanupSections.add(section);
-    } catch { for (const section of sections) cleanupSections.add(section); }
-    for (const group of groups) for (const section of group.sections) cleanupSections.add(section);
-    for (const section of cleanupSections) {
+    const selectedSections = new Set();
+    for (const at of selected) {
+      const group = groups[at];
+      if (!group) continue;
+      if (group.fiberSection) selectedSections.add(group.fiberSection);
+      for (const section of group.sections) if (section) selectedSections.add(section);
+    }
+    for (const section of selectedSections) {
       try {
         if (!section || !section.getAttribute) continue;
         for (const node of section.querySelectorAll(`[data-clf-fiber-message], [data-content-search-unit-key], [data-chatgpt-search-unit-key], [data-message-author-role], [data-markdown-text-style="assistant-message"], ${MARKDOWN}`)) {
@@ -2829,13 +2831,15 @@
           } else if (currentImage !== wantedImage) node.setAttribute('data-clf-fiber-image', wantedImage);
           const blobSource = wantedImage !== undefined && (node.currentSrc || node.src)?.startsWith('blob:')
             ? node.currentSrc || node.src : null;
-          if (blobSource === null) node.removeAttribute('data-clf-fiber-image-source');
-          else if (node.getAttribute('data-clf-fiber-image-source') !== blobSource)
+          if (blobSource === null) {
+            if (node.getAttribute('data-clf-fiber-image-source') !== null) node.removeAttribute('data-clf-fiber-image-source');
+          } else if (node.getAttribute('data-clf-fiber-image-source') !== blobSource) {
             node.setAttribute('data-clf-fiber-image-source', blobSource);
+          }
         }
         if (!desiredTurnStamps.has(section)) {
-          section.removeAttribute('data-clf-shell-running');
-          section.removeAttribute('data-clf-temporary-chat');
+          if (section.getAttribute('data-clf-shell-running') !== null) section.removeAttribute('data-clf-shell-running');
+          if (section.getAttribute('data-clf-temporary-chat') !== null) section.removeAttribute('data-clf-temporary-chat');
         }
         const wantedUser = desiredUserStamps.get(section);
         const currentUser = section.getAttribute('data-clf-fiber-user');
@@ -2858,6 +2862,50 @@
         }
       } catch {
         // One hostile/stale DOM node must not cost the remaining turns their evidence.
+      }
+    }
+    const staleStampSelector =
+      '[data-clf-fiber-turn], [data-clf-fiber-message], [data-clf-fiber-thought], ' +
+      '[data-clf-fiber-image], [data-clf-fiber-image-source], [data-clf-fiber-user], ' +
+      '[data-clf-fiber-first], [data-clf-shell-running], [data-clf-temporary-chat]';
+    let stampedNodes;
+    try {
+      stampedNodes = document.querySelectorAll(staleStampSelector);
+    } catch {
+      stampedNodes = sections;
+    }
+    for (const node of stampedNodes) {
+      try {
+        if (!node || !node.getAttribute || !node.removeAttribute) continue;
+        if (node.getAttribute('data-clf-fiber-turn') !== null && !desiredTurnStamps.has(node)) {
+          node.removeAttribute('data-clf-fiber-turn');
+        }
+        if (node.getAttribute('data-clf-fiber-message') !== null && !desiredMessageStamps.has(node)) {
+          node.removeAttribute('data-clf-fiber-message');
+        }
+        if (node.getAttribute('data-clf-fiber-thought') !== null && !desiredThoughtStamps.has(node)) {
+          node.removeAttribute('data-clf-fiber-thought');
+        }
+        const hasWantedImage = desiredImageStamps.has(node);
+        if (node.getAttribute('data-clf-fiber-image') !== null && !hasWantedImage) {
+          node.removeAttribute('data-clf-fiber-image');
+        }
+        if (node.getAttribute('data-clf-fiber-image-source') !== null &&
+            !(hasWantedImage && (node.currentSrc || node.src)?.startsWith('blob:'))) {
+          node.removeAttribute('data-clf-fiber-image-source');
+        }
+        if (node.getAttribute('data-clf-fiber-user') !== null && !desiredUserStamps.has(node)) {
+          node.removeAttribute('data-clf-fiber-user');
+        }
+        if (node.getAttribute('data-clf-fiber-first') !== null && !desiredFirstStamps.has(node)) {
+          node.removeAttribute('data-clf-fiber-first');
+        }
+        if (!desiredTurnStamps.has(node)) {
+          if (node.getAttribute('data-clf-shell-running') !== null) node.removeAttribute('data-clf-shell-running');
+          if (node.getAttribute('data-clf-temporary-chat') !== null) node.removeAttribute('data-clf-temporary-chat');
+        }
+      } catch {
+        // One hostile/stale DOM node must not stop clearing the remaining stale stamps.
       }
     }
     return out;
@@ -2933,8 +2981,14 @@
    */
   function temporaryModeSnapshot() {
     const answers = new Set();
-    const buttons = [...document.querySelectorAll('button')].filter(button => button.getClientRects().length > 0 &&
-      !button.closest(`${OWN_SURFACES},form,[data-turn-key],[data-testid^="conversation-turn"],nav,aside`)).slice(0, 40);
+    const buttons = [];
+    for (const button of document.querySelectorAll('button')) {
+      if (!button.closest(`${OWN_SURFACES},form,[data-turn-key],[data-testid^="conversation-turn"],nav,aside`) &&
+          button.getClientRects().length > 0) {
+        buttons.push(button);
+        if (buttons.length >= 40) break;
+      }
+    }
     for (const button of buttons) {
       let at = fiberOf(button);
       for (let up = 0; at && up < 12; up++, at = at.return) {

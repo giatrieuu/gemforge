@@ -17,7 +17,7 @@ import { pathEntries } from '../env.js';
 export type BinaryName = 'tunnel-client' | 'cloudflared';
 
 const locateCache = new Map<string, string | null>();
-const bundledVersionCache = new Map<string, string | null>();
+let bundledVersionCache: string | null | undefined;
 
 function isExecutableFile(candidate: string): boolean {
   try {
@@ -166,15 +166,18 @@ function bundledDir(): string | null {
 
 /** The bundled tunnel-client version, for the diagnostics panel. */
 export function bundledVersion(): string | null {
+  if (bundledVersionCache !== undefined) return bundledVersionCache;
   const dir = bundledDir();
-  if (!dir) return null;
-  if (bundledVersionCache.has(dir)) return bundledVersionCache.get(dir) ?? null;
+  if (!dir) {
+    bundledVersionCache = null;
+    return null;
+  }
   try {
     const value = readFileSync(path.join(dir, 'VERSION'), 'utf8').trim() || null;
-    bundledVersionCache.set(dir, value);
+    bundledVersionCache = value;
     return value;
   } catch {
-    bundledVersionCache.set(dir, null);
+    bundledVersionCache = null;
     return null;
   }
 }
@@ -182,5 +185,5 @@ export function bundledVersion(): string | null {
 /** Test seam for environment/path-resolution cases. */
 export function resetTunnelLocatorCacheForTests(): void {
   locateCache.clear();
-  bundledVersionCache.clear();
+  bundledVersionCache = undefined;
 }

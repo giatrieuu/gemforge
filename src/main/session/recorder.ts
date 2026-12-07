@@ -1598,8 +1598,9 @@ async function fileToolCall(input: ToolCallInput, target: Target): Promise<ToolC
     const evidence = input.evidence ?? currentCall()?.evidence ?? emptyEvidence();
     const sessionId = await targetSession(target);
     if (!sessionId) return null;
+    const preWriteSummary = target.conversationId ? await getSession(sessionId) : null;
     if (target.attribution === 'request_id' && target.conversationId && input.requestId) {
-      const stored = await getSession(sessionId);
+      const stored = preWriteSummary;
       const owner = recordedRequestTurn(stored?.requestTurns, input.requestId, target.conversationId);
       // The request keeps its recorded generation after completion, reload, and a
       // newer user turn. A current live turn is only used for a previously unseen request.
@@ -1628,7 +1629,7 @@ async function fileToolCall(input: ToolCallInput, target: Target): Promise<ToolC
     let eventAgent = input.agent ?? null;
     let callModel: Pick<ToolCallRecord, 'model' | 'reasoningEffort'> = {};
     if (target.conversationId) {
-      const summary = await getSession(sessionId);
+      const summary = preWriteSummary;
       const selection = summary?.selectedModel;
       const live = conversations.get(target.conversationId);
       // Selection evidence must precede this exact turn, not merely arrive before the
@@ -1826,25 +1827,31 @@ async function fileToolCall(input: ToolCallInput, target: Target): Promise<ToolC
     ));
     notifyChanged(sessionId);
     try {
-      const completed = target.conversationId ? await readCompletedFinal(sessionId, target.conversationId) : null;
-      const filed = await getSession(sessionId);
-      const currentConversation =
-        target.conversationId !== null &&
-        filed?.conversationId === target.conversationId &&
-        !(await conversationWasSuperseded(target.conversationId));
-      attributionListener?.(
-        target.conversationId,
-        sessionId,
-        currentConversation,
-        input.startedAt,
-        input.endsActivity === true,
-        completed?.completedAt ?? null,
-        // The one thing an unattributed call still carries: the server turn it belongs to.
-        input.requestId ?? null,
-        reopenedTurnId,
-        filed,
-        input.tool
-      );
+      const listener = attributionListener;
+      if (listener) {
+        const filed = await getSession(sessionId);
+        const currentConversation =
+          target.conversationId !== null &&
+          filed?.conversationId === target.conversationId &&
+          !(await conversationWasSuperseded(target.conversationId));
+        const completed =
+          currentConversation && input.endsActivity !== true
+            ? await readCompletedFinal(sessionId, target.conversationId!)
+            : null;
+        listener(
+          target.conversationId,
+          sessionId,
+          currentConversation,
+          input.startedAt,
+          input.endsActivity === true,
+          completed?.completedAt ?? null,
+          // The one thing an unattributed call still carries: the server turn it belongs to.
+          input.requestId ?? null,
+          reopenedTurnId,
+          filed,
+          input.tool
+        );
+      }
     } catch (err) {
       logWarn(`call attribution listener failed: ${(err as Error).message}`);
     }

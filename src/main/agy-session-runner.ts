@@ -24,11 +24,10 @@ import {
   normalizeAgyMode,
   toAgyConversationId,
   type AgyEffort,
-  type AgyMode,
-  type AgyToolStep
+  type AgyMode
 } from '../shared/agy.js';
 import type { StoredText, ToolCallRecord, TurnOutcome } from '../shared/session.js';
-import { admitAgyTurn, stopAgyTurn } from './agy.js';
+import { admitAgyTurn, stopAgyTurn, type AgyTrackedToolStep } from './agy.js';
 import { openAgyWorkerLease, type AgyWorkerLeaseHandle } from './agy-worker-broker.js';
 import { beginPrimeTransfer, cancelPrimeTransfer, commitPrimeTransfer, freezePrimeTransfer, thawPrimeTransfer } from './agents.js';
 import { effectiveCapabilities, getConfig } from './config.js';
@@ -276,17 +275,22 @@ function agyToolKind(name: string): ToolCallRecord['summary']['kind'] {
   return 'other';
 }
 
+function toolStepKey(step: AgyTrackedToolStep): string {
+  return `${step.attempt ?? 0}:${step.stepIndex}`;
+}
+
 function buildToolCallRecord(
   runId: string,
   conversationId: string,
-  step: AgyToolStep,
+  step: AgyTrackedToolStep,
   scrub?: (text: string) => string
 ): ToolCallRecord {
   const durationMs = step.durationSeconds !== null ? Math.max(0, Math.round(step.durationSeconds * 1000)) : 0;
   const outcome = step.hasError ? 'tool_execution_error' : 'ok';
   const safeDetail = step.detail ? toStoredText(step.detail, 160, scrub).text : '';
+  const attemptSuffix = (step.attempt ?? 0) > 0 ? `-r${step.attempt}` : '';
   return {
-    callId: `agy-${runId.slice(0, 12)}-${step.stepIndex}`,
+    callId: `agy-${runId.slice(0, 12)}-${step.stepIndex}${attemptSuffix}`,
     tool: `agy:${step.name}`,
     requestId: runId,
     conversationId,
@@ -409,7 +413,7 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
   let flushTimer: NodeJS.Timeout | null = null;
   let pendingDeltaText: string | null = null;
   let rebindChain = Promise.resolve();
-  const recordedToolSteps = new Set<number>();
+  const recordedToolSteps = new Set<string>();
   let releaseTurnStartGate!: () => void;
   const turnStartGate = new Promise<void>(resolve => { releaseTurnStartGate = resolve; });
   let streamSeqChain = turnStartGate;
@@ -546,8 +550,9 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
             scheduleAssistantFlush(accumulated);
           },
           onToolStep(step) {
-            if (step.state !== 'DONE' || recordedToolSteps.has(step.stepIndex)) return;
-            recordedToolSteps.add(step.stepIndex);
+            const key = toolStepKey(step);
+            if (step.state !== 'DONE' || recordedToolSteps.has(key)) return;
+            recordedToolSteps.add(key);
             streamSeqChain = streamSeqChain.then(async () => {
               if (!turnStarted) return;
               await appendEvent(sessionId, {
@@ -637,14 +642,15 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
 
     // Record any completed tool steps not yet emitted via streaming callback.
     for (const step of result.toolSteps) {
-      if (step.state === 'DONE' && !recordedToolSteps.has(step.stepIndex)) {
-        recordedToolSteps.add(step.stepIndex);
+      const key = toolStepKey(step as AgyTrackedToolStep);
+      if (step.state === 'DONE' && !recordedToolSteps.has(key)) {
+        recordedToolSteps.add(key);
         await appendEvent(sessionId, {
           time: Date.now(),
           source: 'app',
           turnId,
           kind: 'tool_call',
-          call: buildToolCallRecord(runId, currentConvId, step, scrubText)
+          call: buildToolCallRecord(runId, currentConvId, step as AgyTrackedToolStep, scrubText)
         }).catch(() => undefined);
       }
     }

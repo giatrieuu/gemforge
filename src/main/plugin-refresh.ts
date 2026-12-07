@@ -252,6 +252,15 @@ export async function enrolledPluginSurfaces(): Promise<PluginSurface[]> {
   catch { return []; }
 }
 export function pluginRefreshPublications(): PluginPublication[] { return structuredClone([...publications.values()].filter(publication => currentPublication(publication.surface) === publication)); }
+export function pluginRefreshSchemaIds(): Partial<Record<PluginSurface, string>> {
+  const out: Partial<Record<PluginSurface, string>> = {};
+  for (const publication of publications.values()) {
+    if (currentPublication(publication.surface) === publication) {
+      out[publication.surface] = publication.schemaId;
+    }
+  }
+  return out;
+}
 /** Status hints grant no new work; explicit requests are exact-version and schema scoped. */
 export async function authorizedPluginRefreshPublications(automatic: boolean): Promise<PluginPublication[]> {
   if (automatic) return pluginRefreshPublications();

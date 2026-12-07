@@ -127,7 +127,11 @@ export function continuedRequestTurn(
  * reused the same message id (#1301). Both a settled final and an unfinished message
  * whose content sequence advances past a `continued` end move into that continuation.
  */
-export function effectiveFinalTurnId(turns: TimelineTurns | undefined, entry: Chronological): string | undefined {
+export function effectiveFinalTurnId(
+  turns: TimelineTurns | undefined,
+  entry: Chronological,
+  preSortedTurns?: ReadonlyArray<readonly [string, TimelineTurns[string]]>
+): string | undefined {
   if (!entry.turnId || !turns) return entry.turnId ?? undefined;
   let currentId = responseTurnId(turns, entry.turnId);
   let candidate = turns[currentId];
@@ -135,7 +139,7 @@ export function effectiveFinalTurnId(turns: TimelineTurns | undefined, entry: Ch
     const isFinal = entry.final === true || entry.state === 'final';
     if (!isFinal && entry.contentSeq === 0) return entry.turnId;
     const finalAt = isFinal ? (settledPositionOf(entry) ?? authoredContentSeq(entry)) : authoredContentSeq(entry);
-    const ordered = Object.entries(turns).sort(([, a], [, b]) => a.origin - b.origin);
+    const ordered = preSortedTurns ?? Object.entries(turns).sort(([, a], [, b]) => a.origin - b.origin);
     while (candidate?.continued === true && finalAt > (candidate.endOrigin ?? candidate.origin)) {
       const next = ordered.find(([, s]) => s.origin > candidate!.origin && s.origin >= (candidate!.endOrigin ?? candidate!.origin));
       if (!next || next[1].origin === candidate.origin || next[1].origin > finalAt) break;
@@ -157,39 +161,55 @@ export function turnOpenAt(turns: TimelineTurns | undefined, at: number): string
 }
 
 /** Store-owned, rebuildable identity projection. Raw events and MCP attribution stay intact. */
-export function applyTurnIdentity(identity: TurnIdentity, event: Chronological): void {
+export function applyTurnIdentity(identity: TurnIdentity, event: Chronological, inPlace = false): void {
   const origin = positionOf(event);
   if (event.kind === 'user_message' && event.messageId && !injectedUserMessage(event, identity.timelineTurns) &&
       (!identity.nativeQuestion || origin > identity.nativeQuestion.origin)) {
     identity.nativeQuestion = { messageId: event.messageId, origin };
   }
   let turns = identity.timelineTurns ?? {};
+  const setTurn = (id: string, value: TimelineTurns[string]): void => {
+    if (inPlace) {
+      if (!identity.timelineTurns) identity.timelineTurns = turns;
+      turns[id] = value;
+    } else {
+      identity.timelineTurns = turns = { ...turns, [id]: value };
+    }
+  };
   if (event.turnId && event.kind === 'turn_start' && !Object.hasOwn(turns, event.turnId)) {
-    identity.timelineTurns = turns = { ...turns, [event.turnId]: { origin, time: event.time,
-      ...(identity.nativeQuestion ? { questionId: identity.nativeQuestion.messageId } : {}) } };
+    setTurn(event.turnId, { origin, time: event.time,
+      ...(identity.nativeQuestion ? { questionId: identity.nativeQuestion.messageId } : {}) });
   } else if (event.turnId && event.kind === 'turn_start' && turns[event.turnId]?.endOrigin !== undefined &&
       origin > turns[event.turnId]!.endOrigin!) {
     // The turn reopened after an end its page reported too early (the same request kept calling
     // tools). Held as ended, untagged rows of its reopened stretch (worker reports) had no turn and
     // were drawn after its final answer (2026-10-12). It is open until its next end.
     const { endTime: _endTime, endOrigin: _endOrigin, ...open } = turns[event.turnId]!;
-    identity.timelineTurns = turns = { ...turns, [event.turnId]: open };
+    setTurn(event.turnId, open);
   } else if (event.turnId && event.kind === 'turn_end' && turns[event.turnId]) {
     const start = turns[event.turnId]!;
-    identity.timelineTurns = turns = { ...turns, [event.turnId]: { ...start,
+    setTurn(event.turnId, { ...start,
       endTime: Math.max(start.endTime ?? 0, event.time), endOrigin: Math.min(start.endOrigin ?? Infinity, origin),
-      ...(event.continued === true || start.continued ? { continued: true as const } : {}) } };
+      ...(event.continued === true || start.continued ? { continued: true as const } : {}) });
   }
   if (event.kind !== 'tool_call' || event.source !== 'mcp' || !event.turnId ||
       event.call?.attribution !== 'request_id' || !event.call.requestId || !event.call.conversationId) return;
   const { requestId, conversationId } = event.call;
   const requests = identity.requestTurns ?? {};
+  const setRequest = (id: string, value: RequestTurns[string]): void => {
+    if (inPlace) {
+      if (!identity.requestTurns) identity.requestTurns = requests;
+      requests[id] = value;
+    } else {
+      identity.requestTurns = { ...requests, [id]: value };
+    }
+  };
   const held = recordedRequestTurn(requests, requestId, conversationId);
   let owner = responseTurnId(turns, event.turnId);
   if (held && responseTurnId(turns, held.turnId) !== owner &&
       continuedRequestTurn(turns, held.turnId, owner, event.time) === owner) {
     // The request continued into a newer turn (#1301): later calls of it belong there.
-    identity.requestTurns = { ...requests, [requestId]: { turnId: owner, conversationId, origin } };
+    setRequest(requestId, { turnId: owner, conversationId, origin });
     return;
   }
   const heldTurn = held ? turns[responseTurnId(turns, held.turnId)] : undefined;
@@ -202,27 +222,34 @@ export function applyTurnIdentity(identity: TurnIdentity, event: Chronological):
   }
   if (held && responseTurnId(turns, held.turnId) !== owner) {
     if (!overlappingRequestTurns(turns, held.turnId, owner, requests, requestId)) {
-      identity.requestTurns = { ...requests, [requestId]: null };
+      setRequest(requestId, null);
       return;
     }
     const prior = responseTurnId(turns, held.turnId);
     const earlier = turns[prior]!.origin <= turns[owner]!.origin ? prior : owner;
     const later = earlier === prior ? owner : prior;
-    const joined = { ...turns };
-    for (const [id, turn] of Object.entries(turns)) {
-      if (id === later || turn.responseTurnId === later) joined[id] = { ...turn, responseTurnId: earlier };
+    if (inPlace) {
+      if (!identity.timelineTurns) identity.timelineTurns = turns;
+      for (const [id, turn] of Object.entries(turns)) {
+        if (id === later || turn.responseTurnId === later) turns[id] = { ...turn, responseTurnId: earlier };
+      }
+    } else {
+      const joined = { ...turns };
+      for (const [id, turn] of Object.entries(turns)) {
+        if (id === later || turn.responseTurnId === later) joined[id] = { ...turn, responseTurnId: earlier };
+      }
+      identity.timelineTurns = turns = joined;
     }
-    identity.timelineTurns = turns = joined;
     owner = earlier;
   }
   if (held === null) {
-    if (requests[requestId] !== null) identity.requestTurns = { ...requests, [requestId]: null };
+    if (requests[requestId] !== null) setRequest(requestId, null);
     return;
   }
   if (held && held.turnId === owner && held.origin <= origin) return;
-  identity.requestTurns = { ...requests, [requestId]: {
+  setRequest(requestId, {
     turnId: owner, conversationId, origin: Math.min(held?.origin ?? Infinity, origin)
-  } };
+  });
 }
 
 /** Derived from exact, already turn-owned MCP records. Null retains contradictory proof. */
@@ -265,27 +292,46 @@ export function projectTimeline<T extends Chronological>(
   entries: readonly T[], turns: TimelineTurns = {}, requests: RequestTurns = {},
   messages: Iterable<Chronological> = entries
 ): T[] {
-  const starts = Object.values(turns).sort((a, b) => a.origin - b.origin);
+  if (entries.length === 0) return [];
+  let orderedTurns: Array<[string, TimelineTurns[string]]> | undefined;
+  const getOrderedTurns = (): Array<[string, TimelineTurns[string]]> =>
+    (orderedTurns ??= Object.entries(turns).sort(([, a], [, b]) => a.origin - b.origin));
+  const resolveEffectiveTurnId = (entry: Chronological): string | undefined => {
+    if (entry.kind !== 'assistant_message' || !entry.turnId) return entry.turnId ?? undefined;
+    const initial = responseTurnId(turns, entry.turnId);
+    if (turns[initial]?.continued !== true) return entry.turnId;
+    return effectiveFinalTurnId(turns, entry, getOrderedTurns());
+  };
+  let starts: Array<TimelineTurns[string]> | undefined;
+  const getStarts = (): Array<TimelineTurns[string]> =>
+    (starts ??= orderedTurns
+      ? orderedTurns.map(([, turn]) => turn)
+      : Object.values(turns).sort((a, b) => a.origin - b.origin));
   // Reload can lose the document-local owner of later public prose. An earlier
   // canonical message of that exact native response still proves its display group.
   // Resolve from all canonical messages, including anchors/conflicts outside this
   // page. This neither coalesces sibling messages nor grants a lifecycle turnId.
-  const responses = new Map<string, TimelineTurns[string] | null>();
-  for (const message of messages) {
-    if (!message.turnId) continue;
-    const key = assistantResponseKey(message);
-    if (!key) continue;
-    const resolved = message.kind === 'assistant_message' ? effectiveFinalTurnId(turns, message) : message.turnId;
-    const boundary = resolved ? turns[responseTurnId(turns, resolved)] ?? null : null;
-    if (!responses.has(key)) responses.set(key, boundary);
-    else if (!boundary || responses.get(key)?.origin !== boundary.origin) responses.set(key, null);
-  }
+  let responses: Map<string, TimelineTurns[string] | null> | undefined;
+  const getResponses = (): Map<string, TimelineTurns[string] | null> => {
+    if (responses) return responses;
+    responses = new Map<string, TimelineTurns[string] | null>();
+    for (const message of messages) {
+      if (!message.turnId) continue;
+      const key = assistantResponseKey(message);
+      if (!key) continue;
+      const resolved = resolveEffectiveTurnId(message);
+      const boundary = resolved ? turns[responseTurnId(turns, resolved)] ?? null : null;
+      if (!responses.has(key)) responses.set(key, boundary);
+      else if (!boundary || responses.get(key)?.origin !== boundary.origin) responses.set(key, null);
+    }
+    return responses;
+  };
   return entries.map(entry => {
-    const resolvedTurnId = entry.kind === 'assistant_message' ? effectiveFinalTurnId(turns, entry) : entry.turnId;
+    const resolvedTurnId = resolveEffectiveTurnId(entry);
     let boundary = resolvedTurnId ? turns[responseTurnId(turns, resolvedTurnId)] : undefined;
     if (!entry.turnId) {
       const response = assistantResponseKey(entry);
-      if (response) boundary = responses.get(response) ?? undefined;
+      if (response) boundary = getResponses().get(response) ?? undefined;
     }
     // Older recorders dropped the local turn after its end. Its earlier exact request
     // proof still places the call, including when that proof lies outside this page.
@@ -296,17 +342,18 @@ export function projectTimeline<T extends Chronological>(
     // late in one run) was positioned at that late write and drawn below the newer turn's work. Its
     // provider timestamp names the turn it was written in.
     const written = !boundary && !entry.turnId && entry.kind === 'assistant_message' ? authoredTimeOf(entry) : undefined;
-    if (written !== undefined && starts.some(start => start.time > written && start.origin < positionOf(entry))) {
+    if (written !== undefined && getStarts().some(start => start.time > written && start.origin < positionOf(entry))) {
       const owner = turnOpenAt(turns, written);
       if (owner) boundary = turns[owner];
     }
     if (!boundary && requestOwner === undefined && !entry.turnId && entry.kind !== 'user_message' && entry.kind !== 'assistant_message' && entry.kind !== 'native_image') {
-      let low = 0, high = starts.length;
+      const sortedStarts = getStarts();
+      let low = 0, high = sortedStarts.length;
       while (low < high) {
         const mid = (low + high) >>> 1;
-        if (starts[mid]!.origin < positionOf(entry)) low = mid + 1; else high = mid;
+        if (sortedStarts[mid]!.origin < positionOf(entry)) low = mid + 1; else high = mid;
       }
-      const candidate = starts[low - 1];
+      const candidate = sortedStarts[low - 1];
       if (candidate && (candidate.endTime === undefined || entry.time <= candidate.endTime)) boundary = candidate;
     }
     const authoredAt = authoredTimeOf(entry);

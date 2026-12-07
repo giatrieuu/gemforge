@@ -2785,6 +2785,10 @@ var CLF_DOM = (() => {
   function sectionSignature(node) {
     return safe(() => {
       if (!node || typeof node.querySelectorAll !== 'function') return '0|0|';
+      const cacheable = node.isConnected !== false &&
+        Boolean(node.matches?.(TURN) || node.matches?.(CACHE_SLOT));
+      const memo = cacheable ? memoOf(node) : null;
+      if (memo && memo.signature !== null) return memo.signature;
       // Structural, so it survives a relabel: this extension rewrites what a row *says*,
       // never how many there are. A row appearing is page activity; "Inspecting" becoming
       // "Inspected" is ours.
@@ -2808,7 +2812,9 @@ var CLF_DOM = (() => {
           .map((part) => text(part))
           .join('\n');
       }
-      return `${rows}|${authored.length}|${authored.slice(-96)}`;
+      const signature = `${rows}|${authored.length}|${authored.slice(-96)}`;
+      if (memo) memo.signature = signature;
+      return signature;
     }, '0|0|');
   }
 
@@ -2837,10 +2843,13 @@ var CLF_DOM = (() => {
    */
   function retryFailure(button) {
     return safe(() => {
-      // Exclude navigation/composer controls before rendered-text reads on each recorder tick.
+      // Exclude empty/long labels and navigation/composer/transcript controls before
+      // rendered-text reads or layout queries on each recorder tick.
       // An exact English Retry keeps its earlier reach: its card was never tied to one region.
       const quick = (button.textContent || '').replace(/\s+/g, ' ').trim();
-      if (!/^retry$/i.test(quick) && button.closest('nav, aside, header, form, [role="navigation"], [role="menu"]')) return null;
+      if (!quick || quick.length > 48) return null;
+      const quickEnglish = /^retry$/i.test(quick);
+      if (!quickEnglish && button.closest(`nav, aside, header, form, [role="navigation"], [role="menu"], ${OWN_SURFACES}, .markdown, [data-message-author-role], [hidden], [inert]`)) return null;
       const label = (button.innerText || button.textContent || '').replace(/\s+/g, ' ').trim();
       // A transport card can keep its English message while localizing its button; this was
       // observed with "Reintentar". The label cannot be the anchor. Another language's
@@ -2848,7 +2857,7 @@ var CLF_DOM = (() => {
       // remaining text is, whole, a known transport failure; the wording check still decides.
       const english = /^retry$/i.test(label);
       if (!label || !displayed(button)) return null;
-      if (!english && button.closest(`${OWN_SURFACES}, .markdown, [data-message-author-role], [hidden], [inert]`)) return null;
+      if (!english && quickEnglish && button.closest(`${OWN_SURFACES}, .markdown, [data-message-author-role], [hidden], [inert]`)) return null;
       let node = button.parentElement;
       for (let up = 0; node && up < 8 && node !== document.body; up++, node = node.parentElement) {
         if (node.closest && node.closest(OWN_SURFACES)) return null;
@@ -2856,14 +2865,14 @@ var CLF_DOM = (() => {
         if (content.length >= 500) return null;
         const value = (node.innerText || content).replace(/\s+/g, ' ').trim();
         if (value.length >= 500) return null;
-        if (!displayed(node)) continue;
         if (english) {
-          if (transportFailure(value)) return { text: value, node };
+          if (transportFailure(value) && displayed(node)) return { text: value, node };
           continue;
         }
-        if (!value.endsWith(label) || [...node.querySelectorAll('button')].filter(displayed).length !== 1) continue;
+        if (!value.endsWith(label)) continue;
         const notice = value.slice(0, -label.length).trim();
-        if (notice && transportFailure(notice)) return { text: notice, node };
+        if (!notice || !transportFailure(notice) || !displayed(node)) continue;
+        if ([...node.querySelectorAll('button')].filter(displayed).length === 1) return { text: notice, node };
       }
       return null;
     }, null);
@@ -2961,19 +2970,43 @@ var CLF_DOM = (() => {
     'data-clf-fiber-turn', 'data-clf-fiber-message'
   ];
 
+  const CACHE_SLOT = `${SHELL_UNIT}, [data-chatgpt-search-unit-key], [data-message-author-role]`;
+
+  function isOwnSurfaceNode(node) {
+    return Boolean(node && node.nodeType === 1 && (node.matches?.(OWN_SURFACES) || node.closest?.(OWN_SURFACES)));
+  }
+
   function invalidateFrom(record) {
     const target = record && record.target;
     if (!target) return;
     const element = target.nodeType === 1 ? target : target.parentElement;
+    if (element?.closest?.(OWN_SURFACES)) return;
+    if (record.type === 'childList') {
+      const added = record.addedNodes;
+      const removed = record.removedNodes;
+      const addedLen = added ? added.length : 0;
+      const removedLen = removed ? removed.length : 0;
+      if (addedLen > 0 || removedLen > 0) {
+        let allOwn = true;
+        for (let i = 0; i < addedLen; i++) {
+          if (!isOwnSurfaceNode(added[i])) { allOwn = false; break; }
+        }
+        if (allOwn) {
+          for (let i = 0; i < removedLen; i++) {
+            if (!isOwnSurfaceNode(removed[i])) { allOwn = false; break; }
+          }
+        }
+        if (allOwn) return;
+      }
+    }
     for (let cur = element; cur && typeof cur.closest === 'function'; cur = cur.parentElement) {
       const section = cur.closest(TURN);
       if (!section) break;
       sectionCache.delete(section);
       cur = section;
     }
-    const slotSelector = `${SHELL_UNIT}, [data-chatgpt-search-unit-key], [data-message-author-role]`;
     for (let cur = element; cur && typeof cur.closest === 'function'; cur = cur.parentElement) {
-      const slot = cur.closest(slotSelector);
+      const slot = cur.closest(CACHE_SLOT);
       if (!slot) break;
       sectionCache.delete(slot);
       cur = slot;
@@ -3018,7 +3051,7 @@ var CLF_DOM = (() => {
     for (const record of cacheObserver.takeRecords()) invalidateFrom(record);
     let memo = sectionCache.get(section);
     if (!memo) {
-      memo = { rows: null, parts: null, blocks: null, boxes: null, interrupted: null, answers: null };
+      memo = { rows: null, parts: null, blocks: null, boxes: null, interrupted: null, answers: null, signature: null };
       sectionCache.set(section, memo);
     }
     return memo;
@@ -4313,7 +4346,7 @@ var CLF_DOM = (() => {
   function accessNoticeSince(since) {
     return lastAccessNotice && lastAccessNotice.at >= since ? lastAccessNotice.text : '';
   }
-  function errors() {
+  function errors(turnsArg) {
     return safe(() => {
       const out = [];
       const texts = new Set();
@@ -4363,16 +4396,16 @@ var CLF_DOM = (() => {
         texts.add(failure.text);
         out.push({ ...failure, turnId: null, recoverable: true });
       }
-      for (const turn of turns()) {
+      for (const turn of (Array.isArray(turnsArg) ? turnsArg : turns())) {
         if (turn.role !== 'assistant') continue;
         for (const section of turnNodes(turn)) {
           // Native Pro failure header observed in Chrome, 2026-09-12: an
           // expandable button outside authored markdown, not an alert/Retry card.
           // Keep every occurrence's node identity; old failed turns remain rendered.
           for (const button of section.querySelectorAll('button[aria-expanded]')) {
-            if (button.closest(`${OWN_SURFACES}, .markdown, [data-message-author-role="user"], [hidden], [inert], [aria-hidden="true"]`) ||
-                button.closest(TURN) !== section || !displayed(button) ||
-                (button.textContent || '').trim() !== 'Thinking failed') continue;
+            if ((button.textContent || '').trim() !== 'Thinking failed' ||
+                button.closest(`${OWN_SURFACES}, .markdown, [data-message-author-role="user"], [hidden], [inert], [aria-hidden="true"]`) ||
+                button.closest(TURN) !== section || !displayed(button)) continue;
             let hidden = false;
             for (let parent = button; parent; parent = parent.parentElement) {
               const style = getComputedStyle(parent);

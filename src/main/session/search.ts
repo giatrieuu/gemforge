@@ -105,9 +105,13 @@ async function* transcriptText(id: string): AsyncGenerator<string> {
 /** Checks the stamp, then streams text when requested. No visitor means a header-only check. */
 async function storedIndex(id: string, stamp: string, visit?: (text: string) => void): Promise<boolean> {
   const header = `${stamp}\n`;
+  const headerReadBytes = !visit ? Math.max(128, Buffer.byteLength(header, 'utf8')) : INDEX_READ_BYTES;
+  const streamOptions = visit
+    ? { encoding: 'utf8' as const, highWaterMark: INDEX_READ_BYTES }
+    : { encoding: 'utf8' as const, highWaterMark: headerReadBytes, end: headerReadBytes - 1 };
   let prefix = '', checked = false;
   try {
-    for await (const chunk of createReadStream(sessionSearchIndexPath(id), { encoding: 'utf8', highWaterMark: INDEX_READ_BYTES })) {
+    for await (const chunk of createReadStream(sessionSearchIndexPath(id), streamOptions)) {
       let text = chunk as string;
       if (!checked) {
         prefix += text;
@@ -166,13 +170,24 @@ function startIndexing(): void {
   indexing = (async () => {
     while (indexingWanted) {
       indexingWanted = false;
-      const summaries = (await indexedSessions()).filter(searchable).sort((a, b) => b.updatedAt - a.updatedAt);
+      const summaries = (await indexedSessions()).filter(searchable);
       const live = new Set(summaries.map(summary => summary.id));
       for (const id of [...current.keys()]) if (!live.has(id)) { current.delete(id); const old = cache.get(id); if (old) { cachedChars -= entryChars(old); cache.delete(id); } }
       for (const id of failures.keys()) if (!live.has(id)) failures.delete(id);
+      let cacheHits = 0;
       for (const summary of summaries) {
-        const stamp = stampOf(summary), failure = failures.get(summary.id);
+        const stamp = stampOf(summary);
+        if (current.get(summary.id) === stamp) {
+          failures.delete(summary.id);
+          if (++cacheHits >= 64) {
+            cacheHits = 0;
+            await yieldToEvents();
+          }
+          continue;
+        }
+        const failure = failures.get(summary.id);
         if (failure?.stamp === stamp && Date.now() < failure.retryAt) continue;
+        cacheHits = 0;
         try {
           await indexOne(summary);
           failures.delete(summary.id);
@@ -285,7 +300,7 @@ async function matchIndex(id: string, stamp: string, title: string, terms: strin
  */
 export async function searchSessions(query: string, limit = MAX_SEARCH_RESULTS): Promise<SessionSearchReply> {
   const terms = queryTerms(query);
-  const summaries = (await indexedSessions()).filter(searchable).sort((a, b) => b.updatedAt - a.updatedAt);
+  const summaries = (await indexedSessions()).filter(searchable);
   startIndexing();
   const indexed = summaries.filter(summary => current.get(summary.id) === stampOf(summary)).length;
   if (!terms.length) return { results: [], indexed, total: summaries.length };
@@ -335,10 +350,35 @@ const MAX_FIND_RESULTS = 500;
  * above the page the window holds is found too. A message matches as written or as drawn: answers
  * are recorded as Markdown, and "File: /src" is what the person reads in "**File:** `/src`".
  */
+function earliestNonFinalPositions(events: ReadonlyArray<Awaited<ReturnType<typeof readEvents>>[number]>): Map<string, number> | null {
+  let map: Map<string, number> | null = null;
+  for (const event of events) {
+    if (event.kind === 'assistant_message' && !event.final && event.messageId) {
+      const pos = positionOf(event);
+      if (!map) map = new Map();
+      const prev = map.get(event.messageId);
+      if (prev === undefined || pos < prev) map.set(event.messageId, pos);
+    }
+  }
+  return map;
+}
+
+function searchLocationForEntry(
+  entry: ReturnType<typeof transcriptEntries>[number],
+  nonFinalPositions: Map<string, number> | null
+): SessionSearchLocation {
+  const kind = entry.role === 'user' ? 'user_message' as const : 'assistant_message' as const;
+  const messageId = entry.messageId ?? null;
+  const base = entry.position ?? entry.seq;
+  const earlier = kind === 'assistant_message' && messageId ? nonFinalPositions?.get(messageId) : undefined;
+  return { seq: entry.seq, kind, messageId, position: earlier !== undefined && earlier < base ? earlier : base };
+}
+
 export async function findInSession(id: string, query: string): Promise<SessionSearchLocation[]> {
   const phrase = foldCase(query.replace(/\s+/g, ' ').trim());
   if (!phrase) return [];
   const events = await readEvents(id, { kinds: ['user_message', 'assistant_message'] });
+  const nonFinalPositions = earliestNonFinalPositions(events);
   const found: SessionSearchLocation[] = [];
   for (const entry of transcriptEntries(events)) {
     const text = entry.stored.truncated && entry.stored.assetId
@@ -347,13 +387,7 @@ export async function findInSession(id: string, query: string): Promise<SessionS
     const matches = (written: string): boolean => foldCase(written.replace(/\s+/g, ' ')).includes(phrase);
     // Only text with Markdown syntax in it can read differently once drawn.
     if (!matches(text) && !(/[*_`[\]<&|\\~#]/.test(text) && matches(markdownVisibleText(providerEntitiesAsMarkdown(text))))) continue;
-    const event = events.find(candidate => candidate.seq === entry.seq);
-    if (!event || (event.kind !== 'user_message' && event.kind !== 'assistant_message')) continue;
-    const messageId = event.messageId ?? null;
-    const position = Math.min(...events
-      .filter(other => other === event || (messageId !== null && other.kind === event.kind && other.messageId === messageId))
-      .map(other => positionOf(other)));
-    found.push({ seq: event.seq, kind: event.kind, messageId, position });
+    found.push(searchLocationForEntry(entry, nonFinalPositions));
     if (found.length >= MAX_FIND_RESULTS) break;
   }
   return found;
@@ -379,20 +413,15 @@ export async function locateSearchMatch(id: string, query: string): Promise<Sess
   const terms = queryTerms(query);
   if (!terms.length) return null;
   const events = await readEvents(id, { kinds: ['user_message', 'assistant_message'] });
+  const nonFinalPositions = earliestNonFinalPositions(events);
   for (const entry of transcriptEntries(events)) {
     const text = providerEntitiesAsMarkdown(entry.stored.truncated && entry.stored.assetId
       ? (await readOverflowText(id, entry.stored.assetId)) ?? entry.stored.text
       : entry.stored.text);
     const lower = foldCase(text.replace(/\s+/g, ' '));
     if (!terms.some(term => lower.includes(term))) continue;
-    const event = events.find(candidate => candidate.seq === entry.seq);
-    if (!event || (event.kind !== 'user_message' && event.kind !== 'assistant_message')) return null;
-    const messageId = event.messageId ?? null;
     // A revised message keeps the place where it first appeared.
-    const position = Math.min(...events
-      .filter(other => other === event || (messageId !== null && other.kind === event.kind && other.messageId === messageId))
-      .map(other => positionOf(other)));
-    return { seq: event.seq, kind: event.kind, messageId, position };
+    return searchLocationForEntry(entry, nonFinalPositions);
   }
   return null;
 }

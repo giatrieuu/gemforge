@@ -15,7 +15,7 @@ import {
 } from '../shared/gemini-models.js';
 import type { GeminiAccountTier } from '../shared/gemini-account-routing.js';
 import type { Config } from '../shared/types.js';
-import type { ReasoningEffort } from '../shared/session.js';
+import type { GeminiModelFallbackReason, NativeObservedModel, ReasoningEffort } from '../shared/session.js';
 import { GEMINI_LONG_TEXT_THRESHOLD, GEMINI_LONG_TEXT_MAX_BYTES } from '../shared/input.js';
 import { el, icon, run } from './dom.js';
 
@@ -47,7 +47,12 @@ let discovery: Promise<void> | null = null;
 let catalogSubscribed = false;
 let onComposerPaint: (() => void) | undefined;
 
-type ObservedSelection = { model: string; reasoningEffort?: ReasoningEffort; observedAt: number };
+type ObservedSelection = {
+  model: string;
+  reasoningEffort?: ReasoningEffort;
+  observedAt: number;
+  nativeObserved?: NativeObservedModel;
+};
 let composerContext: { scope: string | null; observation: ObservedSelection | null; edited: boolean } | null = null;
 let ordinaryDefaults: { model: string; reasoningEffort: ReasoningEffort } = {
   model: 'gemini-flagship',
@@ -92,13 +97,15 @@ export interface GeminiChoiceItem {
   efforts: ReasoningEffort[];
 }
 
+function normalizeChoiceKey(value: string | null | undefined): string {
+  return (value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
 export function geminiModelChoices(): GeminiChoiceItem[] {
   const choices: GeminiChoiceItem[] = [];
   const seen = new Set<string>();
   const seenCandidateIds = new Set<string>();
   const seenLabels = new Set<string>();
-  const normalizeKey = (value: string | null | undefined): string =>
-    (value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
   const matchesActiveTier = (tier: GeminiAccountTier | null | undefined): boolean =>
     !activeSlotTier || !tier || tier === activeSlotTier;
   const legacyTierFor = (id: (typeof LEGACY_RENDERED_IDS)[number]): 'pro' | 'ultra' =>
@@ -110,8 +117,8 @@ export function geminiModelChoices(): GeminiChoiceItem[] {
   ): void => {
     if (!id || seen.has(id)) return;
     if (concreteMeta) {
-      const candidateKey = normalizeKey(concreteMeta.candidateId);
-      const labelKey = normalizeKey(concreteMeta.label ?? geminiModelDisplayLabel(id, catalog, successorMap, displayOptions()));
+      const candidateKey = normalizeChoiceKey(concreteMeta.candidateId);
+      const labelKey = normalizeChoiceKey(concreteMeta.label ?? geminiModelDisplayLabel(id, catalog, successorMap, displayOptions()));
       if ((candidateKey && seenCandidateIds.has(candidateKey)) || (labelKey && seenLabels.has(labelKey))) return;
       if (candidateKey) seenCandidateIds.add(candidateKey);
       if (labelKey) seenLabels.add(labelKey);
@@ -125,10 +132,18 @@ export function geminiModelChoices(): GeminiChoiceItem[] {
     });
   };
 
-  for (const alias of GEMINI_MODEL_ALIASES) {
-    const resolved = resolveGeminiModel(alias, catalog, { ...displayOptions(), successorMap });
-    if (resolved) add(alias, resolved.efforts);
-    else if (activeSlotTier !== 'education') add(alias, GEMINI_REASONING_EFFORTS);
+  if (activeSlotTier !== 'education') {
+    for (const alias of GEMINI_MODEL_ALIASES) {
+      const resolved = resolveGeminiModel(alias, catalog, { ...displayOptions(), successorMap });
+      if (resolved) {
+        add(alias, resolved.supportsThinking === false ? ['high'] : resolved.efforts, {
+          candidateId: resolved.candidateId,
+          label: resolved.label
+        });
+      } else {
+        add(alias, GEMINI_REASONING_EFFORTS);
+      }
+    }
   }
   for (const model of catalog.models) {
     if (!model.seeded && matchesActiveTier(model.accountTier) && isAvailableForSlot(model, currentSlotId()) &&
@@ -163,6 +178,28 @@ export function geminiModelChoices(): GeminiChoiceItem[] {
     });
   }
   return choices;
+}
+
+export function canonicalGeminiChoiceId(modelId: string, choices = geminiModelChoices()): string {
+  const trimmed = modelId.trim();
+  if (!trimmed || choices.some(choice => choice.id === trimmed)) return trimmed;
+  if (activeSlotTier === 'education') return trimmed;
+  const opts = { ...displayOptions(), successorMap };
+  const resolved = resolveGeminiModel(trimmed, catalog, opts);
+  if (!resolved) return trimmed;
+  const resolvedCandidate = normalizeChoiceKey(resolved.candidateId);
+  for (const alias of GEMINI_MODEL_ALIASES) {
+    if (!choices.some(choice => choice.id === alias)) continue;
+    const aliasResolved = resolveGeminiModel(alias, catalog, opts);
+    if (!aliasResolved) continue;
+    if (
+      aliasResolved.id === resolved.id ||
+      (resolvedCandidate && normalizeChoiceKey(aliasResolved.candidateId) === resolvedCandidate)
+    ) {
+      return alias;
+    }
+  }
+  return trimmed;
 }
 
 function knownGeminiModelId(value: string | undefined): string | null {
@@ -222,6 +259,8 @@ function paintGeminiPair(modelValue?: string, effortValue?: string): void {
     const matching = legacyCandidate && catalog.models.find(item => item.accountTier === 'education' &&
       item.candidateId === legacyCandidate && choices.some(choice => choice.id === item.id));
     nextModel = matching ? matching.id : '';
+  } else if (activeSlotTier !== 'education') {
+    nextModel = canonicalGeminiChoiceId(nextModel, choices);
   }
   const matched = choices.find(choice => choice.id === nextModel);
   const supported = matched?.efforts ?? [...GEMINI_REASONING_EFFORTS];
@@ -247,7 +286,7 @@ function paintComposerContext(): void {
   }
   const observed = composerContext.observation;
   if (observed?.model) {
-    const modelId = knownGeminiModelId(observed.model) ?? observed.model;
+    const modelId = canonicalGeminiChoiceId(knownGeminiModelId(observed.model) ?? observed.model);
     paintGeminiPair(modelId, observed.reasoningEffort ?? ordinaryDefaults.reasoningEffort);
   } else {
     paintGeminiPair(ordinaryDefaults.model, ordinaryDefaults.reasoningEffort);
@@ -257,8 +296,17 @@ function paintComposerContext(): void {
 export function applyGeminiComposerSessionModel(scope: string | null, observation: ObservedSelection | null): void {
   if (!composerContext || composerContext.scope !== scope) {
     composerContext = { scope, observation, edited: false };
-  } else if (observation && (!composerContext.observation || observation.observedAt >= composerContext.observation.observedAt)) {
-    composerContext.observation = observation;
+  } else if (observation) {
+    const prev = composerContext.observation;
+    const staleNative =
+      prev &&
+      observation.observedAt === prev.observedAt &&
+      prev.nativeObserved &&
+      observation.nativeObserved &&
+      observation.nativeObserved.observedAt < prev.nativeObserved.observedAt;
+    if (!prev || (observation.observedAt >= prev.observedAt && !staleNative)) {
+      composerContext.observation = observation;
+    }
   }
   paintComposerContext();
   paintStatus();
@@ -275,9 +323,11 @@ export function geminiComposerSendModel(): { model: string; reasoningEffort: Rea
 /** Education sends carry a concrete slot-observed ID, never an unscoped alias. */
 export function geminiComposerConfirmedModel(): { model: string; reasoningEffort: ReasoningEffort } | null {
   const selection = geminiComposerSendModel();
-  const choice = geminiModelChoices().find(item => item.id === selection.model);
+  const choices = geminiModelChoices();
+  const modelId = activeSlotTier === 'education' ? selection.model : canonicalGeminiChoiceId(selection.model, choices);
+  const choice = choices.find(item => item.id === modelId);
   if (!choice || !choice.efforts.includes(selection.reasoningEffort)) return null;
-  if (activeSlotTier !== 'education') return selection.model.startsWith('education-') ? null : selection;
+  if (activeSlotTier !== 'education') return modelId.startsWith('education-') ? null : { model: modelId, reasoningEffort: selection.reasoningEffort };
   const model = (document.getElementById('geminiComposerModel') as HTMLSelectElement | null)?.value;
   const slotId = currentSlotId();
   if (!model || !slotId) return null;
@@ -286,13 +336,88 @@ export function geminiComposerConfirmedModel(): { model: string; reasoningEffort
   return { model: resolved.id, reasoningEffort: selection.reasoningEffort };
 }
 
+interface WebFallbackInfo {
+  nativeModel: string;
+  nativeLabel: string;
+  requestedLabel: string;
+  reason?: GeminiModelFallbackReason;
+}
+
+function activeWebFallback(requestedModel: string): WebFallbackInfo | null {
+  if (!composerContext || composerContext.scope === null || composerContext.edited) return null;
+  const nativeObserved = composerContext.observation?.nativeObserved;
+  const nativeModel = nativeObserved?.model?.trim();
+  if (!nativeModel) return null;
+
+  const opts = { ...displayOptions(), successorMap };
+  const requestedResolved = resolveGeminiModel(requestedModel, catalog, opts);
+  const nativeResolved = resolveGeminiModel(nativeModel, catalog, opts);
+
+  const sameId =
+    normalizeChoiceKey(requestedModel) === normalizeChoiceKey(nativeModel) ||
+    Boolean(requestedResolved && nativeResolved && requestedResolved.id === nativeResolved.id);
+  const sameCandidate = Boolean(
+    requestedResolved?.candidateId &&
+    nativeResolved?.candidateId &&
+    normalizeChoiceKey(requestedResolved.candidateId) === normalizeChoiceKey(nativeResolved.candidateId)
+  );
+  const requestedLabel = requestedResolved?.label ?? geminiModelDisplayLabel(requestedModel, catalog, successorMap, displayOptions());
+  const nativeLabel = nativeResolved?.label ?? geminiModelDisplayLabel(nativeModel, catalog, successorMap, displayOptions());
+  const sameLabel = Boolean(requestedLabel && nativeLabel && normalizeChoiceKey(requestedLabel) === normalizeChoiceKey(nativeLabel));
+  if (sameId || sameCandidate || sameLabel) return null;
+
+  return {
+    nativeModel,
+    nativeLabel,
+    requestedLabel,
+    reason: nativeObserved?.fallbackReason
+  };
+}
+
+function webFallbackTooltip(fallback: WebFallbackInfo): string {
+  if (fallback.reason === 'picker_drift') {
+    return t('Gemini Web is currently on {0} (picker drift); GemForge will re-select {1} on the next turn.', [
+      fallback.nativeLabel,
+      fallback.requestedLabel
+    ]);
+  }
+  if (fallback.reason === 'mode_disabled') {
+    return t('Gemini Web switched to {0} because {1} is temporarily disabled; GemForge will re-select {1} when available.', [
+      fallback.nativeLabel,
+      fallback.requestedLabel
+    ]);
+  }
+  return t('Gemini Web temporarily switched to {0} (high demand); GemForge will re-select {1} when available.', [
+    fallback.nativeLabel,
+    fallback.requestedLabel
+  ]);
+}
+
 function paintComposerLabel(): void {
   const node = document.getElementById('geminiComposerModelLabel');
   if (!node) return;
   const { model, reasoningEffort } = geminiComposerSendModel();
   const modelText = () => geminiModelDisplayLabel(model, catalog, successorMap, displayOptions());
-  const fullText = () => `${modelText()} · ${effortLabel(reasoningEffort)}`;
-  node.replaceChildren(el('strong', '', modelText), uiText(() => ` · ${effortLabel(reasoningEffort)}`));
+  const fallback = activeWebFallback(model);
+  const children: Array<Node | string> = [
+    el('strong', '', modelText),
+    uiText(() => ` · ${effortLabel(reasoningEffort)}`)
+  ];
+  if (fallback) {
+    const badge = el('span', 'gemini-fallback-badge', () => ` · Web: ${fallback.nativeLabel}`);
+    badge.dataset.geminiWebFallback = 'true';
+    if (fallback.reason) badge.dataset.fallbackReason = fallback.reason;
+    ui(badge, 'title', () => webFallbackTooltip(fallback));
+    children.push(badge);
+    node.dataset.geminiWebFallback = 'true';
+  } else {
+    delete node.dataset.geminiWebFallback;
+  }
+  const fullText = () =>
+    fallback
+      ? `${modelText()} · ${effortLabel(reasoningEffort)} · Web: ${fallback.nativeLabel} — ${webFallbackTooltip(fallback)}`
+      : `${modelText()} · ${effortLabel(reasoningEffort)}`;
+  node.replaceChildren(...children);
   ui(node, 'title', fullText);
   onComposerPaint?.();
 }
@@ -300,6 +425,9 @@ function paintComposerLabel(): void {
 function choicesSignature(choices: readonly GeminiChoiceItem[]): string {
   const modelSelect = document.getElementById('geminiComposerModel') as HTMLSelectElement | null;
   const effortSelect = document.getElementById('geminiComposerReasoning') as HTMLSelectElement | null;
+  const nativeObserved = composerContext && composerContext.scope !== null && !composerContext.edited
+    ? composerContext.observation?.nativeObserved ?? null
+    : null;
   return JSON.stringify([
     catalog.state,
     catalog.observedAt,
@@ -308,7 +436,11 @@ function choicesSignature(choices: readonly GeminiChoiceItem[]): string {
     successorMap,
     choices.map(item => [item.id, item.label(), item.efforts]),
     modelSelect?.value ?? '',
-    effortSelect?.value ?? ''
+    effortSelect?.value ?? '',
+    nativeObserved?.model ?? '',
+    nativeObserved?.reasoningEffort ?? '',
+    nativeObserved?.fallbackReason ?? '',
+    nativeObserved?.observedAt ?? 0
   ]);
 }
 

@@ -182,7 +182,10 @@ export class StreamingPatchParser {
           last.contents += `${line.slice(1)}\n`;
           return;
         }
-        throw PatchParseError.invalidHunk(`'${trimmed}' ${INVALID_HUNK_HEADER_SUFFIX}`, this.lineNumber);
+        throw PatchParseError.invalidHunk(
+          `'${trimmed}' ${INVALID_HUNK_HEADER_SUFFIX} (every content line under '*** Add File' must start with '+')`,
+          this.lineNumber
+        );
       }
       case 'delete_file': {
         if (this.handleHunkHeadersAndEndPatch(trimmed)) return;
@@ -256,6 +259,12 @@ export class StreamingPatchParser {
     }
 
     if (updateLine.startsWith(CHANGE_CONTEXT_MARKER)) {
+      const unified = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?:[ \t]+(.*))?$/.exec(updateLine);
+      if (unified) {
+        const heading = unified[1]?.trim() ?? '';
+        chunks.push(heading ? { ...newUpdateFileChunk(), changeContext: heading } : newUpdateFileChunk());
+        return;
+      }
       chunks.push({
         ...newUpdateFileChunk(),
         changeContext: updateLine.slice(CHANGE_CONTEXT_MARKER.length)

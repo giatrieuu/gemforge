@@ -647,6 +647,26 @@
    * pressing stop — still ends the turn at once.
    */
   let quietSince = 0;
+  const revivalWaitingCounts = new Map();
+  let geminiRequestedSelection = null;
+  let geminiModelReassertState = {
+    conversationId: null,
+    lastBounceTurnId: null,
+    cooldownUntil: 0,
+    disabledUntil: 0,
+    lastReportedKey: null,
+    fallbackActive: false
+  };
+  let geminiArenaStable = { turnKey: null, sig: '', since: 0 };
+  let geminiArenaAttempt = { turnKey: null, clicks: 0, lastClickAt: 0 };
+  let geminiArenaResolving = false;
+  let geminiArenaTimer = null;
+  function clearGeminiArenaTimer() {
+    if (geminiArenaTimer !== null) {
+      clearTimeout(geminiArenaTimer);
+      geminiArenaTimer = null;
+    }
+  }
   /**
    * When ChatGPT's approval card was last seen. Right after the person answers it, the turn goes on,
    * but the last message's native final can still be on the page for a moment; closing on it lost
@@ -1152,7 +1172,7 @@
    * chat without its first question. A receipt may take only the first request after its own
    * click, and only soon after it: that request is the Send the click made.
    */
-  const SENT_REQUEST_MS = 10_000;
+  const SENT_REQUEST_MS = 45_000;
   const sentRequests = [];
   // A Send started in this document's earlier epoch keeps its request when the first route of
   // the chat it opened advances the epoch (submittedSendLifetime holds that send through it).
@@ -1167,8 +1187,12 @@
       return !!session && typeof session === 'object' && !Array.isArray(session) && !session.accessToken && !session.user;
     } catch { return false; }
   }
-  function sentRequestSince(since, sendEpoch = epoch) {
-    const sent = sentRequests.find(entry => entry.epoch === sendEpoch && entry.at >= since);
+  function sentRequestSince(since, sendEpoch = epoch, priorConversation = userSendReceipt ? userSendReceipt.conversationId : null) {
+    const allowCurrentEpoch = priorConversation === null && epoch <= sendEpoch + 1;
+    const sent = sentRequests.find(entry =>
+      (entry.epoch === sendEpoch || (allowCurrentEpoch && entry.epoch === epoch)) &&
+      entry.at >= since
+    );
     return sent && sent.at - since <= SENT_REQUEST_MS ? { id: sent.id } : null;
   }
   /** Temporary-planner-only fallback for an accepted user row left on the immediately older Fiber scan. */
@@ -2367,6 +2391,7 @@
     // A native Gemini tool turn belongs to the former navigation epoch.
     // Invalidate it explicitly; remounted history must never inherit authority.
     clearGeminiNativeSettleTimer();
+    clearGeminiArenaTimer();
     clearGeminiRevivalArmTimer();
     clearGeminiPrimeArmTimer();
     geminiNativeMcpTurn = null;
@@ -2507,7 +2532,20 @@
     fiberTurns = new Map();
     fiberScanToken = null;
     fiberPresent = null;
+    fiberHasReadTurns = false;
     fiberConsecutiveMisses = 0;
+    clearGeminiArenaTimer();
+    geminiArenaStable = { turnKey: null, sig: '', since: 0 };
+    geminiArenaAttempt = { turnKey: null, clicks: 0, lastClickAt: 0 };
+    if (geminiRequestedSelection) {
+      if (!geminiRequestedSelection.conversationId && conversationId) {
+        geminiRequestedSelection.conversationId = conversationId;
+        if (!geminiModelReassertState.conversationId) geminiModelReassertState.conversationId = conversationId;
+      } else if (geminiRequestedSelection.conversationId && geminiRequestedSelection.conversationId !== conversationId) {
+        geminiRequestedSelection = null;
+        geminiModelReassertState = { conversationId: null, lastBounceTurnId: null, cooldownUntil: 0, disabledUntil: 0, lastReportedKey: null, fallbackActive: false };
+      }
+    }
   }
 
   const stoppedAppCommands = new Set();
@@ -3006,7 +3044,7 @@
     // model proof either; never treat that absence as proof of a non-Pro turn. Read the
     // existing passive picker authority, without opening it or trusting a cached selection.
     const selection = CLF_DOM.visibleModelSelection?.();
-    if (!fiberPresent && !unwitnessedGeneration && selection?.model && !proSelection(selection) && answerText(turn).length > 0) return { outcome: 'completed' };
+    if (!fiberHasReadTurns && !unwitnessedGeneration && selection?.model && !proSelection(selection) && answerText(turn).length > 0) return { outcome: 'completed' };
     if (turnStalled()) {
       return {
         outcome: 'stalled',
@@ -3975,6 +4013,8 @@
         // a settle window can be a different section entirely.
         const ended = quietTurn || turn;
         finishGeneration(ended, result);
+      } else if (result.outcome === 'unknown' && settled) {
+        maybeSettleStaleTurnForWaitingRevival(conversationId, turn);
       }
     }
 
@@ -4047,6 +4087,7 @@
       if (generating && nowGenerating && !CLF_DOM.stopButton?.()) requestUnthrottledObserve(17_200);
       void dispatchGeminiNativeMcpIfSettled();
       maybeReportPassiveGeminiModels();
+      maybeObserveGeminiModelFallback();
     }
     maybeRecoverResumeGoalTurn();
     // A revival can be waiting outside the command lease while this exact turn settles. Its
@@ -4080,6 +4121,7 @@
    * like any other and a page that stops matching it must not take attribution with it.
    */
   function watchToolRows() {
+    if (isGeminiProvider()) return;
     if (typeof MutationObserver !== 'function' || !document.body) return;
     try {
       seededPath = location.pathname;
@@ -4504,6 +4546,7 @@
   let fiberAsking = null;
   /** Off until the helper answers once, so a browser without it behaves exactly as before. */
   let fiberPresent = null; // Unknown until this document gets a reply or a definitive repair failure.
+  let fiberHasReadTurns = false;
   let fiberConsecutiveMisses = 0;
   /**
    * An automatic attempt this page stopped before asking while the page-model helper could not be
@@ -5246,6 +5289,7 @@
 
   function disarmGeminiNativeMcpTurn() {
     clearGeminiNativeSettleTimer();
+    clearGeminiArenaTimer();
     clearGeminiRevivalArmTimer();
     clearGeminiPrimeArmTimer();
     geminiNativeMcpTurn = null;
@@ -5275,8 +5319,10 @@
       return false;
     }
     const userIndex = rows.findIndex(row => row.id === userMessageId && row.role === 'user');
+    const arenaActive = CLF_DOM.geminiArenaState?.()?.active === true;
+    const maxTrailingRows = arenaActive ? userIndex + 3 : userIndex + 2;
     if (userIndex < 0 || rows.slice(userIndex + 1).some(row => row.role !== 'assistant') ||
-        rows.length > userIndex + 2) {
+        rows.length > maxTrailingRows) {
       geminiMcpArmState = 'native-turn-shape-refused';
       return false;
     }
@@ -5650,7 +5696,367 @@
     }, 350);
   }
 
+  function extractGeminiModelSlug(raw) {
+    const text = String(raw || '').trim().toLowerCase();
+    if (!text) return null;
+    if (['neon', 'hydrogen', 'carbon', 'argon'].includes(text)) return text;
+    const stripped = text.replace(/^(?:(?:pro|ultra|education)-)?(?:g\d+-|ng-)/, '');
+    return stripped || text;
+  }
+
+  function rememberGeminiRequestedSelection(convId, model, reasoningEffort = null, targetModeId = null) {
+    const cleanModel = typeof model === 'string' ? model.trim() : '';
+    if (!cleanModel || /^gemini-(?:flagship|fast)$/i.test(cleanModel)) return;
+    const nextConv = convId || null;
+    const prevConv = geminiRequestedSelection?.conversationId || null;
+    geminiRequestedSelection = {
+      conversationId: nextConv,
+      model: cleanModel,
+      reasoningEffort: typeof reasoningEffort === 'string' && reasoningEffort.trim() ? reasoningEffort.trim().toLowerCase() : null,
+      targetModeId: typeof targetModeId === 'string' && targetModeId.trim() ? targetModeId.trim() : null
+    };
+    if (nextConv && prevConv && prevConv !== nextConv) {
+      geminiModelReassertState = {
+        conversationId: nextConv,
+        lastBounceTurnId: null,
+        cooldownUntil: 0,
+        disabledUntil: 0,
+        lastReportedKey: null,
+        fallbackActive: false
+      };
+    } else if (nextConv && !geminiModelReassertState.conversationId) {
+      geminiModelReassertState.conversationId = nextConv;
+    }
+  }
+
+  function refreshGeminiRequestedModelFromReply(convId, reply) {
+    if (!isGeminiProvider() || !reply || typeof reply !== 'object') return;
+    const req = reply.data?.requestedModel || reply.requestedModel;
+    if (!req || typeof req !== 'object' || typeof req.model !== 'string' || !req.model.trim()) return;
+    const targetConv = convId || conversationId || CLF_DOM.conversationId() || null;
+    if (!targetConv) return;
+    rememberGeminiRequestedSelection(
+      targetConv,
+      req.model,
+      typeof req.reasoningEffort === 'string' ? req.reasoningEffort : null,
+      typeof req.targetModeId === 'string' ? req.targetModeId : null
+    );
+    if (req.fallbackActive === true) {
+      ensureGeminiReassertStateFor(targetConv).fallbackActive = true;
+    }
+  }
+
+  function geminiSelectionMatches(requested, observed) {
+    if (!requested || !observed) return false;
+    const reqSlug = extractGeminiModelSlug(requested.model);
+    const obsSlug = extractGeminiModelSlug(observed.slug || observed.model);
+    const modelMatches = Boolean(
+      (reqSlug && obsSlug && reqSlug === obsSlug) ||
+      (requested.model && observed.model && requested.model.toLowerCase() === observed.model.toLowerCase())
+    );
+    if (!modelMatches) return false;
+    if (requested.reasoningEffort && observed.reasoningEffort &&
+        requested.reasoningEffort.toLowerCase() !== observed.reasoningEffort.toLowerCase()) {
+      return false;
+    }
+    return true;
+  }
+
+  function ensureGeminiReassertStateFor(ownerConversation) {
+    if (geminiModelReassertState.conversationId !== ownerConversation) {
+      geminiModelReassertState = {
+        conversationId: ownerConversation,
+        lastBounceTurnId: null,
+        cooldownUntil: 0,
+        disabledUntil: 0,
+        lastReportedKey: null,
+        fallbackActive: false
+      };
+    }
+    return geminiModelReassertState;
+  }
+
+  function reportGeminiFallbackIfNeeded(ownerConversation, observed, banner, reason) {
+    if (!ownerConversation || conversationId !== ownerConversation) return;
+    const state = ensureGeminiReassertStateFor(ownerConversation);
+    const modelVal = (observed?.model || observed?.slug || geminiRequestedSelection?.model || 'gemini').slice(0, 80);
+    const effortVal = observed?.reasoningEffort && ['low', 'medium', 'high'].includes(observed.reasoningEffort)
+      ? observed.reasoningEffort : null;
+    const fallbackReason = typeof reason === 'string' && reason ? reason : (banner?.active ? 'high_demand' : 'picker_drift');
+    const key = JSON.stringify({ c: ownerConversation, f: true, m: modelVal, e: effortVal, r: fallbackReason });
+    if (state.lastReportedKey === key) return;
+    state.lastReportedKey = key;
+    state.fallbackActive = true;
+    emit({
+      kind: 'model_selection',
+      model: modelVal,
+      ...(effortVal ? { reasoningEffort: effortVal } : {}),
+      fallback: true,
+      fallbackReason
+    });
+  }
+
+  function reportGeminiRecoveryIfNeeded(ownerConversation, req, force = false) {
+    if (!ownerConversation || conversationId !== ownerConversation || !req?.model) return;
+    const state = ensureGeminiReassertStateFor(ownerConversation);
+    if (!force && !state.fallbackActive) return;
+    const effortVal = req.reasoningEffort && ['low', 'medium', 'high'].includes(req.reasoningEffort)
+      ? req.reasoningEffort : null;
+    const key = JSON.stringify({ c: ownerConversation, f: false, m: req.model, e: effortVal });
+    if (state.lastReportedKey === key && !state.fallbackActive) return;
+    state.lastReportedKey = key;
+    state.fallbackActive = false;
+    emit({
+      kind: 'model_selection',
+      model: req.model,
+      ...(effortVal ? { reasoningEffort: effortVal } : {}),
+      fallback: false
+    });
+  }
+
+  function maybeObserveGeminiModelFallback() {
+    if (!alive || !isGeminiProvider() || !conversationId || generating || CLF_DOM.generating() ||
+        desktopInputBusy || modelCatalogBusy || !geminiRequestedSelection ||
+        geminiRequestedSelection.conversationId !== conversationId) return;
+    const req = geminiRequestedSelection;
+    const observed = CLF_DOM.geminiClosedPickerSelection?.() || null;
+    const banner = CLF_DOM.geminiHighDemandFallback?.() || null;
+    if (banner?.active) {
+      reportGeminiFallbackIfNeeded(conversationId, observed, banner, 'high_demand');
+    } else if (observed && !geminiSelectionMatches(req, observed)) {
+      reportGeminiFallbackIfNeeded(conversationId, observed, null, 'picker_drift');
+    } else if (observed && geminiSelectionMatches(req, observed)) {
+      reportGeminiRecoveryIfNeeded(conversationId, req, false);
+    }
+  }
+
+  async function maybeReassertGeminiModelBeforeSend(ownerConversation, currentTurnId, stillCurrent) {
+    if (!alive || !isGeminiProvider() || !ownerConversation || !geminiRequestedSelection ||
+        geminiRequestedSelection.conversationId !== ownerConversation) return;
+    const req = geminiRequestedSelection;
+    const state = ensureGeminiReassertStateFor(ownerConversation);
+    const observed = CLF_DOM.geminiClosedPickerSelection?.() || null;
+    const banner = CLF_DOM.geminiHighDemandFallback?.() || null;
+    // Zero-overhead fast path (0 clicks, 0 ms): matching picker & no high-demand banner,
+    // or no readable picker & no high-demand banner.
+    if (!banner?.active && (!observed || geminiSelectionMatches(req, observed))) {
+      if (observed) reportGeminiRecoveryIfNeeded(ownerConversation, req, false);
+      return;
+    }
+    const now = Date.now();
+    const sameTurnBounce = Boolean(banner?.active && banner.turnId && currentTurnId && banner.turnId === currentTurnId);
+    if (now < state.disabledUntil || sameTurnBounce || now < state.cooldownUntil) {
+      if (banner?.active) {
+        if (currentTurnId) state.lastBounceTurnId = currentTurnId;
+        state.cooldownUntil = Math.max(state.cooldownUntil, now + 60_000);
+      }
+      const reason = now < state.disabledUntil ? 'mode_disabled' : (banner?.active ? 'high_demand' : 'picker_drift');
+      reportGeminiFallbackIfNeeded(ownerConversation, observed, banner, reason);
+      return;
+    }
+    if (typeof stillCurrent === 'function' && !stillCurrent()) return;
+    if (document.visibilityState === 'hidden' && agentCommandId) {
+      await ask({ type: 'gemini_worker_visibility', id: agentCommandId }).catch(() => null);
+      if (typeof stillCurrent === 'function' && !stillCurrent()) return;
+    }
+    const ok = await CLF_DOM.selectModelSettings(
+      req.model,
+      req.reasoningEffort,
+      stillCurrent,
+      undefined,
+      { ...(req.targetModeId ? { targetModeId: req.targetModeId } : {}), hydrationTimeoutMs: 4000 }
+    ).catch(() => false);
+    if (ok) {
+      state.cooldownUntil = 0;
+      state.disabledUntil = 0;
+      state.lastBounceTurnId = null;
+      reportGeminiRecoveryIfNeeded(ownerConversation, req, true);
+      return;
+    }
+    const why = CLF_DOM.modelSelectionFailure?.() || '';
+    if (why === 'native_mode_unavailable') {
+      state.disabledUntil = Date.now() + 300_000;
+      reportGeminiFallbackIfNeeded(ownerConversation, observed, banner, 'mode_disabled');
+    } else {
+      state.cooldownUntil = Date.now() + 60_000;
+      reportGeminiFallbackIfNeeded(ownerConversation, observed, banner, banner?.active ? 'high_demand' : 'picker_drift');
+    }
+  }
+
+  function extractGeminiArenaCandidateBlocks(cand) {
+    const blocks = parseGeminiMcpFences(cand?.text || '');
+    const textOccurrences = new Map();
+    for (const block of blocks) {
+      if (block.oversized) continue;
+      textOccurrences.set(block.text, (textOccurrences.get(block.text) || 0) + 1);
+    }
+    let domIndex = 0;
+    for (const candidate of (Array.isArray(cand?.codeBlocks) ? cand.codeBlocks : [])) {
+      if (domIndex >= GEMINI_MCP_MAX_CALLS) break;
+      const index = 256_000 + domIndex++;
+      const raw = typeof candidate?.text === 'string' ? candidate.text : '';
+      const text = raw.trim();
+      const matchingTextBlock = textOccurrences.get(text) || 0;
+      if (matchingTextBlock > 0) {
+        textOccurrences.set(text, matchingTextBlock - 1);
+        continue;
+      }
+      const oversized = raw.length > 64_000;
+      const commentMarked = /^\/\/\s*cos-mcp(?:\s|$)/i.test(text);
+      if (!candidate?.marked && !oversized && !hasGeminiMcpMarker(text)) continue;
+      blocks.push({ index, text: oversized ? '' : text, oversized, marked: candidate?.marked === true || commentMarked });
+    }
+    return blocks;
+  }
+
+  function matchesGeminiArenaErrorText(text) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return true;
+    if (CLF_DOM.matchesUnfulfilledPhrase?.(trimmed)) return true;
+    return /^I (?:encountered an error|seem to be encountering an error)/i.test(trimmed) ||
+      /^I['’]m having a hard time fulfilling your request/i.test(trimmed) ||
+      /^Đã xảy ra lỗi khi thực hiện yêu cầu/i.test(trimmed) ||
+      /^Tôi đang gặp khó khăn khi thực hiện yêu cầu/i.test(trimmed);
+  }
+
+  function scoreGeminiArenaCandidate(cand, enabledTools = null) {
+    const blocks = extractGeminiArenaCandidateBlocks(cand);
+    const hasCatalog = Array.isArray(enabledTools) && enabledTools.length > 0;
+    let validListed = 0;
+    let validUnlisted = 0;
+    let errored = 0;
+    for (const block of blocks) {
+      const parsed = parseGeminiMcpCall(block);
+      if (parsed.error) {
+        errored += 1;
+        continue;
+      }
+      if (!hasCatalog || enabledTools.some(tool => tool.surface === parsed.surface && tool.name === parsed.name)) {
+        validListed += 1;
+      } else {
+        validUnlisted += 1;
+      }
+    }
+    let score = 0;
+    if (validListed > 0 && errored === 0) {
+      score += 1000 + Math.min(validListed, 4) * 25;
+    }
+    score += errored * -500;
+    score += validUnlisted * -200;
+    const isErrorText = matchesGeminiArenaErrorText(cand?.text);
+    if (isErrorText) score -= 2000;
+    else score += 100;
+    return { score, validListed, validUnlisted, errored, isErrorText };
+  }
+
+  function scheduleGeminiArenaRecheck(delayMs = 400) {
+    if (!alive || !isGeminiProvider() || geminiArenaTimer !== null) return;
+    geminiArenaTimer = setTimeout(() => {
+      geminiArenaTimer = null;
+      if (!alive || !isGeminiProvider()) return;
+      void dispatchGeminiNativeMcpIfSettled().catch(() => undefined);
+    }, delayMs);
+    if (!TEST_MODE) {
+      const startedAt = Date.now();
+      void ask({ type: 'settle_wake', ms: delayMs + 50 }).then(reply => {
+        if (!alive || !isGeminiProvider() || reply?.ok !== true) return;
+        if (Date.now() - startedAt < Math.max(0, delayMs - 50)) return;
+        clearGeminiArenaTimer();
+        void dispatchGeminiNativeMcpIfSettled().catch(() => undefined);
+      }).catch(() => undefined);
+    }
+  }
+
+  async function resolveGeminiArenaIfSettled() {
+    if (!alive || !isGeminiProvider() || geminiArenaResolving) return false;
+    const arena = CLF_DOM.geminiArenaState?.();
+    if (!arena?.active || !Array.isArray(arena.candidates) || arena.candidates.length !== 2) {
+      geminiArenaStable = { turnKey: null, sig: '', since: 0 };
+      return false;
+    }
+    const appManaged = geminiMcpActor() || goalConfig?.enabled === true;
+    if (!appManaged) return false;
+    if (CLF_DOM.generating() || CLF_DOM.stopButton?.()) {
+      geminiArenaStable = { turnKey: null, sig: '', since: 0 };
+      return false;
+    }
+    const sig = arena.candidates.map(cand =>
+      `${(cand.text || '').length}:${stableGeminiMcpHash(cand.text || '')}:${(cand.codeBlocks || []).length}`
+    ).join('|');
+    const now = Date.now();
+    if (geminiArenaStable.turnKey !== arena.turnKey || geminiArenaStable.sig !== sig) {
+      geminiArenaStable = { turnKey: arena.turnKey, sig, since: now };
+      scheduleGeminiArenaRecheck(400);
+      return false;
+    }
+    if (now - geminiArenaStable.since < 350) {
+      scheduleGeminiArenaRecheck(Math.max(80, 350 - (now - geminiArenaStable.since) + 50));
+      return false;
+    }
+    if (geminiArenaAttempt.turnKey !== arena.turnKey) {
+      geminiArenaAttempt = { turnKey: arena.turnKey, clicks: 0, lastClickAt: 0 };
+    }
+    if (geminiArenaAttempt.clicks >= 2) return false;
+    if (geminiArenaAttempt.lastClickAt > 0 && now - geminiArenaAttempt.lastClickAt < 1500) {
+      scheduleGeminiArenaRecheck(Math.max(100, 1500 - (now - geminiArenaAttempt.lastClickAt) + 50));
+      return false;
+    }
+    geminiArenaResolving = true;
+    const currentConv = conversationId || CLF_DOM.conversationId();
+    const stillLive = () => alive && isGeminiProvider() && (!currentConv || CLF_DOM.conversationId() === currentConv);
+    try {
+      const scopeKey = !agent && geminiMcpRole === 'prime' ? 'prime' : 'worker';
+      let enabledTools = geminiMcpTools?.[scopeKey] || null;
+      if (!enabledTools && typeof loadGeminiMcpTools === 'function') {
+        const toolsScope = scopeKey === 'prime'
+          ? { scope: 'prime', conversationId: currentConv, ...(agentCommandId ? { agentCommandId } : {}) }
+          : null;
+        enabledTools = await loadGeminiMcpTools(stillLive, toolsScope).catch(() => null);
+        if (!stillLive() || CLF_DOM.generating() || CLF_DOM.stopButton?.()) return false;
+      }
+      if (document.visibilityState === 'hidden' && (agentCommandId || currentConv)) {
+        await ask({ type: 'gemini_worker_visibility', id: agentCommandId || currentConv }).catch(() => null);
+      }
+      if (!stillLive() || CLF_DOM.generating() || CLF_DOM.stopButton?.()) return false;
+      const latestArena = CLF_DOM.geminiArenaState?.();
+      if (!latestArena?.active || latestArena.turnKey !== arena.turnKey ||
+          !Array.isArray(latestArena.candidates) || latestArena.candidates.length !== 2) return false;
+      const scoreA = scoreGeminiArenaCandidate(latestArena.candidates[0], enabledTools);
+      const scoreB = scoreGeminiArenaCandidate(latestArena.candidates[1], enabledTools);
+      const winner = scoreB.score > scoreA.score ? latestArena.candidates[1] : latestArena.candidates[0];
+      if (!winner?.button?.isConnected || winner.button.disabled ||
+          winner.button.getAttribute?.('aria-disabled') === 'true') return false;
+      geminiArenaAttempt.clicks += 1;
+      geminiArenaAttempt.lastClickAt = Date.now();
+      winner.button.click();
+      reportGeminiMcpDiag(
+        'arena-auto-pick',
+        `winner=${winner.index === 0 ? 'A' : 'B'} sA=${scoreA.score} sB=${scoreB.score} vA=${scoreA.validListed} vB=${scoreB.validListed} click=${geminiArenaAttempt.clicks}`,
+        currentConv
+      );
+      await waitPageView(
+        () => !CLF_DOM.geminiArenaState?.()?.active && !CLF_DOM.generating(),
+        () => alive && isGeminiProvider() && (!currentConv || CLF_DOM.conversationId() === currentConv),
+        5000,
+        250
+      );
+      geminiArenaStable = { turnKey: null, sig: '', since: 0 };
+      if (alive && isGeminiProvider()) {
+        if (geminiNativeMcpTurn && !geminiNativeMcpTurn.dispatched) {
+          scheduleGeminiNativeMcpRecheck(geminiNativeMcpTurn, 100);
+        } else {
+          scheduleGeminiArenaRecheck(100);
+        }
+        observe();
+      }
+      return true;
+    } finally {
+      geminiArenaResolving = false;
+    }
+  }
+
   function geminiNativeFinalCandidate(proof) {
+    if (CLF_DOM.geminiArenaState?.()?.active) return null;
     if (!proof || proof.dispatched || !geminiMcpActor() || agentCommandId !== proof.commandId ||
         proof.epoch !== epoch || proof.conversationId !== conversationId ||
         // `generating` is the ChatGPT Fiber recorder's lifecycle. After an
@@ -5860,6 +6266,10 @@
   }
 
   async function dispatchGeminiNativeMcpIfSettled() {
+    if (CLF_DOM.geminiArenaState?.()?.active) {
+      await resolveGeminiArenaIfSettled();
+      return;
+    }
     const proof = geminiNativeMcpTurn;
     const found = geminiNativeFinalCandidate(proof);
     if (!proof) {
@@ -6461,15 +6871,19 @@
     const detail = String(reply?.data?.error || reply?.error || (reply?.status ? `HTTP ${reply.status}` : 'bridge_unavailable'))
       .replace(/[\u0000-\u001f]/g, ' ').slice(0, 120);
     const confirmedComplete = reply?.data?.completed === true;
+    const confirmedNotExecuted = !confirmedComplete && reply?.data?.executed === false;
     const recoveryId = reply?.data?.recoveryReference?.attachmentId;
     const safeRecoveryId = typeof recoveryId === 'string' &&
       /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(recoveryId) ? recoveryId : null;
     const outcome = confirmedComplete
       ? `The local tool completed, but its result could not be delivered (${detail}). Do not rerun.`
-      : `The local tool outcome is unknown (${detail}). Do not replay without checking the GemForge ledger.`;
+      : confirmedNotExecuted
+        ? `The local tool request was not executed (${detail}).`
+        : `The local tool outcome is unknown (${detail}). Do not replay without checking the GemForge ledger.`;
     return {
       detail,
       confirmedComplete,
+      confirmedNotExecuted,
       outcome,
       entry: {
         callId,
@@ -6527,6 +6941,23 @@
       agentCommandId: commandId,
       ...(suppressInbox ? { suppressInbox: true } : {})
     }, ready);
+    const appendSkippedRemainingBlocks = fromIndex => {
+      for (let k = fromIndex; k < capped.length; k++) {
+        const nextBlock = capped[k];
+        const nextCall = parseGeminiMcpCall(nextBlock);
+        const nextCallId = nextCall.callId ?? callIdFor(nextBlock.index);
+        if (seenCalls.has(nextCallId)) continue;
+        seenCalls.add(nextCallId);
+        outputs.push({
+          callId: nextCallId,
+          surface: nextCall.surface || null,
+          name: nextCall.name || null,
+          ok: false,
+          error: 'not_executed_after_prior_failure',
+          output: 'Not executed because an earlier tool call in this turn failed.'
+        });
+      }
+    };
     for (let i = 0; i < capped.length; ) {
       if (!ready()) return true;
       const block = capped[i];
@@ -6554,11 +6985,12 @@
               ? { item, ok: true, entry: { callId: item.callId, surface: item.call.surface, name: item.call.name, ...result } }
               : { item, ok: false, failure: formatGeminiMcpFailure(item.callId, item.call, replies[idx]) };
           });
-          if (!outputs.length && !settled.some(row => row.ok || row.failure.confirmedComplete)) {
+          if (!outputs.length && !settled.some(row => row.ok || row.failure.confirmedComplete || row.failure.confirmedNotExecuted)) {
             const first = settled[0];
             emit({ kind: 'chat_error', text: `Gemini local tool call (${first.item.call.surface}.${first.item.call.name}) has an unknown outcome: ${first.failure.detail}. Check GemForge before retrying.` });
             return true;
           }
+          const hadCompletedPriorOrBatch = outputs.length > 0 || settled.some(row => row.ok);
           let batchFailed = false;
           for (const row of settled) {
             if (row.ok) {
@@ -6566,11 +6998,14 @@
             } else {
               batchFailed = true;
               outputs.push(row.failure.entry);
-              emit({ kind: 'chat_error', text: `Gemini local tool call (${row.item.call.surface}.${row.item.call.name}): ${row.failure.outcome} Preserving prior completed results.` });
+              emit({ kind: 'chat_error', text: `Gemini local tool call (${row.item.call.surface}.${row.item.call.name}): ${row.failure.outcome}${hadCompletedPriorOrBatch ? ' Preserving prior completed results.' : ''}` });
             }
           }
           i += batch.length;
-          if (batchFailed) break;
+          if (batchFailed) {
+            appendSkippedRemainingBlocks(i);
+            break;
+          }
           continue;
         }
       }
@@ -6603,12 +7038,14 @@
         // Preserve earlier completed results from this batch when a later
         // response is unavailable. Never classify the later call as success
         // or replay it from this native document.
-        if (!outputs.length && !failure.confirmedComplete) {
+        const hadPrior = outputs.length > 0;
+        if (!hadPrior && !failure.confirmedComplete && !failure.confirmedNotExecuted) {
           emit({ kind: 'chat_error', text: `Gemini local tool call (${call.surface}.${call.name}) has an unknown outcome: ${failure.detail}. Check GemForge before retrying.` });
           return true;
         }
         outputs.push(failure.entry);
-        emit({ kind: 'chat_error', text: `Gemini local tool call (${call.surface}.${call.name}): ${failure.outcome} Preserving prior completed results.` });
+        emit({ kind: 'chat_error', text: `Gemini local tool call (${call.surface}.${call.name}): ${failure.outcome}${hadPrior ? ' Preserving prior completed results.' : ''}` });
+        appendSkippedRemainingBlocks(i);
         break;
       }
       outputs.push({ callId, surface: call.surface, name: call.name, ...result });
@@ -6630,6 +7067,7 @@
         emit({ kind: 'chat_error', text: 'Gemini Context Mode result delivery was revoked. The completed tools will not be rerun.' });
         return true;
       }
+      refreshGeminiRequestedModelFromReply(ownerConversation, grant);
     }
     let encodedFullResponse = null;
     const encodeFullResponse = () => {
@@ -6643,11 +7081,27 @@
       if (encoded !== null)
         reportGeminiMcpDiag('result-context-budget', `bytes=${encoded.byteLength} softBudget=6144 calls=${outputs.length}`, ownerConversation);
     }
+    await maybeReassertGeminiModelBeforeSend(
+      ownerConversation,
+      found.candidate?.turnId || CLF_DOM.turnIdOf?.(found.candidate?.node) || null,
+      ready
+    );
+    if (!ready()) return true;
     let deliveryMode = 'inline';
     let response = fullResponse;
     let attachmentNames = null;
     let draft = null;
-    if (fullResponse.length > GEMINI_MCP_INLINE_SOFT_LIMIT) {
+    const allArchived = outputs.length > 0 && outputs.every(r => Boolean(r?.overflowDocument?.attachmentId));
+    let usedInlineArchivePointers = false;
+    if (preserveContextResults && allArchived && fullResponse.length > 6_144) {
+      const archived = await archivedGeminiMcpResult(outputs);
+      if (archived) {
+        deliveryMode = 'archive-pointers';
+        response = archived;
+        usedInlineArchivePointers = true;
+      }
+    }
+    if (!usedInlineArchivePointers && fullResponse.length > GEMINI_MCP_INLINE_SOFT_LIMIT) {
       // Hybrid large-result transport:
       // 1) Try uploading the full result as a .txt attachment so Gemini reads 100% with a tiny bubble.
       // 2) If native upload is unavailable or times out, fall back cleanly to a compact <= 9.5k
@@ -6663,7 +7117,6 @@
           if (attachedPrompt && attachedPrompt.length <= GEMINI_MCP_INLINE_SOFT_LIMIT && CLF_DOM.insertPrompt(attachedPrompt, true)) {
             const txtDraft = CLF_DOM.captureComposerDraft(attachedPrompt, () => geminiMcpConversationCurrent(owner));
             let uploaded = false;
-            const allArchived = outputs.length > 0 && outputs.every(r => Boolean(r?.overflowDocument?.attachmentId));
             const uploadTimeoutMs = allArchived ? 2_500 : 10_000;
             try {
               const attachedFile = new File([fileBytes], fileName, { type: 'text/plain' });
@@ -7156,6 +7609,7 @@
     }
     const helperReturned = fiberPresent !== true;
     fiberPresent = true;
+    if (Array.isArray(answer.turns) && answer.turns.length > 0) fiberHasReadTurns = true;
     if (helperReturned) retryAfterHelperReturned();
     fiberRows = answer.rows;
     fiberScanToken = answer.scanToken;
@@ -9753,6 +10207,7 @@
       }
       if (!current()) return;
       const data = reply.data;
+      refreshGeminiRequestedModelFromReply(forId, reply);
       if (resumeIdentityPending && isGeminiProvider() && data.geminiTranscriptAnchors) {
         pendingGeminiTranscriptAnchors = { conversationId: forId, epoch: forEpoch, anchors: data.geminiTranscriptAnchors,
           snapshot: null, attempt: null, receipt: null, work: null };
@@ -14466,8 +14921,24 @@
    * command and no half-inserted revival text exists to recover. A replacement document can make
    * the same readiness proof and race for the one durable redeem later.
    */
+  function hasWaitingRevivalFor(target) {
+    return Boolean(target && (revivalWaitingCounts.get(target) || 0) > 0);
+  }
+
+  function maybeSettleStaleTurnForWaitingRevival(target, currentTurn = null) {
+    if (!generating || !target || target !== conversationId || CLF_DOM.conversationId() !== target) return false;
+    if (!hasWaitingRevivalFor(target)) return false;
+    if (CLF_DOM.generating() || CLF_DOM.stopButton?.() || approvalHolding() ||
+        pendingTools > 0 || nativeBusy || goalBusy || (job && job.busy) ||
+        !CLF_DOM.composerWritable?.()) return false;
+    if (quietSince <= 0 || Date.now() - quietSince < TURN_SETTLE_MS) return false;
+    finishGeneration(quietTurn || currentTurn || generationTurn(), { outcome: 'completed' });
+    return true;
+  }
+
   function waitForRevivalSubmitReady(target, attempt, report = () => undefined) {
     if (!target || attempt?.cancelled || !alive || CLF_DOM.conversationId() !== target) return Promise.resolve(false);
+    revivalWaitingCounts.set(target, (revivalWaitingCounts.get(target) || 0) + 1);
     return new Promise((resolve) => {
       let observer = null;
       let done = false;
@@ -14476,16 +14947,28 @@
       const finish = (value) => {
         if (done) return;
         done = true;
+        const remaining = (revivalWaitingCounts.get(target) || 1) - 1;
+        if (remaining <= 0) revivalWaitingCounts.delete(target);
+        else revivalWaitingCounts.set(target, remaining);
         commandReadinessWaiters.delete(check);
         if (observer) observer.disconnect();
         resolve(value);
       };
       const check = () => {
         if (attempt?.cancelled || !alive || CLF_DOM.conversationId() !== target) return finish(false);
+        maybeSettleStaleTurnForWaitingRevival(target);
         // #882: an earlier wake that ChatGPT restored as this chat's draft is the only thing in the
         // way. Reclaim it once everything else is ready; the mutation it causes runs check again.
         if (!revivalSubmitReady(target) && revivalReadyButForDraft(target)) CLF_DOM.clearRevivalResidue?.();
-        if (!revivalSubmitReady(target)) { report(revivalWaitReason(target)); return; }
+        if (!revivalSubmitReady(target)) {
+          if (generating && !CLF_DOM.generating() && !CLF_DOM.stopButton?.() && !approvalHolding() &&
+              pendingTools === 0 && !nativeBusy && CLF_DOM.composerWritable?.()) {
+            const waitMs = quietSince > 0 ? Math.max(150, TURN_SETTLE_MS - (Date.now() - quietSince) + 150) : TURN_SETTLE_MS + 150;
+            requestUnthrottledObserve(waitMs);
+          }
+          report(revivalWaitReason(target));
+          return;
+        }
         if (flushingReadyBoundary) return;
         // Snapshot exactly what this already-finished turn left in page custody. Later observations
         // are allowed to exist independently; they must not turn this into an unbounded "queue must
@@ -15117,6 +15600,14 @@
       ), 'transient'));
     }
     const selectionConfirmedAt = Date.now();
+    if (isGeminiProvider() && modelConfirmed && boot.model) {
+      rememberGeminiRequestedSelection(
+        target || CLF_DOM.conversationId() || null,
+        boot.model,
+        boot.reasoningEffort || null,
+        boot.targetModeId || null
+      );
+    }
     const publishBootstrapSelection = async (id) => {
       if (CLF_DOM.conversationId() !== id) return;
       if (boot.type === 'resume' && boot.model) {
@@ -15276,6 +15767,10 @@
     let acceptedBootstrap = null;
     let workerSendClickedAt = null;
     let workerSendEpoch = null;
+    let bootstrapErrorText = null;
+    const preClickErrors = new WeakSet((CLF_DOM.errors?.() || []).map(err => err?.node).filter(Boolean));
+    const preClickErrorTexts = new Set((CLF_DOM.errors?.() || []).map(err => String(err?.text || '').trim()).filter(Boolean));
+    const priorConversationAtSend = !target ? conversationId : null;
     // A Gemini worker's first native user row can be accepted while its SPA
     // route is still /app. Preserve the *specific mounted node and message id*
     // proven by the one app-authorized native Send. Angular may stamp a new
@@ -15290,6 +15785,17 @@
       const found = CLF_DOM.conversationId();
       if (!found) {
         bindProbe('bind-route-missing');
+        const freshError = (CLF_DOM.errors?.() || []).find(err => {
+          const msg = String(err?.text || '').trim();
+          if (!msg || isStale(err?.node)) return false;
+          const isFresh = err?.node ? !preClickErrors.has(err.node) : !preClickErrorTexts.has(msg);
+          if (!isFresh) return false;
+          return err.blocking === true || Boolean(err.turnId) || err.recoverable === false;
+        });
+        if (freshError) {
+          bootstrapErrorText = String(freshError.text).trim().slice(0, 300);
+          return { bootstrapError: bootstrapErrorText };
+        }
         if (isGeminiProvider() && boot.type === 'worker' && geminiNativeAcceptedAt !== null) {
           // After a confirmed native click, the user row may disappear while
           // Gemini remains at /app. This is diagnostic only; no inferred ACK,
@@ -15317,7 +15823,7 @@
           : CLF_DOM.messages().find(message => message.role === 'user' &&
               matchesSubmittedBootstrap(message, boot.text));
         const sentFallback = !message && !isGeminiProvider() && boot.type === 'worker' && !target && workerSendClickedAt !== null
-          ? sentRequestSince(workerSendClickedAt, workerSendEpoch ?? epoch)
+          ? sentRequestSince(workerSendClickedAt, workerSendEpoch ?? epoch, priorConversationAtSend)
           : null;
         const resolvedMessageId = message?.id || (sentFallback?.id && sentFallback.id !== priorBootstrapUser ? sentFallback.id : null);
         if (!resolvedMessageId) { bindProbe('bind-user-missing'); return null; }
@@ -15524,7 +16030,7 @@
     // outbox's, not the app's.
     if (boot.type === 'resume') {
       const found = bootstrapConversation();
-      if (found) rememberResumeGoalPending(found, boot.id);
+      if (typeof found === 'string' && found) rememberResumeGoalPending(found, boot.id);
     }
 
     // A revival already names and repeatedly proved the exact conversation before the send.
@@ -15607,7 +16113,15 @@
         // or clicking Send again (3s on Gemini workers, 1.5s on ChatGPT workers).
         boot.type === 'worker' ? (geminiBootstrap ? 3000 : 1500) : 0);
     } while (!found && boot.type === 'worker' && alive && reportingBootstrap() && Date.now() < reportBy);
-    if (!found || !reportingBootstrap()) { bindProbe('bind-lifetime-revoked'); return; }
+    if (found && typeof found === 'object' && typeof found.bootstrapError === 'string') {
+      bindProbe('bind-provider-error');
+      return void (await fail(found.bootstrapError));
+    }
+    if (!found || typeof found !== 'string' || !reportingBootstrap()) { bindProbe('bind-lifetime-revoked'); return; }
+    if (geminiBootstrap && geminiRequestedSelection && !geminiRequestedSelection.conversationId) {
+      geminiRequestedSelection.conversationId = found;
+      if (!geminiModelReassertState.conversationId) geminiModelReassertState.conversationId = found;
+    }
     if (boot.type === 'resume') rememberResumeGoalPending(found, boot.id);
     const report = { type: 'ack', id: boot.id, status: 'sent', conversationId: found, agent, client: RUN_ID };
     const geminiCommittedAck = geminiBootstrap && (boot.type === 'worker' || boot.type === 'resume');
@@ -17059,10 +17573,13 @@
       const temporary = input.lifetime === 'temporary-planner';
       // On the newer shell an empty temporary chat is proven only by the page-model stamp, and
       // nothing else scans a document with no conversation yet: ask for one before judging.
-      const temporaryProven = async () => { await askFiber(); return CLF_DOM.temporaryChatReady(); };
-      if (temporary && temporaryPlannerPage() && !(await temporaryProven())) {
+      const temporaryProven = async () => {
         CLF_DOM.confirmTemporaryChatIntroduction();
-        await waitPageView(temporaryProven, onTarget, 3000);
+        await askFiber();
+        return CLF_DOM.temporaryChatReady();
+      };
+      if (temporary && temporaryPlannerPage() && !(await temporaryProven())) {
+        await waitPageView(temporaryProven, onTarget, 5000, 250);
       }
       if (temporary && (!temporaryPlannerPage() || !CLF_DOM.temporaryChatReady())) return fail(t(
         'content_delivery_temporary_chat_unconfirmed',
@@ -17096,6 +17613,14 @@
           'content_delivery_model_unconfirmed',
           'Requested model or reasoning could not be confirmed'
         ) + (why ? ` (${why})` : ''), limited ? undefined : 'model-unconfirmed');
+      }
+      if (gemini && !intoRunningTurn() && input.model) {
+        rememberGeminiRequestedSelection(
+          target || CLF_DOM.conversationId() || null,
+          input.model,
+          input.reasoningEffort || null,
+          input.targetModeId || null
+        );
       }
       if (gemini && !intoRunningTurn()) {
         preparationStage = 'chat-mode-selection';
@@ -17137,6 +17662,7 @@
           insertionFailure ? ` (${insertionFailure})` : ''
         ));
       const sendingTarget = submittedSendLifetime(target, forEpoch);
+      const desktopPriorConversation = !target ? conversationId : null;
       draft = CLF_DOM.captureComposerDraft(input.text, () => sendAttempted ? sendingTarget() : onTarget());
       // #744: a recovery's own text survives a composer remount before Send is authorized. The
       // lease may follow it once; after authorization a lost editor stays a failure.
@@ -17284,7 +17810,7 @@
           : mentionPlugins && !input.finishOwner && input.automation !== 'goal' && input.automation !== 'loop' && input.purpose !== 'rotation'
             ? currentPluginsMention() ?? (mentionCore ? currentCoreMention() : null)
             : mentionCore ? currentCoreMention() : null,
-      since => sentRequestSince(since, forEpoch), intoTurn);
+      since => sentRequestSince(since, forEpoch, desktopPriorConversation), intoTurn);
       // #744: one retry when the editor was replaced before anything asked to send it.
       if (!(await nativeSend()) &&
           !(!authorizing && !sendAttempted && !receipt && !draft.current() && draftCurrent() && await nativeSend())) {
@@ -17336,6 +17862,10 @@
       const witnessedSendReceipt = userSendReceipt;
       const deliveredConversation = receipt.conversation;
       sent = true;
+      if (gemini && deliveredConversation && geminiRequestedSelection && !geminiRequestedSelection.conversationId) {
+        geminiRequestedSelection.conversationId = deliveredConversation;
+        if (!geminiModelReassertState.conversationId) geminiModelReassertState.conversationId = deliveredConversation;
+      }
       if (decision) {
         decision.messageId = receipt.user.id;
         decision.conversationId = deliveredConversation;
@@ -18538,6 +19068,7 @@
     // A detached/invalidated recorder must not retain a pending owned MCP
     // settlement recheck after the replacement content script takes over.
     clearGeminiNativeSettleTimer();
+    clearGeminiArenaTimer();
     clearGeminiRevivalArmTimer();
     clearGeminiPrimeArmTimer();
     geminiNativeMcpTurn = null;
@@ -18683,6 +19214,13 @@
       geminiMcpOwnerForTest: () => ({ agent, agentCommandId, role: geminiMcpRole,
         armed: geminiNativeMcpTurn ? { commandId: geminiNativeMcpTurn.commandId, userMessageId: geminiNativeMcpTurn.userMessageId } : null }),
       dispatchGeminiNativeMcpIfSettledForTest: dispatchGeminiNativeMcpIfSettled,
+      scoreGeminiArenaCandidateForTest: scoreGeminiArenaCandidate,
+      resolveGeminiArenaIfSettledForTest: resolveGeminiArenaIfSettled,
+      setGeminiRequestedSelectionForTest: (convId, model, reasoningEffort = null, targetModeId = null) =>
+        rememberGeminiRequestedSelection(convId, model, reasoningEffort, targetModeId),
+      maybeReassertGeminiModelBeforeSendForTest: maybeReassertGeminiModelBeforeSend,
+      geminiModelReassertStateForTest: () => ({ ...geminiModelReassertState }),
+      formatGeminiMcpFailureForTest: formatGeminiMcpFailure,
       setActivityWakeForTest: (on) => {
         testActivityWake = on === true;
       }

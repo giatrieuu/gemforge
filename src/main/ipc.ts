@@ -2574,7 +2574,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     await validateInputImages(input.images ?? []);
     return sendDesktopInput(input);
   });
-  handle('sessions:outbox', async () => (await listInputs()).filter((row) => row.purpose !== 'decision'));
+  handle('sessions:outbox', async () =>
+    (await listInputs())
+      .filter((row) => row.purpose !== 'decision')
+      .map(({ deliveryText: _deliveryText, toolImages: _toolImages, ...row }) => row)
+  );
   handle('sessions:recoverLongText', async payload => recoverUnsentLongText(z.object({ id: z.string().uuid() }).strict().parse(payload).id));
   handle('sessions:reorderInputs', async (payload) => {
     const { sessionId, ids } = z.object({ sessionId: z.string().min(8).max(64), ids: z.array(z.string().uuid()).min(1).max(10000) }).parse(payload);
@@ -2983,13 +2987,18 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('swarm:worktreeCleanupList', async (): Promise<WorkerWorktreeCleanupOffer[]> => {
     try {
       if (!(await persistAgentAuthorityNow())) throw new Error('worker authority could not be persisted');
-      const candidates = await listOfferedWorkerWorktrees(getConfig().roots, managedWorktreeCleanupOffers());
+      const offers = managedWorktreeCleanupOffers();
+      const offerLabels = new Map<string, string | undefined>();
+      for (const offer of offers) {
+        const key = `${offer.runId}\u0000${offer.agentId}`;
+        if (!offerLabels.has(key)) offerLabels.set(key, offer.label);
+      }
+      const candidates = await listOfferedWorkerWorktrees(getConfig().roots, offers);
       return candidates.map(candidate => ({
         runId: candidate.runId,
         agentId: candidate.agentId,
         reason: candidate.reason,
-        label: managedWorktreeCleanupOffers().find(offer =>
-          offer.runId === candidate.runId && offer.agentId === candidate.agentId)?.label,
+        label: offerLabels.get(`${candidate.runId}\u0000${candidate.agentId}`),
         workspace: candidate.workspace,
         dirty: candidate.dirty,
         ignoredFiles: candidate.ignoredFiles,
@@ -3135,7 +3144,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       signal.throwIfAborted();
       const source = entry.decisionSourceSessionId ? await getSession(entry.decisionSourceSessionId) : null;
       const active = entry.conversationId ? await findSessionByConversation(entry.conversationId, { requireUnique: true }) : null;
-      const rawProvider = normalizeChatProvider(active?.provider ?? source?.provider ?? entry.provider);
+      const rawProvider = normalizeChatProvider(entry.provider ?? active?.provider ?? source?.provider);
       if (rawProvider === 'agy') {
         throw new Error('Browser decision prompts are not supported for AGY sessions.');
       }

@@ -935,9 +935,10 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           for (const [index, rawCommand] of rawCommands.entries()) {
             const virtualCommandPath = strayVirtualPath(rawCommand, ctx.roots);
             if (virtualCommandPath) {
+              const nativeHint = dir.remote ? '' : ` (current workdir native path: ${dir.real})`;
               return fail(
                 `INVALID_COMMAND_PATH${isBatch ? ` in command ${index + 1}` : ''}: ${virtualCommandPath} is an app virtual path, but shell commands do not understand virtual paths. ` +
-                  `Use workdir plus a relative path, or use the approved folder's native filesystem path. No command was run.`
+                  `Use workdir plus a relative path, or use the approved folder's native filesystem path${nativeHint}. No command was run.`
               );
             }
           }

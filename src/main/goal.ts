@@ -43,6 +43,7 @@
  */
 
 import { requestBrowserDecision, authorizeBrowserHelperRetry } from './session/input.js';
+import { normalizeChatProvider } from '../shared/chat-provider.js';
 import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
 import { userPromptText } from '../shared/user-prompt.js';
 import { planProgressText, type TaskProgressUpdate } from '../shared/task-progress.js';
@@ -1944,9 +1945,12 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
     // Each decision owns one Temporary Chat and the complete bounded reference.
     // Historical helper identities remain fenced, but never receive new requests.
     const prompt = render(reference, direction);
+    const sourceSession = request.sourceSessionId ? await getSession(request.sourceSessionId) : null;
+    const sourceProvider = sourceSession ? normalizeChatProvider(sourceSession.provider) : null;
     const decision = normalizeGoalDecision(await requestBrowserDecision(prompt, request.signal, {
       sourceSessionId: request.sourceSessionId, conversationId: null,
       lifetime: 'temporary-planner',
+      ...(sourceProvider !== 'chatgpt' ? { provider: 'chatgpt' as const } : {}),
       publish: request.publish,
       // Only a timeout teaches the size: a newer turn or Goal switched off also cancels a prompt.
       onSentUnanswered: () => { if (request.signal.reason?.name === 'TimeoutError') noteGoalHelperUnanswered(prompt.length); },

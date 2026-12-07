@@ -74,13 +74,35 @@ export function authoredUserMessageText(event: { inputId?: string; authoredText?
   return event.authoredText ?? (event.inputId ? userPromptText(event.message.text.trimStart()) : null) ?? event.message.text;
 }
 
-const INTERNAL_MCP_RESULT_PROMPT = /^(?:`{3,}\s*cos-mcp-result\b[\s\S]*?`{3,}\s*)+$/i;
-
 export function isInternalMcpResultPrompt(text: string): boolean {
   const normalized = String(text || '').replace(/\r\n?/g, '\n').trim();
   if (!normalized) return false;
   const candidate = normalized.replace(/\s*\[truncated\]$/i, '').trim();
-  return INTERNAL_MCP_RESULT_PROMPT.test(candidate) && /"callId"\s*:/.test(candidate) && /"ok"\s*:/.test(candidate);
+  if (!/^`{3,}[ \t]*cos-mcp-result\b/i.test(candidate)) return false;
+  if (!/"callId"\s*:/.test(candidate) || !/"ok"\s*:/.test(candidate)) return false;
+  let pos = 0;
+  const len = candidate.length;
+  while (pos < len) {
+    while (pos < len && (candidate[pos] === ' ' || candidate[pos] === '\t' || candidate[pos] === '\n')) pos++;
+    if (pos >= len) break;
+    const open = /^(`{3,})[ \t]*cos-mcp-result\b[^\n]*(?:\n|$)/i.exec(candidate.slice(pos));
+    if (!open || !open[0].endsWith('\n')) return false;
+    const fence = open[1]!;
+    let scan = pos + open[0].length;
+    let closed = false;
+    while (scan < len) {
+      let lineEnd = candidate.indexOf('\n', scan);
+      if (lineEnd < 0) lineEnd = len;
+      if (isClosingFenceLine(candidate, scan, lineEnd, 96, fence.length)) {
+        pos = lineEnd < len ? lineEnd + 1 : len;
+        closed = true;
+        break;
+      }
+      scan = lineEnd < len ? lineEnd + 1 : len;
+    }
+    if (!closed) return false;
+  }
+  return true;
 }
 
 /** Presentation/compaction only. Literal marker text from a person is still user text.
@@ -91,15 +113,31 @@ export function isInternalMcpResultMessage(event: {
   return event.kind === 'user_message' && !event.inputId && event.mcpResult === true;
 }
 
+const MAYBE_MCP_TOOL_BLOCK =
+  /"cos_mcp"\s*:\s*true\b|(?:`{3,}|~{3,})[ \t]*cos-mcp\b|^[ \t]*(?:JSON|cos-mcp)(?:[ \t]+Copy(?:[ \t]+code)?)?[ \t]*\n|^[ \t]*\/\/[ \t]*cos-mcp(?:\s|$)/im;
+
+function hasStreamingMcpHeader(body: string): boolean {
+  const head = body.trimStart().slice(0, 400);
+  if (!head) return false;
+  if (/^\/\/\s*cos-mcp(?:\s|$)/i.test(head)) return true;
+  return head.startsWith('{') && /"cos_mcp"\s*:\s*true\b/i.test(head);
+}
+
 function isMcpCallPayload(raw: string, info: string): boolean {
   const normalizedInfo = info.trim().toLowerCase();
   const trimmed = raw.trim();
   if (!trimmed) return false;
+  const hasCommentHeader = /^\/\/\s*cos-mcp(?:\s|$)/i.test(trimmed);
   if (normalizedInfo === 'cos-mcp') {
-    return /^\/\/\s*cos-mcp(?:\s|$)/i.test(trimmed) || trimmed.startsWith('{');
+    return hasCommentHeader || trimmed.startsWith('{');
   }
-  if (!/"cos_mcp"\s*:\s*true\b/i.test(trimmed)) return false;
-  const jsonText = trimmed.replace(/^\/\/\s*cos-mcp(?:\s|$)\s*/i, '').trim();
+  if (normalizedInfo !== 'json' && normalizedInfo !== '') return false;
+  const jsonText = hasCommentHeader
+    ? trimmed.replace(/^\/\/\s*cos-mcp(?:[ \t]+[^\n{]*)?(?:\n|[ \t]+)/i, '').trim()
+    : trimmed;
+  if (!jsonText.startsWith('{')) return false;
+  if (normalizedInfo === '' && hasCommentHeader) return true;
+  if (!/"cos_mcp"\s*:\s*true\b/i.test(jsonText)) return false;
   try {
     const parsed = JSON.parse(jsonText) as Record<string, unknown> | null;
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -114,28 +152,197 @@ function isMcpCallPayload(raw: string, info: string): boolean {
   return false;
 }
 
+function isClosingFenceLine(source: string, start: number, end: number, fenceChar: number, minLen: number): boolean {
+  let p = start;
+  let spaces = 0;
+  while (p < end && source.charCodeAt(p) === 32 && spaces < 3) {
+    p++;
+    spaces++;
+  }
+  let count = 0;
+  while (p < end && source.charCodeAt(p) === fenceChar) {
+    p++;
+    count++;
+  }
+  if (count < minLen) return false;
+  while (p < end) {
+    const ch = source.charCodeAt(p);
+    if (ch !== 32 && ch !== 9) return false;
+    p++;
+  }
+  return true;
+}
+
 export function stripDisplayedMcpToolBlocks(text: string): { text: string; stripped: boolean } {
-  const source = String(text || '').replace(/\r\n?/g, '\n');
+  const raw = String(text || '');
+  const source = raw.includes('\r') ? raw.replace(/\r\n?/g, '\n') : raw;
+  if (!source || !MAYBE_MCP_TOOL_BLOCK.test(source)) {
+    return { text: source, stripped: false };
+  }
+
+  const n = source.length;
+  const chunks: string[] = [];
+  let lastCopied = 0;
   let stripped = false;
-  let cleaned = source.replace(
-    /^ {0,3}(`{3,}|~{3,})\s*(cos-mcp|json)\b[^\n]*\n([\s\S]*?)\n {0,3}\1[ \t]*(?=\n|$)/gim,
-    (full, _fence, info: string, body: string) => {
-      if (!isMcpCallPayload(body, info)) return full;
-      stripped = true;
-      return '';
+  let i = 0;
+
+  while (i < n) {
+    let lineEnd = source.indexOf('\n', i);
+    if (lineEnd < 0) lineEnd = n;
+    const line = source.slice(i, lineEnd);
+
+    // 1. Fenced code blocks (closed and unclosed at EOF).
+    // Non-MCP fences (e.g. ```markdown, ```ts) are skipped intact so inner examples stay untouched.
+    const openFence = /^ {0,3}(`{3,}|~{3,})[ \t]*([^\n]*)$/.exec(line);
+    if (openFence) {
+      const fence = openFence[1]!;
+      const fenceChar = fence.charCodeAt(0);
+      const rest = openFence[2]!;
+      if (!(fenceChar === 96 && rest.includes('`'))) {
+        const info = (rest.split(/[ \t]/, 1)[0] ?? '').toLowerCase();
+        const bodyStart = lineEnd < n ? lineEnd + 1 : n;
+        let scan = bodyStart;
+        let closeStart = -1;
+        let closeEnd = -1;
+        while (scan < n) {
+          let nextEnd = source.indexOf('\n', scan);
+          if (nextEnd < 0) nextEnd = n;
+          if (isClosingFenceLine(source, scan, nextEnd, fenceChar, fence.length)) {
+            closeStart = scan;
+            closeEnd = nextEnd;
+            break;
+          }
+          scan = nextEnd < n ? nextEnd + 1 : n;
+        }
+
+        if (closeStart >= 0) {
+          const bodyEnd = closeStart > bodyStart ? closeStart - 1 : bodyStart;
+          const body = source.slice(bodyStart, bodyEnd);
+          const candidateInfo = info === 'cos-mcp' || info === 'json' || info === '';
+          if (candidateInfo && isMcpCallPayload(body, info)) {
+            chunks.push(source.slice(lastCopied, i));
+            lastCopied = closeEnd;
+            stripped = true;
+          }
+          i = closeEnd < n ? closeEnd + 1 : n;
+          continue;
+        }
+
+        // Unclosed fence at EOF (streaming partial or truncated cap).
+        const body = source.slice(bodyStart, n);
+        const stripUnclosed =
+          info === 'cos-mcp' ||
+          ((info === '' || info === 'json') && hasStreamingMcpHeader(body));
+        if (stripUnclosed) {
+          chunks.push(source.slice(lastCopied, i));
+          lastCopied = n;
+          stripped = true;
+        }
+        break;
+      }
     }
-  );
-  cleaned = cleaned.replace(
-    /(?:^|\n{1,3})(?:JSON|cos-mcp)\s*\n[ \t]*(\{[\s\S]*?\})(?=[ \t]*(?:\n\n(?:JSON|cos-mcp)\s*\n|\s*$))/gi,
-    (full, body: string) => {
-      if (!isMcpCallPayload(body, 'json')) return full;
-      stripped = true;
-      return '';
+
+    // 2. Unfenced Gemini <code-block> or bare cos_mcp JSON objects (closed and unclosed at EOF).
+    let cursor = i;
+    let headerInfo = '';
+    let explicitCosMcp = false;
+    const headerMatch = /^[ \t]*(JSON|cos-mcp)(?:[ \t]+Copy(?:[ \t]+code)?)?[ \t]*$/i.exec(line);
+    if (headerMatch && lineEnd < n) {
+      headerInfo = headerMatch[1]!.toLowerCase();
+      if (headerInfo === 'cos-mcp') explicitCosMcp = true;
+      cursor = lineEnd + 1;
     }
-  );
+
+    let commentLineEnd = source.indexOf('\n', cursor);
+    if (commentLineEnd < 0) commentLineEnd = n;
+    if (commentLineEnd < n && /^[ \t]*\/\/[ \t]*cos-mcp(?:\s|$)[^\n]*$/i.test(source.slice(cursor, commentLineEnd))) {
+      explicitCosMcp = true;
+      headerInfo = 'cos-mcp';
+      cursor = commentLineEnd + 1;
+    }
+
+    let braceStart = cursor;
+    while (braceStart < n && (source.charCodeAt(braceStart) === 32 || source.charCodeAt(braceStart) === 9)) {
+      braceStart++;
+    }
+
+    if (braceStart < n && source.charCodeAt(braceStart) === 123) {
+      const headSlice = source.slice(braceStart, Math.min(n, braceStart + 361));
+      const hasCosMcpMarker = /"cos_mcp"\s*:\s*true\b/i.test(headSlice);
+      if (explicitCosMcp || hasCosMcpMarker) {
+        let depth = 0;
+        let inString = false;
+        let escaped = false;
+        let end = -1;
+        for (let k = braceStart; k < n; k++) {
+          const ch = source.charCodeAt(k);
+          if (inString) {
+            if (escaped) {
+              escaped = false;
+            } else if (ch === 92) {
+              escaped = true;
+            } else if (ch === 34) {
+              inString = false;
+            }
+          } else if (ch === 34) {
+            inString = true;
+          } else if (ch === 123) {
+            depth++;
+          } else if (ch === 125) {
+            depth--;
+            if (depth === 0) {
+              end = k;
+              break;
+            }
+          }
+        }
+
+        if (end >= 0) {
+          const payload = source.slice(braceStart, end + 1);
+          if (isMcpCallPayload(payload, headerInfo)) {
+            let stripEnd = end + 1;
+            while (stripEnd < n && (source.charCodeAt(stripEnd) === 32 || source.charCodeAt(stripEnd) === 9)) {
+              stripEnd++;
+            }
+            chunks.push(source.slice(lastCopied, i));
+            lastCopied = stripEnd;
+            stripped = true;
+            if (stripEnd < n && source.charCodeAt(stripEnd) === 10) {
+              i = stripEnd + 1;
+            } else {
+              const nextNl = source.indexOf('\n', stripEnd);
+              i = nextNl < 0 ? n : nextNl + 1;
+            }
+            continue;
+          }
+          // Not an MCP payload; advance past the parsed object so we never rescan it.
+          const afterObjNl = source.indexOf('\n', end + 1);
+          i = afterObjNl < 0 ? n : afterObjNl + 1;
+          continue;
+        }
+
+        // EOF reached while depth > 0 (streaming partial or 64k/256k truncated apply_patch).
+        const eofPrefix = source.slice(braceStart, Math.min(n, braceStart + 4096));
+        if (
+          hasCosMcpMarker &&
+          (explicitCosMcp || /"surface"\s*:\s*"(?:core|desktop|plugins)"/i.test(eofPrefix))
+        ) {
+          chunks.push(source.slice(lastCopied, i));
+          lastCopied = n;
+          stripped = true;
+        }
+        break;
+      }
+    }
+
+    i = lineEnd < n ? lineEnd + 1 : n;
+  }
+
+  if (!stripped) return { text: source, stripped: false };
+  chunks.push(source.slice(lastCopied));
   return {
-    text: stripped ? cleaned.replace(/\n{3,}/g, '\n\n').trim() : source,
-    stripped
+    text: chunks.join('').replace(/\n{3,}/g, '\n\n').trim(),
+    stripped: true
   };
 }
 

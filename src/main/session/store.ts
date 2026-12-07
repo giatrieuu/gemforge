@@ -30,10 +30,12 @@ import { constants as fsConstants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import type {
   AssetRef,
+  GeminiModelFallbackReason,
   Handoff,
   ImageStorageClearMode,
   ImageStorageClearResult,
   ImageStorageInfo,
+  NativeObservedModel,
   NewSessionEvent,
   ReasoningEffort,
   SessionEvent,
@@ -44,7 +46,7 @@ import type {
 } from '../../shared/session.js';
 import type { WorkerAssignmentSummary } from '../../shared/session.js';
 import { APPROVAL_PROGRESS_PREFIX, APPROVAL_WAITING_TEXT } from '../../shared/approval-wait.js';
-import { continuationMarkerOf, DEFAULT_RECORDING_STORAGE_GIB, eventTokens, MAX_TOOL_RESULT_TOKENS, normalizedToolOutcome, RECORDING_STORAGE_LIMITS_GIB, storedTextTokens, workSequence, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
+import { continuationMarkerOf, DEFAULT_RECORDING_STORAGE_GIB, eventTokens, MAX_TOOL_RESULT_TOKENS, normalizedToolOutcome, REASONING_EFFORTS, RECORDING_STORAGE_LIMITS_GIB, storedTextTokens, workSequence, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
 import { applyTurnIdentity, authoredTimeOf, chronological, continuedRequestTurn, effectiveFinalTurnId, injectedUserMessage, positionOf, projectTimeline, residenceOf, settledPositionOf,
   recordedRequestTurn, responseTurnId, type Chronological, type TimelineTurns } from '../../shared/chronology.js';
 import { automaticTitle, firstTitleMessage, legacyContextTitle, legacyLabelPending, projectPageTitle, providerTitleIgnored, refreshUserTitle, userTitle } from './title.js';
@@ -154,8 +156,26 @@ let attachmentCatalogLoading: Promise<AttachmentCatalog> | null = null;
  * Ordinary event/meta ticks do not touch it.
  */
 let attachmentEpoch = 0;
+let nextSessionAttachmentEpoch = 1;
+let sessionAttachmentEpochBase = 1;
+const sessionAttachmentEpochs = new Map<string, number>();
+
+function bumpSessionAttachmentFence(sessionId: string): void {
+  sessionAttachmentEpochs.set(sessionId, ++nextSessionAttachmentEpoch);
+}
+
+function resetSessionAttachmentFences(): void {
+  sessionAttachmentEpochBase = ++nextSessionAttachmentEpoch;
+  sessionAttachmentEpochs.clear();
+}
+
 /** Reuse the ownership index's generation at disclosure boundaries. */
 export function sessionAttachmentFence(): number { return attachmentEpoch; }
+
+/** Per-session ownership fence so unrelated sessions' mutations do not invalidate this session. */
+export function sessionAttachmentFenceFor(sessionId: string): number {
+  return sessionAttachmentEpochs.get(sessionId) ?? sessionAttachmentEpochBase;
+}
 const MAX_MISSING_CONVERSATION_CACHE = 1024;
 
 function rememberMissingCurrentConversation(conversationId: string): void {
@@ -179,6 +199,7 @@ export function initSessionStore(userDataDir: string): void {
   attachmentCatalog = null;
   attachmentCatalogLoading = null;
   attachmentEpoch = 0;
+  resetSessionAttachmentFences();
   startIdleSessionEvictionTimer();
 }
 
@@ -500,6 +521,7 @@ const META_HISTORY_SEQ = '__historySeq';
 // their duplicate token/event contributions have already been removed from metadata.
 const META_CANONICAL_PROJECTION = '__canonicalProjection';
 const META_TOKEN_ESTIMATE = '__tokenEstimate';
+const META_TOKEN_ESTIMATE_VERSION = 2;
 type PersistedSummary = SessionSummary & { [META_HISTORY_SEQ]?: number; [META_CANONICAL_PROJECTION]?: number; [META_TOKEN_ESTIMATE]?: number };
 interface MetaCheckpoint {
   summary: SessionSummary;
@@ -610,7 +632,12 @@ function clearPendingMetaFlush(entry: OpenSession): void {
 }
 
 async function writeSummary(summary: SessionSummary, historySeq: number, cachedCurrentJson?: string): Promise<string> {
-  const persisted: PersistedSummary = { ...summary, [META_HISTORY_SEQ]: historySeq, [META_CANONICAL_PROJECTION]: 1, [META_TOKEN_ESTIMATE]: 1 };
+  const persisted: PersistedSummary = {
+    ...summary,
+    [META_HISTORY_SEQ]: historySeq,
+    [META_CANONICAL_PROJECTION]: 1,
+    [META_TOKEN_ESTIMATE]: META_TOKEN_ESTIMATE_VERSION
+  };
   const serialized = JSON.stringify(persisted, null, 2);
   if (cachedCurrentJson !== undefined && serialized === cachedCurrentJson) {
     return serialized;
@@ -1386,24 +1413,32 @@ async function readDurableSnapshot(id: string): Promise<DurableSessionSnapshot |
   }
 }
 
-async function readAuthoritativeSummary(id: string): Promise<SessionSummary | null> {
+async function readAuthoritativeSummaryWithMessages(
+  id: string
+): Promise<{ summary: SessionSummary; messages: Map<string, CanonicalEvent> | null } | null> {
   assertSessionId(id);
   const live = open.get(id);
-  if (live) return live.summary;
+  if (live) return { summary: live.summary, messages: live.messages };
   const becomingLive = opening.get(id);
-  if (becomingLive) return (await becomingLive).summary;
+  if (becomingLive) {
+    const opened = await becomingLive;
+    return { summary: opened.summary, messages: opened.messages };
+  }
   if (!reconciling.has(id)) {
     const fresh = await tryReadFreshCatalogSummary(id);
     const nowOpen = open.get(id);
-    if (nowOpen) return { ...nowOpen.summary };
+    if (nowOpen) return { summary: { ...nowOpen.summary }, messages: nowOpen.messages };
     if (fresh) {
       const diskLastSeq = await lastSeqOnDisk(id).catch(() => -1);
       const openedDuringSeq = open.get(id);
-      if (openedDuringSeq) return { ...openedDuringSeq.summary };
+      if (openedDuringSeq) return { summary: { ...openedDuringSeq.summary }, messages: openedDuringSeq.messages };
       const nowOpening = opening.get(id);
-      if (nowOpening) return { ...(await nowOpening).summary };
+      if (nowOpening) {
+        const opened = await nowOpening;
+        return { summary: { ...opened.summary }, messages: opened.messages };
+      }
       if (diskLastSeq >= 0 && diskLastSeq <= fresh.historySeq && (fresh.hasCanonical || diskLastSeq === fresh.historySeq)) {
-        return fresh.summary;
+        return { summary: fresh.summary, messages: null };
       }
     }
   }
@@ -1415,7 +1450,11 @@ async function readAuthoritativeSummary(id: string): Promise<SessionSummary | nu
   if (snapshot.reconciled && (attachmentCatalog || attachmentCatalogLoading)) {
     publishAttachmentSummary(snapshot.summary);
   }
-  return snapshot.summary;
+  return { summary: snapshot.summary, messages: snapshot.messages };
+}
+
+async function readAuthoritativeSummary(id: string): Promise<SessionSummary | null> {
+  return (await readAuthoritativeSummaryWithMessages(id))?.summary ?? null;
 }
 
 async function ensureOpen(id: string): Promise<OpenSession> {
@@ -2413,7 +2452,10 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
   // /activity is an incremental feed. Canonical messages use their latest revision seq for
   // the cursor while preserving their first-appearance time/origin for chronology.
   const active = open.get(sessionId);
-  const timeline = active?.summary ?? (await readAuthoritativeSummary(sessionId));
+  const authoritative = active
+    ? { summary: active.summary, messages: active.messages }
+    : await readAuthoritativeSummaryWithMessages(sessionId);
+  const timeline = authoritative?.summary ?? null;
   const activeTailVerified = Boolean(
     sessionTailCacheEnabled &&
     options.from === undefined && active && active.activityHydrated && active.journalStatKnown &&
@@ -2471,8 +2513,10 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
   }, kindNeedles);
   damaged += oversized;
   // Read the canonical overlay after the asynchronous scan, just as after the old whole-file
-  // read. A message revised while the journal is read must still replace its legacy snapshots.
-  const messages = active?.messages ?? (await readCanonicalMessages(sessionId));
+  // read. A message revised while the journal is read must still replace its legacy snapshots;
+  // on a cold read that already reconstructed a durable snapshot, reuse its messages directly
+  // instead of reading every canonical shard a second time.
+  const messages = open.get(sessionId)?.messages ?? authoritative?.messages ?? (await readCanonicalMessages(sessionId));
   const out = journal.filter(parsed => {
     // Once a message has a canonical record, a pre-1.8 append-only snapshot with the same
     // ChatGPT identity is legacy journal history, not another transcript item.
@@ -2500,6 +2544,21 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
     return chronological(projectTimeline(page, timeline?.timelineTurns, timeline?.requestTurns, messages.values()));
   }
   return chronological(projectTimeline(out, timeline?.timelineTurns, timeline?.requestTurns, messages.values())).slice(0, limit);
+}
+
+const USAGE_EVENT_KINDS: readonly SessionEvent['kind'][] = [
+  'session_start',
+  'user_message',
+  'assistant_message',
+  'chat_error',
+  'note',
+  'agent_message',
+  'tool_call'
+];
+
+/** Token-bearing and attribution-bearing events for usage overview without parsing progress/page noise. */
+export function readUsageEvents(sessionId: string): Promise<SessionEvent[]> {
+  return readEvents(sessionId, { kinds: USAGE_EVENT_KINDS });
 }
 
 /** A bounded line scan, including torn/oversized legacy lines and UTF-8 split across blocks. */
@@ -3748,6 +3807,21 @@ function normalizeSummary(id: string, raw: string): MetaCheckpoint | null {
         typeof selected.conversationId !== 'string' || typeof selected.model !== 'string' ||
         !/^[a-zA-Z0-9 ._-]{1,80}$/.test(selected.model) || !Number.isFinite(selected.observedAt))) {
       delete publicSummary.selectedModel;
+    } else if (selected?.nativeObserved !== undefined) {
+      const obs = selected.nativeObserved;
+      const validFallbackReason =
+        obs?.fallbackReason === undefined ||
+        obs.fallbackReason === 'high_demand' ||
+        obs.fallbackReason === 'picker_drift' ||
+        obs.fallbackReason === 'mode_disabled';
+      const validEffort =
+        obs?.reasoningEffort === undefined ||
+        (typeof obs.reasoningEffort === 'string' && REASONING_EFFORTS.includes(obs.reasoningEffort as ReasoningEffort));
+      if (!obs || typeof obs !== 'object' ||
+          typeof obs.model !== 'string' || !/^[a-zA-Z0-9 ._-]{1,80}$/.test(obs.model) ||
+          !Number.isFinite(obs.observedAt) || !validFallbackReason || !validEffort) {
+        delete selected.nativeObserved;
+      }
     }
     const lastToolActivity = publicSummary.lastToolActivity;
     if (lastToolActivity !== undefined && lastToolActivity !== null && (
@@ -3793,7 +3867,7 @@ function normalizeSummary(id: string, raw: string): MetaCheckpoint | null {
     return {
       historySeq,
       canonicalProjectionCurrent: canonicalProjection === 1,
-      tokenEstimateCurrent: tokenEstimate === 1,
+      tokenEstimateCurrent: tokenEstimate === META_TOKEN_ESTIMATE_VERSION,
       outcomeCountersMissing,
       activityBoundaryMissing,
       workerLineMissing,
@@ -4048,6 +4122,7 @@ function publishCachedSummary(summary: SessionSummary, reorder: boolean): void {
 /** Update the derived index only after an attachment mutation is durable. */
 function publishAttachmentSummary(summary: SessionSummary): void {
   attachmentEpoch += 1;
+  bumpSessionAttachmentFence(summary.id);
   missingCurrentConversations.delete(summary.conversationId ?? '');
   const catalog = attachmentCatalog;
   if (!catalog) return;
@@ -4060,6 +4135,7 @@ function publishAttachmentSummary(summary: SessionSummary): void {
 /** Remove one durable session from the derived ownership index. */
 function publishAttachmentRemoval(sessionId: string): void {
   attachmentEpoch += 1;
+  bumpSessionAttachmentFence(sessionId);
   const catalog = attachmentCatalog;
   if (!catalog) return;
   const previous = catalog.summaries.get(sessionId);
@@ -4071,6 +4147,7 @@ function publishClosedSummary(summary: SessionSummary): void {
   // If the first catalog pass already read this row before close, force that in-flight snapshot
   // to retry. Once a catalog exists, this is just one binary-positioned row update.
   attachmentEpoch += 1;
+  bumpSessionAttachmentFence(summary.id);
   publishCachedSummary(summary, true);
 }
 
@@ -5042,22 +5119,54 @@ export async function clearSessionName(id: string): Promise<void> {
 /** Persist current provider selection independently of recording/history replay. */
 export async function observeSessionModel(
   id: string, conversationId: string, model: string, observedAt: number,
-  reasoningEffort?: ReasoningEffort
+  reasoningEffort?: ReasoningEffort,
+  fallbackInfo?: { fallback?: boolean; fallbackReason?: GeminiModelFallbackReason }
 ): Promise<void> {
   if (!/^[a-zA-Z0-9 ._-]{1,80}$/.test(model) || !Number.isFinite(observedAt)) return;
   const entry = await ensureOpen(id);
   await enqueueSessionOperation(entry, 'model-selection', async () => {
     // Late old-document reports cannot change the replacement's policy. Repeated observations
     // and delayed delivery receipts cannot overwrite a newer provider selection either.
-    if (entry.summary.conversationId !== conversationId ||
-        observedAt < (entry.summary.selectedModel?.observedAt ?? 0)) return;
-    const selectedModel = { conversationId, model, observedAt, ...(reasoningEffort ? { reasoningEffort } : {}) };
+    const previous = entry.summary.selectedModel;
+    const latestObservedAt = Math.max(previous?.observedAt ?? 0, previous?.nativeObserved?.observedAt ?? 0);
+    if (entry.summary.conversationId !== conversationId || observedAt < latestObservedAt) return;
+    let selectedModel: NonNullable<SessionSummary['selectedModel']>;
+    if (fallbackInfo?.fallback === true) {
+      const nativeObserved: NativeObservedModel = {
+        model,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(fallbackInfo.fallbackReason ? { fallbackReason: fallbackInfo.fallbackReason } : {}),
+        observedAt
+      };
+      selectedModel = previous?.conversationId === conversationId
+        ? {
+            conversationId,
+            model: previous.model,
+            observedAt,
+            ...(previous.reasoningEffort ? { reasoningEffort: previous.reasoningEffort } : {}),
+            nativeObserved
+          }
+        : {
+            conversationId,
+            model,
+            observedAt,
+            ...(reasoningEffort ? { reasoningEffort } : {}),
+            nativeObserved
+          };
+    } else {
+      selectedModel = {
+        conversationId,
+        model,
+        observedAt,
+        ...(reasoningEffort ? { reasoningEffort } : {})
+      };
+    }
     if (JSON.stringify(entry.summary.selectedModel) === JSON.stringify(selectedModel)) return;
     const staged = { ...entry.summary, selectedModel };
     entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     entry.summary = staged;
     clearPendingMetaFlush(entry);
-    publishAttachmentSummary(staged);
+    publishCachedSummary(staged, false);
   });
 }
 
@@ -5110,7 +5219,7 @@ export async function markProjectNote(id: string, projectId: string): Promise<bo
     entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     entry.summary = staged;
     clearPendingMetaFlush(entry);
-    publishAttachmentSummary(staged);
+    publishCachedSummary(staged, false);
     return true;
   });
 }
@@ -5124,7 +5233,7 @@ export async function clearProjectNote(id: string): Promise<void> {
     entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     entry.summary = staged;
     clearPendingMetaFlush(entry);
-    publishAttachmentSummary(staged);
+    publishCachedSummary(staged, false);
   });
 }
 
@@ -5189,7 +5298,7 @@ export async function recordWorkerAssignment(assignment: WorkerAssignmentSummary
     entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     entry.summary = staged;
     clearPendingMetaFlush(entry);
-    publishAttachmentSummary(staged);
+    publishCachedSummary(staged, false);
   });
 }
 
@@ -6352,6 +6461,7 @@ export function resetSessionStoreForTests(): void {
   attachmentCatalog = null;
   attachmentCatalogLoading = null;
   attachmentEpoch = 0;
+  resetSessionAttachmentFences();
 }
 
 /** Test seam: puts the store back to never having been told where to write. */
@@ -6370,4 +6480,5 @@ export function unsetSessionRootForTests(): void {
   attachmentCatalog = null;
   attachmentCatalogLoading = null;
   attachmentEpoch = 0;
+  resetSessionAttachmentFences();
 }

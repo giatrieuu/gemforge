@@ -85,7 +85,7 @@
   /** ChatGPT's own turn anchors, which is where a turn's message model hangs. */
   // Shell anchors and typed items adapted from @ehkogh's #318. Keep one wire format.
   const LEGACY_TURN_SECTION = 'section[data-testid^="conversation-turn"], [data-testid^="conversation-turn"]';
-  const SHELL_TURN = '[data-app-shell-main-surface] [data-thread-find-target="conversation"] [data-turn-key], [data-app-shell-main-surface] [data-turn-key], [data-thread-find-target="conversation"] [data-turn-key], main [data-turn-key]';
+  const SHELL_TURN = '[data-app-shell-main-surface] [data-thread-find-target="conversation"] [data-turn-key], [data-app-shell-main-surface] [data-turn-key], [data-thread-find-target="conversation"] [data-turn-key], main [data-turn-key], [data-app-shell-page-surface] [data-turn-key], [role="main"] [data-turn-key], #thread [data-turn-key]';
   const SEARCH_TURN_ANCHOR = '[data-chatgpt-search-unit-key$=":user"]';
   const SEARCH_TURN_UNIT = '[data-chatgpt-search-unit-key]';
   const TURN_SECTION = `${LEGACY_TURN_SECTION}, ${SHELL_TURN}, ${SEARCH_TURN_ANCHOR}`;
@@ -2309,13 +2309,60 @@
   }
 
   const nonFallbackTurnKey = value => (value && !/^fallback-turn-\d+$/.test(value) ? value : null);
-  function entryProvesTurnKey(entry, key) {
+  function shellEntryIndex(fiber, entry) {
+    for (let at = fiber, up = 0; at && up < 40; up++, at = at.return) {
+      const list = at.memoizedProps?.entries;
+      if (!Array.isArray(list)) continue;
+      const matches = list.reduce((found, item, idx) =>
+        item === entry || (item?.id && item.id === entry.id) ? [...found, idx] : found, []);
+      if (matches.length === 1) return matches[0];
+    }
+    return -1;
+  }
+  function entryProvesTurnKey(entry, key, entryFiber = null) {
     if (!entry || !key) return false;
-    if (entry.id === key) return true;
+    if (entry.id === key || str(entry.turnKey) === key || str(entry.key) === key) return true;
+    if (entryFiber && str(entryFiber.key) === key) return true;
     const turn = entry.turn;
     if (!turn) return false;
+    if (str(turn.id) === key || str(turn.turnId) === key) return true;
     if (Array.isArray(turn.messageIds) && turn.messageIds.includes(key)) return true;
     return Array.isArray(turn.items) && turn.items.some(it => it && (str(it.messageId) === key || str(it.serverMessageId) === key));
+  }
+  function entryConflictsWithOtherKeys(entry, otherKeys, entryFiber = null) {
+    if (!entry || !otherKeys || otherKeys.size === 0) return false;
+    for (const candidate of [entry.id, str(entry.turnKey), str(entry.key), entryFiber ? str(entryFiber.key) : null, str(entry.turn?.id), str(entry.turn?.turnId)]) {
+      if (candidate && otherKeys.has(candidate)) return true;
+    }
+    if (Array.isArray(entry.turn?.messageIds)) {
+      for (const mid of entry.turn.messageIds) {
+        if (typeof mid === 'string' && otherKeys.has(mid)) return true;
+      }
+    }
+    if (Array.isArray(entry.turn?.items)) {
+      for (const it of entry.turn.items) {
+        if (!it) continue;
+        const mid = str(it.messageId);
+        const smid = str(it.serverMessageId);
+        if ((mid && otherKeys.has(mid)) || (smid && otherKeys.has(smid))) return true;
+      }
+    }
+    return false;
+  }
+  function sectionDomProvesEntry(section, entry, entryFiber) {
+    if (!section || !entry) return false;
+    for (const el of section.querySelectorAll('[data-message-id], [data-chatgpt-selection-message-id], [data-chatgpt-search-message-ids]')) {
+      if (el.closest?.('[data-turn-key]') !== section) continue;
+      const direct = str(el.getAttribute('data-message-id')) || str(el.getAttribute('data-chatgpt-selection-message-id'));
+      if (direct && entryProvesTurnKey(entry, direct, entryFiber)) return true;
+      const listed = String(el.getAttribute('data-chatgpt-search-message-ids') || '').trim();
+      if (listed) {
+        for (const token of listed.split(/\s+/)) {
+          if (token && entryProvesTurnKey(entry, token, entryFiber)) return true;
+        }
+      }
+    }
+    return false;
   }
 
   function shellTurnSource(fiber, section, turnId, keys = {}) {
@@ -2326,17 +2373,32 @@
     }
     if (!entry) return null;
     if (keys.status) keys.status.foundEntry = true;
-    if (!Array.isArray(entry.turn?.items) || entry.turn.items.length > MAX_TURN_ITEMS) return null;
+    const reject = (flag = 'rejected') => {
+      if (keys.status) keys.status[flag] = true;
+      return null;
+    };
+    if (!Array.isArray(entry.turn?.items) || entry.turn.items.length > MAX_TURN_ITEMS) return reject();
     const searchTurnKey = keys.searchTurnKey !== undefined ? keys.searchTurnKey : nonFallbackTurnKey(turnId);
     const turnKey = keys.turnKey !== undefined ? keys.turnKey : null;
+    const rawTurnKey = keys.rawTurnKey ?? null;
     const rawSearchTurnKey = keys.rawSearchTurnKey ?? null;
+    const otherExplicitKeys = keys.otherExplicitKeys ?? null;
     if (searchTurnKey) {
-      if (entry.id !== searchTurnKey) return null;
+      if (entry.id !== searchTurnKey) return reject('keyMismatch');
     } else if (turnKey) {
-      if (!entryProvesTurnKey(entry, turnKey)) return null;
+      if (!entryProvesTurnKey(entry, turnKey, entryFiber)) return reject('keyMismatch');
     } else {
-      // Never adopt an ancestor shell entry with zero real DOM-to-entry identity key.
-      return null;
+      const fbMatch = /^fallback-turn-(\d+)$/.exec(rawTurnKey || '');
+      if (!fbMatch) return reject();
+      if (entryConflictsWithOtherKeys(entry, otherExplicitKeys, entryFiber)) return reject('keyMismatch');
+      const wantedIndex = Number(fbMatch[1]);
+      const actualIndex = shellEntryIndex(entryFiber, entry);
+      if (actualIndex >= 0) {
+        if (actualIndex !== wantedIndex) return reject('keyMismatch');
+      } else if (!sectionDomProvesEntry(section, entry, entryFiber)) {
+        // Never adopt an ancestor shell entry with zero real DOM-to-entry identity key or entries index proof.
+        return reject();
+      }
     }
     const place = shellQuestionPlace(entryFiber, entry, section);
     const messages = [], calls = [], slots = [], seen = new Set(), callSources = new Map(), executionIds = [], images = new Map(), generatedImages = [];
@@ -2391,7 +2453,7 @@
       if (item?.type === 'user-message' || item?.type === 'assistant-message') {
         const user = item.type === 'user-message', id = str(item.messageId) || (user ? str(item.serverMessageId) : null);
         if (!id) continue;
-        if (!remember(id) || (user && item.serverMessageId && item.messageId && item.serverMessageId !== item.messageId)) return null;
+        if (!remember(id) || (user && item.serverMessageId && item.messageId && item.serverMessageId !== item.messageId)) return reject();
         const role = user ? 'user' : 'assistant', text = user ? item.message : shellItemText(item);
         const final = !user && item.phase === 'final_answer';
         if (final) lastAnswer = item;
@@ -2445,7 +2507,7 @@
           // (the top-level items) always are, so a long turn can still end (#2157). Their identities are
           // still checked, so a repeated one refuses the turn however far down it sits.
           if (++work > MAX_ROWS) {
-            if (work > MAX_TURN_ITEMS) return null;
+            if (work > MAX_TURN_ITEMS) return reject();
             if (step?.type === 'assistant-message') messagesComplete = false;
             if (step?.type === 'generated-image') {
               anyImageSkipped = true;
@@ -2454,7 +2516,7 @@
             const counted = step?.type === 'dynamic-tool-call' ? step.tool === 'exec'
               : step?.type === 'mcp-tool-call' && ownServerName(step.invocation?.server);
             const spare = counted ? str(step.callId) : null;
-            if (spare && !remember(spare)) return null;
+            if (spare && !remember(spare)) return reject();
             continue;
           }
           if (step?.type === 'generated-image') {
@@ -2481,7 +2543,7 @@
           if (step?.type === 'dynamic-tool-call' && step.tool === 'exec') {
             const id = str(step.callId);
             if (!id) continue;
-            if (!remember(id)) return null; // a repeated identity is never trusted
+            if (!remember(id)) return reject(); // a repeated identity is never trusted
             if (executionIds.length >= MAX_CALLS) continue;
             executionIds.push(id);
             continue;
@@ -2489,7 +2551,7 @@
           if (step?.type !== 'mcp-tool-call' || !ownServerName(step.invocation?.server)) continue;
           const id = str(step.callId), tool = toolName(step.invocation?.tool);
           if (!id || !tool) continue;
-          if (!remember(id)) return null;
+          if (!remember(id)) return reject();
           if (calls.length >= MAX_CALLS) continue;
           calls.push({ messageId: id, tool, order: calls.length, answered: step.completed === true, requestId: null, createTime: null });
           callSources.set(id, { id: str(step.widgetStateSource?.messageId), server: step.invocation.server });
@@ -2498,7 +2560,7 @@
     }
     // Media may share a provider message with other media, never an authored row
     // or local call. Keep malformed cross-kind identities out of the whole scan.
-    if ([...images.keys()].some(item => seen.has(item.chatGptMessageId))) return null;
+    if ([...images.keys()].some(item => seen.has(item.chatGptMessageId))) return reject();
     // Image-only answers have no assistant final item, whether placed at the top level or
     // inside a completed working group. Every group, image and the turn itself must finish.
     const imageAnswer = lastAnswer?.type === 'generated-image';
@@ -2566,9 +2628,9 @@
         continue;
       }
       const isShell = Boolean(section.matches?.(SHELL_TURN));
-      let id, turnKey = null, searchTurnKey = null, rawSearchTurnKey = null;
+      let id, turnKey = null, searchTurnKey = null, rawTurnKey = null, rawSearchTurnKey = null;
       if (isShell) {
-        const rawTurnKey = str(section.getAttribute('data-turn-key'));
+        rawTurnKey = str(section.getAttribute('data-turn-key'));
         rawSearchTurnKey = str(section.querySelector('[data-content-search-turn-key]')?.getAttribute('data-content-search-turn-key'));
         turnKey = nonFallbackTurnKey(rawTurnKey);
         searchTurnKey = nonFallbackTurnKey(rawSearchTurnKey);
@@ -2578,7 +2640,7 @@
       }
       const previous = groups[groups.length - 1];
       if (!isShell && id && previous && !previous.shell && previous.turnId === id) previous.sections.push(section);
-      else groups.push({ turnId: id, turnKey, searchTurnKey, rawSearchTurnKey, shell: isShell, sections: [section], fiberSection: section, search: false });
+      else groups.push({ turnId: id, turnKey, searchTurnKey, rawTurnKey, rawSearchTurnKey, shell: isShell, sections: [section], fiberSection: section, search: false });
     }
     // Keep the latest user/assistant boundary even while reading older history.
     // Visible groups share the remaining slots; no additional scan lifecycle.
@@ -2602,6 +2664,11 @@
     }
     for (let at = groups.length - 1; at >= 0 && selected.size < MAX_TURNS; at--) selected.add(at);
     const responseBudget = { remaining: MAX_RESPONSE_TEXT };
+    const allExplicitKeys = new Set();
+    for (const g of groups) {
+      if (g.turnKey) allExplicitKeys.add(g.turnKey);
+      if (g.searchTurnKey) allExplicitKeys.add(g.searchTurnKey);
+    }
     for (const at of [...selected].sort((a, b) => a - b)) {
       const group = groups[at];
       const section = group.fiberSection || group.sections[0];
@@ -2610,12 +2677,18 @@
         const fiber = fiberOf(section);
         if (!fiber) continue;
         const isShellSection = Boolean(section.matches?.(SHELL_TURN));
-        const shellStatus = { foundEntry: false };
+        const shellStatus = { foundEntry: false, keyMismatch: false, rejected: false };
+        let otherExplicitKeys = null;
+        if (isShellSection && !group.turnKey && !group.searchTurnKey && allExplicitKeys.size > 0) {
+          otherExplicitKeys = allExplicitKeys;
+        }
         const shell = isShellSection
           ? shellTurnSource(fiber, section, group.turnId, {
             turnKey: group.turnKey ?? null,
             searchTurnKey: group.searchTurnKey ?? null,
+            rawTurnKey: group.rawTurnKey ?? null,
             rawSearchTurnKey: group.rawSearchTurnKey ?? null,
+            otherExplicitKeys,
             status: shellStatus
           })
           : null;
@@ -2624,8 +2697,8 @@
         let messages = shell ? shell.messages : viewTurn ? messagesFromTurnView(viewTurn) : null;
         if (isShellSection && !shell) {
           // Fail closed whenever a shell entry existed and was rejected (mismatched key, duplicate id,
-          // size cap, cross-kind image id), or when an explicit non-fallback search key was present.
-          if (shellStatus.foundEntry || group.searchTurnKey) continue;
+          // size cap, unproven ancestor, cross-kind image id), or when an explicit non-fallback search key was present.
+          if (shellStatus.foundEntry || shellStatus.keyMismatch || shellStatus.rejected || Boolean(group.searchTurnKey)) continue;
           viewTurn = turnViewOf(fiber);
           if (!viewTurn) {
             const searchAnchor = section.querySelector?.(SEARCH_TURN_ANCHOR);
@@ -2982,16 +3055,17 @@
   function temporaryModeSnapshot() {
     const answers = new Set();
     const buttons = [];
-    for (const button of document.querySelectorAll('button')) {
-      if (!button.closest(`${OWN_SURFACES},form,[data-turn-key],[data-testid^="conversation-turn"],nav,aside`) &&
-          button.getClientRects().length > 0) {
+    const allowZeroRect = document.visibilityState === 'hidden';
+    for (const button of document.querySelectorAll('button, [role="button"], [role="switch"]')) {
+      if (!button.closest(`${OWN_SURFACES},form,[data-turn-key],[data-testid^="conversation-turn"],nav,aside,[role="dialog"],[hidden],[aria-hidden="true"],[inert]`) &&
+          (button.getClientRects().length > 0 || allowZeroRect)) {
         buttons.push(button);
-        if (buttons.length >= 40) break;
+        if (buttons.length >= 60) break;
       }
     }
     for (const button of buttons) {
       let at = fiberOf(button);
-      for (let up = 0; at && up < 12; up++, at = at.return) {
+      for (let up = 0; at && up < 40; up++, at = at.return) {
         const props = at.memoizedProps;
         if (props && typeof props === 'object' && typeof props.isTemporaryChat === 'boolean') { answers.add(props.isTemporaryChat); break; }
       }

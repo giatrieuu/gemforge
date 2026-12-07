@@ -6,6 +6,7 @@
  * agree on exactly.
  */
 import { workerOwnTask } from './worker-brief.js';
+import { isInternalMcpResultPrompt, stripDisplayedMcpToolBlocks } from './user-prompt.js';
 
 /** Where an event came from. The extension is untrusted UI observation; mcp is ours. */
 export type EventSource = 'extension' | 'mcp' | 'app';
@@ -685,6 +686,15 @@ export function originTitle(origin: SessionOrigin, source: string | null): strin
   return from ? `${RESUMED_PREFIX}${from}` : 'Resumed session';
 }
 
+export type GeminiModelFallbackReason = 'high_demand' | 'picker_drift' | 'mode_disabled';
+
+export interface NativeObservedModel {
+  model: string;
+  reasoningEffort?: ReasoningEffort;
+  fallbackReason?: GeminiModelFallbackReason;
+  observedAt: number;
+}
+
 export interface SessionSummary {
   /** Native chat frontend fixed when this local session is accepted; legacy summaries normalize to ChatGPT. */
   provider?: import('./chat-provider.js').ChatProvider;
@@ -702,7 +712,13 @@ export interface SessionSummary {
    */
   autoTitle?: { title: string; source: 'fallback' | 'provider' };
   /** Latest proven native picker selection; scoped to its frontend, never worker creation intent. */
-  selectedModel?: { conversationId: string; model: string; observedAt: number; reasoningEffort?: ReasoningEffort };
+  selectedModel?: {
+    conversationId: string;
+    model: string;
+    observedAt: number;
+    reasoningEffort?: ReasoningEffort;
+    nativeObserved?: NativeObservedModel;
+  };
   /** Explicit local project; durable across frontend conversation replacement. */
   projectId?: string;
   /** Changes when the durable project binding changes; old G2 references cannot
@@ -1286,17 +1302,27 @@ export function storedTextTokens(value: StoredText): number {
 /** Local estimation policy for one MCP return, independent of recorder/transport limits. */
 export const MAX_TOOL_RESULT_TOKENS = 10_000;
 
+const MAYBE_DISPLAYED_MCP_TOOL_BLOCK =
+  /"cos_mcp"\s*:\s*true\b|(?:`{3,}|~{3,})[ \t]*cos-mcp\b|^[ \t]*(?:JSON|cos-mcp)(?:[ \t]+Copy(?:[ \t]+code)?)?[ \t]*\r?\n|^[ \t]*\/\/[ \t]*cos-mcp(?:\s|$)/im;
+
 /** Token weight of recorded context; previews, assets and HTML are not extra context. */
 export function eventTokens(event: SessionEvent): number {
   switch (event.kind) {
     case 'user_message':
+      if (event.mcpResult === true || (!event.inputId && isInternalMcpResultPrompt(event.message.text))) return 0;
       return Math.max(
         storedTextTokens(event.message),
         Number.isFinite(event.wireTokenEstimate) ? Math.max(0, Math.floor(event.wireTokenEstimate!)) : 0
       );
-    case 'assistant_message':
+    case 'assistant_message': {
       if (event.retracted === true) return 0;
+      const text = event.message.text;
+      if (text && MAYBE_DISPLAYED_MCP_TOOL_BLOCK.test(text)) {
+        const stripped = stripDisplayedMcpToolBlocks(text);
+        if (stripped.stripped) return stripped.text ? estimateTokens(stripped.text) : 0;
+      }
       return storedTextTokens(event.message);
+    }
     case 'chat_error':
     case 'note':
       return storedTextTokens(event.message);

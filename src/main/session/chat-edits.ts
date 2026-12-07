@@ -1,6 +1,6 @@
 import { committedResumeAncestorsFromSummary, workSequence, type ChatEdit, type ChatEdits, type SessionEvent, type SessionSummary } from '../../shared/session.js';
 import { logInfo } from '../logger.js';
-import { projectRestoreTarget } from '../project-files.js';
+import { createProjectFileBatchContext, projectRestoreTarget, type ProjectFileBatchContext } from '../project-files.js';
 import { getProject, projectWorkspace } from '../projects.js';
 import { getSession, readRecentEvents } from './store.js';
 
@@ -36,9 +36,13 @@ function relativePath(path: unknown, prefix: string): string | null {
 }
 
 /** Metadata only. Missing paths keep their history; no live file bytes enter this view. */
-async function fileState(projectId: string, path: string): Promise<'changed' | 'missing' | 'unavailable'> {
+async function fileState(
+  projectId: string,
+  path: string,
+  batch?: ProjectFileBatchContext | null
+): Promise<'changed' | 'missing' | 'unavailable'> {
   try {
-    const target = await projectRestoreTarget(projectId, path);
+    const target = batch ? await batch.restoreTarget(path) : await projectRestoreTarget(projectId, path);
     return target.kind === 'file' ? 'changed' : target.kind === null ? 'missing' : 'unavailable';
   } catch { return 'unavailable'; }
 }
@@ -64,8 +68,9 @@ export async function readChatEdits(sessionId: string, projectId: string): Promi
     }
     if (files.size > MAX_ROWS) break;
   }
+  const batch = files.size > 0 ? await createProjectFileBatchContext(projectId).catch(() => null) : null;
   const rows = await Promise.all([...files.values()].slice(0, MAX_ROWS).map(async ({ deleted, ...row }): Promise<ChatEdit> => {
-    const state = await fileState(projectId, row.path);
+    const state = await fileState(projectId, row.path, batch);
     return { ...row, state: state === 'missing' && deleted ? 'deleted' : state,
       reviewable: row.reviewable && state !== 'unavailable' };
   }));

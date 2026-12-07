@@ -1922,6 +1922,23 @@ function parkRun(run: Run | null, reason: string): boolean {
   if (!run || workingWorkers(run).length > 0) return false;
   const current = run;
   releasePrimeWorkspace(current.primeConversationId, current.runId);
+  for (const agent of current.agents.values()) {
+    if (
+      agent.info.role === 'worker' &&
+      (agent.info.state === 'finished' || agent.info.state === 'failed') &&
+      !agent.info.revivable &&
+      agent.info.awaitingAck === 0 &&
+      !nativeRevivalUncertain(agent) &&
+      !agent.queue.some(
+        (message) => unpublishedMessages.has(message) || (message.expiredRevival && message.ackedAt === null)
+      )
+    ) {
+      if (agent.queue.length > 0) {
+        agent.queue = [];
+        recount(agent);
+      }
+    }
+  }
   dormantRuns.set(familyKey(current), {
     formerRunIds: current.formerRunIds,
     setupProfileId: current.setupProfileId,
@@ -5988,8 +6005,11 @@ export interface SwarmSnapshot {
  * The immediate snapshot includes accepted finish overlays while the ordinary snapshot omits
  * them, so a failed staged finish can never leak an offer into a debounced disk write.
  */
-function collectManagedWorktreeCleanupOffers(groups: readonly (readonly SerializedAgent[])[]): ManagedWorktreeCleanupOffer[] {
-  const offers = new Map(managedWorktreeCleanupHistory);
+function collectManagedWorktreeCleanupOffers(
+  groups: readonly Iterable<{ readonly info: AgentInfo }>[]
+): ManagedWorktreeCleanupOffer[] {
+  const offers = new Map<string, ManagedWorktreeCleanupOffer>();
+  for (const [key, offer] of managedWorktreeCleanupHistory) offers.set(key, { ...offer });
   const candidates = new Map<string, ManagedWorktreeCleanupOffer[]>();
   for (const group of groups) for (const { info } of group) {
     const identity = cleanupIdentity(info);
@@ -6018,7 +6038,17 @@ function collectManagedWorktreeCleanupOffers(groups: readonly (readonly Serializ
  * independently verify the marker and Git lease before any filesystem operation.
  */
 export function managedWorktreeCleanupOffers(): ManagedWorktreeCleanupOffer[] {
-  return snapshotSwarm()?.managedWorktreeCleanupOffers?.map(offer => ({ ...offer })) ?? [];
+  if (runs.size === 0 && dormantRuns.size === 0 && managedWorktreeCleanupHistory.size === 0) return [];
+  const groups: Agent[][] = [];
+  for (const owner of allFamilies()) {
+    if ('runId' in owner && unpublishedRuns.has(owner)) continue;
+    const published: Agent[] = [];
+    for (const agent of owner.agents.values()) {
+      if (!unpublishedAgents.has(agent)) published.push(agent);
+    }
+    if (published.length > 0) groups.push(published);
+  }
+  return collectManagedWorktreeCleanupOffers(groups);
 }
 
 /** Compatibility name for consumers describing offers as allocation identities. */

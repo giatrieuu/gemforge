@@ -639,6 +639,13 @@ async function load(): Promise<InputEntry[]> {
     if (agyInterruptedRepaired > 0) logInfo(`input: marked ${agyInterruptedRepaired} interrupted AGY message(s) as failed on load`);
   }
   entries = routed;
+  // Re-project wrapped receipts once when loading the outbox, so recordings made
+  // before authoredText existed recover their original visible text too. Run this
+  // before any load-time commit so settled-row compaction preserves deliveryText until
+  // history publication finishes. This never reopens transport or resends an input.
+  for (const row of entries) {
+    if (row.historyRecorded && row.deliveryText && row.deliveryText !== row.text) row.historyRecorded = false;
+  }
   outboxMutationEpoch += 1;
   lastExpireEpoch = -1;
   nextExpireDueAt = 0;
@@ -688,10 +695,6 @@ async function load(): Promise<InputEntry[]> {
   // Durable decision receipts recover helper provenance even when recording/ACK raced
   // or this version first opens a helper recorded before origins were stamped.
   for (const row of entries) {
-    // Re-project wrapped receipts once when loading the outbox, so recordings made
-    // before authoredText existed recover their original visible text too. This
-    // is canonical history only; it never reopens transport or resends an input.
-    if (row.historyRecorded && row.deliveryText && row.deliveryText !== row.text) row.historyRecorded = false;
     if (!row.sessionId && row.purpose !== 'decision' && row.conversationId && row.deliveredAt !== undefined && !stamped.has(row.conversationId)) {
       await noteChatOrigin(row.conversationId, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' });
     }
@@ -1042,18 +1045,57 @@ export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
   });
 }
 type InputCommitOptions = { notify?: boolean };
+
+function keepsDeliveryTextForOwnResidue(row: InputEntry, now: number): boolean {
+  if (now - row.createdAt >= OWN_UNSENT_MS) return false;
+  if (automaticSendKind(row) !== null && Boolean(row.messageId)) return true;
+  // Claimed, never-authorized attachment-free failed/cancelled rows are used by ownUnsentTexts (#1922).
+  if ((row.state === 'failed' || row.state === 'cancelled') &&
+      row.requiresAuthorization === true && row.offeredAt !== undefined &&
+      row.sendAuthorizedAt === undefined && row.deliveredAt === undefined &&
+      !row.images?.length && !row.attachments?.length) {
+    return true;
+  }
+  return false;
+}
+
+function compactSettledRows(rows: InputEntry[], now = Date.now()): InputEntry[] {
+  const unsettledCompanions = new Set<string>();
+  for (const row of rows) {
+    if (row.companionInputId && (!terminal(row) || needsHistory(row) || pendingStages(row) || retainsLongText(row))) {
+      unsettledCompanions.add(row.companionInputId);
+    }
+  }
+  return rows.map((row) => {
+    if (!terminal(row) || needsHistory(row) || pendingStages(row) || retainsLongText(row) || unsettledCompanions.has(row.id)) {
+      return row;
+    }
+    const stripToolImages = row.toolImages !== undefined;
+    const stripDeliveryText = row.deliveryText !== undefined && !keepsDeliveryTextForOwnResidue(row, now);
+    const stripImages = row.images !== undefined && (row.state === 'sent' || row.state === 'cancelled') && row.historyRecorded === true && !keepsDeliveryTextForOwnResidue(row, now) && !(automaticSendKind(row) !== null && now - row.createdAt < OWN_UNSENT_MS);
+    if (!stripToolImages && !stripDeliveryText && !stripImages) return row;
+    return {
+      ...row,
+      ...(stripToolImages ? { toolImages: undefined } : {}),
+      ...(stripDeliveryText ? { deliveryText: undefined } : {}),
+      ...(stripImages ? { images: undefined } : {})
+    };
+  });
+}
+
 async function commit(next: InputEntry[], options: InputCommitOptions = {}): Promise<void> {
+  const compacted = compactSettledRows(next);
   // A temporary planner keeps only ownership metadata across restart, never its task or answer.
   const durableRows = (rows: InputEntry[]) => rows.map(row => row.lifetime === 'temporary-planner'
     ? { ...row, text: '[Temporary planner]', deliveryText: undefined, response: undefined } : row);
-  try { await writeDurableNow(STATE, durableRows(next)); }
+  try { await writeDurableNow(STATE, durableRows(compacted)); }
   catch (error) {
     // durable.ts retries failed generations. Never let a rejected send claim or
     // enqueue become live later behind the caller's back.
     writeDurableSoon(STATE, durableRows(entries ?? []));
     throw error;
   }
-  entries = next;
+  entries = compacted;
   outboxMutationEpoch += 1;
   wakeBrowserWork();
   for (const listener of inputListeners) { try { listener(); } catch { /* observer only */ } }
@@ -1122,7 +1164,7 @@ function append(current: InputEntry[], entry: InputEntry, stackDirect = false): 
   const imageBytes = (row: InputEntry): number => [...row.images ?? [], ...row.toolImages ?? []].reduce((sum, image) => sum + image.dataUrl.length, 0) +
     (row.attachments ?? []).reduce((sum, file) => sum + (file.preview?.length ?? 0), 0);
   if ([...active, entry].reduce((sum, row) => sum + imageBytes(row), 0) > 4 * 1024 * 1024) throw new Error('The image queue is full');
-  const history = current.filter((row) => terminal(row) && !needsHistory(row) && !pendingStages(row) && !retainsLongText(row)).slice(-50);
+  const history = compactSettledRows(current.filter((row) => terminal(row) && !needsHistory(row) && !pendingStages(row) && !retainsLongText(row)).slice(-50));
   const bytes = (row: InputEntry): number => Buffer.byteLength(row.text) + Buffer.byteLength(row.deliveryText ?? '') + Buffer.byteLength(row.response ?? '') + Buffer.byteLength(JSON.stringify(row.stages ?? [])) + imageBytes(row);
   let retainedBytes = [...history, ...active, entry].reduce((sum, row) => sum + bytes(row), 0);
   while (history.length && retainedBytes > 2048000) retainedBytes -= bytes(history.shift()!);
@@ -1663,7 +1705,7 @@ async function publishHistory(preloaded?: InputEntry[]): Promise<InputEntry[]> {
       ? { ...row, ...(recorded.has(row.id) ? { historyRecorded: true } : {}), ...(anchored.has(row.id) ? { historyAnchored: true, historySeq: anchored.get(row.id) } : {}) } : row);
     try {
       await commit(updated);
-      return updated;
+      return entries ?? updated;
     }
     catch { /* the durable delivery receipt remains; canonical retry is idempotent */ }
   }
@@ -3463,6 +3505,7 @@ export async function publishBrowserDecision(id: string, owner: string, conversa
 }
 export async function requestBrowserDecision(text: string, signal: AbortSignal, options: {
   lifetime?: 'temporary-planner';
+  provider?: ChatProvider;
   sourceSessionId?: string; conversationId?: string | null; model?: string | null;
   reasoningEffort?: InputArgs['reasoningEffort'] | null;
   publish?: (text: string) => void;
@@ -3499,7 +3542,14 @@ export async function requestBrowserDecision(text: string, signal: AbortSignal, 
           row.state === 'cancelled' && row.cancelledByUser === true && !row.conversationId && row.deliveredAt === undefined)) {
         throw new Error('goal_browser_send_unconfirmed');
       }
-      const decisionProvider = normalizeChatProvider(options.sourceSessionId ? (await getSession(options.sourceSessionId))?.provider : undefined);
+      const decisionProvider = normalizeChatProvider(
+        options.provider ??
+          (options.lifetime === 'temporary-planner'
+            ? 'chatgpt'
+            : options.sourceSessionId
+              ? (await getSession(options.sourceSessionId))?.provider
+              : undefined)
+      );
       if (decisionProvider === 'agy') {
         throw new Error('Browser decision prompts are not supported for AGY sessions.');
       }

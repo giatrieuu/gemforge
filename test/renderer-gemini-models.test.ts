@@ -128,16 +128,16 @@ describe('Gemini dynamic model catalog renderer (Phase 2B)', () => {
     } as unknown as Config);
     await waitFor(() => {
       const select = localDom!.window.document.getElementById('geminiComposerModel') as HTMLSelectElement;
-      expect([...select.options].map(opt => opt.value)).toContain('pro-g5-oxygen');
+      const flagship = [...select.options].find(opt => opt.value === 'gemini-flagship');
+      expect(flagship?.textContent).toContain('5 Oxygen');
     });
 
     const doc = localDom.window.document;
     const select = doc.getElementById('geminiComposerModel') as HTMLSelectElement;
     const values = [...select.options].map(opt => opt.value);
-    expect(values.slice(0, 4)).toEqual(['gemini-flagship', 'gemini-fast', 'pro-g5-oxygen', 'pro-ng-flash']);
-    expect(values).toContain('neon');
-    expect(values).toContain('hydrogen');
-    expect(values).toContain('carbon');
+    expect(values).toEqual(['gemini-flagship', 'gemini-fast', 'neon', 'hydrogen', 'carbon']);
+    expect(values).not.toContain('pro-g5-oxygen');
+    expect(values).not.toContain('pro-ng-flash');
     expect(values).not.toContain('pro-g5-locked');
 
     // Flagship alias resolves dynamically to 5 Oxygen; retired neon displays successor arrow.
@@ -615,17 +615,308 @@ describe('Setup hybrid GemForge Core tunnel card & Composer Gemini wiring (Phase
     expect(choices.map(item => item.id)).toEqual([
       'gemini-flagship',
       'gemini-fast',
-      'carbon',
-      'ultra-g4-hydrogen',
       'ultra-g4-neon'
     ]);
     expect(choices.map(item => item.label())).toEqual([
       'Gemini Flagship (4 Carbon)',
       'Gemini Fast (4 Hydrogen)',
-      '4 Carbon',
-      '4 Hydrogen',
       '4 Neon'
     ]);
+  });
+
+  it('deduplicates Pro 4 Neon/4 Hydrogen into aliases, canonicalizes concrete IDs, and renders the live Web fallback pill without changing selection', async () => {
+    localDom = new JSDOM(await readFile('src/renderer/index.html', 'utf8'), { url: 'https://local.test/' });
+    vi.stubGlobal('window', localDom.window);
+    vi.stubGlobal('document', localDom.window.document);
+    const proCatalog: GeminiModelCatalog = {
+      state: 'ready',
+      requestedAt: 100,
+      observedAt: 200,
+      models: [
+        {
+          id: 'neon',
+          candidateId: 'g4-neon',
+          modeId: 'pro-neon-mode',
+          label: '4 Neon',
+          generation: 4,
+          nativeName: 'Neon',
+          accountTier: 'pro',
+          supportsThinking: true,
+          efforts: ['low', 'medium', 'high'],
+          status: 'available',
+          seeded: false,
+          observedAt: 200
+        },
+        {
+          id: 'hydrogen',
+          candidateId: 'g4-hydrogen',
+          modeId: 'pro-hydrogen-mode',
+          label: '4 Hydrogen',
+          generation: 4,
+          nativeName: 'Hydrogen',
+          accountTier: 'pro',
+          supportsThinking: true,
+          efforts: ['low', 'medium', 'high'],
+          status: 'available',
+          seeded: false,
+          observedAt: 200
+        }
+      ]
+    };
+    Object.assign(localDom.window, {
+      api: {
+        getGeminiModels: vi.fn(async () => ({ ok: true, data: proCatalog })),
+        onGeminiModelsChanged: () => () => undefined
+      }
+    });
+    const mod = await import('../src/renderer/gemini-models.js');
+    mod.initGeminiModels();
+    mod.applyGeminiModels({ ui: {}, multiAgent: {}, goal: {} } as unknown as Config);
+    await waitFor(() => expect(mod.getGeminiCatalogSnapshot().state).toBe('ready'));
+
+    mod.setGeminiActiveSlot('slot-pro-1', 'pro');
+    const choices = mod.geminiModelChoices();
+    expect(choices.map(item => item.id)).toEqual(['gemini-flagship', 'gemini-fast']);
+    expect(choices.map(item => item.label())).toEqual(['Gemini Flagship (4 Neon)', 'Gemini Fast (4 Hydrogen)']);
+
+    // Saved/observed concrete 'neon' canonicalizes cleanly to 'gemini-flagship'.
+    const select = localDom.window.document.getElementById('geminiComposerModel') as HTMLSelectElement;
+    const label = localDom.window.document.getElementById('geminiComposerModelLabel')!;
+    mod.applyGeminiComposerSessionModel('sess-pro:1', {
+      model: 'neon',
+      reasoningEffort: 'high',
+      observedAt: 210
+    });
+    expect(select.value).toBe('gemini-flagship');
+    expect(mod.geminiComposerConfirmedModel()).toEqual({ model: 'gemini-flagship', reasoningEffort: 'high' });
+    expect(label.querySelector('.gemini-fallback-badge')).toBeNull();
+
+    // Live Web fallback displays ' · Web: 4 Hydrogen' without switching <select> away from 'gemini-flagship'.
+    mod.applyGeminiComposerSessionModel('sess-pro:1', {
+      model: 'neon',
+      reasoningEffort: 'high',
+      observedAt: 210,
+      nativeObserved: {
+        model: 'hydrogen',
+        fallbackReason: 'high_demand',
+        observedAt: 250
+      }
+    });
+    expect(select.value).toBe('gemini-flagship');
+    expect(mod.geminiComposerConfirmedModel()).toEqual({ model: 'gemini-flagship', reasoningEffort: 'high' });
+    const badge = label.querySelector<HTMLElement>('.gemini-fallback-badge');
+    expect(badge).not.toBeNull();
+    expect(badge!.dataset.geminiWebFallback).toBe('true');
+    expect(badge!.textContent).toBe(' · Web: 4 Hydrogen');
+    expect(badge!.title).toContain('4 Hydrogen');
+    expect(badge!.title).toContain('high demand');
+    expect(badge!.title).toContain('4 Neon');
+
+    // Clearing fallback (or recovering to 4 Neon) removes the badge immediately.
+    mod.applyGeminiComposerSessionModel('sess-pro:1', {
+      model: 'neon',
+      reasoningEffort: 'high',
+      observedAt: 210,
+      nativeObserved: {
+        model: 'neon',
+        observedAt: 280
+      }
+    });
+    expect(label.querySelector('.gemini-fallback-badge')).toBeNull();
+    expect(label.dataset.geminiWebFallback).toBeUndefined();
+
+    // Re-trigger fallback, then verify manual selection clears the fallback indicator.
+    mod.applyGeminiComposerSessionModel('sess-pro:1', {
+      model: 'gemini-flagship',
+      reasoningEffort: 'high',
+      observedAt: 300,
+      nativeObserved: {
+        model: '4 Hydrogen',
+        fallbackReason: 'picker_drift',
+        observedAt: 300
+      }
+    });
+    expect(label.querySelector<HTMLElement>('.gemini-fallback-badge')?.title).toContain('picker drift');
+    select.value = 'gemini-fast';
+    select.dispatchEvent(new localDom.window.Event('change', { bubbles: true }));
+    expect(label.querySelector('.gemini-fallback-badge')).toBeNull();
+  });
+
+  it('renders provider-aware Gemini speaker labels, suppresses streaming cos_mcp JSON, and gates refreshChatEdits by toolCalls', async () => {
+    const now = Date.now();
+    let emitChanged: ((change?: unknown) => void) | undefined;
+    const chatEditsCalls: Array<{ id: string; projectId: string }> = [];
+    const sessions: any[] = [
+      {
+        id: 'session-gem-stream',
+        conversationId: 'gem-stream-1',
+        provider: 'gemini' as const,
+        projectId: 'proj-1',
+        title: 'Gemini Stream',
+        createdAt: now - 5000,
+        updatedAt: now - 1000,
+        events: 3,
+        turns: 1,
+        toolCalls: 1,
+        agents: [],
+        tokens: 100,
+        activeTurnId: 'turn-gem-1',
+        chatIds: ['gem-stream-1']
+      },
+      {
+        id: 'session-gpt-stream',
+        conversationId: 'gpt-stream-1',
+        provider: 'chatgpt' as const,
+        title: 'GPT Stream',
+        createdAt: now - 4000,
+        updatedAt: now - 900,
+        events: 2,
+        turns: 1,
+        toolCalls: 0,
+        agents: [],
+        tokens: 80,
+        activeTurnId: 'turn-gpt-1',
+        chatIds: ['gpt-stream-1']
+      }
+    ];
+    const eventsBySession: Record<string, any[]> = {
+      'session-gem-stream': [
+        { seq: 1, time: now - 3000, source: 'extension', kind: 'turn_start', turnId: 'turn-gem-1' },
+        {
+          seq: 2,
+          time: now - 2000,
+          source: 'extension',
+          kind: 'assistant_message',
+          turnId: 'turn-gem-1',
+          messageId: 'gem-tool-msg',
+          state: 'streaming',
+          final: false,
+          message: { text: 'JSON\n{"cos_mcp":true,"surface":"core","name":"read"', truncated: false, chars: 50 }
+        },
+        {
+          seq: 3,
+          time: now - 1000,
+          source: 'extension',
+          kind: 'assistant_message',
+          turnId: 'turn-gem-1',
+          messageId: 'gem-prose-msg',
+          state: 'streaming',
+          final: false,
+          message: { text: 'Working on it.\n\n', truncated: false, chars: 16 }
+        }
+      ],
+      'session-gpt-stream': [
+        { seq: 1, time: now - 2000, source: 'extension', kind: 'turn_start', turnId: 'turn-gpt-1' },
+        {
+          seq: 2,
+          time: now - 1000,
+          source: 'extension',
+          kind: 'assistant_message',
+          turnId: 'turn-gpt-1',
+          messageId: 'gpt-prose-msg',
+          state: 'streaming',
+          final: false,
+          message: { text: 'GPT streaming answer.\n\n', truncated: false, chars: 23 }
+        }
+      ]
+    };
+
+    const mounted = await mountChat(
+      {},
+      [],
+      {
+        listSessions: () => Promise.resolve({ ok: true, data: { sessions: structuredClone(sessions), activeId: 'session-gem-stream', pressure: [] } }),
+        listProjects: () => Promise.resolve({ ok: true, data: [{ id: 'proj-1', name: 'GemForge', path: 'E:/Project/gemforge' }] }),
+        listInputs: () => Promise.resolve({ ok: true, data: [] }),
+        getSession: (id: string) =>
+          Promise.resolve({
+            ok: true,
+            data: {
+              summary: structuredClone(sessions.find(s => s.id === id) ?? sessions[0]),
+              events: structuredClone(eventsBySession[id] ?? []),
+              total: (eventsBySession[id] ?? []).length,
+              nextFrom: (eventsBySession[id] ?? []).length + 1
+            }
+          }),
+        getChatEdits: (id: string, projectId: string) => {
+          chatEditsCalls.push({ id, projectId });
+          return Promise.resolve({ ok: true, data: { rows: [], limited: false } });
+        },
+        onSessionChanged: (listener: (change?: unknown) => void) => {
+          emitChanged = listener;
+          return () => undefined;
+        }
+      }
+    );
+
+    const doc = mounted.window.document;
+    const { openScheduledChat } = await import('../src/renderer/chat.js');
+    await openScheduledChat('session-gem-stream');
+    await waitFor(() => {
+      const speakers = [...doc.querySelectorAll('#timeline .said > b')].map(node => node.textContent);
+      expect(speakers).toEqual(['Gemini (partial)', 'Gemini (partial)']);
+    });
+    const timelineText = doc.getElementById('timeline')!.textContent ?? '';
+    expect(timelineText).not.toContain('"cos_mcp"');
+    expect(timelineText).toContain('Gemini requested local tools. This is not a final answer.');
+    expect(timelineText).toContain('Working on it.');
+
+    // Finalize Gemini messages -> speaker becomes 'Gemini'.
+    eventsBySession['session-gem-stream'] = [
+      eventsBySession['session-gem-stream']![0],
+      {
+        ...eventsBySession['session-gem-stream']![1],
+        seq: 4,
+        state: 'final',
+        final: true,
+        message: { text: 'JSON\n{"cos_mcp":true,"surface":"core","name":"read","arguments":{}}', truncated: false, chars: 66 }
+      },
+      {
+        ...eventsBySession['session-gem-stream']![2],
+        seq: 5,
+        state: 'final',
+        final: true,
+        message: { text: 'Done reading.', truncated: false, chars: 13 }
+      }
+    ];
+    sessions[0].updatedAt = now + 1000;
+    sessions[0].events = 5;
+    emitChanged?.({ sessionIds: ['session-gem-stream'] });
+    await waitFor(() => {
+      const speakers = [...doc.querySelectorAll('#timeline .said > b')].map(node => node.textContent);
+      expect(speakers).toEqual(['Gemini', 'Gemini']);
+    });
+
+    // Mount the real Review dock panel so refreshChatEdits() hits api.getChatEdits().
+    (doc.getElementById('rightDockToggle') as HTMLButtonElement).click();
+    const reviewLauncher = [...doc.querySelectorAll<HTMLButtonElement>('#workDockRight .work-dock-launch button')]
+      .find(button => button.textContent?.includes('Review'));
+    expect(reviewLauncher).toBeDefined();
+    reviewLauncher!.click();
+    await waitFor(() => expect(chatEditsCalls.length).toBeGreaterThan(0));
+
+    // Prose-only session:changed with unchanged toolCalls must NOT re-invoke getChatEdits()
+    // even after the 400ms catalog refresh timer fires.
+    const callsBeforeProsePush = chatEditsCalls.length;
+    sessions[0].updatedAt = now + 2000;
+    sessions[0].events = 6;
+    emitChanged?.({ sessionIds: ['session-gem-stream'] });
+    await new Promise(resolve => setTimeout(resolve, 500));
+    expect(chatEditsCalls.length).toBe(callsBeforeProsePush);
+
+    // Incrementing toolCalls MUST re-invoke getChatEdits().
+    sessions[0].updatedAt = now + 3000;
+    sessions[0].events = 7;
+    sessions[0].toolCalls = 2;
+    emitChanged?.({ sessionIds: ['session-gem-stream'] });
+    await waitFor(() => expect(chatEditsCalls.length).toBeGreaterThan(callsBeforeProsePush));
+
+    // ChatGPT session keeps 'ChatGPT (partial)' speaker label.
+    await openScheduledChat('session-gpt-stream');
+    await waitFor(() => {
+      const speakers = [...doc.querySelectorAll('#timeline .said > b')].map(node => node.textContent);
+      expect(speakers).toEqual(['ChatGPT (partial)']);
+    });
   });
 
   it('shows Education Neon High only for the discovered student profile and returns its concrete model ID', async () => {
@@ -685,13 +976,14 @@ describe('Setup hybrid GemForge Core tunnel card & Composer Gemini wiring (Phase
     mod.setGeminiActiveSlot(a, tier);
     const model = localDom.window.document.getElementById('geminiComposerModel') as HTMLSelectElement;
     const effort = localDom.window.document.getElementById('geminiComposerReasoning') as HTMLSelectElement;
-    model.value = id;
+    const expectedModel = tier === 'education' ? id : 'gemini-flagship';
+    model.value = expectedModel;
     model.dispatchEvent(new localDom.window.Event('change', { bubbles: true }));
-    expect(mod.geminiComposerConfirmedModel()).toEqual({ model: id, reasoningEffort: 'high' });
+    expect(mod.geminiComposerConfirmedModel()).toEqual({ model: expectedModel, reasoningEffort: 'high' });
     mod.setGeminiActiveSlot(b, tier);
     expect(effort.value).toBe('high');
     expect(mod.geminiComposerConfirmedModel()).toBeNull();
     mod.setGeminiActiveSlot(a, tier);
-    expect(mod.geminiComposerConfirmedModel()).toEqual({ model: id, reasoningEffort: 'high' });
+    expect(mod.geminiComposerConfirmedModel()).toEqual({ model: expectedModel, reasoningEffort: 'high' });
   });
 });

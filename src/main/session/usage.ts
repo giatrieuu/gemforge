@@ -1,12 +1,20 @@
 import { z } from 'zod';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
-import { listUsageSessions, readEvents } from './store.js';
+import * as sessionStore from './store.js';
 import { readDurable, writeDurableSoon } from '../durable.js';
 import { logInfo } from '../logger.js';
-import { eventTokens } from '../../shared/session.js';
+import { eventTokens, type SessionEvent } from '../../shared/session.js';
+import { normalizeChatProvider } from '../../shared/chat-provider.js';
 import { usageDateKey, usageMessageFamily, usageModelKey, usageWeekStart, type ModelUsage, type UsageMessageDay, type UsageModelTokens, type UsageOverview } from '../../shared/usage.js';
 import { getChatModels } from '../chat-models.js';
 import { isProModel } from '../../shared/chat-models.js';
+
+function readSessionUsageEvents(sessionId: string): Promise<SessionEvent[]> {
+  if ('readUsageEvents' in sessionStore && typeof sessionStore.readUsageEvents === 'function') {
+    return sessionStore.readUsageEvents(sessionId);
+  }
+  return sessionStore.readEvents(sessionId);
+}
 // An extension from before 2.1.40 sends wham/usage windows as "shared": they were Codex's all along.
 const legacyCodex = (entry: { model: string; scope: string }) => entry.scope === 'shared'
   ? { ...entry, model: entry.model === 'Shared usage' ? 'Codex' : entry.model, scope: 'codex' as const } : entry;
@@ -70,7 +78,7 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
     if (saved.success) for (const row of saved.data.rows) dayCache.set(row.id, { revision: row.revision, days: new Map(row.days), messages: row.messages });
     cacheLoaded = true;
   }
-  const sessions = await listUsageSessions();
+  const sessions = await sessionStore.listUsageSessions();
   let dirty = false;
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const days = new Map<string, Map<string, UsageModelTokens>>();
@@ -82,75 +90,82 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
     const revision = `${contextTokenCap}:${timezone}:${session.updatedAt}:${session.events}:${session.estimatedTokens}`;
     let cached = dayCache.get(session.id);
     if (cached?.revision !== revision) {
-      // Startup and the Usage page share this one flight. Read only one changed
-      // session at a time, giving interactive work a turn before each disk read.
-      await yieldToEventLoop(undefined, { signal });
-      rebuilt++;
-      const perDay = new Map<string, Map<string, UsageModelTokens>>();
-      let context = 0;
-      let conversation: string | null = null;
-      let selected = LEGACY;
-      const calls: Array<{ day: string; attribution: Attribution }> = [];
-      const countedCalls = new Set<string>();
-      const verified: VerifiedMessage[] = [];
-      const finishSegment = () => {
-        // Cap each frontend before the baseline divisor and call aggregation.
-        // Model switches divide attribution, never the frontend context.
-        const billingContext = Math.min(context, contextTokenCap);
-        for (const call of calls) {
-          const totals = perDay.get(call.day) ?? new Map<string, UsageModelTokens>();
-          mergeModels(totals, [{ ...call.attribution, tokens: billingContext / 2 }]);
-          perDay.set(call.day, totals);
-        }
-        calls.length = 0; context = 0; selected = LEGACY;
-      };
-      const events = await readEvents(session.id);
-      signal?.throwIfAborted();
-      // A send typed on the page carries no model of its own. The reply that answers it does:
-      // ChatGPT's server stamps it with the model that actually ran. Only that reply, before
-      // the next send, may prove the model — never the picker or a later tool.
-      let unproven: { id: string; time: number } | null = null;
-      for (const event of events) {
-        // The delivered native row owns model proof. Never borrow the mutable picker,
-        // a later tool's model or LEGACY's token-estimation assumptions for this count.
-        if (event.kind === 'user_message' && event.messageId && !event.messageId.startsWith('input:') && event.inputDelivery !== 'offered') {
-          const model = usageMessageFamily(event.model);
-          const time = event.authoredAt ?? event.time;
-          unproven = null;
-          if (Number.isFinite(time) && time > 0 && time <= 8.64e15) {
-            if (model) verified.push({ id: event.messageId, time, model });
-            else if (!event.model) unproven = { id: event.messageId, time };
+      if (session.toolCalls === 0 && (session.userMessages === 0 || (normalizeChatProvider(session.provider) !== 'chatgpt' && (session.chatIds?.length ?? 0) <= 1))) {
+        rebuilt++;
+        dirty = true;
+        cached = { revision, days: new Map(), messages: [] };
+        dayCache.set(session.id, cached);
+      } else {
+        // Startup and the Usage page share this one flight. Read only one changed
+        // session at a time, giving interactive work a turn before each disk read.
+        await yieldToEventLoop(undefined, { signal });
+        rebuilt++;
+        const perDay = new Map<string, Map<string, UsageModelTokens>>();
+        let context = 0;
+        let conversation: string | null = null;
+        let selected = LEGACY;
+        const calls: Array<{ day: string; attribution: Attribution }> = [];
+        const countedCalls = new Set<string>();
+        const verified: VerifiedMessage[] = [];
+        const finishSegment = () => {
+          // Cap each frontend before the baseline divisor and call aggregation.
+          // Model switches divide attribution, never the frontend context.
+          const billingContext = Math.min(context, contextTokenCap);
+          for (const call of calls) {
+            const totals = perDay.get(call.day) ?? new Map<string, UsageModelTokens>();
+            mergeModels(totals, [{ ...call.attribution, tokens: billingContext / 2 }]);
+            perDay.set(call.day, totals);
           }
-        } else if (event.kind === 'user_message') {
-          unproven = null;
+          calls.length = 0; context = 0; selected = LEGACY;
+        };
+        const events = await readSessionUsageEvents(session.id);
+        signal?.throwIfAborted();
+        // A send typed on the page carries no model of its own. The reply that answers it does:
+        // ChatGPT's server stamps it with the model that actually ran. Only that reply, before
+        // the next send, may prove the model — never the picker or a later tool.
+        let unproven: { id: string; time: number } | null = null;
+        for (const event of events) {
+          // The delivered native row owns model proof. Never borrow the mutable picker,
+          // a later tool's model or LEGACY's token-estimation assumptions for this count.
+          if (event.kind === 'user_message' && event.messageId && !event.messageId.startsWith('input:') && event.inputDelivery !== 'offered') {
+            const model = usageMessageFamily(event.model);
+            const time = event.authoredAt ?? event.time;
+            unproven = null;
+            if (Number.isFinite(time) && time > 0 && time <= 8.64e15) {
+              if (model) verified.push({ id: event.messageId, time, model });
+              else if (!event.model) unproven = { id: event.messageId, time };
+            }
+          } else if (event.kind === 'user_message') {
+            unproven = null;
+          }
+          if (event.kind === 'assistant_message' && unproven && event.resolvedModel) {
+            const model = usageMessageFamily(event.resolvedModel);
+            if (model) verified.push({ ...unproven, model });
+            unproven = null;
+          }
+          // A code-mode child is local execution evidence, not another model round trip.
+          if (event.kind === 'tool_call' && event.call.nested === true) continue;
+          if (event.kind === 'session_start') { finishSegment(); conversation = event.conversationId; }
+          if (event.kind === 'tool_call') {
+            if (countedCalls.has(event.call.callId)) continue;
+            countedCalls.add(event.call.callId);
+            if (!event.call.conversationId || (conversation && conversation !== event.call.conversationId)) finishSegment();
+            conversation = event.call.conversationId;
+          }
+          // Recorded selection belongs to this frontend history, never a mutable
+          // global picker or a worker's requested-but-unconfirmed spawn setting.
+          if (event.kind === 'user_message' && !event.messageId?.startsWith('input:')) selected = LEGACY;
+          if (event.kind !== 'user_message' || !event.messageId?.startsWith('input:')) selected = attribution(event, selected);
+          context += eventTokens(event);
+          if (event.kind !== 'tool_call') continue;
+          const day = usageDateKey(new Date(event.time));
+          calls.push({ day, attribution: attribution(event.call, selected) });
+          if (!conversation) finishSegment();
         }
-        if (event.kind === 'assistant_message' && unproven && event.resolvedModel) {
-          const model = usageMessageFamily(event.resolvedModel);
-          if (model) verified.push({ ...unproven, model });
-          unproven = null;
-        }
-        // A code-mode child is local execution evidence, not another model round trip.
-        if (event.kind === 'tool_call' && event.call.nested === true) continue;
-        if (event.kind === 'session_start') { finishSegment(); conversation = event.conversationId; }
-        if (event.kind === 'tool_call') {
-          if (countedCalls.has(event.call.callId)) continue;
-          countedCalls.add(event.call.callId);
-          if (!event.call.conversationId || (conversation && conversation !== event.call.conversationId)) finishSegment();
-          conversation = event.call.conversationId;
-        }
-        // Recorded selection belongs to this frontend history, never a mutable
-        // global picker or a worker's requested-but-unconfirmed spawn setting.
-        if (event.kind === 'user_message' && !event.messageId?.startsWith('input:')) selected = LEGACY;
-        if (event.kind !== 'user_message' || !event.messageId?.startsWith('input:')) selected = attribution(event, selected);
-        context += eventTokens(event);
-        if (event.kind !== 'tool_call') continue;
-        const day = usageDateKey(new Date(event.time));
-        calls.push({ day, attribution: attribution(event.call, selected) });
-        if (!conversation) finishSegment();
+        finishSegment();
+        dirty = true;
+        cached = { revision, days: new Map([...perDay].map(([day, values]) => [day, [...values.values()]])), messages: verified }; dayCache.set(session.id, cached);
       }
-      finishSegment();
-      dirty = true;
-      cached = { revision, days: new Map([...perDay].map(([day, values]) => [day, [...values.values()]])), messages: verified }; dayCache.set(session.id, cached);
     }
     for (const [date, rows] of cached.days) {
       const totals = days.get(date) ?? new Map<string, UsageModelTokens>();

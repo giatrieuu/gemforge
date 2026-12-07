@@ -26,7 +26,7 @@ var CLF_DOM = (() => {
   // @ehkogh/#318: an alternate exchange contains both roles. Keep the native
   // structure intact; the MAIN reader supplies exact message ids on its slots.
   const LEGACY_TURN = 'section[data-testid^="conversation-turn"], [data-testid^="conversation-turn"]';
-  const SHELL_TURN = '[data-app-shell-main-surface] [data-thread-find-target="conversation"] [data-turn-key], [data-app-shell-main-surface] [data-turn-key], [data-thread-find-target="conversation"] [data-turn-key], main [data-turn-key]';
+  const SHELL_TURN = '[data-app-shell-main-surface] [data-thread-find-target="conversation"] [data-turn-key], [data-app-shell-main-surface] [data-turn-key], [data-thread-find-target="conversation"] [data-turn-key], main [data-turn-key], [data-app-shell-page-surface] [data-turn-key], [role="main"] [data-turn-key], #thread [data-turn-key]';
   const SHELL_UNIT = '[data-content-search-unit-key]';
   // September 2026 search-unit rollout: the user/assistant rows are direct children of a
   // data-turn-key container rather than section[data-testid] or data-content-search units.
@@ -284,7 +284,7 @@ var CLF_DOM = (() => {
       return null;
     };
     const MAX_TURNS = 400;
-    const MAX_MESSAGE_TEXT = 64_000;
+    const MAX_MESSAGE_TEXT = 256_000;
     const MAX_TOTAL_TEXT = 1024 * 1024;
     let nextTurnId = 1;
     // A synthetic node id is not a provider UUID. Never recycle it across
@@ -391,10 +391,7 @@ var CLF_DOM = (() => {
       node?.setAttribute?.('data-clf-gemini-message-id', bounded);
       return bounded;
     };
-    const mcpCodeBlocks = root => safe(() => {
-      const scope = root?.matches?.('model-response, [data-test-id="model-response"]')
-        ? root
-        : root?.closest?.('model-response, [data-test-id="model-response"]');
+    const mcpCodeBlocksInScope = scope => safe(() => {
       if (!scope) return [];
       const blocks = [];
       const seen = new Set();
@@ -425,6 +422,12 @@ var CLF_DOM = (() => {
         add(code, language === 'cos-mcp', index++);
       }
       return blocks.slice(0, 32);
+    }, []);
+    const mcpCodeBlocks = root => safe(() => {
+      const scope = root?.matches?.('model-response, [data-test-id="model-response"]')
+        ? root
+        : root?.closest?.('model-response, [data-test-id="model-response"]');
+      return mcpCodeBlocksInScope(scope);
     }, []);
     const HIDDEN_SPEAKER_LABEL_SELECTOR =
       '.cdk-visually-hidden, .sr-only, [class*="visually-hidden"], [class*="screen-reader"], [data-test-id="model-response-screen-reader-label"]';
@@ -600,6 +603,8 @@ var CLF_DOM = (() => {
     };
     const computeMessageText = node => {
       if (roleOf(node) === 'user') return textIn(node, USER_TEXT);
+      const arena = geminiArenaState();
+      if (arena?.active && arena.path === 'split-cards' && arena.container === node) return '';
       const taskBody = assistantTaskBodyText(node);
       return taskBody || textIn(node, ASSISTANT_TEXT);
     };
@@ -668,6 +673,170 @@ var CLF_DOM = (() => {
       return currentTurns().flatMap((turn, index) => messagesIn(turn, index, seen));
     };
     const latestAssistant = () => [...turnNodes()].reverse().find(node => roleOf(node) === 'assistant') || null;
+    const ARENA_PREFERENCE_HINT_RE = /hữu ích hơn|more helpful|prefer this|better response|chọn câu trả lời|lựa chọn\s*[ab12]|response\s*[ab12]|option\s*[ab12]|prefer response|use this response|choose this|select this response|pick this response|prefer option/i;
+    const ARENA_TOOLBAR_EXCLUDE_RE = /^(?:copy|copy code|copy link|sao chép|sao chép mã|share|chia sẻ|edit|chỉnh sửa|good response|bad response|phản hồi tốt|phản hồi không tốt|like|dislike|thích|không thích|more|thêm|listen|nghe|redo|thử lại|try again|regenerate|tạo lại|export|xuất|download|tải xuống|modify|sửa đổi|close|đóng|cancel|hủy|send|gửi|stop|dừng|delete|remove|discard|xóa|thinking|canvas|draft|drafts|show drafts|xem bản nháp|run|chạy|show more|show less|expand|collapse|open|mở|report|báo cáo)$/i;
+    const ARENA_BUTTON_TEXT = btn => cleanText(typeof btn?.innerText === 'string' ? btn.innerText : btn?.textContent).replace(/\s+/g, ' ').trim();
+    const isArenaPreferenceButton = btn => {
+      if (!btn || btn.isConnected === false || btn.disabled || btn.getAttribute?.('aria-disabled') === 'true') return false;
+      const testId = String(btn.getAttribute?.('data-test-id') || '');
+      if (/copy|share|thumb|like|dislike|more|edit|listen|speak|menu|feedback|delete|remove|discard|thinking|thought|canvas|draft|export|download|run|expand|collapse|open|retry|regen/i.test(testId)) return false;
+      const label = ARENA_BUTTON_TEXT(btn);
+      if (label.length < 4 || label.length > 140) return false;
+      const aria = cleanText(btn.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim();
+      if (ARENA_TOOLBAR_EXCLUDE_RE.test(label) || (aria && ARENA_TOOLBAR_EXCLUDE_RE.test(aria))) return false;
+      if (btn.closest?.('code-block, pre, code, .markdown, model-thoughts, thought-summary, [data-test-id="model-thoughts"], user-query, [data-test-id="user-query"], input-area-v2, input-area, rich-textarea, form')) return false;
+      return visible(btn);
+    };
+    const arenaButtonHinted = btn => {
+      const label = ARENA_BUTTON_TEXT(btn);
+      const aria = cleanText(btn.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim();
+      return ARENA_PREFERENCE_HINT_RE.test(label) || (aria ? ARENA_PREFERENCE_HINT_RE.test(aria) : false);
+    };
+    const extractArenaCandidateText = subtree => safe(() => {
+      const markdownBlocks = safeQueryAll(subtree, '.markdown');
+      if (markdownBlocks.length > 0) {
+        const allCodeInsideMarkdown = safeQueryAll(subtree, 'code-block')
+          .every(cb => cb.closest?.('.markdown') || markdownBlocks.some(md => isDescendantOf(cb, md)));
+        if (allCodeInsideMarkdown) {
+          const joined = markdownBlocks.map(md => cleanText(cleanAssistantCandidateText(md))).filter(Boolean).join('\n\n');
+          if (joined) return joined.slice(0, MAX_MESSAGE_TEXT);
+        }
+      }
+      for (const sel of ASSISTANT_TEXT.split(', ')) {
+        const body = subtree.querySelector?.(sel);
+        if (body) {
+          const value = cleanText(cleanAssistantCandidateText(body));
+          if (value) return value.slice(0, MAX_MESSAGE_TEXT);
+        }
+      }
+      const clone = subtree.cloneNode?.(true);
+      if (clone?.querySelectorAll) {
+        for (const control of safeQueryAll(clone, `button, ${HIDDEN_SPEAKER_LABEL_SELECTOR}, ${ASSISTANT_CITATION_NOISE_SELECTOR}`)) {
+          control.remove?.();
+        }
+      }
+      const source = clone || subtree;
+      const raw = typeof source?.innerText === 'string' ? source.innerText : source?.textContent;
+      return cleanText(stripAssistantHiddenPrefix(subtree, raw)).slice(0, MAX_MESSAGE_TEXT);
+    }, '');
+    const buildArenaCandidate = (subtree, button, index) => ({
+      index,
+      node: subtree,
+      button,
+      buttonLabel: ARENA_BUTTON_TEXT(button),
+      text: extractArenaCandidateText(subtree),
+      codeBlocks: mcpCodeBlocksInScope(subtree)
+    });
+    const findArenaContainerForResponse = (resp, otherResp) => {
+      let cur = resp;
+      for (let depth = 0; depth < 3 && cur?.parentElement; depth++) {
+        const parent = cur.parentElement;
+        const tag = String(parent.tagName || '').toLowerCase();
+        if (tag === 'main' || tag === 'body' || tag === 'html') break;
+        if (isDescendantOf(otherResp, parent)) break;
+        if (safeQueryAll(parent, 'user-query, [data-test-id="user-query"], input-area-v2, rich-textarea').length > 0) break;
+        cur = parent;
+      }
+      return cur;
+    };
+    const pickArenaButtonPair = (buttonsA, buttonsB) => {
+      if (!buttonsA.length || !buttonsB.length) return null;
+      const hintedA = buttonsA.filter(arenaButtonHinted);
+      const hintedB = buttonsB.filter(arenaButtonHinted);
+      if (hintedA.length === 1 && hintedB.length === 1) return [hintedA[0], hintedB[0]];
+      const hintedPairs = [];
+      for (const a of hintedA) {
+        const normA = ARENA_BUTTON_TEXT(a).toLowerCase();
+        for (const b of hintedB) {
+          if (ARENA_BUTTON_TEXT(b).toLowerCase() === normA) hintedPairs.push([a, b]);
+        }
+      }
+      if (hintedPairs.length === 1) return hintedPairs[0];
+      return null;
+    };
+    const geminiArenaState = () => safe(() => {
+      const nodes = turnNodes();
+      if (!nodes.length) return null;
+      let lastUserIndex = -1;
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        if (roleOf(nodes[i]) === 'user') { lastUserIndex = i; break; }
+      }
+      const trailing = lastUserIndex >= 0 ? nodes.slice(lastUserIndex + 1) : nodes;
+      const trailingAssistants = trailing.filter(node => roleOf(node) === 'assistant');
+      // Path A: 2 trailing <model-response> nodes after the latest user turn.
+      if (lastUserIndex >= 0 && trailingAssistants.length === 2) {
+        const [respA, respB] = trailingAssistants;
+        const cardA = findArenaContainerForResponse(respA, respB);
+        const cardB = findArenaContainerForResponse(respB, respA);
+        if (!isDescendantOf(cardA, cardB) && !isDescendantOf(cardB, cardA)) {
+          const buttonsA = safeQueryAll(cardA, 'button').filter(isArenaPreferenceButton);
+          const buttonsB = safeQueryAll(cardB, 'button').filter(isArenaPreferenceButton);
+          const pair = pickArenaButtonPair(buttonsA, buttonsB);
+          if (pair) {
+            const turnKey = [turnIdOf(nodes[lastUserIndex]) || 'u', turnIdOf(respA) || 'a', turnIdOf(respB) || 'b'].join('|');
+            return {
+              active: true,
+              path: 'two-responses',
+              container: null,
+              turnNodes: [respA, respB],
+              turnKey,
+              candidates: [
+                buildArenaCandidate(respA, pair[0], 0),
+                buildArenaCandidate(respB, pair[1], 1)
+              ]
+            };
+          }
+        }
+      }
+      // Path B: 1 latest assistant container with 2 side-by-side disjoint candidate cards.
+      if (trailingAssistants.length === 1) {
+        const container = trailingAssistants[0];
+        if (!container?.querySelector?.('button')) return null;
+        const ctaButtons = safeQueryAll(container, 'button').filter(isArenaPreferenceButton);
+        if (ctaButtons.length < 2) return null;
+        const pairs = [];
+        for (let i = 0; i < ctaButtons.length; i++) {
+          for (let j = i + 1; j < ctaButtons.length; j++) {
+            const btnA = ctaButtons[i];
+            const btnB = ctaButtons[j];
+            if (!arenaButtonHinted(btnA) || !arenaButtonHinted(btnB)) continue;
+            // Find the lowest common ancestor within container so direct children form disjoint sibling subtrees.
+            let lca = null;
+            let childA = btnA;
+            for (let cur = btnA.parentElement; cur; cur = cur.parentElement) {
+              if (isDescendantOf(btnB, cur)) { lca = cur; break; }
+              childA = cur;
+              if (cur === container) break;
+            }
+            if (!lca || (lca !== container && !isDescendantOf(lca, container))) continue;
+            let childB = btnB;
+            while (childB && childB.parentElement && childB.parentElement !== lca) childB = childB.parentElement;
+            if (!childA || !childB || childA === childB || childA.parentElement !== lca || childB.parentElement !== lca) continue;
+            if (isDescendantOf(childA, childB) || isDescendantOf(childB, childA)) continue;
+            const hasBodyA = Boolean(childA.querySelector?.(ASSISTANT_TEXT));
+            const hasBodyB = Boolean(childB.querySelector?.(ASSISTANT_TEXT));
+            if (!hasBodyA || !hasBodyB) continue;
+            pairs.push({ subA: childA, btnA, subB: childB, btnB });
+          }
+        }
+        const chosen = pairs.length === 1 ? pairs[0] : null;
+        if (chosen) {
+          const turnKey = `${turnIdOf(container) || 'arena'}:split`;
+          return {
+            active: true,
+            path: 'split-cards',
+            container,
+            turnNodes: [container],
+            turnKey,
+            candidates: [
+              buildArenaCandidate(chosen.subA, chosen.btnA, 0),
+              buildArenaCandidate(chosen.subB, chosen.btnB, 1)
+            ]
+          };
+        }
+      }
+      return null;
+    }, null);
     const sanitizedAlertBannerText = node => safe(() => {
       if (!node || !visible(node) || node.isConnected === false || hasForbiddenErrorAncestor(node)) return '';
       if (safeQueryAll(node, 'user-query, [data-test-id="user-query"]').length > 0 ||
@@ -746,6 +915,44 @@ var CLF_DOM = (() => {
       }
       return out;
     }, []);
+    const GEMINI_HIGH_DEMAND_RE = /is in high demand right now|another model was used for this response|didn['’]t count toward your limit|đang có nhu cầu cao|mô hình khác đã được sử dụng|đã dùng một mô hình khác/i;
+    const GEMINI_FALLBACK_BANNER_SELECTOR =
+      '[role="status"], [role="alert"], [role="note"], [aria-live], mat-snack-bar-container, simple-snack-bar, ' +
+      '[data-test-id*="banner" i], [data-test-id*="notice" i], [data-test-id*="warning" i], [data-test-id*="fallback" i], [data-test-id*="demand" i], [data-test-id*="info" i], ' +
+      '[class*="banner" i], [class*="notice" i], [class*="fallback" i], [class*="warning" i], [class*="demand" i], [class*="disclaimer" i], ' +
+      'model-response > div, model-response > section, model-response > p, model-response > span, model-response footer';
+    const geminiHighDemandFallback = () => safe(() => {
+      const latest = latestAssistant();
+      const latestTurnId = latest ? turnIdOf(latest) : null;
+      const seen = new Set();
+      const candidates = [
+        ...safeRuleQueryAll(document, 'errorContainers'),
+        ...safeQueryAll(document, GEMINI_FALLBACK_BANNER_SELECTOR)
+      ];
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        const node = candidates[i];
+        if (!node || seen.has(node) || node.isConnected === false) continue;
+        seen.add(node);
+        // Check raw text before layout visibility so idle scans trigger zero reflows.
+        const raw = cleanText(node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (raw.length < 10 || raw.length > 600 || !GEMINI_HIGH_DEMAND_RE.test(raw)) continue;
+        if (hasForbiddenErrorAncestor(node) || node.closest?.('message-content, .model-response-text')) continue;
+        if (node.querySelector?.('user-query, [data-test-id="user-query"], message-content, .markdown, code-block, pre, code')) continue;
+        // Ignore stale banners scoped inside an older historical assistant turn.
+        let enclosingAssistant = null;
+        for (let cur = node; cur; cur = cur.parentElement) {
+          if (roleOf(cur) === 'assistant') { enclosingAssistant = cur; break; }
+        }
+        if (enclosingAssistant && latest && enclosingAssistant !== latest) continue;
+        if (!visible(node)) continue;
+        return {
+          active: true,
+          text: raw.slice(0, 300),
+          turnId: enclosingAssistant ? turnIdOf(enclosingAssistant) : latestTurnId
+        };
+      }
+      return null;
+    }, null);
     // Gemini can persist the user turn and show a completed *error response*
     // instead of performing the task. This is diagnostic evidence only: it
     // never authorizes a Send receipt, worker binding, retry or MCP tool call.
@@ -1319,11 +1526,43 @@ var CLF_DOM = (() => {
       // still-owned draft and the provider's enabled button to agree.
       let button = sendButton();
       const readyBy = Date.now() + 2500;
-      while (!sendButtonEnabled(button) && Date.now() < readyBy) {
-        if (!stillCurrent() || composer() !== box || !composerWritable() ||
-            compact(composerAuthoredText()) !== compact(submitted)) return refuse('draft-changed');
-        await new Promise(resolve => setTimeout(resolve, 50));
-        button = sendButton();
+      if (!sendButtonEnabled(button)) {
+        const scopeRoot = (button || box)?.closest?.('form, input-area-v2, input-area, .input-area, rich-textarea')?.parentElement || document.documentElement;
+        let readyWake = null;
+        let readyObserver = null;
+        try {
+          if (typeof MutationObserver === 'function' && scopeRoot) {
+            readyObserver = new MutationObserver(() => {
+              const wake = readyWake;
+              if (wake) { readyWake = null; wake(); }
+            });
+            readyObserver.observe(scopeRoot, { attributes: true, attributeFilter: ['disabled', 'aria-disabled', 'class', 'hidden', 'aria-hidden', 'inert', 'style'], childList: true, subtree: true });
+          }
+        } catch { readyObserver?.disconnect(); readyObserver = null; }
+        try {
+          while (!sendButtonEnabled(button) && Date.now() < readyBy) {
+            if (!stillCurrent() || composer() !== box || !composerWritable() ||
+                compact(composerAuthoredText()) !== compact(submitted)) return refuse('draft-changed');
+            const remaining = Math.max(1, readyBy - Date.now());
+            await new Promise(resolve => {
+              let settled = false;
+              let timer = null;
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                if (readyWake === finish) readyWake = null;
+                clearTimeout(timer);
+                resolve();
+              };
+              readyWake = finish;
+              timer = setTimeout(finish, readyObserver ? Math.min(250, remaining) : Math.min(50, remaining));
+            });
+            button = sendButton();
+          }
+        } finally {
+          readyWake = null;
+          try { readyObserver?.disconnect(); } catch { /* ignore detached teardown */ }
+        }
       }
       if (!sendButtonEnabled(button)) return refuse('send-not-ready');
       try { if (beforeSend && await beforeSend(() => stillCurrent()) !== true) return refuse('send-not-authorized'); }
@@ -1473,6 +1712,8 @@ var CLF_DOM = (() => {
       const snapshot = currentTurns();
       const start = Math.max(0, snapshot.length - 6);
       const turns = [];
+      const arena = geminiArenaState();
+      const arenaTurnNodes = arena?.active && Array.isArray(arena.turnNodes) ? new Set(arena.turnNodes) : null;
       let budget = MAX_TOTAL_TEXT;
       for (let at = start; at < snapshot.length; at++) {
         const turn = snapshot[at];
@@ -1482,10 +1723,11 @@ var CLF_DOM = (() => {
         turn.node?.setAttribute?.('data-clf-fiber-turn', stamp);
         turn.node?.setAttribute?.('data-clf-fiber-message', `${stamp}:${encodeURIComponent(id)}`);
         if (turn.role === 'user') turn.node?.setAttribute?.('data-clf-fiber-user', `${stamp}:${encodeURIComponent(id)}`);
-        const text = messageText(turn.node).slice(0, Math.min(MAX_MESSAGE_TEXT, budget));
+        const inActiveArena = Boolean(arenaTurnNodes && arenaTurnNodes.has(turn.node));
+        const text = (inActiveArena && arena?.path === 'split-cards' ? '' : messageText(turn.node)).slice(0, Math.min(MAX_MESSAGE_TEXT, budget));
         budget -= text.length;
         const isCurrentAssistant = turn.role === 'assistant' && turn.node === latestAssistant();
-        const stable = turn.role === 'user' || !(isCurrentAssistant && generating());
+        const stable = !inActiveArena && (turn.role === 'user' || !(isCurrentAssistant && generating()));
         const message = { messageId: id, rawMessageId: id, role: turn.role, stable, order: index,
           rawText: text, sectionIndex: 0 };
         turns.push({ index, turnId: turn.id, messages: [message], ...(turn.role === 'assistant' && stable ? { endMessageId: id } : {}) });
@@ -1877,6 +2119,93 @@ var CLF_DOM = (() => {
     const thinkingLabels = {
       low: ['low', 'thấp'], medium: ['medium', 'trung bình'], high: ['high', 'cao']
     };
+    const KNOWN_GEMINI_SLUGS = new Set(['neon', 'hydrogen', 'carbon', 'argon']);
+    const GEMINI_PICKER_ACTION_WORDS = new Set(['open', 'mode', 'picker', 'selector', 'menu', 'switch', 'choose', 'select', 'model', 'gemini']);
+    const extractGeminiEffortToken = rawText => {
+      const normalized = cleanText(rawText).normalize('NFKC').replace(/\s+/g, ' ').trim();
+      if (!normalized) return { effort: null, rest: '' };
+      const lower = normalized.toLowerCase();
+      // Match multi-word Vietnamese label ('trung bình') ahead of single-word effort labels.
+      const effortPatterns = [
+        ['medium', 'trung bình'],
+        ['low', 'thấp'],
+        ['high', 'cao'],
+        ['medium', 'medium'],
+        ['low', 'low'],
+        ['high', 'high']
+      ];
+      for (const [effort, token] of effortPatterns) {
+        const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(`(^|[\\s,·•:()/|-])${escaped}(?=$|[\\s,·•:()/|-])`, 'iu');
+        if (re.test(lower)) {
+          const rest = normalized.replace(re, '$1').replace(/[\s,·•:()/|-]+$/g, '').replace(/\s+/g, ' ').trim();
+          return { effort, rest };
+        }
+      }
+      return { effort: null, rest: normalized };
+    };
+    const isValidClosedGeminiParsed = parsed => {
+      if (!parsed || !parsed.slug || parsed.slug === 'gemini') return false;
+      if (parsed.generation === null) {
+        const words = parsed.slug.split('-');
+        if (words.some(word => GEMINI_PICKER_ACTION_WORDS.has(word))) return false;
+      }
+      return true;
+    };
+    const parseClosedGeminiPickerText = (rawText, isAriaLabel = false) => {
+      const normalized = cleanText(rawText).normalize('NFKC').replace(/\s+/g, ' ').trim();
+      if (!normalized || normalized.length > 200) return null;
+      const { effort, rest } = extractGeminiEffortToken(normalized);
+      const candidates = [];
+      const currentClause = /(?:hiện tại là|currently|current mode\s*:|selected\s*:)\s*(.+)$/i.exec(rest);
+      if (currentClause?.[1]) {
+        const clause = currentClause[1].replace(/^gemini\s+/i, '').replace(/[.!?,;:]+$/g, '').trim();
+        if (clause) candidates.push(clause);
+      }
+      if (!isAriaLabel) {
+        const withoutPrefix = rest.replace(/^gemini\s+/i, '').replace(/[.!?,;:]+$/g, '').trim();
+        if (withoutPrefix) candidates.push(withoutPrefix);
+      }
+      for (const candidate of candidates) {
+        const parsed = parseGeminiNativeModelLabel(candidate);
+        if (isValidClosedGeminiParsed(parsed)) {
+          const model = KNOWN_GEMINI_SLUGS.has(parsed.slug) ? parsed.slug : (parsed.candidateId || parsed.slug);
+          return { model, slug: parsed.slug, label: parsed.label, reasoningEffort: effort };
+        }
+      }
+      const numberedMatch = /(?:^|\s)([2-9]|[1-9][0-9])\s+([A-Za-z][A-Za-z0-9-]{1,31})(?=$|[\s,·•:()/|-])/.exec(rest);
+      if (numberedMatch) {
+        const parsed = parseGeminiNativeModelLabel(`${numberedMatch[1]} ${numberedMatch[2]}`);
+        if (isValidClosedGeminiParsed(parsed)) {
+          const model = KNOWN_GEMINI_SLUGS.has(parsed.slug) ? parsed.slug : (parsed.candidateId || parsed.slug);
+          return { model, slug: parsed.slug, label: parsed.label, reasoningEffort: effort };
+        }
+      }
+      const knownMatch = /(?:^|[^a-z0-9-])(neon|hydrogen|carbon|argon)(?=$|[^a-z0-9-])/i.exec(rest);
+      if (knownMatch) {
+        const slug = knownMatch[1].toLowerCase();
+        const label = slug[0].toUpperCase() + slug.slice(1);
+        return { model: slug, slug, label, reasoningEffort: effort };
+      }
+      return null;
+    };
+    const geminiClosedPickerSelection = () => safe(() => {
+      const picker = modePicker();
+      if (!picker || picker.isConnected === false || !visible(picker)) return null;
+      const visibleText = cleanText(typeof picker.innerText === 'string' ? picker.innerText : picker.textContent);
+      const ariaLabel = cleanText(picker.getAttribute?.('aria-label') || '');
+      const fromVisible = visibleText ? parseClosedGeminiPickerText(visibleText, false) : null;
+      const fromAria = ariaLabel ? parseClosedGeminiPickerText(ariaLabel, true) : null;
+      const chosen = fromVisible || fromAria;
+      if (!chosen) return null;
+      const effort = chosen.reasoningEffort || extractGeminiEffortToken(visibleText).effort || extractGeminiEffortToken(ariaLabel).effort || null;
+      return {
+        model: chosen.model,
+        slug: chosen.slug,
+        label: chosen.label,
+        reasoningEffort: effort
+      };
+    }, null);
     const thinkingRoot = () => safe(() => {
       const trigger = nativeThinkingTrigger();
       if (!trigger) return null;
@@ -2434,6 +2763,10 @@ var CLF_DOM = (() => {
       parseGeminiNativeModelLabel,
       // Read-only view; does not open menus, change the native model, or Send.
       geminiModelInventory,
+      geminiClosedPickerSelection,
+      geminiHighDemandFallback,
+      geminiArenaState,
+      matchesUnfulfilledPhrase,
       selectModelSettings: selectGeminiModelSettings,
       selectGeminiChatMode,
       geminiChatMode,
@@ -3120,7 +3453,7 @@ var CLF_DOM = (() => {
     }
     const key = section.getAttribute('data-turn-key');
     if (key && !/^fallback-turn-\d+$/.test(key)) return key;
-    return section.querySelector('[data-content-search-turn-key]')?.getAttribute('data-content-search-turn-key') || null;
+    return section.querySelector('[data-content-search-turn-key]')?.getAttribute('data-content-search-turn-key') || key || null;
   }
   function messageIdOf(node) {
     const explicit = node?.getAttribute?.('data-message-id');
@@ -6944,13 +7277,40 @@ var CLF_DOM = (() => {
         });
       });
     }, false),
-    confirmTemporaryChatIntroduction: () => {
-      const dialog = [...document.querySelectorAll('[role="dialog"]')].find(node =>
-        [...node.querySelectorAll('h1,h2,[role="heading"]')].some(heading => /^Temporary chat$/i.test(text(heading, 100))) &&
-        /(?:Not in history|won['’]t appear in history)/i.test(text(node, 2000)));
-      const button = dialog && [...dialog.querySelectorAll('button')].find(node => /^Continue$/i.test(text(node, 100)));
-      if (button) button.click();
-    },
+    confirmTemporaryChatIntroduction: () => safe(() => {
+      const tempParam = (() => {
+        try { return new URLSearchParams(location.search).get('temporary-chat') === 'true'; }
+        catch { return false; }
+      })();
+      const tempHeadingRe = /^(?:Temporary chat|Trò chuyện tạm thời|Cuộc trò chuyện tạm thời)$/i;
+      const tempCopyRe = /(?:Not in history|won['’]t appear in history|not used to train|trò chuyện tạm thời|không xuất hiện trong lịch sử|không lưu trong lịch sử|không được lưu vào lịch sử|không sử dụng để huấn luyện)/i;
+      const acceptButtonRe = /^(?:Continue|Got it|OK|Okay|Start|Tiếp tục|Đã hiểu|Đồng ý|Bắt đầu)$/i;
+      const closeButtonRe = /^(?:Close|Cancel|Dismiss|Not now|Back|Đóng|Hủy|Hủy bỏ|Quay lại)$/i;
+      const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')].filter(node =>
+        !node.closest?.(OWN_SURFACES) && !node.closest?.('[hidden], [inert], [aria-hidden="true"]'));
+      const dialog = dialogs.find(node => {
+        const headings = [...node.querySelectorAll('h1, h2, h3, [role="heading"]')];
+        const hasHeading = headings.some(heading => tempHeadingRe.test(text(heading, 120)));
+        const hasCopy = tempCopyRe.test(text(node, 2000));
+        return (hasHeading && (hasCopy || tempParam)) || (tempParam && hasCopy);
+      });
+      if (!dialog) return;
+      const buttons = [...dialog.querySelectorAll('button')].filter(btn =>
+        !btn.disabled && btn.getAttribute?.('aria-disabled') !== 'true');
+      const explicit = buttons.find(btn => acceptButtonRe.test(text(btn, 100)));
+      if (explicit) { explicit.click(); return; }
+      if (!tempParam) return;
+      const primary = buttons.find(btn =>
+        btn.matches?.('.btn-primary, [data-testid*="confirm"], [data-testid*="continue"]') &&
+        !closeButtonRe.test(text(btn, 100)));
+      if (primary) { primary.click(); return; }
+      const nonClose = buttons.filter(btn => {
+        const label = text(btn, 100);
+        const aria = String(btn.getAttribute?.('aria-label') || '').trim();
+        return label.length >= 2 && !closeButtonRe.test(label) && !closeButtonRe.test(aria);
+      });
+      if (nonClose.length === 1) nonClose[0].click();
+    }, undefined),
     conversationId,
     conversationFromPath,
     isNewChatPage: () => !conversationId() && location.pathname === '/',

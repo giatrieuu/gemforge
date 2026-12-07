@@ -2256,6 +2256,9 @@ export interface ChatObservation {
   /** Current native selection evidence, not a historical message or requested worker model. */
   model?: string;
   reasoningEffort?: import('../../shared/session.js').ReasoningEffort;
+  /** True when the page fell back from the user's intended model (e.g., high demand / picker drift). */
+  fallback?: boolean;
+  fallbackReason?: import('../../shared/session.js').GeminiModelFallbackReason;
   /** True when `time` is ChatGPT's own authored create_time, not local observation time. */
   authoredTime?: boolean;
   /** Provider time retained for display without changing local recovery clocks. */
@@ -2600,7 +2603,8 @@ async function supersededLineage(conversationId: string): Promise<string | null>
 async function recordSupersededMessages(
   sessionId: string,
   conversationId: string,
-  observations: readonly ChatObservation[]
+  observations: readonly ChatObservation[],
+  provider: ChatProvider = 'chatgpt'
 ): Promise<number> {
   let stored = 0;
   for (const item of observations) {
@@ -2635,7 +2639,7 @@ async function recordSupersededMessages(
         {
           ...base,
           kind: 'assistant_message',
-          message: await storeText(sessionId, item.text ?? '', 256_000),
+          message: await storeText(sessionId, item.text ?? '', provider === 'gemini' && isGeminiToolRequest(item.text ?? '') ? MAX_MESSAGE_CHARS : 256_000),
           ...(item.renderedHtml
             ? { renderedHtml: await storeText(sessionId, item.renderedHtml, 120_000) }
             : {}),
@@ -2674,7 +2678,7 @@ async function recordChatObservationsNow(
   if (!conversations.has(conversationId)) {
     const lineage = await supersededLineage(conversationId);
     if (lineage) {
-      const stored = await recordSupersededMessages(lineage, conversationId, observations);
+      const stored = await recordSupersededMessages(lineage, conversationId, observations, provider);
       return { sessionId: lineage, stored, activity, goalCandidates: [] };
     }
   }
@@ -2726,7 +2730,18 @@ async function recordChatObservationsNow(
     };
     switch (item.kind) {
       case 'model_selection':
-        if (item.model) await observeSessionModel(sessionId, conversationId, item.model, item.time, item.reasoningEffort);
+        if (item.model) {
+          await observeSessionModel(
+            sessionId,
+            conversationId,
+            item.model,
+            item.time,
+            item.reasoningEffort,
+            item.fallback !== undefined || item.fallbackReason !== undefined
+              ? { fallback: item.fallback, fallbackReason: item.fallbackReason }
+              : undefined
+          );
+        }
         break;
       case 'conversation_title':
         // Apply after canonical messages so legacy preview proof exists in either batch order.
@@ -2861,7 +2876,13 @@ async function recordChatObservationsNow(
           kind: 'assistant_message',
           // Keep normal 15k–20k-token handoff-style answers inline rather than making the
           // local transcript itself look truncated while the continuation carries more.
-          message: await storeText(sessionId, item.text ?? '', 256_000),
+          // Gemini DOM-to-MCP tool blocks already have canonical tool_call records, so huge
+          // apply_patch payloads spill at MAX_MESSAGE_CHARS instead of bloating messages/*.json.
+          message: await storeText(
+            sessionId,
+            item.text ?? '',
+            provider === 'gemini' && geminiToolRequest ? MAX_MESSAGE_CHARS : 256_000
+          ),
           ...(item.renderedHtml
             ? { renderedHtml: await storeText(sessionId, item.renderedHtml, 120_000) }
             : {}),

@@ -551,7 +551,12 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
     const supplied = parts.at(-1);
     const special = { Enter:['Enter',13], Tab:['Tab',9], Escape:['Escape',27], Backspace:['Backspace',8], Delete:['Delete',46], ArrowLeft:['ArrowLeft',37], ArrowRight:['ArrowRight',39], ArrowUp:['ArrowUp',38], ArrowDown:['ArrowDown',40], Home:['Home',36], End:['End',35], PageUp:['PageUp',33], PageDown:['PageDown',34], Space:['Space',32] };
     const aliases = {return:'Enter',esc:'Escape',spacebar:'Space',left:'ArrowLeft',right:'ArrowRight',up:'ArrowUp',down:'ArrowDown'};
-    const key = Object.keys(special).find(name => name.toLowerCase() === supplied.toLowerCase()) || aliases[supplied.toLowerCase()] || supplied;
+    const keyCodeMatch = /^Key([A-Z])$/i.exec(supplied);
+    const digitCodeMatch = /^Digit([0-9])$/i.exec(supplied);
+    const normalizedSupplied = keyCodeMatch
+      ? ((modifiers & 8) ? keyCodeMatch[1].toUpperCase() : keyCodeMatch[1].toLowerCase())
+      : digitCodeMatch ? digitCodeMatch[1] : supplied;
+    const key = Object.keys(special).find(name => name.toLowerCase() === normalizedSupplied.toLowerCase()) || aliases[normalizedSupplied.toLowerCase()] || normalizedSupplied;
     const named = special[key];
     if (!named && key.length !== 1) error('BROWSER_KEY_INVALID: use a character, Enter, Tab, Escape, Backspace, Delete, ArrowLeft/Right/Up/Down, Home, End, PageUp/Down or Space, optionally prefixed by Control/Shift/Alt/Meta. Named keys are case-insensitive.');
     const actual = key === 'Space' ? ' ' : key;

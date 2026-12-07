@@ -158,11 +158,13 @@ function sameRealPath(left: string, right: string): boolean {
   return nativePathIdentity(left) === nativePathIdentity(right);
 }
 
-async function context(projectId: string): Promise<{
+type ResolvedProjectContext = {
   projectName: string;
   real: string;
   virtual: string;
-}> {
+};
+
+async function context(projectId: string): Promise<ResolvedProjectContext> {
   const project = await getProject(projectId);
   if (!project) throw new Error('Project not found');
   // Callers of this context act on this computer's disk; a server project's root (#1469) is a
@@ -177,19 +179,48 @@ async function context(projectId: string): Promise<{
  * already prevents escapes from the approved root; this extra walk keeps Files scoped to the
  * explicit LocalProject even when a symlink/junction points to another approved sibling.
  */
-async function assertNoLinkTraversal(projectReal: string, relative: string, allowMissing: 'none' | 'leaf' | 'suffix'): Promise<void> {
+async function assertNoLinkTraversal(
+  projectReal: string,
+  relative: string,
+  allowMissing: 'none' | 'leaf' | 'suffix',
+  verifiedSegments?: Map<string, Promise<boolean>>
+): Promise<void> {
   if (!relative) return;
   let current = projectReal;
   const parts = relative.split('/');
   for (let index = 0; index < parts.length; index++) {
     current = path.join(current, parts[index]!);
+    const isLeaf = index === parts.length - 1;
+    const missingAllowed = allowMissing === 'suffix' || (allowMissing === 'leaf' && isLeaf);
+    if (!isLeaf && verifiedSegments) {
+      const key = `${current}\u0000${missingAllowed ? '1' : '0'}`;
+      let check = verifiedSegments.get(key);
+      if (!check) {
+        check = (async () => {
+          try {
+            const stat = await fs.lstat(current);
+            if (stat.isSymbolicLink()) throw new Error('Files does not follow symbolic links or junctions');
+            return true;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === 'ENOENT' && missingAllowed) return false;
+            throw error;
+          }
+        })();
+        void check.catch(() => undefined);
+        verifiedSegments.set(key, check);
+      }
+      const exists = await check;
+      if (!exists) return;
+      continue;
+    }
     try {
       const stat = await fs.lstat(current);
       if (stat.isSymbolicLink()) throw new Error('Files does not follow symbolic links or junctions');
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       // Below a missing segment nothing exists, so no link can be followed either.
-      if (code === 'ENOENT' && (allowMissing === 'suffix' || (allowMissing === 'leaf' && index === parts.length - 1))) return;
+      if (code === 'ENOENT' && missingAllowed) return;
       throw error;
     }
   }
@@ -198,11 +229,17 @@ async function assertNoLinkTraversal(projectReal: string, relative: string, allo
 async function resolveTarget(
   projectId: string,
   relativeInput: string,
-  options: { allowMissing?: boolean; allowMissingParents?: boolean; allowRoot?: boolean } = {}
+  options: {
+    allowMissing?: boolean;
+    allowMissingParents?: boolean;
+    allowRoot?: boolean;
+    project?: ResolvedProjectContext;
+    verifiedSegments?: Map<string, Promise<boolean>>;
+  } = {}
 ): Promise<Omit<ProjectFileTarget, 'kind'>> {
   const relative = normaliseRelative(relativeInput);
   if (!relative && options.allowRoot === false) throw new Error('The project root cannot be changed');
-  const project = await context(projectId);
+  const project = options.project ?? await context(projectId);
   if (!relative) {
     return {
       projectId,
@@ -214,7 +251,8 @@ async function resolveTarget(
     };
   }
   await assertNoLinkTraversal(project.real, relative,
-    options.allowMissing !== true ? 'none' : options.allowMissingParents === true ? 'suffix' : 'leaf');
+    options.allowMissing !== true ? 'none' : options.allowMissingParents === true ? 'suffix' : 'leaf',
+    options.verifiedSegments);
   const resolved = await resolvePath(getConfig().roots, relative, {
     base: project.virtual,
     allowMissing: options.allowMissing === true
@@ -235,6 +273,44 @@ async function resolveTarget(
 async function kindOf(real: string): Promise<ProjectFileKind> {
   const stat = await fs.lstat(real);
   return stat.isDirectory() ? 'directory' : stat.isFile() ? 'file' : 'other';
+}
+
+export interface ProjectFileBatchContext {
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly real: string;
+  readonly virtual: string;
+  restoreTarget(relativePath: string): Promise<Omit<ProjectFileTarget, 'kind'> & { kind: ProjectFileKind | null }>;
+}
+
+/**
+ * Batch-scoped resolver for metadata-only multi-file lookups such as `readChatEdits`.
+ * Resolves project + workspace once and memoizes verified non-leaf directory segments for the
+ * lifetime of the single batch while preserving all symlink/junction and containment checks.
+ */
+export async function createProjectFileBatchContext(projectId: string): Promise<ProjectFileBatchContext> {
+  const project = await context(projectId);
+  const verifiedSegments = new Map<string, Promise<boolean>>();
+  return {
+    projectId,
+    projectName: project.projectName,
+    real: project.real,
+    virtual: project.virtual,
+    async restoreTarget(relativePath: string) {
+      const target = await resolveTarget(projectId, relativePath, {
+        allowRoot: false,
+        allowMissing: true,
+        allowMissingParents: true,
+        project,
+        verifiedSegments
+      });
+      try { return { ...target, kind: await kindOf(target.real) }; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ...target, kind: null };
+        throw error;
+      }
+    }
+  };
 }
 
 export async function projectFileTarget(

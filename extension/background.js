@@ -5245,12 +5245,20 @@ async function noteKeepAwake(tabId, documentId, on) {
   else delete told[String(tabId)];
   await chrome.storage.session.set({ keepAwakeTabs: told });
 }
-function tabNeedsKeepAwake(tab, liveChats) {
+function tabNeedsKeepAwake(tab, liveChats, revivableWorkers = null) {
   // Without an authoritative nonDiscardableConversations set (e.g. a pre-status group move
   // or legacy server response), keep the grouped tab awake until the next status pass decides.
   if (!liveChats || typeof liveChats.has !== 'function') return true;
   const convId = conversationForTab(tab);
   if (convId && liveChats.has(convId)) return true;
+  if (convId && revivableWorkers && typeof revivableWorkers.has === 'function' && revivableWorkers.has(convId)) return true;
+  const boundConvId = typeof tabConversations !== 'undefined' && tabConversations
+    ? (typeof cleanConversationId === 'function' ? cleanConversationId(tabConversations[String(tab.id)]) : tabConversations[String(tab.id)])
+    : null;
+  if (boundConvId && (liveChats.has(boundConvId) ||
+      (revivableWorkers && typeof revivableWorkers.has === 'function' && revivableWorkers.has(boundConvId)))) return true;
+  if (convId && typeof deferredRevivals !== 'undefined' && Array.isArray(deferredRevivals) &&
+      deferredRevivals.some(entry => entry?.conversationId === convId)) return true;
   if (convId && typeof journalCountForConversation === 'function' && journalCountForConversation(convId) > 0) return true;
   if (/[?&#](?:clf|cos-input)=/.test(tab.pendingUrl || tab.url || '')) return true;
   if (typeof activeTabs !== 'undefined' && activeTabs?.owns?.(tab.id)) return true;
@@ -5261,7 +5269,7 @@ function tabNeedsKeepAwake(tab, liveChats) {
       Object.values(stopOpenings).some(row => row?.tab === tab.id && (!Number.isFinite(row.expiresAt) || row.expiresAt > Date.now()))) return true;
   return false;
 }
-async function syncKeepAwake(tabs, everyTab = true, liveChats = null) {
+async function syncKeepAwake(tabs, everyTab = true, liveChats = null, revivableWorkers = null) {
   const told = await keepAwakeState();
   const group = groupsAvailable() ? await storedBackgroundGroup() : null;
   let waiting = false;
@@ -5269,7 +5277,7 @@ async function syncKeepAwake(tabs, everyTab = true, liveChats = null) {
     if (!Number.isInteger(tab?.id)) continue;
     const key = String(tab.id);
     const documentId = tabDocuments[key];
-    const want = Boolean(group) && tab.groupId === group.id && tabNeedsKeepAwake(tab, liveChats);
+    const want = Boolean(group) && tab.groupId === group.id && tabNeedsKeepAwake(tab, liveChats, revivableWorkers);
     if (want && (!documentId || told[key] !== documentId)) {
       if (tab.frozen === true || !documentId) {
         waiting = true;
@@ -5701,7 +5709,15 @@ async function maintainOnce() {
   }
   const backgroundReady = dedicatedGemini ? true : await reconcileBackgroundWindow(reply.data);
   const keepAwakeLiveChats = Array.isArray(reply.data.nonDiscardableConversations) ? liveChats : null;
-  await syncKeepAwake(observedTabs, true, keepAwakeLiveChats).catch(() => undefined);
+  const closableForKeepAwake = new Set(
+    (Array.isArray(reply.data.closableConversations) ? reply.data.closableConversations : [])
+      .map(cleanConversationId)
+      .filter(Boolean)
+  );
+  const revivableWorkerChats = Array.isArray(reply.data.workerConversations)
+    ? new Set(reply.data.workerConversations.map(cleanConversationId).filter(id => id && !closableForKeepAwake.has(id)))
+    : null;
+  await syncKeepAwake(observedTabs, true, keepAwakeLiveChats, revivableWorkerChats).catch(() => undefined);
   // The placement was already consumed immediately after the authenticated
   // /status response; the later rendering pass observes its created tab.
   if (!dedicatedGemini) inspectRequestedModels(reply.data.modelCatalogRequest);
@@ -5811,7 +5827,7 @@ async function maintainOnce() {
     if (changed) await persistLive().catch(() => undefined);
   }
   if (releasedProtection && keepAwakeLiveChats && typeof keepAwakeLiveChats.has === 'function') {
-    await syncKeepAwake(tabs, true, keepAwakeLiveChats).catch(() => undefined);
+    await syncKeepAwake(tabs, true, keepAwakeLiveChats, revivableWorkerChats).catch(() => undefined);
   }
   if (geminiDiscardWork) {
     await discardIdleGeminiTabs(tabs, reply.data).catch(() => undefined);
@@ -6412,7 +6428,8 @@ async function checkGeminiContextDelivery(message, source) {
       source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch } })
   });
   return grant.ok && grant.data?.ok === true && await currentConversationDocument(source, conversationId)
-    ? { ok: true, authorized: true } : { ok: false, error: 'gemini_context_delivery_revoked' };
+    ? { ok: true, authorized: true, ...(grant.data?.requestedModel ? { data: { requestedModel: grant.data.requestedModel } } : {}) }
+    : { ok: false, error: 'gemini_context_delivery_revoked' };
 }
 
 const GEMINI_MCP_RESULT_INTENT_HASH = /^[a-f0-9]{64}$/;
@@ -8240,7 +8257,7 @@ chrome.tabs.onUpdated.addListener((id, changeInfo, tab) => {
   // a new document or a pending cross-document navigation.
   const changedUrl = typeof changeInfo.url === 'string' ? changeInfo.url : null;
   const candidateUrl = changedUrl ||
-    (changeInfo.status === 'loading' && isGeminiUrl(tab?.url) ? tab.url : null);
+    (changeInfo.status === 'loading' && isSupportedChatUrl(tab?.url) ? tab.url : null);
   const sameDocument = candidateUrl && isSupportedChatUrl(candidateUrl) &&
     documentId && tab?.url === candidateUrl && !tab.pendingUrl
     ? browserReply(() => chrome.scripting.executeScript({ target: { tabId: id, documentIds: [documentId] },
@@ -8753,6 +8770,22 @@ function recoverDeferredRevivals() {
         } catch { /* The tab changed under the scan; the next pass re-reads it. */ }
       }
       if (reloaded) continue;
+      for (const tab of exact) {
+        if (tab.frozen !== true) continue;
+        try {
+          if (groupsAvailable() && Number.isInteger(tab.groupId) && tab.groupId >= 0) {
+            await chrome.tabGroups.update(tab.groupId, { collapsed: false }).then(() => {
+              if (groupOpenedForWake === null) groupOpenedForWake = tab.groupId;
+            }, () => undefined);
+          }
+          await syncKeepAwake([tab], false).catch(() => undefined);
+          const refreshed = await chrome.tabs.get(tab.id).catch(() => null);
+          if (refreshed && refreshed.frozen !== true) {
+            tab.frozen = false;
+            await syncKeepAwake([refreshed], false).catch(() => undefined);
+          }
+        } catch { /* Best-effort unfreeze before revival offer. */ }
+      }
       let routed = false;
       for (const tab of exact) {
         if (await restoreChatgptTab(tab.id, currentOwner, null, nativeGemini ? 'gemini' : 'chatgpt')) {

@@ -168,6 +168,7 @@ let quitting = false;
 let shutdownStarted = false;
 let shutdownComplete = false;
 const usageWarmup = new AbortController();
+let initialWindowLoaded = false;
 
 // One instance only: two copies would fight over the tunnel and the config file.
 // The explicit staging opt-in must establish a distinct userData directory and
@@ -254,7 +255,7 @@ function createWindow(): void {
 
   // A renderer that fails to load leaves a blank window with no other clue, so
   // record it where the diagnostics panel can show it.
-  window.webContents.on('did-finish-load', () => { logInfo('window loaded'); markStartup('window'); });
+  window.webContents.on('did-finish-load', () => { initialWindowLoaded = true; logInfo('window loaded'); markStartup('window'); });
   window.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown' || input.key !== 'F11' || input.isAutoRepeat) return;
     event.preventDefault();
@@ -1026,11 +1027,38 @@ void app.whenReady().then(async () => {
       startUpdateChecks();
     });
   }
-  // Warm the existing derived cache once, after startup, without delaying the UI.
+  // Warm the existing derived cache once, after the initial window finishes loading (or after a
+  // brief fallback delay on tray-hidden boot), without delaying first paint or startup IPC.
   // A visit to Usage joins this same calculation; unchanged recordings cost no reads.
-  void usageOverview(usageWarmup.signal).catch((error: Error) => {
-    if (!usageWarmup.signal.aborted) logWarn(`usage background refresh failed: ${error.message}`);
-  });
+  let usageWarmupStarted = false;
+  let usageWarmupTimer: NodeJS.Timeout | null = null;
+  const initialWindow = window && !window.isDestroyed() ? window : null;
+  const cleanupUsageWarmup = (): void => {
+    if (usageWarmupTimer) {
+      clearTimeout(usageWarmupTimer);
+      usageWarmupTimer = null;
+    }
+    if (initialWindow && !initialWindow.isDestroyed()) {
+      initialWindow.webContents.removeListener('did-finish-load', startUsageWarmup);
+    }
+    usageWarmup.signal.removeEventListener('abort', cleanupUsageWarmup);
+  };
+  const startUsageWarmup = (): void => {
+    if (usageWarmupStarted || quitting || usageWarmup.signal.aborted) return;
+    usageWarmupStarted = true;
+    cleanupUsageWarmup();
+    void usageOverview(usageWarmup.signal).catch((error: Error) => {
+      if (!usageWarmup.signal.aborted) logWarn(`usage background refresh failed: ${error.message}`);
+    });
+  };
+  if (initialWindow && initialWindowLoaded) {
+    startUsageWarmup();
+  } else {
+    usageWarmup.signal.addEventListener('abort', cleanupUsageWarmup, { once: true });
+    initialWindow?.webContents.once('did-finish-load', startUsageWarmup);
+    usageWarmupTimer = setTimeout(startUsageWarmup, 1_500);
+    usageWarmupTimer.unref?.();
+  }
 });
 
 let disposeScheduleRunner: (() => void) | null = null;

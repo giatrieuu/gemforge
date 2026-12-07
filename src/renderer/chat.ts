@@ -1231,6 +1231,11 @@ function isTranscriptOnlyPush(change?: SessionChange): boolean {
 let changedTranscripts: { all: boolean; ids: Set<string> } = { all: false, ids: new Set() };
 /** Summary values the selected transcript's latest live-tail read was requested against. */
 let detailStamp: { updatedAt: number; events: number } | null = null;
+/** Last selected-session edit signature forwarded to `reviewPanel.refreshChatEdits()`. */
+let lastChatEditsKey: string | null = null;
+function chatEditsKey(row: SessionSummary | null | undefined): string | null {
+  return row ? `${row.id}:${row.conversationId ?? ''}:${row.projectId ?? ''}:${row.toolCalls ?? 0}` : null;
+}
 let toolActivityTimer: number | undefined;
 let sessionsLoadGeneration = 0;
 /** The newest whole-catalog read still running. Scheduled-list navigation waits for it before
@@ -2098,12 +2103,17 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
     selectedId = null;
     detailFor = null;
     detailCursor = null;
+    lastChatEditsKey = null;
     requestSelectedTabFollow(null);
   }
   paintSessions();
   chatSearch?.refresh();
   const row = sessionById(selectedId);
-  if (selectedId && (changed.all || changed.ids.has(selectedId))) void reviewPanel?.refreshChatEdits();
+  const editsKey = chatEditsKey(row);
+  if (selectedId && (changed.all || changed.ids.has(selectedId)) && (detail === 'reread' || editsKey !== lastChatEditsKey)) {
+    lastChatEditsKey = editsKey;
+    void reviewPanel?.refreshChatEdits();
+  }
   selectedTabFollow?.observe(row);
   if (detail === 'changed' && selectedId !== null && activeDetailInFlight?.sessionId === selectedId) {
     await activeDetailInFlight.promise;
@@ -2115,7 +2125,14 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   const activeUnseenPush = targetChanged && !satisfiedByFastPath;
   if (detail === 'reread' || selectedId === null || detailFor !== selectedId || activeUnseenPush ||
       latestRow?.updatedAt !== detailStamp?.updatedAt || latestRow?.events !== detailStamp?.events) await loadDetail();
-  else if (controlsRefreshNeeded) void refreshSessionControls();
+  else {
+    if (latestRow) {
+      const sessionSelection = composerSessionSelection(latestRow) ?? null;
+      applyComposerSessionModel(`${latestRow.id}:${selectionGeneration}`, sessionSelection);
+      applyGeminiComposerSessionModel(`${latestRow.id}:${selectionGeneration}`, sessionSelection);
+    }
+    if (controlsRefreshNeeded) void refreshSessionControls();
+  }
   if (needCatalog || catalogTopologyChanged) void refreshInputQueue();
 }
 
@@ -3117,7 +3134,9 @@ function syncSelectedWorkspace(): void {
   workspaceSyncSig = sig;
   agentPanel?.update(selectedId, workers);
   filePanel?.update(project);
-  reviewPanel?.update(project, project && !project.remote && openSummary?.projectId === project.id ? selectedId : null);
+  const reviewChat = project && !project.remote && openSummary?.projectId === project.id ? selectedId : null;
+  reviewPanel?.update(project, reviewChat);
+  if (reviewChat && lastChatEditsKey === null) lastChatEditsKey = chatEditsKey(openSummary);
   workspaceDocks?.sync();
   workspaceTerminal?.update(project);
   rightWorkspaceTerminal?.update(project);
@@ -6526,6 +6545,7 @@ function forgetTimelineRows(): void {
   openTools.clear();
   rowCache.clear();
   streamingMarkdownCache = null;
+  lastChatEditsKey = null;
   invalidateDetailStructure();
 }
 
@@ -6943,10 +6963,21 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
     }
     case 'assistant_message': {
       const box = el('div', 'said');
-      box.append(el('b', '', () => event.final ? 'ChatGPT' : t("ChatGPT (partial)")));
+      const sessionId = context?.id ?? detailFor ?? selectedId;
+      const isGemini = sessionById(sessionId)?.provider === 'gemini';
+      box.append(
+        el('b', '', () =>
+          isGemini
+            ? (event.final ? 'Gemini' : t('Gemini (partial)'))
+            : (event.final ? 'ChatGPT' : t('ChatGPT (partial)'))
+        )
+      );
       const stripped = stripDisplayedMcpToolBlocks(event.message.text);
       if (stripped.stripped && !stripped.text) {
-        box.replaceChildren(el('b', '', 'Gemini'), el('p', 'meta', 'Gemini requested local tools. This is not a final answer. Check the tool activity or error below.'));
+        box.replaceChildren(
+          el('b', '', () => (event.final ? 'Gemini' : t('Gemini (partial)'))),
+          el('p', 'meta', 'Gemini requested local tools. This is not a final answer. Check the tool activity or error below.')
+        );
         return box;
       }
       box.append(
@@ -8163,6 +8194,10 @@ function messageBeingWritten(): { seq: number; shown: string } | null {
   // ChatGPT's answer. Every other row after the message does.
   const tail = turn ? events.findLast(event => (!event.turnId || event.turnId === turn) && !(event.kind === 'progress' && event.source === 'app') && event.kind !== 'note') : undefined;
   if (tail?.kind !== 'assistant_message' || tail.final || tail.state === 'final' || hasProviderDirective(tail.message.text)) return null;
+  if (sessionById(detailFor ?? selectedId)?.provider === 'gemini') {
+    const stripped = stripDisplayedMcpToolBlocks(tail.message.text);
+    if (stripped.stripped && !stripped.text) return null;
+  }
   return { seq: tail.seq, shown: finishedBlocks(tail.message.text) };
 }
 
@@ -8296,7 +8331,7 @@ function paintDetail(followBottom = historyBefore === null): void {
     // page authored it; none of these changes what it shows (its clock waits for the next block).
     // Its final text is not held. The shown text itself is compared: a revision can rewrite it to the same length.
     const sig = (held ? `${itemSignature({ kind: 'event', event: { ...held, seq: 0, time: 0, renderedHtml: undefined } })}\u0000held${JSON.stringify(held.references ?? [])}\u0000${held.message.text}`
-      : itemSignature(item)) + (item.kind === 'event' && item.event.kind === 'chat_error'
+      : itemSignature(item)) + (item.kind === 'event' && item.event.kind === 'assistant_message' && summary?.provider === 'gemini' ? '\u0000gemini' : '') + (item.kind === 'event' && item.event.kind === 'chat_error'
       ? JSON.stringify(chatErrorPresentation(item.event, events, summary?.provider)) : '') + (answerTurn || looseAnswer ? '\u0000answer' : '') + (changedFiles ? `\u0000changes:${loadedEdits}` : '') +
       (stopped ? '\u0000stopped' : '') +
       (item.kind === 'compaction' && item !== latestCompaction ? '\u0000superseded' : '') +
@@ -10719,7 +10754,10 @@ let lastControlsApplySig: string | null = null;
 
 export function chatApply(state: AppState, previous?: Config): void {
   const { config, bridge } = state;
-  if (previous && JSON.stringify(previous.roots) !== JSON.stringify(config.roots)) reviewPanel?.invalidateChatEdits();
+  if (previous && JSON.stringify(previous.roots) !== JSON.stringify(config.roots)) {
+    lastChatEditsKey = null;
+    reviewPanel?.invalidateChatEdits();
+  }
   applyRouteSettling(state.status.routeSettlingUntil ?? 0);
   if (bridgePresent !== bridge.present) { bridgePresent = bridge.present; paintPendingInputs(); }
   selectedTabFollow?.observe(sessions.find(row => row.id === selectedId));
@@ -11878,6 +11916,7 @@ function selectSession(id: string): void {
   $('finishQueue').replaceChildren(); $('finishQueue').hidden = true;
   newChatSelected = false;
   selectedId = id;
+  if (ownerChanged) lastChatEditsKey = null;
   refreshBackgroundProcesses();
   const selected = sessions.find(row => row.id === id);
   const selectedModel = composerSessionSelection(selected) ?? null;
@@ -11958,7 +11997,7 @@ function selectNewChat(projectId: string | null = null, branch: typeof newChatBr
   $('finishQueue').replaceChildren(); $('finishQueue').hidden = true;
   selectedCatalogFallback = null;
   resetActiveDetailRefresh();
-  newChatSelected = true; selectedId = null; selectedProjectId = projectId; detailFor = null; detailCursor = null;
+  newChatSelected = true; selectedId = null; selectedProjectId = projectId; detailFor = null; detailCursor = null; lastChatEditsKey = null;
   requestSelectedTabFollow(null);
   refreshBackgroundProcesses();
   sendAnchor = null; readingAfterSend = false; readerAtEnd = true;

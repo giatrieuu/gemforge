@@ -331,6 +331,12 @@ var CLF_DOM = (() => {
       const testId = String(node.getAttribute?.('data-test-id') || '').toLowerCase();
       if (tag === 'gemini-task-container' || tag === 'deep-research-result' ||
           testId === 'task-container' || testId === 'gemini-task-container') return true;
+      if (typeof node.matches === 'function') {
+        return activeRuleList('taskContainer').some(sel => {
+          if (!sel) return false;
+          try { return node.matches(sel); } catch { return false; }
+        });
+      }
       return safeRuleQueryAll(document, 'taskContainer').includes(node);
     };
     const insideStandardTurn = node => {
@@ -547,12 +553,12 @@ var CLF_DOM = (() => {
       if (!target) return;
       let cur = target.nodeType === 1 ? target : target.parentElement;
       while (cur) {
-        if (roleOf(cur)) {
-          geminiTurnTextCache.delete(cur);
-        }
+        // O(1) WeakMap delete: only turn nodes are ever inserted into geminiTurnTextCache.
+        geminiTurnTextCache.delete(cur);
         cur = cur.parentElement;
       }
     };
+    let geminiFiberMessageListener = null;
     let geminiTurnTextObserver = typeof MutationObserver === 'function' && document?.documentElement
       ? (() => {
           try {
@@ -575,6 +581,10 @@ var CLF_DOM = (() => {
       if (geminiTurnTextObserver) {
         try { geminiTurnTextObserver.disconnect(); } catch { /* ignore detached teardown */ }
         geminiTurnTextObserver = null;
+      }
+      if (geminiFiberMessageListener) {
+        try { window.removeEventListener('message', geminiFiberMessageListener); } catch { /* ignore detached teardown */ }
+        geminiFiberMessageListener = null;
       }
       geminiTurnTextCache = new WeakMap();
     };
@@ -776,11 +786,17 @@ var CLF_DOM = (() => {
     const sendButton = () => safe(() => safeQueryAll(document, SEND_SELECTOR).find(button => visible(button) && button !== stopButton()) || null, null);
     // Only a native attachment control scoped to this exact composer may be used.
     // Unknown Gemini layouts must fail closed; never use a page-global file picker.
-    const attachmentHost = () => safe(() => {
+    const attachmentHostInfo = () => safe(() => {
       const box = composer();
-      const host = box?.closest?.('input-area-v2, input-area, [data-test-id="input-area"], form');
-      return host && safeQueryAll(host, SEND_SELECTOR).length === 1 ? host : null;
-    }, null);
+      const wrapper = box?.closest?.('input-area-v2, input-area, [data-test-id="input-area"], form') || null;
+      if (!wrapper) return { host: null, reason: 'no-composer-host:no-wrapper' };
+      const stop = stopButton();
+      const sends = safeQueryAll(wrapper, SEND_SELECTOR).filter(button => visible(button) && button !== stop);
+      return sends.length === 1
+        ? { host: wrapper, reason: null }
+        : { host: null, reason: `no-composer-host:send=${sends.length}` };
+    }, { host: null, reason: 'no-composer-host:no-wrapper' });
+    const attachmentHost = () => attachmentHostInfo().host;
     // Dedicated layout visibility for attachment chips: read-only Angular Material
     // chips (<mat-basic-chip>) set aria-disabled="true" in sent user turns, while
     // display:contents hosts report 0 client rects even with visible children.
@@ -994,8 +1010,16 @@ var CLF_DOM = (() => {
       const file = files[0];
       if (file.type !== 'text/plain' || !/\.txt$/i.test(file.name) || !file.size || file.size > 12 * 1024 * 1024)
         return failGeminiUpload('invalid-txt-file');
-      const host = attachmentHost(), box = composer();
-      if (!host || !box) return failGeminiUpload(!host ? 'no-composer-host' : 'no-composer-box');
+      let host = attachmentHost();
+      if (!host && composer() && typeof awaitNative === 'function') {
+        host = await awaitNative(attachmentHost, () => stillCurrent() && Boolean(draft?.current()), Math.min(timeoutMs, 1500));
+      }
+      const box = composer();
+      if (!host || !box) {
+        if (!stillCurrent()) return failGeminiUpload('stale-caller');
+        if (!draft?.current()) return failGeminiUpload('draft-not-current');
+        return failGeminiUpload(!host ? attachmentHostInfo().reason : 'no-composer-box');
+      }
       if (typeof DataTransfer !== 'function') return failGeminiUpload('no-data-transfer');
       const candidates = safeQueryAll(host, 'input[type="file"]').filter(input => !input.disabled &&
         (!input.accept || input.accept.split(',').some(value => ['.txt', 'text/plain', 'text/*', '*/*'].includes(value.trim().toLowerCase()))));
@@ -1281,7 +1305,14 @@ var CLF_DOM = (() => {
       if (generating() && !whileGenerating) return refuse('page-busy');
       const submitted = composerAuthoredText();
       if (!submitted) return refuse('draft-empty');
-      const previous = new Set(messages().filter(message => message.role === 'user').map(message => message.id));
+      const previous = new Set();
+      const initialTurnNodes = turnNodes();
+      for (let i = 0; i < initialTurnNodes.length; i++) {
+        const node = initialTurnNodes[i];
+        if (roleOf(node) !== 'user') continue;
+        const id = safe(() => { ensureTurnId(node, i); return messageIdFor(node); }, null);
+        if (id) previous.add(id);
+      }
       // Gemini's Angular composer can render the newly inserted Quill draft
       // before enabling its native Send control. Never fall back to Enter or
       // treat the editor text as Send authority: wait briefly for this exact
@@ -1337,67 +1368,93 @@ var CLF_DOM = (() => {
       // use a one-shot MutationObserver to wake receipt inspection immediately,
       // with a bounded timer fallback for pages where observers are unavailable.
       // This is only a wakeup, never evidence of user text or Send ownership.
+      // Reuse one MutationObserver across the entire receipt wait instead of allocating
+      // and disconnecting a new observer on every iteration; drop unfiltered attributes.
+      let wakeResolve = null;
+      let sharedObserver = null;
+      try {
+        if (typeof MutationObserver === 'function' && document.documentElement) {
+          sharedObserver = new MutationObserver(() => {
+            const wake = wakeResolve;
+            if (wake) { wakeResolve = null; wake(); }
+          });
+          sharedObserver.observe(document.documentElement, { subtree: true, childList: true, characterData: true });
+        }
+      } catch { sharedObserver?.disconnect(); sharedObserver = null; }
       const nativeChange = () => new Promise(resolve => {
-        let settled = false, observer = null, timer = null;
+        let settled = false, timer = null;
         const finish = () => {
           if (settled) return;
           settled = true;
-          observer?.disconnect();
+          if (wakeResolve === finish) wakeResolve = null;
           clearTimeout(timer);
           resolve();
         };
-        try {
-          if (typeof MutationObserver === 'function' && document.documentElement) {
-            observer = new MutationObserver(finish);
-            observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
-          }
-        } catch { observer?.disconnect(); observer = null; }
+        wakeResolve = finish;
         timer = setTimeout(finish, 250);
       });
+      const findLatestFreshUser = () => {
+        const nodes = turnNodes();
+        for (let i = nodes.length - 1; i >= 0; i--) {
+          const node = nodes[i];
+          if (roleOf(node) !== 'user') continue;
+          const turnId = safe(() => ensureTurnId(node, i), null);
+          const id = safe(() => messageIdFor(node), null);
+          if (!id || previous.has(id)) continue;
+          return { id, role: 'user', text: messageText(node), turnId, node, interrupted: false, index: i };
+        }
+        return null;
+      };
       // The click itself can start generation before the authored row mounts.
       // Receipt ownership follows the submitted document, not composer readiness.
       const ownsReceipt = stillCurrentAfterClick ?? stillCurrent;
-      while (Date.now() <= deadline) {
-        if (!ownsReceipt()) { earlyProbe('chat-changed'); return refuse('chat-changed'); }
-        const freshUser = messages().filter(message => message.role === 'user' && !previous.has(message.id)).at(-1);
-        if (freshUser) {
-          evidence.newUser = true;
-          const shape = compareShape(freshUser.text);
-          evidence.observedLength = shape.actual.length;
-          evidence.commonPrefix = shape.start;
-          evidence.commonSuffix = shape.end;
-          if (shape.actual !== expectedNorm) {
-            // Compare native innerText/textContent without retaining their bytes;
-            // a mismatch can be provider rendering rather than an authored edit.
-            const nativeShape = nativeUserTextShape(freshUser.node);
-            if (nativeShape) evidence.nativeTextShape = nativeShape;
+      try {
+        while (Date.now() <= deadline) {
+          if (!ownsReceipt()) { earlyProbe('chat-changed'); return refuse('chat-changed'); }
+          const freshUser = findLatestFreshUser();
+          if (freshUser) {
+            evidence.newUser = true;
+            const shape = compareShape(freshUser.text);
+            evidence.observedLength = shape.actual.length;
+            evidence.commonPrefix = shape.start;
+            evidence.commonSuffix = shape.end;
+            if (shape.actual !== expectedNorm) {
+              // Compare native innerText/textContent without retaining their bytes;
+              // a mismatch can be provider rendering rather than an authored edit.
+              const nativeShape = nativeUserTextShape(freshUser.node);
+              if (nativeShape) evidence.nativeTextShape = nativeShape;
+            }
+            const exactVisible = shape.actual === expectedNorm;
+            evidence.exactVisible ||= exactVisible;
+            if (freshUser.id !== observedUserId) {
+              observedUserId = freshUser.id;
+              earlyProbe('native-user-observed');
+            }
+            // The caller's ownership/source checks are authoritative. Even when
+            // the rendered text is identical, never accept a rejected native row.
+            let allowed = false;
+            try { allowed = matchesUser ? matchesUser(freshUser, submitted) === true : exactVisible; }
+            catch { allowed = false; }
+            if (!allowed) { if (observedUserId === freshUser.id && !evidence.reportedMismatch) {
+              evidence.reportedMismatch = true;
+              earlyProbe('native-user-mismatch');
+            }
+              await nativeChange(); continue; }
+            evidence.contentMatched = true;
+            if (acceptUserReceipt && acceptUserReceipt(freshUser, conversationId()) !== true) {
+              evidence.receiptRejected = true;
+              await nativeChange();
+              continue;
+            }
+            probe('native-user-matched');
+            return true;
           }
-          const exactVisible = shape.actual === expectedNorm;
-          evidence.exactVisible ||= exactVisible;
-          if (freshUser.id !== observedUserId) {
-            observedUserId = freshUser.id;
-            earlyProbe('native-user-observed');
-          }
-          // The caller's ownership/source checks are authoritative. Even when
-          // the rendered text is identical, never accept a rejected native row.
-          let allowed = false;
-          try { allowed = matchesUser ? matchesUser(freshUser, submitted) === true : exactVisible; }
-          catch { allowed = false; }
-          if (!allowed) { if (observedUserId === freshUser.id && !evidence.reportedMismatch) {
-            evidence.reportedMismatch = true;
-            earlyProbe('native-user-mismatch');
-          }
-            await nativeChange(); continue; }
-          evidence.contentMatched = true;
-          if (acceptUserReceipt && acceptUserReceipt(freshUser, conversationId()) !== true) {
-            evidence.receiptRejected = true;
-            await nativeChange();
-            continue;
-          }
-          probe('native-user-matched');
-          return true;
+          await nativeChange();
         }
-        await nativeChange();
+      } finally {
+        wakeResolve = null;
+        try { sharedObserver?.disconnect(); } catch { /* ignore detached teardown */ }
+        sharedObserver = null;
       }
       probe(!evidence.newUser ? 'no-fresh-user-row' : evidence.receiptRejected ? 'owner-rejected' :
         evidence.exactVisible ? 'visible-exact-source-rejected' : 'native-text-mismatch');
@@ -1433,14 +1490,14 @@ var CLF_DOM = (() => {
           rawText: text, sectionIndex: 0 };
         turns.push({ index, turnId: turn.id, messages: [message], ...(turn.role === 'assistant' && stable ? { endMessageId: id } : {}) });
       }
-      for (const thought of safeQueryAll(document, THOUGHT_SELECTOR)) {
-        let owner = thought.parentElement;
-        while (owner && roleOf(owner) !== 'assistant') owner = owner.parentElement;
-        const ownerTurn = snapshot.find(turn => turn.node === owner);
-        if (!ownerTurn) continue;
-        const index = snapshot.slice(start).indexOf(ownerTurn);
-        if (index < 0 || index >= 6) continue;
-        thought.setAttribute?.('data-clf-fiber-thought', `${nonce}:${index}:${encodeURIComponent(messageIdOf(owner))}`);
+      for (let at = start; at < snapshot.length; at++) {
+        const turn = snapshot[at];
+        if (turn.role !== 'assistant' || !turn.node) continue;
+        const index = at - start;
+        const ownerId = encodeURIComponent(messageIdOf(turn.node));
+        for (const thought of safeQueryAll(turn.node, THOUGHT_SELECTOR)) {
+          thought.setAttribute?.('data-clf-fiber-thought', `${nonce}:${index}:${ownerId}`);
+        }
       }
       return { turns, start };
     };
@@ -2311,15 +2368,18 @@ var CLF_DOM = (() => {
 
     // The request nonce and same-document checks mirror fiber.js. This reply is a bounded
     // DOM observation only; it never fabricates connector calls, request ids or tool authority.
-    safe(() => window.addEventListener('message', event => {
-      if (event?.source !== window || event.origin !== location.origin) return;
-      const request = event.data;
-      if (!request || typeof request !== 'object' || request.source !== 'clf-fiber-ask' ||
-          typeof request.nonce !== 'string' || request.nonce.length < 1 || request.nonce.length > 100) return;
-      const { turns } = stampFiberScan(request.nonce);
-      window.postMessage({ source: 'clf-fiber-reply', nonce: request.nonce, v: 22,
-        scanOk: true, scanToken: request.nonce, rows: [], turns }, location.origin);
-    }), undefined);
+    safe(() => {
+      geminiFiberMessageListener = event => {
+        if (event?.source !== window || event.origin !== location.origin) return;
+        const request = event.data;
+        if (!request || typeof request !== 'object' || request.source !== 'clf-fiber-ask' ||
+            typeof request.nonce !== 'string' || request.nonce.length < 1 || request.nonce.length > 100) return;
+        const { turns } = stampFiberScan(request.nonce);
+        window.postMessage({ source: 'clf-fiber-reply', nonce: request.nonce, v: 22,
+          scanOk: true, scanToken: request.nonce, rows: [], turns }, location.origin);
+      };
+      window.addEventListener('message', geminiFiberMessageListener);
+    }, undefined);
 
     const empty = () => [];
     const no = () => false;
@@ -5156,7 +5216,7 @@ var CLF_DOM = (() => {
     channel.port2.postMessage(null);
   }
 
-  async function send({ acceptanceTimeoutMs = 30000, stillCurrent = () => true, stillCurrentAfterClick = null, matchesUser = null, observeEvidence = null, clearAcceptedDraft = true, beforeSend = null, acceptUserReceipt = null, receiptTimeoutMs = null, mention = null, explain = null, sentRequest = null, whileGenerating = false } = {}) {
+  async function send({ acceptanceTimeoutMs = 30000, stillCurrent = () => true, stillCurrentAfterClick = null, matchesUser = null, observeEvidence = null, clearAcceptedDraft = true, beforeSend = null, acceptUserReceipt = null, receiptTimeoutMs = null, mention = null, explain = null, sentRequest = null, whileGenerating = false, onSendClick = null, allowPreRouteAcceptance = false } = {}) {
     // Why a Send ended without acceptance, as one short code for the caller's diagnostics (#820).
     // It names the first refusal only and never changes what Send does.
     const refused = (why) => { try { explain?.(why); } catch { /* Diagnostics never change Send. */ } return false; };
@@ -5217,7 +5277,9 @@ var CLF_DOM = (() => {
         }
         // Receipt-owned delivery must settle on this exact native row. Composer clear
         // or Stop alone cannot hand off a receipt, and a later DOM read can lose it.
-        if (acceptUserReceipt || currentConversation !== beforeConversation) return false;
+        // Fresh ChatGPT workers opt into pre-route acceptance ONLY while still on `/` so
+        // `waitPageView(bootstrapConversation, ...)` can keep waiting beyond 30s for `/c/<id>`.
+        if ((acceptUserReceipt && !allowPreRouteAcceptance) || currentConversation !== beforeConversation) return false;
         const current = composer();
         if (current === box && box.isConnected && editorText(current).trim() === '') return true;
         if (!beforeGenerating && generating()) return true;
@@ -5347,7 +5409,7 @@ var CLF_DOM = (() => {
             }
             clickedAt = Date.now();
             try { control.click(); } catch { return finish(false); }
-            try { onSendClick?.(); } catch { /* The native click is already the one-way boundary. */ }
+            try { onSendClick?.(clickedAt); } catch { /* The native click is already the one-way boundary. */ }
             check(); // Synchronous navigation/cancellation during click also re-proves ownership.
           };
           if (!beforeSend) return click();

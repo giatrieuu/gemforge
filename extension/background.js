@@ -7626,7 +7626,11 @@ const HANDLERS = {
       ? (await attachCommandRenderScope(id, source, { fromRedeem: false })) ||
         (await ensureMainGeminiTabRendering(source, id, { fromRedeem: false }))
       : false;
-    return { ok: stepAccepted, ...(renderingReady ? { renderingReady: true } : {}) };
+    return {
+      ok: stepAccepted,
+      ...(renderingReady ? { renderingReady: true } : {}),
+      ...(Number.isFinite(result.data?.expiresAt) ? { expiresAt: result.data.expiresAt } : {})
+    };
   },
   /** The marked page asking for the one command it was opened for. */
   async redeem(message, _sender, source) {
@@ -7653,8 +7657,10 @@ const HANDLERS = {
     if (provider === 'gemini' && result?.ok === true && result.command?.id) {
       await ensureMainGeminiTabRendering(source, String(result.command.id), { fromRedeem: true });
     }
-    if (provider === 'chatgpt' && result?.ok === true && result.command &&
-        (result.command.model || result.command.reasoningEffort) && result.command.id) {
+    if (provider === 'chatgpt' && result?.ok === true && result.command?.id &&
+        (result.command.model || result.command.reasoningEffort ||
+         ((result.command.type === 'worker' || result.command.type === 'resume') &&
+          commandRenderEligible(String(result.command.id))(tab.pendingUrl ? { ...tab, url: tab.pendingUrl } : tab)))) {
       await attachCommandRenderScope(String(result.command.id), source, { fromRedeem: true });
     }
     return result;

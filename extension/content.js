@@ -1371,9 +1371,9 @@
   function sendSubmittedText(stillCurrent, clearAcceptedDraft = true, beforeSend = null, acceptUserReceipt = null,
                              matchesUser = matchesSubmittedUser, receiptTimeoutMs = null, explain = null, mention = currentCoreMention(), sentRequest = null,
                              whileGenerating = false, stillCurrentAfterClick = null, onReceiptProbe = null, onSendClick = null,
-                             onEarlyReceiptProbe = null) {
+                             onEarlyReceiptProbe = null, allowPreRouteAcceptance = false) {
     return CLF_DOM.send({ stillCurrent, stillCurrentAfterClick, clearAcceptedDraft, beforeSend, acceptUserReceipt, matchesUser, receiptTimeoutMs, mention, explain, sentRequest, whileGenerating,
-      onReceiptProbe, onSendClick, onEarlyReceiptProbe,
+      onReceiptProbe, onSendClick, onEarlyReceiptProbe, allowPreRouteAcceptance,
       observeEvidence: check => { pageViewChecks.add(check); return () => pageViewChecks.delete(check); } });
   }
   const GOAL_MARKER_INSTRUCTION = '\n\nFor this Goal session only: at the end of each final reply, write exactly one separate last line: [[COS_GOAL:COMPLETE]] if the entire requested task is finished, or [[COS_GOAL:CONTINUE]] if requested work remains. Do not claim completion for partial work. If user input is required, explain it and omit both markers.';
@@ -2480,6 +2480,7 @@
     fiberTurns = new Map();
     fiberScanToken = null;
     fiberPresent = null;
+    fiberConsecutiveMisses = 0;
   }
 
   const stoppedAppCommands = new Set();
@@ -4422,6 +4423,7 @@
   let fiberAsking = null;
   /** Off until the helper answers once, so a browser without it behaves exactly as before. */
   let fiberPresent = null; // Unknown until this document gets a reply or a definitive repair failure.
+  let fiberConsecutiveMisses = 0;
   /**
    * An automatic attempt this page stopped before asking while the page-model helper could not be
    * read (#1643). Its receipts and the turn's messages are read through the helper, so whatever the
@@ -6595,8 +6597,10 @@
             } else {
               try { if (txtDraft.current()) await txtDraft.clear(); } catch { /* preserve unowned draft */ }
               txtDraft.dispose?.();
+              const uploadReason = CLF_DOM.uploadFailureReason?.() || 'unknown';
+              const transientSendMissing = uploadReason === 'no-composer-host:send=0';
               let circuitOpen = 0;
-              if (ownerConversation && sourceCurrent(true)) {
+              if (ownerConversation && sourceCurrent(true) && !transientSendMissing) {
                 if (geminiTxtUploadDisabledConversations.has(ownerConversation)) {
                   geminiTxtUploadDisabledConversations.delete(ownerConversation);
                 } else if (geminiTxtUploadDisabledConversations.size >= GEMINI_TXT_UPLOAD_DISABLED_MAX) {
@@ -6606,7 +6610,7 @@
                 geminiTxtUploadDisabledConversations.add(ownerConversation);
                 circuitOpen = 1;
               }
-              reportGeminiMcpDiag('result-txt-fallback', `chars=${fullResponse.length} dirty=${CLF_DOM.hasComposerAttachments() ? 1 : 0} reason=${CLF_DOM.uploadFailureReason?.() || 'unknown'} circuitOpen=${circuitOpen}`, ownerConversation);
+              reportGeminiMcpDiag('result-txt-fallback', `chars=${fullResponse.length} dirty=${CLF_DOM.hasComposerAttachments() ? 1 : 0} reason=${uploadReason} circuitOpen=${circuitOpen}`, ownerConversation);
             }
           }
         }
@@ -6644,11 +6648,13 @@
     try {
       let clickIssued = false;
       let acceptedResultUser = null;
+      let sendRefusal = null;
       const preClickCurrent = () => sourceCurrent(Boolean(attachmentNames?.length)) && draft.current();
       const sent = await CLF_DOM.send({
         acceptanceTimeoutMs: 15_000,
         stillCurrent: () => clickIssued ? commandCurrent() : preClickCurrent(),
         whileGenerating: geminiMcpStaleBusyFinishReady(owner),
+        explain: why => { sendRefusal = why; },
         beforeSend: async current => {
           if (current() !== true) return false;
           const grant = await ask({ type: 'gemini_mcp_result_intent', conversationId: ownerConversation,
@@ -6680,7 +6686,7 @@
       // again. A boolean send() failure can be a receipt-observation false
       // negative, so use only the callback's fresh DOM row, never its return.
       const cmdCurAfterSend = commandCurrent();
-      reportGeminiMcpDiag('result-send', `mode=${deliveryMode} chars=${fullResponse.length} sentChars=${response.length} sent=${sent ? 1 : 0} acc=${acceptedResultUser ? 1 : 0} cmdCur=${cmdCurAfterSend ? 1 : 0}`, ownerConversation);
+      reportGeminiMcpDiag('result-send', `mode=${deliveryMode} chars=${fullResponse.length} sentChars=${response.length} sent=${sent ? 1 : 0} acc=${acceptedResultUser ? 1 : 0} cmdCur=${cmdCurAfterSend ? 1 : 0} why=${sendRefusal || 'ok'}`, ownerConversation);
       if (preserveContextResults && typeof TextEncoder === 'function')
         reportGeminiMcpDiag('result-context-delivery', `bytes=${new TextEncoder().encode(response).byteLength + (attachmentNames?.length ? (encodeFullResponse()?.byteLength ?? 0) : 0)} accepted=${acceptedResultUser ? 1 : 0} mode=${deliveryMode}`, ownerConversation);
       if (acceptedResultUser && cmdCurAfterSend) {
@@ -6914,28 +6920,55 @@
     let answer = await askFiber();
     if (answer === null) {
       // One missed reply is not proof the helper is gone: a busy main thread can outlive this
-      // bounded poll. Keep the last proven state while the worker attempts a repair. Only a
-      // completed repair attempt that still cannot round-trip (or an explicit repair failure)
-      // downgrades health; otherwise a transient timeout would flicker Overwrite and could
-      // falsely complete interim prose through the degraded DOM fallback.
-      const repair = await repairFiberReader();
-      if (repair && repair.ok === true) answer = await askFiber();
-      if (answer === null) {
-        if (!alive || epoch !== askedEpoch || conversationId !== askedConversation ||
-            (askedConversation && CLF_DOM.conversationId() !== askedConversation)) return false;
-        // `unknown_message` is compatibility with an older service worker during extension
-        // update. It has not actually tested the helper, so preserve the last proof until the
-        // update recovery path installs the matching worker. Every current worker returns a
-        // definitive success/failure for repair_fiber.
-        if (repair && (repair.ok === true || repair.error !== 'unknown_message')) {
-          fiberPresent = false;
-          fiberRows = new Map();
-          fiberTurns = new Map();
-          fiberScanToken = null;
+      // bounded poll. Keep the last proven state while retrying or attempting a repair. Only a
+      // completed repair attempt that still cannot round-trip (or an explicit repair failure —
+      // or two consecutive misses on Gemini / `unsupported_provider` where no MAIN fiber.js
+      // injection exists) downgrades health.
+      if (isGeminiProvider()) {
+        answer = await askFiber();
+        if (answer === null) {
+          if (!alive || epoch !== askedEpoch || conversationId !== askedConversation ||
+              (askedConversation && CLF_DOM.conversationId() !== askedConversation)) return false;
+          fiberConsecutiveMisses++;
+          if (fiberConsecutiveMisses >= 2) {
+            fiberPresent = false;
+            fiberRows = new Map();
+            fiberTurns = new Map();
+            fiberScanToken = null;
+          }
+          return false;
         }
-        return false;
+      } else {
+        const repair = await repairFiberReader();
+        if (repair && (repair.ok === true || repair.error === 'unsupported_provider')) answer = await askFiber();
+        if (answer === null) {
+          if (!alive || epoch !== askedEpoch || conversationId !== askedConversation ||
+              (askedConversation && CLF_DOM.conversationId() !== askedConversation)) return false;
+          if (repair?.error === 'unsupported_provider') {
+            fiberConsecutiveMisses++;
+            if (fiberConsecutiveMisses >= 2) {
+              fiberPresent = false;
+              fiberRows = new Map();
+              fiberTurns = new Map();
+              fiberScanToken = null;
+            }
+            return false;
+          }
+          // `unknown_message` is compatibility with an older service worker during extension
+          // update. It has not actually tested the helper, so preserve the last proof until the
+          // update recovery path installs the matching worker. Every current worker returns a
+          // definitive success/failure for repair_fiber.
+          if (repair && (repair.ok === true || repair.error !== 'unknown_message')) {
+            fiberPresent = false;
+            fiberRows = new Map();
+            fiberTurns = new Map();
+            fiberScanToken = null;
+          }
+          return false;
+        }
       }
     }
+    fiberConsecutiveMisses = 0;
     if (epoch !== askedEpoch || conversationId !== askedConversation) return false;
     // The route can move before observe() has had a chance to update our local conversation
     // state. Epoch/conversation checks alone therefore are not enough: in that window they
@@ -15138,6 +15171,8 @@
       return true;
     };
     let acceptedBootstrap = null;
+    let workerSendClickedAt = null;
+    let workerSendEpoch = null;
     // A Gemini worker's first native user row can be accepted while its SPA
     // route is still /app. Preserve the *specific mounted node and message id*
     // proven by the one app-authorized native Send. Angular may stamp a new
@@ -15178,8 +15213,12 @@
           ? exactGeminiOpeningAfterRoute(acceptedNativeWorkerUser, CLF_DOM.messages(), found, boot.text)
           : CLF_DOM.messages().find(message => message.role === 'user' &&
               matchesSubmittedBootstrap(message, boot.text));
-        if (!message) { bindProbe('bind-user-missing'); return null; }
-        acceptedBootstrap = { conversationId: found, epoch, messageId: message.id };
+        const sentFallback = !message && !isGeminiProvider() && boot.type === 'worker' && !target && workerSendClickedAt !== null
+          ? sentRequestSince(workerSendClickedAt, workerSendEpoch ?? epoch)
+          : null;
+        const resolvedMessageId = message?.id || (sentFallback?.id && sentFallback.id !== priorBootstrapUser ? sentFallback.id : null);
+        if (!resolvedMessageId) { bindProbe('bind-user-missing'); return null; }
+        acceptedBootstrap = { conversationId: found, epoch, messageId: resolvedMessageId };
         bindProbe('bind-row-accepted');
       }
       // The command has proved the native user row it submitted. Spend that same
@@ -15290,9 +15329,12 @@
       return true;
     };
     const sendEpoch = epoch;
-    const acceptResumeReceipt = (message, route) => {
-      if (boot.type !== 'resume' || !message?.id || !route || CLF_DOM.conversationId() !== route ||
-          !sendingBootstrap() || (conversationId && conversationId !== route) ||
+    const freshChatGptWorker = !geminiBootstrap && boot.type === 'worker' && !target;
+    const freshChatGptBootstrap = !geminiBootstrap && (boot.type === 'resume' || freshChatGptWorker);
+    const acceptFreshChatGptReceipt = (message, route) => {
+      const receiptAlive = boot.type === 'worker' ? reportingBootstrap() : sendingBootstrap();
+      if (!freshChatGptBootstrap || !message?.id || !route || CLF_DOM.conversationId() !== route ||
+          !receiptAlive || (conversationId && conversationId !== route) ||
           (acceptedBootstrap && (acceptedBootstrap.conversationId !== route ||
             acceptedBootstrap.epoch !== epoch || acceptedBootstrap.messageId !== message.id))) return false;
       // Only the exact newly submitted user row, or the first MAIN-observed native Send
@@ -15303,19 +15345,25 @@
     };
     step('sending');
     if (!(await sendSubmittedText(bootstrapReadyToSend, false, authorizeBootstrapSend,
-                                  boot.type === 'resume' ? (geminiBootstrap ? acceptGeminiWorkerReceipt : acceptResumeReceipt) :
-                                  (boot.type === 'worker' || boot.type === 'revive') && geminiBootstrap
-                                    ? acceptGeminiWorkerReceipt : null,
-                                  matchesSubmittedBootstrap, boot.type === 'resume' ? 30_000 : null,
+                                  geminiBootstrap && (boot.type === 'resume' || boot.type === 'worker' || boot.type === 'revive')
+                                    ? acceptGeminiWorkerReceipt
+                                    : freshChatGptBootstrap ? acceptFreshChatGptReceipt : null,
+                                  matchesSubmittedBootstrap, freshChatGptBootstrap ? 30_000 : null,
                                   why => { sendRefusal = why; },
-                                  currentCoreMention(), boot.type === 'resume' && !geminiBootstrap
+                                  currentCoreMention(), freshChatGptBootstrap
                                     ? clickedAt => sentRequestSince(clickedAt, sendEpoch) : null,
                                   false, reportingBootstrap,
                                   reportGeminiReceiptProbe,
-                                  () => { if (geminiBootstrap) {
-                                    geminiNativeClick = true;
-                                    reportGeminiReceiptProbe({ state: 'native-click-issued', conversationBound: false });
-                                  } }, reportGeminiReceiptProbe))) {
+                                  (clickedAt) => {
+                                    if (freshChatGptWorker) {
+                                      workerSendClickedAt = Number.isFinite(clickedAt) ? clickedAt : Date.now();
+                                      workerSendEpoch = sendEpoch;
+                                    }
+                                    if (geminiBootstrap) {
+                                      geminiNativeClick = true;
+                                      reportGeminiReceiptProbe({ state: 'native-click-issued', conversationBound: false });
+                                    }
+                                  }, reportGeminiReceiptProbe, freshChatGptWorker))) {
       // Once send() was invoked, a missing/cleared draft cannot prove that no click
       // happened. Only the exact pre-click check above may release the dispatch.
       if (boot.type === 'resume') {
@@ -15451,11 +15499,10 @@
     do {
       found = await waitPageView(bootstrapConversation, reportingBootstrap,
         boot.type === 'worker' ? 40000 : Math.min(40000, commandWaitMs(40000, 2_000)),
-        // Missing /app/<id> can leave an otherwise settled Angular page with
-        // no DOM mutations. Recheck *diagnostics* on a bounded clock, so the
-        // existing 15-second stalled/failed-native classification is emitted.
-        // No clock tick can grant an ACK, change a lease or click Send again.
-        geminiBootstrap && boot.type === 'worker' ? 3000 : 0);
+        // Missing /app/<id> or mutation-free pushState('/c/<id>') can leave a settled
+        // page with no DOM mutations. Recheck on a bounded clock without changing leases
+        // or clicking Send again (3s on Gemini workers, 1.5s on ChatGPT workers).
+        boot.type === 'worker' ? (geminiBootstrap ? 3000 : 1500) : 0);
     } while (!found && boot.type === 'worker' && alive && reportingBootstrap() && Date.now() < reportBy);
     if (!found || !reportingBootstrap()) { bindProbe('bind-lifetime-revoked'); return; }
     if (boot.type === 'resume') rememberResumeGoalPending(found, boot.id);

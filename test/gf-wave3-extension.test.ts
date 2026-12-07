@@ -1011,3 +1011,325 @@ describe('Wave 3 Track 3 — CLF_DOM.dispose() & stripAssistantHiddenPrefix with
     expect(contentSource).toContain('const HIDDEN_VISUAL_MS = 5_000;');
   });
 });
+
+describe('Wave 3.1 — Gemini perf, attachmentHost, ChatGPT worker receipt & fiber miss tolerance', () => {
+  it('invalidateGeminiTurnTarget does not call document.querySelectorAll on non-turn mutations, and isTaskTurnNode uses node.matches()', () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <div id="outer"><div id="mid"><span id="leaf">hi</span></div></div>
+        <model-response id="r1"><div class="markdown">Reply 1</div></model-response>
+        <div id="custom-task" class="custom-task-box">Task output</div>
+      </body></html>`,
+      { url: 'https://gemini.google.com/app/0123456789abcdef', runScripts: 'outside-only' }
+    );
+    let observerCb: ((records: Array<{ target: Node; removedNodes: Node[] }>) => void) | null = null;
+    class CaptureObserver {
+      constructor(cb: (records: Array<{ target: Node; removedNodes: Node[] }>) => void) {
+        observerCb = cb;
+      }
+      observe() { /* noop */ }
+      disconnect() { /* noop */ }
+      takeRecords() { return []; }
+    }
+    (dom.window as unknown as Record<string, unknown>).MutationObserver = CaptureObserver;
+    dom.window.eval(chatgptDomSource);
+    const clfDom = (dom.window as unknown as {
+      CLF_DOM: {
+        messages: () => Array<{ text: string }>;
+        setGeminiDomRules: (r: Record<string, unknown>) => void;
+        turnIdOf: (n: Element | null) => string | null;
+        dispose: () => void;
+      };
+    }).CLF_DOM;
+
+    // Seed cache on r1
+    expect(clfDom.messages().map(m => m.text)).toEqual(['Reply 1']);
+
+    const qsaSpy = vi.spyOn(dom.window.document, 'querySelectorAll');
+    const leaf = dom.window.document.getElementById('leaf')!;
+    expect(observerCb).not.toBeNull();
+    observerCb!([{ target: leaf, removedNodes: [] }]);
+    expect(qsaSpy).not.toHaveBeenCalled();
+
+    // Custom taskContainer selector matched via node.matches() without querying document
+    clfDom.setGeminiDomRules({ taskContainer: ['.custom-task-box'] });
+    const customTask = dom.window.document.getElementById('custom-task')!;
+    customTask.setAttribute('data-turn-key', 'custom-task-1');
+    const matchesSpy = vi.spyOn(customTask, 'matches');
+    qsaSpy.mockClear();
+    expect(clfDom.turnIdOf(customTask)).toBe('custom-task-1');
+    expect(matchesSpy).toHaveBeenCalledWith('.custom-task-box');
+    expect(qsaSpy).not.toHaveBeenCalled();
+
+    clfDom.dispose();
+    dom.window.close();
+  });
+
+  it('reuses a single MutationObserver without attributes in Gemini CLF_DOM.send() and removes clf-fiber-ask listener on dispose()', async () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <user-query id="old-u"><div class="query-text">Old historical turn</div></user-query>
+        <input-area-v2>
+          <div class="ql-editor" contenteditable="true" role="textbox">New reply payload</div>
+          <button aria-label="Send message">Send</button>
+        </input-area-v2>
+      </body></html>`,
+      { url: 'https://gemini.google.com/app/0123456789abcdef', runScripts: 'outside-only' }
+    );
+    const makeRects = () => ([{ width: 40, height: 24, top: 0, left: 0, right: 40, bottom: 24 }]);
+    for (const el of dom.window.document.querySelectorAll('.ql-editor, button')) {
+      Object.defineProperty(el, 'getClientRects', { value: makeRects, configurable: true });
+    }
+    const observedOpts: Array<Record<string, unknown>> = [];
+    let sendObserverCount = 0;
+    let sendObserverDisconnects = 0;
+    const activeCbs = new Set<() => void>();
+    class CountingObserver {
+      private cb: () => void;
+      private isSend = false;
+      constructor(cb: () => void) { this.cb = cb; }
+      observe(_target: Node, opts: Record<string, unknown>) {
+        observedOpts.push(opts);
+        if (!('attributeFilter' in opts)) {
+          this.isSend = true;
+          sendObserverCount++;
+          activeCbs.add(this.cb);
+        }
+      }
+      disconnect() {
+        if (this.isSend) {
+          sendObserverDisconnects++;
+          activeCbs.delete(this.cb);
+        }
+      }
+      takeRecords() { return []; }
+    }
+    (dom.window as unknown as Record<string, unknown>).MutationObserver = CountingObserver;
+    dom.window.eval(chatgptDomSource);
+    const clfDom = (dom.window as unknown as {
+      CLF_DOM: {
+        send: (opts: Record<string, unknown>) => Promise<boolean>;
+        dispose: () => void;
+      };
+    }).CLF_DOM;
+
+    // Historical user turn innerText must NOT be touched by send()
+    const oldQueryText = dom.window.document.querySelector('#old-u .query-text')!;
+    const oldTextSpy = vi.fn(() => { throw new Error('Must not read historical user turn text'); });
+    Object.defineProperty(oldQueryText, 'innerText', { get: oldTextSpy, configurable: true });
+
+    const btn = dom.window.document.querySelector('button[aria-label="Send message"]')!;
+    btn.addEventListener('click', () => {
+      // Trigger two wakeups before mounting the matching user turn
+      setTimeout(() => { for (const cb of [...activeCbs]) cb(); }, 5);
+      setTimeout(() => {
+        const u = dom.window.document.createElement('user-query');
+        u.id = 'fresh-u';
+        u.innerHTML = '<div class="query-text">New reply payload</div>';
+        dom.window.document.body.appendChild(u);
+        for (const cb of [...activeCbs]) cb();
+      }, 15);
+    });
+
+    const ok = await clfDom.send({ acceptanceTimeoutMs: 2000 });
+    expect(ok).toBe(true);
+    expect(oldTextSpy).not.toHaveBeenCalled();
+    expect(sendObserverCount).toBe(1);
+    expect(sendObserverDisconnects).toBe(1);
+    expect(observedOpts.at(-1)?.attributes).toBeUndefined();
+
+    // clf-fiber-ask listener replies before dispose() and is removed on dispose()
+    const replies: Array<{ nonce?: string }> = [];
+    dom.window.addEventListener('message', (ev: MessageEvent) => {
+      if (ev.data?.source === 'clf-fiber-reply') replies.push(ev.data);
+    });
+    dom.window.dispatchEvent(new dom.window.MessageEvent('message', {
+      source: dom.window as unknown as Window,
+      origin: 'https://gemini.google.com',
+      data: { source: 'clf-fiber-ask', nonce: 'n-before' }
+    }));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(replies.some(r => r.nonce === 'n-before')).toBe(true);
+
+    const beforeDisposeCount = replies.length;
+    clfDom.dispose();
+    dom.window.dispatchEvent(new dom.window.MessageEvent('message', {
+      source: dom.window as unknown as Window,
+      origin: 'https://gemini.google.com',
+      data: { source: 'clf-fiber-ask', nonce: 'n-after' }
+    }));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(replies.length).toBe(beforeDisposeCount);
+    dom.window.close();
+  });
+
+  it('attachmentHost ignores hidden/stop buttons matching SEND_SELECTOR and reports specific no-composer-host sub-reasons', async () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <input-area-v2>
+          <div class="ql-editor" contenteditable="true" role="textbox">Hello</div>
+          <button id="hidden-send" aria-label="Send message" hidden>Send</button>
+          <button id="stop-send" class="send-button" aria-label="Stop response">Stop</button>
+          <button id="real-send" aria-label="Send message">Send</button>
+          <input type="file" accept=".txt" />
+        </input-area-v2>
+      </body></html>`,
+      { url: 'https://gemini.google.com/app/0123456789abcdef', runScripts: 'outside-only' }
+    );
+    const visibleRects = () => ([{ width: 32, height: 32, top: 0, left: 0, right: 32, bottom: 32 }]);
+    for (const id of ['stop-send', 'real-send']) {
+      Object.defineProperty(dom.window.document.getElementById(id)!, 'getClientRects', { value: visibleRects, configurable: true });
+    }
+    Object.defineProperty(dom.window.document.querySelector('.ql-editor')!, 'getClientRects', { value: visibleRects, configurable: true });
+    dom.window.eval(chatgptDomSource);
+    const clfDom = (dom.window as unknown as {
+      CLF_DOM: {
+        uploadImages: (images: unknown[], stillCurrent: () => boolean, draft: { current: () => boolean }, files: File[], timeoutMs?: number) => Promise<boolean>;
+        uploadFailureReason: () => string | null;
+        dispose: () => void;
+      };
+    }).CLF_DOM;
+
+    const txtFile = new dom.window.File(['hello'], 'out.txt', { type: 'text/plain' });
+    // With 1 hidden send + 1 visible stop + 1 visible real send -> attachmentHost succeeds (proceeds past no-composer-host to no-data-transfer in JSDOM)
+    const okHost = await clfDom.uploadImages([], () => true, { current: () => true }, [txtFile], 50);
+    expect(okHost).toBe(false);
+    expect(clfDom.uploadFailureReason()).toBe('no-data-transfer');
+
+    // Remove the real send button -> only hidden send + stop remain -> no-composer-host:send=0
+    dom.window.document.getElementById('real-send')!.remove();
+    expect(await clfDom.uploadImages([], () => true, { current: () => true }, [txtFile], 25)).toBe(false);
+    expect(clfDom.uploadFailureReason()).toBe('no-composer-host:send=0');
+
+    // Unwrap composer outside input-area-v2 -> no-composer-host:no-wrapper
+    const editor = dom.window.document.querySelector('.ql-editor')!;
+    dom.window.document.body.appendChild(editor);
+    dom.window.document.querySelector('input-area-v2')!.remove();
+    expect(await clfDom.uploadImages([], () => true, { current: () => true }, [txtFile], 25)).toBe(false);
+    expect(clfDom.uploadFailureReason()).toBe('no-composer-host:no-wrapper');
+
+    clfDom.dispose();
+    dom.window.close();
+  });
+
+  it('wires ChatGPT fresh worker acceptFreshChatGptReceipt, sentRequest, 1500ms tickMs, result-send why, and transient send=0 circuit guard', () => {
+    expect(contentSource).toContain("const freshChatGptWorker = !geminiBootstrap && boot.type === 'worker' && !target;");
+    expect(contentSource).toContain('const acceptFreshChatGptReceipt = (message, route) => {');
+    expect(contentSource).toContain('? acceptFreshChatGptReceipt : null,');
+    expect(contentSource).toContain('? clickedAt => sentRequestSince(clickedAt, sendEpoch) : null,');
+    expect(contentSource).toContain("boot.type === 'worker' ? (geminiBootstrap ? 3000 : 1500) : 0");
+    expect(contentSource).not.toContain("step('binding')");
+    expect(contentSource).toContain("why=${sendRefusal || 'ok'}");
+    expect(contentSource).toContain("const transientSendMissing = uploadReason === 'no-composer-host:send=0';");
+  });
+
+  it('forwards expiresAt from /commands/step and attaches command render scope on redeem for ChatGPT worker/resume without explicit model', async () => {
+    const stepSnippet = sliceBackground('  async command_step(', '\n  /** The marked page asking for the one command');
+    const stepCall = vi.fn(async () => ({ ok: true, data: { ok: true, expiresAt: 1_900_000_123 } }));
+    const stepCtx = vm.createContext({
+      load: async () => undefined,
+      ownsDocument: () => true,
+      call: stepCall,
+      queueModelDiagnostic: () => true,
+      attachCommandRenderScope: vi.fn(async () => false),
+      ensureMainGeminiTabRendering: vi.fn(async () => false)
+    });
+    const commandStep = vm.runInContext(`({ ${stepSnippet} }).command_step`, stepCtx);
+    const stepReply = await commandStep(
+      { id: 'cmd-1234abcd', client: 'c1', step: 'sending' },
+      {},
+      { tab: 5, documentId: 'doc-5', navigationEpoch: 0 }
+    );
+    expect(stepReply).toEqual({ ok: true, expiresAt: 1_900_000_123 });
+
+    const redeemSnippet = sliceBackground('  async redeem(message, _sender, source) {', '\n  /**\n   * A revival page');
+    const attachScope = vi.fn(async () => true);
+    const eligible = vi.fn(() => true);
+    const redeemCtx = vm.createContext({
+      load: async () => undefined,
+      ownsDocument: () => true,
+      chrome: { tabs: { get: async () => ({ id: 5, url: 'https://chatgpt.com/?clf=cmd-1234abcd', status: 'complete' }) } },
+      isGeminiUrl: () => false,
+      isChatGptUrl: () => true,
+      redeemCommand: async () => ({ ok: true, command: { id: 'cmd-1234abcd', type: 'worker', text: 'Task' } }),
+      ensureMainGeminiTabRendering: vi.fn(async () => false),
+      commandRenderEligible: () => eligible,
+      attachCommandRenderScope: attachScope
+    });
+    const redeem = vm.runInContext(`({ ${redeemSnippet} }).redeem`, redeemCtx);
+    await redeem({ id: 'cmd-1234abcd', client: 'c1' }, {}, { tab: 5, documentId: 'doc-5', navigationEpoch: 0 });
+    expect(eligible).toHaveBeenCalledTimes(1);
+    expect(attachScope).toHaveBeenCalledWith('cmd-1234abcd', { tab: 5, documentId: 'doc-5', navigationEpoch: 0 }, { fromRedeem: true });
+  });
+
+  it('refreshFiber retries once on Gemini and on unsupported_provider before marking fiberPresent = false after 2 consecutive misses', async () => {
+    const start = contentSource.indexOf('  async function refreshFiber(');
+    const end = contentSource.indexOf('\n    if (epoch !== askedEpoch || conversationId !== askedConversation) return false;', start);
+    const fnHead = contentSource.slice(start, end) + '\n    fiberPresent = true;\n    return true;\n  }';
+
+    // Case 1: Gemini skips repair_fiber, retries askFiber once, stays true on 1 missed refresh, flips false on 2nd consecutive miss
+    const askGemini = vi.fn(async () => null);
+    const repairGemini = vi.fn(async () => ({ ok: false, error: 'unsupported_provider' }));
+    const gCtx = vm.createContext({
+      isGeminiProvider: () => true,
+      resumeIdentityPending: false,
+      CLF_DOM: { conversationId: () => '0123456789abcdef', messages: () => [] },
+      conversationId: '0123456789abcdef',
+      epoch: 1,
+      alive: true,
+      geminiHistoryObservationReady: () => true,
+      rememberGeminiTranscript: () => undefined,
+      rebindGeminiRemountedUser: (m: unknown) => m,
+      generating: false,
+      turnId: null,
+      currentGenerationOwner: () => null,
+      askFiber: askGemini,
+      repairFiberReader: repairGemini,
+      fiberPresent: true,
+      fiberConsecutiveMisses: 0,
+      fiberRows: new Map([['a', 1]]),
+      fiberTurns: new Map([['t', 1]]),
+      fiberScanToken: 'tok-1'
+    });
+    const refreshGemini = vm.runInContext(`${fnHead}\nrefreshFiber`, gCtx) as () => Promise<boolean>;
+
+    expect(await refreshGemini()).toBe(false);
+    expect(repairGemini).not.toHaveBeenCalled();
+    expect(askGemini).toHaveBeenCalledTimes(2);
+    expect(gCtx.fiberPresent).toBe(true); // 1 slow miss must NOT flip absent!
+    expect(gCtx.fiberConsecutiveMisses).toBe(1);
+
+    expect(await refreshGemini()).toBe(false);
+    expect(askGemini).toHaveBeenCalledTimes(4);
+    expect(gCtx.fiberPresent).toBe(false); // 2nd consecutive miss flips absent
+
+    // Case 2: Non-Gemini receiving repair error 'unsupported_provider' also retries once & needs 2 consecutive misses
+    const askOther = vi.fn(async () => null);
+    const repairOther = vi.fn(async () => ({ ok: false, error: 'unsupported_provider' }));
+    const oCtx = vm.createContext({
+      isGeminiProvider: () => false,
+      resumeIdentityPending: false,
+      CLF_DOM: { conversationId: () => 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', messages: () => [] },
+      conversationId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+      epoch: 1,
+      alive: true,
+      generating: false,
+      turnId: null,
+      currentGenerationOwner: () => null,
+      askFiber: askOther,
+      repairFiberReader: repairOther,
+      fiberPresent: true,
+      fiberConsecutiveMisses: 0,
+      fiberRows: new Map([['a', 1]]),
+      fiberTurns: new Map([['t', 1]]),
+      fiberScanToken: 'tok-2'
+    });
+    const refreshOther = vm.runInContext(`${fnHead}\nrefreshFiber`, oCtx) as () => Promise<boolean>;
+
+    expect(await refreshOther()).toBe(false);
+    expect(askOther).toHaveBeenCalledTimes(2);
+    expect(oCtx.fiberPresent).toBe(true);
+    expect(await refreshOther()).toBe(false);
+    expect(oCtx.fiberPresent).toBe(false);
+  });
+});

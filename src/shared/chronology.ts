@@ -163,9 +163,10 @@ export function turnOpenAt(turns: TimelineTurns | undefined, at: number): string
 /** Store-owned, rebuildable identity projection. Raw events and MCP attribution stay intact. */
 export function applyTurnIdentity(identity: TurnIdentity, event: Chronological, inPlace = false): void {
   const origin = positionOf(event);
-  if (event.kind === 'user_message' && event.messageId && !injectedUserMessage(event, identity.timelineTurns) &&
-      (!identity.nativeQuestion || origin > identity.nativeQuestion.origin)) {
-    identity.nativeQuestion = { messageId: event.messageId, origin };
+  const nonInjectedUser =
+    event.kind === 'user_message' && !!event.messageId && !injectedUserMessage(event, identity.timelineTurns);
+  if (nonInjectedUser && (!identity.nativeQuestion || origin > identity.nativeQuestion.origin)) {
+    identity.nativeQuestion = { messageId: event.messageId!, origin };
   }
   let turns = identity.timelineTurns ?? {};
   const setTurn = (id: string, value: TimelineTurns[string]): void => {
@@ -176,6 +177,12 @@ export function applyTurnIdentity(identity: TurnIdentity, event: Chronological, 
       identity.timelineTurns = turns = { ...turns, [id]: value };
     }
   };
+  if (nonInjectedUser && event.turnId && Object.hasOwn(turns, event.turnId)) {
+    const existing = turns[event.turnId]!;
+    if (existing.questionId !== event.messageId) {
+      setTurn(event.turnId, { ...existing, questionId: event.messageId! });
+    }
+  }
   if (event.turnId && event.kind === 'turn_start' && !Object.hasOwn(turns, event.turnId)) {
     setTurn(event.turnId, { origin, time: event.time,
       ...(identity.nativeQuestion ? { questionId: identity.nativeQuestion.messageId } : {}) });

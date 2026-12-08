@@ -16,7 +16,7 @@ import {
 import type { GeminiAccountTier } from '../shared/gemini-account-routing.js';
 import type { Config } from '../shared/types.js';
 import type { GeminiModelFallbackReason, NativeObservedModel, ReasoningEffort } from '../shared/session.js';
-import type { ModelUsage, UsageOverview } from '../shared/usage.js';
+import type { ModelUsage, ProviderLimitObservation, UsageOverview } from '../shared/usage.js';
 import { GEMINI_LONG_TEXT_THRESHOLD, GEMINI_LONG_TEXT_MAX_BYTES } from '../shared/input.js';
 import { el, icon, run } from './dom.js';
 
@@ -26,7 +26,7 @@ interface GeminiPreloadBridge {
   requestGeminiModels?: (slotId?: string | null) => Promise<GeminiReply<GeminiModelCatalog>>;
   onGeminiModelsChanged?: (listener: (catalog: GeminiModelCatalog) => void) => () => void;
   getUsage?: (fresh?: boolean) => Promise<GeminiReply<UsageOverview>>;
-  getUsageLimits?: (options?: { fresh?: boolean; slotId?: string | null }) => Promise<GeminiReply<{ limits: ModelUsage[] }>>;
+  getUsageLimits?: (options?: { fresh?: boolean; slotId?: string | null }) => Promise<GeminiReply<{ limits: ModelUsage[]; providerLimits?: ProviderLimitObservation[] }>>;
 }
 
 const LEGACY_RENDERED_IDS = ['neon', 'hydrogen', 'carbon'] as const;
@@ -55,10 +55,9 @@ export const GEMINI_USAGE_STALE_MS = 30 * 60_000;
 const CHATGPT_USAGE_STALE_MS = 10 * 60_000;
 let geminiUsageLimits: ModelUsage[] = [];
 let chatGptUsageLimits: ModelUsage[] = [];
-let geminiUsageFetchedAt = 0;
-let geminiUsageGeneration = 0;
-let geminiUsageFlight: Promise<void> | null = null;
-let geminiUsageFlightFresh = false;
+const geminiUsageFetchedAtBySlot = new Map<string, number>();
+const geminiUsageGenerationBySlot = new Map<string, number>();
+const geminiUsageFlights = new Map<string, { promise: Promise<void>; fresh: boolean }>();
 const usageChangeListeners = new Set<() => void>();
 
 export interface GeminiCompactQuota {
@@ -130,7 +129,7 @@ export function setGeminiActiveSlot(slotId: string | null | undefined, tier?: Ge
   paintGeminiPair();
   paintComposerContext();
   paintStatus();
-  void refreshGeminiUsageSummary(false);
+  void refreshGeminiUsageSummary(false, activeSlotId);
 }
 
 export function getGeminiCatalogSnapshot(): GeminiModelCatalog {
@@ -910,11 +909,43 @@ function paintUsageDerivedControls(): void {
   paintComposerLabel();
 }
 
-function applyUsageLimitsSnapshot(limits: readonly ModelUsage[]): void {
+function mergeSlotScopedGeminiLimits(
+  existing: readonly ModelUsage[],
+  incoming: readonly ModelUsage[],
+  slotKey: string,
+  now: number
+): ModelUsage[] {
+  const freshIncoming = incoming.filter(entry => entry.scope === 'gemini' && !isGeminiLimitStale(entry, now));
+  const freshExisting = existing.filter(entry => entry.scope === 'gemini' && !isGeminiLimitStale(entry, now));
+  const merged = new Map<string, ModelUsage>();
+  const windowKey = (entry: ModelUsage) => `${entry.slotId ?? ''}\0${entry.windowSeconds ?? ''}`;
+  for (const entry of freshExisting) {
+    if (slotKey !== '' && (entry.slotId ?? '') === slotKey) continue;
+    merged.set(windowKey(entry), entry);
+  }
+  for (const entry of freshIncoming) {
+    const key = windowKey(entry);
+    const prev = merged.get(key);
+    if (!prev || (slotKey !== '' && (entry.slotId ?? '') === slotKey) || entry.observedAt >= prev.observedAt) {
+      merged.set(key, entry);
+    }
+  }
+  return [...merged.values()];
+}
+
+function applyUsageLimitsSnapshot(limits: readonly ModelUsage[], options?: { mergeForSlotKey?: string }): void {
   const now = Date.now();
-  geminiUsageLimits = limits.filter(entry => entry.scope === 'gemini' && !isGeminiLimitStale(entry, now));
+  if (options?.mergeForSlotKey !== undefined) {
+    geminiUsageLimits = mergeSlotScopedGeminiLimits(geminiUsageLimits, limits, options.mergeForSlotKey, now);
+    geminiUsageFetchedAtBySlot.set(options.mergeForSlotKey, now);
+  } else {
+    geminiUsageLimits = limits.filter(entry => entry.scope === 'gemini' && !isGeminiLimitStale(entry, now));
+    geminiUsageFetchedAtBySlot.set(currentSlotId() ?? '', now);
+    for (const entry of geminiUsageLimits) {
+      if (entry.slotId) geminiUsageFetchedAtBySlot.set(entry.slotId, now);
+    }
+  }
   chatGptUsageLimits = limits.filter(entry => entry.scope === 'model' && !isChatGptLimitStale(entry, now));
-  geminiUsageFetchedAt = now;
   paintUsageDerivedControls();
   notifyGeminiUsageChange();
 }
@@ -923,29 +954,33 @@ export function syncGeminiUsageLimits(limits: readonly ModelUsage[]): void {
   applyUsageLimitsSnapshot(limits);
 }
 
-export function refreshGeminiUsageSummary(fresh = false): Promise<void> {
-  if (!fresh && geminiUsageFetchedAt > 0 && Date.now() - geminiUsageFetchedAt < GEMINI_USAGE_CACHE_TTL_MS) {
+export function refreshGeminiUsageSummary(fresh = false, explicitSlotId?: string | null): Promise<void> {
+  const targetSlotId = explicitSlotId !== undefined ? (explicitSlotId?.trim() || null) : currentSlotId();
+  const slotKey = targetSlotId ?? '';
+  const fetchedAt = geminiUsageFetchedAtBySlot.get(slotKey) ?? 0;
+  if (!fresh && fetchedAt > 0 && Date.now() - fetchedAt < GEMINI_USAGE_CACHE_TTL_MS) {
     return Promise.resolve();
   }
-  if (geminiUsageFlight && (!fresh || geminiUsageFlightFresh)) return geminiUsageFlight;
+  const existingFlight = geminiUsageFlights.get(slotKey);
+  if (existingFlight && (!fresh || existingFlight.fresh)) return existingFlight.promise;
   const api = geminiApi();
   if (!api.getUsageLimits && !api.getUsage) return Promise.resolve();
-  const requested = ++geminiUsageGeneration;
-  geminiUsageFlightFresh = fresh;
+  const requested = (geminiUsageGenerationBySlot.get(slotKey) ?? 0) + 1;
+  geminiUsageGenerationBySlot.set(slotKey, requested);
   const work = (async () => {
     const reply = api.getUsageLimits
-      ? await api.getUsageLimits({ fresh, slotId: currentSlotId() }).catch(() => null)
+      ? await api.getUsageLimits({ fresh, slotId: targetSlotId }).catch(() => null)
       : await api.getUsage!(fresh).catch(() => null);
-    if (requested !== geminiUsageGeneration || !reply?.ok || !reply.data || !Array.isArray(reply.data.limits)) return;
-    applyUsageLimitsSnapshot(reply.data.limits);
+    if (requested !== geminiUsageGenerationBySlot.get(slotKey) || !reply?.ok || !reply.data || !Array.isArray(reply.data.limits)) return;
+    applyUsageLimitsSnapshot(reply.data.limits, { mergeForSlotKey: slotKey });
   })();
-  const tracked = work.finally(() => {
-    if (geminiUsageFlight === tracked) {
-      geminiUsageFlight = null;
-      geminiUsageFlightFresh = false;
+  let tracked!: Promise<void>;
+  tracked = work.finally(() => {
+    if (geminiUsageFlights.get(slotKey)?.promise === tracked) {
+      geminiUsageFlights.delete(slotKey);
     }
   });
-  geminiUsageFlight = tracked;
+  geminiUsageFlights.set(slotKey, { promise: tracked, fresh });
   return tracked;
 }
 

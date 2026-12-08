@@ -23,6 +23,7 @@ import { logWarn } from '../logger.js';
 import {
   currentSearchWorkerEpoch,
   deleteSearchWorkerDoc,
+  isSearchWorkerUnavailable,
   querySearchWorkerCandidates,
   resetSearchWorker,
   upsertSearchWorkerBatch,
@@ -55,6 +56,8 @@ let cacheIdleTimer: NodeJS.Timeout | null = null;
 const current = new Map<string, string>();
 /** Latest `(stamp, workerEpoch)` confirmed indexed inside the off-thread SQLite FTS5 worker per session. */
 const workerSyncedStamps = new Map<string, { stamp: string; epoch: number }>();
+/** Sessions whose index body reached `BUFFERED_INDEX_MAX_CHARS` and therefore remain disk-streamed outside the worker. */
+const workerOversizedIds = new Set<string>();
 let searchGeneration = 0;
 /** One cooldown and warning per failed chat revision; success or deletion retires it. */
 const failures = new Map<string, { stamp: string; retryAt: number }>();
@@ -152,11 +155,15 @@ async function indexOne(
   pendingWorkerDocs: SearchWorkerDocRow[]
 ): Promise<void> {
   const stamp = stampOf(summary);
+  const workerAvailable = !isSearchWorkerUnavailable();
   const synced = workerSyncedStamps.get(summary.id);
   const liveEpoch = currentSearchWorkerEpoch();
-  const workerSynced = Boolean(synced && synced.stamp === stamp && liveEpoch > 0 && synced.epoch === liveEpoch);
+  const workerSynced =
+    !workerAvailable ||
+    (current.get(summary.id) === stamp && workerOversizedIds.has(summary.id)) ||
+    Boolean(synced && synced.stamp === stamp && liveEpoch > 0 && synced.epoch === liveEpoch);
   if (current.get(summary.id) === stamp && workerSynced) return;
-  const needsWorkerHydration = !workerSynced;
+  const needsWorkerHydration = workerAvailable && !workerSynced;
   let storedParts: string[] = [];
   let storedChars = 0;
   let storedTooBig = false;
@@ -184,8 +191,10 @@ async function indexOne(
     current.set(summary.id, stamp);
     if (needsWorkerHydration) {
       if (!storedTooBig) {
+        workerOversizedIds.delete(summary.id);
         pendingWorkerDocs.push({ id: summary.id, stamp, text: storedParts.join('') });
       } else {
+        workerOversizedIds.add(summary.id);
         workerSyncedStamps.delete(summary.id);
         void deleteSearchWorkerDoc(summary.id);
       }
@@ -238,8 +247,12 @@ async function indexOne(
   if (gen !== searchGeneration) return;
   current.set(summary.id, stamp);
   if (bodyForWorker !== null) {
-    pendingWorkerDocs.push({ id: summary.id, stamp, text: bodyForWorker });
+    workerOversizedIds.delete(summary.id);
+    if (workerAvailable) {
+      pendingWorkerDocs.push({ id: summary.id, stamp, text: bodyForWorker });
+    }
   } else {
+    workerOversizedIds.add(summary.id);
     workerSyncedStamps.delete(summary.id);
     void deleteSearchWorkerDoc(summary.id);
   }
@@ -261,6 +274,7 @@ function startIndexing(): void {
         if (!live.has(id)) {
           current.delete(id);
           workerSyncedStamps.delete(id);
+          workerOversizedIds.delete(id);
           void deleteSearchWorkerDoc(id);
           const old = cache.get(id);
           if (old) { cachedChars -= entryChars(old); cache.delete(id); cachePruned = true; }
@@ -272,15 +286,22 @@ function startIndexing(): void {
           void deleteSearchWorkerDoc(id);
         }
       }
+      for (const id of [...workerOversizedIds]) {
+        if (!live.has(id)) workerOversizedIds.delete(id);
+      }
       if (cachePruned && cache.size === 0) touchCacheIdleTimer();
       for (const id of failures.keys()) if (!live.has(id)) failures.delete(id);
 
+      const workerAvailable = !isSearchWorkerUnavailable();
       const liveWorkerEpoch = currentSearchWorkerEpoch();
       const todo: SessionSummary[] = [];
       for (const summary of summaries) {
         const stamp = stampOf(summary);
         const synced = workerSyncedStamps.get(summary.id);
-        const workerStale = synced !== undefined && (liveWorkerEpoch === 0 || synced.epoch !== liveWorkerEpoch);
+        const workerStale =
+          workerAvailable &&
+          !workerOversizedIds.has(summary.id) &&
+          (!synced || synced.stamp !== stamp || liveWorkerEpoch === 0 || synced.epoch !== liveWorkerEpoch);
         if (current.get(summary.id) === stamp && !workerStale) {
           failures.delete(summary.id);
           continue;
@@ -419,12 +440,14 @@ async function matchIndex(id: string, stamp: string, title: string, terms: strin
       logWarn(`search: chat ${id} index missing or stale; skipped, will be rebuilt`);
       if (current.get(id) === stamp) current.delete(id);
       if (workerSyncedStamps.get(id)?.stamp === stamp) workerSyncedStamps.delete(id);
+      workerOversizedIds.delete(id);
       void deleteSearchWorkerDoc(id);
       return null;
     }
   } catch (error) {
     if (current.get(id) === stamp) current.delete(id);
     if (workerSyncedStamps.get(id)?.stamp === stamp) workerSyncedStamps.delete(id);
+    workerOversizedIds.delete(id);
     void deleteSearchWorkerDoc(id);
     logWarn(`search: chat ${id} index could not be read; will retry on the next search: ${(error as Error).message}`);
     return null;
@@ -436,9 +459,10 @@ async function matchIndex(id: string, stamp: string, title: string, terms: strin
   if (chars <= MAX_CACHED_INDEX_CHARS) {
     const joined = parts.join('');
     remember(id, stamp, joined);
+    workerOversizedIds.delete(id);
     const synced = workerSyncedStamps.get(id);
     const liveEpoch = currentSearchWorkerEpoch();
-    if (!synced || synced.stamp !== stamp || liveEpoch <= 0 || synced.epoch !== liveEpoch) {
+    if (!isSearchWorkerUnavailable() && (!synced || synced.stamp !== stamp || liveEpoch <= 0 || synced.epoch !== liveEpoch)) {
       void upsertSearchWorkerDoc(id, stamp, joined).then((syncedEpoch) => {
         if (syncedEpoch > 0 && gen === searchGeneration && current.get(id) === stamp) {
           workerSyncedStamps.set(id, { stamp, epoch: syncedEpoch });
@@ -518,7 +542,7 @@ export async function searchIndexingSettled(): Promise<void> {
 
 export function resetSessionSearchForTests(): void {
   searchGeneration += 1;
-  clearSearchCache(); current.clear(); failures.clear(); workerSyncedStamps.clear(); indexingWanted = false;
+  clearSearchCache(); current.clear(); failures.clear(); workerSyncedStamps.clear(); workerOversizedIds.clear(); indexingWanted = false;
   void resetSearchWorker();
 }
 

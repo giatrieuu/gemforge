@@ -33,6 +33,7 @@ interface PendingWrite {
   generation: number;
   value: unknown;
   preSerialized?: boolean;
+  sync?: boolean;
   snapshot?: () => unknown;
   background?: boolean;
   work?: Promise<void>;
@@ -44,6 +45,8 @@ export interface DurableWriteOptions {
   onPersisted?: () => void;
   /** When true and `value` is a string, writes that UTF-8 JSON string verbatim without calling `JSON.stringify` again. */
   preSerialized?: boolean;
+  /** When true, writes to a unique temp file and fsyncs its descriptor before atomic rename. */
+  sync?: boolean;
 }
 
 const pending = new Map<string, PendingWrite>();
@@ -212,8 +215,26 @@ async function flushOne(name: string, slot: PendingWrite): Promise<void> {
       const payload = slot.preSerialized && typeof slot.value === 'string'
         ? slot.value
         : JSON.stringify(slot.value);
-      await fs.writeFile(tmp, payload, 'utf8');
-      await fs.rename(tmp, target);
+      if (slot.sync) {
+        const syncTmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+        let handle: Awaited<ReturnType<typeof fs.open>> | null = null;
+        try {
+          handle = await fs.open(syncTmp, 'w');
+          await handle.writeFile(payload, 'utf8');
+          await handle.sync();
+          const toClose = handle;
+          handle = null;
+          await toClose.close();
+          await fs.rename(syncTmp, target);
+        } catch (syncErr) {
+          if (handle) await handle.close().catch(() => undefined);
+          await fs.rm(syncTmp, { force: true }).catch(() => undefined);
+          throw syncErr;
+        }
+      } else {
+        await fs.writeFile(tmp, payload, 'utf8');
+        await fs.rename(tmp, target);
+      }
     }
   } catch (err) {
     logWarn(`could not save ${name} state: ${safeWriteFailure(err)}`);
@@ -268,6 +289,7 @@ export async function writeDurableNow(name: string, value: unknown, options: Dur
   const slot: PendingWrite = {
     ...nextWrite(value),
     ...(options.preSerialized ? { preSerialized: true } : {}),
+    ...(options.sync ? { sync: true } : {}),
     ...(options.onPersisted ? { onPersisted: options.onPersisted } : {})
   };
   pending.set(name, slot);

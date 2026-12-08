@@ -3026,35 +3026,63 @@ var CLF_DOM = (() => {
 
       return { resetAt, resetLabel };
     };
+    const isLoadingUsageBar = bar => {
+      if (!bar) return true;
+      const tag = String(bar.tagName || '').toLowerCase();
+      if (tag === 'mat-spinner' || tag === 'mat-progress-spinner') return true;
+      if (tag === 'progress') {
+        const hasVal = typeof bar.hasAttribute === 'function'
+          ? bar.hasAttribute('value')
+          : (bar.getAttribute?.('value') !== null && bar.getAttribute?.('value') !== undefined);
+        const valAttr = hasVal ? bar.getAttribute?.('value') : null;
+        if (!hasVal || valAttr === null || valAttr === undefined || String(valAttr).trim() === '') return true;
+      }
+      if (String(bar.getAttribute?.('mode') || '').toLowerCase() === 'indeterminate') return true;
+      const cls = typeof bar.className === 'string' ? bar.className : String(bar.getAttribute?.('class') || '');
+      if (/\b(?:spinner|loading|skeleton|indeterminate)\b/i.test(cls)) return true;
+      const ariaLabel = String(bar.getAttribute?.('aria-label') || '');
+      if (/\b(?:loading|đang tải)\b/i.test(ariaLabel)) return true;
+      if (bar.closest?.('[aria-busy="true"], [class*="skeleton" i], [class*="loading" i], [class*="spinner" i]')) return true;
+      return false;
+    };
     const extractProgressPercent = bar => {
-      if (!bar) return null;
+      if (!bar || isLoadingUsageBar(bar)) return null;
+      const ariaText = String(bar.getAttribute?.('aria-valuetext') || '');
+      const textMatch = /(\d{1,3}(?:[.,]\d+)?)\s*%/.exec(ariaText);
       const ariaNow = bar.getAttribute?.('aria-valuenow');
-      if (ariaNow !== null && ariaNow !== undefined && ariaNow !== '') {
+      if (ariaNow !== null && ariaNow !== undefined && String(ariaNow).trim() !== '') {
         const rawVal = Number(String(ariaNow).trim().replace(',', '.'));
         const ariaMax = Number(String(bar.getAttribute?.('aria-valuemax') ?? '100').trim().replace(',', '.'));
         if (Number.isFinite(rawVal) && rawVal >= 0) {
           const scaled = Number.isFinite(ariaMax) && ariaMax > 0 && ariaMax !== 100 ? (rawVal / ariaMax) * 100 : rawVal;
           const pct = parseUsagePercentNumber(scaled);
-          if (pct !== null) return pct;
+          if (pct !== null) {
+            if (pct === 0 && textMatch) {
+              const textPct = parseUsagePercentNumber(textMatch[1]);
+              if (textPct !== null) return textPct;
+            }
+            return pct;
+          }
         }
       }
       const tag = String(bar.tagName || '').toLowerCase();
       if (tag === 'progress') {
-        const valAttr = bar.getAttribute?.('value');
-        const rawVal = valAttr !== null && valAttr !== undefined && valAttr !== ''
-          ? Number(String(valAttr).trim().replace(',', '.'))
-          : (typeof bar.value === 'number' ? bar.value : NaN);
-        const maxAttr = bar.getAttribute?.('max');
-        const rawMax = maxAttr !== null && maxAttr !== undefined && maxAttr !== ''
-          ? Number(String(maxAttr).trim().replace(',', '.'))
-          : (typeof bar.max === 'number' && bar.max > 0 ? bar.max : 100);
-        if (Number.isFinite(rawVal) && rawVal >= 0 && Number.isFinite(rawMax) && rawMax > 0) {
-          const pct = parseUsagePercentNumber(rawMax === 100 ? rawVal : (rawVal / rawMax) * 100);
-          if (pct !== null) return pct;
+        const hasVal = typeof bar.hasAttribute === 'function'
+          ? bar.hasAttribute('value')
+          : (bar.getAttribute?.('value') !== null && bar.getAttribute?.('value') !== undefined);
+        const valAttr = hasVal ? bar.getAttribute?.('value') : null;
+        if (valAttr !== null && valAttr !== undefined && String(valAttr).trim() !== '') {
+          const rawVal = Number(String(valAttr).trim().replace(',', '.'));
+          const maxAttr = bar.getAttribute?.('max');
+          const rawMax = maxAttr !== null && maxAttr !== undefined && String(maxAttr).trim() !== ''
+            ? Number(String(maxAttr).trim().replace(',', '.'))
+            : (typeof bar.max === 'number' && bar.max > 0 ? bar.max : 100);
+          if (Number.isFinite(rawVal) && rawVal >= 0 && Number.isFinite(rawMax) && rawMax > 0) {
+            const pct = parseUsagePercentNumber(rawMax === 100 ? rawVal : (rawVal / rawMax) * 100);
+            if (pct !== null) return pct;
+          }
         }
       }
-      const ariaText = String(bar.getAttribute?.('aria-valuetext') || '');
-      const textMatch = /(\d{1,3}(?:[.,]\d+)?)\s*%/.exec(ariaText);
       if (textMatch) return parseUsagePercentNumber(textMatch[1]);
       return null;
     };
@@ -3070,16 +3098,29 @@ var CLF_DOM = (() => {
         const pct = parseUsagePercentNumber(usedAfter[1]);
         if (pct !== null) return pct;
       }
-      const barTarget = bar || safeQueryAll(container, '[role="progressbar"], progress').find(isVisibleElement) || null;
-      const fromBar = extractProgressPercent(barTarget);
-      if (fromBar !== null) return fromBar;
-      const nonResetText = text.split(/\n+/).filter(line => !/đặt lại|resets?/i.test(line)).join(' ');
-      const remMatch = /(?:còn\s+lại|remaining|left)\s*[:\-]?\s*(\d{1,3}(?:[.,]\d+)?)\s*%|(\d{1,3}(?:[.,]\d+)?)\s*%\s*(?:còn\s+lại|remaining|left)/i.exec(nonResetText);
+      const remRe = /(?:còn\s+lại|remaining|left)\s*[:\-]?\s*(\d{1,3}(?:[.,]\d+)?)\s*%|(\d{1,3}(?:[.,]\d+)?)\s*%\s*(?:còn\s+lại|remaining|left)/i;
+      const remMatch = remRe.exec(text);
       if (remMatch) {
         const rem = parseUsagePercentNumber(remMatch[1] ?? remMatch[2]);
         if (rem !== null) return Math.round((100 - rem) * 10) / 10;
       }
-      const generic = /\b(\d{1,3}(?:[.,]\d+)?)\s*%/.exec(nonResetText);
+      const barTarget = bar || safeQueryAll(container, '[role="progressbar"], progress')
+        .find(el => isVisibleElement(el) && !isLoadingUsageBar(el)) || null;
+      const barAriaValueText = String(barTarget?.getAttribute?.('aria-valuetext') || '');
+      const barRemMatch = remRe.exec(barAriaValueText);
+      if (barRemMatch) {
+        const rem = parseUsagePercentNumber(barRemMatch[1] ?? barRemMatch[2]);
+        if (rem !== null) return Math.round((100 - rem) * 10) / 10;
+      }
+      const fromBar = extractProgressPercent(barTarget);
+      const nonResetText = text.split(/\n+/).filter(line => !/đặt lại|resets?/i.test(line)).join(' ');
+      // Prevent unhydrated progressbars (aria-valuenow="0") from turning unknown quota into 0% used:
+      // accept a bar-only 0% only when aria-valuetext explicitly contains a percentage or the
+      // container/card itself has explicit 0% text.
+      if (fromBar !== null && (fromBar > 0 || /%/.test(barAriaValueText) || /(?:^|[^0-9])0(?:[.,]0+)?\s*%/.test(nonResetText))) {
+        return fromBar;
+      }
+      const generic = /(?:^|[^0-9])(\d{1,3}(?:[.,]\d+)?)\s*%/.exec(nonResetText);
       if (generic) return parseUsagePercentNumber(generic[1]);
       return null;
     };
@@ -3100,18 +3141,6 @@ var CLF_DOM = (() => {
           if (ownText.length <= 160 && USAGE_UPSELL_RE.test(ownText)) return true;
         }
       }
-      return false;
-    };
-    const isLoadingUsageBar = bar => {
-      if (!bar) return true;
-      const tag = String(bar.tagName || '').toLowerCase();
-      if (tag === 'mat-spinner' || tag === 'mat-progress-spinner') return true;
-      if (String(bar.getAttribute?.('mode') || '').toLowerCase() === 'indeterminate') return true;
-      const cls = typeof bar.className === 'string' ? bar.className : String(bar.getAttribute?.('class') || '');
-      if (/\b(?:spinner|loading|skeleton|indeterminate)\b/i.test(cls)) return true;
-      const ariaLabel = String(bar.getAttribute?.('aria-label') || '');
-      if (/\b(?:loading|đang tải)\b/i.test(ariaLabel)) return true;
-      if (bar.closest?.('[aria-busy="true"], [class*="skeleton" i], [class*="loading" i], [class*="spinner" i]')) return true;
       return false;
     };
     const detectGeminiUsageTier = () => {

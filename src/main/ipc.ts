@@ -42,7 +42,7 @@ import { stageInputAttachment, stageInputAttachments, type AttachmentSource } fr
 import { recordDeliveredInput, recordedInputImage, recordedLongText } from './session/input-history.js';
 import { UI_BASE_ZOOM } from './window-layout.js';
 import { paintWindowTheme } from './theme.js';
-import { usageOverview, requestGeminiUsageRefresh, currentUsageLimits } from './session/usage.js';
+import { usageOverview, requestGeminiUsageRefresh, currentUsageLimits, currentProviderLimits } from './session/usage.js';
 import { exportUsageCsv } from './session/usage-export.js';
 import { readProviderUsage } from './provider-usage.js';
 import { inputArgs, deliveryProof, enqueueInput, listInputs, outboxRetainsAttachment, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, forgetOwnSent, recoverUnsentLongText, type InputEntry } from './session/input.js';
@@ -1102,11 +1102,14 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return buildState();
   });
   handle('usage:get', async (payload) => {
-    const options = z.object({ fresh: z.boolean().optional() }).optional().parse(payload);
+    const options = z.object({
+      fresh: z.boolean().optional(),
+      slotId: z.string().regex(GEMINI_SLOT_PATTERN).nullable().optional()
+    }).optional().parse(payload);
     if (options?.fresh === true && (mainGeminiBrowserOwner.listSlots().some(slot => slot.valid) || process.env.COS_GEMINI_STAGING === '1')) {
       await startBridge().catch(() => false);
       await requestGeminiUsageRefresh({
-        slotId: mainGeminiBrowserOwner.selectedSlot(),
+        slotId: options.slotId ?? mainGeminiBrowserOwner.selectedSlot(),
         timeoutMs: 5000,
         wake: () => wakeBrowserWork()
       });
@@ -1118,15 +1121,21 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       fresh: z.boolean().optional(),
       slotId: z.string().regex(GEMINI_SLOT_PATTERN).nullable().optional()
     }).strict().optional().parse(payload);
+    const targetSlotId = options?.slotId ?? mainGeminiBrowserOwner.selectedSlot();
     if (options?.fresh === true && (mainGeminiBrowserOwner.listSlots().some(slot => slot.valid) || process.env.COS_GEMINI_STAGING === '1')) {
       await startBridge().catch(() => false);
       await requestGeminiUsageRefresh({
-        slotId: options.slotId ?? mainGeminiBrowserOwner.selectedSlot(),
+        slotId: targetSlotId,
         timeoutMs: 5000,
         wake: () => wakeBrowserWork()
       });
     }
-    return { limits: await currentUsageLimits() };
+    const now = Date.now();
+    const [limits, providerLimits] = await Promise.all([
+      currentUsageLimits(now),
+      currentProviderLimits(now)
+    ]);
+    return { limits, providerLimits };
   });
   handle('usage:providers', (payload) => readProviderUsage({ fresh: z.object({ fresh: z.boolean() }).parse(payload).fresh }));
   // The page sends only its divisor, so the file's tokens match the page; main reads the numbers.

@@ -46,6 +46,7 @@ export interface ContextInspection {
   /** Heuristic indicators, not a guarantee that all important errors were found. */
   errorLikeLines?: number;
   omittedErrorLikeLines?: number;
+  summaryLinesCount?: number;
 }
 
 export type ContextInspectionResult = ContextInspection | {
@@ -59,6 +60,8 @@ export function geminiContextWireBytes(callId: string, surface: string, name: st
   return Buffer.byteLength('```cos-mcp-result\n' + JSON.stringify({ callId, surface, name, ok: true, result: output }) + '\n```', 'utf8');
 }
 const MAX_HITS = 12;
+const MAX_SUMMARY_EXCERPTS = 4;
+const MAX_SUMMARY_CANDIDATES = 16;
 const SCAN_CHARS = 64 * 1024;
 const MAX_QUERIES = 4;
 const MAX_QUERY_CHARS = 160;
@@ -115,32 +118,47 @@ export function inspectContextOriginal(source: ContextOriginal, request: Context
   });
   const fits = (result: ContextInspection) => measure(result) <= maxBytes;
   if (request.mode === 'outline') {
-    // Count conventional error indicators across the entire original, not just
-    // its head. Keep a bounded set of references even for millions of lines.
-    const pattern = /\b(?:error|fatal|fail(?:ed|ure)?|assertionerror|exception|panic|warn(?:ing)?|traceback|expected|actual|received|pass(?:ed)?|skip(?:ped)?|test files|exit(?:ed)?(?: with)?[ \t]+code|duration)\b|^\s*(?:\d+\t)?\s*at\s+/i;
+    // Count real failure/error indicators across the entire original, not just
+    // its head. Passing/summary lines are tracked separately so healthy test
+    // runs with >12 passing lines never abort automaticLogOutline.
+    const errorPattern = /(?:\b(?:error|fatal|fail(?:ed|ure)?|assertionerror|exception|panic|warn(?:ing)?|traceback|expected|actual|received|exit(?:ed)?(?: with)?[ \t]+code\s+[1-9]\d*)\b|\bERR_|\bENOENT\b|\bEPERM\b)|^\s*(?:\d+\t)?\s*at\s+/i;
+    const summaryPattern = /\b(?:test files|tests\s+\d+|pass(?:ed)?|skip(?:ped)?|duration|ran \d+ tests|exit(?:ed)?(?: with)?[ \t]+code\s+0)\b/i;
     const errors: Array<{ start: number; end: number; marker: number }> = [];
+    const trailingSummaries: Array<{ start: number; end: number; marker: number }> = [];
     let errorLikeLines = 0;
+    let summaryLinesCount = 0;
     for (let start = 0; start < text.length;) {
       const newline = text.indexOf('\n', start);
       const end = newline < 0 ? text.length : newline + 1;
-      const match = pattern.exec(text.slice(start, end));
-      if (match) {
+      const line = text.slice(start, end);
+      const errorMatch = errorPattern.exec(line);
+      if (errorMatch) {
         errorLikeLines++;
-        if (errors.length < MAX_HITS) errors.push({ start, end, marker: start + match.index });
+        if (errors.length < MAX_HITS) errors.push({ start, end, marker: start + errorMatch.index });
+      } else {
+        const summaryMatch = summaryPattern.exec(line);
+        if (summaryMatch) {
+          summaryLinesCount++;
+          if (trailingSummaries.length >= MAX_SUMMARY_CANDIDATES) trailingSummaries.shift();
+          trailingSummaries.push({ start, end, marker: start + summaryMatch.index });
+        }
       }
       start = end;
     }
+    const summaryExtra = summaryLinesCount > 0 ? { summaryLinesCount } : {};
     // An uncompressed JSON transport cannot fit the complete source when the
     // source bytes alone already exceed its budget. Avoid serializing megabytes
     // just to reject that representation.
     if (source.totalBytes <= maxBytes) {
-      const full = make(0, text.length, [excerpt(text, 0, text.length)], { errorLikeLines, omittedErrorLikeLines: 0 });
+      const full = make(0, text.length, [excerpt(text, 0, text.length)], {
+        errorLikeLines, omittedErrorLikeLines: 0, ...summaryExtra
+      });
       if (fits(full)) return full;
     }
     const selected: ContextExcerpt[] = [];
     let kept = 0;
     const output = () => make(0, text.length, selected.slice().sort((a, b) => a.startOffset - b.startOffset),
-      { errorLikeLines, omittedErrorLikeLines: errorLikeLines - kept });
+      { errorLikeLines, omittedErrorLikeLines: errorLikeLines - kept, ...summaryExtra });
     if (!fits(output())) return { error: 'budget_too_small' };
     const add = (range: ContextExcerpt) => {
       if (selected.some(row => row.startOffset <= range.startOffset && row.endOffset >= range.endOffset)) return true;
@@ -149,6 +167,8 @@ export function inspectContextOriginal(source: ContextOriginal, request: Context
       selected.pop();
       return false;
     };
+    const isCovered = (range: ContextExcerpt) =>
+      selected.some(row => row.startOffset <= range.startOffset && row.endOffset >= range.endOffset);
     // Reserve orientation first: a model must be able to identify the file
     // header and tail rather than mistaking excerpts for the complete log.
     add(excerpt(text, 0, Math.min(240, text.length)));
@@ -160,6 +180,17 @@ export function inspectContextOriginal(source: ContextOriginal, request: Context
       const range = whole ? excerpt(text, line.start, line.end)
         : excerpt(text, Math.max(line.start, line.marker - 80), Math.min(line.end, line.marker + 260));
       if (add(range) && whole) kept++;
+    }
+    // Include up to 4 most-informative trailing summary lines (tail-first) if
+    // budget permits, never incrementing errorLikeLines or aborting automaticLogOutline.
+    let addedSummaries = 0;
+    for (let index = trailingSummaries.length - 1; index >= 0 && addedSummaries < MAX_SUMMARY_EXCERPTS; index--) {
+      const line = trailingSummaries[index]!;
+      const whole = line.end - line.start <= 600;
+      const range = whole ? excerpt(text, line.start, line.end)
+        : excerpt(text, Math.max(line.start, line.marker - 80), Math.min(line.end, line.marker + 260));
+      if (isCovered(range)) continue;
+      if (add(range)) addedSummaries++;
     }
     const result = output();
     return fits(result) ? result : { error: 'budget_too_small' };

@@ -18,8 +18,10 @@ export function usageReport(chatgpt: ModelUsage[], other: ProviderUsage, now: nu
     : row.remaining !== null ? `${tokens(row.remaining)} remaining` : row.remainingPercent !== null ? `${Math.round(row.remainingPercent)}% remaining` : 'not reported';
   const resets = (row: ModelUsage) => row.resetAt && row.resetAt > now ? `, resets ${iso(row.resetAt)}` : '';
   // ChatGPT's page also reports Codex's windows (wham/usage); they never limit chat messages.
+  // Gemini windows come from gemini.google.com/usage and belong to their own provider section.
+  const gemini = chatgpt.filter(row => row.scope === 'gemini');
   const codex = chatgpt.filter(row => row.scope === 'codex');
-  chatgpt = chatgpt.filter(row => row.scope !== 'codex');
+  chatgpt = chatgpt.filter(row => row.scope !== 'codex' && row.scope !== 'gemini');
   if (!chatgpt.length) lines.push('ChatGPT limits: not reported yet (they are read when the ChatGPT page shows them).');
   else {
     lines.push(`ChatGPT (reported by ChatGPT, ${ago(Math.max(...chatgpt.map(row => row.observedAt)), now)}):`);
@@ -33,6 +35,26 @@ export function usageReport(chatgpt: ModelUsage[], other: ProviderUsage, now: nu
     for (const row of codex) {
       const window = row.windowSeconds === 604800 ? 'weekly limit' : row.windowSeconds ? `${windowName(row.windowSeconds)} limit` : 'limit';
       lines.push(`- ${row.model === 'Codex' ? '' : `${row.model} `}${window}: ${left(row)}${resets(row)}`);
+    }
+  }
+  if (gemini.length) {
+    lines.push(`Gemini (reported by gemini.google.com/usage, ${ago(Math.max(...gemini.map(row => row.observedAt)), now)}):`);
+    for (const row of gemini) {
+      const window = row.windowSeconds === 604800 ? 'weekly limit' : row.windowSeconds ? `${windowName(row.windowSeconds)} limit` : 'limit';
+      const expired = row.resetAt !== null && row.resetAt <= now;
+      const detail = expired
+        ? 'reset since this reading'
+        : typeof row.usedPercent === 'number' && Number.isFinite(row.usedPercent) && row.remainingPercent !== null
+          ? `${Math.round(row.usedPercent)}% used (${Math.round(row.remainingPercent)}% remaining)`
+          : left(row);
+      const geminiReset = expired
+        ? ''
+        : row.resetAt && row.resetAt > now
+          ? `, resets ${iso(row.resetAt)}`
+          : row.resetLabel
+            ? `, ${row.resetLabel}`
+            : '';
+      lines.push(`- ${row.model} ${window}: ${detail}${geminiReset}`);
     }
   }
   if (!other.enabled) lines.push('Other apps: reading Codex and Claude Code usage is switched off in Settings › Usage.');
@@ -64,7 +86,13 @@ export function usageReport(chatgpt: ModelUsage[], other: ProviderUsage, now: nu
   }
   return {
     text: lines.join('\n'),
-    structured: { readAt: now, chatgpt: { source: 'reported by ChatGPT', limits: chatgpt, codex },
-      otherApps: other.enabled ? 'on' : 'off', codex: other.codex, claude: other.claude }
+    structured: {
+      readAt: now,
+      chatgpt: { source: 'reported by ChatGPT', limits: chatgpt, codex },
+      gemini: { source: 'reported by gemini.google.com/usage', limits: gemini },
+      otherApps: other.enabled ? 'on' : 'off',
+      codex: other.codex,
+      claude: other.claude
+    }
   };
 }

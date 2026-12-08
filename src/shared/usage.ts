@@ -17,6 +17,136 @@ export interface ModelUsage {
   accountLabel?: string | null;
   tier?: 'pro' | 'ultra' | 'education' | null;
 }
+export type ProviderLimitFreshness = 'fresh' | 'stale' | 'expired_window' | 'unknown';
+
+export interface ProviderLimitObservation {
+  source: 'provider_reported';
+  provider: 'chatgpt' | 'codex' | 'gemini';
+  scope: ModelUsage['scope'];
+  model: string;
+  freshness: ProviderLimitFreshness;
+  ageMs: number | null;
+  observedAt: number | null;
+  slotId: string | null;
+  accountLabel: string | null;
+  tier: 'pro' | 'ultra' | 'education' | null;
+  windowSeconds: number | null;
+  remaining: number | null;
+  usedPercent: number | null;
+  remainingPercent: number | null;
+  resetAt: number | null;
+  resetLabel: string | null;
+}
+
+export type UsageSessionRole = 'prime' | 'worker' | 'helper';
+export type UsageWindowKey = '5h' | '24h' | '7d' | '30d' | 'all';
+
+export interface UsageTurnCounts {
+  completed: number;
+  failed: number;
+  stopped: number;
+  stalled: number;
+  abandoned: number;
+}
+
+export interface UsageSlotBreakdown {
+  slotId: string | null;
+  tier: 'pro' | 'ultra' | 'education' | null;
+  provider: 'chatgpt' | 'gemini' | 'agy';
+  sessions: number;
+  aiRequests: number;
+  toolCalls: number;
+  localEstimatedTokens: number;
+  replayTokensEst: number;
+}
+
+export interface UsageProviderModelBreakdown {
+  provider: 'chatgpt' | 'gemini' | 'agy';
+  model: string;
+  reasoningEffort: string | null;
+  requests: number;
+  toolCalls: number;
+  failedTurns: number;
+  localEstimatedTokens: number;
+  replayTokensEst: number;
+}
+
+export interface UsageRoleBreakdown {
+  role: UsageSessionRole;
+  sessions: number;
+  aiRequests: number;
+  toolCalls: number;
+  localEstimatedTokens: number;
+  replayTokensEst: number;
+}
+
+export interface UsageTopSession {
+  sessionId: string;
+  provider: 'chatgpt' | 'gemini' | 'agy';
+  role: UsageSessionRole;
+  slotId: string | null;
+  model: string | null;
+  aiRequests: number;
+  toolCalls: number;
+  toolFailures: number;
+  contextPeakTokens: number;
+  localEstimatedTokens: number;
+  replayTokensEst: number;
+}
+
+export interface UsageWindowTotals {
+  requests: number;
+  toolCalls: number;
+  toolFailures: number;
+  localEstimatedTokens: number;
+  replayTokensEst: number;
+  completedTurns: number;
+  failedTurns: number;
+}
+
+export interface UsageWasteDetectors {
+  repeatedReads: { count: number; estimatedChars: number };
+  redundantStatusPolls: { count: number };
+  failedRetryLoops: { count: number };
+  abandonedOrNoProgressTurns: { count: number };
+  highReplaySessions: { count: number; totalReplayTokensEst: number };
+  oversizedToolPayloads: {
+    count: number;
+    estimatedTokens: number;
+    byTool: { exec_command: number; read: number; agents: number; other: number };
+  };
+}
+
+export interface UsageLocalEstimated {
+  basis: 'local_estimated_replay';
+  inputTokensEst: number;
+  outputTokensEst: number;
+  contextPeakTokens: number;
+  contextReplayTokensEst: number;
+  aiRequests: number;
+  toolCalls: number;
+  toolFailures: number;
+  turns: UsageTurnCounts;
+  bySlot: UsageSlotBreakdown[];
+  byProviderModel: UsageProviderModelBreakdown[];
+  byRole: UsageRoleBreakdown[];
+  topSessions: UsageTopSession[];
+  windows: Record<UsageWindowKey, UsageWindowTotals>;
+}
+
+export interface UsageUnknownMetrics {
+  sessionsWithoutModelCount: number;
+  sessionsWithoutSlotCount: number;
+  slotsWithoutRecentProviderUsage: string[];
+}
+
+export interface UsageIntelligence {
+  providerReported: ProviderLimitObservation[];
+  localEstimated: UsageLocalEstimated;
+  wasteDetectors: UsageWasteDetectors;
+  unknown: UsageUnknownMetrics;
+}
+
 export interface UsageModelTokens {
   model: string;
   reasoningEffort: string | null;
@@ -36,6 +166,8 @@ export interface UsageOverview {
   projects: UsageProjectTokens[];
   tokens: number;
   sessions: number;
+  /** Truthful single-pass usage intelligence (provider limits kept strictly separate from local estimates). */
+  intelligence?: UsageIntelligence;
 }
 /** `projectId: null` holds the chats outside every project. */
 export interface UsageProjectTokens { projectId: string | null; tokens: number; models: UsageModelTokens[] }

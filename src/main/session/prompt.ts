@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { readFileStream } from '../codex/filesystem.js';
+import { durableRevision, readDurable, writeDurableSoon } from '../durable.js';
 import { effectiveCapabilities, getConfig, MAX_MCP_INSTRUCTIONS_CHARS } from '../config.js';
 import { currentCoreInstructions } from '../mcp/instructions.js';
 import { getSessionProject, localProjectPath, projectWorkspace, relatedFolderContext, serverRootOf } from '../projects.js';
@@ -347,6 +348,7 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
   }
   const fitted = fitSessionPrompt(text, core, agents, budget, skills, scope.workingDirectory, projectMemory);
   if (scope.id) {
+    await ensureFollowupDirectiveHydrated();
     const normalizedFitted = fitted.replace(/\r\n?/g, '\n');
     const normalizedCore = core ? core.replace(/\r\n?/g, '\n') : '';
     if (!isHelper && !scope.geminiWorker && !scope.subAgent && normalizedCore && normalizedFitted.includes(normalizedCore)) {
@@ -397,13 +399,25 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
 }
 
 const FOLLOWUP_DIRECTIVE_CACHE_MAX = 256;
+export const FOLLOWUP_DIRECTIVE_STATE = 'followup-directives';
+const FOLLOWUP_DIRECTIVE_ROOT_SENTINEL = 'followup-directives-root';
+const FOLLOWUP_DIRECTIVE_VERSION = 1;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const lastDeliveredFollowupDirectiveBySessionConv = new Map<string, string>();
+let followupDirectiveRootRevision: number | null = null;
+let followupDirectiveCacheGeneration = 0;
+let followupDirectiveHydrated = false;
+let followupDirectiveHydrateFlight: Promise<void> | null = null;
 const pendingFollowupDirectiveByInputId = new Map<string, {
   sessionId: string | null;
   conversationId: string | null;
   hash: string;
   requiredStrings: string[];
 }>();
+
+function followupDirectiveKey(sessionId: string, conversationId: string): string {
+  return `${sessionId}:${conversationId}`;
+}
 
 function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
   if (map.has(key)) {
@@ -415,6 +429,84 @@ function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, max: number)
   map.set(key, value);
 }
 
+function syncFollowupDirectiveStoreGeneration(): void {
+  const currentRootRev = durableRevision(FOLLOWUP_DIRECTIVE_ROOT_SENTINEL);
+  if (followupDirectiveRootRevision !== null && followupDirectiveRootRevision !== currentRootRev) {
+    lastDeliveredFollowupDirectiveBySessionConv.clear();
+    pendingFollowupDirectiveByInputId.clear();
+    followupDirectiveHydrated = false;
+    followupDirectiveHydrateFlight = null;
+    followupDirectiveCacheGeneration++;
+  }
+  followupDirectiveRootRevision = currentRootRev;
+}
+
+function snapshotFollowupDirectives(): { version: 1; entries: Record<string, string> } {
+  const entries: Record<string, string> = {};
+  for (const [key, hash] of lastDeliveredFollowupDirectiveBySessionConv.entries()) {
+    if (SHA256_HEX_RE.test(hash)) entries[key] = hash;
+  }
+  return { version: FOLLOWUP_DIRECTIVE_VERSION, entries };
+}
+
+function persistFollowupDirectivesSoon(): void {
+  try {
+    writeDurableSoon(FOLLOWUP_DIRECTIVE_STATE, snapshotFollowupDirectives());
+  } catch {
+    // Fail safely to in-memory cache when durable storage is unavailable.
+  }
+}
+
+async function ensureFollowupDirectiveHydrated(): Promise<void> {
+  syncFollowupDirectiveStoreGeneration();
+  if (followupDirectiveHydrated) return;
+  if (followupDirectiveHydrateFlight) return followupDirectiveHydrateFlight;
+  const generationAtStart = followupDirectiveRootRevision;
+  const cacheGenerationAtStart = followupDirectiveCacheGeneration;
+  followupDirectiveHydrateFlight = (async () => {
+    try {
+      const raw = await readDurable<unknown>(FOLLOWUP_DIRECTIVE_STATE);
+      if (
+        followupDirectiveRootRevision !== generationAtStart ||
+        followupDirectiveCacheGeneration !== cacheGenerationAtStart ||
+        durableRevision(FOLLOWUP_DIRECTIVE_ROOT_SENTINEL) !== generationAtStart
+      ) return;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const doc = raw as { version?: unknown; entries?: unknown };
+        if (
+          doc.version === FOLLOWUP_DIRECTIVE_VERSION &&
+          doc.entries &&
+          typeof doc.entries === 'object' &&
+          !Array.isArray(doc.entries)
+        ) {
+          const diskEntries: Array<[string, string]> = [];
+          for (const [key, value] of Object.entries(doc.entries as Record<string, unknown>)) {
+            if (key.length > 0 && key.length <= 256 && typeof value === 'string' && SHA256_HEX_RE.test(value)) {
+              diskEntries.push([key, value]);
+            }
+          }
+          // Merge disk entries underneath any newer in-memory commits made before hydration completed.
+          const liveEntries = [...lastDeliveredFollowupDirectiveBySessionConv.entries()];
+          lastDeliveredFollowupDirectiveBySessionConv.clear();
+          for (const [key, value] of diskEntries.slice(-FOLLOWUP_DIRECTIVE_CACHE_MAX)) {
+            setBoundedMapEntry(lastDeliveredFollowupDirectiveBySessionConv, key, value, FOLLOWUP_DIRECTIVE_CACHE_MAX);
+          }
+          for (const [key, value] of liveEntries) {
+            setBoundedMapEntry(lastDeliveredFollowupDirectiveBySessionConv, key, value, FOLLOWUP_DIRECTIVE_CACHE_MAX);
+          }
+        }
+      }
+      followupDirectiveHydrated = true;
+    } catch {
+      // Fail safely to in-memory cache when durable storage is uninitialized or unreadable.
+      followupDirectiveHydrated = true;
+    } finally {
+      followupDirectiveHydrateFlight = null;
+    }
+  })();
+  return followupDirectiveHydrateFlight;
+}
+
 /** Promote a prepared opening or follow-up directive hash only after native Send is confirmed (`sent`). */
 export function commitDeliveredFollowupDirective(
   inputId: string,
@@ -422,6 +514,7 @@ export function commitDeliveredFollowupDirective(
   conversationId: string | null | undefined,
   deliveryText?: string | null
 ): boolean {
+  syncFollowupDirectiveStoreGeneration();
   const pending = pendingFollowupDirectiveByInputId.get(inputId);
   if (!pending) return false;
   pendingFollowupDirectiveByInputId.delete(inputId);
@@ -437,16 +530,40 @@ export function commitDeliveredFollowupDirective(
   }
   setBoundedMapEntry(
     lastDeliveredFollowupDirectiveBySessionConv,
-    `${sessionId}\0${conversationId}`,
+    followupDirectiveKey(sessionId, conversationId),
     pending.hash,
     FOLLOWUP_DIRECTIVE_CACHE_MAX
   );
+  if (followupDirectiveHydrated) {
+    persistFollowupDirectivesSoon();
+  } else {
+    const commitGen = followupDirectiveRootRevision;
+    const commitCacheGen = followupDirectiveCacheGeneration;
+    void ensureFollowupDirectiveHydrated()
+      .then(() => {
+        if (
+          followupDirectiveRootRevision === commitGen &&
+          followupDirectiveCacheGeneration === commitCacheGen &&
+          durableRevision(FOLLOWUP_DIRECTIVE_ROOT_SENTINEL) === commitGen
+        ) {
+          persistFollowupDirectivesSoon();
+        }
+      })
+      .catch(() => undefined);
+  }
   return true;
 }
 
-export function resetFollowupDirectiveCacheForTest(): void {
+export function resetFollowupDirectiveCacheForTest(options?: { clearDurable?: boolean }): void {
   lastDeliveredFollowupDirectiveBySessionConv.clear();
   pendingFollowupDirectiveByInputId.clear();
+  followupDirectiveHydrated = false;
+  followupDirectiveHydrateFlight = null;
+  followupDirectiveRootRevision = null;
+  followupDirectiveCacheGeneration++;
+  if (options?.clearDurable) {
+    try { writeDurableSoon(FOLLOWUP_DIRECTIVE_STATE, null); } catch { /* ignore */ }
+  }
 }
 
 /**
@@ -494,7 +611,8 @@ export async function prepareSkillFollowup(text: string, authored: string, budge
   let core = coreParts.join('\n\n');
   let pendingStage: { inputId: string; sessionId: string; conversationId: string; hash: string; requiredStrings: string[] } | null = null;
   if ((geminiPrime || chatgptPrime || config.ui.projectLock === true) && human && !isHelper && scope.sessionId && scope.conversationId && coreParts.length > 0) {
-    const directiveKey = `${scope.sessionId}\0${scope.conversationId}`;
+    await ensureFollowupDirectiveHydrated();
+    const directiveKey = followupDirectiveKey(scope.sessionId, scope.conversationId);
     const directiveHash = createHash('sha256').update(core, 'utf8').digest('hex');
     if (lastDeliveredFollowupDirectiveBySessionConv.get(directiveKey) === directiveHash) {
       setBoundedMapEntry(lastDeliveredFollowupDirectiveBySessionConv, directiveKey, directiveHash, FOLLOWUP_DIRECTIVE_CACHE_MAX);

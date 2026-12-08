@@ -4344,16 +4344,33 @@ function inspectRequestedGeminiModels(request) {
 }
 
 let geminiUsageFlight = null;
+let geminiUsageActiveNonce = null;
+let pendingGeminiUsageNonce = null;
+let pendingGeminiUsageRequest = null;
 function inspectRequestedGeminiUsage(request) {
   const isStaging = PORTS.length === 1 && PORTS[0] === 48765;
-  if ((!isStaging && !mainGeminiGrantPresent()) || geminiUsageFlight) return geminiUsageFlight;
+  if (!isStaging && !mainGeminiGrantPresent()) return geminiUsageFlight || Promise.resolve();
   const wanted = request && typeof request === 'object' &&
     typeof request.nonce === 'string' && /^[a-f0-9-]{36}$/i.test(request.nonce) &&
     Number.isFinite(request.expiresAt) && Date.now() < request.expiresAt
     ? request : null;
-  if (!wanted) return Promise.resolve();
+  if (!wanted) return geminiUsageFlight || Promise.resolve();
   const intent = connectionEpoch, grant = geminiMainGrant;
-  if (!isStaging && wanted.slotId && grant?.slotId && grant.slotId !== wanted.slotId) return Promise.resolve();
+  if (!isStaging && wanted.slotId && grant?.slotId && grant.slotId !== wanted.slotId) {
+    return geminiUsageFlight || Promise.resolve();
+  }
+  if (geminiUsageFlight) {
+    if (wanted.nonce !== geminiUsageActiveNonce && wanted.nonce !== pendingGeminiUsageNonce) {
+      pendingGeminiUsageNonce = wanted.nonce;
+      pendingGeminiUsageRequest = wanted;
+    }
+    return geminiUsageFlight.then(() => geminiUsageFlight);
+  }
+  geminiUsageActiveNonce = wanted.nonce;
+  if (pendingGeminiUsageNonce === wanted.nonce) {
+    pendingGeminiUsageNonce = null;
+    pendingGeminiUsageRequest = null;
+  }
   const current = () => intent === connectionEpoch && token && !disconnected &&
     (isStaging || (mainGeminiGrantPresent() && geminiMainGrant === grant)) &&
     Date.now() < wanted.expiresAt;
@@ -4370,22 +4387,32 @@ function inspectRequestedGeminiUsage(request) {
     try {
       const queried = await (typeof queryTabsCached === 'function' ? queryTabsCached({}) : chrome.tabs.query({})).catch(() => null);
       if (!Array.isArray(queried) || !current()) return;
+      const nonceParam = `cos-gemini-usage=${encodeURIComponent(wanted.nonce)}`;
+      const targetUrl = `https://gemini.google.com/usage?${nonceParam}`;
+      let reusedTab = false;
+      let updateHelperUrl = null;
       let tab = queried.find(candidate => candidate && Number.isInteger(candidate.id) &&
         !candidate.pinned && !candidate.incognito && !candidate.discarded && !candidate.frozen &&
         !candidate.pendingUrl && isGeminiUsageUrl(candidate.url) &&
+        !String(candidate.url || '').includes('cos-gemini-usage=') &&
         (isStaging || (candidate.windowId === owned.id && geminiOwnedTabIds.includes(candidate.id))));
-      if (!tab) {
+      if (tab) {
+        reusedTab = true;
+      } else {
         const existingHelper = queried.find(candidate => candidate && Number.isInteger(candidate.id) &&
           !candidate.pinned && !candidate.incognito &&
           (isStaging || candidate.windowId === owned.id) &&
           String(candidate.pendingUrl || candidate.url || '').includes('cos-gemini-usage='));
         if (existingHelper) {
           tab = existingHelper;
+          const helperUrl = String(existingHelper.pendingUrl || existingHelper.url || '');
+          if (!helperUrl.includes(nonceParam)) {
+            updateHelperUrl = targetUrl;
+          }
         } else {
-          const usageUrl = `https://gemini.google.com/usage?cos-gemini-usage=${encodeURIComponent(wanted.nonce)}`;
           const created = await chrome.tabs.create({
             ...(owned && Number.isInteger(owned.id) ? { windowId: owned.id } : {}),
-            url: usageUrl,
+            url: targetUrl,
             active: false
           }).catch(() => null);
           if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
@@ -4397,12 +4424,46 @@ function inspectRequestedGeminiUsage(request) {
           tab = created;
         }
       }
+      let prevDocId = null;
+      let prevEpoch = null;
+      let sawReloadLoading = false;
+      const shouldUpdateUrl = Boolean(updateHelperUrl && typeof chrome.tabs?.update === 'function');
+      const shouldReload = !shouldUpdateUrl && Boolean((reusedTab || updateHelperUrl) && typeof chrome.tabs?.reload === 'function');
+      if (shouldUpdateUrl || shouldReload) {
+        prevDocId = tabDocuments[String(tab.id)] || null;
+        prevEpoch = tabEpochs[String(tab.id)];
+        const triggered = shouldUpdateUrl
+          ? await chrome.tabs.update(tab.id, { url: updateHelperUrl }).then(() => true, () => false)
+          : await chrome.tabs.reload(tab.id).then(() => true, () => false);
+        if (shouldUpdateUrl && typeof invalidateTabsCache === 'function') invalidateTabsCache();
+        if (triggered) {
+          const reloadGraceDeadline = Math.min(Date.now() + 500, wanted.expiresAt);
+          let check = await chrome.tabs.get(tab.id).catch(() => null);
+          while (current() && Date.now() < reloadGraceDeadline && check &&
+                 check.status !== 'loading' && !check.pendingUrl &&
+                 !(shouldUpdateUrl && String(check.url || '').includes(nonceParam)) &&
+                 prevDocId && tabDocuments[String(tab.id)] === prevDocId &&
+                 tabEpochs[String(tab.id)] === prevEpoch) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+            check = await chrome.tabs.get(tab.id).catch(() => null);
+          }
+          if (check && (check.status === 'loading' || check.pendingUrl)) sawReloadLoading = true;
+        }
+      }
       const loadDeadline = Math.min(Date.now() + 4000, wanted.expiresAt);
       let latest = await chrome.tabs.get(tab.id).catch(() => null);
       while (current() && Date.now() < loadDeadline && latest &&
              (latest.pendingUrl || latest.status === 'loading' || !tabDocuments[String(tab.id)])) {
+        if (latest.pendingUrl || latest.status === 'loading') sawReloadLoading = true;
         await new Promise(resolve => setTimeout(resolve, 150));
         latest = await chrome.tabs.get(tab.id).catch(() => null);
+      }
+      if (sawReloadLoading && prevDocId && tabDocuments[String(tab.id)] === prevDocId && tabEpochs[String(tab.id)] === prevEpoch) {
+        const docDeadline = Math.min(Date.now() + 1000, wanted.expiresAt);
+        while (current() && Date.now() < docDeadline &&
+               tabDocuments[String(tab.id)] === prevDocId && tabEpochs[String(tab.id)] === prevEpoch) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
       }
       if (!current() || !latest || !isGeminiUsageUrl(latest.url)) return;
       const docId = tabDocuments[String(tab.id)];
@@ -4435,6 +4496,13 @@ function inspectRequestedGeminiUsage(request) {
     }
   })().catch(() => undefined).finally(() => {
     geminiUsageFlight = null;
+    geminiUsageActiveNonce = null;
+    const nextRequest = pendingGeminiUsageRequest;
+    pendingGeminiUsageNonce = null;
+    pendingGeminiUsageRequest = null;
+    if (nextRequest && Number.isFinite(nextRequest.expiresAt) && Date.now() < nextRequest.expiresAt) {
+      void inspectRequestedGeminiUsage(nextRequest);
+    }
   });
   return geminiUsageFlight;
 }
@@ -7165,7 +7233,9 @@ const HANDLERS = {
     }
     const nonce = typeof message.nonce === 'string' && /^[a-f0-9-]{36}$/i.test(message.nonce)
       ? message.nonce : undefined;
-    const tier = message.tier === 'pro' || message.tier === 'ultra' ? message.tier : null;
+    const tier = message.tier === 'pro' || message.tier === 'ultra' || message.tier === 'education'
+      ? message.tier
+      : null;
     const payload = {
       ...(nonce ? { nonce } : {}),
       tier,
@@ -7885,7 +7955,7 @@ const HANDLERS = {
    * verbatim: it is the app's idempotency key, and a retried send must not become a second
    * message in somebody's chat.
    */
-  async goal_draft(message, _sender, source) {
+  async goal_draft(message, sender, source) {
     await load();
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
     const conversationId = cleanConversationId(message.conversationId);
@@ -7900,12 +7970,20 @@ const HANDLERS = {
       return { ok: false, status: 503, error: 'transcript_not_delivered', retryable: true };
     }
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+    const geminiDraft = isGeminiUrl(sender?.tab?.url);
+    const documentSource = Number.isInteger(source?.tab) && Number.isSafeInteger(source?.navigationEpoch) && source?.documentId
+      ? { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch }
+      : undefined;
     const result = await call('/goal/draft', {
       method: 'POST',
+      ...(geminiDraft ? { headers: geminiProofHeaders() } : {}),
       body: JSON.stringify({
         conversationId,
         turnId: String(message.turnId || ''),
         clientId: String(source.tab),
+        ...(documentSource ? { source: documentSource } : {}),
+        ...(typeof message.sourceTurnId === 'string' && message.sourceTurnId ? { sourceTurnId: message.sourceTurnId } : {}),
+        ...(typeof message.sendAttemptId === 'string' && message.sendAttemptId ? { sendAttemptId: message.sendAttemptId } : {}),
         ...(message.nativeBusy === true ? { nativeBusy: true } : {}),
         ...(message.terminalRequired === true ? { terminalRequired: true } : {})
       })
@@ -7955,16 +8033,42 @@ const HANDLERS = {
     await load();
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
     const geminiSent = message.sent === true && isGeminiUrl(sender?.tab?.url);
+    const conversationId = typeof cleanConversationId === 'function'
+      ? cleanConversationId(message.conversationId)
+      : (typeof message.conversationId === 'string' && message.conversationId ? message.conversationId : null);
+    if (geminiSent) {
+      if (!conversationId) return { ok: false, status: 400, error: 'bad_conversation_id' };
+      const registeredConversation = typeof tabConversations === 'object' && tabConversations !== null
+        ? (typeof cleanConversationId === 'function'
+          ? cleanConversationId(tabConversations[String(source.tab)])
+          : tabConversations[String(source.tab)])
+        : null;
+      if (registeredConversation !== conversationId) {
+        return { ok: false, error: 'stale_conversation' };
+      }
+    }
     const geminiSource = geminiSent && Number.isSafeInteger(source.navigationEpoch) && source.documentId
       ? { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch } : undefined;
+    const geminiReceipt = geminiSent ? {
+      sent: true,
+      provider: 'gemini',
+      ...(typeof message.reply === 'string' && message.reply ? { reply: message.reply } : {}),
+      ...(typeof message.messageId === 'string' && message.messageId ? { messageId: message.messageId } : {}),
+      ...(typeof message.sourceTurnId === 'string' && message.sourceTurnId
+        ? { sourceTurnId: message.sourceTurnId }
+        : message.sourceTurnId === null ? { sourceTurnId: null } : {}),
+      ...(typeof message.sendAttemptId === 'string' && message.sendAttemptId ? { sendAttemptId: message.sendAttemptId } : {}),
+      ...(Number.isFinite(message.sentAt) && message.sentAt > 0 ? { sentAt: message.sentAt } : {}),
+      ...(geminiSource ? { source: geminiSource } : {})
+    } : {};
     const result = await call('/goal/ack', {
       method: 'POST',
       ...(geminiSent ? { headers: geminiProofHeaders() } : {}),
       body: JSON.stringify({
-        conversationId: message.conversationId,
+        conversationId: conversationId ?? message.conversationId,
         token: String(message.token || ''),
         ...(message.nativeBusy === true ? { nativeBusy: true } : {}),
-        ...(geminiSent ? { sent: true, provider: 'gemini', ...(geminiSource ? { source: geminiSource } : {}) } : {}),
+        ...geminiReceipt,
         clientId: String(source.tab)
       })
     });

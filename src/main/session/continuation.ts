@@ -55,6 +55,7 @@ import { isProModel } from '../../shared/chat-models.js';
 import { normalizeChatProvider, type BrowserProvider, type ChatProvider } from '../../shared/chat-provider.js';
 import { continuationMarkerOf, isReasoningEffort, type Handoff, type ReasoningEffort } from '../../shared/session.js';
 import { getConfig } from '../config.js';
+import { GEMINI_SLOT_PATTERN } from '../gemini-main-browser-owner.js';
 import { logInfo, logWarn } from '../logger.js';
 import {
   PRIME_ID,
@@ -214,12 +215,20 @@ function requestedModel(value: unknown): RequestedModel | null {
   return { model, reasoningEffort: isReasoningEffort(reasoningEffort) ? reasoningEffort : null };
 }
 
+function normalizeTargetSlotId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const candidate = value.trim();
+  return GEMINI_SLOT_PATTERN.test(candidate) ? candidate : null;
+}
+
 export type ContinuationAutomaticTrigger = 'compaction' | 'quota_autopilot' | 'prime_rotation';
 
 interface Continuation {
   /** Frozen source selection intent; only the destination picker proves B's actual selection. */
   requestedModel: RequestedModel | null;
   provider?: ChatProvider;
+  /** Explicit destination Gemini account slot id when resuming into a Gemini account. */
+  targetSlotId?: string | null;
   sourceTurnId: string | null;
   token: string;
   sessionId: string;
@@ -392,6 +401,7 @@ interface ContinuationRecord {
   /** Absent in legacy WALs; never reconstruct from a later session selection. */
   requestedModel?: RequestedModel | null;
   provider?: ChatProvider;
+  targetSlotId?: string | null;
   sourceTurnId?: string | null;
   token: string;
   sessionId: string;
@@ -434,6 +444,7 @@ function durableRecord(entry: Continuation): ContinuationRecord {
   return {
     requestedModel: requestedModel(entry.requestedModel),
     ...(entry.provider === 'gemini' ? { provider: 'gemini' as const } : {}),
+    ...(entry.targetSlotId ? { targetSlotId: entry.targetSlotId } : {}),
     sourceTurnId: entry.sourceTurnId,
     token: entry.token,
     sessionId: entry.sessionId,
@@ -505,6 +516,7 @@ function publishRecord(entry: Continuation, record: ContinuationRecord): void {
   entry.project = normalizeProjectId(record.project);
   entry.requestedModel = requestedModel(record.requestedModel);
   entry.provider = record.provider === 'gemini' ? 'gemini' : undefined;
+  entry.targetSlotId = normalizeTargetSlotId(record.targetSlotId) ?? undefined;
   // Never let a durable read move the deadline backwards: a snapshot written before this field
   // existed reports nothing, and reading that as "last touched when it opened" would expire a
   // handoff that has been progressing since.
@@ -593,6 +605,7 @@ export function setContinuationRecoveryHooks(hooks: ContinuationRecoveryHooks): 
 export interface ContinuationView {
   requestedModel: RequestedModel | null;
   provider?: ChatProvider;
+  targetSlotId?: string | null;
   touchedAt: number;
   token: string;
   sessionId: string;
@@ -616,6 +629,7 @@ export interface ContinuationView {
 const view = (entry: Continuation): ContinuationView => ({
   requestedModel: requestedModel(entry.requestedModel),
   ...(entry.provider === 'gemini' ? { provider: 'gemini' as const } : {}),
+  ...(entry.targetSlotId ? { targetSlotId: entry.targetSlotId } : {}),
   touchedAt: entry.touchedAt,
   token: entry.token,
   sessionId: entry.sessionId,
@@ -964,7 +978,7 @@ export async function openContinuationNow(
   fromConversationId: string,
   automatic = false,
   project: string | null = null,
-  options: { automaticTrigger?: ContinuationAutomaticTrigger; targetProvider?: BrowserProvider } = {}
+  options: { automaticTrigger?: ContinuationAutomaticTrigger; targetProvider?: BrowserProvider; targetSlotId?: string | null } = {}
 ): Promise<ContinuationView> {
   clearVerifiedNonShadowChats();
   sweep();
@@ -990,6 +1004,8 @@ export async function openContinuationNow(
     const sourceProvider = normalizeChatProvider(source?.provider);
     const resolvedTarget: BrowserProvider = options.targetProvider ?? (sourceProvider === 'gemini' ? 'gemini' : 'chatgpt');
     if (resolvedTarget === 'gemini') entry.provider = 'gemini';
+    const normalizedTargetSlot = normalizeTargetSlotId(options.targetSlotId);
+    if (normalizedTargetSlot) entry.targetSlotId = normalizedTargetSlot;
     if (!options.targetProvider || options.targetProvider === sourceProvider) {
       if (source?.conversationId === fromConversationId && source.selectedModel?.conversationId === fromConversationId) {
         entry.requestedModel = requestedModel(source.selectedModel);
@@ -1361,7 +1377,7 @@ export async function savedSummaryUsable(sessionId: string, handoffId: string): 
 export async function reopenWithHandoffNow(
   sessionId: string,
   handoffId: string,
-  options: { requestedModel?: RequestedModel | null } = {}
+  options: { requestedModel?: RequestedModel | null; targetSlotId?: string | null } = {}
 ): Promise<ContinuationView | null> {
   sweep();
   const session = await getSession(sessionId);
@@ -1374,7 +1390,9 @@ export async function reopenWithHandoffNow(
   const prior = saved.provenance?.continuationId
     ? [...byToken.values()].find((entry) => handoffContinuationId(entry.token) === saved.provenance?.continuationId)
     : undefined;
-  const opened = await openContinuationNow(sessionId, session.conversationId, false, prior?.project ?? null);
+  const opened = await openContinuationNow(sessionId, session.conversationId, false, prior?.project ?? null, {
+    ...(options.targetSlotId ? { targetSlotId: options.targetSlotId } : {})
+  });
   const entry = byToken.get(opened.token);
   if (!entry || opened.state !== 'awaiting-summary') return null;
   const marked = await withCheckpointLock(entry.token, async () => {
@@ -1413,6 +1431,7 @@ export async function openLocalHistoryResumeNow(
     maxChars?: number;
     requestedModel?: RequestedModel | null;
     targetProvider?: BrowserProvider;
+    targetSlotId?: string | null;
     automatic?: boolean;
     automaticTrigger?: ContinuationAutomaticTrigger;
   } = {}
@@ -1428,7 +1447,8 @@ export async function openLocalHistoryResumeNow(
       : undefined;
   const opened = await openContinuationNow(sessionId, session.conversationId, options.automatic === true, null, {
     automaticTrigger,
-    ...(options.targetProvider ? { targetProvider: options.targetProvider } : {})
+    ...(options.targetProvider ? { targetProvider: options.targetProvider } : {}),
+    ...(options.targetSlotId ? { targetSlotId: options.targetSlotId } : {})
   });
   const entry = byToken.get(opened.token);
   if (!entry || opened.state !== 'awaiting-summary') return null;
@@ -1446,6 +1466,7 @@ export async function openLocalHistoryResumeNow(
   const handoff = await capture(entry.token, '', async (current) => (await synthesizeLocalHistoryBrief(sessionId, {
     reason,
     maxChars: options.maxChars,
+    ...(current.targetSlotId ? { targetSlotId: current.targetSlotId } : {}),
     continuation: { token: current.token, sourceConversationId: current.from, sourceTurnId: current.sourceTurnId }
   })).handoff);
   if (!handoff) {
@@ -2142,9 +2163,11 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
               : 'compaction')
         : undefined;
     intentRevisions.set(raw.sessionId, Math.max(intentRevisions.get(raw.sessionId) ?? 0, rawRevision));
+    const restoredTargetSlotId = normalizeTargetSlotId(raw.targetSlotId);
     const entry: Continuation = {
       requestedModel: requestedModel(raw.requestedModel),
       ...(raw.provider === 'gemini' ? { provider: 'gemini' as const } : {}),
+      ...(restoredTargetSlotId ? { targetSlotId: restoredTargetSlotId } : {}),
       sourceTurnId: typeof raw.sourceTurnId === 'string' ? raw.sourceTurnId : null,
       token: raw.token,
       sessionId: raw.sessionId,

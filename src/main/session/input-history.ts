@@ -445,9 +445,21 @@ export async function recordedToolContextOriginal(sessionId: string, attachmentI
     totalBytes: original.size, text: original.text } : null;
 }
 
+export const DEFAULT_LONG_TEXT_CHUNK_CHARS = 4000;
+export const EXPANDED_LONG_TEXT_CHUNK_CHARS = 7500;
+export const DEFAULT_LONG_TEXT_CHUNK_JSON_LIMIT = 7000;
+export const EXPANDED_LONG_TEXT_CHUNK_JSON_LIMIT = 8500;
+
 /** A bounded, lossless window of one archived original (long-text attachment or tool overflow).
- * Offsets are UTF-16 units; never split a surrogate pair or silently normalize its text. */
-export async function recordedLongTextChunk(sessionId: string, attachmentId: string, offset: number) {
+ * Offsets are UTF-16 units; never split a surrogate pair or silently normalize its text.
+ * Defaults to 4000 chars (<=7000 JSON-encoded) for backward compatibility; callers may opt into
+ * up to 7500 chars (<=8500 JSON-encoded, strictly under GEMINI_MCP_FALLBACK_INLINE_LIMIT = 9500). */
+export async function recordedLongTextChunk(
+  sessionId: string,
+  attachmentId: string,
+  offset: number,
+  maxChars?: number
+) {
   // Tool references resolve directly from their session-owned metadata; reading
   // their next page must not rescan the entire user's transcript each time.
   const reference = await readToolDocumentReference(sessionId, attachmentId);
@@ -462,11 +474,19 @@ export async function recordedLongTextChunk(sessionId: string, attachmentId: str
   const split = (at: number) => at > 0 && at < text.length &&
     /[\uD800-\uDBFF]/.test(text[at - 1]!) && /[\uDC00-\uDFFF]/.test(text[at]!);
   if (split(offset)) return null;
-  let end = Math.min(offset + 4000, text.length);
+  const chunkWindow =
+    typeof maxChars === 'number' && Number.isSafeInteger(maxChars) && maxChars > 0
+      ? Math.min(Math.max(2, maxChars), EXPANDED_LONG_TEXT_CHUNK_CHARS)
+      : DEFAULT_LONG_TEXT_CHUNK_CHARS;
+  const jsonLimit =
+    chunkWindow > DEFAULT_LONG_TEXT_CHUNK_CHARS
+      ? EXPANDED_LONG_TEXT_CHUNK_JSON_LIMIT
+      : DEFAULT_LONG_TEXT_CHUNK_JSON_LIMIT;
+  let end = Math.min(offset + chunkWindow, text.length);
   if (split(end)) end--;
   // The result is serialized again by the Gemini MCP envelope. Bound the
   // actual encoded text, including escaping of controls, not merely its length.
-  while (JSON.stringify(text.slice(offset, end)).length > 7000) {
+  while (JSON.stringify(text.slice(offset, end)).length > jsonLimit) {
     end = offset + Math.floor((end - offset) / 2);
     if (split(end)) end--;
   }

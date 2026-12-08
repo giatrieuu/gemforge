@@ -1045,6 +1045,7 @@
   let liveRevivalIds = new Set();
   let liveRevivalKnown = false;
   let workerTurnFinished = false;
+  let workerFinishedTurnId = null;
 
   /** The live state of this chat's Compact & resume job, straight from the app. */
   let job = null;
@@ -2428,6 +2429,7 @@
     liveRevivalIds = new Set();
     liveRevivalKnown = false;
     workerTurnFinished = false;
+    workerFinishedTurnId = null;
     foldBootstrap();
     streamBySeq.clear();
     for (const root of streamRootsByKey.values()) {
@@ -3618,6 +3620,7 @@
         liveRevivalIds = new Set();
         liveRevivalKnown = false;
         workerTurnFinished = false;
+        workerFinishedTurnId = null;
         // An id-less page can navigate into an existing running chat. Resolve
         // its durable owner before observing Stop or its hydrated question, just
         // as on boot and identified-chat navigation. Keep an opening's receipt;
@@ -6539,8 +6542,16 @@
     if (original.includes(GEMINI_MCP_BOOTSTRAP_HEADER)) return original;
     const separator = original ? '\n\n' : '';
     const isPrimeScope = scope?.scope === 'prime';
+    const isWorkerScope = !isPrimeScope && (
+      scope?.scope === 'worker' ||
+      /\(GemForge:\s*you are [a-z0-9-]+,\s*a worker\./i.test(original) ||
+      original.includes('# Gemini Worker') ||
+      original.includes('geminiWorkerCoreInstructions')
+    );
     const hasMainPrimeProtocol = isPrimeScope && original.includes('# cos-mcp protocol');
-    const effectiveCacheKey = cacheKey ? `${cacheKey}:${budget}${hasMainPrimeProtocol ? ':dedup' : ''}` : '';
+    const effectiveCacheKey = cacheKey
+      ? `${cacheKey}:${budget}${hasMainPrimeProtocol ? ':dedup' : ''}${isWorkerScope ? ':worker' : ''}`
+      : '';
     if (effectiveCacheKey && geminiMcpBootstrapCache.has(effectiveCacheKey)) {
       const block = geminiMcpBootstrapCache.get(effectiveCacheKey);
       if (!block) return original;
@@ -6591,12 +6602,16 @@
     // native Quill drafts small and avoid Angular collapse/lag, without dropping any tool.
     // When `# cos-mcp protocol` is already present, core tools omit redundant 80-char prose
     // descriptions while desktop/plugins retain compact 60-char descriptions.
-    // Non-prime/worker callers keep progressive schema compaction.
+    // Gemini Workers also start at compact signatureTools(60) to save 10-35 KB on turn 1
+    // while preserving every tool name, surface, description, and parameter signature.
+    // Other non-prime/decision callers keep progressive schema compaction.
     const tiers = isPrimeScope
       ? (hasMainPrimeProtocol
         ? [primeSignatureTools(60), signatureTools(0), minimalTools()]
         : [signatureTools(80), signatureTools(0), minimalTools()])
-      : [tools, compactTools(400), compactTools(160), compactTools(80), compactTools(0), signatureTools(60), signatureTools(0), minimalTools()];
+      : isWorkerScope
+        ? [signatureTools(60), signatureTools(0), minimalTools()]
+        : [tools, compactTools(400), compactTools(160), compactTools(80), compactTools(0), signatureTools(60), signatureTools(0), minimalTools()];
     let block = null;
     for (const rows of tiers) {
       const candidate = prefix + JSON.stringify(rows).replace(/`/g, '\\u0060');
@@ -7162,10 +7177,14 @@
     let attachmentNames = null;
     let draft = null;
     const allArchived = outputs.length > 0 && outputs.every(r => Boolean(r?.overflowDocument?.attachmentId));
+    const anyArchived = outputs.some(r => Boolean(r?.overflowDocument?.attachmentId));
     let usedInlineArchivePointers = false;
-    if (preserveContextResults && allArchived && fullResponse.length > 6_144) {
+    if (preserveContextResults && (
+      (allArchived && fullResponse.length > 6_144) ||
+      (anyArchived && fullResponse.length > GEMINI_MCP_INLINE_SOFT_LIMIT)
+    )) {
       const archived = await archivedGeminiMcpResult(outputs);
-      if (archived) {
+      if (archived && archived.length < fullResponse.length) {
         deliveryMode = 'archive-pointers';
         response = archived;
         usedInlineArchivePointers = true;
@@ -7187,7 +7206,7 @@
           if (attachedPrompt && attachedPrompt.length <= GEMINI_MCP_INLINE_SOFT_LIMIT && CLF_DOM.insertPrompt(attachedPrompt, true)) {
             const txtDraft = CLF_DOM.captureComposerDraft(attachedPrompt, () => geminiMcpConversationCurrent(owner));
             let uploaded = false;
-            const uploadTimeoutMs = allArchived ? 2_500 : 10_000;
+            const uploadTimeoutMs = anyArchived ? 2_500 : 10_000;
             try {
               const attachedFile = new File([fileBytes], fileName, { type: 'text/plain' });
               uploaded = await CLF_DOM.uploadImages([], () => sourceCurrent(true), txtDraft, [attachedFile], uploadTimeoutMs);
@@ -10547,6 +10566,9 @@
         );
       }
       workerTurnFinished = data.workerTurnFinished === true;
+      workerFinishedTurnId = typeof data.workerFinishedTurnId === 'string' && data.workerFinishedTurnId
+        ? data.workerFinishedTurnId
+        : null;
       if (
         commandAttempt &&
         commandAttempt.phase === 'waiting' &&
@@ -14640,6 +14662,9 @@
       if (!current()) return;
       let sentGoalUser = null;
       let goalPrimeReceiptAt = 0;
+      const sendAttemptId = typeof crypto?.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `goal-${RUN_ID}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
       const sent = await sendSubmittedText(current, true, async sendCurrent => {
         // Off or a replacement task retires this exact token in the app. Re-read it
         // when native Send is ready, including after a delayed React update.
@@ -14669,7 +14694,9 @@
       if (!onDocument() || !sendAttempted) return;
       const ownsDraft = goalDraft?.token === draft.token;
       if (ownsDraft) goalDraft = null;
-      if (!sent) {
+      const geminiSendVerified = gemini && typeof sentGoalUser?.id === 'string' && sentGoalUser.id.length > 0;
+      if (!sent || (gemini && !geminiSendVerified)) {
+        if (sent) rememberGoalSpent(target, draft.token);
         await ask({ type: 'goal_ack', conversationId: target, token: draft.token }).catch(() => undefined);
         if (ownsDraft) setGoalPhase('sending', t('content_goal_send_failed', 'ChatGPT would not send the message'));
         return;
@@ -14677,19 +14704,30 @@
       // Sending is the irreversible step. Record it before the fallible ACK hop so a lost
       // receipt can never turn the same ready draft into a second user message.
       rememberGoalSpent(target, draft.token);
+      const sentAt = goalPrimeReceiptAt || Date.now();
       const ackReply = await ask({
         type: 'goal_ack',
         conversationId: target,
         token: draft.token,
-        ...(gemini ? { sent: true, provider: 'gemini' } : {})
+        ...(geminiSendVerified
+          ? {
+              reply: draft.reply,
+              sent: true,
+              provider: 'gemini',
+              messageId: sentGoalUser.id,
+              sourceTurnId: typeof draft.turnId === 'string' && draft.turnId ? draft.turnId : null,
+              sendAttemptId,
+              sentAt
+            }
+          : {})
       }).catch(() => undefined);
-      if (gemini && !agent && onDocument() && ackReply?.data?.geminiPrime === true &&
-          typeof ackReply.data.commandId === 'string' && ackReply.data.commandId && sentGoalUser?.id) {
+      if (geminiSendVerified && !agent && onDocument() && ackReply?.data?.geminiPrime === true &&
+          typeof ackReply.data.commandId === 'string' && ackReply.data.commandId) {
         clearGeminiPrimeArmTimer();
         geminiMcpRole = 'prime';
         agentCommandId = ackReply.data.commandId;
         const primeReceipt = {
-          at: goalPrimeReceiptAt || Date.now(),
+          at: sentAt,
           text: submittedGoalText,
           priorAssistantId,
           priorAssistantText,
@@ -15140,6 +15178,7 @@
     if (!generating || !target || target !== conversationId || CLF_DOM.conversationId() !== target) return false;
     if (!hasWaitingRevivalFor(target)) return false;
     if (bootstrap !== 'worker' || workerTurnFinished !== true) return false;
+    if (!turnId || !workerFinishedTurnId || workerFinishedTurnId !== turnId) return false;
     if (!commandAttempt || commandAttempt.phase !== 'waiting' || commandAttempt.cancelled ||
         commandAttempt.conversationId !== target || !liveRevivalKnown || !liveRevivalIds.has(commandAttempt.id)) {
       return false;
@@ -15758,7 +15797,7 @@
       // Prime catalog. A worker keeps the reviewer catalog.
       const bootBudget = geminiDraftBudget(boot.geminiAccountTier);
       const bootstrapped = await withGeminiMcpBootstrap(boot.text, `command:${boot.id}`, bootstrapCurrent,
-        boot.type === 'resume' ? { scope: 'prime', commandId: boot.id, client: RUN_ID } : null, bootBudget);
+        boot.type === 'resume' ? { scope: 'prime', commandId: boot.id, client: RUN_ID } : { scope: 'worker' }, bootBudget);
       if (bootstrapped === null && bootstrapCurrent()) {
         return void (await fail(`Gemini opening plus local tool catalog exceeds the safe ${bootBudget.toLocaleString('en-US')}-character draft budget. Nothing was sent; shorten the opening or reduce enabled tool surfaces.`));
       }

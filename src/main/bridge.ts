@@ -21,6 +21,8 @@ import { CONVERSATION_DELETED } from '../shared/chat-error.js';
 import { prepareSessionPrompt } from './session/prompt.js';
 import { archiveToolOverflowDocument, currentToolContextReference, recordedToolContextOriginal, sessionLineageIncludes } from './session/input-history.js';
 import { automaticLogOutline, geminiContextWireBytes, CONTEXT_INSPECTION_SOFT_BYTES } from './session/context-inspection.js';
+import { clearConversationReadLedger, summarizeExecCommandOutput } from './session/local-intelligence.js';
+import { checkCompactionSafetyBarriers, type CompactionSafetyEvaluation } from './session/compaction-advisor.js';
 import { isPathInsideDir } from './project-lock.js';
 import { captureWorkerGitPorcelainSnapshot } from './agent-admission.js';
 import { nativePathIdentity } from './sandbox.js';
@@ -157,7 +159,10 @@ import {
   discardPreparedGoalDraft,
   draftOpeningMessage,
   REQUEST_TIMEOUT_MS,
+  goalDraftOwner,
   goalKeyPresent,
+  type GoalDraftSource,
+  type GoalSendProof,
   registerGoalDecisionChat,
   isGoalDecisionChat,
   goalProgressFor,
@@ -229,6 +234,7 @@ import {
   sessionAttachmentFence,
   sessionAttachmentFenceFor,
   readLatestUserMessage,
+  readUserMessageForTurn,
   readRecoveryBoundary,
   readCompletedFinal,
   setSessionGeminiSlot,
@@ -284,6 +290,7 @@ import { ownCoreHint,
   rollbackWorkerRevivalClaim,
   releaseQuiescentRun,
   retiredWorkerForConversation,
+  hasOfferableAgentMessages,
   hasWorkingSiblingWorkers,
   waitingForSubAgents,
   reviewerHoldUntil,
@@ -1001,21 +1008,74 @@ function geminiWorkerLease(conversation: string, commandId: string | undefined, 
 const geminiPrimeLeases = new Map<string, GeminiBridgePrimeLease>();
 const GEMINI_PRIME_LEASE_LIMIT = 512;
 
-function maybeStampSessionGeminiSlot(
+/**
+ * Single authoritative bound Gemini slot for an existing session/conversation.
+ * Reads ONLY durable session/conversation bindings or an active Prime lease's slotId —
+ * NEVER `chatHolders()`, NEVER `selectedSlots()` / `activeByTier`, NEVER `selectedSlot()`.
+ */
+function geminiStrictBoundSlot(
+  session: SessionSummary | null | undefined,
+  conversationId: string | null | undefined
+): string | null {
+  const convSlotId = conversationId ? (session?.geminiConversationSlots?.[conversationId] ?? null) : null;
+  if (convSlotId) return convSlotId;
+  const leaseSlotId = conversationId ? (geminiPrimeLeases.get(conversationId)?.slotId ?? null) : null;
+  if (leaseSlotId) return leaseSlotId;
+  if (session && (!conversationId || !session.conversationId || session.conversationId === conversationId)) {
+    return session.geminiSlotId ?? null;
+  }
+  return null;
+}
+
+function hasEnrolledGeminiSlot(): boolean {
+  return mainGeminiBrowserOwner.hasEnrolledChromeProfile() ||
+    mainGeminiBrowserOwner.listSlots().some(slot => slot.valid);
+}
+
+function geminiPrimeLeaseValid(
+  lease: GeminiBridgePrimeLease | undefined,
+  sessionId?: string | null
+): lease is GeminiBridgePrimeLease {
+  if (!lease || lease.chatMode === 'task') return false;
+  if (sessionId !== undefined && lease.sessionId !== sessionId) return false;
+  if (lease.slotId && process.env.COS_GEMINI_STAGING !== '1') {
+    if (!mainGeminiBrowserOwner.listSlots().some(slot => slot.valid && slot.id === lease.slotId)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function maybeStampSessionGeminiSlot(
   session: SessionSummary | null | undefined,
   conversation: string | null | undefined,
   slotId: string | null | undefined,
-  options: { allowOverwriteValidConvSlot?: boolean } = {}
-): void {
+  options: { committedResumeDestination?: boolean } = {}
+): Promise<void> {
   if (!session || !slotId || normalizeChatProvider(session.provider) !== 'gemini') return;
   const conv = conversation ?? session.conversationId ?? null;
+  const validSlots = mainGeminiBrowserOwner.listSlots();
+  const isValidEnrolled = (id: string | null | undefined): boolean =>
+    Boolean(id && validSlots.some(slot => slot.valid && slot.id === id));
   const existingConvSlot = conv ? session.geminiConversationSlots?.[conv] : undefined;
+  // Never overwrite a conversation already owned by a different valid enrolled slot.
+  if (conv && existingConvSlot && existingConvSlot !== slotId && isValidEnrolled(existingConvSlot)) {
+    return;
+  }
+  // Guard session.geminiSlotId against overwrite by a different valid enrolled slot,
+  // except on an explicit committed cross-account resume onto a brand-new destination conversation.
+  const existingSessionSlot = session.geminiSlotId ?? null;
+  const allowsCrossAccountResumeBind = Boolean(
+    options.committedResumeDestination === true &&
+    conv !== null &&
+    session.conversationId === conv &&
+    !existingConvSlot
+  );
   if (
-    conv &&
-    existingConvSlot &&
-    existingConvSlot !== slotId &&
-    !options.allowOverwriteValidConvSlot &&
-    mainGeminiBrowserOwner.listSlots().some(slot => slot.valid && slot.id === existingConvSlot)
+    existingSessionSlot &&
+    existingSessionSlot !== slotId &&
+    isValidEnrolled(existingSessionSlot) &&
+    !allowsCrossAccountResumeBind
   ) {
     return;
   }
@@ -1023,7 +1083,7 @@ function maybeStampSessionGeminiSlot(
     (conv !== null && existingConvSlot !== slotId) ||
     ((conv === null || session.conversationId === conv) && session.geminiSlotId !== slotId);
   if (!needsUpdate) return;
-  void setSessionGeminiSlot(session.id, conv, slotId).catch(() => undefined);
+  await setSessionGeminiSlot(session.id, conv, slotId).catch(() => undefined);
 }
 
 function mintGeminiPrimeLease(
@@ -1081,7 +1141,7 @@ function authorizeGeminiBridgeSession(conversation: string, commandId: string | 
   }
   if (isWorkerConversation(conversation) || retiredWorkerForConversation(conversation) !== null) return null;
   const lease = geminiPrimeLeases.get(conversation);
-  if (!lease || lease.chatMode === 'task' || lease.commandId !== commandId || lease.conversationId !== conversation ||
+  if (!geminiPrimeLeaseValid(lease) || lease.commandId !== commandId || lease.conversationId !== conversation ||
       !sameGeminiBridgeDocument(lease.document, source)) return null;
   return { kind: 'prime', lease };
 }
@@ -1159,10 +1219,22 @@ async function mintGeminiPrimeInputLease(req: http.IncomingMessage, entry: impor
   // A long document must have crossed both the archive and canonical receipt
   // boundaries before this exact document is allowed to dispatch a tool.
   if (delivered.attachments?.some(file => file.longText) && !delivered.historyRecorded) return refuse('long_text_not_recorded');
+  // Re-verify authorization, block/worker exclusion, and exact bound slot synchronously after all awaits.
   const authSlot = mainGeminiRequestSlot(req);
-  if (authSlot) maybeStampSessionGeminiSlot(session, conversation, authSlot.slotId, { allowOverwriteValidConvSlot: true });
+  if (process.env.COS_GEMINI_STAGING !== '1' && !authSlot) return refuse('main_gemini_not_permitted');
+  if (isChatBlocked(conversation)) return refuse('chat_blocked');
+  if (agentInfoForOwnedConversation(conversation)?.role === 'worker' || isWorkerConversation(conversation) ||
+      retiredWorkerForConversation(conversation) !== null) return refuse('worker_conversation');
+  const boundSlot = geminiStrictBoundSlot(session, conversation);
+  if (process.env.COS_GEMINI_STAGING !== '1' && boundSlot && authSlot!.slotId !== boundSlot) {
+    return refuse('gemini_slot_mismatch');
+  }
   const chatMode: GeminiChatMode = entry.geminiChatMode === 'task' ? 'task' : 'chat';
-  const minted = mintGeminiPrimeLease(conversation, entry.id, source, chatMode, delivered.deliveredAt!, session, authSlot?.slotId ?? null) && chatMode === 'chat';
+  const leaseMinted = mintGeminiPrimeLease(conversation, entry.id, source, chatMode, delivered.deliveredAt!, session, authSlot?.slotId ?? null);
+  const minted = leaseMinted && chatMode === 'chat';
+  if (leaseMinted && authSlot) {
+    await maybeStampSessionGeminiSlot(session, conversation, authSlot.slotId);
+  }
   if (minted) logInfo(`bridge: geminiPrime lease minted for ${conversation} (${entry.id})`);
   else if (chatMode === 'chat') logWarn(`bridge: geminiPrime lease rejected by mintGeminiPrimeLease for ${conversation} (${entry.id})`);
   return minted;
@@ -1176,7 +1248,7 @@ async function mintGeminiPrimeResumeLease(req: http.IncomingMessage, commandId: 
   if (isChatBlocked(conversation)) return false;
   const source = geminiBridgeDocument(body['source'], browserOf(req));
   if (!source || !sameGeminiBridgeDocument(receipt.geminiPrimeDocument, source)) return false;
-  if (process.env.COS_GEMINI_STAGING !== '1' && !mainGeminiRequestPermitted(req)) return false;
+  if (process.env.COS_GEMINI_STAGING !== '1' && !mainGeminiRequestSlot(req)) return false;
   if (agentInfoForOwnedConversation(conversation)?.role === 'worker' || isWorkerConversation(conversation) ||
       retiredWorkerForConversation(conversation) !== null) return false;
   const session = await findSessionByConversation(conversation, { requireUnique: true });
@@ -1184,12 +1256,34 @@ async function mintGeminiPrimeResumeLease(req: http.IncomingMessage, commandId: 
   const matchingContinuation = pendingContinuations().find(entry => entry.sessionId === session.id) ?? null;
   if (matchingContinuation && continuationCommitFenced(matchingContinuation.token)) return false;
   const commandSpec = commands.find(entry => entry.id === commandId)?.spec;
+  const resumeContinuation = commandSpec?.type === 'resume' ? continuationByToken(commandSpec.token) : matchingContinuation;
   if (commandSpec?.type === 'resume' && continuationCommitFenced(commandSpec.token)) return false;
   if ((await listInputs()).some(row => row.conversationId === conversation && row.deliveredAt !== undefined &&
       row.deliveredAt >= receipt.completedAt)) return false;
+  // Re-verify authorization, block/worker exclusion, and destination slot synchronously after all awaits.
   const authSlot = mainGeminiRequestSlot(req);
-  if (authSlot) maybeStampSessionGeminiSlot(session, conversation, authSlot.slotId, { allowOverwriteValidConvSlot: true });
-  return mintGeminiPrimeLease(conversation, commandId, source, 'chat', receipt.completedAt, session, authSlot?.slotId ?? null);
+  if (process.env.COS_GEMINI_STAGING !== '1' && !authSlot) return false;
+  if (process.env.COS_GEMINI_STAGING !== '1') {
+    const cmdTargetSlot = commandSpec?.type === 'resume' ? commandSpec.targetSlotId : undefined;
+    const expectedSlot =
+      cmdTargetSlot ??
+      resumeContinuation?.targetSlotId ??
+      (resumeContinuation ? geminiStrictBoundSlot(session, resumeContinuation.from) : geminiStrictBoundSlot(session, conversation));
+    if (expectedSlot && authSlot!.slotId !== expectedSlot) return false;
+  }
+  if (isChatBlocked(conversation)) return false;
+  if (agentInfoForOwnedConversation(conversation)?.role === 'worker' || isWorkerConversation(conversation) ||
+      retiredWorkerForConversation(conversation) !== null) return false;
+  const existingDestConvSlot = session.geminiConversationSlots?.[conversation] ?? null;
+  if (process.env.COS_GEMINI_STAGING !== '1' && existingDestConvSlot && existingDestConvSlot !== authSlot!.slotId &&
+      mainGeminiBrowserOwner.listSlots().some(slot => slot.valid && slot.id === existingDestConvSlot)) {
+    return false;
+  }
+  const minted = mintGeminiPrimeLease(conversation, commandId, source, 'chat', receipt.completedAt, session, authSlot?.slotId ?? null);
+  if (minted && authSlot) {
+    await maybeStampSessionGeminiSlot(session, conversation, authSlot.slotId, { committedResumeDestination: true });
+  }
+  return minted;
 }
 
 function withoutGeminiCodeMode(config: Config): unknown {
@@ -1536,58 +1630,66 @@ function validMcpBridgeCallRecord(value: unknown): value is McpBridgeCallRecord 
 
 async function ensureMcpBridgeLedger(): Promise<void> {
   if (!mcpBridgeLedgerLoaded) {
-    mcpBridgeLedgerLoaded = (async () => {
-      const stored = await readDurable<McpBridgeCallLedger>(MCP_BRIDGE_CALLS_STATE, { strict: true });
-      if (stored === null) return;
-      if (!stored || stored.version !== 1 || !Array.isArray(stored.calls) ||
-          stored.calls.length > MCP_BRIDGE_MAX_CALLS || stored.calls.some((row) => !validMcpBridgeCallRecord(row))) {
-        throw new Error('Invalid MCP bridge call ledger');
-      }
-      const bytes = Buffer.byteLength(JSON.stringify(stored));
-      if (bytes > MCP_BRIDGE_MAX_LEDGER_BYTES) throw new Error('MCP bridge call ledger exceeds its limit');
-      clearMcpBridgeCallRecords();
-      let recoveredAdmission = false;
-      for (const row of stored.calls) {
-        if (mcpBridgeCallRecords.has(row.key)) throw new Error('Duplicate MCP bridge call ledger key');
-        // A prior process may have died after the durable admission barrier. Its tool
-        // outcome is unknowable, so persist a terminal ambiguity receipt and release the
-        // reservation; never retry the MCP dispatch merely because the caller retried.
-        if (row.state === 'admitted') {
-          row.state = 'completed';
-          row.response = { status: 409, body: { error: 'call_outcome_unknown', callId: row.callId } };
-          recoveredAdmission = true;
+    let loadPromise: Promise<void> | null = null;
+    loadPromise = (async () => {
+      try {
+        const stored = await readDurable<McpBridgeCallLedger>(MCP_BRIDGE_CALLS_STATE, { strict: true });
+        if (stored === null) return;
+        if (!stored || stored.version !== 1 || !Array.isArray(stored.calls) ||
+            stored.calls.length > MCP_BRIDGE_MAX_CALLS || stored.calls.some((row) => !validMcpBridgeCallRecord(row))) {
+          throw new Error('Invalid MCP bridge call ledger');
         }
-        setMcpBridgeCallRecord(row);
-      }
-      const now = Date.now();
-      const compactUndo = emptyMcpBridgeLedgerUndo();
-      for (const row of mcpBridgeCallRecords.values()) {
-        if (row.state !== 'completed' || row.responseCompacted === true) continue;
-        if (typeof row.completedAt === 'number' && now - row.completedAt >= MCP_BRIDGE_HOT_RESPONSE_TTL_MS) {
-          compactMcpBridgeRecord(row, compactUndo);
+        const bytes = Buffer.byteLength(JSON.stringify(stored));
+        if (bytes > MCP_BRIDGE_MAX_LEDGER_BYTES) throw new Error('MCP bridge call ledger exceeds its limit');
+        clearMcpBridgeCallRecords();
+        let recoveredAdmission = false;
+        for (const row of stored.calls) {
+          if (mcpBridgeCallRecords.has(row.key)) throw new Error('Duplicate MCP bridge call ledger key');
+          // A prior process may have died after the durable admission barrier. Its tool
+          // outcome is unknowable, so persist a terminal ambiguity receipt and release the
+          // reservation; never retry the MCP dispatch merely because the caller retried.
+          if (row.state === 'admitted') {
+            row.state = 'completed';
+            row.response = { status: 409, body: { error: 'call_outcome_unknown', callId: row.callId } };
+            recoveredAdmission = true;
+          }
+          setMcpBridgeCallRecord(row);
         }
-      }
-      if (mcpBridgeEstimatedLedgerBytes() > MCP_BRIDGE_SOFT_LEDGER_BYTES) {
+        const now = Date.now();
+        const compactUndo = emptyMcpBridgeLedgerUndo();
         for (const row of mcpBridgeCallRecords.values()) {
           if (row.state !== 'completed' || row.responseCompacted === true) continue;
-          if (typeof row.completedAt !== 'number') {
+          if (typeof row.completedAt === 'number' && now - row.completedAt >= MCP_BRIDGE_HOT_RESPONSE_TTL_MS) {
             compactMcpBridgeRecord(row, compactUndo);
           }
         }
-      }
-      if (mcpBridgeEstimatedLedgerBytes() > MCP_BRIDGE_SOFT_LEDGER_BYTES) {
-        for (const row of mcpBridgeCallRecords.values()) {
-          if (mcpBridgeEstimatedLedgerBytes() <= MCP_BRIDGE_SOFT_LEDGER_BYTES) break;
-          if (row.state !== 'completed' || row.responseCompacted === true) continue;
-          compactMcpBridgeRecord(row, compactUndo);
+        if (mcpBridgeEstimatedLedgerBytes() > MCP_BRIDGE_SOFT_LEDGER_BYTES) {
+          for (const row of mcpBridgeCallRecords.values()) {
+            if (row.state !== 'completed' || row.responseCompacted === true) continue;
+            if (typeof row.completedAt !== 'number') {
+              compactMcpBridgeRecord(row, compactUndo);
+            }
+          }
         }
-      }
-      if (recoveredAdmission) {
-        await writeDurableNow(MCP_BRIDGE_CALLS_STATE, mcpBridgeLedgerSnapshot());
-      } else if (compactUndo.hadChanges) {
-        void persistMcpBridgeLedger().catch(() => undefined);
+        if (mcpBridgeEstimatedLedgerBytes() > MCP_BRIDGE_SOFT_LEDGER_BYTES) {
+          for (const row of mcpBridgeCallRecords.values()) {
+            if (mcpBridgeEstimatedLedgerBytes() <= MCP_BRIDGE_SOFT_LEDGER_BYTES) break;
+            if (row.state !== 'completed' || row.responseCompacted === true) continue;
+            compactMcpBridgeRecord(row, compactUndo);
+          }
+        }
+        if (recoveredAdmission) {
+          await writeDurableNow(MCP_BRIDGE_CALLS_STATE, mcpBridgeLedgerSnapshot(), { sync: true });
+        } else if (compactUndo.hadChanges) {
+          void persistMcpBridgeLedger().catch(() => undefined);
+        }
+      } catch (err) {
+        clearMcpBridgeCallRecords();
+        if (mcpBridgeLedgerLoaded === loadPromise) mcpBridgeLedgerLoaded = null;
+        throw err;
       }
     })();
+    mcpBridgeLedgerLoaded = loadPromise;
   }
   await mcpBridgeLedgerLoaded;
 }
@@ -1624,7 +1726,7 @@ function kickMcpBridgeLedgerDrain(): void {
         if (bytes > MCP_BRIDGE_MAX_LEDGER_BYTES) {
           throw new Error('MCP bridge call ledger exceeds its limit');
         }
-        await writeDurableNow(MCP_BRIDGE_CALLS_STATE, raw, { preSerialized: true });
+        await writeDurableNow(MCP_BRIDGE_CALLS_STATE, raw, { preSerialized: true, sync: true });
         if (gen !== mcpBridgeLedgerGeneration) return;
         mcpBridgeLedgerPersistedRevision = snapRev;
         settleMcpBridgeLedgerWaiters(snapRev, false);
@@ -2014,6 +2116,181 @@ async function projectGeminiLogRead(input: McpBridgeCallInput, record: McpBridge
   // Recheck after durable write, including the store's cleanup await.
   if (!await contextDocumentCurrent(input, record)) throw new Error('context_document_revoked');
   return format({ ...outline, attachmentId: archived.attachmentId });
+}
+
+/**
+ * Extend G2 context projection to `core.exec_command` when `geminiContextMode` is active:
+ * archives the exact lossless shielded output first and delivers a compact lossless-error
+ * `ExecOutputPacket` when >=35% reduction is achieved with zero dropped error lines.
+ */
+async function projectGeminiExecOutput(
+  input: McpBridgeCallInput,
+  record: McpBridgeCallRecord,
+  session: SessionSummary,
+  parts: string[],
+  result: Record<string, unknown>
+): Promise<string | null> {
+  if (input.surface !== 'core' || input.name !== 'exec_command') return null;
+  const active = mcpBridgeCallsInFlight.get(record.key);
+  const witness = active?.contextRead;
+  const original = parts[0];
+  if (record.contextReadScope && !await contextDocumentCurrent(input, record))
+    throw new Error('context_document_revoked');
+  if (!original || original.length < 2_500 || !active || active.contextConfig !== getConfig() ||
+      getConfig().ui.secretsShield === false || active.contextShieldBypassed || !witness ||
+      createHash('sha256').update(original, 'utf8').digest('hex') !== witness.sha256) {
+    return null;
+  }
+  const projectId = active.contextProjectId ?? null;
+  const project = await getSessionProject(session.id).catch(() => null);
+  const projectRecord = projectId !== null ? await getProject(projectId).catch(() => null) : null;
+  const current = await findSessionByConversation(input.conversationId, { requireUnique: true });
+  if ((projectId !== null ? (!project || !projectRecord || projectRecord.secretsShieldOff === true) : Boolean(project)) ||
+      !current || current.id !== session.id || (current.projectId ?? null) !== projectId ||
+      (current.contextProjectEpoch ?? null) !== (active.contextProjectEpoch ?? null) ||
+      current.origin?.kind === 'worker' || current.origin?.kind === 'helper' ||
+      active.contextConfig !== getConfig() || !geminiPrimeToolAllowed(input) ||
+      authorizeGeminiBridgeSession(input.conversationId, input.agentCommandId, input.source)?.kind !== 'prime') {
+    return null;
+  }
+  const command = typeof input.args['cmd'] === 'string'
+    ? input.args['cmd']
+    : Array.isArray(input.args['cmds'])
+      ? input.args['cmds'].filter((entry): entry is string => typeof entry === 'string').join(' ; ')
+      : undefined;
+  const structured = result['structuredContent'] && typeof result['structuredContent'] === 'object' && !Array.isArray(result['structuredContent'])
+    ? result['structuredContent'] as Record<string, unknown>
+    : null;
+  const exitCode = typeof structured?.['exit_code'] === 'number' && Number.isFinite(structured['exit_code'])
+    ? structured['exit_code']
+    : null;
+  // Preflight with a same-width UUID so non-summarizable outputs create no orphan archive.
+  const preflight = summarizeExecCommandOutput({
+    command,
+    output: original,
+    exitCode,
+    attachmentId: '00000000-0000-0000-0000-000000000000',
+    sha256: witness.sha256
+  });
+  if (!preflight) return null;
+  const projectRootSha256 = project
+    ? createHash('sha256').update(nativePathIdentity(project.real)).digest('hex')
+    : null;
+  const archived = await archiveToolOverflowDocument(session.id, original, {
+    projectId,
+    projectEpoch: active.contextProjectEpoch ?? null,
+    projectRootSha256,
+    conversationId: input.conversationId,
+    requestId: record.requestId,
+    tool: input.name,
+    surface: input.surface,
+    shieldedOriginal: true
+  }).catch(() => null);
+  if (!archived) {
+    if (!await contextDocumentCurrent(input, record)) throw new Error('context_document_revoked');
+    return null;
+  }
+  record.contextDocument = {
+    attachmentId: archived.attachmentId,
+    sha256: archived.sha256,
+    projectId,
+    projectEpoch: active.contextProjectEpoch ?? null
+  };
+  record.contextDelivery = {
+    conversationId: input.conversationId,
+    commandId: input.agentCommandId!,
+    source: input.source!,
+    tool: input.name,
+    surface: input.surface
+  };
+  syncMcpBridgeCallRecordBytes(record);
+  if (!await contextDocumentCurrent(input, record)) throw new Error('context_document_revoked');
+  const packet = summarizeExecCommandOutput({
+    command,
+    output: original,
+    exitCode,
+    attachmentId: archived.attachmentId,
+    sha256: archived.sha256
+  });
+  return packet ? packet.formattedText : null;
+}
+
+function pendingGeminiBridgeCallsCount(conversationId: string): number {
+  const keys = new Set<string>();
+  for (const [key, inFlight] of mcpBridgeCallsInFlight) {
+    if (inFlight.input.conversationId === conversationId && normalizeChatProvider(inFlight.input.provider) === 'gemini') {
+      keys.add(key);
+    }
+  }
+  for (const [key, record] of mcpBridgeCallRecords) {
+    if (record.conversationId === conversationId && record.state === 'admitted') {
+      keys.add(key);
+    }
+  }
+  return keys.size;
+}
+
+/** True when any Gemini DOM-to-MCP bridge call is in flight or admitted with unknown outcome for this conversation. */
+export function hasPendingGeminiBridgeCalls(conversationId: string): boolean {
+  return pendingGeminiBridgeCallsCount(conversationId) > 0;
+}
+
+function hasInFlightGeminiBridgeCalls(conversationId: string): boolean {
+  for (const inFlight of mcpBridgeCallsInFlight.values()) {
+    if (inFlight.input.conversationId === conversationId && normalizeChatProvider(inFlight.input.provider) === 'gemini') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasWakingWorkersForPrime(conversationId: string): boolean {
+  const ownedRuns = new Set<string>();
+  for (const runId of activeRunIds()) {
+    if (primeConversation(runId) !== conversationId) continue;
+    ownedRuns.add(runId);
+    const state = swarmState(runId);
+    if (state.agents.some(agent => agent.role === 'worker' && agent.state === 'waking')) return true;
+  }
+  if (ownedRuns.size === 0) return false;
+  return commands.some(command =>
+    (command.spec.type === 'revive' || command.spec.type === 'worker') &&
+    ownedRuns.has(command.spec.runId)
+  );
+}
+
+/** Evaluates all 6 compaction safety barriers for a Gemini session before automatic compaction proceeds. */
+export async function evaluateGeminiCompactionSafety(
+  sessionId: string,
+  conversationId: string,
+  options: { ignoreContinuation?: boolean } = {}
+): Promise<CompactionSafetyEvaluation> {
+  const openUserRequests = (await readSessionUserRequests(sessionId).catch(() => []))
+    .filter(request => request.state === 'open');
+  let hasOfferable = false;
+  try {
+    hasOfferable = hasOfferableAgentMessages({ conversationId, sessionId }, true);
+  } catch {
+    hasOfferable = false;
+  }
+  const now = Date.now();
+  const superseded = await conversationWasSuperseded(conversationId).catch(() => false);
+  return checkCompactionSafetyBarriers({
+    runningToolCalls: runningToolCalls(conversationId),
+    pendingGeminiBridgeCalls: pendingGeminiBridgeCallsCount(conversationId),
+    approvalCardWaiting: approvalCardWaiting(conversationId, now),
+    pendingUserActionRequest: openUserRequests.length > 0,
+    hasOfferableAgentMessages: hasOfferable,
+    hasWakingWorkerIntent: hasWakingWorkersForPrime(conversationId),
+    goalDraftBusy: goalDraftBusy(conversationId),
+    reviewInFlight: reviewWaitUntil(conversationId) !== null || reviewerHoldUntil(conversationId, now) !== null,
+    continuationInFlight: options.ignoreContinuation === true ? false : continuationForSession(sessionId) !== null,
+    navigationOrAuthorityTransition:
+      geminiSwitchInFlight.has(sessionId) ||
+      primeRotationInFlight.has(sessionId) ||
+      stopRequestedFor(conversationId) ||
+      superseded
+  });
 }
 
 async function currentDocumentReadScope(input: McpBridgeCallInput): Promise<boolean> {
@@ -2948,7 +3225,9 @@ async function performMcpBridgeCall(
       combinedGeminiText = parts.join('\n');
       const projection = contextMode && result['isError'] !== true &&
         content.length === parts.length && (content[0] as { type?: unknown })?.type === 'text'
-        ? await projectGeminiLogRead(input, record, session, parts) : null;
+        ? (await projectGeminiLogRead(input, record, session, parts) ??
+           await projectGeminiExecOutput(input, record, session, parts, result))
+        : null;
       if (projection !== null) {
         // The suffix objects are preserved byte-for-byte, including new user
         // input, worker reports and control notices. Never give a noncontiguous
@@ -3328,15 +3607,59 @@ function mainGeminiRequestPermitted(req: http.IncomingMessage, model?: unknown, 
     mainGeminiBrowserOwner.canServeModel(model, Date.now(), catalog, effort)));
 }
 
+/**
+ * Route-level multi-account isolation fence for an existing Gemini session/conversation.
+ * Outside staging, when a Gemini session has a bound slot or when any Gemini slot is enrolled,
+ * requires an authenticated Gemini slot matching the exact bound slot (fail closed on mismatch).
+ */
+function geminiSessionRequestPermitted(
+  session: SessionSummary | null | undefined,
+  conversationId: string | null | undefined,
+  req: http.IncomingMessage,
+  authSlot = mainGeminiRequestSlot(req),
+  options: { requireBoundSlot?: boolean } = {}
+): boolean {
+  if (process.env.COS_GEMINI_STAGING === '1') return true;
+  const isGemini = session ? normalizeChatProvider(session.provider) === 'gemini' : false;
+  const boundSlot = geminiStrictBoundSlot(session, conversationId);
+  if (!isGemini && !boundSlot) return true;
+  if (!boundSlot && !hasEnrolledGeminiSlot() && !options.requireBoundSlot) return true;
+  if (!authSlot) return false;
+  if (boundSlot) return authSlot.slotId === boundSlot;
+  if (options.requireBoundSlot) return false;
+  return true;
+}
+
+function geminiRevivalSlotPermitted(
+  session: SessionSummary | null | undefined,
+  conversationId: string,
+  ownerModel: string | null | undefined,
+  req: http.IncomingMessage
+): boolean {
+  if (process.env.COS_GEMINI_STAGING === '1') return true;
+  const authSlot = mainGeminiRequestSlot(req);
+  if (!authSlot) return false;
+  const boundSlot = geminiStrictBoundSlot(session, conversationId);
+  if (boundSlot) return authSlot.slotId === boundSlot;
+  return mainGeminiRequestPermitted(req, ownerModel ?? undefined);
+}
+
 /** Authenticate Gemini before granting opening custody or disclosing an input.
- * Ordinary GPT companions cannot execute Gemini offers. Education also stays
- * opt-in, account-bound and model-scoped. */
-function geminiInputPermitted(entry: Pick<import('./session/input.js').InputEntry, 'provider' | 'mode' | 'model' | 'reasoningEffort'>,
-  conversation: string | null, authSlot: { slotId: string; tier: GeminiAccountTier } | null): boolean {
+ * Ordinary GPT companions cannot execute Gemini offers. Bound Gemini sessions
+ * are strictly isolated to their exact owning slotId. Education stays opt-in,
+ * account-bound and model-scoped. */
+function geminiInputPermitted(
+  entry: Pick<import('./session/input.js').InputEntry, 'provider' | 'mode' | 'model' | 'reasoningEffort'>,
+  conversation: string | null,
+  authSlot: { slotId: string; tier: GeminiAccountTier } | null,
+  session?: SessionSummary | null
+): boolean {
   const provider = normalizeChatProvider(entry.provider);
   if (!isBrowserProvider(provider)) return false;
   if (provider !== 'gemini' || process.env.COS_GEMINI_STAGING === '1') return true;
   if (!authSlot) return false;
+  const boundSlot = geminiStrictBoundSlot(session, conversation);
+  if (boundSlot && authSlot.slotId !== boundSlot) return false;
   const selection = browserInputModel(entry);
   const selected = mainGeminiBrowserOwner.selectedSlot();
   const educationSlot = mainGeminiBrowserOwner.selectedSlots().education;
@@ -3344,12 +3667,86 @@ function geminiInputPermitted(entry: Pick<import('./session/input.js').InputEntr
   const educationHolder = holders.some(id => id && mainGeminiBrowserOwner.slotTier(id) === 'education');
   const educationModel = selection.model?.startsWith('education-') === true;
   const educationOpening = !conversation && selected !== null && mainGeminiBrowserOwner.slotTier(selected) === 'education';
-  if (!educationHolder && !educationModel && !educationOpening) return authSlot?.tier !== 'education';
-  if (!authSlot || authSlot.tier !== 'education' || authSlot.slotId !== educationSlot ||
+  if (!educationHolder && !educationModel && !educationOpening) {
+    if (authSlot.tier === 'education') return false;
+    if (!conversation && !boundSlot && selected !== null && authSlot.slotId !== selected) return false;
+    return true;
+  }
+  if (authSlot.tier !== 'education' || authSlot.slotId !== educationSlot ||
       (educationHolder && !holders.includes(authSlot.slotId))) return false;
   if (!selection.model) return Boolean(conversation && educationHolder);
   const resolved = resolveGeminiModel(selection.model, getGeminiModels(), { activeTier: 'education', slotId: authSlot.slotId });
   return Boolean(resolved && selection.reasoningEffort && resolved.efforts.includes(selection.reasoningEffort));
+}
+
+async function geminiInputRowPermitted(
+  entry: import('./session/input.js').InputEntry | undefined,
+  conversation: string | null,
+  req: http.IncomingMessage
+): Promise<boolean> {
+  if (!entry || normalizeChatProvider(entry.provider) !== 'gemini') return true;
+  if (process.env.COS_GEMINI_STAGING === '1') return true;
+  const lookupConv = entry.conversationId ?? conversation;
+  const session = entry.sessionId
+    ? await getSession(entry.sessionId)
+    : (lookupConv ? await findSessionByConversation(lookupConv, { requireUnique: true }) : null);
+  const boundSlot = geminiStrictBoundSlot(session, entry.conversationId ?? session?.conversationId ?? conversation);
+  const authSlot = mainGeminiRequestSlot(req);
+  if (boundSlot) return authSlot?.slotId === boundSlot;
+  if (hasEnrolledGeminiSlot()) return authSlot !== null;
+  return true;
+}
+
+async function expectedGeminiResumeSlot(
+  entry: ContinuationView | null | undefined,
+  commandTargetSlotId?: string | null,
+  preloadedSession?: SessionSummary | null
+): Promise<string | null> {
+  const explicit = commandTargetSlotId?.trim() || entry?.targetSlotId?.trim() || null;
+  if (explicit) return explicit;
+  if (!entry) return null;
+  const session = preloadedSession !== undefined
+    ? preloadedSession
+    : await getSession(entry.sessionId).catch(() => null);
+  return geminiStrictBoundSlot(session, entry.from);
+}
+
+async function geminiCompactDestinationPermitted(
+  entry: ContinuationView | null,
+  destinationCommand: Command | undefined,
+  req: http.IncomingMessage
+): Promise<boolean> {
+  if (process.env.COS_GEMINI_STAGING === '1') return true;
+  const session = entry ? await getSession(entry.sessionId).catch(() => null) : null;
+  const cmdTargetSlot = destinationCommand?.spec.type === 'resume' ? (destinationCommand.spec.targetSlotId ?? null) : null;
+  const isGemini = entry?.provider === 'gemini' ||
+    Boolean(entry?.targetSlotId) ||
+    (destinationCommand?.spec.type === 'resume' && (Boolean(destinationCommand.geminiDocument) || Boolean(cmdTargetSlot))) ||
+    normalizeChatProvider(session?.provider) === 'gemini';
+  if (!isGemini) return true;
+  const authSlot = mainGeminiRequestSlot(req);
+  // Check the durable continuation's targetSlotId FIRST so even if commandId is omitted or
+  // destCommand already retired at destinationMessageId, Slot A cannot bypass a Slot A -> Slot B
+  // failover and Slot B remains permitted.
+  const targetSlotId = entry?.targetSlotId ?? cmdTargetSlot ?? null;
+  if (targetSlotId) return authSlot?.slotId === targetSlotId;
+  const boundSourceSlot = entry ? geminiStrictBoundSlot(session, entry.from) : null;
+  if (boundSourceSlot) return authSlot?.slotId === boundSourceSlot;
+  if (hasEnrolledGeminiSlot()) return authSlot !== null;
+  return true;
+}
+
+async function geminiCompactSourcePermitted(
+  entry: ContinuationView | null,
+  conversationId: string,
+  req: http.IncomingMessage
+): Promise<boolean> {
+  if (process.env.COS_GEMINI_STAGING === '1') return true;
+  const session = entry ? await getSession(entry.sessionId).catch(() => null) : null;
+  const isGemini = entry?.provider === 'gemini' || normalizeChatProvider(session?.provider) === 'gemini' ||
+    geminiStrictBoundSlot(session, conversationId) !== null;
+  if (!isGemini) return true;
+  return geminiSessionRequestPermitted(session, conversationId, req);
 }
 
 function dedicatedGeminiCompanion(
@@ -3379,11 +3776,9 @@ function geminiStopPermitted(
   if (chatHeldElsewhere(conversationId, browser)) return false;
   if (process.env.COS_GEMINI_STAGING === '1') return true;
   if (!authSlot) return false;
-  const holders = chatHolders(conversationId);
-  if (holders.length > 0 && browser && holders.includes(browser)) return true;
-  if (!session) return authSlot.slotId === mainGeminiBrowserOwner.selectedSlot();
-  const { sourceSlotId } = geminiSessionSource(session, conversationId);
-  return !sourceSlotId || authSlot.slotId === sourceSlotId;
+  const boundSlot = geminiStrictBoundSlot(session, conversationId);
+  if (!boundSlot) return false;
+  return authSlot.slotId === boundSlot;
 }
 
 function geminiExpectedRepairSlot(
@@ -3392,13 +3787,13 @@ function geminiExpectedRepairSlot(
   conversationId: string
 ): string | null {
   if (repair.claimedBySlotId) return repair.claimedBySlotId;
-  const { sourceSlotId } = geminiSessionSource(repairSession, conversationId);
-  return sourceSlotId;
+  return geminiStrictBoundSlot(repairSession, conversationId);
 }
 
 /**
  * Multi-account isolation gate for Gemini browser repairs (handout, claim and receipts).
- * Outside staging, requires a valid `x-extension-gemini-proof` matching the exact bound slotId.
+ * Outside staging, requires a valid `x-extension-gemini-proof` matching the exact bound slotId;
+ * fails closed when unbound (never falls back to `selectedSlot()`).
  */
 function geminiRepairPermitted(
   repair: Repair,
@@ -3412,9 +3807,8 @@ function geminiRepairPermitted(
   const effectiveSlot = authSlot ?? (req ? mainGeminiRequestSlot(req) : null);
   if (!effectiveSlot) return false;
   const expectedSlotId = geminiExpectedRepairSlot(repair, repairSession, conversationId);
-  if (expectedSlotId) return effectiveSlot.slotId === expectedSlotId;
-  const selectedSlotId = mainGeminiBrowserOwner.selectedSlot();
-  return selectedSlotId !== null && effectiveSlot.slotId === selectedSlotId;
+  if (!expectedSlotId) return false;
+  return effectiveSlot.slotId === expectedSlotId;
 }
 
 async function repairReceiptPermitted(
@@ -4420,6 +4814,9 @@ export async function revokeGeminiEnrollment(slotId: string): Promise<void> {
     await setSecrets({ 'geminiOwner:active': mainGeminiBrowserOwner.activeSlotsWithout(slotId) },
       [`geminiOwner:${slotId}`]);
     mainGeminiBrowserOwner.revoke(slotId);
+    for (const [convId, lease] of geminiPrimeLeases) {
+      if (lease.slotId === slotId) geminiPrimeLeases.delete(convId);
+    }
     for (const key of [...mainGeminiVerifiedPolls.keys()]) {
       if (key.startsWith(`${tier}:`)) mainGeminiVerifiedPolls.delete(key);
     }
@@ -4439,6 +4836,7 @@ export async function unpair(): Promise<void> {
   await withBrowserCredentials(async () => {
     await setSecrets({ bridgeToken: BROWSER_DISCONNECTED }, await geminiOwnerSecretKeys());
     mainGeminiBrowserOwner.revoke();
+    geminiPrimeLeases.clear();
     mainGeminiVerifiedPolls.clear();
     lastSeenAt = null;
     if (externalExtension) externalExtension.seenAt = null;
@@ -6186,6 +6584,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   if (forceStop) {
     await releaseSessionFinish(sessionId, expectedTurnId, 'stop');
     await revokeSilenceInputs(sessionId);
+    clearSiblingWakeTimer(id);
     coalescedPrimeWakes.delete(id);
     abortInFlightMcpBridgeCalls(id);
     abortRunningToolWaits(id);
@@ -6230,6 +6629,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   } catch (error) { retire(command, 'stop request could not be saved or its turn changed'); throw error; }
   armDeadline(command);
   await revokeSilenceInputs(sessionId);
+  clearSiblingWakeTimer(id);
   coalescedPrimeWakes.delete(id);
   abortInFlightMcpBridgeCalls(id);
   abortRunningToolWaits(id);
@@ -6447,7 +6847,7 @@ async function compactGeminiSessionFromLocalHistory(
         queueResumeCommand(
           sessionId,
           existing.token,
-          existing.automaticTrigger === 'quota_autopilot' ? undefined : resolvedModel.slotId,
+          existing.targetSlotId ?? (existing.automaticTrigger === 'quota_autopilot' ? undefined : resolvedModel.slotId),
           true
         );
         await deliver();
@@ -6462,17 +6862,31 @@ async function compactGeminiSessionFromLocalHistory(
   if (runningToolCalls(id) > 0) {
     throw new Error(options.automatic ? 'tools_running' : 'Wait for running tool calls to finish before compacting.');
   }
-  endActivity(id);
-  repairsInFlight.delete(id);
-  geminiPrimeLeases.delete(id);
-
+  if (options.automatic) {
+    const safety = await evaluateGeminiCompactionSafety(sessionId, id);
+    if (!safety.safeToAutoCompact) {
+      throw new Error(`compaction_safety_barrier:${safety.blockingReasons.join('; ')}`);
+    }
+  } else {
+    if (hasInFlightGeminiBridgeCalls(id)) {
+      throw new Error('Wait for running tool calls to finish before compacting.');
+    }
+    if (geminiSwitchInFlight.has(sessionId) || primeRotationInFlight.has(sessionId)) {
+      throw new Error('resume_dispatch_in_flight');
+    }
+  }
   const opened = await openLocalHistoryResumeNow(sessionId, {
     reason: options.reason,
     automatic: options.automatic,
     automaticTrigger: options.automatic ? 'compaction' : undefined,
+    targetSlotId: resolvedModel.slotId,
     requestedModel: { model: resolvedModel.model, reasoningEffort: resolvedModel.reasoningEffort }
   });
   if (!opened) throw new Error('Could not start local-history resume for this session');
+  endActivity(id);
+  repairsInFlight.delete(id);
+  geminiPrimeLeases.delete(id);
+  clearConversationReadLedger(id);
   queueResumeCommand(sessionId, opened.token, resolvedModel.slotId, true);
   await deliver();
   notifyBrowserActivity(id);
@@ -6533,11 +6947,14 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
     sessionId,
     handoffId,
     geminiRequestedModel
-      ? { requestedModel: { model: geminiRequestedModel.model, reasoningEffort: geminiRequestedModel.reasoningEffort } }
+      ? {
+          requestedModel: { model: geminiRequestedModel.model, reasoningEffort: geminiRequestedModel.reasoningEffort },
+          targetSlotId: geminiRequestedModel.slotId
+        }
       : {}
   );
   if (!opened) throw new Error('This summary can no longer be used. Start Compact & Resume again.');
-  queueResumeCommand(sessionId, opened.token, geminiRequestedModel?.slotId, isGemini || undefined);
+  queueResumeCommand(sessionId, opened.token, opened.targetSlotId ?? geminiRequestedModel?.slotId, isGemini || undefined);
   await deliver();
   changed();
   return sessionControlsFor(sessionId);
@@ -6704,6 +7121,8 @@ async function rotateSessionPrimeNow(
       throw new Error('Could not move the local session to AGY.');
     }
     rebindConversation(sessionId, id, nextConvId);
+    clearConversationReadLedger(id);
+    clearConversationReadLedger(nextConvId);
     moveChatWorkspace(id, nextConvId);
     moveGoalObjective(id, nextConvId);
     moveGoalSwitch(id, nextConvId);
@@ -6813,12 +7232,10 @@ async function rotateSessionPrimeNow(
       await assertStillRotatable();
     }
 
-    clearPendingAgyHandoff(sessionId);
-    endActivity(id);
-    repairsInFlight.delete(id);
     const opened = await openLocalHistoryResumeNow(sessionId, {
       reason,
       targetProvider: 'gemini',
+      targetSlotId: freshSlot.id,
       automatic,
       automaticTrigger: automatic ? 'prime_rotation' : undefined,
       requestedModel: { model: resolved.id, reasoningEffort: wantedEffort }
@@ -6828,6 +7245,10 @@ async function rotateSessionPrimeNow(
       await cancelResumeNow(sessionId).catch(() => undefined);
       throw new Error(isChatBlocked(id) ? 'chat_blocked' : 'prime_rotation_autopilot_disabled');
     }
+    clearPendingAgyHandoff(sessionId);
+    endActivity(id);
+    repairsInFlight.delete(id);
+    clearConversationReadLedger(id);
     await recordSessionNote(sessionId, `Rotating Prime from ${providerDisplayName(fromProvider)} to Gemini (${resolved.label}, ${wantedEffort})…`, opened.token).catch(() => undefined);
     await selectGeminiEnrollment(freshSlot.id);
     queueResumeCommand(sessionId, opened.token, freshSlot.id, true);
@@ -6865,10 +7286,6 @@ async function rotateSessionPrimeNow(
     await cancelResumeNow(sessionId);
     await assertStillRotatable();
   }
-  clearPendingAgyHandoff(sessionId);
-  geminiPrimeLeases.delete(id);
-  endActivity(id);
-  repairsInFlight.delete(id);
   const opened = await openLocalHistoryResumeNow(sessionId, {
     reason,
     targetProvider: 'chatgpt',
@@ -6881,6 +7298,11 @@ async function rotateSessionPrimeNow(
     await cancelResumeNow(sessionId).catch(() => undefined);
     throw new Error(isChatBlocked(id) ? 'chat_blocked' : 'prime_rotation_autopilot_disabled');
   }
+  clearPendingAgyHandoff(sessionId);
+  geminiPrimeLeases.delete(id);
+  endActivity(id);
+  repairsInFlight.delete(id);
+  clearConversationReadLedger(id);
   await recordSessionNote(sessionId, `Rotating Prime from ${providerDisplayName(fromProvider)} to ChatGPT…`, opened.token).catch(() => undefined);
   queueResumeCommand(sessionId, opened.token);
   await deliver();
@@ -7020,14 +7442,11 @@ async function switchGeminiAndResumeNow(
     throw new Error(autopilotDisabledError);
   }
 
-  // Preflight passed: freeze source Prime lease & activity before opening destination continuation.
-  geminiPrimeLeases.delete(id);
-  endActivity(id);
-  repairsInFlight.delete(id);
   const opened = await openLocalHistoryResumeNow(sessionId, {
     reason: 'quota_failover',
     automatic,
     automaticTrigger: automatic ? trigger : undefined,
+    targetSlotId: slot.id,
     requestedModel: { model: resolved.id, reasoningEffort: wantedEffort }
   });
   if (!opened) throw new Error('Could not start local-history resume for this session');
@@ -7035,6 +7454,11 @@ async function switchGeminiAndResumeNow(
     await cancelResumeNow(sessionId).catch(() => undefined);
     throw new Error(isChatBlocked(id) ? 'chat_blocked' : autopilotDisabledError);
   }
+  // Handoff synthesized cleanly: freeze source Prime lease & activity before queuing destination.
+  geminiPrimeLeases.delete(id);
+  endActivity(id);
+  repairsInFlight.delete(id);
+  clearConversationReadLedger(id);
   await selectGeminiEnrollment(slot.id);
   queueResumeCommand(sessionId, opened.token, slot.id, true);
   await deliver();
@@ -7877,15 +8301,21 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 400, { error: 'invalid_gemini_usage' }, origin);
     }
     try {
-      const accountLabel = authSlot
-        ? mainGeminiBrowserOwner.listSlots().find(slot => slot.id === authSlot.slotId)?.label ?? null
+      const freshAuthSlot = mainGeminiRequestSlot(req);
+      if (process.env.COS_GEMINI_STAGING !== '1' && !freshAuthSlot && !mainGeminiRequestPermitted(req)) {
+        return json(res, 403, { error: 'gemini_main_browser_not_enrolled' }, origin);
+      }
+      const accountLabel = freshAuthSlot
+        ? mainGeminiBrowserOwner.listSlots().find(slot => slot.id === freshAuthSlot.slotId)?.label ?? null
         : null;
-      const tier = authSlot?.tier === 'pro' || authSlot?.tier === 'ultra' ? authSlot.tier : null;
+      const tier = freshAuthSlot?.tier === 'pro' || freshAuthSlot?.tier === 'ultra' || freshAuthSlot?.tier === 'education'
+        ? freshAuthSlot.tier
+        : null;
       const nonce = body && typeof body === 'object' && !Array.isArray(body) && typeof (body as Record<string, unknown>)['nonce'] === 'string'
         ? (body as Record<string, unknown>)['nonce'] as string
         : null;
       observeGeminiUsage(body, {
-        slotId: authSlot?.slotId ?? null,
+        slotId: freshAuthSlot?.slotId ?? null,
         accountLabel,
         tier,
         nonce
@@ -8024,7 +8454,21 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         noteExternalLogin(externalExtension.browserId, typeof body.chatGptSignedIn === 'boolean' ? body.chatGptSignedIn : null);
       }
     }
-    const openSet = new Set(openConversations);
+    const authSlot = mainGeminiRequestSlot(req);
+    const tier = authSlot?.tier ?? null;
+    const dedicated = dedicatedGeminiCompanion(req, tier, authSlot);
+    const browser = browserOf(req);
+    const openSet = new Set<string>();
+    for (const conv of openConversations) {
+      const openSession = await findSessionByConversation(conv, { requireUnique: true }).catch(() => null);
+      const isBoundGemini =
+        (openSession !== null && normalizeChatProvider(openSession.provider) === 'gemini') ||
+        geminiStrictBoundSlot(openSession, conv) !== null;
+      if (isBoundGemini && !geminiSessionRequestPermitted(openSession, conv, req, authSlot)) {
+        continue;
+      }
+      openSet.add(conv);
+    }
     const initialInputRows = await listInputs();
     const tabPolicy = await browserTabPolicy(openSet, initialInputRows);
     // A discarded or frozen tab still answers the extension's tab query, so neither the close
@@ -8043,10 +8487,6 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // chat now due one — the chats whose local tool calls stopped being attributable to them,
     // see `tickUnattributedIncident`. Reporting first is what makes a pass that says nothing
     // mean the last repair did not happen. Empty, which is almost always, costs one request.
-    const authSlot = mainGeminiRequestSlot(req);
-    const tier = authSlot?.tier ?? null;
-    const dedicated = dedicatedGeminiCompanion(req, tier, authSlot);
-    const browser = browserOf(req);
     const repaired = url.searchParams.get('repaired');
     const repairFailed = url.searchParams.get('repairFailed');
     const repairAction = url.searchParams.get('repairAction');
@@ -8105,11 +8545,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // pickup-clock writes) before the extension could receive the first.
     // A non-chosen browser still sweeps custody but must never receive offers.
     const eligibleInputs = await pendingBrowserInputs();
-    const pendingInputs = otherBrowser ? [] : eligibleInputs.filter(input => {
-      if (dedicated && input.provider !== 'gemini') return false;
-      const row = inputById.get(input.id);
-      return !!row && geminiInputPermitted(row, input.conversationId, authSlot);
-    });
+    const pendingInputs: typeof eligibleInputs = [];
+    if (!otherBrowser) {
+      for (const input of eligibleInputs) {
+        if (dedicated && input.provider !== 'gemini') continue;
+        const row = inputById.get(input.id);
+        if (!row) continue;
+        const inputSession = input.provider === 'gemini'
+          ? (row.sessionId ? await getSession(row.sessionId) : (input.conversationId ? await findSessionByConversation(input.conversationId, { requireUnique: true }) : null))
+          : null;
+        if (geminiInputPermitted(row, input.conversationId, authSlot, inputSession)) {
+          pendingInputs.push(input);
+        }
+      }
+    }
     const pendingIds = new Set(eligibleInputs.map(input => input.id));
     for (const id of openingCustody.keys()) if (!pendingIds.has(id)) openingCustody.delete(id);
     const geminiPendingRequest = pendingGeminiModelRequest();
@@ -8150,13 +8599,133 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const geminiNow = Date.now();
     const activeTierSlotId = tier !== null ? mainGeminiBrowserOwner.selectedSlots()[tier] : null;
     const isActiveTierSlot = authSlot !== null && activeTierSlotId !== null && authSlot.slotId === activeTierSlotId;
+    const visibleCommands: Command[] = [];
+    for (const command of commands) {
+      if (process.env.COS_GEMINI_STAGING === '1') {
+        visibleCommands.push(command);
+        continue;
+      }
+      if (command.spec.type === 'resume') {
+        const cont = continuationByToken(command.spec.token);
+        const isGeminiCmd =
+          cont?.provider === 'gemini' ||
+          command.placement?.provider === 'gemini' ||
+          Boolean(command.geminiDocument) ||
+          Boolean(command.spec.targetSlotId) ||
+          Boolean(cont?.targetSlotId);
+        if (isGeminiCmd) {
+          if (!authSlot) continue;
+          const expectedSlot = await expectedGeminiResumeSlot(cont, command.spec.targetSlotId);
+          if (expectedSlot && authSlot.slotId !== expectedSlot) continue;
+        } else if (dedicated) {
+          continue;
+        }
+      } else if (command.spec.type === 'worker') {
+        if (command.spec.provider === 'gemini') {
+          if (!authSlot) continue;
+          if (
+            !geminiWorkerModel(command.spec.model, geminiCatalogForStatus) ||
+            requiredGeminiAccount(command.spec.model, geminiCatalogForStatus) !== authSlot.tier
+          ) {
+            continue;
+          }
+          const cmdBrowserId = command.geminiDocument?.browserId ?? null;
+          if (cmdBrowserId && browser && cmdBrowserId !== browser) continue;
+        } else if (dedicated) {
+          continue;
+        }
+      } else if (command.spec.type === 'revive') {
+        const reviveSession = await findSessionByConversation(command.spec.conversationId, { requireUnique: true }).catch(() => null);
+        const reviveOwner = agentInfoForOwnedConversation(command.spec.conversationId);
+        const isGeminiRevive =
+          normalizeChatProvider(reviveSession?.provider) === 'gemini' ||
+          normalizeChatProvider(reviveOwner?.provider) === 'gemini' ||
+          Boolean(command.geminiDocument) ||
+          geminiStrictBoundSlot(reviveSession, command.spec.conversationId) !== null;
+        if (isGeminiRevive) {
+          if (!geminiRevivalSlotPermitted(reviveSession, command.spec.conversationId, reviveOwner?.model, req)) continue;
+        } else if (dedicated) {
+          continue;
+        }
+      } else if (command.spec.type === 'stop') {
+        const stopSession = await getSession(command.spec.sessionId).catch(() => null);
+        const isGeminiStop =
+          normalizeChatProvider(command.spec.provider ?? stopSession?.provider) === 'gemini' ||
+          Boolean(command.geminiDocument) ||
+          geminiStrictBoundSlot(stopSession, command.spec.conversationId) !== null;
+        if (isGeminiStop) {
+          if (!geminiSessionRequestPermitted(stopSession, command.spec.conversationId, req, authSlot)) continue;
+        } else if (dedicated) {
+          continue;
+        }
+      }
+      visibleCommands.push(command);
+    }
+    const visibleTemporaryPlanners: Array<{
+      id: string;
+      owner: string | null;
+      provider: ChatProvider;
+      lifetime: 'temporary-planner';
+      close: true;
+      retire: true;
+      conversationId?: string;
+    }> = [];
+    for (const row of inputRows) {
+      if (row.lifetime !== 'temporary-planner' || !['sent', 'cancelled', 'failed'].includes(row.state)) continue;
+      const rowProvider = normalizeChatProvider(row.provider);
+      if (dedicated && rowProvider !== 'gemini') continue;
+      if (!dedicated && rowProvider === 'gemini' && process.env.COS_GEMINI_STAGING !== '1' && hasEnrolledGeminiSlot()) continue;
+      if (rowProvider === 'gemini' && process.env.COS_GEMINI_STAGING !== '1') {
+        if (!authSlot) continue;
+        if (row.geminiClaimDocument?.browserId && browser && row.geminiClaimDocument.browserId !== browser) continue;
+        const plannerSessionId = row.sessionId ?? row.decisionSourceSessionId ?? null;
+        const plannerSession = plannerSessionId
+          ? await getSession(plannerSessionId).catch(() => null)
+          : (row.conversationId ? await findSessionByConversation(row.conversationId, { requireUnique: true }).catch(() => null) : null);
+        const plannerBoundSlot = geminiStrictBoundSlot(plannerSession, row.conversationId ?? plannerSession?.conversationId ?? null);
+        if (plannerBoundSlot && authSlot.slotId !== plannerBoundSlot) continue;
+        if (!await geminiInputRowPermitted(row, null, req)) continue;
+      }
+      visibleTemporaryPlanners.push({
+        id: row.id,
+        owner: row.owner,
+        provider: rowProvider,
+        lifetime: row.lifetime,
+        close: true,
+        retire: true,
+        ...(row.conversationId ? { conversationId: row.conversationId } : {})
+      });
+    }
+    const visibleCancelledOpenings: Array<{ id: string; conversationId: null; opening: true; close: true }> = [];
+    if (!otherBrowser) {
+      for (const row of inputRows) {
+        if (
+          row.opening !== true ||
+          !['cancelled', 'failed'].includes(row.state) ||
+          row.sendAuthorizedAt !== undefined ||
+          row.deliveredAt !== undefined ||
+          row.conversationId ||
+          Date.now() - row.createdAt >= CANCELLED_OPENING_CLOSE_MS
+        ) {
+          continue;
+        }
+        const rowProvider = normalizeChatProvider(row.provider);
+        if (dedicated && rowProvider !== 'gemini') continue;
+        if (rowProvider === 'gemini' && process.env.COS_GEMINI_STAGING !== '1') {
+          if (!authSlot) continue;
+          if (row.geminiClaimDocument?.browserId && browser && row.geminiClaimDocument.browserId !== browser) continue;
+          if (!await geminiInputRowPermitted(row, null, req)) continue;
+        }
+        visibleCancelledOpenings.push({ id: row.id, conversationId: null, opening: true, close: true });
+      }
+    }
     const geminiWindowWanted = takesWork && (authSlot !== null || process.env.COS_GEMINI_STAGING === '1') && (
       pendingInputs.some(input => input.provider === 'gemini') ||
       stopTurns.some(stop => 'provider' in stop && stop.provider === 'gemini') ||
       (!geminiPaused && revivals.some(rev => /^[a-f0-9]{16}$/i.test(rev.conversationId))) ||
       geminiModelCatalogRequest !== null ||
       geminiUsageRequest !== null ||
-      commands.some(entry => {
+      visibleCommands.some(entry => {
         if (entry.spec.type === 'worker' && entry.spec.provider === 'gemini') {
           if (geminiPaused) return false;
           if (process.env.COS_GEMINI_STAGING === '1') return true;
@@ -8165,7 +8734,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           return mainGeminiBrowserOwner.canServeModel(entry.spec.model, geminiNow, geminiCatalogForStatus, entry.spec.reasoningEffort);
         }
         if (entry.spec.type === 'resume' && entry.placement?.provider === 'gemini') {
-          if (entry.spec.targetSlotId) return entry.spec.targetSlotId === authSlot?.slotId;
+          const explicitTarget = entry.spec.targetSlotId ?? continuationByToken(entry.spec.token)?.targetSlotId ?? null;
+          if (explicitTarget) return explicitTarget === authSlot?.slotId;
           return process.env.COS_GEMINI_STAGING === '1' || isActiveTierSlot;
         }
         return false;
@@ -8201,27 +8771,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         inputs: [...pendingInputs.filter(input => !refusedAsStale && (!input.conversationId || input.directTurn || runningToolCalls(input.conversationId) === 0) &&
             (!input.conversationId || !tunnelRouteSettling()) &&
             !inputHeldElsewhere(input, browser, chosenBuiltIn)),
-          ...inputRows.filter(row => row.lifetime === 'temporary-planner' && ['sent', 'cancelled', 'failed'].includes(row.state))
-            // After Send, ChatGPT moves a helper to /c/<id>?temporary-chat=true without its cos-input
-            // marker; its chat is the only way a later close pass can find that tab again.
-            .map(row => ({ id: row.id, owner: row.owner, provider: normalizeChatProvider(row.provider), lifetime: row.lifetime, close: true,
-              retire: true, ...(row.conversationId ? { conversationId: row.conversationId } : {}) })),
+          ...visibleTemporaryPlanners,
           // A new chat's first message ended before Send was ever authorized, so nothing reached
           // ChatGPT. The tab opened for it showed only the start page and stayed open for good
           // (2.1.40 release round); the extension closes it once that page proves it untouched.
-          ...(otherBrowser ? [] : inputRows.filter(row => row.opening === true && ['cancelled', 'failed'].includes(row.state) &&
-            row.sendAuthorizedAt === undefined && row.deliveredAt === undefined && !row.conversationId &&
-            Date.now() - row.createdAt < CANCELLED_OPENING_CLOSE_MS)
-            .map(row => ({ id: row.id, conversationId: null, opening: true, close: true })))],
+          ...visibleCancelledOpenings],
         background: getConfig().ui.backgroundChats === true,
         // #128: where the companion puts background tabs. Unknown or absent means the window.
         backgroundPlacement: getConfig().ui.backgroundPlacement === 'group' ? 'group' : 'window',
         browserOnly: getConfig().ui.browserOnly === true,
         browserWorkArea: currentBrowserWorkArea(),
         browserWindowBounds: browserWindowBounds(),
-        commands: commands.length,
+        commands: visibleCommands.length,
         // Rendering custody follows the actual command ledger, including its retirement.
-        commandIds: commands.map(command => command.id),
+        commandIds: visibleCommands.map(command => command.id),
         revival: takesWork ? revival : null,
         revivals: takesWork ? revivals : [],
         // A repair report is answered with no work: its reply is not read, and a placement handed
@@ -8317,8 +8880,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // response): the messages still waiting for it end with that reason. See failInputsForDeletedConversation.
   if (route === '/conversation-deleted' && req.method === 'POST') {
     const raw = await readBody(req);
-    const id = raw && typeof raw === 'object' ? conversationId((raw as Record<string, unknown>)['conversationId']) : null;
+    const body = raw && typeof raw === 'object' ? raw as Record<string, unknown> : null;
+    const id = body ? conversationId(body['conversationId']) : null;
     if (!id) return json(res, 400, { error: 'invalid_request' }, origin);
+    const deletedSession = await findSessionByConversation(id, { requireUnique: true });
+    const deletedGemini =
+      (deletedSession && normalizeChatProvider(deletedSession.provider) === 'gemini') ||
+      geminiStrictBoundSlot(deletedSession, id) !== null ||
+      body?.['provider'] === 'gemini';
+    if (deletedGemini) {
+      const permitted = deletedSession || geminiStrictBoundSlot(deletedSession, id) !== null
+        ? geminiSessionRequestPermitted(deletedSession, id, req)
+        : (process.env.COS_GEMINI_STAGING === '1' || !hasEnrolledGeminiSlot() || mainGeminiRequestSlot(req) !== null);
+      if (!permitted) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
+    }
     const ended = await failInputsForDeletedConversation(id);
     logWarn(`bridge: ChatGPT says chat ${id} was deleted${ended ? `; ${ended} waiting message(s) ended` : ''}`);
     return json(res, 200, { ok: true, ended }, origin);
@@ -8374,18 +8951,25 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (route === '/input/attachment') {
       const rows = await listInputs();
       const entry = rows.find(row => row.id === body.id && row.owner === body.owner && row.state === 'browser' && row.sendAuthorizedAt === undefined);
+      if (entry && !await geminiInputRowPermitted(entry, conversationId(body.conversationId), req)) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
       const companion = entry?.companionInputId ? rows.find(row => row.id === entry.companionInputId &&
         row.state === 'browser' && row.sendAuthorizedAt === undefined && row.owner === entry.owner &&
         row.sessionId === entry.sessionId && row.conversationId === entry.conversationId && row.completedTurnId === entry.completedTurnId) : undefined;
       const attachment = [...entry?.attachments ?? [], ...companion?.attachments ?? []].find(file => file.id === body.attachmentId);
       if (!attachment || entry?.conversationId !== body.conversationId || typeof body.offset !== 'number') return json(res, 409, { error: 'attachment_not_owned' }, origin);
       if (attachment.longText && (!sameGeminiBridgeDocument(entry?.geminiClaimDocument, geminiBridgeDocument(body.source, browserOf(req)) ?? undefined) ||
-          (process.env.COS_GEMINI_STAGING !== '1' && !mainGeminiRequestPermitted(req))))
+          (process.env.COS_GEMINI_STAGING !== '1' && !mainGeminiRequestSlot(req))))
         return json(res, 409, { error: 'attachment_not_owned' }, origin);
       const { readInputAttachmentChunk } = await import('./session/input-attachments.js');
       return json(res, 200, { chunk: await readInputAttachmentChunk(attachment, body.offset) }, origin);
     }
     if (route === '/input/fail') {
+      const entry = (await listInputs()).find((row) => row.id === body.id && row.owner === body.owner);
+      if (entry && !await geminiInputRowPermitted(entry, entry.conversationId, req)) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
       const ok = await failBrowserInput(body.id, body.owner, typeof body.error === 'string' ? body.error : 'Unable to prepare ChatGPT',
         // The page's own short reason code, as the extension forwards it (see RELEASE_DETAIL there).
         typeof body.detail === 'string' && /^[a-z][a-z0-9 _-]{0,79}$/.test(body.detail) ? body.detail : undefined);
@@ -8400,18 +8984,30 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     if (route === '/input/progress') {
       const target = conversationId(body.conversationId);
-      const temporary = (await listInputs()).some(row => row.id === body.id && row.owner === body.owner && row.lifetime === 'temporary-planner');
+      const rows = await listInputs();
+      const entry = rows.find(row => row.id === body.id && row.owner === body.owner);
+      if (entry && !await geminiInputRowPermitted(entry, target, req)) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
+      const temporary = Boolean(entry && entry.lifetime === 'temporary-planner');
       return json(res, 200, { ok: (!!target || temporary) && typeof body.partial === 'string' && await publishBrowserDecision(body.id, body.owner, target, body.partial) }, origin);
     }
     if (route === '/input/bind') {
       const target = conversationId(body.conversationId);
       if (!target) return json(res, 400, { error: 'bad_conversation_id' }, origin);
+      const entry = (await listInputs()).find((row) => row.id === body.id && row.owner === body.owner);
+      if (entry && !await geminiInputRowPermitted(entry, target, req)) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
       return json(res, 200, { ok: await bindBrowserInputProject(body.id, body.owner, target) }, origin);
     }
     if (route === '/input/answer' || route === '/input/ack') {
       const entry = (await listInputs()).find((row) => row.id === body.id && row.owner === body.owner);
       if (!entry) return json(res, 409, { error: 'input_not_owned' }, origin);
       const deliveredConversation = conversationId(body.conversationId);
+      if (!await geminiInputRowPermitted(entry, deliveredConversation, req)) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
       if ((!deliveredConversation && entry.lifetime !== 'temporary-planner') || (entry.conversationId && entry.conversationId !== deliveredConversation) ||
           !['browser', 'decision', 'sent', ...(entry.purpose !== 'decision' && route === '/input/ack' ? ['cancelled'] : [])].includes(entry.state)) {
         return json(res, 409, { error: 'input_not_pending' }, origin);
@@ -8434,7 +9030,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         if (body.provider !== 'gemini' || !source || !claim || !sameGeminiBridgeIdentity(claim, source) || !epochMatches ||
             !entry.owner?.startsWith(`${source.tab}:${source.documentId}:`) ||
             !entry.requiresAuthorization || entry.sendAuthorizedAt === undefined ||
-            (process.env.COS_GEMINI_STAGING !== '1' && !mainGeminiRequestPermitted(req)) ||
+            (process.env.COS_GEMINI_STAGING !== '1' && !mainGeminiRequestSlot(req)) ||
             !proof || proof.id !== document.id || proof.sha256 !== document.longText!.sha256 || proof.bytes !== document.size)
           return json(res, 409, { error: 'attachment_receipt_unconfirmed' }, origin);
       }
@@ -8459,8 +9055,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const getInputRows = async () => cachedInputRows ?? (cachedInputRows = await listInputs());
     if (route === '/input/claim') {
       const entry = (await getInputRows()).find(row => row.id === body.id);
-      if (entry && !geminiInputPermitted(entry, target, mainGeminiRequestSlot(req)))
-        return json(res, 200, { input: null }, origin);
+      if (entry) {
+        const entrySession = normalizeChatProvider(entry.provider) === 'gemini'
+          ? (entry.sessionId ? await getSession(entry.sessionId) : (target ? await findSessionByConversation(target, { requireUnique: true }) : null))
+          : null;
+        if (!geminiInputPermitted(entry, target, mainGeminiRequestSlot(req), entrySession))
+          return json(res, 200, { input: null, ...(body.authorize === true ? { ok: false } : {}) }, origin);
+      }
     }
     if (body.recoveryAction === 'stop' || body.recoveryAction === 'stopped' || body.recoveryAction === 'reloaded') {
       const ok = !!target && recoveryInputAllowed((await findSessionByConversation(target))?.id ?? '', target) &&
@@ -8545,18 +9146,34 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
       // The send check can take seconds: an update allowed meanwhile closed the door behind it.
       if (extensionReloading(req)) return json(res, 200, { input: null }, origin);
+      const latestEntry = (await getInputRows()).find(row => row.id === body.id);
+      const isGeminiClaim = latestEntry ? normalizeChatProvider(latestEntry.provider) === 'gemini' : body.provider === 'gemini';
+      if (isGeminiClaim && latestEntry) {
+        const freshSession = latestEntry.sessionId
+          ? await getSession(latestEntry.sessionId)
+          : (target ? await findSessionByConversation(target, { requireUnique: true }) : null);
+        // Re-verify Gemini slot permission after all awaits (catches mid-request slot revocation or rebind).
+        if (!geminiInputPermitted(latestEntry, target, mainGeminiRequestSlot(req), freshSession)) {
+          return json(res, 200, { input: null }, origin);
+        }
+      }
       const authGeminiSlot = mainGeminiRequestSlot(req);
-      const longDocument = (await getInputRows()).find(row => row.id === body.id)?.attachments?.some(file => file.longText);
+      const longDocument = latestEntry?.attachments?.some(file => file.longText);
       const claimDocument = longDocument ? geminiBridgeDocument(body.source, browserOf(req)) : null;
       if (longDocument && (body.provider !== 'gemini' || !claimDocument ||
           (process.env.COS_GEMINI_STAGING !== '1' && !authGeminiSlot)))
         return json(res, 200, { input: null }, origin);
-      const selectedGeminiSlot = authGeminiSlot?.slotId ?? mainGeminiBrowserOwner.selectedSlot() ?? null;
-      const activeGeminiTier = authGeminiSlot?.tier ?? mainGeminiRequestTier(req) ??
-        (selectedGeminiSlot ? mainGeminiBrowserOwner.slotTier(selectedGeminiSlot) : null);
+      // Never fall back to mainGeminiBrowserOwner.selectedSlot() after slot revocation.
+      if (isGeminiClaim && process.env.COS_GEMINI_STAGING !== '1' && !authGeminiSlot) {
+        return json(res, 200, { input: null }, origin);
+      }
+      const selectedGeminiSlot = authGeminiSlot?.slotId ?? null;
+      const activeGeminiTier = authGeminiSlot?.tier ??
+        (process.env.COS_GEMINI_STAGING === '1' ? mainGeminiRequestTier(req) : null);
       const input = await claimBrowserInput(body.id, body.owner, target, body.requiresAuthorization === true, {
         activeTier: activeGeminiTier,
         slotId: selectedGeminiSlot,
+        ...(isGeminiClaim ? { permittedSlotId: selectedGeminiSlot } : {}),
         ...(claimDocument ? { document: claimDocument } : {})
       });
       // The first message for an existing chat after a new tunnel-client is what the hold learns from.
@@ -8611,12 +9228,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       compactionRepairCurrent(conversationId, repair);
     // An observation still publishing can revoke this handout. Refuse this
     // claim transiently; the same unclaimed token remains eligible to be checked.
-    const allowed = current && observationWritesInFlight === 0 && repairsInFlight.get(conversationId) === repair && repair.state === 'handed' && !repair.claimed;
+    // Synchronously re-verify Gemini slot ownership after all awaits immediately before mutating `repair.claimed`.
+    const freshSession = current ? await getSession(repair.sessionId) : null;
+    const freshAuthSlot = mainGeminiRequestSlot(req);
+    const freshRepairProvider = normalizeChatProvider(freshSession?.provider);
+    const slotStillPermitted = freshRepairProvider === 'gemini'
+      ? geminiRepairPermitted(repair, freshSession, conversationId, req, freshAuthSlot)
+      : !dedicatedGeminiCompanion(req, freshAuthSlot?.tier ?? null, freshAuthSlot);
+    const allowed = current && slotStillPermitted && observationWritesInFlight === 0 && repairsInFlight.get(conversationId) === repair && repair.state === 'handed' && !repair.claimed;
     if (!allowed) {
       // The page is there and asked: this offer is not one nobody picked up (#1922). Say why it
       // was refused, once a minute per chat and reason, so "never asked" and "refused" differ.
       repair.claimAskedAt = Date.now();
       const why = !current ? 'the chat no longer needs it or recovery is paused'
+        : !slotStillPermitted ? 'the browser slot is no longer authorized for this Gemini chat'
         : observationWritesInFlight > 0 ? 'a chat was still saving its events; the page may claim it again'
         : 'it was replaced or already claimed';
       const key = `${conversationId}|${why}`;
@@ -8631,7 +9256,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (allowed) {
       repair.claimed = true;
       repair.claimedByBrowser = browserOf(req);
-      repair.claimedBySlotId = authSlot?.slotId ?? null;
+      repair.claimedBySlotId = freshAuthSlot?.slotId ?? null;
       if (repair.reason === 'assistant-error' && repair.assistantSource)
         turnRepairSpent.set(conversationId, { sessionId: repair.sessionId, turnKey: repair.assistantSource.key, token, at: Date.now() });
       if (repair.attribution && repair.attribution.incident.firstAttemptAt === null)
@@ -8653,6 +9278,19 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (body['provider'] !== undefined && !CHAT_PROVIDERS.includes(body['provider'] as (typeof CHAT_PROVIDERS)[number]))
       return json(res, 400, { error: 'bad_provider' }, origin);
     const provider = normalizeChatProvider(body['provider']);
+    const existingCorrSession = await findSessionByConversation(id, { requireUnique: true });
+    const corrIsGemini =
+      provider === 'gemini' ||
+      (existingCorrSession !== null && normalizeChatProvider(existingCorrSession.provider) === 'gemini') ||
+      geminiStrictBoundSlot(existingCorrSession, id) !== null;
+    if (corrIsGemini) {
+      const permitted = existingCorrSession || geminiStrictBoundSlot(existingCorrSession, id) !== null
+        ? geminiSessionRequestPermitted(existingCorrSession, id, req)
+        : (process.env.COS_GEMINI_STAGING === '1' || !hasEnrolledGeminiSlot() || mainGeminiRequestSlot(req) !== null);
+      if (!permitted) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
+    }
     const calls = parseCallEvidence(body['calls'], true).filter((call) => call.requestId !== null);
     if (calls.length === 0) return json(res, 400, { error: 'bad_request_evidence' }, origin);
     const reportedAgent = typeof body['agent'] === 'string' && /^[a-z0-9-]{1,40}$/i.test(body['agent'])
@@ -8722,6 +9360,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const existingObservationSession = await findSessionByConversation(id, { requireUnique: true });
     if (existingObservationSession && normalizeChatProvider(existingObservationSession.provider) !== provider)
       return json(res, 409, { error: 'observation_provider_mismatch' }, origin);
+    if (provider === 'gemini') {
+      const permitted = existingObservationSession
+        ? geminiSessionRequestPermitted(existingObservationSession, id, req)
+        : (process.env.COS_GEMINI_STAGING === '1' || !hasEnrolledGeminiSlot() || mainGeminiRequestSlot(req) !== null);
+      if (!permitted) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
+    }
     // Normal worker binding happens on the exact command ACK. `/events` is ChatGPT's lost-ACK
     // recovery path, but the friendly id (`worker-1`) is reused by every later swarm and is
     // therefore not enough authority on its own. A command-opened document also carries the
@@ -8790,7 +9436,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         if (resume && !(resume.geminiDocument || normalizeChatProvider(entry?.provider) === 'gemini')) {
           retire(resume, 'the recorded replacement message committed the continuation');
         }
-        if (outcome.status === 'committed' && entry) armResumedChat(entry.sessionId, outcome.conversationId);
+        if (outcome.status === 'committed' && entry) {
+          clearConversationReadLedger(entry.from);
+          clearConversationReadLedger(outcome.conversationId);
+          armResumedChat(entry.sessionId, outcome.conversationId);
+        }
         noticeMarkedReplacement(id, marker.token, 'committed from the durable journal');
         break;
       }
@@ -8861,7 +9511,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         const authSlot = provider === 'gemini' ? mainGeminiRequestSlot(req) : null;
         if (authSlot && result.sessionId) {
           const observedSession = await getSession(result.sessionId).catch(() => null);
-          maybeStampSessionGeminiSlot(observedSession, id, authSlot.slotId);
+          await maybeStampSessionGeminiSlot(observedSession, id, authSlot.slotId);
         }
         await noteRecoveryObservations(id, result.sessionId, observations, result.activity, {
           reconnecting: eventReconnecting,
@@ -8945,6 +9595,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const id = conversationId(body['conversationId']);
     if (id) {
+      const closedSession = await findSessionByConversation(id, { requireUnique: true });
+      const closedGemini = (closedSession && normalizeChatProvider(closedSession.provider) === 'gemini') ||
+        geminiStrictBoundSlot(closedSession, id) !== null ||
+        body['provider'] === 'gemini';
+      if (closedGemini) {
+        const permitted = closedSession || geminiStrictBoundSlot(closedSession, id) !== null
+          ? geminiSessionRequestPermitted(closedSession, id, req)
+          : (process.env.COS_GEMINI_STAGING === '1' || !hasEnrolledGeminiSlot() || mainGeminiRequestSlot(req) !== null);
+        if (!permitted) {
+          return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+        }
+      }
       // Preserve the page's last exact turn verdict before closeConversation removes its live
       // recorder entry. Agent ownership outlives a tab; an open turn is the narrower fact that
       // authorises reopening it.
@@ -8964,6 +9626,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         compactionWatch.delete(id);
       }
       await closeConversation(id, manual);
+      clearConversationReadLedger(id);
       // A browser tab closing is not evidence that the server-side ChatGPT turn has stopped.
       // In particular, after a swarm ends the retired-worker lease is the only authority fence
       // that keeps that old worker conversation from immediately becoming an ordinary chat and
@@ -9012,6 +9675,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!id || !callId || detailRevision === null) return json(res, 400, { error: 'bad_request' }, origin);
 
     const owner = await findSessionByConversation(id, { requireUnique: true });
+    if (owner && normalizeChatProvider(owner.provider) === 'gemini' && !geminiSessionRequestPermitted(owner, id, req)) {
+      return json(res, 403, { ok: false, error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+    }
     const event = owner ? await readHydratedActivityCall(owner.id, id, callId, detailRevision) : null;
     if (!event) return json(res, 200, { ok: false, error: 'call_not_available' }, origin);
     return json(res, 200, {
@@ -9034,6 +9700,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const since = Number(url.searchParams.get('since') ?? 0);
     const goalClient = (url.searchParams.get('goalClient') ?? '').slice(0, 100);
     if (!id) return json(res, 400, { error: 'bad_conversation_id' }, origin);
+    const astraSession = await findSessionByConversation(id, { requireUnique: true });
+    if (((astraSession && normalizeChatProvider(astraSession.provider) === 'gemini') ||
+          geminiStrictBoundSlot(astraSession, id) !== null) &&
+        !geminiSessionRequestPermitted(astraSession, id, req)) {
+      return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+    }
     // A page asking about this chat is the one thing that disproves the no-page verdict, and it
     // is the only thing that lifts it.
     pagelessChats.delete(id);
@@ -9056,7 +9728,6 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
      * own sheet, until the recorder happened to attach. One view, both branches: a chat is
      * never told that what is driving it is unknown.
      */
-    const astraSession = await findSessionByConversation(id, { requireUnique: true });
     // ChatGPT's own tool approval card on this page: see approval-wait.ts. Older extensions omit it.
     const pageApproval = url.searchParams.get('approval');
     // The page's word on an answer the person gave in the app, then the card it shows now.
@@ -9179,10 +9850,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
               }
             : {}),
           ...approvalReply(),
-          workerTurnFinished: Boolean(
-            agentInfoForOwnedConversation(id)?.role === 'worker' &&
-            (agentInfoForOwnedConversation(id)?.state === 'sleeping' || agentInfoForOwnedConversation(id)?.state === 'waking')
-          ),
+          workerFinishedTurnId: null,
+          workerTurnFinished: false,
           ...(retiredWorker ? { retiredWorker } : {})
         },
         origin
@@ -9536,12 +10205,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // service-worker/restart path. Redeem is still the exclusive ownership boundary.
         revival: revivals[0] ?? null,
         revivals,
-        workerTurnFinished: Boolean(
-          sleptWorker?.role === 'worker' &&
-          (sleptWorker.state === 'sleeping' ||
-            sleptWorker.state === 'waking' ||
-            Boolean(summary?.finishTurn?.turnId && summary.finishTurn.turnId === live.activeTurnId))
-        ),
+        ...(() => {
+          const workerFinishedTurnId: string | null =
+            sleptWorker?.role === 'worker' && live.activeTurnId &&
+            (
+              (summary?.finishTurn?.released === true && summary.finishTurn.turnId === live.activeTurnId) ||
+              (sleptOverTurn && (!summary?.activeTurnId || summary.activeTurnId === live.activeTurnId))
+            )
+              ? live.activeTurnId
+              : null;
+          return {
+            workerFinishedTurnId,
+            workerTurnFinished: workerFinishedTurnId !== null
+          };
+        })(),
         // Recovery only. A placement is normally collected by the `/compact` reply that
         // produced it; this is where it is still found if that reply never reached the page —
         // a navigation, a dropped socket — so a lost response becomes a correctly placed tab
@@ -9585,6 +10262,21 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const checkpointToken = typeof body['token'] === 'string' ? body['token'] : '';
     const checkpoint = continuationByToken(checkpointToken);
+    // ChatGPT has not assigned the replacement conversation yet. Its irreversible Send fence
+    // is therefore token-addressed; the exact conversation is learned later from the marked
+    // server-authored message.
+    const destinationCommand = commands.find(command => command.id === body['commandId'] &&
+      command.spec.type === 'resume' && command.spec.token === checkpointToken);
+    if (checkpoint && (body['destinationAttempt'] === true || body['destinationDispatch'] === true || body['destinationLost'] === true)) {
+      if (!await geminiCompactDestinationPermitted(checkpoint, destinationCommand, req)) {
+        return json(res, 409, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
+    }
+    if (checkpoint && (body['sourceAttempt'] === true || body['sourceDispatch'] === true)) {
+      if (!await geminiCompactSourcePermitted(checkpoint, checkpoint.from, req)) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
+    }
     if (checkpoint?.automatic &&
         (body['sourceAttempt'] === true || body['sourceDispatch'] === true || body['destinationAttempt'] === true || body['destinationDispatch'] === true)) {
       if (!automaticCompactionAllowed(await getSession(checkpoint.sessionId))) {
@@ -9600,19 +10292,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return json(res, 409, { error: 'automatic_compaction_disabled' }, origin);
       }
     }
-    // ChatGPT has not assigned the replacement conversation yet. Its irreversible Send fence
-    // is therefore token-addressed; the exact conversation is learned later from the marked
-    // server-authored message.
-    const destinationCommand = commands.find(command => command.id === body['commandId'] &&
-      command.spec.type === 'resume' && command.spec.token === checkpointToken);
     const destinationTransition = async (transition: () => Promise<boolean>): Promise<boolean> => {
       if (!destinationCommand) return false;
       return writeCommandTransition(destinationCommand, async () => {
         if (!commands.includes(destinationCommand) || !destinationCommand.owner || destinationCommand.owner !== body['client'] ||
             !continuationClaimedBy(checkpointToken, destinationCommand.id)) return false;
+        if (!await geminiCompactDestinationPermitted(checkpoint, destinationCommand, req)) return false;
         if (checkpoint?.provider === 'gemini' && (body['provider'] !== 'gemini' || staleCompanion(req) || notChosenBrowser(req) ||
             !sameGeminiBridgeDocument(destinationCommand.geminiDocument, geminiBridgeDocument(body['source'], browserOf(req)) ?? undefined) ||
-            (process.env.COS_GEMINI_STAGING !== '1' && (!mainGeminiRequestPermitted(req) ||
+            (process.env.COS_GEMINI_STAGING !== '1' && (!mainGeminiRequestSlot(req) ||
               (destinationCommand.spec.type === 'resume' && destinationCommand.spec.targetSlotId &&
                 mainGeminiRequestSlot(req)?.slotId !== destinationCommand.spec.targetSlotId))))) return false;
         return transition();
@@ -9655,7 +10343,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         );
         const priorTargetSlotId =
           priorCommands.map((candidate) => candidate.spec.targetSlotId).find(Boolean) ??
-          (destinationCommand?.spec.type === 'resume' ? destinationCommand.spec.targetSlotId : undefined);
+          (destinationCommand?.spec.type === 'resume' ? destinationCommand.spec.targetSlotId : undefined) ??
+          entry?.targetSlotId ??
+          undefined;
         const priorStrict =
           priorCommands.some((candidate) => candidate.spec.strictModelConfirmation === true) ||
           (destinationCommand?.spec.type === 'resume' && destinationCommand.spec.strictModelConfirmation === true) ||
@@ -9683,6 +10373,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (body['sourceLost'] === true) {
       const entry = continuationByToken(checkpointToken);
       if (!entry || entry.from !== id) return json(res, 409, { error: 'no_such_continuation' }, origin);
+      if (!await geminiCompactSourcePermitted(entry, id, req)) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
       let aborted = false;
       try {
         const sourceError = typeof body['sourceError'] === 'string' ? body['sourceError'].trim().slice(0, 500) : '';
@@ -9709,6 +10402,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (body['sourceDeferred'] === true) {
       const entry = continuationByToken(checkpointToken);
       if (!entry || entry.from !== id) return json(res, 409, { error: 'no_such_continuation' }, origin);
+      if (!await geminiCompactSourcePermitted(entry, id, req)) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
       if (!entry.automatic || entry.state !== 'awaiting-summary' || !sendUnattempted(entry.sourceSend)) {
         return json(res, 409, { error: 'source_send_not_deferrable' }, origin);
       }
@@ -9730,6 +10426,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (body['sourceDispatch'] === true) {
       const entry = continuationByToken(checkpointToken);
       if (!entry || entry.from !== id) return json(res, 409, { error: 'no_such_continuation' }, origin);
+      if (!await geminiCompactSourcePermitted(entry, id, req)) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
       const before = typeof body['before'] === 'string' ? body['before'] : null;
       const armed = await dispatchContinuationSourceSendNow(checkpointToken, before);
       return json(res, armed ? 200 : 409, armed ? { armed: true } : { error: 'source_send_reclaimed' }, origin);
@@ -9739,6 +10438,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (body['sourceUndelivered'] === true) {
       const entry = continuationByToken(checkpointToken);
       if (!entry || entry.from !== id) return json(res, 409, { error: 'no_such_continuation' }, origin);
+      if (!await geminiCompactSourcePermitted(entry, id, req)) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
       const newest = typeof body['newestUserMessage'] === 'string' ? body['newestUserMessage'] : null;
       const since = typeof body['documentSince'] === 'number' ? body['documentSince'] : 0;
       const released = await releaseUndeliveredSourceDispatchNow(checkpointToken, newest, since);
@@ -9750,6 +10452,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (body['sourceAttempt'] === true) {
       const entry = continuationByToken(checkpointToken);
       if (!entry || entry.from !== id) return json(res, 409, { error: 'no_such_continuation' }, origin);
+      if (!await geminiCompactSourcePermitted(entry, id, req)) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
       const result = await beginContinuationSourceSendNow(checkpointToken,
         Object.hasOwn(body, 'project') ? normalizeProjectId(body['project']) : undefined);
       return result
@@ -9764,6 +10469,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (typeof body['sourceMessageId'] === 'string') {
       const entry = continuationByToken(checkpointToken);
       if (!entry || entry.from !== id) return json(res, 409, { error: 'no_such_continuation' }, origin);
+      if (!await geminiCompactSourcePermitted(entry, id, req)) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+      }
       const anchor = body['sourceMessageId'].slice(0, 200);
       const bound = await bindContinuationSourceMessageNow(checkpointToken, anchor,
         typeof body['sourceProgress'] === 'number' ? body['sourceProgress'] : undefined);
@@ -9782,6 +10490,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (!entry) {
         noticeMarkedReplacement(id, checkpointToken, 'unknown continuation');
         return json(res, 409, { error: 'no_such_continuation' }, origin);
+      }
+      const destCommand = commands.find(
+        (candidate) => candidate.spec.type === 'resume' && candidate.spec.token === checkpointToken
+      );
+      if (!await geminiCompactDestinationPermitted(entry, destCommand, req)) {
+        return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
       }
       const bound = await bindContinuationDestinationMessageNow(
         checkpointToken,
@@ -9813,6 +10527,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // Keep leased Gemini resume commands until /commands/ack records the CommandReceipt + Prime lease.
       if (command && !(command.geminiDocument || normalizeChatProvider(entry.provider) === 'gemini')) {
         retire(command, 'the marked replacement message committed the continuation');
+      }
+      if (result.status === 'committed' || result.status === 'already-committed') {
+        clearConversationReadLedger(entry.from);
+        clearConversationReadLedger(result.conversationId);
       }
       if (result.status === 'committed' && !result.activationFenced && !continuationCommitFenced(checkpointToken)) {
         armResumedChat(entry.sessionId, result.conversationId);
@@ -9868,6 +10586,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       );
     }
 
+    const currentSession = await getSession(sessionId);
+    if (
+      ((currentSession && normalizeChatProvider(currentSession.provider) === 'gemini') ||
+        geminiStrictBoundSlot(currentSession, id) !== null) &&
+      !geminiSessionRequestPermitted(currentSession, id, req)
+    ) {
+      return json(res, 403, { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' }, origin);
+    }
+
     if (body['cancel'] === true) {
       let cancelled = false;
       try {
@@ -9879,7 +10606,6 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 200, { cancelled, sessionId, job: resumeJobFor(sessionId) }, origin);
     }
 
-    const currentSession = await getSession(sessionId);
     const isGemini = normalizeChatProvider(currentSession?.provider) === 'gemini';
     const autoAllowed = automaticCompactionAllowed(currentSession);
     if (!autoAllowed) {
@@ -9898,6 +10624,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (message === 'conversation_changed' || message === 'worker_compaction_disabled' ||
           message === 'chat_blocked' || message === 'automatic_compaction_disabled') {
         return json(res, 409, { error: message, sessionId }, origin);
+      }
+      if (message.startsWith('compaction_safety_barrier:')) {
+        return json(
+          res,
+          409,
+          { error: 'compaction_safety_barrier', reason: message.slice('compaction_safety_barrier:'.length), sessionId },
+          origin
+        );
       }
       logWarn(`bridge: could not durably file Compact & Resume for ${sessionId} — ${message}`);
       return json(res, 503, { error: 'continuation_not_durable', retryable: true, sessionId }, origin);
@@ -10092,16 +10826,42 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const id = conversationId(body['conversationId']);
     const turnId = typeof body['turnId'] === 'string' ? body['turnId'].slice(0, 200) : '';
     const terminalRequired = body['terminalRequired'] === true;
+    const clientId = typeof body['clientId'] === 'string' ? body['clientId'].slice(0, 100) : '';
+    if (!id) return goalJson(res, 400, { error: 'bad_conversation_id' }, origin);
+    const astraSession = await findSessionByConversation(id, { requireUnique: true });
+    const draftIsGemini = normalizeChatProvider(astraSession?.provider) === 'gemini' ||
+      geminiStrictBoundSlot(astraSession, id) !== null ||
+      body['provider'] === 'gemini';
+    if (draftIsGemini) {
+      const permitted = astraSession || geminiStrictBoundSlot(astraSession, id) !== null
+        ? geminiSessionRequestPermitted(astraSession, id, req)
+        : (process.env.COS_GEMINI_STAGING === '1' || !hasEnrolledGeminiSlot() || mainGeminiRequestSlot(req) !== null);
+      if (!permitted) {
+        return goalJson(res, 403, {
+          error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled',
+          retryable: false
+        }, origin);
+      }
+    }
     // The page asking is the pickup the owed-reply watchdog is waiting for, whatever the
     // provider then says. On 2026-09-02 OpenRouter answered ten drafts in a row with 429 and the
     // page retried every fifteen seconds, alive the whole time; the watchdog only saw a reply
     // still owed after two minutes and reloaded the chat twice for a page that was never dead.
     // A reload cannot fix a rate limit, so each request pushes the reload out instead.
-    if (id && body['nativeBusy'] !== true) notePickupActivity(id);
-    const clientId = typeof body['clientId'] === 'string' ? body['clientId'].slice(0, 100) : '';
-    if (!id) return goalJson(res, 400, { error: 'bad_conversation_id' }, origin);
+    if (body['nativeBusy'] !== true) notePickupActivity(id);
     if (!turnId) return goalJson(res, 400, { error: 'bad_turn_id' }, origin);
-    const astraSession = await findSessionByConversation(id, { requireUnique: true });
+    const draftGeminiDoc = draftIsGemini && body['source'] !== undefined
+      ? geminiBridgeDocument(body['source'], browserOf(req))
+      : null;
+    if (draftIsGemini && body['source'] !== undefined && (!draftGeminiDoc || (clientId && clientId !== String(draftGeminiDoc.tab)))) {
+      return goalJson(res, 409, { error: 'invalid_gemini_document_lease', retryable: false }, origin);
+    }
+    const draftSource: GoalDraftSource | undefined = draftGeminiDoc
+      ? {
+          ...draftGeminiDoc,
+          slotId: mainGeminiRequestSlot(req)?.slotId ?? geminiStrictBoundSlot(astraSession, id) ?? null
+        }
+      : undefined;
     if (astraSession && await astraFinishOnly(astraSession.id, id)) return goalJson(res, 409, { error: 'astra_finish_only', retryable: false }, origin);
     if (turnId.startsWith('g-silence-') && goalPendingReplyFor(id)?.turnId !== turnId) {
       return goalJson(res, 409, { error: 'goal_reply_not_pending', retryable: false }, origin);
@@ -10182,6 +10942,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         conversationId: id,
         turnId,
         clientId,
+        ...(draftSource ? { source: draftSource } : {}),
         deferStart: true
       });
     } catch (err) {
@@ -10256,6 +11017,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return goalJson(res, 409, { error: 'chats_at_once', retryable: true, message: slot }, origin);
     }
     if (goalSlotWaits.delete(id)) logInfo(`goal: ${id}'s next step has a free slot`);
+    if (draftIsGemini) {
+      const freshSession = await getSession(sessionId).catch(() => null);
+      if (!geminiSessionRequestPermitted(freshSession ?? astraSession, id, req)) {
+        discardPreparedGoalDraft(id, draft.token);
+        return goalJson(res, 403, {
+          error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled',
+          retryable: false
+        }, origin);
+      }
+    }
     beginGoalDraft(id, draft.token);
     return goalJson(res, 200, { goal: draft, sessionId }, origin);
   }
@@ -10273,68 +11044,154 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const token = typeof body['token'] === 'string' ? body['token'] : '';
     const clientId = typeof body['clientId'] === 'string' ? body['clientId'].slice(0, 100) : '';
     try {
+      // Authorization & ownership fence BEFORE retiring any draft, latching `primeLeaseConsumed`,
+      // or discharging `goalReplies`: unauthorized, wrong-slot, revoked, blocked, or worker callers
+      // must never mutate the owning session's Goal state.
+      if (
+        agentInfoForOwnedConversation(id)?.role === 'worker' ||
+        isWorkerConversation(id) ||
+        retiredWorkerForConversation(id) !== null
+      ) {
+        return goalJson(res, 409, { acknowledged: false, error: 'goal_worker_chat' }, origin);
+      }
+      if (isChatBlocked(id)) {
+        return goalJson(res, 409, { acknowledged: false, error: 'chat_blocked' }, origin);
+      }
+      const draftMeta = goalDraftOwner(id);
+      const session = await findSessionByConversation(id, { requireUnique: true }).catch(() => null);
+      const draftSession = !session && draftMeta?.sessionId
+        ? await getSession(draftMeta.sessionId).catch(() => null)
+        : null;
+      const targetSession = session ?? draftSession;
+      const authSlot = mainGeminiRequestSlot(req);
+      const isGeminiConversation =
+        normalizeChatProvider(targetSession?.provider) === 'gemini' ||
+        geminiStrictBoundSlot(targetSession, id) !== null ||
+        Boolean(draftMeta?.source);
+      if (isGeminiConversation) {
+        if (!geminiSessionRequestPermitted(targetSession, id, req, authSlot)) {
+          return goalJson(res, 403, {
+            acknowledged: false,
+            error: authSlot ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled'
+          }, origin);
+        }
+        if (draftMeta?.source) {
+          const reqBrowser = browserOf(req);
+          if (
+            reqBrowser !== draftMeta.source.browserId ||
+            (draftMeta.source.slotId && process.env.COS_GEMINI_STAGING !== '1' && authSlot?.slotId !== draftMeta.source.slotId)
+          ) {
+            return goalJson(res, 403, { acknowledged: false, error: 'gemini_slot_mismatch' }, origin);
+          }
+        }
+      } else if (body['provider'] === 'gemini' && process.env.COS_GEMINI_STAGING !== '1' && hasEnrolledGeminiSlot() && !authSlot) {
+        return goalJson(res, 403, { acknowledged: false, error: 'gemini_main_browser_not_enrolled' }, origin);
+      }
+      if (draftMeta && session && draftMeta.sessionId !== session.id) {
+        return goalJson(res, 409, { acknowledged: false, error: 'session_mismatch' }, origin);
+      }
       if (body['nativeBusy'] === true) {
         const draft = goalViewFor(id, clientId);
         if (!draft || draft.token !== token || draft.stage !== 'ready') return goalJson(res, 200, { acknowledged: false, deferred: false }, origin);
-        const session = await findSessionByConversation(id, { requireUnique: true });
         const selection = session?.selectedModel;
         const pro = (selection?.conversationId === id && isProModel(selection.model, selection.reasoningEffort)) || await extendedSilenceWindowFor(id);
         const deferred = await deferSilenceGoalReplyNow(id, draft.turnId, Date.now() + recoveryBusyMs(pro), { token, clientId });
         return goalJson(res, 200, { acknowledged: false, deferred,
           ...(deferred ? { listenUntil: goalPendingReplyFor(id)?.listenUntil } : {}) }, origin);
       }
-      const source = (body['provider'] === 'gemini' && body['sent'] === true)
+      const sourceDoc = (body['provider'] === 'gemini' && body['sent'] === true)
         ? geminiBridgeDocument(body['source'], browserOf(req))
         : null;
-      const ack = await ackGoalDraftForSendNow(id, token, clientId, source ?? undefined);
+      const rawMessageId = typeof body['messageId'] === 'string' ? body['messageId'].trim() : '';
+      const rawSentAt = typeof body['sentAt'] === 'number' && Number.isFinite(body['sentAt']) ? body['sentAt'] : NaN;
+      const rawSourceTurnId = body['sourceTurnId'] === undefined
+        ? undefined
+        : (typeof body['sourceTurnId'] === 'string' ? body['sourceTurnId'].slice(0, 200) : null);
+      const rawSendAttemptId = typeof body['sendAttemptId'] === 'string' && body['sendAttemptId'].trim().length > 0
+        ? body['sendAttemptId'].trim().slice(0, 128)
+        : undefined;
+      const sentProof: GoalSendProof | undefined = (
+        body['provider'] === 'gemini' &&
+        body['sent'] === true &&
+        /^[0-9a-f]{16}$/i.test(id) &&
+        sourceDoc !== null &&
+        rawMessageId.length > 0 &&
+        rawMessageId.length <= 256 &&
+        Number.isFinite(rawSentAt) &&
+        rawSentAt > 0 &&
+        rawSourceTurnId !== null &&
+        session !== null &&
+        session.conversationId === id &&
+        session.endedAt === null &&
+        normalizeChatProvider(session.provider) === 'gemini' &&
+        (process.env.COS_GEMINI_STAGING === '1' || authSlot !== null)
+      ) ? {
+        tab: sourceDoc.tab,
+        documentId: sourceDoc.documentId,
+        navigationEpoch: sourceDoc.navigationEpoch,
+        browserId: sourceDoc.browserId,
+        slotId: authSlot?.slotId ?? null,
+        messageId: rawMessageId,
+        sentAt: rawSentAt,
+        ...(rawSourceTurnId !== undefined ? { sourceTurnId: rawSourceTurnId } : {}),
+        ...(rawSendAttemptId !== undefined ? { sendAttemptId: rawSendAttemptId } : {})
+      } : undefined;
+      const ack = await ackGoalDraftForSendNow(id, token, clientId, sentProof);
       if (
         ack.acknowledged &&
         ack.grantPrimeLease &&
         body['provider'] === 'gemini' &&
         body['sent'] === true &&
         /^[0-9a-f]{16}$/i.test(id) &&
-        source !== null
+        sourceDoc !== null
       ) {
+        const inputRows = await listInputs();
+        const freshSession = await findSessionByConversation(id, { requireUnique: true }).catch(() => null);
+        // Synchronously re-verify caller slot, bound ownership, block/worker exclusion,
+        // existing lease, and fresh session immediately before minting a Gemini Prime lease.
+        const freshAuthSlot = mainGeminiRequestSlot(req);
+        const freshBoundSlot = geminiStrictBoundSlot(freshSession, id);
+        const slotStillAuthorized = process.env.COS_GEMINI_STAGING === '1'
+          ? true
+          : Boolean(
+              freshAuthSlot &&
+              (!freshBoundSlot || freshAuthSlot.slotId === freshBoundSlot) &&
+              (!draftMeta?.source?.slotId || freshAuthSlot.slotId === draftMeta.source.slotId)
+            );
         if (
+          slotStillAuthorized &&
           !isChatBlocked(id) &&
           agentInfoForOwnedConversation(id)?.role !== 'worker' &&
           !isWorkerConversation(id) &&
-          retiredWorkerForConversation(id) === null
+          retiredWorkerForConversation(id) === null &&
+          freshSession &&
+          freshSession.id === ack.sessionId &&
+          freshSession.conversationId === id &&
+          freshSession.endedAt === null &&
+          normalizeChatProvider(freshSession.provider) === 'gemini'
         ) {
-          const session = await findSessionByConversation(id, { requireUnique: true }).catch(() => null);
-          const authSlot = mainGeminiRequestSlot(req);
-          if (
-            session &&
-            session.id === ack.sessionId &&
-            session.conversationId === id &&
-            session.endedAt === null &&
-            normalizeChatProvider(session.provider) === 'gemini' &&
-            (process.env.COS_GEMINI_STAGING === '1' || geminiStopPermitted(session, id, req, authSlot))
-          ) {
-            const existingLease = geminiPrimeLeases.get(id);
-            const inputRows = await listInputs();
-            const hasTaskInput = inputRows.some(r => r.conversationId === id && r.geminiChatMode === 'task');
-            const deliveredAt = ack.settledAt;
-            const hasNewerInput = inputRows.some(
-              r => r.conversationId === id && typeof r.deliveredAt === 'number' && r.deliveredAt > deliveredAt
+          const existingLease = geminiPrimeLeases.get(id);
+          const hasTaskInput = inputRows.some(r => r.conversationId === id && r.geminiChatMode === 'task');
+          const deliveredAt = ack.deliveredAt;
+          const hasNewerInput = inputRows.some(
+            r => r.conversationId === id && typeof r.deliveredAt === 'number' && r.deliveredAt > deliveredAt
+          );
+          if (existingLease?.chatMode !== 'task' && !hasTaskInput && !hasNewerInput) {
+            const goalCommandId = 'goal:' + createHash('sha256').update(`${id}:${token}`).digest('hex').slice(0, 32);
+            const minted = mintGeminiPrimeLease(
+              id,
+              goalCommandId,
+              sourceDoc,
+              'chat',
+              deliveredAt,
+              freshSession,
+              freshAuthSlot?.slotId ?? null
             );
-            if (existingLease?.chatMode !== 'task' && !hasTaskInput && !hasNewerInput) {
-              const goalCommandId = 'goal:' + createHash('sha256').update(`${id}:${token}`).digest('hex').slice(0, 32);
-              const minted = mintGeminiPrimeLease(
-                id,
-                goalCommandId,
-                source,
-                'chat',
-                deliveredAt,
-                session,
-                authSlot?.slotId ?? null
-              );
-              if (authSlot) {
-                maybeStampSessionGeminiSlot(session, id, authSlot.slotId, { allowOverwriteValidConvSlot: true });
-              }
-              if (minted) logInfo(`bridge: geminiPrime lease minted from goal ack for ${id} (${goalCommandId})`);
-              return goalJson(res, 200, { acknowledged: true, ...(minted ? { geminiPrime: true, commandId: goalCommandId } : {}) }, origin);
+            if (minted && freshAuthSlot) {
+              await maybeStampSessionGeminiSlot(freshSession, id, freshAuthSlot.slotId);
             }
+            if (minted) logInfo(`bridge: geminiPrime lease minted from goal ack for ${id} (${goalCommandId})`);
+            return goalJson(res, 200, { acknowledged: true, ...(minted ? { geminiPrime: true, commandId: goalCommandId } : {}) }, origin);
           }
         }
       }
@@ -10376,6 +11233,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const id = conversationId(body['conversationId']);
     if (!id) return goalJson(res, 400, { error: 'bad_conversation_id' }, origin);
+    const objectiveSession = await findSessionByConversation(id, { requireUnique: true });
+    const objectiveIsGemini = normalizeChatProvider(objectiveSession?.provider) === 'gemini' ||
+      geminiStrictBoundSlot(objectiveSession, id) !== null ||
+      body['provider'] === 'gemini';
+    if (objectiveIsGemini) {
+      const permitted = objectiveSession || geminiStrictBoundSlot(objectiveSession, id) !== null
+        ? geminiSessionRequestPermitted(objectiveSession, id, req)
+        : (process.env.COS_GEMINI_STAGING === '1' || !hasEnrolledGeminiSlot() || mainGeminiRequestSlot(req) !== null);
+      if (!permitted) {
+        return goalJson(res, 403, {
+          error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled'
+        }, origin);
+      }
+    }
     const text = typeof body['text'] === 'string' ? body['text'] : '';
     const named = body['mode'] === 'goal' || body['mode'] === 'loop' ? body['mode'] : null;
     try { return goalJson(res, 200, await saveConversationObjective(id, text, named), origin); }
@@ -10476,6 +11347,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (!settingsConversation || auto !== null || goal !== null || loop !== null) return json(res, 400, { error: 'bad_loop_delivery' }, origin);
       const session = await findSessionByConversation(settingsConversation, { requireUnique: true });
       if (!session) return json(res, 409, { error: 'session_not_recorded' }, origin);
+      if (
+        (normalizeChatProvider(session.provider) === 'gemini' || geminiStrictBoundSlot(session, settingsConversation) !== null) &&
+        !geminiSessionRequestPermitted(session, settingsConversation, req)
+      ) {
+        return json(
+          res,
+          403,
+          { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' },
+          origin
+        );
+      }
       const control = goalSwitchFor(settingsConversation);
       await setSessionAutomation(session.id, control.enabled ? control.mode : 'off', body['loopAfterTurn'], 'the ChatGPT page');
       return json(res, 200, { goal: { afterTurn: goalSwitchFor(settingsConversation).afterTurn } }, origin);
@@ -10485,6 +11367,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (goal !== null && loop !== null) return json(res, 400, { error: 'goal_and_loop_exclusive' }, origin);
     if (auto === null && goal === null && loop === null) {
       return json(res, 400, { error: 'nothing_to_change' }, origin);
+    }
+    if (settingsConversation) {
+      const settingsSession = await findSessionByConversation(settingsConversation, { requireUnique: true });
+      const settingsIsGemini =
+        normalizeChatProvider(settingsSession?.provider) === 'gemini' ||
+        geminiStrictBoundSlot(settingsSession, settingsConversation) !== null;
+      if (settingsIsGemini && !geminiSessionRequestPermitted(settingsSession, settingsConversation, req)) {
+        return json(
+          res,
+          403,
+          { error: mainGeminiRequestSlot(req) ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled' },
+          origin
+        );
+      }
     }
     if (
       settingsConversation &&
@@ -10706,10 +11602,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (command.spec.type === 'revive' && geminiOpening && body['geminiRevivalIntent'] !== true) {
       return json(res, 409, { error: 'gemini_revival_intent_required' }, origin);
     }
-    if (geminiOpening && process.env.COS_GEMINI_STAGING !== '1' &&
-        !mainGeminiRequestPermitted(req, command.spec.type === 'worker' ? command.spec.model : undefined,
-          command.spec.type === 'worker' ? command.spec.reasoningEffort : undefined))
-      return json(res, 409, { error: 'gemini_main_browser_not_enrolled' }, origin);
+    if (geminiOpening && process.env.COS_GEMINI_STAGING !== '1') {
+      let permitted: boolean;
+      if (command.spec.type === 'revive') {
+        permitted = geminiRevivalSlotPermitted(reviveSession, command.spec.conversationId, reviveOwner?.model, req);
+      } else if (command.spec.type === 'resume') {
+        const authSlot = mainGeminiRequestSlot(req);
+        const expectedSlot = await expectedGeminiResumeSlot(resumeFence, command.spec.targetSlotId);
+        permitted = Boolean(authSlot && (expectedSlot ? authSlot.slotId === expectedSlot : mainGeminiRequestPermitted(req)));
+      } else {
+        permitted = mainGeminiRequestPermitted(req, command.spec.type === 'worker' ? command.spec.model : undefined,
+          command.spec.type === 'worker' ? command.spec.reasoningEffort : undefined);
+      }
+      if (!permitted) return json(res, 409, { error: 'gemini_main_browser_not_enrolled' }, origin);
+    }
     const geminiSource = geminiOpening ? geminiBridgeDocument(body['source'], browserOf(req)) : null;
     if (geminiOpening && (!geminiSource || !client ||
         (!geminiResume && command.geminiDocument && !sameGeminiBridgeDocument(command.geminiDocument, geminiSource)))) {
@@ -10737,6 +11643,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (!client || Date.now() - command.createdAt >= STOP_COMMAND_TIMEOUT_MS || reportedConversation !== command.spec.conversationId || !await stopCommandCurrent(command.spec, stopSession))
         return json(res, 409, { error: 'stop_turn_changed' }, origin);
       if (!await persistCommandLease(command, client, Date.now(), false, stopGeminiSource ?? undefined)) return json(res, 409, { error: 'stop_not_owned' }, origin);
+      if (geminiStop && !geminiStopPermitted(await getSession(command.spec.sessionId), command.spec.conversationId, req)) {
+        return json(res, 409, { error: 'gemini_main_browser_not_enrolled' }, origin);
+      }
       if (!commands.includes(command) || Date.now() - command.createdAt >= STOP_COMMAND_TIMEOUT_MS || !await stopCommandCurrent(command.spec)) return json(res, 409, { error: 'stop_turn_changed' }, origin);
       const stopQuestionDigests = geminiStop && command.spec.userMessageId
         ? await readSessionUserQuestionDigests(command.spec.sessionId, command.spec.userMessageId)
@@ -10761,9 +11670,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       command.spec.agent, command.spec.conversationId, command.id, command.spec.runId).length) {
       return json(res, 409, { error: 'gemini_revival_native_send_uncertain', final: true }, origin);
     }
-    if (command.spec.type === 'resume' && command.spec.targetSlotId && process.env.COS_GEMINI_STAGING !== '1' &&
-        mainGeminiRequestSlot(req)?.slotId !== command.spec.targetSlotId) {
-      return json(res, 409, { error: 'gemini_main_browser_not_enrolled' }, origin);
+    if (command.spec.type === 'resume' && geminiResume && process.env.COS_GEMINI_STAGING !== '1') {
+      const expectedSlot = await expectedGeminiResumeSlot(resumeFence, command.spec.targetSlotId);
+      if (expectedSlot && mainGeminiRequestSlot(req)?.slotId !== expectedSlot) {
+        return json(res, 409, { error: 'gemini_main_browser_not_enrolled' }, origin);
+      }
     }
     if (command.spec.type === 'resume' && !(resumeFence && sendUnattempted(resumeFence.destinationSend))) {
       return json(res, 409, { error: 'command_already_sent', final: true }, origin);
@@ -10934,6 +11845,21 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           !geminiWorkerBrowserPermitted(req, command.spec.model) || !geminiWorkerCanClick(command.spec) ||
           commandDeadlineDelay(command) <= 0))
       return json(res, 409, { error: 'gemini_worker_intent_owner_mismatch' }, origin);
+    if (geminiOpening && process.env.COS_GEMINI_STAGING !== '1') {
+      if (command.spec.type === 'revive') {
+        const freshReviveSession = await findSessionByConversation(command.spec.conversationId, { requireUnique: true });
+        const freshReviveOwner = agentInfoForOwnedConversation(command.spec.conversationId);
+        if (!geminiRevivalSlotPermitted(freshReviveSession, command.spec.conversationId, freshReviveOwner?.model, req)) {
+          return json(res, 409, { error: 'gemini_main_browser_not_enrolled' }, origin);
+        }
+      } else if (command.spec.type === 'resume') {
+        const freshSlot = mainGeminiRequestSlot(req);
+        const expectedSlot = await expectedGeminiResumeSlot(liveResume ?? resumeFence, command.spec.targetSlotId);
+        if (!freshSlot || (expectedSlot ? freshSlot.slotId !== expectedSlot : !mainGeminiRequestPermitted(req))) {
+          return json(res, 409, { error: 'gemini_main_browser_not_enrolled' }, origin);
+        }
+      }
+    }
     const claimedTier = mainGeminiRequestSlot(req)?.tier ?? mainGeminiRequestTier(req) ?? null;
     const claimedCommand = claimedTier && described.provider === 'gemini'
       ? { ...described, geminiAccountTier: claimedTier }
@@ -11038,7 +11964,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // a native Gemini user turn exists. Record the exact broker message IDs
       // durably BEFORE the browser may click. No durable approval => no click.
       if (staleCompanion(req) || notChosenBrowser(req) ||
-          (process.env.COS_GEMINI_STAGING !== '1' && !mainGeminiRequestPermitted(req)))
+          (process.env.COS_GEMINI_STAGING !== '1' && !mainGeminiRequestSlot(req)))
         return json(res, 409, { ok: false, error: 'gemini_browser_not_authorized' }, origin);
       const command = commands.find(entry => entry.id === body['id']);
       const source = geminiBridgeDocument(body['source'], browserOf(req));
@@ -11052,6 +11978,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return json(res, 409, { ok: false, error: 'gemini_revival_intent_owner_mismatch' }, origin);
       const claimedAt = command.claimedAt;
       const worker = agentInfoForOwnedConversation(chat);
+      const reviveSession = await findSessionByConversation(chat, { requireUnique: true });
+      if (!geminiRevivalSlotPermitted(reviveSession, chat, worker?.model, req))
+        return json(res, 409, { ok: false, error: 'gemini_browser_not_authorized' }, origin);
       const revival = revivalFor(command.spec.agent, command.spec.runId);
       if (!worker || worker.id !== command.spec.agent || worker.runId !== command.spec.runId ||
           normalizeChatProvider(worker.provider) !== 'gemini' || !revival ||
@@ -11067,11 +11996,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return json(res, 503, { ok: false, error: 'gemini_revival_intent_not_durable' }, origin);
       }
       const currentWorker = agentInfoForOwnedConversation(chat);
+      const freshReviveSession = await findSessionByConversation(chat, { requireUnique: true });
       const intentIds = workerRevivalNativeSendIntent(command.spec.agent, chat, command.id, command.spec.runId);
       if (!commands.includes(command) || command.owner !== client || command.claimedAt !== claimedAt ||
           !sameGeminiBridgeDocument(command.geminiDocument, source) || Date.now() >= command.createdAt + REVIVAL_DEADLINE_MS ||
           staleCompanion(req) || notChosenBrowser(req) ||
-          (process.env.COS_GEMINI_STAGING !== '1' && !mainGeminiRequestPermitted(req)) ||
+          !geminiRevivalSlotPermitted(freshReviveSession, chat, currentWorker?.model ?? worker.model, req) ||
           currentWorker?.state !== 'waking' || currentWorker.id !== worker.id || currentWorker.runId !== worker.runId ||
           intentIds.length !== revival.messageIds.length ||
           intentIds.some((id, index) => id !== revival.messageIds[index]))
@@ -11173,7 +12103,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const possibleGeminiAck = priorReceipt?.geminiLease || priorReceipt?.geminiPrimeDocument ||
       (ownedCommandCandidate?.spec.type !== 'stop' ? ownedCommandCandidate?.geminiDocument : undefined);
     if (possibleGeminiAck && process.env.COS_GEMINI_STAGING !== '1' &&
-        !mainGeminiRequestPermitted(req))
+        !mainGeminiRequestSlot(req))
       return json(res, 409, { error: 'gemini_main_browser_not_enrolled' }, origin);
     if (priorReceipt) {
       if (priorReceipt.geminiLease && (body['provider'] !== 'gemini' || body['status'] !== 'sent' ||
@@ -11208,14 +12138,21 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const geminiResumeAck = ownedCommand?.spec.type === 'resume' && (resumeAck?.provider === 'gemini' || !!ownedCommand.geminiDocument);
     const resumeDocument = geminiResumeAck ? geminiBridgeDocument(body['source'], browserOf(req)) : null;
     const originalResumeDocument = ownedCommand?.geminiDocument;
+    const expectedAckResumeSlot =
+      geminiResumeAck && ownedCommand?.spec.type === 'resume' && process.env.COS_GEMINI_STAGING !== '1'
+        ? await expectedGeminiResumeSlot(resumeAck, ownedCommand.spec.targetSlotId)
+        : null;
     if (geminiResumeAck && (!originalResumeDocument || !resumeDocument || body['provider'] !== 'gemini' || !client ||
         ownedCommand?.owner !== client || !sameGeminiBridgeIdentity(originalResumeDocument, resumeDocument) ||
         !geminiWorkerAckEpoch(originalResumeDocument, resumeDocument.navigationEpoch) ||
         (status === 'sent' && (!geminiNativeConversation(conversation) ||
           !['dispatched-unresolved', 'sent'].includes(resumeAck?.destinationSend.state ?? ''))) ||
-        (process.env.COS_GEMINI_STAGING !== '1' && (!mainGeminiRequestPermitted(req) ||
-          (ownedCommand?.spec.type === 'resume' && ownedCommand.spec.targetSlotId &&
-            mainGeminiRequestSlot(req)?.slotId !== ownedCommand.spec.targetSlotId)))))
+        (process.env.COS_GEMINI_STAGING !== '1' && (
+          !mainGeminiRequestSlot(req) ||
+          (expectedAckResumeSlot
+            ? mainGeminiRequestSlot(req)?.slotId !== expectedAckResumeSlot
+            : !mainGeminiRequestPermitted(req))
+        ))))
       return json(res, 409, { error: 'invalid_gemini_document_lease' }, origin);
     if (ownedCommand?.spec.type === 'worker' && ownedCommand.spec.provider === 'gemini') {
       const [code, reply] = await settleGeminiWorkerAck(req, ownedCommand, ownedCommand.spec, body);
@@ -11229,6 +12166,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (geminiRevivalAck && (!geminiAckDocument || !sameGeminiBridgeDocument(ownedCommand.geminiDocument, geminiAckDocument) ||
         !client || ownedCommand.owner !== client || body['provider'] !== 'gemini')) {
       return json(res, 409, { error: 'invalid_gemini_document_lease' }, origin);
+    }
+    if (geminiRevivalAck && ownedCommand.spec.type === 'revive') {
+      const reviveSession = await findSessionByConversation(ownedCommand.spec.conversationId, { requireUnique: true });
+      const reviveOwner = agentInfoForOwnedConversation(ownedCommand.spec.conversationId);
+      if (!geminiRevivalSlotPermitted(reviveSession, ownedCommand.spec.conversationId, reviveOwner?.model, req)) {
+        return json(res, 409, { error: 'gemini_main_browser_not_enrolled' }, origin);
+      }
     }
     if (geminiRevivalAck && ownedCommand.spec.type === 'revive' &&
         ((body['status'] !== 'sent' && body['status'] !== 'failed') ||
@@ -11451,12 +12395,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             completedAt: Date.now()
           };
         } else {
+          const committedContinuation = continuationByToken(command.spec.token);
+          if (committedContinuation?.from) clearConversationReadLedger(committedContinuation.from);
+          clearConversationReadLedger(result.conversationId);
           resumeFenceAfterCommit = Boolean(result.activationFenced) || Boolean(continuationCommitFenced(command.spec.token));
+          let resumeSlotStillAuthorized = true;
           if (geminiResumeAck && (result.status === 'committed' || result.status === 'already-committed')) {
-            const resumeAuthSlot = mainGeminiRequestSlot(req);
             const current = await getSession(command.spec.sessionId).catch(() => null);
-            if (resumeAuthSlot) {
-              maybeStampSessionGeminiSlot(current, result.conversationId, resumeAuthSlot.slotId, { allowOverwriteValidConvSlot: true });
+            // Re-verify caller slot synchronously after awaits (catches mid-request revocation
+            // and enforces expectedSlot even on target-less Gemini resume commands).
+            const resumeAuthSlot = mainGeminiRequestSlot(req);
+            const expectedSlot = await expectedGeminiResumeSlot(committedContinuation ?? resumeAck, command.spec.targetSlotId, current);
+            resumeSlotStillAuthorized = process.env.COS_GEMINI_STAGING === '1'
+              ? true
+              : Boolean(resumeAuthSlot && (!expectedSlot || resumeAuthSlot.slotId === expectedSlot));
+            if (resumeSlotStillAuthorized && resumeAuthSlot) {
+              await maybeStampSessionGeminiSlot(current, result.conversationId, resumeAuthSlot.slotId, { committedResumeDestination: true });
             }
             const committedSelection = commandModelSelection(command);
             if (committedSelection?.model) {
@@ -11486,7 +12440,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             committed: true,
             error: null,
             completedAt: Date.now(),
-            ...(resumeDocument && !resumeFenceAfterCommit
+            ...(resumeDocument && !resumeFenceAfterCommit && resumeSlotStillAuthorized
               ? { geminiPrimeDocument: resumeDocument, geminiPrimeSessionId: command.spec.sessionId }
               : {})
           };
@@ -11669,10 +12623,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const sameDelivery = () => command.spec === spec && command.claimedAt === claimedAt && command.owner === owner;
       const session = await findSessionByConversation(spec.conversationId, { requireUnique: true });
       if (!sameDelivery()) return json(res, 409, { error: 'command_identity_changed' }, origin);
-      if (geminiRevivalAck && session) {
+      if (geminiRevivalAck) {
+        const revivalOwner = agentInfoForOwnedConversation(spec.conversationId);
+        if (!geminiRevivalSlotPermitted(session, spec.conversationId, revivalOwner?.model, req)) {
+          return json(res, 409, { error: 'gemini_main_browser_not_enrolled' }, origin);
+        }
         const revivalAuthSlot = mainGeminiRequestSlot(req);
-        if (revivalAuthSlot) {
-          maybeStampSessionGeminiSlot(session, spec.conversationId, revivalAuthSlot.slotId, { allowOverwriteValidConvSlot: true });
+        if (revivalAuthSlot && session) {
+          await maybeStampSessionGeminiSlot(session, spec.conversationId, revivalAuthSlot.slotId);
         }
       }
       if (session?.conversationId === spec.conversationId &&
@@ -12306,6 +13264,15 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
     }, delayMs);
     coalescedReviewerHoldTimer.unref();
   };
+  const hasLiveSiblingWorker = (prime: string): boolean => {
+    for (const runId of activeRunIds()) {
+      if (primeConversation(runId) !== prime) continue;
+      if (swarmState(runId).agents.some(agent => agent.role === 'worker' && (agent.state === 'active' || agent.state === 'waking'))) {
+        return true;
+      }
+    }
+    return false;
+  };
   const scheduleCoalescedPrimeFlush = (): void => {
     if (coalescedPrimeFlushScheduled || coalescedPrimeWakes.size === 0) return;
     if (epoch !== bridgeLifecycleEpoch || !bridgeDesiredRunning || !server) return;
@@ -12315,10 +13282,17 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
       if (epoch !== bridgeLifecycleEpoch || !bridgeDesiredRunning || !server) return;
       for (const prime of [...coalescedPrimeWakes]) {
         if (stopRequestedFor(prime)) {
+          clearSiblingWakeTimer(prime);
           coalescedPrimeWakes.delete(prime);
           continue;
         }
-        if (!waitingForSubAgents(prime) || !hasWorkingSiblingWorkers(prime, { bypassOnAttention: workerNeedsAttention })) {
+        const hasSiblings = hasWorkingSiblingWorkers(prime, { bypassOnAttention: workerNeedsAttention });
+        const stillWaiting = hasSiblings && (
+          waitingForSubAgents(prime) ||
+          (coalescedSiblingWakeTimers.has(prime) && hasLiveSiblingWorker(prime))
+        );
+        if (!stillWaiting) {
+          clearSiblingWakeTimer(prime);
           coalescedPrimeWakes.delete(prime);
           triggerGeminiPrimeWake(prime);
         }
@@ -12344,13 +13318,42 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
   dropWorkerFinishedListener = onWorkerFinished((workerConversationId) => {
     const prime = primeForOwnedConversation(workerConversationId);
     if (!prime) return;
-    if (!stopRequestedFor(prime) && waitingForSubAgents(prime) &&
-        hasWorkingSiblingWorkers(prime, { bypassOnAttention: workerNeedsAttention })) {
+    const hasSiblings = !stopRequestedFor(prime) &&
+      hasWorkingSiblingWorkers(prime, { bypassOnAttention: workerNeedsAttention });
+    if (hasSiblings && waitingForSubAgents(prime)) {
+      clearSiblingWakeTimer(prime);
       coalescedPrimeWakes.add(prime);
       primeWakeStats.coalesced++;
       armReviewerHoldFlush();
       return;
     }
+    if (hasSiblings && hasLiveSiblingWorker(prime)) {
+      // waitForSubAgents === false (default): apply a short 2s coalescing window while
+      // at least one sibling is active/waking; bypassed immediately on final sibling finish.
+      coalescedPrimeWakes.add(prime);
+      primeWakeStats.coalesced++;
+      if (!coalescedSiblingWakeTimers.has(prime)) {
+        const timer = setTimeout(() => {
+          coalescedSiblingWakeTimers.delete(prime);
+          if (epoch !== bridgeLifecycleEpoch || !bridgeDesiredRunning || !server) return;
+          if (!coalescedPrimeWakes.has(prime)) return;
+          if (stopRequestedFor(prime)) {
+            coalescedPrimeWakes.delete(prime);
+            return;
+          }
+          if (waitingForSubAgents(prime) && hasWorkingSiblingWorkers(prime, { bypassOnAttention: workerNeedsAttention })) {
+            return;
+          }
+          coalescedPrimeWakes.delete(prime);
+          armReviewerHoldFlush();
+          triggerGeminiPrimeWake(prime);
+        }, DEFAULT_SIBLING_WAKE_COALESCE_MS);
+        timer.unref();
+        coalescedSiblingWakeTimers.set(prime, timer);
+      }
+      return;
+    }
+    clearSiblingWakeTimer(prime);
     coalescedPrimeWakes.delete(prime);
     armReviewerHoldFlush();
     triggerGeminiPrimeWake(prime);
@@ -12609,13 +13612,29 @@ function rememberMcpBridgeToolsMemo(key: string, body: Record<string, unknown>):
   mcpBridgeToolsMemo.set(key, { expiresAt: Date.now() + MCP_BRIDGE_TOOLS_MEMO_TTL_MS, body });
 }
 
+const DEFAULT_SIBLING_WAKE_COALESCE_MS = 2_000;
 const coalescedPrimeWakes = new Set<string>();
+const coalescedSiblingWakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let coalescedPrimeFlushScheduled = false;
 let coalescedReviewerHoldTimer: ReturnType<typeof setTimeout> | null = null;
 let flushCoalescedPrimesHook: (() => void) | null = null;
 const primeWakeStats = { fired: 0, coalesced: 0 };
 
+function clearSiblingWakeTimer(prime?: string): void {
+  if (prime !== undefined) {
+    const timer = coalescedSiblingWakeTimers.get(prime);
+    if (timer) {
+      clearTimeout(timer);
+      coalescedSiblingWakeTimers.delete(prime);
+    }
+    return;
+  }
+  for (const timer of coalescedSiblingWakeTimers.values()) clearTimeout(timer);
+  coalescedSiblingWakeTimers.clear();
+}
+
 function clearCoalescedPrimeWakes(): void {
+  clearSiblingWakeTimer();
   coalescedPrimeWakes.clear();
   coalescedPrimeFlushScheduled = false;
   flushCoalescedPrimesHook = null;
@@ -13102,12 +14121,15 @@ async function settleGeminiWorkerAck(
       const origin = await specOrigin(spec);
       if (origin) await noteChatOrigin(conversation, origin).catch((err: Error) =>
         logWarn(`could not record the origin of a fresh Gemini chat: ${err.message}`));
+      const workerSession = await findSessionByConversation(conversation, { requireUnique: true }).catch(() => null);
       const workerAuthSlot = mainGeminiRequestSlot(req);
-      if (workerAuthSlot) {
-        const workerSession = await findSessionByConversation(conversation, { requireUnique: true }).catch(() => null);
-        maybeStampSessionGeminiSlot(workerSession, conversation, workerAuthSlot.slotId, { allowOverwriteValidConvSlot: true });
+      if (process.env.COS_GEMINI_STAGING !== '1' && !workerAuthSlot) {
+        return [409, { error: 'gemini_main_browser_not_enrolled' }];
       }
       if (!candidateCurrent()) return [409, { error: 'gemini_worker_ack_identity_changed' }];
+      if (workerAuthSlot && workerSession) {
+        await maybeStampSessionGeminiSlot(workerSession, conversation, workerAuthSlot.slotId);
+      }
       receipt = { id: command.id, client, conversationId: conversation, outcome: 'committed', committed: true,
         error: null, completedAt: Date.now(), geminiLease: { document: source, agent: spec.agent, runId: spec.runId } };
     }
@@ -13675,14 +14697,13 @@ async function browserMayRouteRevival(spec: Extract<CommandSpec, { type: 'revive
   if (spec.agent === PRIME_ID) {
     if (owner.role !== 'prime' || primeConversation(spec.runId) !== spec.conversationId) return false;
     if (normalizeChatProvider(owner.provider) === 'agy') return false;
-    const session = geminiPrimeLeases.has(spec.conversationId)
-      ? null
-      : await findSessionByConversation(spec.conversationId, { requireUnique: true });
+    const session = await findSessionByConversation(spec.conversationId, { requireUnique: true });
     if (session && normalizeChatProvider(session.provider) === 'agy') return false;
     const geminiPrime = geminiPrimeLeases.has(spec.conversationId) || normalizeChatProvider(session?.provider) === 'gemini';
     if (!geminiPrime || process.env.COS_GEMINI_STAGING === '1')
       return lane !== 'gemini-poll' && !dedicatedGeminiCompanion(req);
-    return lane !== 'status' && !notChosenBrowser(req) && !staleCompanion(req) && mainGeminiRequestPermitted(req);
+    return lane !== 'status' && !notChosenBrowser(req) && !staleCompanion(req) &&
+      geminiRevivalSlotPermitted(session, spec.conversationId, undefined, req);
   }
   if (owner.role !== 'worker' || owner.runId !== spec.runId) return false;
   if (!isBrowserProvider(normalizeChatProvider(owner.provider))) return false;
@@ -13690,7 +14711,9 @@ async function browserMayRouteRevival(spec: Extract<CommandSpec, { type: 'revive
     return lane !== 'gemini-poll' && !dedicatedGeminiCompanion(req);
   // Revalidation checks custody of a previously received inert marker. It
   // must remain valid during a temporary window loss, without offering a wake.
-  return lane !== 'status' && !notChosenBrowser(req) && !staleCompanion(req) && mainGeminiRequestPermitted(req, owner.model);
+  const workerSession = await findSessionByConversation(spec.conversationId, { requireUnique: true });
+  return lane !== 'status' && !notChosenBrowser(req) && !staleCompanion(req) &&
+    geminiRevivalSlotPermitted(workerSession, spec.conversationId, owner.model, req);
 }
 
 async function pendingBrowserRevivals(req: http.IncomingMessage, lane: 'status' | 'gemini-poll' = 'status'): Promise<Array<{ id: string; conversationId: string }>> {
@@ -13826,7 +14849,12 @@ async function captureCompactionBrief(
       }
     };
   }
-  const command = queueResumeCommand(sessionId, token);
+  const command = queueResumeCommand(
+    sessionId,
+    token,
+    entry.targetSlotId ?? undefined,
+    normalizeChatProvider(entry.provider) === 'gemini' ? true : undefined
+  );
   if (sourceBuildWithheldAtCapture && entry.automatic) command.sourceBuildWithheldAtCapture = true;
   // This request is chat A's own page asking for the handoff it is in the middle of, so the
   // reply below can hand it the successor to open. Delivery may hold the OS opener back for
@@ -13971,15 +14999,20 @@ function pendingBrowserPlacement(
   const command = commands.find(entry => {
     if (entry.owner !== null || !entry.placement) return false;
     if (geminiOnly && entry.placement.provider !== 'gemini') return false;
+    const effectiveTargetSlotId =
+      entry.spec.type === 'resume'
+        ? (entry.spec.targetSlotId ?? continuationByToken(entry.spec.token)?.targetSlotId ??
+            (entry.placement.conversationId ? (geminiPrimeLeases.get(entry.placement.conversationId)?.slotId ?? null) : null))
+        : null;
     const crossAccountGeminiResume = entry.spec.type === 'resume' && entry.placement.provider === 'gemini' &&
-      Boolean(entry.spec.targetSlotId);
+      Boolean(effectiveTargetSlotId);
     const crossProviderChatResume = entry.spec.type === 'resume' && entry.placement.provider === 'chatgpt' &&
       entry.placement.conversationId === null;
     const routeMatches = (conversationId !== null && entry.placement.conversationId === conversationId) ||
       (conversationId === null && (
         entry.spec.type === 'worker' ||
         (crossProviderChatResume && browser !== null) ||
-        (entry.spec.type === 'resume' && crossAccountGeminiResume && browser !== null && authGeminiSlot?.slotId === entry.spec.targetSlotId) ||
+        (entry.spec.type === 'resume' && crossAccountGeminiResume && browser !== null && authGeminiSlot?.slotId === effectiveTargetSlotId) ||
         (entry.spec.type === 'resume' && !crossAccountGeminiResume && browser !== null && (
           (entry.placement.conversationId !== null && chatHolders(entry.placement.conversationId).includes(browser)) ||
           (entry.placement.provider === 'gemini' && process.env.COS_GEMINI_STAGING !== '1' && authGeminiSlot !== null)
@@ -13998,8 +15031,8 @@ function pendingBrowserPlacement(
       // Production Gemini placement enforces an explicit native model & Thinking effort in
       // placeMainGeminiWorker; never consume & delete `entry.placement` for an unresolved pair.
       if (!selection?.model || !selection.reasoningEffort) return false;
-      if (entry.spec.targetSlotId) {
-        if (!authGeminiSlot || authGeminiSlot.slotId !== entry.spec.targetSlotId) return false;
+      if (effectiveTargetSlotId) {
+        if (!authGeminiSlot || authGeminiSlot.slotId !== effectiveTargetSlotId) return false;
         if (authGeminiSlot.tier !== 'education') return true;
         return Boolean(
           resolveGeminiModel(selection.model, geminiCatalog, { activeTier: 'education', slotId: authGeminiSlot.slotId })?.efforts.includes(selection.reasoningEffort)
@@ -14595,6 +15628,13 @@ async function considerAutomaticCompaction(
       if (failedTurn && !await failedCompactionTurnCurrent(conversationId, sessionId, failedTurn)) return;
       if (runningToolCalls(conversationId) > 0 || continuationForSession(sessionId) || goalFencedChat(conversationId) ||
           stopRequestedFor(conversationId) || !getConfig().compaction.auto || !automaticCompactionAllowed(current)) return;
+      const safety = await evaluateGeminiCompactionSafety(sessionId, conversationId);
+      if (!safety.safeToAutoCompact) {
+        logInfo(
+          `bridge: deferred automatic Gemini compaction for ${conversationId} — ${safety.blockingReasons.join('; ')}`
+        );
+        return;
+      }
       const { opened } = await compactGeminiSessionFromLocalHistory(sessionId, conversationId, {
         reason: 'auto_compaction',
         automatic: true
@@ -14717,6 +15757,7 @@ async function fileSilenceInputTicket(conversationId: string, now: number, liste
  * call or observed turn takes over the clock exactly as for any working chat.
  */
 function armResumedChat(sessionId: string, conversationId: string): void {
+  clearConversationReadLedger(conversationId);
   grantActivity(conversationId, sessionId);
   logInfo(`bridge: resumed chat ${conversationId} armed — expecting its first attributed call`);
 }
@@ -15876,13 +16917,22 @@ async function noteRecoveryObservations(
       armSilenceSweep();
     }
   }
-  const existingSameTurnForReconnect = Boolean(
+  const reconnectTurnId =
     options?.reconnecting === true &&
     sessionProvider === 'gemini' &&
-    hasActiveGeminiAppLease(conversationId) &&
+    sessionId &&
     unresolved &&
     unresolved.sessionId === sessionId &&
+    unresolved.turnId &&
     (!options.reconnectingTurnId || unresolved.turnId === options.reconnectingTurnId)
+      ? unresolved.turnId
+      : null;
+  const existingSameTurnForReconnect = Boolean(
+    reconnectTurnId && (
+      unresolved?.mcpBacked ||
+      (hasActiveGeminiAppLease(conversationId, sessionId, recorded) &&
+        await geminiTurnAppOwnedForReconnect(sessionId!, conversationId, reconnectTurnId))
+    )
   );
   // Access-limit diagnostics are recorded history, not renewed work. Preserve both the
   // existing deadline and repair/Goal pickup custody unless this batch proves work or a
@@ -16625,15 +17675,101 @@ const silenceNotes = new Set<string>();
  * silent, and silence recovery refused it as having no tool call while every call sat on the turn
  * before it. An earlier turn answering the same question counts.
  */
-function hasActiveGeminiAppLease(conversationId: string): boolean {
-  const lease = geminiPrimeLeases.get(conversationId);
-  if (lease && lease.chatMode !== 'task') return true;
-  const owner = agentInfoForOwnedConversation(conversationId);
-  return Boolean(
-    owner?.role === 'worker' &&
-    normalizeChatProvider(owner.provider) === 'gemini' &&
-    (owner.state === 'active' || owner.state === 'waking')
+function geminiSlotIsValid(slotId: string | null | undefined): boolean {
+  if (process.env.COS_GEMINI_STAGING === '1') return true;
+  if (!slotId) return false;
+  return mainGeminiBrowserOwner.listSlots().some(slot => slot.valid && slot.id === slotId);
+}
+
+function geminiWorkerBoundSlotValid(
+  conversationId: string,
+  owner: NonNullable<ReturnType<typeof agentInfoForOwnedConversation>>,
+  session?: SessionSummary | null
+): boolean {
+  if (process.env.COS_GEMINI_STAGING === '1') return true;
+  const boundSlot = geminiStrictBoundSlot(session, conversationId);
+  if (boundSlot) return geminiSlotIsValid(boundSlot);
+  const latestReceipt = [...commandReceipts].reverse().find(
+    receipt => receipt.committed && receipt.conversationId === conversationId &&
+      receipt.geminiLease?.agent === owner.id && receipt.geminiLease.runId === owner.runId
   );
+  const receiptBrowserId = latestReceipt?.geminiLease?.document?.browserId ?? null;
+  if (receiptBrowserId) {
+    return geminiSlotIsValid(mainGeminiBrowserOwner.slotIdForBrowserId(receiptBrowserId));
+  }
+  const liveRevive = commands.find(
+    command => command.spec.type === 'revive' &&
+      command.spec.conversationId === conversationId &&
+      command.spec.runId === owner.runId &&
+      command.spec.agent === owner.id
+  );
+  const reviveBrowserId = liveRevive?.geminiDocument?.browserId ?? null;
+  if (reviveBrowserId) {
+    return geminiSlotIsValid(mainGeminiBrowserOwner.slotIdForBrowserId(reviveBrowserId));
+  }
+  return mainGeminiBrowserOwner.listSlots().some(slot => slot.valid);
+}
+
+function hasActiveGeminiAppLease(
+  conversationId: string,
+  sessionId?: string | null,
+  session?: SessionSummary | null
+): boolean {
+  const lease = geminiPrimeLeases.get(conversationId);
+  if (geminiPrimeLeaseValid(lease, sessionId)) return true;
+  const owner = agentInfoForOwnedConversation(conversationId);
+  if (
+    !owner ||
+    owner.role !== 'worker' ||
+    normalizeChatProvider(owner.provider) !== 'gemini' ||
+    !owner.runId ||
+    !swarmRunning(owner.runId) ||
+    (owner.state !== 'active' && owner.state !== 'waking')
+  ) {
+    return false;
+  }
+  return geminiWorkerBoundSlotValid(conversationId, owner, session);
+}
+
+function isWorkerBootstrapUserMessage(
+  question: Extract<SessionEvent, { kind: 'user_message' }>,
+  owner: NonNullable<ReturnType<typeof agentInfoForOwnedConversation>>
+): boolean {
+  if (question.inputId || question.automatic || isInternalMcpResultMessage(question)) return true;
+  if (question.message.truncated) return false;
+  const original = question.message.text.trimStart();
+  const authored = userPromptText(original) ?? original;
+  const asTyped = unescapeMarkdown(original);
+  const authoredAsTyped = userPromptText(asTyped) ?? asTyped;
+  const expected = bootstrapText(
+    { type: 'worker', agent: owner.id, task: owner.task, model: null, reasoningEffort: null, runId: '' },
+    ''
+  );
+  return authored === expected || authoredAsTyped === expected;
+}
+
+function hasActiveGeminiWorkerLease(
+  conversationId: string,
+  owner: NonNullable<ReturnType<typeof agentInfoForOwnedConversation>>,
+  session?: SessionSummary | null
+): boolean {
+  if (!geminiWorkerBoundSlotValid(conversationId, owner, session)) return false;
+  const latestReceipt = [...commandReceipts].reverse().find(
+    receipt => receipt.committed && receipt.conversationId === conversationId &&
+      receipt.geminiLease?.agent === owner.id && receipt.geminiLease.runId === owner.runId
+  );
+  if (latestReceipt?.geminiLease) return true;
+  if (owner.state === 'waking') {
+    return commands.some(
+      command => command.spec.type === 'revive' &&
+        command.claimedAt !== null &&
+        revivalDeliveryProven(command) &&
+        command.spec.conversationId === conversationId &&
+        command.spec.runId === owner.runId &&
+        command.spec.agent === owner.id
+    );
+  }
+  return false;
 }
 
 async function answerHasMcpCall(sessionId: string, conversationId: string, turnId: string): Promise<boolean> {
@@ -16644,6 +17780,10 @@ async function answerHasMcpCall(sessionId: string, conversationId: string, turnI
   const turns = session?.timelineTurns;
   const turn = turns?.[turnId];
   if (!turn?.questionId) return false;
+  // Require `turnId` itself to legitimately resolve to `turn.questionId` (never borrowing an
+  // earlier completed turn's MCP call when a manual follow-up started before its user_message flushed).
+  const ownQuestion = await readUserMessageForTurn(sessionId, conversationId, turnId).catch(() => null);
+  if (!ownQuestion || ownQuestion.messageId !== turn.questionId) return false;
   for (const [id, earlier] of Object.entries(turns!)) {
     if (id !== turnId && earlier.questionId === turn.questionId && earlier.origin < turn.origin &&
         (await turnHasMcpCall(sessionId, conversationId, id) || await turnInActiveMcpChain(sessionId, conversationId, id))) return true;
@@ -16652,34 +17792,63 @@ async function answerHasMcpCall(sessionId: string, conversationId: string, turnI
 }
 
 /**
- * Turn-scoped app ownership proof for Gemini `reconnecting: true` silence recovery.
- * Rejects plain manual follow-up turns in an earlier app-leased chat (when a newer manual
- * `user_message` without `inputId`/`automatic`/`mcpResult` owns the turn), while preserving
- * recovery for active MCP turns, active Gemini workers, and app-delivered Prime turns.
+ * Turn-scoped, fail-closed app ownership proof for Gemini `reconnecting: true` silence recovery.
+ * Resolves ONLY the exact `user_message` for `(sessionId, conversationId, turnId)` via
+ * `readUserMessageForTurn` (never falling back to `readLatestUserMessage`) and fails closed
+ * when the turn's question is missing (outside initial worker bootstrap / live un-acked revival),
+ * unreadable, from another conversation, manual, or when the Prime/worker lease or slot is
+ * invalid or revoked.
  */
 async function geminiTurnAppOwnedForReconnect(
   sessionId: string,
   conversationId: string,
   turnId: string
 ): Promise<boolean> {
-  if (await answerHasMcpCall(sessionId, conversationId, turnId)) return true;
+  if (!sessionId || !conversationId || !turnId) return false;
+  const summary = await getSession(sessionId).catch(() => null);
   const owner = agentInfoForOwnedConversation(conversationId);
-  if (owner?.role === 'worker' && normalizeChatProvider(owner.provider) === 'gemini' &&
-      (owner.state === 'active' || owner.state === 'waking')) {
-    return true;
+  if (owner?.role === 'worker') {
+    if (
+      normalizeChatProvider(owner.provider) !== 'gemini' ||
+      !owner.runId ||
+      !swarmRunning(owner.runId) ||
+      (owner.state !== 'active' && owner.state !== 'waking')
+    ) {
+      return false;
+    }
+    if (!geminiWorkerBoundSlotValid(conversationId, owner, summary)) return false;
   }
-  const lease = geminiPrimeLeases.get(conversationId);
-  if (!lease || lease.chatMode === 'task') return false;
-  const latestQuestion = await readLatestUserMessage(sessionId, turnId).catch(() => undefined);
-  if (latestQuestion && (!latestQuestion.conversationId || latestQuestion.conversationId === conversationId)) {
-    const appDelivered = Boolean(
-      latestQuestion.inputId ||
-      latestQuestion.automatic ||
-      isInternalMcpResultMessage(latestQuestion)
+  if (await answerHasMcpCall(sessionId, conversationId, turnId)) return true;
+  const question = await readUserMessageForTurn(sessionId, conversationId, turnId).catch(() => null);
+  if (question && question.conversationId && question.conversationId !== conversationId) return false;
+
+  if (owner?.role === 'worker') {
+    if (question) {
+      return isWorkerBootstrapUserMessage(question, owner);
+    }
+    if (!hasActiveGeminiWorkerLease(conversationId, owner, summary)) return false;
+    // Fail closed when `question === null` on a Gemini worker turn unless the worker has zero
+    // prior completed turns (initial bootstrap window) OR an active un-acked revival command is live.
+    const initialBootstrapWindow = Boolean(
+      summary && !summary.lastAssistantFinalAt && !summary.lastTurnEndAt
     );
-    if (!appDelivered) return false;
+    const activeUnackedRevival = commands.some(
+      command => command.spec.type === 'revive' &&
+        command.spec.conversationId === conversationId &&
+        command.spec.runId === owner.runId &&
+        command.spec.agent === owner.id
+    );
+    return initialBootstrapWindow || activeUnackedRevival;
   }
-  return true;
+
+  const lease = geminiPrimeLeases.get(conversationId);
+  if (!geminiPrimeLeaseValid(lease, sessionId)) return false;
+  if (process.env.COS_GEMINI_STAGING !== '1') {
+    const boundSlot = geminiStrictBoundSlot(summary, conversationId);
+    if (boundSlot && !geminiSlotIsValid(boundSlot)) return false;
+  }
+  if (!question) return false;
+  return Boolean(question.inputId || question.automatic || isInternalMcpResultMessage(question));
 }
 
 async function silenceRecoveryEligible(
@@ -17515,7 +18684,12 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
     ) {
       // The brief exists but its fresh-chat transport failed before Send. The destination
       // checkpoint proves opening this same ticket again cannot duplicate the bootstrap.
-      queueResumeCommand(entry.sessionId, entry.token);
+      queueResumeCommand(
+        entry.sessionId,
+        entry.token,
+        entry.targetSlotId ?? undefined,
+        normalizeChatProvider(entry.provider) === 'gemini' ? true : undefined
+      );
       void deliver();
       acted = true;
     }
@@ -18272,7 +19446,8 @@ async function takePendingRepairs(
       logInfo(`bridge: holding the unattributed refresh for ${conversationId}: ChatGPT's tool approval card is waiting for the user`);
     }
     if (allowed && repairsInFlight.get(conversationId) === repair && !isChatBlocked(conversationId) &&
-        !stopRequestedFor(conversationId) && !heldByApproval)
+        !stopRequestedFor(conversationId) && !heldByApproval &&
+        (repairProvider !== 'gemini' || geminiRepairPermitted(repair, repairSession, conversationId, req, req ? mainGeminiRequestSlot(req) : authSlot)))
       {
         const ownSent = await ownSentResidue(conversationId).catch(() => []);
         const expectedSlotId = repairProvider === 'gemini'
@@ -20223,7 +21398,9 @@ export function workerBriefForTests(agent: string, task: string): string {
 
 export function resetBridgeForTests(): void {
   mainGeminiBrowserOwner.revoke();
+  clearConversationReadLedger();
   resetMcpBridgeCallsForTests();
+  clearSiblingWakeTimer();
   coalescedPrimeWakes.clear();
   coalescedPrimeFlushScheduled = false;
   if (coalescedReviewerHoldTimer) {

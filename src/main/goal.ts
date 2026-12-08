@@ -66,8 +66,17 @@ export { GOAL_HELPER_SIZE_STATE, restoreGoalHelperSize } from './goal-helper-siz
 import { logInfo, logWarn } from './logger.js';
 import { checkAutomaticSend, sendCheckRetryMs } from './send-check.js';
 import { getSecret, secretsRevision } from './secrets.js';
-import { findSessionByConversation, getSession, readEvents, readHandoff, readRecentEvents, turnHasMcpCall, turnInActiveMcpChain } from './session/store.js';
-import { foldProgress } from '../shared/session.js';
+import { findSessionByConversation, getSession, readEvents, readHandoff, readRecentEvents, readSessionPlan, readSessionUserRequests, turnHasMcpCall, turnInActiveMcpChain } from './session/store.js';
+import { foldProgress, normalizedToolOutcome } from '../shared/session.js';
+import {
+  buildGoalJudgeEvidencePacket,
+  classifyDeterministicGoalShortCircuit,
+  type GoalJudgeEvidencePacket,
+  type GoalJudgeReceipt,
+  type GoalJudgeTurn,
+  type GoalJudgeWorkerSummary
+} from './session/local-intelligence.js';
+import { activeRunIds, occupiesSlot, primeConversation, swarmState } from './agents.js';
 import { modelFacingText } from '../shared/content-reference.js';
 import { supportsFinishAutomation } from '../shared/finish.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_MAX_ATTEMPTS, isRotationMessage } from '../shared/recovery.js';
@@ -373,6 +382,36 @@ export interface GoalDraftView {
   retryable: boolean;
 }
 
+/** Optional full Gemini browser/document/slot identity captured at Goal draft start. */
+export interface GoalDraftSource {
+  tab: number;
+  documentId: string;
+  navigationEpoch: number;
+  browserId: string;
+  slotId?: string | null;
+}
+
+/** Verified native Send receipt required to mint a Gemini Prime lease from `/goal/ack`. */
+export interface GoalSendProof {
+  tab: number;
+  documentId: string;
+  navigationEpoch: number;
+  browserId: string;
+  slotId?: string | null;
+  messageId: string;
+  sentAt: number;
+  sourceTurnId?: string;
+  sendAttemptId?: string;
+}
+
+function sameGoalDraftSource(a: GoalDraftSource, b: GoalDraftSource): boolean {
+  return a.browserId === b.browserId &&
+    a.tab === b.tab &&
+    a.documentId === b.documentId &&
+    a.navigationEpoch === b.navigationEpoch &&
+    (a.slotId ?? null) === (b.slotId ?? null);
+}
+
 // `retryable` is left out on purpose: it is read off the failure every time it is asked for,
 // so there is no second place where a draft can be described as retryable and be wrong.
 interface GoalDraft extends Omit<GoalDraftView, 'retryable'> {
@@ -404,6 +443,8 @@ interface GoalDraft extends Omit<GoalDraftView, 'retryable'> {
   objective: string;
   /** Browser tab that owns the right to type/ack this draft. Empty only for legacy callers. */
   clientId: string;
+  /** Optional full Gemini browser/document/slot binding captured at draft start. */
+  source?: GoalDraftSource;
   startedAt: number;
   settledAt: number;
   /** Set once the page has been told to type this, so it can never be typed twice. */
@@ -1459,7 +1500,13 @@ export async function retryGoalBrowserHelper(sourceSessionId: string, inputId: s
   // the page still owns final-turn eligibility and the eventual native send receipt.
   if (draft && drafts.get(session.conversationId) === draft && (await getSession(sourceSessionId))?.conversationId === session.conversationId && goalArmedFor(session.conversationId)) {
     drafts.delete(session.conversationId);
-    startGoalDraft({ conversationId: session.conversationId, sessionId: sourceSessionId, turnId: draft.turnId, clientId: draft.clientId });
+    startGoalDraft({
+      conversationId: session.conversationId,
+      sessionId: sourceSessionId,
+      turnId: draft.turnId,
+      clientId: draft.clientId,
+      ...(draft.source ? { source: draft.source } : {})
+    });
   }
   return true;
 }
@@ -1503,22 +1550,65 @@ export async function ackGoalDraftNow(
   return acknowledged;
 }
 
+/** Read-only ownership metadata for pre-retirement authorization in `/goal/ack`. */
+export function goalDraftOwner(conversationId: string): {
+  token: string;
+  sessionId: string;
+  turnId: string;
+  clientId: string;
+  stage: GoalStage;
+  acknowledged: boolean;
+  source?: GoalDraftSource;
+} | null {
+  const draft = drafts.get(conversationId);
+  if (!draft) return null;
+  return {
+    token: draft.token,
+    sessionId: draft.sessionId,
+    turnId: draft.turnId,
+    clientId: draft.clientId,
+    stage: draft.stage,
+    acknowledged: draft.acknowledged,
+    ...(draft.source ? { source: { ...draft.source } } : {})
+  };
+}
+
 /**
  * Single-use Gemini Prime lease authority for `/goal/ack`.
  *
  * Ordinary `ackGoalDraft` / `ackGoalDraftNow` remain idempotent so retryable browser receipts
  * still settle cleanly. Only the first non-expired, genuinely ready draft acknowledged by the
- * owning tab with valid document proof may mint a Gemini Prime lease; `primeLeaseConsumed` is
- * latched synchronously before any await so concurrent or replayed ACKs can never double-mint.
+ * owning tab with exact bound document/slot proof AND a verified native Send receipt
+ * (`messageId`, valid `sentAt`, matching `sourceTurnId` when supplied) may mint a Gemini Prime
+ * lease; `primeLeaseConsumed` is latched synchronously before any await so concurrent or
+ * replayed ACKs can never double-mint.
  */
 export async function ackGoalDraftForSendNow(
   conversationId: string,
   token: string,
   clientId: string,
-  sentProof?: { tab: number; documentId: string; navigationEpoch: number }
-): Promise<{ acknowledged: boolean; grantPrimeLease: boolean; sessionId: string | null; turnId: string | null; settledAt: number }> {
+  sentProof?: GoalSendProof
+): Promise<{ acknowledged: boolean; grantPrimeLease: boolean; sessionId: string | null; turnId: string | null; deliveredAt: number }> {
   const draft = drafts.get(conversationId);
   if (draft) expireDraftPayload(draft);
+  const now = Date.now();
+  const sourceMatchesDraft = !draft?.source || Boolean(
+    sentProof &&
+    sentProof.browserId === draft.source.browserId &&
+    sentProof.tab === draft.source.tab &&
+    sentProof.documentId === draft.source.documentId &&
+    sentProof.navigationEpoch === draft.source.navigationEpoch &&
+    (!draft.source.slotId || sentProof.slotId === draft.source.slotId)
+  );
+  const sentAtValid = Boolean(
+    draft &&
+    sentProof &&
+    typeof sentProof.sentAt === 'number' &&
+    Number.isFinite(sentProof.sentAt) &&
+    sentProof.sentAt > 0 &&
+    sentProof.sentAt >= draft.startedAt - 60_000 &&
+    sentProof.sentAt <= now + 60_000
+  );
   const grantPrimeLease = Boolean(
     draft &&
     draft.token === token &&
@@ -1530,19 +1620,35 @@ export async function ackGoalDraftForSendNow(
     draft.clientId === clientId &&
     sentProof !== undefined &&
     clientId === String(sentProof.tab) &&
+    Number.isSafeInteger(sentProof.tab) &&
+    sentProof.tab >= 0 &&
+    typeof sentProof.browserId === 'string' &&
+    sentProof.browserId.length > 0 &&
+    typeof sentProof.documentId === 'string' &&
     sentProof.documentId.length > 0 &&
-    Number.isInteger(sentProof.navigationEpoch) &&
-    sentProof.navigationEpoch >= 0
+    sentProof.documentId.length <= 64 &&
+    Number.isSafeInteger(sentProof.navigationEpoch) &&
+    sentProof.navigationEpoch >= 0 &&
+    typeof sentProof.messageId === 'string' &&
+    sentProof.messageId.trim().length > 0 &&
+    sentProof.messageId.length <= 256 &&
+    (sentProof.sourceTurnId === undefined || sentProof.sourceTurnId === draft.turnId) &&
+    sourceMatchesDraft &&
+    sentAtValid
   );
   if (grantPrimeLease && draft) draft.primeLeaseConsumed = true;
   const acknowledged = ackGoalDraft(conversationId, token, clientId);
   if (acknowledged) await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());
+  const minDeliveredAt = draft ? Math.min(draft.startedAt, now) : now;
+  const deliveredAt = grantPrimeLease && sentProof
+    ? Math.min(now, Math.max(minDeliveredAt, Math.floor(sentProof.sentAt)))
+    : (draft?.settledAt || now);
   return {
     acknowledged,
     grantPrimeLease: acknowledged && grantPrimeLease,
     sessionId: draft?.sessionId ?? null,
     turnId: draft?.turnId ?? null,
-    settledAt: draft?.settledAt || Date.now()
+    deliveredAt
   };
 }
 
@@ -1750,6 +1856,8 @@ export interface StartGoalDraftInput {
   turnId: string;
   /** Browser-tab ownership fence. Omitted only by direct/legacy callers. */
   clientId?: string;
+  /** Optional full Gemini browser/document/slot binding captured at draft start. */
+  source?: GoalDraftSource;
   /** Bridge-only: reserve ownership while its durable reply obligation is committed. */
   deferStart?: boolean;
 }
@@ -1769,8 +1877,13 @@ export function startGoalDraft(input: StartGoalDraftInput): GoalDraftView {
   // enough because two tabs can show the same ChatGPT chat and both poll /activity. Keep one
   // tab as the writer until that draft is spent/expired; a second observer must not abort it,
   // replace its local generation id, or receive its token to type independently.
-  if (existing && !existing.acknowledged && existing.clientId !== clientId) {
-    throw new Error('goal_owned_elsewhere');
+  if (existing && !existing.acknowledged) {
+    if (existing.clientId !== clientId) {
+      throw new Error('goal_owned_elsewhere');
+    }
+    if (existing.source && (!input.source || !sameGoalDraftSource(existing.source, input.source))) {
+      throw new Error('goal_owned_elsewhere');
+    }
   }
   // Same turn, same draft. This is the idempotency that keeps a retried POST or a second
   // request from the owning tab from putting two messages into one conversation.
@@ -1808,6 +1921,7 @@ export function startGoalDraft(input: StartGoalDraftInput): GoalDraftView {
     mode: goalDrivingMode(input.conversationId),
     objective: goalObjectiveFor(input.conversationId),
     clientId,
+    ...(input.source ? { source: { ...input.source } } : {}),
     turnId: input.turnId,
     stage: 'sending',
     model: helper ? helperModelLabel(helper) : settings.model,
@@ -2029,10 +2143,7 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
       sourceProvider === 'gemini' &&
       (cfg.ui as { goalAgyHighQuotaOffload?: boolean }).goalAgyHighQuotaOffload === true &&
       cfg.ui.agyEnabled === true &&
-      (() => {
-        const used = activeGeminiFiveHourUsedPercent(sourceSession);
-        return used !== null && used >= 80;
-      })();
+      activeGeminiQuotaPressure(sourceSession)?.high === true;
     if (helperProvider === 'agy' || highGeminiQuota) {
       try {
         const agyStatus = await probeAgyStatus({ includeUsage: false });
@@ -2260,7 +2371,28 @@ function isGeminiOwnerPaired(): boolean {
     mainGeminiBrowserOwner.listSlots().some(slot => slot.valid);
 }
 
-export function activeGeminiFiveHourUsedPercent(sourceSession?: SessionSummary | null, now = Date.now()): number | null {
+export const GEMINI_QUOTA_HIGH_PERCENT = 80;
+export const GEMINI_QUOTA_CRITICAL_PERCENT = 90;
+const GEMINI_FIVE_HOUR_WINDOW_SECONDS = 18_000;
+const GEMINI_WEEKLY_WINDOW_SECONDS = 604_800;
+
+export interface GeminiQuotaPressure {
+  slotId: string;
+  fiveHourUsedPercent: number | null;
+  weeklyUsedPercent: number | null;
+  maxUsedPercent: number;
+  high: boolean;
+  critical: boolean;
+}
+
+/**
+ * Inspects BOTH fresh, non-expired Gemini 5-hour (18,000s) and weekly (604,800s)
+ * quota windows for the session's bound (or sole selected) Gemini slot.
+ */
+export function activeGeminiQuotaPressure(
+  sourceSession?: Pick<SessionSummary, 'conversationId' | 'geminiSlotId' | 'geminiConversationSlots'> | null,
+  now = Date.now()
+): GeminiQuotaPressure | null {
   const convId = sourceSession?.conversationId ?? '';
   const boundSlotId =
     (convId ? sourceSession?.geminiConversationSlots?.[convId] : undefined) ??
@@ -2275,10 +2407,10 @@ export function activeGeminiFiveHourUsedPercent(sourceSession?: SessionSummary |
     }
   }
   if (!targetSlotId) return null;
-  const fiveHour = reportedGeminiUsageLimits(now).filter(
+  const freshWindows = reportedGeminiUsageLimits(now).filter(
     entry =>
       entry.scope === 'gemini' &&
-      entry.windowSeconds === 18_000 &&
+      (entry.windowSeconds === GEMINI_FIVE_HOUR_WINDOW_SECONDS || entry.windowSeconds === GEMINI_WEEKLY_WINDOW_SECONDS) &&
       typeof entry.usedPercent === 'number' &&
       Number.isFinite(entry.usedPercent) &&
       typeof entry.observedAt === 'number' &&
@@ -2286,12 +2418,31 @@ export function activeGeminiFiveHourUsedPercent(sourceSession?: SessionSummary |
       now - entry.observedAt <= GEMINI_USAGE_STALE_MS &&
       (entry.resetAt === null || entry.resetAt > now)
   );
-  if (fiveHour.length === 0) return null;
-  if (!boundSlotId && fiveHour.some(entry => entry.slotId !== null && entry.slotId !== targetSlotId)) {
+  if (freshWindows.length === 0) return null;
+  if (!boundSlotId && freshWindows.some(entry => entry.slotId !== null && entry.slotId !== targetSlotId)) {
     return null;
   }
-  const matched = fiveHour.find(entry => entry.slotId === targetSlotId);
-  return matched?.usedPercent ?? null;
+  const matched = freshWindows.filter(entry => entry.slotId === targetSlotId);
+  if (matched.length === 0) return null;
+  const fiveHourUsedPercent =
+    matched.find(entry => entry.windowSeconds === GEMINI_FIVE_HOUR_WINDOW_SECONDS)?.usedPercent ?? null;
+  const weeklyUsedPercent =
+    matched.find(entry => entry.windowSeconds === GEMINI_WEEKLY_WINDOW_SECONDS)?.usedPercent ?? null;
+  const values = [fiveHourUsedPercent, weeklyUsedPercent].filter((value): value is number => value !== null);
+  if (values.length === 0) return null;
+  const maxUsedPercent = Math.max(...values);
+  return {
+    slotId: targetSlotId,
+    fiveHourUsedPercent,
+    weeklyUsedPercent,
+    maxUsedPercent,
+    high: maxUsedPercent >= GEMINI_QUOTA_HIGH_PERCENT,
+    critical: maxUsedPercent >= GEMINI_QUOTA_CRITICAL_PERCENT
+  };
+}
+
+export function activeGeminiFiveHourUsedPercent(sourceSession?: SessionSummary | null, now = Date.now()): number | null {
+  return activeGeminiQuotaPressure(sourceSession, now)?.fiveHourUsedPercent ?? null;
 }
 
 export function resolveTemporaryPlannerProvider(sourceProvider: ChatProvider | null): ChatProvider {
@@ -2411,6 +2562,24 @@ async function run(draft: GoalDraft): Promise<void> {
   const stepsContext = await goalUserRequestsContext(draft.sessionId);
   if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
 
+  // Pre-LLM repeat short-circuit: when Goal mode receives repeated no-tool answers with no
+  // active workers or open user requests, pause cleanly BEFORE spending a Goal Judge LLM turn.
+  if (draft.mode === 'goal' && draft.backend !== 'templates' && getConfig().ui.finishHoldOnStop !== true) {
+    const preStopAnswer = await checkPreLlmGoalRepeatShortCircuit(draft.sessionId, draft.conversationId, messages);
+    if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
+    if (preStopAnswer !== null) return pauseRepeatingGoal(draft, preStopAnswer);
+  }
+
+  // For long histories (>20k chars or >8 messages), package Goal Judge evidence compactly
+  // (~18 KB cap) with update_plan steps, latest verification/exec receipts, workers, and
+  // pinned constraints instead of replaying up to 120 KB of raw prose.
+  const judgeContext = draft.backend === 'templates'
+    ? { usedPacket: false, messages, packet: null }
+    : await buildGoalJudgeContextForSession(draft.sessionId, draft.conversationId, messages, {
+        objective: draft.objective
+      });
+  if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
+
   const abort = new AbortController();
   draft.abort = abort;
   const limitMs = goalRequestTimeoutMs(draft.backend, draft.helper ?? undefined);
@@ -2438,8 +2607,8 @@ async function run(draft: GoalDraft): Promise<void> {
           : draft.objective
             ? [draft.objectiveSystemPrompt, goalObjectiveMessage(draft.objective), ...reviewContext, ...stepsContext]
             : [draft.systemPrompt, ...reviewContext, ...stepsContext],
-      messages: messages.length > 0 ? messages : [{ role: 'user', content: GOAL_OBJECTIVE_OPENING_TURN }],
-      original: await originalRequestBlock(draft.sessionId, messages),
+      messages: judgeContext.messages.length > 0 ? judgeContext.messages : [{ role: 'user', content: GOAL_OBJECTIVE_OPENING_TURN }],
+      original: judgeContext.usedPacket ? undefined : await originalRequestBlock(draft.sessionId, messages),
       trailer:
         draft.mode === 'loop'
           ? GOAL_LOOP_TRAILER
@@ -3009,6 +3178,224 @@ function deltaOf(parsed: unknown): string {
   return typeof content === 'string' ? content : '';
 }
 
+export const GOAL_JUDGE_PACKET_CHAR_THRESHOLD = 20_000;
+export const GOAL_JUDGE_PACKET_MESSAGE_THRESHOLD = 8;
+export const GOAL_JUDGE_PACKET_MAX_CHARS = 18_000;
+
+export interface GoalJudgeContextResult {
+  usedPacket: boolean;
+  messages: ChatMessage[];
+  packet: GoalJudgeEvidencePacket | null;
+}
+
+function activeWorkerSummariesForConversation(conversationId: string): {
+  activeWorkers: number;
+  workers: GoalJudgeWorkerSummary[];
+} {
+  let activeWorkers = 0;
+  const workers: GoalJudgeWorkerSummary[] = [];
+  if (!conversationId) return { activeWorkers, workers };
+  for (const runId of activeRunIds()) {
+    if (primeConversation(runId) !== conversationId) continue;
+    for (const agent of swarmState(runId).agents) {
+      if (agent.role !== 'worker') continue;
+      if (occupiesSlot(agent.state)) activeWorkers++;
+      workers.push({
+        id: agent.id,
+        ...(agent.label ? { label: agent.label } : {}),
+        state: agent.state,
+        ...(agent.provider ? { provider: agent.provider } : {}),
+        model: agent.model ?? null,
+        summary: agent.result?.trim() || agent.task || null
+      });
+    }
+  }
+  return { activeWorkers, workers };
+}
+
+function goalReplySimilarity(a: string, b: string): number {
+  const keyA = answerKey(a);
+  const keyB = answerKey(b);
+  if (!keyA && !keyB) return 1;
+  if (!keyA || !keyB) return 0;
+  if (keyA === keyB) return 1;
+  const setA = new Set(keyA.split(' ').filter(t => t.length > 1));
+  const setB = new Set(keyB.split(' ').filter(t => t.length > 1));
+  if (setA.size === 0 && setB.size === 0) return keyA === keyB ? 1 : 0;
+  let inter = 0;
+  for (const token of setA) {
+    if (setB.has(token)) inter++;
+  }
+  const union = setA.size + setB.size - inter;
+  return union === 0 ? 0 : inter / union;
+}
+
+/**
+ * Cheap deterministic pre-LLM short-circuit check run before `requestDrivingDecision`.
+ * Returns the repeated answer text when the latest round made 0 new tool calls and
+ * repeats the prior conclusion across consecutive no-tool follow-ups (saving a wasted Judge turn).
+ */
+async function checkPreLlmGoalRepeatShortCircuit(
+  sessionId: string,
+  conversationId: string,
+  messages: readonly ChatMessage[]
+): Promise<string | null> {
+  const rounds: Array<{ text: string; madeTools: boolean }> = [];
+  let inRound = false;
+  for (const message of messages) {
+    if (message.role === 'user') {
+      inRound = true;
+      rounds.push({ text: '', madeTools: false });
+      continue;
+    }
+    if (inRound && rounds.length > 0) {
+      const current = rounds[rounds.length - 1]!;
+      const hasToolNote = answerBeforeNote.has(message);
+      current.text = (answerBeforeNote.get(message) ?? message.content).trim();
+      if (hasToolNote) current.madeTools = true;
+    }
+  }
+  const latest = rounds.at(-1);
+  if (!latest || !latest.text || latest.madeTools) return null;
+  const previous = rounds.length >= 2 ? rounds[rounds.length - 2]! : null;
+  if (!previous || !previous.text || previous.madeTools) return null;
+
+  let consecutiveRepeatedNoToolFollowups = 0;
+  for (let i = rounds.length - 1; i >= 1; i--) {
+    const cur = rounds[i]!;
+    const prev = rounds[i - 1]!;
+    if (!cur.text || !prev.text || cur.madeTools || prev.madeTools) break;
+    if (answerKey(cur.text) !== answerKey(prev.text) && goalReplySimilarity(cur.text, prev.text) < 0.8) break;
+    consecutiveRepeatedNoToolFollowups++;
+  }
+  if (consecutiveRepeatedNoToolFollowups < 2) return null;
+
+  const [plan, userRequests] = await Promise.all([
+    readSessionPlan(sessionId).catch(() => null),
+    readSessionUserRequests(sessionId).catch(() => [])
+  ]);
+  const openUserRequests = userRequests.filter(request => request.state === 'open').length;
+  const { activeWorkers } = activeWorkerSummariesForConversation(conversationId);
+  const verdict = classifyDeterministicGoalShortCircuit({
+    planSteps: (plan?.plan ?? []).map(step => ({ step: step.step, status: step.status })),
+    activeWorkers,
+    openUserRequests,
+    lastVerificationExitCode: null,
+    consecutiveNoToolFollowups: consecutiveRepeatedNoToolFollowups,
+    latestAssistantText: latest.text,
+    previousAssistantText: previous.text
+  });
+  if (verdict.action === 'stop_repeated_no_progress') {
+    logInfo(`goal: pre-LLM repeat short-circuit triggered for ${conversationId} (${verdict.reason})`);
+    return latest.text;
+  }
+  const exactRepeat = goalRepeatsItself(messages);
+  if (exactRepeat !== null && activeWorkers === 0 && openUserRequests === 0) {
+    logInfo(`goal: pre-LLM exact repeat short-circuit triggered for ${conversationId}`);
+    return exactRepeat;
+  }
+  return null;
+}
+
+/**
+ * Packages long Goal Judge histories (>20k chars or >8 messages) into a compact
+ * structured evidence packet (~18 KB cap) enriched with `readSessionPlan`, redacted
+ * verification/exec receipts, worker summaries, and pinned standing constraints.
+ */
+export async function buildGoalJudgeContextForSession(
+  sessionId: string,
+  conversationId: string,
+  messages: ChatMessage[],
+  options: { objective?: string; maxChars?: number; force?: boolean } = {}
+): Promise<GoalJudgeContextResult> {
+  const totalChars = messages.reduce((sum, message) => sum + message.content.length, 0);
+  const isLongHistory =
+    totalChars > GOAL_JUDGE_PACKET_CHAR_THRESHOLD ||
+    messages.length > GOAL_JUDGE_PACKET_MESSAGE_THRESHOLD;
+  if (!isLongHistory && options.force !== true) {
+    return { usedPacket: false, messages, packet: null };
+  }
+
+  const [session, plan, toolEvents] = await Promise.all([
+    getSession(sessionId).catch(() => null),
+    readSessionPlan(sessionId).catch(() => null),
+    readRecentEvents(sessionId, 200, { kinds: ['tool_call'] }).catch(() => [])
+  ]);
+
+  const planSteps = (plan?.plan ?? []).map(step => ({ step: step.step, status: step.status }));
+  const receiptKinds = new Set(['run', 'edit', 'create', 'delete', 'move', 'agent']);
+  const receiptMap = new Map<string, GoalJudgeReceipt>();
+  for (const event of toolEvents) {
+    if (event.kind !== 'tool_call' || event.call.nested) continue;
+    const call = event.call;
+    const isExec = call.tool === 'exec_command' || call.summary.kind === 'run';
+    const isEvidenceTool =
+      isExec ||
+      receiptKinds.has(call.summary.kind) ||
+      call.tool === 'agents' ||
+      (call.changes !== undefined && call.changes.length > 0);
+    if (!isEvidenceTool) continue;
+    const outcome = normalizedToolOutcome(call) ?? 'unknown';
+    const title = call.summary.title.trim();
+    const detail = call.summary.detail ? ` — ${call.summary.detail.trim()}` : '';
+    const metric = call.summary.metric ? ` (${call.summary.metric.trim()})` : '';
+    const summaryText = `${title}${detail}${metric}`.trim();
+    const exitMatch = isExec ? /\bexit(?:ed)?(?:\s+with)?\s+code\s+(-?\d+)/i.exec(summaryText) : null;
+    const exitCode = isExec
+      ? (exitMatch ? Number(exitMatch[1]) : outcome === 'ok' ? 0 : null)
+      : null;
+    receiptMap.delete(call.callId);
+    receiptMap.set(call.callId, {
+      command: isExec
+        ? (title.replace(/^(?:Ran|Command failed|Started)\s+/i, '').trim() || call.tool)
+        : (title || call.tool),
+      tool: call.tool,
+      exitCode,
+      outcome: `${outcome}: ${summaryText}`,
+      time: event.time
+    });
+  }
+  const receipts = [...receiptMap.values()];
+  const { workers } = activeWorkerSummariesForConversation(conversationId);
+
+  const isGeminiSession = session ? normalizeChatProvider(session.provider) === 'gemini' : false;
+  const hasStructuredEvidence = planSteps.length > 0 || receipts.length > 0 || workers.length > 0;
+  const contextModeEnabled = getConfig().ui.geminiContextMode === true;
+  if (options.force !== true && !isGeminiSession && !contextModeEnabled && !hasStructuredEvidence) {
+    return { usedPacket: false, messages, packet: null };
+  }
+
+  const firstHumanUser = messages.find(message => message.role === 'user' && message.origin !== 'automatic')?.content;
+  const objective = options.objective?.trim();
+  const originalGoal = objective && firstHumanUser && !firstHumanUser.includes(objective)
+    ? `${objective}\n\n${firstHumanUser}`
+    : firstHumanUser ?? objective ?? messages[0]?.content ?? '';
+
+  const turns: GoalJudgeTurn[] = messages.map(message => {
+    const toolCallCount = toolCallCountOf.get(message);
+    return {
+      role: message.role,
+      text: answerBeforeNote.get(message) ?? message.content,
+      ...(toolCallCount !== undefined ? { toolCallCount } : {})
+    };
+  });
+
+  const packet = buildGoalJudgeEvidencePacket({
+    originalGoal,
+    planSteps,
+    receipts,
+    workers,
+    turns,
+    maxChars: options.maxChars ?? GOAL_JUDGE_PACKET_MAX_CHARS
+  });
+
+  return {
+    usedPacket: true,
+    messages: [{ role: 'user', content: packet.text }],
+    packet
+  };
+}
+
 /** Answers that differ only in case, punctuation or spacing count as the same answer. */
 const REPEAT_ROUNDS = 3;
 function answerKey(text: string): string {
@@ -3065,6 +3452,8 @@ async function pauseRepeatingGoal(draft: GoalDraft, answer: string): Promise<voi
  * beside the message, not in it: messages are serialized whole into the helper's prompt.
  */
 const answerBeforeNote = new WeakMap<ChatMessage, string>();
+/** Non-hold MCP tool call count attached to a message in `conversationMessages` (for Goal Judge packets). */
+const toolCallCountOf = new WeakMap<ChatMessage, number>();
 
 /** What the Offline marker check reads: the newest answer as written, without the app's own note. */
 /** Assistant messages ChatGPT marked final, as opposed to its commentary (#2007). */
@@ -3336,6 +3725,7 @@ export async function conversationMessages(
     const answer = ordered[at]!;
     const noted = { ...answer, content: `${answer.content}\n\n${toolCallFootnote(count, before)}` };
     answerBeforeNote.set(noted, answerBeforeNote.get(answer) ?? answer.content);
+    toolCallCountOf.set(noted, count);
     if (finalAnswers.has(answer)) finalAnswers.add(noted);
     const answerTurn = turnOfMessage.get(answer);
     if (answerTurn) turnOfMessage.set(noted, answerTurn);

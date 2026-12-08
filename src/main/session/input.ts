@@ -2857,7 +2857,12 @@ export function claimBrowserInput(
   owner: string,
   conversationId: string | null,
   requiresAuthorization = false,
-  geminiContext?: { activeTier?: GeminiAccountTier | null; slotId?: string | null; document?: InputEntry['geminiClaimDocument'] }
+  geminiContext?: {
+    activeTier?: GeminiAccountTier | null;
+    slotId?: string | null;
+    permittedSlotId?: string | null;
+    document?: InputEntry['geminiClaimDocument'];
+  }
 ): Promise<(InputEntry & { targetModeId?: string }) | null> {
   return serial(async () => {
     const current = await load();
@@ -2912,6 +2917,20 @@ export function claimBrowserInput(
     // The completion appendix is mandatory text too: budget it before optional AGENTS.md,
     // then freeze the complete message once. A repeated claim keeps those exact bytes.
     const session = entry.sessionId ? await getSession(entry.sessionId) : null;
+    if (
+      normalizeChatProvider(entry.provider) === 'gemini' &&
+      process.env.COS_GEMINI_STAGING !== '1' &&
+      geminiContext?.permittedSlotId !== undefined
+    ) {
+      const slotSession = session ?? (conversationId ? await findSessionByConversation(conversationId, { requireUnique: true }) : null);
+      const boundSlot =
+        (conversationId ? slotSession?.geminiConversationSlots?.[conversationId] : undefined) ??
+        (slotSession && (!conversationId || !slotSession.conversationId || slotSession.conversationId === conversationId)
+          ? slotSession.geminiSlotId
+          : undefined) ??
+        null;
+      if (boundSlot && geminiContext.permittedSlotId !== boundSlot) return null;
+    }
     // Freeze at most the visible next checkpoint into the same exclusive browser
     // claim. Both authored rows remain intact and share one acceptance receipt.
     const queueHead = session && manualInput(entry) && entry.silenceBoundary && (entry.silenceBoundary.listenUntil ?? 0) <= Date.now() && entry.state === 'queued' &&
@@ -2932,7 +2951,7 @@ export function claimBrowserInput(
     let targetModeId: string | undefined = entry.targetModeId;
     const selection = normalizeChatProvider(entry.provider) === 'gemini' && rawSelection.model
       ? (() => {
-          const fallbackSlot = mainGeminiBrowserOwner.selectedSlot();
+          const fallbackSlot = geminiContext?.permittedSlotId !== undefined ? null : mainGeminiBrowserOwner.selectedSlot();
           const slotId = geminiContext?.slotId ?? fallbackSlot ?? null;
           const activeTier = geminiContext?.activeTier ?? (slotId ? mainGeminiBrowserOwner.slotTier(slotId) : null);
           const catalog = getGeminiModels();

@@ -50,8 +50,9 @@ import { isProjectMemoryVirtualPath, PROJECT_MEMORY_VIRTUAL_PATH, sanitizeProjec
 import { evaluateProjectLockCommands, projectLockEnabled } from '../project-lock.js';
 import type { Capabilities, Root } from '../../shared/types.js';
 import { commandHasSameArguments, evaluateCommandAllowlist } from '../../shared/command-allowlist.js';
-import type { AgentInfo, FileChange } from '../../shared/session.js';
+import type { AgentInfo, FileChange, SessionSummary } from '../../shared/session.js';
 import { REASONING_EFFORTS } from '../../shared/session.js';
+import { normalizeChatProvider } from '../../shared/chat-provider.js';
 import { DEFAULT_EXCLUDES, MAX_CONTENT_FILE_BYTES, globToRegExp, search, searchOneFile } from '../search.js';
 import {
   ApplyPatchError,
@@ -162,9 +163,10 @@ import {
   awaitFreshCallOrigin,
   recordAgentMessage
 } from '../session/recorder.js';
-import { findSessionByConversation, getSession, readRecentEvents } from '../session/store.js';
-import { currentToolContextReference, recordedLongTextChunk, recordedToolContextOriginal } from '../session/input-history.js';
+import { findSessionByConversation, getSession, peekCachedSessionSummary, readRecentEvents } from '../session/store.js';
+import { currentToolContextReference, EXPANDED_LONG_TEXT_CHUNK_CHARS, recordedLongTextChunk, recordedToolContextOriginal } from '../session/input-history.js';
 import { inspectContextOriginal } from '../session/context-inspection.js';
+import { conversationReadLedger } from '../session/local-intelligence.js';
 import { requestCorrelation } from '../session/correlation.js';
 import {
   adoptAgent,
@@ -410,6 +412,34 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           let successes = 0;
           const readMode = mode ?? 'full';
           const perTargetCap = max_bytes ?? DEFAULT_READ_BYTES;
+          const caller = currentCaller();
+          const conversationId =
+            typeof caller.conversationId === 'string' && caller.conversationId.length > 0
+              ? caller.conversationId
+              : null;
+          const isExecNested = Boolean(
+            caller.requestId &&
+            (getGeminiPrimeExecGuard(caller.requestId) !== null || requestCorrelation(caller.requestId)?.tool === 'exec')
+          );
+          let callerSession: SessionSummary | null = null;
+          if (getConfig().ui.geminiContextMode === true && conversationId !== null && !isExecNested) {
+            if (typeof caller.sessionId === 'string' && caller.sessionId.length > 0) {
+              callerSession =
+                peekCachedSessionSummary(caller.sessionId) ??
+                (await getSession(caller.sessionId).catch(() => null));
+            } else {
+              callerSession = await findSessionByConversation(conversationId).catch(() => null);
+            }
+          }
+          const useReadLedger =
+            getConfig().ui.geminiContextMode === true &&
+            conversationId !== null &&
+            !isExecNested &&
+            callerSession !== null &&
+            normalizeChatProvider(callerSession.provider) === 'gemini';
+          const pendingLedgerRecords: Array<Parameters<typeof conversationReadLedger.recordFileRead>[1]> = [];
+          const isSingleUnrestrictedRequest =
+            targets.length === 1 && paths.length === 1 && !ranged && !targets[0]?.range && !hasGlob(paths[0]!);
 
           // Fetch non-image targets with bounded 8-way concurrency when >1 path is requested, then
           // fold strictly in `0..targets.length-1` order so byte/image caps remain deterministic.
@@ -443,7 +473,8 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
                       maxBytes: preloadCap,
                       imageBytes: 0,
                       mode: readMode,
-                      deferLearn: true
+                      deferLearn: true,
+                      collectLedgerMeta: useReadLedger
                     });
                     preloaded[index] = { ok: true, requestedMaxBytes: preloadCap, section };
                     preloadedBytes += section.bytes;
@@ -485,13 +516,50 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
                   endLine: target.range ? target.range.end : end_line,
                   maxBytes: allowedBytes,
                   imageBytes: allowedImageBytes,
-                  mode: readMode
+                  mode: readMode,
+                  collectLedgerMeta: useReadLedger
                 });
               }
               if (section.learned) await learnWorkspace(section.learned);
-              remaining -= section.bytes;
+              let deliveredText = section.text;
+              let deliveredBytes = section.bytes;
+              const meta = section.readLedgerMeta;
+              const skipLedgerForLogOutline = Boolean(isSingleUnrestrictedRequest && section.contextFile);
+              if (useReadLedger && conversationId && meta && !skipLedgerForLogOutline) {
+                const match = conversationReadLedger.checkRepeatedFileRead(conversationId, {
+                  realPath: meta.realPath,
+                  virtualPath: meta.virtualPath,
+                  sha256: meta.sha256,
+                  size: meta.size,
+                  totalLines: meta.totalLines,
+                  startLine: meta.startLine,
+                  endLine: meta.endLine,
+                  currentText: meta.rawTextIfSmall
+                });
+                if (match?.kind === 'unchanged') {
+                  deliveredText = match.receiptText;
+                  deliveredBytes = Buffer.byteLength(deliveredText, 'utf8');
+                } else {
+                  if (match?.kind === 'delta') {
+                    deliveredText = match.unifiedDiffText;
+                    deliveredBytes = Buffer.byteLength(deliveredText, 'utf8');
+                  }
+                  pendingLedgerRecords.push({
+                    realPath: meta.realPath,
+                    virtualPath: meta.virtualPath,
+                    sha256: meta.sha256,
+                    size: meta.size,
+                    totalLines: meta.totalLines,
+                    startLine: meta.startLine,
+                    endLine: meta.endLine,
+                    callId: caller.requestId ?? null,
+                    textIfSmall: meta.rawTextIfSmall
+                  });
+                }
+              }
+              remaining -= deliveredBytes;
               successes++;
-              sections.push(section.text);
+              sections.push(deliveredText);
               contextFile = section.contextFile;
               if (section.image) {
                 images.push(section.image);
@@ -504,6 +572,18 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               // virtual path is safe to echo; friendlyError never exposes real paths.
               const nearby = caps.browse ? await nearestFolderListing(ctx.roots, target.path, err) : '';
               sections.push(`--- ${target.path} — ERROR ---\n${friendlyError(err)}${nearby}`);
+            }
+          }
+
+          if (
+            useReadLedger &&
+            conversationId &&
+            !currentSignal()?.aborted &&
+            failures === 0 &&
+            pendingLedgerRecords.length > 0
+          ) {
+            for (const record of pendingLedgerRecords) {
+              conversationReadLedger.recordFileRead(conversationId, record);
             }
           }
 
@@ -1404,7 +1484,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
     };
     if (!await current()) return failIdentity('Only the current owning Gemini Prime may read its original documents');
     const scoped = await currentToolContextReference(caller.sessionId, attachment_id);
-    const result = await recordedLongTextChunk(caller.sessionId, attachment_id, offset);
+    const result = await recordedLongTextChunk(caller.sessionId, attachment_id, offset, EXPANDED_LONG_TEXT_CHUNK_CHARS);
     if (!await current()) return failIdentity('Session changed while reading its document');
     if (!result) return fail('Original document unavailable in this session, or invalid offset');
     const serialized = JSON.stringify(result);
@@ -1550,7 +1630,18 @@ function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
  * act on and is kept to a sentence or two; ids, states and counts are machine state and belong
  * in a shape the caller can read without parsing English.
  */
-const GEMINI_PRIME_STATUS_AUTO_WAIT_MS = 20_000;
+const GEMINI_PRIME_STATUS_AUTO_WAIT_MS = 45_000;
+const SLEEPING_RESULT_COMPACT_THRESHOLD = 1_200;
+const SLEEPING_RESULT_PREVIEW_CHARS = 600;
+
+function sliceSurrogateSafe(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  if (end > 0 && end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]!) && /[\uDC00-\uDFFF]/.test(text[end]!)) {
+    end--;
+  }
+  return text.slice(0, end);
+}
 
 async function isGeminiSessionCaller(caller: Caller): Promise<boolean> {
   const sessionId = currentCall()?.caller.sessionId ?? null;
@@ -2001,6 +2092,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
         const geminiNoProgress = me.id === PRIME_ID
           ? await geminiWorkerNoProgressForStatus(state.agents)
           : [];
+        const allWorkerMessagesDelivered = !hasOfferableAgentMessages(caller) && me.pending === 0;
         return {
           content: [
             {
@@ -2054,18 +2146,27 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
             free_worker_slots: slots,
             ...(geminiNoProgress.length > 0 ? { gemini_no_progress: geminiNoProgress } : {}),
             ...(families.length > 1 ? { available_runs: families } : {}),
-            agents: state.agents.map((info) => ({
-              id: info.id,
-              role: info.role,
-              label: info.label,
-              model: info.model,
-              reasoning_effort: info.reasoningEffort,
-              state: info.state,
-              revivable: info.revivable,
-              waiting: info.pending,
-              needs_user_approval: needsApproval(info),
-              result: info.result ?? null
-            }))
+            agents: state.agents.map((info) => {
+              const compactSleepingResult =
+                info.state === 'sleeping' &&
+                typeof info.result === 'string' &&
+                info.result.length > SLEEPING_RESULT_COMPACT_THRESHOLD &&
+                allWorkerMessagesDelivered &&
+                info.pending === 0;
+              return {
+                id: info.id,
+                role: info.role,
+                label: info.label,
+                model: info.model,
+                reasoning_effort: info.reasoningEffort,
+                state: info.state,
+                revivable: info.revivable,
+                waiting: info.pending,
+                needs_user_approval: needsApproval(info),
+                result: compactSleepingResult ? `${sliceSurrogateSafe(info.result!, SLEEPING_RESULT_PREVIEW_CHARS)}…` : (info.result ?? null),
+                ...(compactSleepingResult ? { result_chars: info.result!.length, result_truncated: true as const } : {})
+              };
+            })
           }
         };
       });
@@ -2734,6 +2835,18 @@ interface ReadOneOptions {
   imageBytes: number;
   mode?: 'full' | 'outline';
   deferLearn?: boolean;
+  collectLedgerMeta?: boolean;
+}
+
+interface ReadOneLedgerMeta {
+  realPath: string;
+  virtualPath: string;
+  sha256: string;
+  size: number;
+  totalLines: number | null;
+  startLine: number;
+  endLine: number;
+  rawTextIfSmall?: string;
 }
 
 interface ReadTarget {
@@ -2841,6 +2954,7 @@ async function readOne(
   bytes: number;
   image?: { data: string; mimeType: string };
   contextFile?: string;
+  readLedgerMeta?: ReadOneLedgerMeta;
   learned?: Awaited<ReturnType<typeof resolveIn>>;
 }> {
   // The virtual root itself: a model that has not looked yet naturally starts at "/", and "Path
@@ -2999,11 +3113,37 @@ async function readOne(
       : '';
   const header = `--- ${resolved.virtual} — ${range}, ${formatBytes(info.bytes)}, modified ${info.modified} ---`;
   const text = `${header}${numbered.text === '' && visibleLastLine < result.firstLine ? '' : `\n${numbered.text}`}${note}`;
+  let readLedgerMeta: ReadOneLedgerMeta | undefined;
+  const isFullFile =
+    !note &&
+    result.firstLine === 1 &&
+    result.totalLines !== null &&
+    result.totalLines === visibleLastLine;
+  if (
+    options.collectLedgerMeta === true &&
+    !resolved.root.remote &&
+    isFullFile &&
+    visibleLastLine >= result.firstLine &&
+    info.bytes <= 2 * 1024 * 1024
+  ) {
+    const sha256 = createHash('sha256').update(Buffer.from(result.text, 'utf8')).digest('hex');
+    readLedgerMeta = {
+      realPath: resolved.real,
+      virtualPath: resolved.virtual,
+      sha256,
+      size: info.bytes,
+      totalLines: result.totalLines,
+      startLine: result.firstLine,
+      endLine: visibleLastLine,
+      ...(result.text.length <= 128 * 1024 ? { rawTextIfSmall: result.text } : {})
+    };
+  }
   return {
     text,
     ...(!resolved.root.remote && /\.(?:log|out|err)$/i.test(resolved.virtual) && !note && result.firstLine === 1 &&
       result.totalLines !== null && result.totalLines === visibleLastLine
       ? { contextFile: resolved.real } : {}),
+    ...(readLedgerMeta ? { readLedgerMeta } : {}),
     // Charge the aggregate call budget for what is actually serialized, including headers and
     // line-number prefixes. Counting only raw file bytes let thousands of short lines amplify a
     // nominal 512 KiB cap into a multi-megabyte MCP response.

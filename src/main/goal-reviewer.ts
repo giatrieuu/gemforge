@@ -10,24 +10,122 @@
  * the hold ends with the reviewer's answer or that limit, whichever comes first.
  */
 
-import type { AgentInfo, SessionEvent } from '../shared/session.js';
+import type { AgentInfo, SessionEvent, SessionSummary } from '../shared/session.js';
 import type { GoalMode } from '../shared/types.js';
+import { normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
 import { resolveChatModel, type ChatModelOption } from '../shared/chat-models.js';
 import { logInfo, logWarn } from './logger.js';
 import { reviewBrief, type ReviewFile } from './goal-review.js';
 import { unifiedDiff } from './text-diff.js';
 import { netTurnChanges, netTurnFileDiff, turnFileEdits, type ReviewReader } from './session/turn-changes.js';
-import { REVIEW_MAX_MS, clearAgent, occupiesSlot, persistAgentAuthorityNow, requestWorkerBootstraps, requestWorkerRevivals, reviewerFor, stageMessages, type Caller } from './agents.js';
+import { REVIEW_MAX_MS, clearAgent, occupiesSlot, onSwarmChange, persistAgentAuthorityNow, requestWorkerBootstraps, requestWorkerRevivals, reviewerFor, stageMessages, type Caller } from './agents.js';
 import { getChatModels } from './chat-models.js';
 import { getConfig } from './config.js';
+import { mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
 import { goalDrivingMode, goalObjectiveFor } from './goal.js';
+import { GEMINI_USAGE_STALE_MS, reportedGeminiUsageLimits } from './session/usage.js';
 
 /** How often the next step's draft looks again for a review still in progress. */
 const DRAFT_POLL_MS = 1_000;
-/** How often a review that found every worker slot busy tries again. */
+/** Maximum wait before retrying when every worker slot is busy (wakes early on swarm change). */
 const SLOT_RETRY_MS = 15_000;
 /** The reviewer's answer in the next step's message, at most. */
 const NOTE_CHARS = 4_000;
+/** Active Gemini 5h or weekly usage threshold at which optional AI step reviews are skipped. */
+export const GEMINI_QUOTA_CRITICAL_PERCENT = 90;
+const GEMINI_FIVE_HOUR_WINDOW_SECONDS = 18_000;
+const GEMINI_WEEKLY_WINDOW_SECONDS = 604_800;
+
+/** Paths touching security, authority, storage, or runtime surfaces that warrant mandatory review unless quota is critical. */
+const HIGH_RISK_REVIEW_PATH_RE =
+  /(?:^|[\\/])(?:auth|security|secret|secrets|sandbox|proof|permission|authority|admission|durable|store|storage|session|bridge|kernel|mcp|runtime|isolation|redaction|shield|owner|continuation|handoff|config|preload|csp|ipc)(?:[\\/._-]|$)/i;
+
+export function hasHighRiskReviewChanges(files: readonly ReviewFile[]): boolean {
+  return files.some(file => HIGH_RISK_REVIEW_PATH_RE.test(file.path));
+}
+
+/**
+ * Checks whether the active Gemini slot has reached >= 90% usage on EITHER the 5-hour
+ * (18,000s) OR weekly (604,800s) fresh, non-expired quota window.
+ */
+export function isActiveGeminiQuotaCritical(
+  session?: Pick<SessionSummary, 'conversationId' | 'geminiSlotId' | 'geminiConversationSlots'> | null,
+  now = Date.now()
+): boolean {
+  const convId = session?.conversationId ?? '';
+  const boundSlotId =
+    (convId ? session?.geminiConversationSlots?.[convId] : undefined) ??
+    session?.geminiSlotId ??
+    null;
+  const targetSlotId = boundSlotId ?? mainGeminiBrowserOwner.selectedSlot();
+
+  const freshWindows = reportedGeminiUsageLimits(now).filter(
+    entry =>
+      entry.scope === 'gemini' &&
+      (entry.windowSeconds === GEMINI_FIVE_HOUR_WINDOW_SECONDS || entry.windowSeconds === GEMINI_WEEKLY_WINDOW_SECONDS) &&
+      typeof entry.usedPercent === 'number' &&
+      Number.isFinite(entry.usedPercent) &&
+      typeof entry.observedAt === 'number' &&
+      Number.isFinite(entry.observedAt) &&
+      now - entry.observedAt <= GEMINI_USAGE_STALE_MS &&
+      (entry.resetAt === null || entry.resetAt > now)
+  );
+  if (freshWindows.length === 0) return false;
+
+  if (targetSlotId) {
+    const exact = freshWindows.filter(entry => entry.slotId === targetSlotId);
+    if (exact.length > 0) {
+      return exact.some(entry => entry.usedPercent! >= GEMINI_QUOTA_CRITICAL_PERCENT);
+    }
+    // Legacy unscoped readings (slotId === null) apply only when no other slot owns fresh windows.
+    if (freshWindows.every(entry => entry.slotId === null)) {
+      return freshWindows.some(entry => entry.usedPercent! >= GEMINI_QUOTA_CRITICAL_PERCENT);
+    }
+    return false;
+  }
+
+  // No explicit slot bound or selected: only treat as active when all fresh readings belong to one slot.
+  const distinctSlots = new Set(freshWindows.map(entry => entry.slotId ?? ''));
+  if (distinctSlots.size !== 1) return false;
+  return freshWindows.some(entry => entry.usedPercent! >= GEMINI_QUOTA_CRITICAL_PERCENT);
+}
+
+/**
+ * Event-driven wait used by default `deps.wait`: resolves immediately when `onSwarmChange`
+ * fires (a worker freed a slot or finished its review) or when `ms` elapses, whichever comes first.
+ * Always cleans up both the timer and the swarm subscription in `finally`.
+ */
+export async function waitForSwarmChangeOrTimeout(
+  ms: number,
+  subscribe: (listener: () => void) => () => void = onSwarmChange
+): Promise<void> {
+  const delay = Math.max(0, Math.floor(ms));
+  let resolveWait!: () => void;
+  const waiter = new Promise<void>(resolve => {
+    resolveWait = resolve;
+  });
+  let settled = false;
+  const done = (): void => {
+    if (settled) return;
+    settled = true;
+    resolveWait();
+  };
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let unsubscribe: (() => void) | null = null;
+  try {
+    unsubscribe = subscribe(done);
+    if (!settled) {
+      timer = setTimeout(done, delay);
+      timer.unref?.();
+    }
+    await waiter;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (unsubscribe !== null) {
+      try { unsubscribe(); } catch { /* ignore unsubscribe errors */ }
+    }
+  }
+}
 
 export interface StepFacts {
   files: ReviewFile[];
@@ -53,9 +151,13 @@ export interface StepReviewDeps {
   cancel(info: AgentInfo): Promise<void>;
   now(): number;
   wait(ms: number): Promise<void>;
+  /** Optional override: true when the active Gemini slot's 5h or weekly quota is critical (>= 90%). */
+  geminiQuotaCritical?: () => boolean;
+  /** Optional provider lookup for the Goal chat so ChatGPT Goal chats ignore Gemini quota limits. */
+  provider?: (sessionId: string) => ChatProvider | null | Promise<ChatProvider | null>;
 }
 
-export type StepReviewStart = 'asked' | 'off' | 'repeat' | 'loop' | 'no-workers' | 'no-edits' | 'busy' | 'no-slot' | 'failed';
+export type StepReviewStart = 'asked' | 'off' | 'repeat' | 'loop' | 'no-workers' | 'no-edits' | 'busy' | 'no-slot' | 'quota-critical' | 'failed';
 export type DraftReview = { text: string } | { timedOut: true } | { unavailable: true } | { pending: true } | null;
 
 interface ReviewRow { turnId: string; askedAt: number; workerId: string | null }
@@ -100,29 +202,57 @@ const slotTaken = (error: unknown): boolean =>
   /live workers|NO_FREE_SLOT|GLOBAL_WORKER_LIMIT|SPAWN_IN_PROGRESS/.test(error instanceof Error ? error.message : String(error));
 
 /** Asks the Goal chat's reviewer to review the step that just ended. Never throws; Goal goes on either way. */
-export async function startStepReview(input: { conversationId: string; sessionId: string; turnId: string }, deps: StepReviewDeps = defaultDeps()): Promise<StepReviewStart> {
+export async function startStepReview(input: { conversationId: string; sessionId: string; turnId: string }, deps?: StepReviewDeps): Promise<StepReviewStart> {
+  const useDefaultDeps = deps === undefined;
+  const resolvedDeps = deps ?? defaultDeps();
   const { conversationId, sessionId, turnId } = input;
-  const settings = deps.settings();
+  const settings = resolvedDeps.settings();
   if (!settings.reviewerModel) return 'off';
   if (reviews.get(conversationId)?.turnId === turnId) return 'repeat';
-  if (deps.mode(conversationId) !== 'goal') { logInfo(`goal review: not started for ${conversationId}: Loop is not reviewed`); return 'loop'; }
+  if (resolvedDeps.mode(conversationId) !== 'goal') { logInfo(`goal review: not started for ${conversationId}: Loop is not reviewed`); return 'loop'; }
   if (!settings.workersOn) { logInfo(`goal review: not started for ${conversationId}: Sub-agents are off`); return 'no-workers'; }
-  const row: ReviewRow = { turnId, askedAt: deps.now(), workerId: null };
+  const row: ReviewRow = { turnId, askedAt: resolvedDeps.now(), workerId: null };
   reviews.set(conversationId, row);
   try {
-    const facts = await deps.facts(sessionId, turnId);
+    const facts = await resolvedDeps.facts(sessionId, turnId);
     if (!facts.files.length) {
       logInfo(`goal review: step ${turnId} in ${conversationId} changed no files with the edit tools; nothing to review`);
       reviews.delete(conversationId);
       return 'no-edits';
     }
-    const brief = reviewBrief({ objective: deps.objective(conversationId) || facts.firstRequest, step: facts.step, files: facts.files, more: facts.more });
-    const model = reviewerModel(settings.reviewerModel, facts.chatModel, deps.offered());
+    let skipForGeminiQuota = false;
+    if (useDefaultDeps) {
+      const { getSession } = await import('./session/store.js');
+      const session = await getSession(sessionId).catch(() => null);
+      const sessionProvider = session ? normalizeChatProvider(session.provider) : null;
+      if (sessionProvider === 'gemini') {
+        skipForGeminiQuota = isActiveGeminiQuotaCritical(session, resolvedDeps.now());
+      }
+    } else if (resolvedDeps.geminiQuotaCritical) {
+      const allowGeminiQuotaSkip = resolvedDeps.provider
+        ? (await resolvedDeps.provider(sessionId)) === 'gemini'
+        : true;
+      if (allowGeminiQuotaSkip) {
+        skipForGeminiQuota = resolvedDeps.geminiQuotaCritical() === true;
+      }
+    }
+    if (skipForGeminiQuota) {
+      const highRisk = hasHighRiskReviewChanges(facts.files);
+      logInfo(
+        highRisk
+          ? `goal review: skipped reviewer for step ${turnId} in ${conversationId} (touches security/authority/storage/runtime files) because active Gemini quota is critical (>= ${GEMINI_QUOTA_CRITICAL_PERCENT}%); manual review recommended`
+          : `goal review: skipped optional reviewer for step ${turnId} in ${conversationId}: active Gemini quota is critical (>= ${GEMINI_QUOTA_CRITICAL_PERCENT}%)`
+      );
+      if (reviews.get(conversationId) === row) reviews.delete(conversationId);
+      return 'quota-critical';
+    }
+    const brief = reviewBrief({ objective: resolvedDeps.objective(conversationId) || facts.firstRequest, step: facts.step, files: facts.files, more: facts.more });
+    const model = reviewerModel(settings.reviewerModel, facts.chatModel, resolvedDeps.offered());
     const caller: Caller = { conversationId, sessionId, setupProfileId: settings.profileId };
-    const started = deps.now();
+    const started = resolvedDeps.now();
     for (;;) {
       if (reviews.get(conversationId) !== row) return 'failed';
-      const current = deps.reviewer(conversationId);
+      const current = resolvedDeps.reviewer(conversationId);
       if (current && occupiesSlot(current.state)) {
         logInfo(`goal review: ${current.id} is still reviewing an earlier step in ${conversationId}; step ${turnId} is not reviewed`);
         reviews.delete(conversationId);
@@ -130,30 +260,30 @@ export async function startStepReview(input: { conversationId: string; sessionId
       }
       try {
         if (current && current.state === 'sleeping' && current.revivable !== false && (current.model ?? null) === model) {
-          await deps.wake(caller, current.id, brief);
+          await resolvedDeps.wake(caller, current.id, brief);
           row.workerId = current.id;
         } else {
-          row.workerId = await deps.spawn(caller, brief, model);
+          row.workerId = await resolvedDeps.spawn(caller, brief, model);
         }
         // Goal stopped while the reviewer was being started: the stop could not cancel it yet, so this does.
         if (reviews.get(conversationId) !== row) {
-          const info = deps.reviewer(conversationId);
-          if (info && info.id === row.workerId && occupiesSlot(info.state)) await deps.cancel(info);
+          const info = resolvedDeps.reviewer(conversationId);
+          if (info && info.id === row.workerId && occupiesSlot(info.state)) await resolvedDeps.cancel(info);
           logInfo(`goal review: Goal stopped in ${conversationId} while ${row.workerId} was being asked; its review was cancelled, its chat stays`);
           return 'failed';
         }
-        row.askedAt = deps.now();
+        row.askedAt = resolvedDeps.now();
         const count = facts.files.length + facts.more;
         logInfo(`goal review: asked ${row.workerId} to review step ${turnId} in ${conversationId} (${count} file${count === 1 ? '' : 's'})`);
         return 'asked';
       } catch (error) {
         if (!slotTaken(error)) throw error;
-        if (deps.now() - started + SLOT_RETRY_MS > REVIEW_MAX_MS) {
+        if (resolvedDeps.now() - started + SLOT_RETRY_MS > REVIEW_MAX_MS) {
           logInfo(`goal review: no worker slot came free for step ${turnId} in ${conversationId} within 10 minutes; not reviewed`);
           reviews.delete(conversationId);
           return 'no-slot';
         }
-        await deps.wait(SLOT_RETRY_MS);
+        await resolvedDeps.wait(SLOT_RETRY_MS);
       }
     }
   } catch (error) {
@@ -286,7 +416,13 @@ function defaultDeps(): StepReviewDeps {
       cancelWorkerCommands(outcome.reason, info.id, info.runId);
     },
     now: () => Date.now(),
-    wait: ms => new Promise(resolve => setTimeout(resolve, ms))
+    wait: ms => waitForSwarmChangeOrTimeout(ms),
+    geminiQuotaCritical: () => isActiveGeminiQuotaCritical(null, Date.now()),
+    provider: async sessionId => {
+      const { getSession } = await import('./session/store.js');
+      const session = await getSession(sessionId).catch(() => null);
+      return session ? normalizeChatProvider(session.provider) : null;
+    }
   };
 }
 

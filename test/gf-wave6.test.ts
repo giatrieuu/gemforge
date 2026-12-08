@@ -1719,7 +1719,8 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
     expect(cgAck.status).toBe(200);
     expect(cgAck.body.geminiPrime).toBeUndefined();
 
-    // 2. Authenticated Gemini /goal/ack on a settled `ready` draft with sent:true, provider:'gemini' & valid source mints deterministic goal:<32-hex> lease
+    // 2. Authenticated Gemini /goal/ack on a settled `ready` draft with sent:true, provider:'gemini', native messageId & valid source mints deterministic goal:<32-hex> lease
+    const goalSentAt = Date.now();
     const ackRes = await bridgeRequest('POST', '/goal/ack', {
       browser: browserId,
       geminiProof: proof,
@@ -1729,6 +1730,8 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
         clientId: '77',
         sent: true,
         provider: 'gemini',
+        messageId: 'u-goal-wave6-1',
+        sentAt: goalSentAt,
         source
       }
     });
@@ -1750,6 +1753,8 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
         clientId: '77',
         sent: true,
         provider: 'gemini',
+        messageId: 'u-goal-wave6-1',
+        sentAt: goalSentAt,
         source
       }
     });

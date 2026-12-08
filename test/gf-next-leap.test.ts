@@ -857,7 +857,8 @@ describe('GemForge Next-Leap (v15) — Adversarial Falsification & Correctness S
     })).toBe(false);
     expect(getPrimeWakeStatsForTest().pendingPrimes).toBe(0);
 
-    // When waitForSubAgents is explicitly false, W1 wakes Prime immediately without holding.
+    // When waitForSubAgents is explicitly false, W1 coalesces only for the bounded 2s sibling window
+    // and wakes Prime automatically without waiting indefinitely for slow sibling NW2 to finish.
     await saveConfig({
       ...getConfig(),
       multiAgent: { ...getConfig().multiAgent, enabled: true, maxWorkers: 6, waitForSubAgents: false }
@@ -872,10 +873,17 @@ describe('GemForge Next-Leap (v15) — Adversarial Falsification & Correctness S
     const beforeNoWait = getPrimeWakeStatsForTest();
     finishAgent({ conversationId: 'a0b1c2d3e4f5010c' }, 'NW1 done');
     expect(getPrimeWakeStatsForTest()).toEqual({
-      fired: beforeNoWait.fired + 1,
-      coalesced: beforeNoWait.coalesced,
-      pendingPrimes: 0
+      fired: beforeNoWait.fired,
+      coalesced: beforeNoWait.coalesced + 1,
+      pendingPrimes: 1
     });
+    await vi.waitFor(() => {
+      expect(getPrimeWakeStatsForTest()).toEqual({
+        fired: beforeNoWait.fired + 1,
+        coalesced: beforeNoWait.coalesced + 1,
+        pendingPrimes: 0
+      });
+    }, { timeout: 3_500 });
     await saveConfig({
       ...getConfig(),
       multiAgent: { ...getConfig().multiAgent, enabled: true, maxWorkers: 6, waitForSubAgents: true }

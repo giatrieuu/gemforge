@@ -33,6 +33,11 @@ export interface PrepareHandoffInput {
   /** Exact frontend/turn that authored this continuation brief. */
   sourceConversationId?: string | null;
   sourceTurnId?: string | null;
+  /**
+   * Optional Gemini resume prefix ceiling (defaults to `GEMINI_RESUME_PREFIX_CHARS = 12_000`;
+   * capped at `24_000` when supplied by verified Pro/Ultra local-history synthesis).
+   */
+  geminiPrefixChars?: number;
 }
 
 /** A public, non-authority id for provenance. The raw continuation token is never persisted here. */
@@ -208,6 +213,9 @@ export function newHandoffId(now: Date = new Date()): string {
  * and the retry wrote a second one. The continuation publishes the prepared file only after
  * its semantic state is durable; restart recovery repairs the tiny opposite crash window.
  */
+/** Maximum Gemini resume prefix ceiling permitted for verified Pro/Ultra accounts. */
+const MAX_GEMINI_RESUME_PREFIX_CHARS = 24_000;
+
 export async function prepareHandoff(input: PrepareHandoffInput): Promise<Handoff> {
   let text = input.text.trim();
   if (!text) throw new Error('A handoff cannot be empty');
@@ -218,7 +226,11 @@ export async function prepareHandoff(input: PrepareHandoffInput): Promise<Handof
   const planNotice = handoffPlanNotice(await readSessionPlan(input.sessionId)) +
     handoffUserRequestsNotice(await readSessionUserRequests(input.sessionId));
   const overhead = resumeBootstrapText('', input.continuationToken).length + planNotice.length;
-  const bodyBudget = (summary.provider === 'gemini' ? GEMINI_RESUME_PREFIX_CHARS : MAX_CHATGPT_MESSAGE_CHARS) - overhead;
+  const geminiPrefixBudget =
+    typeof input.geminiPrefixChars === 'number' && Number.isFinite(input.geminiPrefixChars)
+      ? Math.min(MAX_GEMINI_RESUME_PREFIX_CHARS, Math.max(GEMINI_RESUME_PREFIX_CHARS, Math.floor(input.geminiPrefixChars)))
+      : GEMINI_RESUME_PREFIX_CHARS;
+  const bodyBudget = (summary.provider === 'gemini' ? geminiPrefixBudget : MAX_CHATGPT_MESSAGE_CHARS) - overhead;
   if (bodyBudget < 1_000 && summary.provider === 'gemini')
     throw new Error('Gemini resume has insufficient room for the complete plan, user steps and MCP bootstrap');
   if (input.preserveBody && text.length > bodyBudget)

@@ -1795,19 +1795,33 @@ async function readDurableSnapshot(id: string): Promise<DurableSessionSnapshot |
       checkpoint.summary.nativeQuestion !== undefined &&
       checkpoint.summary.finishTurn !== undefined
     ) {
+      let inlineJournalMessages = checkpoint.inlineJournalMessages;
+      let eventsSize = checkpoint.eventsSize;
+      if (inlineJournalMessages === false) {
+        const eventsStat = await statSessionEventsLogStrict(id);
+        if (
+          eventsStat === null ||
+          eventsStat === 'error' ||
+          eventsSize === null ||
+          eventsStat.size !== eventsSize
+        ) {
+          inlineJournalMessages = null;
+          eventsSize = null;
+        }
+      }
       // A successful no-op migration is still a completed migration. Without this stamp,
       // every launch rereads all old transcripts that happened to contain no aliases.
       const migrated = !checkpoint.canonicalProjectionCurrent || titleRepaired;
       if (migrated) await writeSummary(checkpoint.summary, historySeq, undefined, {
-        inlineJournalMessages: checkpoint.inlineJournalMessages,
-        eventsSize: checkpoint.eventsSize
+        inlineJournalMessages,
+        eventsSize
       });
       return {
         summary: checkpoint.summary,
         messages,
         historySeq,
         reconciled: migrated,
-        inlineJournalMessages: checkpoint.inlineJournalMessages
+        inlineJournalMessages
       };
     }
     if (checkpoint && historySeq === 0) {
@@ -2203,6 +2217,11 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
       if (lineBytes > MAX_LINE_BYTES) {
         throw new Error('Session event is too large to store');
       }
+      // Flush any debounced streaming canonical message shards BEFORE `turn_end` becomes
+      // durable on disk so a crash immediately after `turn_end` can never lose the turn's answer.
+      if (admitted.kind === 'turn_end') {
+        await flushPendingMessageWritesNow(sessionId, entry);
+      }
       const prevStat: EventsLogStat = entry.journalStatKnown ? entry.journalStat : 'error';
       entry.journalWriting = true;
       entry.journalWriteGen = (entry.journalWriteGen ?? 0) + 1;
@@ -2250,9 +2269,6 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
       }
       if (full.kind === 'user_message' || full.kind === 'assistant_message') {
         entry.hasLegacyInlineOnlyMessages = true;
-      }
-      if (full.kind === 'turn_end') {
-        await flushPendingMessageWritesNow(sessionId, entry);
       }
       entry.nextSeq += 1;
       entry.tail.push(full);
@@ -3233,6 +3249,8 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
 
 const USAGE_EVENT_KINDS: readonly SessionEvent['kind'][] = [
   'session_start',
+  'turn_start',
+  'turn_end',
   'user_message',
   'assistant_message',
   'chat_error',
@@ -3501,6 +3519,106 @@ export async function readLatestUserMessage(sessionId: string, _turnId?: string 
   await settleSessionWrites(sessionId);
   const summary = await readAuthoritativeSummary(sessionId);
   return latestAuthoredQuestion(sessionId, summary?.timelineTurns);
+}
+
+/**
+ * Attributes `user_message` events to their owning conversation segment using `session_start`
+ * boundaries so untagged (`!event.conversationId`) rows never bleed across pre/post-compaction
+ * conversations within the same local session.
+ */
+function userMessagesInConversationSegment(
+  summary: Pick<SessionSummary, 'conversationId' | 'chatIds'>,
+  events: readonly SessionEvent[],
+  conversationId: string
+): Array<Extract<SessionEvent, { kind: 'user_message' }>> {
+  const ordered = [...events].sort((left, right) => positionOf(left) - positionOf(right));
+  let activeConv: string | null = summary.chatIds?.[0] ?? summary.conversationId ?? null;
+  const matched: Array<Extract<SessionEvent, { kind: 'user_message' }>> = [];
+  for (const event of ordered) {
+    if (event.kind === 'session_start') {
+      if (event.conversationId) activeConv = event.conversationId;
+      continue;
+    }
+    if (event.kind !== 'user_message') continue;
+    const ownerConv = event.conversationId ?? activeConv ?? summary.conversationId;
+    if (ownerConv === conversationId) matched.push(event);
+  }
+  return matched;
+}
+
+/**
+ * True when an earlier distinct turn already owned `questionId` and ended cleanly (`completed`
+ * or `stopped`, without a `#1301` continuation) before `turnId` began. Prevents a new turn
+ * starting before its own `user_message` flushes from inheriting a completed prior turn's
+ * app-delivered `questionId`.
+ */
+function earlierCompletedTurnOwnsQuestion(
+  turns: TimelineTurns | undefined,
+  turnId: string,
+  questionId: string,
+  turnEnds: ReadonlyArray<Extract<SessionEvent, { kind: 'turn_end' }>>
+): boolean {
+  if (!turns) return false;
+  const current = turns[turnId];
+  if (!current) return false;
+  const currentResponse = responseTurnId(turns, turnId);
+  for (const [earlierId, earlier] of Object.entries(turns)) {
+    if (earlierId === turnId || earlier.questionId !== questionId) continue;
+    if (responseTurnId(turns, earlierId) === currentResponse) continue;
+    if (earlier.origin >= current.origin) continue;
+    let latestEnd: Extract<SessionEvent, { kind: 'turn_end' }> | undefined;
+    for (const end of turnEnds) {
+      if (end.turnId !== earlierId) continue;
+      if (positionOf(end) > current.origin) continue;
+      if (!latestEnd || positionOf(end) >= positionOf(latestEnd)) latestEnd = end;
+    }
+    if (
+      latestEnd &&
+      (latestEnd.outcome === 'completed' || latestEnd.outcome === 'stopped') &&
+      latestEnd.continued !== true
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Exact turn-scoped `user_message` lookup (without filtering out `mcpResult: true` messages).
+ * Prioritizes an exact `event.turnId === turnId` match inside `conversationId`'s conversation
+ * segment; falls back to `turn.questionId` only within the same conversation segment when the
+ * message is not bound to a different turn and no earlier completed turn already owns it.
+ */
+export async function readUserMessageForTurn(
+  sessionId: string,
+  conversationId: string,
+  turnId: string
+): Promise<Extract<SessionEvent, { kind: 'user_message' }> | null> {
+  assertSessionId(sessionId);
+  await settleSessionWrites(sessionId);
+  if (!turnId) return null;
+  const summary = await readAuthoritativeSummary(sessionId);
+  if (!summary) return null;
+  const turns = summary.timelineTurns;
+  const turn = turns?.[turnId];
+  const questionId = turn?.questionId;
+  const events = await readEvents(sessionId, { kinds: ['session_start', 'user_message', 'turn_end'] });
+  const convUserMessages = userMessagesInConversationSegment(summary, events, conversationId);
+
+  const byTurn = convUserMessages.findLast(event => event.turnId === turnId);
+  if (byTurn) return byTurn;
+
+  if (questionId) {
+    const turnEnds = events.filter(
+      (event): event is Extract<SessionEvent, { kind: 'turn_end' }> => event.kind === 'turn_end'
+    );
+    if (earlierCompletedTurnOwnsQuestion(turns, turnId, questionId, turnEnds)) return null;
+    const byQuestion = convUserMessages.findLast(event => event.messageId === questionId);
+    if (byQuestion && (!byQuestion.turnId || byQuestion.turnId === turnId)) {
+      return byQuestion;
+    }
+  }
+  return null;
 }
 
 /** An injected instruction belongs to its existing generation, even after native reconciliation. */
@@ -3827,13 +3945,24 @@ export async function turnEndedDurably(
 export async function deliveredQuestionInWorkingChat(sessionId: string, conversationId: string, turnId: string): Promise<boolean> {
   assertSessionId(sessionId);
   await settleSessionWrites(sessionId);
-  const turns = (await getSession(sessionId))?.timelineTurns;
+  const summary = await readAuthoritativeSummary(sessionId);
+  if (!summary) return false;
+  const turns = summary.timelineTurns;
   const questionId = turns?.[turnId]?.questionId;
-  if (!questionId) return false;
-  const [question] = await readRecentEventsFromDisk(sessionId, 1, {
-    kinds: ['user_message'], before: Number.POSITIVE_INFINITY,
-    acceptEvent: event => event.kind === 'user_message' && event.messageId === questionId
-  });
+  const events = await readEvents(sessionId, { kinds: ['session_start', 'user_message', 'turn_end'] });
+  const convUserMessages = userMessagesInConversationSegment(summary, events, conversationId);
+  let question = convUserMessages.findLast(event => event.turnId === turnId);
+  if (!question && questionId) {
+    const turnEnds = events.filter(
+      (event): event is Extract<SessionEvent, { kind: 'turn_end' }> => event.kind === 'turn_end'
+    );
+    if (!earlierCompletedTurnOwnsQuestion(turns, turnId, questionId, turnEnds)) {
+      const byQuestion = convUserMessages.findLast(event => event.messageId === questionId);
+      if (byQuestion && (!byQuestion.turnId || byQuestion.turnId === turnId)) {
+        question = byQuestion;
+      }
+    }
+  }
   // A Goal or Loop follow-up its page typed has no input id; the recorder marks it `automatic` (#1655).
   // A Gemini `cos-mcp-result` continuation has `mcpResult: true` and no `inputId`; ordinary manual
   // user messages have none of these markers and always return false.
@@ -3886,64 +4015,60 @@ export async function turnInActiveMcpChain(
   const turns = session.timelineTurns ?? {};
   const turn = turns[turnId];
   const questionId = turn?.questionId;
-  if (questionId) {
-    const siblings = new Set(
-      Object.entries(turns)
-        .filter(([id, entry]) => id !== turnId && entry.questionId === questionId)
-        .map(([id]) => id)
-    );
-    if (siblings.size > 0) {
-      const siblingCalls = await readRecentEventsFromDisk(sessionId, 1, {
-        kinds: ['tool_call'],
-        before: Number.POSITIVE_INFINITY,
-        acceptEvent: call => isExactMcpCallForConversation(call, conversationId) && !!call.turnId && siblings.has(call.turnId)
-      });
-      if (siblingCalls.length > 0) return true;
-    }
-  }
 
   const events = await readRecentEventsFromDisk(sessionId, MAX_EVENT_TAIL, {
-    kinds: ['session_start', 'user_message', 'tool_call'],
+    kinds: ['session_start', 'user_message', 'tool_call', 'turn_end'],
     before: Number.POSITIVE_INFINITY,
     orderByOrigin: true
   });
-  let activeConv: string | null = session.chatIds?.[0] ?? session.conversationId ?? null;
-  const convUserMessages: Array<Extract<SessionEvent, { kind: 'user_message' }>> = [];
-  const convMcpCalls: Array<Extract<SessionEvent, { kind: 'tool_call' }>> = [];
-  for (const event of events) {
-    if (event.kind === 'session_start') {
-      activeConv = event.conversationId;
-      continue;
-    }
-    if (event.kind === 'user_message') {
-      const ownerConv = event.conversationId ?? activeConv ?? session.conversationId;
-      if (ownerConv === conversationId) convUserMessages.push(event);
-      continue;
-    }
-    if (isExactMcpCallForConversation(event, conversationId)) {
-      convMcpCalls.push(event);
+  const convUserMessages = userMessagesInConversationSegment(session, events, conversationId);
+  const convMcpCalls = events.filter(
+    (event): event is Extract<SessionEvent, { kind: 'tool_call' }> =>
+      isExactMcpCallForConversation(event, conversationId)
+  );
+  const turnEnds = events.filter(
+    (event): event is Extract<SessionEvent, { kind: 'turn_end' }> => event.kind === 'turn_end'
+  );
+
+  const ownUserMessage = convUserMessages.findLast(msg => msg.turnId === turnId);
+  const ownIsPlainManual = Boolean(
+    ownUserMessage &&
+    !isInternalMcpResultMessage(ownUserMessage) &&
+    !injectedUserMessage(ownUserMessage, turns) &&
+    ownUserMessage.automatic !== true
+  );
+  const canInheritQuestion = Boolean(
+    questionId &&
+    !ownIsPlainManual &&
+    (!ownUserMessage || !ownUserMessage.messageId || ownUserMessage.messageId === questionId) &&
+    !earlierCompletedTurnOwnsQuestion(turns, turnId, questionId, turnEnds)
+  );
+
+  if (canInheritQuestion && questionId) {
+    const byQuestion = convUserMessages.findLast(msg => msg.messageId === questionId);
+    const questionBoundToOtherTurn = Boolean(byQuestion?.turnId && byQuestion.turnId !== turnId);
+    if (!questionBoundToOtherTurn) {
+      const siblings = new Set(
+        Object.entries(turns)
+          .filter(([id, entry]) => id !== turnId && entry.questionId === questionId)
+          .map(([id]) => id)
+      );
+      if (siblings.size > 0) {
+        const siblingCalls = await readRecentEventsFromDisk(sessionId, 1, {
+          kinds: ['tool_call'],
+          before: Number.POSITIVE_INFINITY,
+          acceptEvent: call => isExactMcpCallForConversation(call, conversationId) && !!call.turnId && siblings.has(call.turnId)
+        });
+        if (siblingCalls.length > 0) return true;
+      }
     }
   }
 
-  let question: Extract<SessionEvent, { kind: 'user_message' }> | undefined;
-  if (questionId) {
-    question =
-      convUserMessages.findLast(msg => msg.messageId === questionId) ??
-      events.findLast(
-        (event): event is Extract<SessionEvent, { kind: 'user_message' }> =>
-          event.kind === 'user_message' &&
-          event.messageId === questionId &&
-          (!event.conversationId || event.conversationId === conversationId)
-      );
-  } else {
-    question = convUserMessages.findLast(msg => msg.turnId === turnId);
-    if (!question) {
-      if (turn) {
-        const limitPos = turn.origin;
-        question = convUserMessages.findLast(msg => positionOf(msg) <= limitPos);
-      } else if (session.activeTurnId === turnId && session.conversationId === conversationId) {
-        question = convUserMessages.at(-1);
-      }
+  let question: Extract<SessionEvent, { kind: 'user_message' }> | undefined = ownUserMessage;
+  if (!question && canInheritQuestion && questionId) {
+    const byQuestion = convUserMessages.findLast(msg => msg.messageId === questionId);
+    if (byQuestion && (!byQuestion.turnId || byQuestion.turnId === turnId)) {
+      question = byQuestion;
     }
   }
 
@@ -4052,6 +4177,9 @@ async function hydrateEntryTail(
         return !(key && (preCanonicalKeys.has(key) || entry.messages.has(key)));
       })
       .sort((a, b) => a.seq - b.seq);
+    if (entry.tail.some(event => event.kind === 'user_message' || event.kind === 'assistant_message')) {
+      entry.hasLegacyInlineOnlyMessages = true;
+    }
     // Old canonical messages do not prove that intervening journal rows fitted inside
     // the byte budget. Only the retained journal suffix establishes cursor coverage.
     entry.tailFrom = entry.tail.reduce((first, event) => Math.min(first, event.seq), entry.nextSeq);

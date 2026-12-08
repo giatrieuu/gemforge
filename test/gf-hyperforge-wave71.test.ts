@@ -114,7 +114,8 @@ import {
   resetSessionStoreForTests,
   sessionsRoot,
   setSessionGeminiSlot,
-  turnInActiveMcpChain
+  turnInActiveMcpChain,
+  upsertMessageEvent
 } from '../src/main/session/store.js';
 import { recordToolCall, resetRecorderForTests } from '../src/main/session/recorder.js';
 import {
@@ -821,6 +822,7 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
     });
     await vi.waitFor(() => expect(goalViewFor(convOk, '81')?.stage).toBe('ready'), { timeout: 3_000 });
     const exactSource = { tab: 81, documentId: 'doc-goal-valid', navigationEpoch: 2 };
+    const goalSentAt = Date.now();
     const ack1 = await httpJson(
       `${base}/goal/ack`,
       'POST',
@@ -830,6 +832,8 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
         clientId: '81',
         sent: true,
         provider: 'gemini',
+        messageId: 'u-goal-w71-ok-1',
+        sentAt: goalSentAt,
         source: exactSource
       },
       headers
@@ -850,6 +854,8 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
         clientId: '81',
         sent: true,
         provider: 'gemini',
+        messageId: 'u-goal-w71-ok-1',
+        sentAt: goalSentAt,
         source: exactSource
       },
       headers
@@ -904,6 +910,8 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
       clientId: '82',
       sent: true,
       provider: 'gemini',
+      messageId: 'u-goal-w71-race-1',
+      sentAt: Date.now(),
       source: { tab: 82, documentId: 'doc-race', navigationEpoch: 0 }
     };
     const [r1, r2] = await Promise.all([
@@ -921,7 +929,8 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
     });
     await vi.waitFor(() => expect(goalViewFor(convPrecedence, '83')?.stage).toBe('ready'), { timeout: 3_000 });
 
-    // Ensure newer input has strictly larger deliveredAt than the Goal draft's settledAt
+    // Ensure newer input has strictly larger deliveredAt than the Goal draft's send time
+    const olderGoalSentAt = Date.now();
     await new Promise((resolve) => setTimeout(resolve, 30));
 
     const newerInputId = randomUUID();
@@ -987,6 +996,8 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
         clientId: '83',
         sent: true,
         provider: 'gemini',
+        messageId: 'u-goal-w71-late-1',
+        sentAt: olderGoalSentAt,
         source: olderGoalSource
       },
       headers
@@ -1162,6 +1173,17 @@ describe('Wave 7.1 P1-02: Gemini Silence Recovery Attribution', () => {
     const convReconnLeased = '3333000033330004';
     const sessReconnLeased = await mintPrimeLeaseOn(convReconnLeased, 'carbon', 93, 'doc-reconn-leased');
     expect(sessReconnLeased.toolCalls).toBe(0);
+    await upsertMessageEvent(sessReconnLeased.id, {
+      kind: 'user_message',
+      source: 'extension',
+      time: t0 - 10,
+      conversationId: convReconnLeased,
+      messageId: 'u-reconn-leased',
+      turnId: 'turn-reconn-leased',
+      inputId: 'in-reconn-leased',
+      automatic: true,
+      message: { text: 'App-delivered Gemini prompt', chars: 27, truncated: false }
+    });
     expect((await httpJson(
       `${base}/events`,
       'POST',
@@ -1169,7 +1191,7 @@ describe('Wave 7.1 P1-02: Gemini Silence Recovery Attribution', () => {
         conversationId: convReconnLeased,
         provider: 'gemini',
         events: [
-          { kind: 'turn_start', turnId: 'turn-reconn-leased', time: t0 },
+          { kind: 'turn_start', turnId: 'turn-reconn-leased', questionId: 'u-reconn-leased', time: t0 },
           {
             kind: 'assistant_message',
             messageId: 'a-reconn-leased',
@@ -1752,11 +1774,14 @@ describe('Wave 7.1 P1-04 (+ fiber.js:2942): False Completion During Stale Reviva
     expect(fx.sent.filter((m) => m.type === 'redeem')).toHaveLength(0);
     expect(fx.events().filter((e: any) => e.kind === 'turn_end')).toHaveLength(0);
 
-    // (3) Broker-proven `workerTurnFinished: true` + `bootstrap === 'worker'` + live revival in `data.revivals` ->
+    // (3) Broker-proven exact `workerFinishedTurnId` + `bootstrap === 'worker'` + live revival in `data.revivals` ->
     //     settles with `{ outcome: 'unknown', reason: 'worker_revival_handoff' }` (NEVER 'completed', NEVER triggering Goal)
+    const activeTurnId = (fx.events().find((e: any) => e.kind === 'turn_start') as any)?.turnId as string;
+    expect(activeTurnId).toBeTruthy();
     fx.setActivity({
       bootstrap: 'worker',
       workerTurnFinished: true,
+      workerFinishedTurnId: activeTurnId,
       revivals: [{ id: 'rev-live-2', conversationId: CONV }],
       goal: goalEnabled
     });

@@ -802,6 +802,7 @@ describe('Wave 8 G1 + G2: Direct in-process /mcp-bridge/call dispatch & ledger d
       reuseSessionId?: string;
       inputId?: string;
       source?: { tab: number; documentId: string; navigationEpoch: number };
+      browserId?: string;
     } = {}
   ) {
     const port = await startBridge();
@@ -814,7 +815,7 @@ describe('Wave 8 G1 + G2: Direct in-process /mcp-bridge/call dispatch & ledger d
       JSON.stringify({ owner: 'cos-gemini-smoke-v1', profile: profileDir }),
       'utf8'
     );
-    const browserId = randomUUID().replace(/-/g, '');
+    const browserId = options.browserId ?? randomUUID().replace(/-/g, '');
     const proof = mainGeminiBrowserOwner.enrollAfterNativeApproval({
       approved: true,
       profilePath: profileDir,
@@ -1116,7 +1117,8 @@ describe('Wave 8 G1 + G2: Direct in-process /mcp-bridge/call dispatch & ledger d
     const boot2 = await bootPairedGeminiPrime(dir, workDir, conv, slotId, {
       reuseSessionId: boot1.sessionId,
       inputId: boot2InputId,
-      source: boot2Source
+      source: boot2Source,
+      browserId: boot2BrowserId
     });
 
     // Modify created file externally to prove replay does NOT overwrite/re-run `apply_patch`
@@ -1147,7 +1149,7 @@ describe('Wave 8 G1 + G2: Direct in-process /mcp-bridge/call dispatch & ledger d
     // Secondary attachment index rebuilt cleanly on cold ledger load!
     expect(hasMcpBridgeAttachmentRecord(overflowAttachmentId!)).toBe(true);
 
-    // Crashed pre-dispatch admitted record MUST fail closed with 409 (call_outcome_unknown or conflict) and 0 executions
+    // Crashed pre-dispatch admitted record MUST fail closed with 409 call_outcome_unknown and 0 executions
     const replayCrashed = await httpJson(
       `${boot2.base}/mcp-bridge/call`,
       'POST',
@@ -1164,6 +1166,7 @@ describe('Wave 8 G1 + G2: Direct in-process /mcp-bridge/call dispatch & ledger d
       boot2.gHeaders
     );
     expect(replayCrashed.status).toBe(409);
+    expect(replayCrashed.body).toEqual({ error: 'call_outcome_unknown', callId: crashedCallId });
     expect(callToolSpy).toHaveBeenCalledTimes(0);
     // Verify the persisted ledger itself converted the crashed admitted entry into a terminal completed 409 call_outcome_unknown record!
     const recoveredDiskLedger = JSON.parse(await fs.readFile(ledgerPath, 'utf8')) as {

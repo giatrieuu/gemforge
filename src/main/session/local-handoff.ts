@@ -16,13 +16,15 @@
  */
 
 import type { AgentPlan } from '../../shared/agent-plan.js';
-import { continuationMarkerOf, normalizedToolOutcome, type Handoff, type SessionEvent, type StoredText } from '../../shared/session.js';
-import { isInternalMcpResultMessage, MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-prompt.js';
+import { continuationMarkerOf, normalizedToolOutcome, type Handoff, type SessionEvent, type SessionSummary, type StoredText } from '../../shared/session.js';
+import { GEMINI_RESUME_PREFIX_CHARS, isInternalMcpResultMessage, MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-prompt.js';
 import { geminiLocalBriefBudget, prepareHandoff } from './handoff.js';
 import { getSession, readEvents, readOverflowText, readRecentEvents, readSessionPlan } from './store.js';
 import { listValidToolDocumentReferences, recordedLongTextFromEvents } from './input-history.js';
 import { effectiveCapabilities, getConfig } from '../config.js';
 import { swarmStateForCaller } from '../agents.js';
+import { mainGeminiBrowserOwner } from '../gemini-main-browser-owner.js';
+import { getProject, projectWorkspace } from '../projects.js';
 import { repositoryContext, runGit } from '../project-git.js';
 import { redactSecretText } from '../redaction.js';
 
@@ -34,6 +36,10 @@ export interface LocalHandoffOptions {
   maxChars?: number;
   /** Include a bounded live `git status --short` snapshot when the session has a readable local Git project. Defaults to `true`. */
   includeGitStatus?: boolean;
+  /** Explicit destination Gemini slot id when synthesizing a cross-account resume brief (preferred). */
+  targetSlotId?: string | null;
+  /** Legacy alias for `targetSlotId`. */
+  targetGeminiSlotId?: string | null;
   /**
    * The Compact & Resume transaction this brief is written for. `continuation.ts` passes it from
    * inside its single-flight capture so the one handoff file carries the replacement framing and
@@ -52,6 +58,8 @@ export interface LocalHandoffResult {
 }
 
 export const DEFAULT_LOCAL_HANDOFF_CHARS = 24_000;
+/** Verified Gemini Pro / Ultra resume brief ceiling (safely under GEMINI_PAID_DRAFT_BUDGET = 64,000). */
+export const GEMINI_PAID_LOCAL_HANDOFF_CHARS = 24_000;
 /** Below this the brief cannot carry its framing plus any evidence. */
 const MIN_LOCAL_HANDOFF_CHARS = 1_500;
 /** Leaves room for the resume framing, plan and user-step notices inside one message. */
@@ -59,6 +67,12 @@ const MAX_LOCAL_HANDOFF_CHARS = MAX_CHATGPT_MESSAGE_CHARS - 16_000;
 const RECENT_ASSISTANT_MESSAGES = 40;
 const RECENT_TOOL_CALLS = 300;
 const RECENT_AGENT_MESSAGES = 40;
+const RECENT_CHAT_ERRORS = 20;
+const MAX_STANDING_CONSTRAINTS = 6;
+const MAX_KEY_READ_FILES = 6;
+const MAX_DECISIONS = 8;
+const MAX_VERIFICATION_RECEIPTS = 10;
+const MAX_UNRESOLVED_FAILURES = 5;
 const GIT_STATUS_TIMEOUT_MS = 1_500;
 const GIT_STATUS_MAX_BYTES = 64 * 1024;
 const GIT_STATUS_MAX_LINES = 40;
@@ -69,9 +83,30 @@ type UserMessage = Extract<SessionEvent, { kind: 'user_message' }>;
 type AssistantMessage = Extract<SessionEvent, { kind: 'assistant_message' }>;
 type ToolCall = Extract<SessionEvent, { kind: 'tool_call' }>;
 type AgentMessage = Extract<SessionEvent, { kind: 'agent_message' }>;
+type ChatErrorEvent = Extract<SessionEvent, { kind: 'chat_error' }>;
+
+const STANDING_CONSTRAINT_RE =
+  /\b(?:never|do not|don't|must not|must|always|only|forbid|prohibit|strictly|preserve|keep untouched)\b|không được|tuyệt đối|cấm/i;
+const DECISION_RE =
+  /\b(?:decided|rejected|ruled out|switched to|instead of|reverted|falsified)\b/i;
+const VERIFICATION_CMD_RE =
+  /\b(?:tsc|typecheck|vitest|jest|mocha|pytest|playwright|cypress|eslint|lint|build|electron-vite|vite|webpack|rollup|smoke|package|test|cargo\s+(?:test|check|build)|go\s+(?:test|vet|build)|npm\s+(?:test|run\s+(?:test|build|lint|check|typecheck|smoke))|pnpm\s+(?:test|build|lint|typecheck)|yarn\s+(?:test|build|lint|typecheck))\b/i;
 
 /** Section weights of the evidence budget; they sum to 1. */
-const WEIGHTS = { goal: 0.2, requests: 0.12, plan: 0.04, files: 0.1, tools: 0.17, agents: 0.09, conclusions: 0.28 } as const;
+const WEIGHTS = {
+  goal: 0.16,
+  constraints: 0.05,
+  requests: 0.1,
+  plan: 0.03,
+  files: 0.08,
+  readFiles: 0.03,
+  verification: 0.06,
+  risks: 0.06,
+  tools: 0.13,
+  agents: 0.07,
+  decisions: 0.04,
+  conclusions: 0.19
+} as const;
 type WeightedSection = keyof typeof WEIGHTS;
 const WEIGHT_ORDER: readonly WeightedSection[] = (Object.keys(WEIGHTS) as WeightedSection[]).sort(
   (a, b) => WEIGHTS[b] - WEIGHTS[a] || a.localeCompare(b)
@@ -80,7 +115,18 @@ const WEIGHT_ORDER: readonly WeightedSection[] = (Object.keys(WEIGHTS) as Weight
 /** Proportional water-filling over active sections (`needs[k] > 0`), capped at each section's natural length. */
 function waterFill(needs: Record<WeightedSection, number>, budget: number): Record<WeightedSection, number> {
   const alloc: Record<WeightedSection, number> = {
-    goal: 0, requests: 0, plan: 0, files: 0, tools: 0, agents: 0, conclusions: 0
+    goal: 0,
+    constraints: 0,
+    requests: 0,
+    plan: 0,
+    files: 0,
+    readFiles: 0,
+    verification: 0,
+    risks: 0,
+    tools: 0,
+    agents: 0,
+    decisions: 0,
+    conclusions: 0
   };
   let pool = Math.max(0, Math.floor(budget));
   while (pool > 0) {
@@ -250,7 +296,7 @@ function toolLine(call: ToolCall['call']): string {
 
 const TERMINAL_AGENT_STATES = new Set(['done', 'finished', 'failed', 'cancelled', 'aborted', 'stopped', 'dismissed', 'archived']);
 
-function changedFiles(calls: readonly ToolCall[]): string[] {
+function changedFilesInfo(calls: readonly ToolCall[]): { lines: string[]; paths: Set<string> } {
   const files = new Map<string, { added: number; removed: number; edits: number; op: 'created' | 'deleted' | null }>();
   for (const { call } of calls) {
     if (normalizedToolOutcome(call) !== 'ok') continue;
@@ -266,8 +312,218 @@ function changedFiles(calls: readonly ToolCall[]): string[] {
       files.set(change.path, entry);
     }
   }
-  return [...files].map(([file, { added, removed, edits, op }]) =>
-    `- ${file} (+${added} −${removed}${edits > 1 ? `, ${edits} edits` : ''}${op ? `, ${op}` : ''})`);
+  return {
+    lines: [...files].map(([file, { added, removed, edits, op }]) =>
+      `- ${file} (+${added} −${removed}${edits > 1 ? `, ${edits} edits` : ''}${op ? `, ${op}` : ''})`),
+    paths: new Set(files.keys())
+  };
+}
+
+function keyReadFiles(calls: readonly ToolCall[], changedPathSet: ReadonlySet<string>): string[] {
+  const seen = new Map<string, number>();
+  let order = 0;
+  for (const { call } of calls) {
+    if (normalizedToolOutcome(call) !== 'ok') continue;
+    if (call.summary.kind !== 'read' && call.tool !== 'read') continue;
+    const title = oneLine(call.summary.title);
+    const extracted: string[] = [];
+    if (/^Read\s+\d+\s+paths?$/i.test(title)) {
+      if (call.summary.detail) {
+        const cleanedDetail = oneLine(call.summary.detail).replace(/\s*\+\d+\s+more$/i, '');
+        for (const part of cleanedDetail.split(/\s*,\s*/)) {
+          if (part.trim()) extracted.push(part.trim());
+        }
+      }
+    } else {
+      const match = /^Read\s+(.+)$/i.exec(title);
+      if (match?.[1]?.trim()) extracted.push(match[1].trim());
+    }
+    for (const filePath of extracted) {
+      if (!filePath || /^[A-Za-z]:[\\/]/.test(filePath)) continue;
+      seen.delete(filePath);
+      seen.set(filePath, ++order);
+    }
+  }
+  const ordered = [...seen.keys()];
+  if (ordered.length <= MAX_KEY_READ_FILES) {
+    return ordered.map(filePath => `- ${filePath}`);
+  }
+  const readOnly = ordered.filter(filePath => !changedPathSet.has(filePath));
+  const alsoChanged = ordered.filter(filePath => changedPathSet.has(filePath));
+  const picked = [
+    ...readOnly.slice(-MAX_KEY_READ_FILES),
+    ...alsoChanged.slice(-Math.max(0, MAX_KEY_READ_FILES - readOnly.length))
+  ].sort((a, b) => (seen.get(a) ?? 0) - (seen.get(b) ?? 0));
+  return picked.map(filePath => `- ${filePath}`);
+}
+
+function extractStandingConstraints(users: readonly UserMessage[]): string[] {
+  const seen = new Set<string>();
+  const matches: Array<{ fromGoal: boolean; line: string }> = [];
+  for (let idx = 0; idx < users.length; idx++) {
+    const event = users[idx]!;
+    const raw = authoredText(event, event.message.text);
+    for (const rawLine of raw.replace(/\r\n?/g, '\n').split('\n')) {
+      const stripped = rawLine.trim().replace(/^(?:[-*•>]\s+|\d+[.)]\s+)/, '').trim();
+      if (!stripped || stripped.startsWith('```')) continue;
+      const segments = stripped.length > 220 ? stripped.split(/(?<=[.!?])\s+/) : [stripped];
+      for (const segment of segments) {
+        const clean = oneLine(segment);
+        if (!clean || !STANDING_CONSTRAINT_RE.test(clean)) continue;
+        const key = clean.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        matches.push({ fromGoal: idx === 0, line: `- ${clip(clean, 180)}` });
+      }
+    }
+  }
+  if (matches.length <= MAX_STANDING_CONSTRAINTS) {
+    return matches.map(item => item.line);
+  }
+  const fromGoal = matches.filter(item => item.fromGoal).slice(0, 3);
+  const keptIndices = new Set<number>();
+  for (const item of fromGoal) keptIndices.add(matches.indexOf(item));
+  for (let i = matches.length - 1; i >= 0 && keptIndices.size < MAX_STANDING_CONSTRAINTS; i--) {
+    keptIndices.add(i);
+  }
+  return [...keptIndices].sort((a, b) => a - b).map(i => matches[i]!.line);
+}
+
+function extractDecisionsAndRejections(conclusions: readonly AssistantMessage[]): string[] {
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const event of conclusions) {
+    for (const rawLine of event.message.text.replace(/\r\n?/g, '\n').split('\n')) {
+      const stripped = rawLine.trim().replace(/^(?:[-*•>]\s+|\d+[.)]\s+|#+\s+)/, '').trim();
+      if (!stripped || stripped.startsWith('```')) continue;
+      const segments = stripped.length > 240 ? stripped.split(/(?<=[.!?])\s+/) : [stripped];
+      for (const segment of segments) {
+        const clean = oneLine(segment);
+        if (!clean || !DECISION_RE.test(clean)) continue;
+        const key = clean.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        lines.push(`- ${clip(clean, 180)}`);
+      }
+    }
+  }
+  return lines.slice(-MAX_DECISIONS);
+}
+
+function normalizedRunCommandKey(title: string): string {
+  return oneLine(title).replace(/^(?:Ran|Command failed|Started)\s+/i, '').toLowerCase();
+}
+
+function extractVerificationReceipts(calls: readonly ToolCall[]): string[] {
+  const latestByCommand = new Map<string, string>();
+  for (const { call } of calls) {
+    if (call.tool !== 'exec_command' && call.summary.kind !== 'run') continue;
+    const cmdKey = normalizedRunCommandKey(call.summary.title);
+    if (!cmdKey || !VERIFICATION_CMD_RE.test(cmdKey)) continue;
+    latestByCommand.delete(cmdKey);
+    latestByCommand.set(cmdKey, toolLine(call));
+  }
+  return [...latestByCommand.values()].slice(-MAX_VERIFICATION_RECEIPTS);
+}
+
+function toolSupersessionKey(call: ToolCall['call']): string {
+  if (call.tool === 'exec_command' || call.summary.kind === 'run') {
+    return `run:${normalizedRunCommandKey(call.summary.title)}`;
+  }
+  if (call.changes?.length) {
+    return `edit:${call.tool}:${call.changes.map(change => change.path).sort().join(',')}`;
+  }
+  return `${call.tool}:${oneLine(call.summary.title).replace(/^(?:Ran|Command failed|Started|Failed)\s+/i, '').toLowerCase()}`;
+}
+
+function extractUnresolvedFailures(calls: readonly ToolCall[], chatErrors: readonly ChatErrorEvent[]): string[] {
+  const failedTools = new Map<string, { at: number; line: string }>();
+  for (const event of calls) {
+    const key = toolSupersessionKey(event.call);
+    if (normalizedToolOutcome(event.call) === 'ok') {
+      failedTools.delete(key);
+    } else {
+      failedTools.delete(key);
+      failedTools.set(key, { at: position(event), line: toolLine(event.call) });
+    }
+  }
+  const errorEntries = new Map<string, { at: number; line: string }>();
+  const sortedErrors = [...chatErrors].sort((a, b) => position(a) - position(b) || a.seq - b.seq);
+  for (const event of sortedErrors) {
+    const body = oneLine(event.message.text);
+    if (!body) continue;
+    const reasonTag = event.reason ? ` (${event.reason})` : '';
+    const line = `- Chat error${reasonTag}: ${clip(body, 180)}`;
+    const dedupKey = line.toLowerCase();
+    errorEntries.delete(dedupKey);
+    errorEntries.set(dedupKey, { at: position(event), line });
+  }
+  const combined = [...failedTools.values(), ...errorEntries.values()]
+    .sort((a, b) => a.at - b.at);
+  return combined.slice(-MAX_UNRESOLVED_FAILURES).map(entry => entry.line);
+}
+
+async function resolveProjectIdentityLine(projectId: string | null | undefined): Promise<string> {
+  if (!projectId) return '';
+  const [project, workspace] = await Promise.all([
+    getProject(projectId).catch(() => null),
+    projectWorkspace(projectId).catch(() => null)
+  ]);
+  const name = project?.name ? oneLine(project.name) : '';
+  const virtualRoot = workspace?.virtual ? oneLine(workspace.virtual) : '';
+  const details = [name, virtualRoot].filter(Boolean).join(' · ');
+  return details ? `Project: ${projectId} (${details})` : `Project: ${projectId}`;
+}
+
+function isVerifiedPaidGeminiSlot(session: SessionSummary, targetGeminiSlotId?: string | null): boolean {
+  const explicitTarget = targetGeminiSlotId?.trim() || null;
+  let slotId: string | null = explicitTarget;
+  if (!slotId) {
+    const convId = session.conversationId ?? '';
+    const bound = (convId ? session.geminiConversationSlots?.[convId] : undefined) ?? session.geminiSlotId ?? null;
+    slotId = bound ?? mainGeminiBrowserOwner.selectedSlot();
+  }
+  if (!slotId) return false;
+  const slot = mainGeminiBrowserOwner.listSlots().find(entry => entry.id === slotId);
+  return Boolean(slot && slot.valid && (slot.tier === 'pro' || slot.tier === 'ultra'));
+}
+
+function resolveTargetGeminiSlotId(options: {
+  targetSlotId?: string | null;
+  targetGeminiSlotId?: string | null;
+}): string | null {
+  return options.targetSlotId?.trim() || options.targetGeminiSlotId?.trim() || null;
+}
+
+function resolveGeminiPrefixCeiling(
+  session: SessionSummary | null,
+  options: { targetSlotId?: string | null; targetGeminiSlotId?: string | null } = {}
+): number {
+  const targetSlot = resolveTargetGeminiSlotId(options);
+  if (session && session.provider === 'gemini' && isVerifiedPaidGeminiSlot(session, targetSlot)) {
+    return GEMINI_PAID_LOCAL_HANDOFF_CHARS;
+  }
+  return GEMINI_RESUME_PREFIX_CHARS;
+}
+
+/**
+ * Scales the Gemini local-history brief budget by verified account tier:
+ * - Verified `pro` / `ultra`: up to 24,000 chars (safe under GEMINI_PAID_DRAFT_BUDGET = 64,000).
+ * - Education / free / unknown / unverified: safe 12,000-char ceiling (`GEMINI_RESUME_PREFIX_CHARS`).
+ */
+export async function resolveGeminiLocalBriefBudget(
+  sessionId: string,
+  options: { continuationToken?: string; targetSlotId?: string | null; targetGeminiSlotId?: string | null } = {}
+): Promise<number> {
+  const [session, baseAvailable] = await Promise.all([
+    getSession(sessionId),
+    geminiLocalBriefBudget(sessionId, options.continuationToken)
+  ]);
+  const prefixCeiling = resolveGeminiPrefixCeiling(session, options);
+  if (prefixCeiling > GEMINI_RESUME_PREFIX_CHARS) {
+    return baseAvailable + (prefixCeiling - GEMINI_RESUME_PREFIX_CHARS);
+  }
+  return baseAvailable;
 }
 
 /**
@@ -280,18 +536,26 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
   const session = await getSession(sessionId);
   if (!session) throw new Error(`Session ${sessionId} does not exist`);
   const reason = options.reason ?? 'manual';
-  const available = session.provider === 'gemini' ? await geminiLocalBriefBudget(sessionId, options.continuation?.token) : MAX_LOCAL_HANDOFF_CHARS;
+  const available = session.provider === 'gemini'
+    ? await resolveGeminiLocalBriefBudget(sessionId, {
+      continuationToken: options.continuation?.token,
+      targetSlotId: options.targetSlotId,
+      targetGeminiSlotId: options.targetGeminiSlotId
+    })
+    : MAX_LOCAL_HANDOFF_CHARS;
   if (available < MIN_LOCAL_HANDOFF_CHARS)
     throw new Error('Gemini resume has insufficient room for the complete plan, user steps and MCP bootstrap');
   const maxChars = Math.min(available, MAX_LOCAL_HANDOFF_CHARS,
     Math.max(MIN_LOCAL_HANDOFF_CHARS, Math.floor(options.maxChars ?? DEFAULT_LOCAL_HANDOFF_CHARS)));
 
-  const [userRows, assistantRows, toolRows, agentRows, plan] = await Promise.all([
+  const [userRows, assistantRows, toolRows, agentRows, chatErrorRows, plan, projectLine] = await Promise.all([
     readEvents(sessionId, { kinds: ['user_message'] }),
     readRecentEvents(sessionId, RECENT_ASSISTANT_MESSAGES, { kinds: ['assistant_message'] }),
     readRecentEvents(sessionId, RECENT_TOOL_CALLS, { kinds: ['tool_call'] }),
     readRecentEvents(sessionId, RECENT_AGENT_MESSAGES, { kinds: ['agent_message'] }),
-    readSessionPlan(sessionId)
+    readRecentEvents(sessionId, RECENT_CHAT_ERRORS, { kinds: ['chat_error'] }),
+    readSessionPlan(sessionId),
+    resolveProjectIdentityLine(session.projectId)
   ]);
   const users = canonical(userRows as UserMessage[], event => event.messageId)
     .filter(event => !isInternalMcpResultMessage(event));
@@ -322,8 +586,9 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
   const agentMessages = canonical(agentRows as AgentMessage[], event => `${event.messageId}:${event.delivery}`)
     .filter(event => event.delivery === 'sent' || !agentRows.some(other =>
       other.kind === 'agent_message' && other.messageId === event.messageId && other.delivery === 'sent'));
+  const chatErrors = chatErrorRows as ChatErrorEvent[];
 
-  const header = [
+  const headerLines = [
     `TASK — GemForge local-history handoff (reason: ${reason})`,
     'GemForge synthesized this brief from its durable local session record because the previous chat ' +
       (reason === 'quota_failover'
@@ -333,7 +598,14 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
           : 'was compacted locally.') +
       ' It is a factual digest of recorded events, not the previous model\'s own words.',
     `Session: ${oneLine(session.title)} (${session.id}) · ${users.length} user turns · ${session.events} events · ~${session.estimatedTokens} tokens`
-  ].join('\n');
+  ];
+  if (projectLine) headerLines.push(projectLine);
+  if (session.provider === 'gemini') {
+    headerLines.push(
+      '# cos-mcp protocol: emit one fenced ```json {"cos_mcp":true,"surface":"core|desktop|plugins","name":"...","arguments":{...}}``` block and end the turn; tool output returns as a ```cos-mcp-result``` user turn.'
+    );
+  }
+  const header = headerLines.join('\n');
   const tail = [
     'NEXT / DO NOT',
     '- Continue the same task from the latest state above; do not restart it or repeat finished work.',
@@ -342,16 +614,30 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
     '- Keep the saved plan current with update_plan and report what you verify.'
   ].join('\n');
   const headings = {
-    goal: '## Original goal', requests: '## Later user requests (oldest first)', plan: '## Plan progress',
-    files: '## Files changed (successful edits)', git: '## Working tree status (git status --short)',
-    tools: '## Recent tool outcomes (oldest first)', agents: '## Sub-agent activity',
+    goal: '## Original goal',
+    constraints: '## Standing constraints',
+    requests: '## Later user requests (oldest first)',
+    plan: '## Plan progress',
+    files: '## Files changed (successful edits)',
+    readFiles: '## Key files read',
+    git: '## Working tree status (git status --short)',
+    verification: '## Verification receipts',
+    risks: '## Unresolved failures & risks',
+    tools: '## Recent tool outcomes (oldest first)',
+    agents: '## Sub-agent activity',
+    decisions: '## Decisions & rejected approaches',
     conclusions: '## Latest assistant conclusions (oldest first)'
   } as const;
   const omitted: string[] = [];
 
+  const constraintLines = extractStandingConstraints(users);
   const rawRequestLines = users.slice(1).map(event => `- ${oneLine(authoredText(event, event.message.text))}`);
   const rawPlan = planProgress(plan).trim();
-  const fileLines = changedFiles(tools);
+  const { lines: fileLines, paths: changedPathSet } = changedFilesInfo(tools);
+  const readFileLines = keyReadFiles(tools, changedPathSet);
+  const verificationLines = extractVerificationReceipts(tools);
+  const riskLines = extractUnresolvedFailures(tools, chatErrors);
+  const decisionLines = extractDecisionsAndRejections(conclusions);
   const ordinaryTools = tools.filter(event => event.call.tool !== 'agents');
   const toolDocLines: string[] = [];
   if (effectiveCapabilities(getConfig()).read && getConfig().sessions.record) {
@@ -368,13 +654,22 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
     try {
       const roster = swarmStateForCaller({ conversationId: sourceConversationId });
       const activeWorkers = roster.agents
-        .filter(worker => worker.role === 'worker' && !TERMINAL_AGENT_STATES.has(worker.state))
+        .filter(worker => worker.role === 'worker' && (!TERMINAL_AGENT_STATES.has(worker.state) || worker.revivable === true))
         .sort((a, b) => a.id.localeCompare(b.id));
       for (const worker of activeWorkers) {
         const provider = worker.provider ?? 'chatgpt';
-        const label = worker.label ? `, ${oneLine(worker.label)}` : '';
-        const task = worker.task ? `: ${clip(oneLine(worker.task), 100)}` : '';
-        rosterLines.push(`- Active worker ${worker.id} (${provider}, ${worker.state}${label})${task}`);
+        const prefix = worker.state === 'sleeping' ? 'Sleeping worker' : 'Active worker';
+        const meta = [
+          provider,
+          worker.state,
+          worker.label ? oneLine(worker.label) : '',
+          worker.revivable ? 'revivable' : (worker.state === 'sleeping' ? 'not revivable' : ''),
+          typeof worker.contextTokens === 'number' && worker.contextTokens > 0 ? `~${Math.round(worker.contextTokens)} tokens` : ''
+        ].filter(Boolean).join(', ');
+        const taskPart = worker.task ? `task: ${clip(oneLine(worker.task), 90)}` : '';
+        const resultPart = worker.result?.trim() ? `last result: ${clip(oneLine(worker.result), 110)}` : '';
+        const detail = [taskPart, resultPart].filter(Boolean).join(' | ');
+        rosterLines.push(`- ${prefix} ${worker.id} (${meta})${detail ? `: ${detail}` : ''}`);
       }
     } catch {
       // Caller has no active swarm family or swarm is unavailable.
@@ -387,12 +682,17 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
   const rawGitLines = await readGitStatusLines(session.projectId, options.includeGitStatus);
 
   const activeHeadings: Array<keyof typeof headings> = ['goal'];
+  if (constraintLines.length) activeHeadings.push('constraints');
   if (rawRequestLines.length) activeHeadings.push('requests');
   if (rawPlan) activeHeadings.push('plan');
   if (fileLines.length) activeHeadings.push('files');
+  if (readFileLines.length) activeHeadings.push('readFiles');
   if (rawGitLines.length) activeHeadings.push('git');
+  if (verificationLines.length) activeHeadings.push('verification');
+  if (riskLines.length) activeHeadings.push('risks');
   if (allToolLines.length) activeHeadings.push('tools');
   if (rosterLines.length || rawAgentLines.length) activeHeadings.push('agents');
+  if (decisionLines.length) activeHeadings.push('decisions');
   if (conclusions.length) activeHeadings.push('conclusions');
 
   const fixed = header.length + tail.length + 2 +
@@ -421,22 +721,32 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
   const latestNatural = rawLatest.length;
   const needs: Record<WeightedSection, number> = {
     goal: goalSource.length,
+    constraints: constraintLines.length ? constraintLines.join('\n').length : 0,
     requests: rawRequestLines.length ? rawRequestLines.join('\n').length : 0,
     plan: rawPlan.length,
     files: fileLines.length ? fileLines.join('\n').length : 0,
+    readFiles: readFileLines.length ? readFileLines.join('\n').length : 0,
+    verification: verificationLines.length ? verificationLines.join('\n').length : 0,
+    risks: riskLines.length ? riskLines.join('\n').length : 0,
     tools: allToolLines.length ? allToolLines.join('\n').length : 0,
     agents: rosterNatural + historyNatural + (rosterNatural > 0 && historyNatural > 0 ? 1 : 0),
+    decisions: decisionLines.length ? decisionLines.join('\n').length : 0,
     conclusions: earlierNatural + latestNatural + (earlierNatural > 0 && latestNatural > 0 ? 2 : 0)
   };
   const alloc = waterFill(needs, Math.max(0, room - gitText.length));
 
   const goal = clip(goalSource, alloc.goal);
+  const constraints = boundedList(constraintLines, alloc.constraints, 'constraints');
   const requestLines = needs.requests <= alloc.requests
     ? rawRequestLines
     : rawRequestLines.map(line => clip(line, Math.max(120, Math.floor(alloc.requests / 3))));
   const requests = boundedList(requestLines, alloc.requests, 'requests');
   const files = boundedList(fileLines, alloc.files, 'files');
+  const readFiles = boundedList(readFileLines, alloc.readFiles, 'read files');
+  const verification = boundedList(verificationLines, alloc.verification, 'verification runs');
+  const risks = boundedList(riskLines, alloc.risks, 'failures');
   const toolLines = boundedList(allToolLines, alloc.tools, 'tool calls');
+  const decisions = boundedList(decisionLines, alloc.decisions, 'decisions');
 
   const agentCap = alloc.agents;
   let rosterBlock = '';
@@ -491,12 +801,17 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
 
   const body = ([
     ['goal', goal],
+    ['constraints', constraints],
     ['requests', requests],
     ['plan', clip(rawPlan, alloc.plan)],
     ['files', files],
+    ['readFiles', readFiles],
     ['git', gitText],
+    ['verification', verification],
+    ['risks', risks],
     ['tools', toolLines],
     ['agents', agents],
+    ['decisions', decisions],
     ['conclusions', conclusionText]
   ] as const).filter(([, text]) => text).map(([section, text]) => `${headings[section]}\n${text}`);
   let text = [header, ...body, ...(documentSection ? [documentSection] : []), tail].join('\n\n');
@@ -517,12 +832,18 @@ export async function synthesizeLocalHistoryBrief(
   options: LocalHandoffOptions = {}
 ): Promise<LocalHandoffResult> {
   const reason = options.reason ?? 'manual';
+  const session = await getSession(sessionId);
+  if (!session) throw new Error(`Session ${sessionId} does not exist`);
+  const geminiPrefixChars = session.provider === 'gemini'
+    ? resolveGeminiPrefixCeiling(session, options)
+    : undefined;
   const brief = await buildLocalHistoryBrief(sessionId, { ...options, reason });
   const handoff = await prepareHandoff({
     sessionId,
     text: brief.text,
     preserveBody: brief.preservesDocuments,
     notes: [`local-history synthesis (${reason})`, ...brief.omitted],
+    ...(geminiPrefixChars !== undefined ? { geminiPrefixChars } : {}),
     ...(options.continuation ? {
       continuationToken: options.continuation.token,
       sourceConversationId: options.continuation.sourceConversationId,

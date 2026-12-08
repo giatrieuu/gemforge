@@ -16,12 +16,23 @@ export interface SearchWorkerDocRow {
   text: string;
 }
 
+export interface SearchWorkerStats {
+  memoryUsage: NodeJS.MemoryUsage;
+  resourceUsage: NodeJS.ResourceUsage;
+  docCount: number;
+  epoch: number;
+}
+
 interface WorkerResponse {
   reqId: number;
   ok: boolean;
   unavailable?: boolean;
   truncated?: boolean;
   rows?: Array<[string, string]>;
+  memoryUsage?: NodeJS.MemoryUsage;
+  resourceUsage?: NodeJS.ResourceUsage;
+  docCount?: number;
+  epoch?: number;
 }
 
 const INLINE_WORKER_SOURCE = `'use strict';
@@ -43,6 +54,7 @@ let insertFts = null;
 let deleteFtsByRowid = null;
 let upsertMeta = null;
 let deleteMeta = null;
+let countMeta = null;
 let queryFts = null;
 let available = false;
 
@@ -62,6 +74,7 @@ try {
       'ON CONFLICT(id) DO UPDATE SET stamp = excluded.stamp, row_id = excluded.row_id'
     );
     deleteMeta = db.prepare('DELETE FROM doc_meta WHERE id = ?');
+    countMeta = db.prepare('SELECT COUNT(*) AS count FROM doc_meta');
     queryFts = db.prepare('SELECT id, stamp FROM fts_docs WHERE fts_docs MATCH ? LIMIT ?');
     available = true;
   }
@@ -167,6 +180,19 @@ if (parentPort) {
           parentPort.postMessage({ reqId, ok: true, truncated: false, rows });
           return;
         }
+        case 'stats': {
+          const row = countMeta.get();
+          const docCount = row && typeof row.count === 'number' ? row.count : Number(row && row.count ? row.count : 0);
+          parentPort.postMessage({
+            reqId,
+            ok: true,
+            memoryUsage: process.memoryUsage(),
+            resourceUsage: process.resourceUsage(),
+            docCount,
+            epoch: Number(msg.epoch) || 0
+          });
+          return;
+        }
         default:
           parentPort.postMessage({ reqId, ok: false });
       }
@@ -190,6 +216,11 @@ const pending = new Map<number, (res: WorkerResponse | null) => void>();
  */
 export function currentSearchWorkerEpoch(): number {
   return worker && !workerUnavailable ? workerEpoch : 0;
+}
+
+/** True when `node:sqlite` / worker creation failed permanently on this runtime. */
+export function isSearchWorkerUnavailable(): boolean {
+  return workerUnavailable;
 }
 
 function failAllPending(): void {
@@ -224,16 +255,16 @@ function ensureWorker(): Worker | null {
       if (worker === instance) {
         worker = null;
         if (workerEpoch === instanceEpoch) workerEpoch += 1;
+        workerUnavailable = true;
+        failAllPending();
       }
-      workerUnavailable = true;
-      failAllPending();
     });
     instance.on('exit', () => {
       if (worker === instance) {
         worker = null;
         if (workerEpoch === instanceEpoch) workerEpoch += 1;
+        failAllPending();
       }
-      failAllPending();
     });
     worker = instance;
     return instance;
@@ -285,6 +316,51 @@ export async function deleteSearchWorkerDoc(id: string): Promise<void> {
 export async function resetSearchWorker(): Promise<void> {
   if (!worker) return;
   await sendRequest({ op: 'reset' });
+}
+
+/** Returns live memory/CPU/document telemetry from the active search worker, or `null` if none is running. */
+export async function getSearchWorkerStats(): Promise<SearchWorkerStats | null> {
+  if (workerUnavailable || !worker) return null;
+  const instance = worker;
+  const epochBefore = workerEpoch;
+  const res = await sendRequest({ op: 'stats', epoch: epochBefore });
+  if (
+    !res ||
+    !res.ok ||
+    res.unavailable ||
+    !res.memoryUsage ||
+    !res.resourceUsage ||
+    typeof res.docCount !== 'number' ||
+    worker !== instance ||
+    workerEpoch !== epochBefore
+  ) {
+    return null;
+  }
+  return {
+    memoryUsage: res.memoryUsage,
+    resourceUsage: res.resourceUsage,
+    docCount: res.docCount,
+    epoch: epochBefore
+  };
+}
+
+/**
+ * Test seam: forcefully terminates the live SQLite FTS5 worker thread to simulate a mid-batch
+ * crash. Bumps `workerEpoch`, fails pending requests cleanly, and leaves `workerUnavailable`
+ * false so the next query/upsert respawns cleanly.
+ */
+export async function terminateSearchWorkerForTests(): Promise<void> {
+  const instance = worker;
+  if (!instance) return;
+  const instanceEpoch = workerEpoch;
+  worker = null;
+  if (workerEpoch === instanceEpoch) workerEpoch += 1;
+  failAllPending();
+  try {
+    await instance.terminate();
+  } catch {
+    // Worker may already be exiting.
+  }
 }
 
 /**

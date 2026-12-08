@@ -23,7 +23,14 @@ export interface InboundTiming {
   calls: number;
   phases: Record<InboundPhase, number>;
 }
-const store = new AsyncLocalStorage<{ requestId: string | null; timing?: InboundTiming; publication?: OutputPublication; providerRequest: boolean; localBridge: boolean }>();
+const store = new AsyncLocalStorage<{
+  requestId: string | null;
+  timing?: InboundTiming;
+  publication?: OutputPublication;
+  providerRequest: boolean;
+  localBridge: boolean;
+  signal?: AbortSignal;
+}>();
 
 /** Fixed-size, process-local numbers only: no payload, credential, path or chat identity. */
 export function createInboundTiming(): InboundTiming {
@@ -57,11 +64,20 @@ export function formatInboundTiming(timing: InboundTiming): string {
 }
 
 /** Runs `body` with the request id of the HTTP request currently being served. */
-export function withInboundRequestId<T>(requestId: string | null, body: () => T, timing?: InboundTiming, publication?: OutputPublication, providerRequest = false, localBridge = false): T {
-  return store.run({ requestId, timing, publication, providerRequest, localBridge }, body);
+export function withInboundRequestId<T>(
+  requestId: string | null,
+  body: () => T,
+  timing?: InboundTiming,
+  publication?: OutputPublication,
+  providerRequest = false,
+  localBridge = false,
+  signal?: AbortSignal
+): T {
+  return store.run({ requestId, timing, publication, providerRequest, localBridge, signal }, body);
 }
 export function inboundProviderRequest(): boolean { return store.getStore()?.providerRequest === true; }
 export function inboundIsLocalBridge(): boolean { return store.getStore()?.localBridge === true; }
+export function inboundSignal(): AbortSignal | undefined { return store.getStore()?.signal; }
 
 /** Shared by calls in one HTTP response; socket completion alone is not a remote receipt. */
 export function inboundPublication(): OutputPublication | undefined {

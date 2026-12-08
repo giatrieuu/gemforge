@@ -118,6 +118,14 @@ export interface CallContext {
    */
   outcome: ToolOutcome | null;
   evidence: CallEvidence;
+  /** Transport-level cancellation signal (HTTP disconnect / MCP request cancellation). */
+  signal?: AbortSignal;
+  /** App-level wait cancellation signal (stop/block/clear/shutdown). */
+  waitSignal?: AbortSignal;
+  /** Internal per-call interrupt controller owned by dispatch/trackInFlight. */
+  interruptController?: AbortController;
+  /** Monotonic abort generation at call admission for late-attribution races. */
+  abortEpoch?: number;
   /**
    * An agent whose chat this call would identify, if the recorder can place the call.
    *
@@ -172,6 +180,10 @@ export function runInCallContext<T>(context: CallContext, fn: () => T): T {
 const running = new Set<CallContext>();
 const settling = new Set<CallContext>();
 let inFlightRequests = 0;
+let abortGeneration = 0;
+const conversationAbortGen = new Map<string, number>();
+const MAX_CONVERSATION_ABORT_GENS = 256;
+const combinedSignals = new WeakMap<CallContext, { a: AbortSignal; b: AbortSignal; combined: AbortSignal }>();
 const runningListeners = new Set<(conversationId: string) => void>();
 
 /** Subscribes to exact-owner running tool count transitions so `/activity` can refresh promptly. */
@@ -303,6 +315,9 @@ export async function trackMcpRequest<T>(fn: () => Promise<T>): Promise<T> {
  * part-way through the call is charged correctly from that moment on.
  */
 export async function trackInFlight<T>(context: CallContext, fn: () => Promise<T>): Promise<T> {
+  context.interruptController ??= new AbortController();
+  context.waitSignal ??= context.interruptController.signal;
+  if (context.abortEpoch === undefined) context.abortEpoch = abortGeneration;
   running.add(context);
   notifyRunningChange(context);
   try {
@@ -310,6 +325,41 @@ export async function trackInFlight<T>(context: CallContext, fn: () => Promise<T
   } finally {
     running.delete(context);
     notifyRunningChange(context);
+  }
+}
+
+/** Aborts this call's interrupt controller if its conversation was interrupted after call admission. */
+export function checkCallAbortForConversation(context: CallContext, conversationId: string | null): void {
+  if (!conversationId) return;
+  const abortedAt = conversationAbortGen.get(conversationId);
+  if (abortedAt !== undefined && context.abortEpoch !== undefined && context.abortEpoch < abortedAt) {
+    if (!context.interruptController?.signal.aborted) {
+      context.interruptController?.abort(new Error('conversation_interrupted'));
+    }
+  }
+}
+
+/**
+ * Aborts in-flight tool waits for one conversation (or all running calls when omitted).
+ * Used on Stop, Block, swarm clear/end, and app shutdown so blocked waits unwind immediately.
+ */
+export function abortRunningToolWaits(conversationId?: string): void {
+  const gen = ++abortGeneration;
+  if (conversationId !== undefined) {
+    conversationAbortGen.delete(conversationId);
+    conversationAbortGen.set(conversationId, gen);
+    if (conversationAbortGen.size > MAX_CONVERSATION_ABORT_GENS) {
+      const oldest = conversationAbortGen.keys().next().value;
+      if (oldest !== undefined) conversationAbortGen.delete(oldest);
+    }
+  }
+  const reason = new Error(conversationId ? 'conversation_interrupted' : 'tool_waits_aborted');
+  for (const call of running) {
+    if (conversationId === undefined || exactOwner(call) === conversationId) {
+      if (!call.interruptController?.signal.aborted) {
+        call.interruptController?.abort(reason);
+      }
+    }
   }
 }
 
@@ -353,10 +403,40 @@ export function sentResults(conversationId: string, since: number, graceMs: numb
 
 export function resetReleasedCallsForTests(): void {
   released.clear();
+  conversationAbortGen.clear();
 }
 
 export function currentCall(): CallContext | null {
   return storage.getStore() ?? null;
+}
+
+/**
+ * App-level wait cancellation signal (stop/block/clear/shutdown).
+ * Used for post-commit mutating waits (`agents spawn`/`message`) so an upstream proxy
+ * socket blip does not silently sever an already-committed wait unless explicitly interrupted.
+ */
+export function currentWaitSignal(): AbortSignal | undefined {
+  const store = storage.getStore();
+  if (!store) return undefined;
+  return store.waitSignal ?? store.interruptController?.signal;
+}
+
+/**
+ * Combined cancellation signal (transport HTTP disconnect / MCP cancel + app-level interrupt).
+ * Used for read-only waits (`agents status`), multi-file loops (`read`/`find`), and pre-commit checks.
+ */
+export function currentSignal(): AbortSignal | undefined {
+  const store = storage.getStore();
+  if (!store) return undefined;
+  const transport = store.signal;
+  const wait = store.waitSignal ?? store.interruptController?.signal;
+  if (!transport) return wait;
+  if (!wait || transport === wait) return transport;
+  const cached = combinedSignals.get(store);
+  if (cached && cached.a === transport && cached.b === wait) return cached.combined;
+  const combined = AbortSignal.any([transport, wait]);
+  combinedSignals.set(store, { a: transport, b: wait, combined });
+  return combined;
 }
 
 /** Agent id for the call currently running, or null outside one. */

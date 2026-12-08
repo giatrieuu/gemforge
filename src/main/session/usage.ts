@@ -38,6 +38,7 @@ export function reportedUsageLimits(): ModelUsage[] {
 }
 
 export const GEMINI_USAGE_STATE = 'gemini-usage';
+export const GEMINI_USAGE_STALE_MS = 30 * 60_000;
 const GEMINI_USAGE_STORE_VERSION = 1;
 const MAX_GEMINI_USAGE_SLOTS = 32;
 const GEMINI_RESET_PAST_WINDOW_MS = 86_400_000;
@@ -45,13 +46,14 @@ const GEMINI_RESET_FUTURE_WINDOW_MS = 14 * 86_400_000;
 const GEMINI_OBSERVED_FUTURE_SKEW_MS = 5000;
 
 type GeminiUsageWindowKind = 'five_hour' | 'weekly';
-type GeminiUsageTier = 'pro' | 'ultra';
+type GeminiUsageTier = 'pro' | 'ultra' | 'education';
 
 interface StoredGeminiUsageWindow {
   kind: GeminiUsageWindowKind;
   usedPercent: number;
   resetAt: number | null;
   resetLabel: string | null;
+  observedAt?: number;
 }
 
 interface StoredGeminiUsageSlot {
@@ -80,7 +82,7 @@ const geminiWindowInputSchema = z.object({
 });
 
 const geminiUsageInputSchema = z.object({
-  tier: z.enum(['pro', 'ultra']).nullable().optional(),
+  tier: z.enum(['pro', 'ultra', 'education']).nullable().optional(),
   observedAt: z.number().finite().positive().nullable().optional(),
   windows: z.array(geminiWindowInputSchema).min(1).max(8)
 });
@@ -89,14 +91,15 @@ const persistedGeminiWindowSchema = z.object({
   kind: z.enum(['five_hour', 'weekly']),
   usedPercent: z.number().finite().min(0).max(100),
   resetAt: z.number().finite().positive().nullable(),
-  resetLabel: z.string().max(120).nullable()
+  resetLabel: z.string().max(120).nullable(),
+  observedAt: z.number().finite().positive().optional()
 });
 
 const persistedGeminiSlotSchema = z.object({
   slotKey: z.string().min(1).max(64),
   slotId: z.string().min(1).max(64).nullable(),
   accountLabel: z.string().min(1).max(80).nullable(),
-  tier: z.enum(['pro', 'ultra']).nullable(),
+  tier: z.enum(['pro', 'ultra', 'education']).nullable(),
   observedAt: z.number().finite().positive(),
   windows: z.array(persistedGeminiWindowSchema).min(1).max(4)
 });
@@ -135,9 +138,18 @@ function normalizeGeminiResetLabel(value: string | null | undefined): string | n
   return trimmed ? trimmed.slice(0, 120) : null;
 }
 
-function projectGeminiSlot(slot: StoredGeminiUsageSlot): ModelUsage[] {
+function isGeminiWindowActive(window: StoredGeminiUsageWindow, slotObservedAt: number, now: number): boolean {
+  const windowObservedAt = window.observedAt ?? slotObservedAt;
+  if (window.resetAt !== null && window.resetAt <= now) return false;
+  if (now - windowObservedAt > GEMINI_USAGE_STALE_MS) return false;
+  return true;
+}
+
+function projectGeminiSlot(slot: StoredGeminiUsageSlot, now = Date.now()): ModelUsage[] {
   const model = `Gemini${slot.tier ? ` ${slot.tier.toUpperCase()}` : ''}${slot.accountLabel ? ` (${slot.accountLabel})` : ''}`;
-  const ordered = [...slot.windows].sort((a, b) => (a.kind === 'five_hour' ? 0 : 1) - (b.kind === 'five_hour' ? 0 : 1));
+  const ordered = [...slot.windows]
+    .filter(window => isGeminiWindowActive(window, slot.observedAt, now))
+    .sort((a, b) => (a.kind === 'five_hour' ? 0 : 1) - (b.kind === 'five_hour' ? 0 : 1));
   return ordered.map(window => {
     const usedPercent = Math.round(window.usedPercent * 10) / 10;
     const remainingPercent = Math.max(0, Math.min(100, Math.round((100 - window.usedPercent) * 10) / 10));
@@ -152,8 +164,8 @@ function projectGeminiSlot(slot: StoredGeminiUsageSlot): ModelUsage[] {
       windowSeconds: window.kind === 'weekly' ? 604800 : 18000,
       slotId: slot.slotId,
       accountLabel: slot.accountLabel,
-      tier: slot.tier,
-      observedAt: slot.observedAt
+      tier: slot.tier as ModelUsage['tier'],
+      observedAt: window.observedAt ?? slot.observedAt
     };
   });
 }
@@ -187,6 +199,7 @@ export async function ensureGeminiUsageLoaded(): Promise<void> {
     try {
       const saved = geminiUsageStoreSchema.safeParse(await readDurable(GEMINI_USAGE_STATE));
       if (saved.success) {
+        const now = Date.now();
         for (const slot of saved.data.slots) {
           const existing = geminiUsageBySlot.get(slot.slotKey);
           if (!existing || slot.observedAt > existing.observedAt) {
@@ -194,6 +207,23 @@ export async function ensureGeminiUsageLoaded(): Promise<void> {
               ...slot,
               windows: slot.windows.map(window => ({ ...window }))
             });
+          } else {
+            const byKind = new Map<GeminiUsageWindowKind, StoredGeminiUsageWindow>();
+            for (const savedWindow of slot.windows) {
+              const savedObs = savedWindow.observedAt ?? slot.observedAt;
+              if (isGeminiWindowActive(savedWindow, slot.observedAt, now)) {
+                byKind.set(savedWindow.kind, { ...savedWindow, observedAt: savedObs });
+              }
+            }
+            for (const curWindow of existing.windows) {
+              byKind.set(curWindow.kind, { ...curWindow, observedAt: curWindow.observedAt ?? existing.observedAt });
+            }
+            const merged = (['five_hour', 'weekly'] as const)
+              .map(kind => byKind.get(kind))
+              .filter((entry): entry is StoredGeminiUsageWindow => entry !== undefined);
+            if (merged.length > 0) {
+              geminiUsageBySlot.set(slot.slotKey, { ...existing, windows: merged });
+            }
           }
         }
       }
@@ -207,7 +237,7 @@ export async function ensureGeminiUsageLoaded(): Promise<void> {
 
 export function observeGeminiUsage(
   raw: unknown,
-  meta?: { slotId?: string | null; accountLabel?: string | null; tier?: 'pro' | 'ultra' | null; nonce?: string | null }
+  meta?: { slotId?: string | null; accountLabel?: string | null; tier?: GeminiUsageTier | null; nonce?: string | null }
 ): ModelUsage[] {
   const parsed = geminiUsageInputSchema.parse(raw);
   const now = Date.now();
@@ -218,17 +248,30 @@ export function observeGeminiUsage(
   const slotId = normalizeGeminiSlotId(meta?.slotId);
   const slotKey = slotId ?? 'default';
   const accountLabel = normalizeGeminiAccountLabel(meta?.accountLabel);
-  const metaTier: GeminiUsageTier | null = meta?.tier === 'pro' || meta?.tier === 'ultra' ? meta.tier : null;
+  const metaTier: GeminiUsageTier | null =
+    meta?.tier === 'pro' || meta?.tier === 'ultra' || meta?.tier === 'education' ? meta.tier : null;
   const tier: GeminiUsageTier | null = parsed.tier ?? metaTier;
   const nonce = typeof meta?.nonce === 'string' && meta.nonce.trim() ? meta.nonce.trim().slice(0, 128) : null;
 
+  const existing = geminiUsageBySlot.get(slotKey);
   const byKind = new Map<GeminiUsageWindowKind, StoredGeminiUsageWindow>();
+  // Preserve an unexpired, non-stale sibling window (five_hour or weekly) for the same slot
+  // when a partial /usage scrape reports only one window kind.
+  if (existing) {
+    for (const prevWindow of existing.windows) {
+      const prevObservedAt = prevWindow.observedAt ?? existing.observedAt;
+      if (isGeminiWindowActive(prevWindow, existing.observedAt, now)) {
+        byKind.set(prevWindow.kind, { ...prevWindow, observedAt: prevObservedAt });
+      }
+    }
+  }
   for (const window of parsed.windows) {
     byKind.set(window.kind, {
       kind: window.kind,
       usedPercent: window.usedPercent,
       resetAt: normalizeGeminiResetAt(window.resetAt, now),
-      resetLabel: normalizeGeminiResetLabel(window.resetLabel)
+      resetLabel: normalizeGeminiResetLabel(window.resetLabel),
+      observedAt
     });
   }
   const windows = (['five_hour', 'weekly'] as const)
@@ -236,7 +279,6 @@ export function observeGeminiUsage(
     .filter((entry): entry is StoredGeminiUsageWindow => entry !== undefined);
   if (!windows.length) throw new Error('invalid_gemini_usage_windows');
 
-  const existing = geminiUsageBySlot.get(slotKey);
   let record: StoredGeminiUsageSlot;
   if (existing && observedAt < existing.observedAt) {
     record = existing;
@@ -279,13 +321,22 @@ export function observeGeminiUsage(
     }
   }
 
-  return projectGeminiSlot(record);
+  return projectGeminiSlot(record, now);
 }
 
-/** Durable Gemini `/usage` 5-hour and weekly quota readings across paired slots. */
-export function reportedGeminiUsageLimits(): ModelUsage[] {
+/** Durable Gemini `/usage` 5-hour and weekly quota readings across paired slots (excluding expired/stale). */
+export function reportedGeminiUsageLimits(now = Date.now()): ModelUsage[] {
   const slots = [...geminiUsageBySlot.values()].sort((a, b) => b.observedAt - a.observedAt);
-  return slots.flatMap(slot => projectGeminiSlot(slot));
+  return slots.flatMap(slot => projectGeminiSlot(slot, now));
+}
+
+/** Lightweight O(1) current ChatGPT + Gemini quota limits with zero session disk or JSONL scans. */
+export async function currentUsageLimits(now = Date.now()): Promise<ModelUsage[]> {
+  await ensureGeminiUsageLoaded();
+  const chatgptLimits = limits
+    .filter((entry) => now - entry.observedAt <= FRESH_MS && (entry.resetAt === null || entry.resetAt > now))
+    .map((entry) => ({ ...entry }));
+  return [...chatgptLimits, ...reportedGeminiUsageLimits(now)];
 }
 
 export function pendingGeminiUsageRequest(
@@ -407,10 +458,17 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
   const messages = new Map<string, VerifiedMessage | null>();
   for (const session of sessions) {
     signal?.throwIfAborted();
-    const revision = `${contextTokenCap}:${timezone}:${session.updatedAt}:${session.events}:${session.estimatedTokens}`;
+    const sessionProvider = normalizeChatProvider(session.provider);
+    const fallbackAttribution: Attribution =
+      sessionProvider === 'gemini'
+        ? { model: session.selectedModel?.model || 'gemini', reasoningEffort: session.selectedModel?.reasoningEffort ?? null, assumed: true }
+        : sessionProvider === 'agy'
+          ? { model: session.selectedModel?.model || 'agy', reasoningEffort: session.selectedModel?.reasoningEffort ?? null, assumed: true }
+          : LEGACY;
+    const revision = `${contextTokenCap}:${timezone}:${sessionProvider}:${session.selectedModel?.model ?? ''}:${session.updatedAt}:${session.events}:${session.estimatedTokens}`.slice(0, 200);
     let cached = dayCache.get(session.id);
     if (cached?.revision !== revision) {
-      if (session.toolCalls === 0 && (session.userMessages === 0 || (normalizeChatProvider(session.provider) !== 'chatgpt' && (session.chatIds?.length ?? 0) <= 1))) {
+      if (session.toolCalls === 0 && (session.userMessages === 0 || (sessionProvider !== 'chatgpt' && (session.chatIds?.length ?? 0) <= 1))) {
         rebuilt++;
         dirty = true;
         cached = { revision, days: new Map(), messages: [] };
@@ -423,7 +481,7 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
         const perDay = new Map<string, Map<string, UsageModelTokens>>();
         let context = 0;
         let conversation: string | null = null;
-        let selected = LEGACY;
+        let selected = fallbackAttribution;
         const calls: Array<{ day: string; attribution: Attribution }> = [];
         const countedCalls = new Set<string>();
         const verified: VerifiedMessage[] = [];
@@ -436,7 +494,7 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
             mergeModels(totals, [{ ...call.attribution, tokens: billingContext / 2 }]);
             perDay.set(call.day, totals);
           }
-          calls.length = 0; context = 0; selected = LEGACY;
+          calls.length = 0; context = 0; selected = fallbackAttribution;
         };
         const events = await readSessionUsageEvents(session.id);
         signal?.throwIfAborted();
@@ -474,7 +532,7 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
           }
           // Recorded selection belongs to this frontend history, never a mutable
           // global picker or a worker's requested-but-unconfirmed spawn setting.
-          if (event.kind === 'user_message' && !event.messageId?.startsWith('input:')) selected = LEGACY;
+          if (event.kind === 'user_message' && !event.messageId?.startsWith('input:')) selected = fallbackAttribution;
           if (event.kind !== 'user_message' || !event.messageId?.startsWith('input:')) selected = attribution(event, selected);
           context += eventTokens(event);
           if (event.kind !== 'tool_call') continue;
@@ -534,7 +592,7 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
   return {
     contextTokenCap,
     messages: { through, days: [...messageDays.values()].sort((a, b) => a.date.localeCompare(b.date)) },
-    limits: [...chatgptLimits, ...reportedGeminiUsageLimits()],
+    limits: [...chatgptLimits, ...reportedGeminiUsageLimits(now)],
     days: [...days].sort(([a], [b]) => a.localeCompare(b)).map(([date, rows]) => ({ date, tokens: [...rows.values()].reduce((sum, row) => sum + row.tokens, 0), models: [...rows.values()] })),
     models: [...models.values()],
     projects: [...projects].map(([projectId, rows]) => ({ projectId, tokens: [...rows.values()].reduce((sum, row) => sum + row.tokens, 0), models: [...rows.values()] })).sort((a, b) => b.tokens - a.tokens),

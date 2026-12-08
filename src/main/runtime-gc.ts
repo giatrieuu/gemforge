@@ -1,5 +1,6 @@
 import type { AgentInfo } from '../shared/session.js';
 import { agentInfoForOwnedConversation } from './agents.js';
+import { pruneBridgeRuntimeCaches } from './bridge.js';
 import { unifiedExecManager } from './codex/manager.js';
 import {
   backgroundExecObligations,
@@ -45,6 +46,7 @@ export interface AgentRuntimeGcDependencies {
   terminateProcess(processId: number): Promise<boolean>;
   recordNote(sessionId: string, text: string): Promise<void>;
   logInfo(message: string): void;
+  pruneBridgeRuntimeCaches?: (now: number) => void;
 }
 
 export interface AgentRuntimeGcSummary {
@@ -72,7 +74,8 @@ const defaultDependencies: AgentRuntimeGcDependencies = {
   noteExecOwner,
   terminateProcess: (processId) => unifiedExecManager.terminateProcess(processId),
   recordNote,
-  logInfo
+  logInfo,
+  pruneBridgeRuntimeCaches
 };
 
 let timer: NodeJS.Timeout | null = null;
@@ -154,6 +157,11 @@ export async function sweepAgentRuntimeGc(
   now = Date.now(),
   dependencies: AgentRuntimeGcDependencies = defaultDependencies
 ): Promise<AgentRuntimeGcSummary> {
+  try {
+    dependencies.pruneBridgeRuntimeCaches?.(now);
+  } catch (error) {
+    logWarn(`bridge runtime cache prune failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
   const cutoff = now - AGENT_RUNTIME_RETENTION_MS;
   const summary = emptySummary();
   if (!dependencies.enabled()) return summary;

@@ -2774,7 +2774,7 @@ input[readonly] {
 
 /* ------------------------------------------------------- session list */
 
-.sess { position: relative; display: flex; align-items: center; min-height: 36px; padding: 7px 10px; margin: 2px 0; border-radius: 8px; cursor: pointer; }
+.sess { position: relative; display: flex; align-items: center; min-height: 36px; padding: 7px 10px; margin: 2px 0; border-radius: 8px; cursor: pointer; contain: layout style; }
 .sess:hover, .sess.is-pointed, .sess.is-sel { background: var(--hover); }
 /* Date headings in a chat list (#1919): quiet text on the rows' text edge, no count or icon. The
    first one sits close under its list's heading; later ones keep a little air above. */
@@ -2947,6 +2947,7 @@ input[readonly] {
   grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   padding: 7px 0;
+  contain: style;
 }
 
 .ev > time {
@@ -4304,7 +4305,7 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
 .sidebar-sessions h2 .btn .ico { --ico: 14px; }
 .sess-top { gap: 5px; }
 .sess-top .session-status { order: -1; }
-.tool-group { color: var(--faint); margin: 4px 0; }
+.tool-group { color: var(--faint); margin: 4px 0; contain: style; }
 .tool-group > summary { display: flex; align-items: center; gap: 8px; list-style: none; cursor: pointer; font-size: var(--activity-size); min-height: var(--activity-row); width: fit-content; max-width: 100%; }
 .tool-group > summary::-webkit-details-marker, .agent-communication > summary::-webkit-details-marker { display: none; }
 .activity-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
@@ -4320,7 +4321,7 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
 .routine-count { flex: none; color: var(--faint); font: 11px var(--mono); }
 .routine-activity-body { padding-left: 18px; border-left: 1px solid var(--line); margin-left: 12px; }
 .routine-activity:not([open]) > .routine-activity-body { display: none; }
-.tool-group-body { padding: 4px 0 0 0; }
+.tool-group-body { padding: 4px 0 0 0; contain: style; }
 /* Edit & resubmit (#365): the conversation an edit replaced, folded under the edited question. Open,
    it reads as a side branch: indented on a guide line, like routine activity, and a little quieter. */
 .earlier-version > .tool-group-body { padding: 4px 0 4px 18px; margin-left: 7px; border-left: 1px solid var(--line); }

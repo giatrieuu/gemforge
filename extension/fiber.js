@@ -1235,7 +1235,7 @@
    * with different labels (a transition/reparent race), that scan is ambiguous and emits
    * neither version. The next stable scan reconciles it.
    */
-  function nativeActivitiesOf(sections, messages, exactThoughtRows) {
+  function nativeActivitiesOf(sections, messages, exactThoughtRows, connectorRowSet = null) {
     const thoughtIds = new Set();
     const thoughtOrder = new Map();
     for (let at = 0; at < messages.length; at++) {
@@ -1247,6 +1247,17 @@
       }
     }
     if (thoughtIds.size === 0) return { events: [], notifications: [] };
+
+    const isConnectorRelated = (row) => {
+      if (connectorRowSet) {
+        if (connectorRowSet.size === 0) return false;
+        for (const connector of connectorRowSet) {
+          if (connector === row || row.contains?.(connector) || connector.contains?.(row)) return true;
+        }
+        return false;
+      }
+      return Boolean((row.querySelector && row.querySelector(CONNECTOR)) || (row.closest && row.closest(CONNECTOR)));
+    };
 
     const held = [];
     const notificationIds = new Set();
@@ -1277,7 +1288,7 @@
         const row = rows[at];
         try {
           if (row.closest && row.closest(OWN_SURFACES)) continue;
-          if ((row.querySelector && row.querySelector(CONNECTOR)) || (row.closest && row.closest(CONNECTOR))) continue;
+          if (isConnectorRelated(row)) continue;
           if (row.querySelector && row.querySelector(MARKDOWN)) continue;
         } catch {
           continue;
@@ -2773,10 +2784,39 @@
     };
   }
 
-  function turnsOf(scanToken) {
+  const stampedFiberNodes = new Set();
+  const stampedConnectorRows = new Set();
+  let initialStaleSweepDone = false;
+  let initialConnectorSweepDone = false;
+  const STALE_STAMP_SELECTOR =
+    '[data-clf-fiber-turn], [data-clf-fiber-message], [data-clf-fiber-thought], ' +
+    '[data-clf-fiber-image], [data-clf-fiber-image-source], [data-clf-fiber-user], ' +
+    '[data-clf-fiber-first], [data-clf-shell-running], [data-clf-temporary-chat]';
+
+  function turnsOf(scanToken, connectorRowSet = null, deferWrites = false) {
     const out = [];
     let sections;
     try {
+      const keptByParent = new Map();
+      const pageHidden = new Map();
+      const isSectionOnKeptPage = (section) => {
+        if (section.hasAttribute?.('data-app-shell-page-surface')) return onKeptPage(section);
+        const parent = section.parentElement;
+        if (!parent) return false;
+        if (keptByParent.has(parent)) return keptByParent.get(parent);
+        let hidden = false;
+        for (let page = parent.closest?.('[data-app-shell-page-surface]'); page;
+          page = page.parentElement?.closest('[data-app-shell-page-surface]')) {
+          let pageNone = pageHidden.get(page);
+          if (pageNone === undefined) {
+            pageNone = getComputedStyle(page).display === 'none';
+            pageHidden.set(page, pageNone);
+          }
+          if (pageNone) { hidden = true; break; }
+        }
+        keptByParent.set(parent, hidden);
+        return hidden;
+      };
       sections = [...document.querySelectorAll(TURN_SECTION)].filter(section => {
         if (section.matches?.(SEARCH_TURN_ANCHOR) && section.closest?.(SHELL_TURN)) return false;
         if (section.matches?.(LEGACY_TURN_SECTION) && section.parentElement?.closest?.(LEGACY_TURN_SECTION)) return false;
@@ -2786,10 +2826,10 @@
           : section.closest?.('[data-content-search-unit-key]');
         return !section.closest(`${OWN_SURFACES},.markdown,[data-markdown-text-style],[contenteditable],form,[role="dialog"],[role="menu"],nav,aside`) &&
           !insideSearchUnit &&
-          !onKeptPage(section);
+          !isSectionOnKeptPage(section);
       });
     } catch {
-      return out;
+      return deferWrites ? { turns: out, applyStamps: () => {} } : out;
     }
     // A descriptor index is valid for one scan only. Stale stamps must disappear when a
     // still-mounted section becomes unreadable, but clearing every stamp up front is not
@@ -2804,6 +2844,8 @@
     const desiredFirstStamps = new Map();
     const desiredThoughtStamps = new Map();
     const desiredImageStamps = new Map();
+    const desiredShellRunning = new Map();
+    const desiredTemporaryChat = new Map();
     const groups = [];
     for (let at = 0; at < sections.length; at++) {
       const section = sections[at];
@@ -2939,7 +2981,7 @@
           const domAssistant = domShellAssistantFallback(section, group.turnId, at, turnBudget, conversation.conversationId, renderedMessages, exactAnchors);
           if (domAssistant) {
             renderedMessages.push(domAssistant.message);
-            if (!endMessageId && !domStopVisible() && (!shell || shell.entry.turn.status === 'complete')) {
+            if (!endMessageId && !domStopVisible() && shell && shell.entry.turn.status === 'complete') {
               endMessageId = domAssistant.message.rawMessageId;
             }
             if (domAssistant.anchor && !conversation.conflict) exactAnchors.set(domAssistant.anchor, domAssistant.message.rawMessageId);
@@ -2952,7 +2994,7 @@
           !turnBudget.truncated &&
           before > 0
         );
-        const nativeActivities = shell ? shellPublicActivity(shell, metadata, renderedMessages, turnBudget, section, exactAnchors) : nativeActivitiesOf(group.sections, messages, exactThoughtRows);
+        const nativeActivities = shell ? shellPublicActivity(shell, metadata, renderedMessages, turnBudget, section, exactAnchors) : nativeActivitiesOf(group.sections, messages, exactThoughtRows, connectorRowSet);
         responseBudget.remaining -= before - turnBudget.remaining;
         const generatedImages = generatedImagesOf(group.sections, messages, exactImageNodes, shell?.images);
         const activities = nativeActivities.events;
@@ -3029,9 +3071,9 @@
           if (!conversation.conflict && !userSlot && !users.length && shell.place?.parentId === 'root' &&
               shell.entry.turn.status === 'in_progress') desiredFirstStamps.set(section, `${scanToken}:${index}`);
           // Busy hint only, never a completion receipt or a Stop action target.
+          // Deferred into the post-read write phase to avoid layout thrashing mid-loop.
           const running = shell.entry.turn.status === 'in_progress' ? location.pathname : null;
-          if (running && section.getAttribute('data-clf-shell-running') !== running) section.setAttribute('data-clf-shell-running', running);
-          else if (!running) section.removeAttribute('data-clf-shell-running');
+          if (running) desiredShellRunning.set(section, running);
           /*
            * Whether this is a temporary chat, said by the page's own state rather than read off
            * an icon.
@@ -3048,8 +3090,7 @@
            * stamp at all, so the glyph remains the proof where React says nothing.
            */
           const temporary = shell.entry.isTemporaryChat === true ? location.pathname : null;
-          if (temporary && section.getAttribute('data-clf-temporary-chat') !== temporary) section.setAttribute('data-clf-temporary-chat', temporary);
-          else if (!temporary) section.removeAttribute('data-clf-temporary-chat');
+          if (temporary) desiredTemporaryChat.set(section, temporary);
         }
         if (!conversation.conflict) for (const [node, id] of exactAnchors) {
           desiredMessageStamps.set(node, `${scanToken}:${index}:${encodeURIComponent(id)}`);
@@ -3072,115 +3113,106 @@
       // content.js will simply leave local turn ownership unset when the page turn id is null.
       if (entry) out.push(entry);
     }
-    const selectedSections = new Set();
-    for (const at of selected) {
-      const group = groups[at];
-      if (!group) continue;
-      if (group.fiberSection) selectedSections.add(group.fiberSection);
-      for (const section of group.sections) if (section) selectedSections.add(section);
-    }
-    for (const section of selectedSections) {
-      try {
-        if (!section || !section.getAttribute) continue;
-        for (const node of section.querySelectorAll(`[data-clf-fiber-message], [data-content-search-unit-key], [data-chatgpt-search-unit-key], [data-message-author-role], [data-markdown-text-style="assistant-message"], ${MARKDOWN}`)) {
-          const wantedMessage = desiredMessageStamps.get(node);
-          const currentMessage = node.getAttribute('data-clf-fiber-message');
-          if (wantedMessage === undefined) {
-            if (currentMessage !== null) node.removeAttribute('data-clf-fiber-message');
-          } else if (currentMessage !== wantedMessage) node.setAttribute('data-clf-fiber-message', wantedMessage);
+    const applyStamps = () => {
+      const setStamp = (node, attr, value) => {
+        try {
+          if (!node || !node.getAttribute || !node.setAttribute) return;
+          if (node.getAttribute(attr) !== value) node.setAttribute(attr, value);
+          stampedFiberNodes.add(node);
+        } catch {
+          // One hostile/stale DOM node must not cost the remaining turns their evidence.
         }
-        for (const node of section.querySelectorAll(`${TOOL}, [data-clf-fiber-thought]`)) {
-          const wantedThought = desiredThoughtStamps.get(node);
-          const currentThought = node.getAttribute('data-clf-fiber-thought');
-          if (wantedThought === undefined) {
-            if (currentThought !== null) node.removeAttribute('data-clf-fiber-thought');
-          } else if (currentThought !== wantedThought) node.setAttribute('data-clf-fiber-thought', wantedThought);
-        }
-        for (const node of section.querySelectorAll(`${GENERATED_IMAGE}, [data-clf-fiber-image]`)) {
-          const wantedImage = desiredImageStamps.get(node);
-          const currentImage = node.getAttribute('data-clf-fiber-image');
-          if (wantedImage === undefined) {
-            if (currentImage !== null) node.removeAttribute('data-clf-fiber-image');
-          } else if (currentImage !== wantedImage) node.setAttribute('data-clf-fiber-image', wantedImage);
-          const blobSource = wantedImage !== undefined && (node.currentSrc || node.src)?.startsWith('blob:')
+      };
+      for (const [node, wanted] of desiredMessageStamps) setStamp(node, 'data-clf-fiber-message', wanted);
+      for (const [node, wanted] of desiredThoughtStamps) setStamp(node, 'data-clf-fiber-thought', wanted);
+      for (const [node, wanted] of desiredImageStamps) {
+        setStamp(node, 'data-clf-fiber-image', wanted);
+        try {
+          if (!node || !node.getAttribute) continue;
+          const blobSource = (node.currentSrc || node.src)?.startsWith('blob:')
             ? node.currentSrc || node.src : null;
           if (blobSource === null) {
             if (node.getAttribute('data-clf-fiber-image-source') !== null) node.removeAttribute('data-clf-fiber-image-source');
           } else if (node.getAttribute('data-clf-fiber-image-source') !== blobSource) {
             node.setAttribute('data-clf-fiber-image-source', blobSource);
           }
+        } catch {
+          // One hostile/stale DOM node must not cost the remaining turns their evidence.
         }
-        if (!desiredTurnStamps.has(section)) {
-          if (section.getAttribute('data-clf-shell-running') !== null) section.removeAttribute('data-clf-shell-running');
-          if (section.getAttribute('data-clf-temporary-chat') !== null) section.removeAttribute('data-clf-temporary-chat');
+      }
+      for (const [node, wanted] of desiredUserStamps) setStamp(node, 'data-clf-fiber-user', wanted);
+      for (const [node, wanted] of desiredFirstStamps) setStamp(node, 'data-clf-fiber-first', wanted);
+      for (const [node, wanted] of desiredTurnStamps) setStamp(node, 'data-clf-fiber-turn', wanted);
+      for (const [node, wanted] of desiredShellRunning) {
+        if (desiredTurnStamps.has(node)) setStamp(node, 'data-clf-shell-running', wanted);
+      }
+      for (const [node, wanted] of desiredTemporaryChat) {
+        if (desiredTurnStamps.has(node)) setStamp(node, 'data-clf-temporary-chat', wanted);
+      }
+      // On the very first scan of a page, adopt any externally pre-stamped attributes once so
+      // stale stamps left before an extension reload (or by test fixtures) are cleared; every
+      // subsequent scan cleans stale stamps in O(Stamped) by iterating `stampedFiberNodes`.
+      if (!initialStaleSweepDone) {
+        initialStaleSweepDone = true;
+        try {
+          for (const node of document.querySelectorAll(STALE_STAMP_SELECTOR)) stampedFiberNodes.add(node);
+        } catch {
+          for (const node of sections) stampedFiberNodes.add(node);
         }
-        const wantedUser = desiredUserStamps.get(section);
-        const currentUser = section.getAttribute('data-clf-fiber-user');
-        if (wantedUser === undefined) {
-          if (currentUser !== null) section.removeAttribute('data-clf-fiber-user');
-        } else if (currentUser !== wantedUser) section.setAttribute('data-clf-fiber-user', wantedUser);
-        const wantedFirst = desiredFirstStamps.get(section);
-        const currentFirst = section.getAttribute('data-clf-fiber-first');
-        if (wantedFirst === undefined) {
-          if (currentFirst !== null) section.removeAttribute('data-clf-fiber-first');
-        } else if (currentFirst !== wantedFirst) section.setAttribute('data-clf-fiber-first', wantedFirst);
-        for (const stamped of [section, ...section.querySelectorAll('[data-content-search-unit-key], [data-chatgpt-search-unit-key], [data-message-author-role], [data-clf-fiber-turn]')]) {
-          const wanted = desiredTurnStamps.get(stamped);
-          const current = stamped.getAttribute('data-clf-fiber-turn');
-          if (wanted === undefined) {
-            if (current !== null && stamped.removeAttribute) stamped.removeAttribute('data-clf-fiber-turn');
-          } else if (current !== wanted && stamped.setAttribute) {
-            stamped.setAttribute('data-clf-fiber-turn', wanted);
+      }
+      for (const node of stampedFiberNodes) {
+        try {
+          if (!node || !node.getAttribute || !node.removeAttribute || node.isConnected === false) {
+            stampedFiberNodes.delete(node);
+            continue;
           }
+          const hasTurn = desiredTurnStamps.has(node);
+          const hasMessage = desiredMessageStamps.has(node);
+          const hasThought = desiredThoughtStamps.has(node);
+          const hasImage = desiredImageStamps.has(node);
+          const hasImageSource = hasImage && Boolean((node.currentSrc || node.src)?.startsWith('blob:'));
+          const hasUser = desiredUserStamps.has(node);
+          const hasFirst = desiredFirstStamps.has(node);
+          const hasShellRunning = hasTurn && desiredShellRunning.has(node);
+          const hasTemporaryChat = hasTurn && desiredTemporaryChat.has(node);
+          if (!hasTurn && node.getAttribute('data-clf-fiber-turn') !== null) {
+            node.removeAttribute('data-clf-fiber-turn');
+          }
+          if (!hasMessage && node.getAttribute('data-clf-fiber-message') !== null) {
+            node.removeAttribute('data-clf-fiber-message');
+          }
+          if (!hasThought && node.getAttribute('data-clf-fiber-thought') !== null) {
+            node.removeAttribute('data-clf-fiber-thought');
+          }
+          if (!hasImage && node.getAttribute('data-clf-fiber-image') !== null) {
+            node.removeAttribute('data-clf-fiber-image');
+          }
+          if (!hasImageSource && node.getAttribute('data-clf-fiber-image-source') !== null) {
+            node.removeAttribute('data-clf-fiber-image-source');
+          }
+          if (!hasUser && node.getAttribute('data-clf-fiber-user') !== null) {
+            node.removeAttribute('data-clf-fiber-user');
+          }
+          if (!hasFirst && node.getAttribute('data-clf-fiber-first') !== null) {
+            node.removeAttribute('data-clf-fiber-first');
+          }
+          if (!hasShellRunning && node.getAttribute('data-clf-shell-running') !== null) {
+            node.removeAttribute('data-clf-shell-running');
+          }
+          if (!hasTemporaryChat && node.getAttribute('data-clf-temporary-chat') !== null) {
+            node.removeAttribute('data-clf-temporary-chat');
+          }
+          if (!hasTurn && !hasMessage && !hasThought && !hasImage && !hasImageSource &&
+              !hasUser && !hasFirst && !hasShellRunning && !hasTemporaryChat) {
+            stampedFiberNodes.delete(node);
+          }
+        } catch {
+          // One hostile/stale DOM node must not stop clearing the remaining stale stamps.
         }
-      } catch {
-        // One hostile/stale DOM node must not cost the remaining turns their evidence.
       }
-    }
-    const staleStampSelector =
-      '[data-clf-fiber-turn], [data-clf-fiber-message], [data-clf-fiber-thought], ' +
-      '[data-clf-fiber-image], [data-clf-fiber-image-source], [data-clf-fiber-user], ' +
-      '[data-clf-fiber-first], [data-clf-shell-running], [data-clf-temporary-chat]';
-    let stampedNodes;
-    try {
-      stampedNodes = document.querySelectorAll(staleStampSelector);
-    } catch {
-      stampedNodes = sections;
-    }
-    for (const node of stampedNodes) {
-      try {
-        if (!node || !node.getAttribute || !node.removeAttribute) continue;
-        if (node.getAttribute('data-clf-fiber-turn') !== null && !desiredTurnStamps.has(node)) {
-          node.removeAttribute('data-clf-fiber-turn');
-        }
-        if (node.getAttribute('data-clf-fiber-message') !== null && !desiredMessageStamps.has(node)) {
-          node.removeAttribute('data-clf-fiber-message');
-        }
-        if (node.getAttribute('data-clf-fiber-thought') !== null && !desiredThoughtStamps.has(node)) {
-          node.removeAttribute('data-clf-fiber-thought');
-        }
-        const hasWantedImage = desiredImageStamps.has(node);
-        if (node.getAttribute('data-clf-fiber-image') !== null && !hasWantedImage) {
-          node.removeAttribute('data-clf-fiber-image');
-        }
-        if (node.getAttribute('data-clf-fiber-image-source') !== null &&
-            !(hasWantedImage && (node.currentSrc || node.src)?.startsWith('blob:'))) {
-          node.removeAttribute('data-clf-fiber-image-source');
-        }
-        if (node.getAttribute('data-clf-fiber-user') !== null && !desiredUserStamps.has(node)) {
-          node.removeAttribute('data-clf-fiber-user');
-        }
-        if (node.getAttribute('data-clf-fiber-first') !== null && !desiredFirstStamps.has(node)) {
-          node.removeAttribute('data-clf-fiber-first');
-        }
-        if (!desiredTurnStamps.has(node)) {
-          if (node.getAttribute('data-clf-shell-running') !== null) node.removeAttribute('data-clf-shell-running');
-          if (node.getAttribute('data-clf-temporary-chat') !== null) node.removeAttribute('data-clf-temporary-chat');
-        }
-      } catch {
-        // One hostile/stale DOM node must not stop clearing the remaining stale stamps.
-      }
-    }
+    };
+    if (deferWrites) return { turns: out, applyStamps };
+    applyStamps();
     return out;
   }
 
@@ -3192,9 +3224,14 @@
    * DOM at the same instant — React can re-render between the two.
    */
   function scan(nonce) {
-    // The existing scan also refreshes mounted-picker evidence; no new poll timer.
-    try { pickerSnapshot(); } catch { /* An unknown picker cannot affect recording. */ }
-    try { temporaryModeSnapshot(); } catch { /* Unknown mode leaves no stamp, never a false one. */ }
+    // Read-before-write layout discipline: complete ALL geometry/visibility reads
+    // (`pickerSnapshot`, `temporaryModeSnapshot`, connector `describe`, and `turnsOf`
+    // `onKeptPage` / `getBoundingClientRect` / `isDomVisible`) BEFORE issuing any
+    // `data-clf-*` DOM attribute writes.
+    let applyPicker = null;
+    let applyTemporaryMode = null;
+    try { applyPicker = pickerSnapshot(true)?.apply ?? null; } catch { /* An unknown picker cannot affect recording. */ }
+    try { applyTemporaryMode = temporaryModeSnapshot(true); } catch { /* Unknown mode leaves no stamp, never a false one. */ }
     // The request nonce already uniquely names this scan across the two worlds. Reuse it as
     // the ephemeral frame token rather than minting a second random value: every DOM stamp
     // can then prove both which descriptor index it names and which exact scan produced it.
@@ -3209,11 +3246,14 @@
       // Inspect existing native tool containers, never translated control labels.
       // The row-local Fiber group is the authority; built-in tools fail describe().
       found = [...document.querySelectorAll(TOOL)].filter(row => !row.closest(OWN_SURFACES));
-      for (const old of document.querySelectorAll(CONNECTOR)) old.removeAttribute('data-clf-fiber');
     } catch {
+      if (applyPicker) try { applyPicker(); } catch { /* ignore */ }
+      if (applyTemporaryMode) try { applyTemporaryMode(); } catch { /* ignore */ }
       return post({ source: REPLY, nonce, scanToken, v: VERSION, scanOk: false, rows: [], turns }, location.origin);
     }
     const limit = Math.min(found.length, MAX_ROWS);
+    const describedRows = [];
+    const connectorRowSet = new Set();
     for (let index = 0; index < limit; index++) {
       const row = found[index];
       let descriptor = null;
@@ -3223,21 +3263,59 @@
         // One unreadable row must not cost the rest of the page its labels.
         descriptor = null;
       }
-      try {
-        if (descriptor) row.setAttribute('data-clf-fiber', `${scanToken}:${index}`);
-      } catch {
-        // If the page will not take the marker, the descriptor is unusable: drop it
-        // rather than let the other side match it to a row by position.
-        descriptor = null;
+      if (descriptor) {
+        describedRows.push({ row, index, descriptor });
+        connectorRowSet.add(row);
       }
-      if (descriptor) rows.push(descriptor);
     }
-    // Row stamps must exist before native activity projection excludes connectors.
+    // Pass the in-memory connector row set into `turnsOf` so native activity projection
+    // excludes connectors without writing `data-clf-fiber` ahead of layout reads.
+    let applyTurnStamps = null;
     try {
-      turns = turnsOf(scanToken);
+      const turnPlan = turnsOf(scanToken, connectorRowSet, true);
+      turns = turnPlan.turns;
+      applyTurnStamps = turnPlan.applyStamps;
     } catch {
       turns = [];
       scanOk = false;
+    }
+    // ── WRITE PHASE (zero layout/geometry reads after this point) ──
+    if (applyPicker) try { applyPicker(); } catch { /* ignore */ }
+    if (applyTemporaryMode) try { applyTemporaryMode(); } catch { /* ignore */ }
+    if (!initialConnectorSweepDone) {
+      initialConnectorSweepDone = true;
+      try {
+        for (const old of document.querySelectorAll(CONNECTOR)) stampedConnectorRows.add(old);
+      } catch { /* ignore */ }
+    }
+    const keptConnectorRows = new Set();
+    for (let at = 0; at < describedRows.length; at++) {
+      const { row, index, descriptor } = describedRows[at];
+      const wanted = `${scanToken}:${index}`;
+      try {
+        if (row.getAttribute('data-clf-fiber') !== wanted) row.setAttribute('data-clf-fiber', wanted);
+        stampedConnectorRows.add(row);
+        keptConnectorRows.add(row);
+        rows.push(descriptor);
+      } catch {
+        // If the page will not take the marker, the descriptor is unusable: drop it
+        // rather than let the other side match it to a row by position.
+      }
+    }
+    for (const old of stampedConnectorRows) {
+      if (!old || old.isConnected === false) {
+        stampedConnectorRows.delete(old);
+        continue;
+      }
+      if (!keptConnectorRows.has(old)) {
+        try {
+          if (old.getAttribute?.('data-clf-fiber') !== null) old.removeAttribute('data-clf-fiber');
+        } catch { /* ignore hostile node */ }
+        stampedConnectorRows.delete(old);
+      }
+    }
+    if (applyTurnStamps) {
+      try { applyTurnStamps(); } catch { /* ignore */ }
     }
     post({ source: REPLY, nonce, scanToken, v: VERSION, scanOk, rows, turns }, location.origin);
   }
@@ -3252,7 +3330,7 @@
    * off — which is the same state the mounted-turn stamp reads. Only a single consistent answer
    * from visible header buttons stamps the document, with the pathname it was made on.
    */
-  function temporaryModeSnapshot() {
+  function temporaryModeSnapshot(deferWrites = false) {
     const answers = new Set();
     const buttons = [];
     const allowZeroRect = document.visibilityState === 'hidden';
@@ -3270,15 +3348,21 @@
         if (props && typeof props === 'object' && typeof props.isTemporaryChat === 'boolean') { answers.add(props.isTemporaryChat); break; }
       }
     }
-    const root = document.documentElement;
-    if (answers.size === 1 && answers.has(true)) {
-      if (root.getAttribute('data-clf-temporary-page') !== location.pathname) root.setAttribute('data-clf-temporary-page', location.pathname);
-    } else root.removeAttribute('data-clf-temporary-page');
+    const apply = () => {
+      const root = document.documentElement;
+      if (answers.size === 1 && answers.has(true)) {
+        if (root.getAttribute('data-clf-temporary-page') !== location.pathname) root.setAttribute('data-clf-temporary-page', location.pathname);
+      } else if (root.getAttribute('data-clf-temporary-page') !== null) {
+        root.removeAttribute('data-clf-temporary-page');
+      }
+    };
+    if (deferWrites) return apply;
+    apply();
   }
 
   /** Picker data is account-evaluated state, never a scraped English announcement.
    * Copy only selection metadata; no conversation, account object or callbacks cross worlds. */
-  function pickerSnapshot() {
+  function pickerSnapshot(deferWrites = false) {
     // The closed native trigger retains the same picker owner. Passive recording
     // must not depend on discovery opening its portal first.
     const form = document.querySelector('#prompt-textarea, form[data-chatgpt-composer] [contenteditable="true"][role="textbox"]')?.closest('form');
@@ -3315,15 +3399,29 @@
     const selected = state ? state.choices.find(choice => choice.bucket === state.currentBucket && choice.available)
       : (node && node === fallback ? closedPickerSelection(node) : null);
     const provenTrigger = identified?.node || (selected && node === fallback ? fallback : null);
-    for (const trigger of triggers) {
-      if (trigger !== provenTrigger) trigger.removeAttribute('data-clf-picker-route');
-      else if (trigger.getAttribute('data-clf-picker-route') !== location.pathname) trigger.setAttribute('data-clf-picker-route', location.pathname);
-      if (trigger !== node) for (const attribute of ['data-clf-selected-model', 'data-clf-selected-effort', 'data-clf-selected-route']) trigger.removeAttribute(attribute);
-    }
-    for (const [attribute, value] of [['data-clf-selected-model', selected?.id], ['data-clf-selected-effort', selected?.effort], ['data-clf-selected-route', selected && location.pathname]]) {
-      if (!value) node?.removeAttribute(attribute);
-      else if (node.getAttribute(attribute) !== value) node.setAttribute(attribute, value);
-    }
+    const apply = () => {
+      for (const trigger of triggers) {
+        if (trigger !== provenTrigger) {
+          if (trigger.getAttribute('data-clf-picker-route') !== null) trigger.removeAttribute('data-clf-picker-route');
+        } else if (trigger.getAttribute('data-clf-picker-route') !== location.pathname) {
+          trigger.setAttribute('data-clf-picker-route', location.pathname);
+        }
+        if (trigger !== node) {
+          for (const attribute of ['data-clf-selected-model', 'data-clf-selected-effort', 'data-clf-selected-route']) {
+            if (trigger.getAttribute(attribute) !== null) trigger.removeAttribute(attribute);
+          }
+        }
+      }
+      for (const [attribute, value] of [['data-clf-selected-model', selected?.id], ['data-clf-selected-effort', selected?.effort], ['data-clf-selected-route', selected && location.pathname]]) {
+        if (!value) {
+          if (node && node.getAttribute(attribute) !== null) node.removeAttribute(attribute);
+        } else if (node.getAttribute(attribute) !== value) {
+          node.setAttribute(attribute, value);
+        }
+      }
+    };
+    if (deferWrites) return { state, apply };
+    apply();
     return state;
   }
   /** Shell execution ids are provider identities, not localized presentation. */

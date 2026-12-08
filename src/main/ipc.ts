@@ -42,7 +42,7 @@ import { stageInputAttachment, stageInputAttachments, type AttachmentSource } fr
 import { recordDeliveredInput, recordedInputImage, recordedLongText } from './session/input-history.js';
 import { UI_BASE_ZOOM } from './window-layout.js';
 import { paintWindowTheme } from './theme.js';
-import { usageOverview, requestGeminiUsageRefresh } from './session/usage.js';
+import { usageOverview, requestGeminiUsageRefresh, currentUsageLimits } from './session/usage.js';
 import { exportUsageCsv } from './session/usage-export.js';
 import { readProviderUsage } from './provider-usage.js';
 import { inputArgs, deliveryProof, enqueueInput, listInputs, outboxRetainsAttachment, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, forgetOwnSent, recoverUnsentLongText, type InputEntry } from './session/input.js';
@@ -103,7 +103,7 @@ import { chatgptProjectChoices } from './chatgpt-project-catalog.js';
 import { bridgePortSelection } from './bridge-ports.js';
 import { clearAllGoalSwitches, draftTaskPlan, listGoalModels, MODEL_PAGE_SIZE, retireGoalDrafts, goalBackendFor, goalSwitchFor, setGoalSwitchNow, setGoalReplyActiveNow, setGoalObjectiveNow } from './goal.js';
 import { forgetExposedSurface } from './mcp/server.js';
-import { runningToolActivity } from './mcp/call-context.js';
+import { abortRunningToolWaits, runningToolActivity } from './mcp/call-context.js';
 import { onBackgroundExecChange, runningExecProcesses, stopExecProcess } from './codex/ownership.js';
 import { keychainNoticeReady } from './keychain-notice.js';
 import { runDiagnostics } from './diagnostics.js';
@@ -194,6 +194,7 @@ import {
   clearAgent,
   clearFailedWorkers,
   onSwarmChange,
+  onSwarmEnd,
   pauseSwarmForDisable,
   persistAgentAuthorityNow,
   workerPrimeOwner,
@@ -363,6 +364,7 @@ const settingsPatch = z.object({
     ghostBrowserMode: z.boolean().optional(),
     projectLock: z.boolean().optional(),
     goalTemporaryProvider: z.enum(GOAL_TEMPORARY_PROVIDERS).optional(),
+    goalAgyHighQuotaOffload: z.boolean().optional(),
     theme: z.enum(['light', 'dark', 'system'])
   }),
   sessions: z.object({
@@ -569,6 +571,7 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
         ? current.ui.projectLock : (wanted.ui.projectLock === true),
       goalTemporaryProvider: wanted.ui.goalTemporaryProvider === undefined ? current.ui.goalTemporaryProvider
         : pick(current.ui.goalTemporaryProvider ?? 'prime', base.ui.goalTemporaryProvider ?? 'prime', wanted.ui.goalTemporaryProvider),
+      goalAgyHighQuotaOffload: pick(current.ui.goalAgyHighQuotaOffload, base.ui.goalAgyHighQuotaOffload, wanted.ui.goalAgyHighQuotaOffload),
       // Owned by `browser:ghostMode`, which also restores hidden windows; a settings save carries it through.
       ghostBrowserMode: current.ui.ghostBrowserMode,
       geminiSuccessorMap: wanted.ui.geminiSuccessorMap === undefined ? current.ui.geminiSuccessorMap
@@ -945,12 +948,18 @@ export function personsMessage(entry: InputEntry): boolean {
 }
 
 let activeStatePushTimer: NodeJS.Timeout | null = null;
+let activeSwarmPushTimer: NodeJS.Timeout | null = null;
 
-/** Clears any pending coalesced `state:changed` timer during app shutdown or test teardown. */
+/** Clears any pending coalesced `state:changed` and `swarm:changed` timers during app shutdown or test teardown. */
 export function disposeIpcTimers(): void {
-  if (!activeStatePushTimer) return;
-  clearTimeout(activeStatePushTimer);
-  activeStatePushTimer = null;
+  if (activeStatePushTimer) {
+    clearTimeout(activeStatePushTimer);
+    activeStatePushTimer = null;
+  }
+  if (activeSwarmPushTimer) {
+    clearTimeout(activeSwarmPushTimer);
+    activeSwarmPushTimer = null;
+  }
 }
 
 export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void): void {
@@ -1103,6 +1112,21 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       });
     }
     return usageOverview();
+  });
+  handle('usage:limits', async (payload) => {
+    const options = z.object({
+      fresh: z.boolean().optional(),
+      slotId: z.string().regex(GEMINI_SLOT_PATTERN).nullable().optional()
+    }).strict().optional().parse(payload);
+    if (options?.fresh === true && (mainGeminiBrowserOwner.listSlots().some(slot => slot.valid) || process.env.COS_GEMINI_STAGING === '1')) {
+      await startBridge().catch(() => false);
+      await requestGeminiUsageRefresh({
+        slotId: options.slotId ?? mainGeminiBrowserOwner.selectedSlot(),
+        timeoutMs: 5000,
+        wake: () => wakeBrowserWork()
+      });
+    }
+    return { limits: await currentUsageLimits() };
   });
   handle('usage:providers', (payload) => readProviderUsage({ fresh: z.object({ fresh: z.boolean() }).parse(payload).fresh }));
   // The page sends only its divisor, so the file's tokens match the page; main reads the numbers.
@@ -2481,6 +2505,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     // and Goal or Loop that could not be read is not counted as stopped (CodeRabbit on #2066).
     const before = found ? { ...found, conversationId: expectedConversationId ?? found.conversationId }
       : expectedConversationId ? { conversationId: expectedConversationId, automation: 'off' as const } : null;
+    if (before?.conversationId) abortRunningToolWaits(before.conversationId);
     try {
       return await stopSessionTurn(id, expectedTurnId);
     } catch (error) {
@@ -2739,6 +2764,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     );
     // A blocked worker chat frees its swarm slot now, not on the next 30-second pass: the
     // user pressing Block on a worker is usually about to start something in its place.
+    if (blocked) abortRunningToolWaits(conversationId);
     notifyBrowserActivity(conversationId);
     if (blocked) await sweepStaleSwarm().catch(() => undefined);
     refreshPetOverlayActivities();
@@ -3317,6 +3343,42 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   // Recorder pushes name their exact transcript owners; payload-less pushes are catalog/control only.
   onSessionChange(change => push('session:changed', change));
   onBackgroundExecChange(() => push('sessions:backgroundExecChanged'));
-  onSwarmChange(() => push('swarm:changed', swarmState()));
+  const SWARM_PUSH_COALESCE_MS = 25;
+  let swarmPushPending = false;
+  const flushSwarmPush = (): void => {
+    if (activeSwarmPushTimer) {
+      clearTimeout(activeSwarmPushTimer);
+      activeSwarmPushTimer = null;
+    }
+    swarmPushPending = false;
+    const target = getWindow();
+    if (!target || target.isDestroyed()) return;
+    push('swarm:changed', swarmState());
+  };
+  const scheduleSwarmPush = (): void => {
+    const target = getWindow();
+    if (!target || target.isDestroyed()) {
+      if (activeSwarmPushTimer) {
+        clearTimeout(activeSwarmPushTimer);
+        activeSwarmPushTimer = null;
+      }
+      swarmPushPending = false;
+      return;
+    }
+    swarmPushPending = true;
+    if (activeSwarmPushTimer) return;
+    const timer = setTimeout(() => {
+      if (activeSwarmPushTimer === timer) activeSwarmPushTimer = null;
+      if (!swarmPushPending) return;
+      swarmPushPending = false;
+      const win = getWindow();
+      if (!win || win.isDestroyed()) return;
+      push('swarm:changed', swarmState());
+    }, SWARM_PUSH_COALESCE_MS);
+    timer.unref?.();
+    activeSwarmPushTimer = timer;
+  };
+  onSwarmChange(scheduleSwarmPush);
+  onSwarmEnd(() => flushSwarmPush());
   mirrorDesktopAsk(pending => push('desktopAsk:pending', pending));
 }

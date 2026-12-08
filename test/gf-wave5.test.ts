@@ -2054,12 +2054,18 @@ describe('Wave 5.5 — Live Bugs #5 & #6: SHELL_TURN, fiberHasReadTurns, stale r
     expect(eventsBeforeRevival.some((e: any) => e.kind === 'turn_start')).toBe(true);
     expect(eventsBeforeRevival.some((e: any) => e.kind === 'turn_end')).toBe(false);
 
-    // Queue a waiting worker revival -> maybeSettleStaleTurnForWaitingRevival finishes the stale turn & triggers redeem!
+    // Queue a waiting worker revival -> WITHOUT broker-proven workerTurnFinished, an unfinished Pro turn
+    // MUST NOT fabricate outcome: 'completed' or prematurely redeem (preserves 'unknown').
     runtimeB({ type: 'clf-run-command', id: 'rev-w5-1', conversationId: THREAD }, {}, () => undefined);
-    await vi.waitFor(() => expect(redeemed).toBeGreaterThanOrEqual(1), { timeout: 2000 });
+    await vi.waitFor(() => expect(sentB.some(m => m.type === 'defer_revival' && m.id === 'rev-w5-1')).toBe(true), { timeout: 2000 });
+    clockB += 10_000;
+    hookB.observe();
     await hookB.flush();
+    await new Promise(r => setTimeout(r, 50));
+    expect(redeemed).toBe(0);
     const eventsAfterRevival = sentB.filter(m => m.type === 'events').flatMap(m => m.entries.map((e: any) => e.event));
-    expect(eventsAfterRevival.some((e: any) => e.kind === 'turn_end' && e.outcome === 'completed')).toBe(true);
+    expect(eventsAfterRevival.some((e: any) => e.kind === 'turn_end' && e.outcome === 'completed')).toBe(false);
+    expect(eventsAfterRevival.some((e: any) => e.kind === 'turn_end')).toBe(false);
     winB.__CLF_CONTENT_RECORDER__?.stop();
     dom.window.close();
     dom = null;

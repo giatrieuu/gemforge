@@ -18,7 +18,7 @@
  */
 
 import { noteConnectorUse } from '../connector-proof.js';
-import { publishLocalBridgeToken } from './bridge-endpoint.js';
+import { publishLocalBridgeToken, registerLocalMcpCallTool, type BridgeMcpCallTool } from './bridge-endpoint.js';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createInboundTiming, formatInboundTiming, requestIdFromHeader, withInboundRequestId } from './inbound.js';
 import http from 'node:http';
@@ -27,7 +27,18 @@ import { createMcpHandler } from '@modelcontextprotocol/server';
 import { localhostHostValidation, localhostOriginValidation, toNodeHandler } from '@modelcontextprotocol/node';
 import { getConfig } from '../config.js';
 import { logError, logInfo, logWarn } from '../logger.js';
-import { buildServer, resetToolClock, type ToolContext } from './tools.js';
+import {
+  buildServer,
+  createDirectSurfaceDispatcher,
+  resetToolClock,
+  toolContextCacheKey,
+  type DirectSurfaceDispatcher,
+  type ToolContext
+} from './tools.js';
+import { serverInstructions } from './instructions.js';
+import { withManagedSkills } from '../skill-access.js';
+import { skillCatalogSnapshot, skillsDirectory } from '../skills.js';
+import { pluginManager } from '../plugins/manager.js';
 import { SURFACE_IDS, configuredConnectorName, type SurfaceId } from './surfaces.js';
 import { noteRouteRequestArrived } from '../tunnel/route-settle.js';
 import { providerSessionKey } from './provider-session.js';
@@ -38,6 +49,8 @@ const MAX_BODY_BYTES = 8 * 1024 * 1024;
 export interface McpEndpoint {
   /** Reuses the endpoint's actual exposure projection; no tool handlers are executed. */
   publication?: (surface: SurfaceId, observe: Parameters<typeof buildServer>[2]) => void;
+  /** Direct in-process local-bridge tool invocation bypassing loopback HTTP framing. */
+  callTool?: BridgeMcpCallTool;
   port: number;
   /**
    * The Core surface's URL, including its secret path segment.
@@ -262,8 +275,64 @@ function exposureFor(surface: SurfaceId): SurfaceExposure {
  * tool rather than as a tidy refusal — which is why this is only ever called for a
  * deliberate settings change and never on its own.
  */
+let exposedSurfaceGeneration = 0;
+const instructionsMemo = new Map<SurfaceId, {
+  config: ReturnType<typeof getConfig>;
+  key: string;
+  text: string;
+}>();
+
+function currentSkillRevision(): string {
+  const dir = skillsDirectory() ?? '';
+  const items = skillCatalogSnapshot();
+  if (items.length === 0) return dir;
+  return `${dir}\0${items.map((item) => `${item.id}:${item.revision}`).join('|')}`;
+}
+
+function memoizedServerInstructions(ctx: ToolContext, surface: SurfaceId): string {
+  const config = getConfig();
+  const effectiveCtx = surface === 'core' ? withManagedSkills(ctx) : ctx;
+  const sessionTools = effectiveCtx.sessionTools ?? config.sessions.record;
+  const agentTools = effectiveCtx.agentTools ?? config.multiAgent.enabled;
+  const rootsKey = effectiveCtx.roots
+    .map((r) => `${r.name}\0${r.path}\0${r.remote ? `${r.remote.host}:${r.remote.port ?? ''}:${r.remote.path}` : ''}`)
+    .join('\x1f');
+  const caps = effectiveCtx.caps;
+  const capsKey = `${caps.browse ? 1 : 0}${caps.search ? 1 : 0}${caps.read ? 1 : 0}${caps.metadata ? 1 : 0}${caps.create ? 1 : 0}${caps.edit ? 1 : 0}${caps.move ? 1 : 0}${caps.deleteFile ? 1 : 0}${caps.command ? 1 : 0}${caps.screen ? 1 : 0}${caps.control ? 1 : 0}${caps.clipboardRead ? 1 : 0}${caps.clipboardWrite ? 1 : 0}`;
+  const skillRevision = surface === 'core' ? currentSkillRevision() : '';
+  const pluginRevision = surface === 'plugins' ? (pluginManager.contextArchiveRevision() ?? -1) : 0;
+  const key = JSON.stringify([
+    surface,
+    rootsKey,
+    capsKey,
+    effectiveCtx.readOnly,
+    effectiveCtx.privacyScreenshots ?? false,
+    sessionTools,
+    agentTools,
+    effectiveCtx.exposedFind ?? null,
+    effectiveCtx.exposedFinishTool ?? (config.ui.finishTool === true),
+    skillRevision,
+    pluginRevision,
+    config.connectorSuffix ?? '',
+    config.mcp.instructions,
+    config.ui.chatPersonality ?? '',
+    config.ui.chatWritingStyle ?? '',
+    config.commandAllowlist.enabled,
+    config.commandAllowlist.mode
+  ]);
+  const cached = instructionsMemo.get(surface);
+  if (cached && cached.config === config && cached.key === key) {
+    return cached.text;
+  }
+  const text = serverInstructions(effectiveCtx, surface);
+  instructionsMemo.set(surface, { config, key, text });
+  return text;
+}
+
 export function forgetExposedSurface(): void {
+  exposedSurfaceGeneration += 1;
   surfaceExposure.clear();
+  instructionsMemo.clear();
 }
 
 export async function startMcpServer(
@@ -345,16 +414,33 @@ export async function startMcpServer(
     prmPath: `${PRM_PREFIX}${surface.basePath}`,
     url: '',
     handler: toNodeHandler(
-      createMcpHandler(() => buildServer(stableContext(surface.id), surface.id, undefined, () => stableContext(surface.id))),
+      createMcpHandler(() => {
+        const ctx = stableContext(surface.id);
+        return buildServer(
+          ctx,
+          surface.id,
+          undefined,
+          () => stableContext(surface.id),
+          memoizedServerInstructions(ctx, surface.id)
+        );
+      }),
       { onerror: (error) => logError(`MCP handler error (${surface.id}): ${error.message}`) }
     )
   }));
+  const directDispatchers = new Map<SurfaceId, {
+    exposureGeneration: number;
+    config: ReturnType<typeof getConfig>;
+    key: string;
+    dispatcher: DirectSurfaceDispatcher;
+  }>();
+  const inFlightDirectCalls = new Set<Promise<unknown>>();
   const checkHost = localhostHostValidation();
   const checkOrigin = localhostOriginValidation();
 
   // A TCP connection or incomplete body is not an accepted MCP operation. Only
   // requests handed to the adapter own a response that must survive Disconnect.
   const sockets = new Map<Socket, Set<http.ServerResponse>>();
+  const activeRequests = new Set<AbortController>();
   let stopping: Promise<void> | null = null;
   let forceTimer: ReturnType<typeof setTimeout> | null = null;
   let forceDeadline = Infinity;
@@ -459,6 +545,21 @@ export async function startMcpServer(
       const socket = req.socket;
       const responses = sockets.get(socket)!;
       responses.add(res);
+      const reqAbort = new AbortController();
+      activeRequests.add(reqAbort);
+      const onReqFinish = (): void => {
+        activeRequests.delete(reqAbort);
+        res.off('close', onReqClose);
+      };
+      const onReqClose = (): void => {
+        activeRequests.delete(reqAbort);
+        res.off('finish', onReqFinish);
+        if (!res.writableEnded && !reqAbort.signal.aborted) {
+          reqAbort.abort(new Error('client_disconnected'));
+        }
+      };
+      res.once('finish', onReqFinish);
+      res.once('close', onReqClose);
       const release = (): void => {
         responses.delete(res);
         // Flush the completed response without waiting for the peer to close its
@@ -479,8 +580,16 @@ export async function startMcpServer(
           }
         }
       }
-      if (res.destroyed) return;
-      withInboundRequestId(requestId, () => void route.handler(req, res, body), timing, publication, !selfTest && !tunnelProbe && !localBridge, localBridge);
+      if (res.destroyed || reqAbort.signal.aborted) return;
+      withInboundRequestId(
+        requestId,
+        () => void route.handler(req, res, body),
+        timing,
+        publication,
+        !selfTest && !tunnelProbe && !localBridge,
+        localBridge,
+        reqAbort.signal
+      );
     };
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       void readBoundedJsonBody(req).then((parsed) => {
@@ -546,24 +655,121 @@ export async function startMcpServer(
   for (const surface of routes) surface.url = `http://127.0.0.1:${address.port}${surface.basePath}`;
   const urls = Object.fromEntries(routes.map((surface) => [surface.id, surface.url])) as Record<SurfaceId, string>;
 
+  const callTool: BridgeMcpCallTool = (surface, name, args, callOptions) => {
+    if (stopping) {
+      return Promise.reject(new Error('server_stopping'));
+    }
+    const work = (async (): Promise<Record<string, unknown>> => {
+      const reqAbort = new AbortController();
+      const onCallerAbort = (): void => {
+        if (!reqAbort.signal.aborted) {
+          reqAbort.abort(callOptions.signal?.reason ?? new Error('client_disconnected'));
+        }
+      };
+      if (callOptions.signal) {
+        if (callOptions.signal.aborted) {
+          onCallerAbort();
+          throw new Error('client_disconnected');
+        }
+        callOptions.signal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+      activeRequests.add(reqAbort);
+      const requestId = requestIdFromHeader(callOptions.requestId);
+      if (requestId) noteRouteRequestArrived(requestId);
+      const timing = createInboundTiming();
+      const publication = { completedAt: null as number | null, failed: false };
+      const startedAt = Date.now();
+      try {
+        const ctx = stableContext(surface);
+        const effectiveCtx = surface === 'core' ? withManagedSkills(ctx) : ctx;
+        const stamp = toolContextCacheKey(effectiveCtx);
+        const cacheKey = surface === 'plugins'
+          ? `${stamp.key}\0p:${pluginManager.contextArchiveRevision() ?? -1}`
+          : stamp.key;
+        let cached = directDispatchers.get(surface);
+        if (
+          !cached ||
+          cached.exposureGeneration !== exposedSurfaceGeneration ||
+          cached.config !== stamp.config ||
+          cached.key !== cacheKey
+        ) {
+          const dispatcher = createDirectSurfaceDispatcher(effectiveCtx, surface, () => stableContext(surface));
+          cached = {
+            exposureGeneration: exposedSurfaceGeneration,
+            config: stamp.config,
+            key: cacheKey,
+            dispatcher
+          };
+          directDispatchers.set(surface, cached);
+        }
+        const rpc = await withInboundRequestId(
+          requestId,
+          () => cached!.dispatcher.callTool(name, args, reqAbort.signal),
+          timing,
+          publication,
+          false,
+          true,
+          reqAbort.signal
+        );
+        if (!publication.failed) publication.completedAt = Date.now();
+        logInfo(
+          `request INPROC mcp/${surface} → 200 in ${Date.now() - startedAt}ms (local browser bridge)${formatInboundTiming(timing)}`
+        );
+        return rpc;
+      } catch (error) {
+        publication.failed = true;
+        throw error;
+      } finally {
+        activeRequests.delete(reqAbort);
+        callOptions.signal?.removeEventListener('abort', onCallerAbort);
+      }
+    })();
+    inFlightDirectCalls.add(work);
+    void work.then(
+      () => inFlightDirectCalls.delete(work),
+      () => inFlightDirectCalls.delete(work)
+    );
+    return work;
+  };
+  const unregisterLocalCallTool = registerLocalMcpCallTool(urls, callTool);
+  let finishStop: (() => void) | null = null;
+
   return {
     port: address.port,
     url: urls.core,
     urls,
-    publication: (surface, observe) => { void buildServer(stableContext(surface), surface, observe).close(); },
+    callTool,
+    publication: (surface, observe) => {
+      const ctx = stableContext(surface);
+      void buildServer(ctx, surface, observe, () => stableContext(surface), memoizedServerInstructions(ctx, surface)).close();
+    },
     stop: (options = {}) => {
       if (!stopping) {
         // Publish the admission fence before closing any sockets or receiving late bodies.
         publishLocalBridgeToken(null);
+        unregisterLocalCallTool();
+        directDispatchers.clear();
         let resolveStop!: () => void;
         stopping = new Promise<void>((resolve) => { resolveStop = resolve; });
-        const accepted = [...sockets.values()].reduce((count, responses) => count + responses.size, 0);
-        logInfo(`server stopping: draining ${accepted} accepted response(s)`);
-        server.close(() => {
+        const finish = (): void => {
+          if (stopped) return;
           stopped = true;
           if (forceTimer) clearTimeout(forceTimer);
           logInfo('server stopped');
           resolveStop();
+        };
+        finishStop = finish;
+        const accepted =
+          [...sockets.values()].reduce((count, responses) => count + responses.size, 0) +
+          inFlightDirectCalls.size;
+        logInfo(`server stopping: draining ${accepted} accepted response(s)`);
+        const pendingDirect = [...inFlightDirectCalls];
+        server.close(() => {
+          if (pendingDirect.length === 0) {
+            finish();
+          } else {
+            void Promise.allSettled(pendingDirect).then(finish);
+          }
         });
         for (const [socket, responses] of sockets) {
           if (responses.size === 0) socket.destroy();
@@ -576,8 +782,13 @@ export async function startMcpServer(
         if (forceTimer) clearTimeout(forceTimer);
         forceDeadline = Date.now() + Math.max(0, forceAfterMs);
         forceTimer = setTimeout(() => {
+          for (const controller of [...activeRequests]) {
+            if (!controller.signal.aborted) controller.abort(new Error('server_stopping'));
+          }
+          activeRequests.clear();
           server.closeAllConnections();
           logWarn(`server drain timed out after ${forceAfterMs}ms during final shutdown; forcing remaining connections closed`);
+          finishStop?.();
         }, Math.max(0, forceAfterMs));
         forceTimer.unref?.();
       }

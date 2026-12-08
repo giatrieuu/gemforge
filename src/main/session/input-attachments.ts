@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { getSharp } from '../sharp-loader.js';
-import { readAsset, sessionsRoot, writeAsset } from './store.js';
+import { isSessionAssetAdmitted, readAsset, sessionsRoot, statSessionAsset, writeAsset, type SessionFileStatSnapshot } from './store.js';
 import { logInfo } from '../logger.js';
 import type { InputAttachment } from '../../shared/input.js';
 import { GEMINI_LONG_TEXT_MAX_BYTES, GEMINI_LONG_TEXT_THRESHOLD, injectableAttachments, MAX_INPUT_IMAGES } from '../../shared/input.js';
@@ -194,9 +194,44 @@ export async function readArchivedLongText(sessionId: string, attachment: InputA
 }
 /** Reserve bytes before Send: a full asset store cannot silently lose the request. */
 export async function archiveLongText(sessionId: string, attachment: InputAttachment) {
+  // Single-pass verified read: validates size, SHA-256 === attachment.longText.sha256,
+  // strict UTF-8, char count, and excerpt in one pass.
   const bytes = await readStagedLongText(attachment);
-  const asset = await writeAsset(sessionId, bytes, 'text/plain');
-  if (!(await readArchivedLongText(sessionId, attachment))?.equals(bytes)) throw new Error('Long text archive verification failed');
+  const expectedSha256 = attachment.longText!.sha256;
+  const expectedAssetId = expectedSha256.slice(0, 32) + '.txt';
+  const metaBox: { value: { freshlyWritten: boolean; writtenStat: SessionFileStatSnapshot | null } | null } = { value: null };
+  const asset = await writeAsset(sessionId, bytes, 'text/plain', {
+    sha256Hex: expectedSha256,
+    onMeta: (meta) => { metaBox.value = meta; }
+  });
+  if (asset.id !== expectedAssetId || asset.bytes !== bytes.length) {
+    throw new Error('Long text archive verification failed');
+  }
+  const writeMeta = metaBox.value;
+  if (writeMeta?.freshlyWritten && writeMeta.writtenStat) {
+    // Freshly created via exclusive `wx` handle + verified fd stat: confirm the exact
+    // inode is still in place and admitted without re-reading or re-hashing up to 8 MiB.
+    const currentStat = await statSessionAsset(sessionId, asset.id);
+    const expectedStat = writeMeta.writtenStat;
+    const statMatches = Boolean(
+      currentStat &&
+      currentStat.dev === expectedStat.dev &&
+      currentStat.ino === expectedStat.ino &&
+      currentStat.size === bytes.length &&
+      currentStat.mtimeNs === expectedStat.mtimeNs &&
+      currentStat.ctimeNs === expectedStat.ctimeNs
+    );
+    if (!statMatches || !isSessionAssetAdmitted(sessionId, asset.id)) {
+      throw new Error('Long text archive verification failed');
+    }
+    return asset;
+  }
+  // Pre-existing content-addressed asset (or mocked writeAsset): verify exact on-disk bytes
+  // directly against the already-hashed/decoded `bytes` buffer (no redundant 2nd/3rd SHA-256).
+  const existing = await readAsset(sessionId, expectedAssetId, GEMINI_LONG_TEXT_MAX_BYTES);
+  if (!existing || existing.length !== bytes.length || !existing.equals(bytes) || !isSessionAssetAdmitted(sessionId, asset.id)) {
+    throw new Error('Long text archive verification failed');
+  }
   return asset;
 }
 /** Caller must first prove exact claimed input ownership and membership. */

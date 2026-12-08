@@ -16,7 +16,7 @@ import { getConfig } from '../config.js';
 import { randomUUID } from 'node:crypto';
 import { userTitle } from './title.js';
 import { readDurable, writeDurableNow, writeDurableSoon } from '../durable.js';
-import { getSession, findSessionByConversation, createSession, deleteSession, rebindSession, conversationWasSuperseded, readRecentEvents, listUsageSessions, turnHasMcpCall, questionHasMcpCall, sessionDirectoryMissing, readCompletedFinal, readLatestUserMessage, readEvents } from './store.js';
+import { getSession, findSessionByConversation, createSession, deleteSession, rebindSession, conversationWasSuperseded, readRecentEvents, listUsageSessions, turnHasMcpCall, turnInActiveMcpChain, questionHasMcpCall, sessionDirectoryMissing, readCompletedFinal, readLatestUserMessage, readEvents } from './store.js';
 import { assertSessionNotRemoving } from './removal.js';
 import { noteEditReplacement, noteEditReplacements } from './edits.js';
 import { userPromptText } from '../../shared/user-prompt.js';
@@ -2034,7 +2034,8 @@ async function eligibleStageEnd(entry: InputEntry): Promise<string | null> {
         (session.activeTurnId && session.activeTurnId !== boundary.turnId) || inFlightToolCalls(boundary.conversationId) > 0) return null;
     if (end?.turnId !== boundary.turnId) return null;
     if (!(end.kind === 'turn_end' && end.outcome === 'completed') &&
-        !await turnHasMcpCall(entry.sessionId, boundary.conversationId, boundary.turnId)) return null;
+        !await turnHasMcpCall(entry.sessionId, boundary.conversationId, boundary.turnId) &&
+        !await turnInActiveMcpChain(entry.sessionId, boundary.conversationId, boundary.turnId)) return null;
     if (end.kind !== 'turn_end' || end.outcome !== 'completed') {
       if ((boundary.listenUntil ?? 0) > Date.now() ||
           (end.kind === 'turn_end' && (session.lastToolCallAt ?? 0) > end.time)) return null;
@@ -2189,7 +2190,8 @@ async function recoveryInvalidReason(row: InputEntry): Promise<string | null> {
   const [end] = await readRecentEvents(row.sessionId, 1, { kinds: ['turn_start', 'turn_end'] });
   if (end?.turnId !== boundary.turnId) return 'the recorded turn changed';
   if (end.kind === 'turn_end' && end.outcome === 'stopped') return 'the user stopped the turn';
-  if (!await questionHasMcpCall(row.sessionId, boundary.conversationId, boundary.turnId)) return 'the source has no confirmed local tool call';
+  if (!await questionHasMcpCall(row.sessionId, boundary.conversationId, boundary.turnId) &&
+      !await turnInActiveMcpChain(row.sessionId, boundary.conversationId, boundary.turnId)) return 'the source has no confirmed local tool call';
   if (await readCompletedFinal(row.sessionId, boundary.conversationId)) return 'the complete answer arrived';
   const question = await readLatestUserMessage(row.sessionId, boundary.turnId);
   const [work] = await readRecentEvents(row.sessionId, 1, { kinds: RECOVERY_WORK_KINDS });
@@ -2293,7 +2295,8 @@ export function fileSilenceInput(sessionId: string, conversationId: string, turn
     // The producer's exact MCP grant and elapsed silence window own this pickup;
     // a provider-authored end may already have closed the recorder's projection.
     if (!boundary || boundary.turnId !== turnId || (boundary.kind !== 'turn_start' && boundary.kind !== 'turn_end')) return false;
-    if (!await turnHasMcpCall(sessionId, conversationId, turnId) || !currentOwner()) return false;
+    if ((!await turnHasMcpCall(sessionId, conversationId, turnId) &&
+        !await turnInActiveMcpChain(sessionId, conversationId, turnId)) || !currentOwner()) return false;
     if (current.some(row => row.sessionId === sessionId &&
       (consumedTurn(row, turnId) || (row.silenceBoundary?.turnId === turnId && row.state === 'browser')))) return true;
     if (current.some(row => row.sessionId === sessionId && (row.state === 'browser' || row.state === 'tool'))) return false;
@@ -2912,7 +2915,8 @@ export function claimBrowserInput(
     // Freeze at most the visible next checkpoint into the same exclusive browser
     // claim. Both authored rows remain intact and share one acceptance receipt.
     const queueHead = session && manualInput(entry) && entry.silenceBoundary && (entry.silenceBoundary.listenUntil ?? 0) <= Date.now() && entry.state === 'queued' &&
-      await turnHasMcpCall(session.id, entry.silenceBoundary.conversationId, entry.silenceBoundary.turnId)
+      (await turnHasMcpCall(session.id, entry.silenceBoundary.conversationId, entry.silenceBoundary.turnId) ||
+        await turnInActiveMcpChain(session.id, entry.silenceBoundary.conversationId, entry.silenceBoundary.turnId))
       ? ordered(current).find(row => row.sessionId === entry.sessionId && !row.scheduled && queuedFollowup(row) && row.state === 'queued') : undefined;
     let companion = entry.companionInputId ? current.find(row => row.id === entry.companionInputId)
       : queueHead && session && queuedAfterTurn(queueHead, session) && !queueHead.finishOwner && queueHead.purpose !== 'decision' && queueHead.attachmentDelivery !== 'tool' ? queueHead : undefined;

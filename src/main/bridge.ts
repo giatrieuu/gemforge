@@ -16,7 +16,7 @@ import { messageReaction } from '../shared/message-reaction.js';
 import { browserControl } from './browser-control.js';
 import type { BrowserResult } from '../shared/browser-control.js';
 import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
-import { MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../shared/user-prompt.js';
+import { isInternalMcpResultMessage, MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../shared/user-prompt.js';
 import { CONVERSATION_DELETED } from '../shared/chat-error.js';
 import { prepareSessionPrompt } from './session/prompt.js';
 import { archiveToolOverflowDocument, currentToolContextReference, recordedToolContextOriginal, sessionLineageIncludes } from './session/input-history.js';
@@ -151,7 +151,7 @@ import {
   loopReplyHasAuthority,
   deferSilenceGoalReplyNow,
   claimGoalRecoveryStopNow,
-  ackGoalDraftNow,
+  ackGoalDraftForSendNow,
   applyGoalSwitch,
   beginGoalDraft,
   discardPreparedGoalDraft,
@@ -231,7 +231,9 @@ import {
   readLatestUserMessage,
   readRecoveryBoundary,
   readCompletedFinal,
+  setSessionGeminiSlot,
   turnHasMcpCall,
+  turnInActiveMcpChain,
   deliveredQuestionInWorkingChat,
   readActivityEvents,
   readHydratedActivityCall,
@@ -240,7 +242,7 @@ import {
   turnEndedDurably,
   requestTurnOwnershipCutoff
 } from './session/store.js';
-import { inFlightMcpRequests, inFlightToolCalls, onRunningToolChange, runningToolCalls, runningToolConversations, runningToolProgress, sentResults, settlingToolCalls } from './mcp/call-context.js';
+import { abortRunningToolWaits, inFlightMcpRequests, inFlightToolCalls, onRunningToolChange, runningToolCalls, runningToolConversations, runningToolProgress, sentResults, settlingToolCalls } from './mcp/call-context.js';
 import { automaticSendRefusal, chatsAtOnceStatus, noteChatLimit, restoreChatsAtOnce, setWorkingChatsSource } from './chats-at-once.js';
 import { nativeHandoffPrompt } from './session/handoff-prompt.js';
 import { DEFAULT_HANDOFF_PROMPT } from '../shared/handoff.js';
@@ -351,7 +353,7 @@ import { requestCorrelation } from './session/correlation.js';
 import { completeImageExport, IMAGE_EXPORT_BODY_BYTES, pendingImageExports } from './image-export.js';
 import { bindAgentWorkspace, moveChatWorkspace } from './workspace.js';
 import { extensionUpdateOffer, materializedExtensionBuild, prepareExtensionUpdate, preservesSharedExtension, shippedExtensionBuild, splitGeminiExtensionBuild } from './extension-path.js';
-import { bridgeMcpEndpointUrl, bridgeMcpEndpointUrls, bridgeMcpPublication, localBridgeHeaders } from './mcp/bridge-endpoint.js';
+import { bridgeMcpEndpointUrl, bridgeMcpEndpointUrls, bridgeMcpPublication, localBridgeHeaders, publishedMcpEndpoint } from './mcp/bridge-endpoint.js';
 import { getGeminiPrimeExecGuard, registerGeminiPrimeExecGuard } from './mcp/gemini-prime-exec-guard.js';
 import { SURFACE_IDS, surfaceIsUseful, desktopToolNames, type SurfaceId } from './mcp/surfaces.js';
 import { BROWSER_READ_TOOLS } from '../shared/browser-control.js';
@@ -757,6 +759,8 @@ interface GeminiBridgePrimeLease {
   /** Owning session id & committed resume ancestor conversations cached at mint/admission for sync ledger protection. */
   sessionId?: string;
   lineageConversationIds?: readonly string[];
+  /** Authenticated Gemini account slot id that owns this Prime lease (multi-account isolation). */
+  slotId?: string | null;
 }
 
 type GeminiBridgeAuthority =
@@ -997,24 +1001,52 @@ function geminiWorkerLease(conversation: string, commandId: string | undefined, 
 const geminiPrimeLeases = new Map<string, GeminiBridgePrimeLease>();
 const GEMINI_PRIME_LEASE_LIMIT = 512;
 
+function maybeStampSessionGeminiSlot(
+  session: SessionSummary | null | undefined,
+  conversation: string | null | undefined,
+  slotId: string | null | undefined,
+  options: { allowOverwriteValidConvSlot?: boolean } = {}
+): void {
+  if (!session || !slotId || normalizeChatProvider(session.provider) !== 'gemini') return;
+  const conv = conversation ?? session.conversationId ?? null;
+  const existingConvSlot = conv ? session.geminiConversationSlots?.[conv] : undefined;
+  if (
+    conv &&
+    existingConvSlot &&
+    existingConvSlot !== slotId &&
+    !options.allowOverwriteValidConvSlot &&
+    mainGeminiBrowserOwner.listSlots().some(slot => slot.valid && slot.id === existingConvSlot)
+  ) {
+    return;
+  }
+  const needsUpdate =
+    (conv !== null && existingConvSlot !== slotId) ||
+    ((conv === null || session.conversationId === conv) && session.geminiSlotId !== slotId);
+  if (!needsUpdate) return;
+  void setSessionGeminiSlot(session.id, conv, slotId).catch(() => undefined);
+}
+
 function mintGeminiPrimeLease(
   conversation: string,
   commandId: string,
   document: GeminiBridgeDocument,
   chatMode: GeminiChatMode = 'chat',
   deliveredAt = Date.now(),
-  session?: SessionSummary
+  session?: SessionSummary,
+  slotId?: string | null
 ): boolean {
   const existing = geminiPrimeLeases.get(conversation);
   if (existing && (existing.commandId === commandId
     ? !sameGeminiBridgeDocument(existing.document, document)
     : existing.deliveredAt >= deliveredAt)) return false;
+  const resolvedSlotId = slotId ?? mainGeminiBrowserOwner.slotIdForBrowserId(document.browserId) ?? null;
   const lineage = session ? committedResumeAncestorsFromSummary(session, conversation) : undefined;
   if (existing?.commandId === commandId) {
     if (session) {
       existing.sessionId = session.id;
       existing.lineageConversationIds = lineage;
     }
+    if (resolvedSlotId) existing.slotId = resolvedSlotId;
     return true;
   }
   geminiPrimeLeases.delete(conversation);
@@ -1025,7 +1057,8 @@ function mintGeminiPrimeLease(
     chatMode,
     mintedAt: Date.now(),
     deliveredAt,
-    ...(session ? { sessionId: session.id, lineageConversationIds: lineage } : {})
+    ...(session ? { sessionId: session.id, lineageConversationIds: lineage } : {}),
+    ...(resolvedSlotId ? { slotId: resolvedSlotId } : {})
   });
   while (geminiPrimeLeases.size > GEMINI_PRIME_LEASE_LIMIT) geminiPrimeLeases.delete(geminiPrimeLeases.keys().next().value!);
   return true;
@@ -1126,8 +1159,10 @@ async function mintGeminiPrimeInputLease(req: http.IncomingMessage, entry: impor
   // A long document must have crossed both the archive and canonical receipt
   // boundaries before this exact document is allowed to dispatch a tool.
   if (delivered.attachments?.some(file => file.longText) && !delivered.historyRecorded) return refuse('long_text_not_recorded');
+  const authSlot = mainGeminiRequestSlot(req);
+  if (authSlot) maybeStampSessionGeminiSlot(session, conversation, authSlot.slotId, { allowOverwriteValidConvSlot: true });
   const chatMode: GeminiChatMode = entry.geminiChatMode === 'task' ? 'task' : 'chat';
-  const minted = mintGeminiPrimeLease(conversation, entry.id, source, chatMode, delivered.deliveredAt!, session) && chatMode === 'chat';
+  const minted = mintGeminiPrimeLease(conversation, entry.id, source, chatMode, delivered.deliveredAt!, session, authSlot?.slotId ?? null) && chatMode === 'chat';
   if (minted) logInfo(`bridge: geminiPrime lease minted for ${conversation} (${entry.id})`);
   else if (chatMode === 'chat') logWarn(`bridge: geminiPrime lease rejected by mintGeminiPrimeLease for ${conversation} (${entry.id})`);
   return minted;
@@ -1152,7 +1187,9 @@ async function mintGeminiPrimeResumeLease(req: http.IncomingMessage, commandId: 
   if (commandSpec?.type === 'resume' && continuationCommitFenced(commandSpec.token)) return false;
   if ((await listInputs()).some(row => row.conversationId === conversation && row.deliveredAt !== undefined &&
       row.deliveredAt >= receipt.completedAt)) return false;
-  return mintGeminiPrimeLease(conversation, commandId, source, 'chat', receipt.completedAt, session);
+  const authSlot = mainGeminiRequestSlot(req);
+  if (authSlot) maybeStampSessionGeminiSlot(session, conversation, authSlot.slotId, { allowOverwriteValidConvSlot: true });
+  return mintGeminiPrimeLease(conversation, commandId, source, 'chat', receipt.completedAt, session, authSlot?.slotId ?? null);
 }
 
 function withoutGeminiCodeMode(config: Config): unknown {
@@ -1303,6 +1340,80 @@ const mcpBridgeCallRecords = new Map<string, McpBridgeCallRecord>();
 const MCP_BRIDGE_LEDGER_ENVELOPE_BYTES = Buffer.byteLength('{"version":1,"calls":[]}');
 const mcpBridgeCallRecordBytes = new Map<string, number>();
 let mcpBridgeLedgerBytes = 0;
+const mcpBridgeAttachmentRecords = new Map<string, Set<string>>();
+const mcpBridgeRecordAttachmentIds = new Map<string, Set<string>>();
+const mcpBridgeMutatingBySessionCall = new Map<string, Set<string>>();
+const mcpBridgeRecordSessionCallKey = new Map<string, string>();
+const mcpBridgeAdmittedKeys = new Set<string>();
+const mcpBridgeHotCompletedKeys = new Set<string>();
+
+function removeMcpBridgeRecordIndexes(key: string): void {
+  const prevAttachments = mcpBridgeRecordAttachmentIds.get(key);
+  if (prevAttachments) {
+    for (const attachmentId of prevAttachments) {
+      const holders = mcpBridgeAttachmentRecords.get(attachmentId);
+      if (holders) {
+        holders.delete(key);
+        if (holders.size === 0) mcpBridgeAttachmentRecords.delete(attachmentId);
+      }
+    }
+    mcpBridgeRecordAttachmentIds.delete(key);
+  }
+  const prevSessionCall = mcpBridgeRecordSessionCallKey.get(key);
+  if (prevSessionCall !== undefined) {
+    const holders = mcpBridgeMutatingBySessionCall.get(prevSessionCall);
+    if (holders) {
+      holders.delete(key);
+      if (holders.size === 0) mcpBridgeMutatingBySessionCall.delete(prevSessionCall);
+    }
+    mcpBridgeRecordSessionCallKey.delete(key);
+  }
+  mcpBridgeAdmittedKeys.delete(key);
+  mcpBridgeHotCompletedKeys.delete(key);
+}
+
+function syncMcpBridgeRecordIndexes(record: McpBridgeCallRecord): void {
+  const key = record.key;
+  removeMcpBridgeRecordIndexes(key);
+
+  const contextAttachmentId = record.contextDocument?.attachmentId;
+  const overflowAttachmentId = mcpBridgeOverflowDocument(record)?.attachmentId;
+  if (contextAttachmentId || overflowAttachmentId) {
+    const ids = new Set<string>();
+    if (contextAttachmentId) ids.add(contextAttachmentId);
+    if (overflowAttachmentId) ids.add(overflowAttachmentId);
+    mcpBridgeRecordAttachmentIds.set(key, ids);
+    for (const attachmentId of ids) {
+      let holders = mcpBridgeAttachmentRecords.get(attachmentId);
+      if (!holders) {
+        holders = new Set<string>();
+        mcpBridgeAttachmentRecords.set(attachmentId, holders);
+      }
+      holders.add(key);
+    }
+  }
+
+  if (record.mutating === true && record.sessionId) {
+    const scKey = `${record.sessionId}\0${record.callId}`;
+    mcpBridgeRecordSessionCallKey.set(key, scKey);
+    let holders = mcpBridgeMutatingBySessionCall.get(scKey);
+    if (!holders) {
+      holders = new Set<string>();
+      mcpBridgeMutatingBySessionCall.set(scKey, holders);
+    }
+    holders.add(key);
+  }
+
+  if (record.state === 'admitted') {
+    mcpBridgeAdmittedKeys.add(key);
+  } else if (record.state === 'completed' && record.responseCompacted !== true) {
+    mcpBridgeHotCompletedKeys.add(key);
+  }
+}
+
+export function hasMcpBridgeAttachmentRecord(attachmentId: string): boolean {
+  return (mcpBridgeAttachmentRecords.get(attachmentId)?.size ?? 0) > 0;
+}
 
 function mcpBridgeRecordByteLength(record: McpBridgeCallRecord): number {
   return Buffer.byteLength(JSON.stringify(record));
@@ -1318,6 +1429,7 @@ function setMcpBridgeCallRecord(record: McpBridgeCallRecord, bytes = mcpBridgeRe
   mcpBridgeCallRecords.set(record.key, record);
   mcpBridgeCallRecordBytes.set(record.key, bytes);
   mcpBridgeLedgerBytes += bytes;
+  syncMcpBridgeRecordIndexes(record);
 }
 
 function syncMcpBridgeCallRecordBytes(record: McpBridgeCallRecord): void {
@@ -1326,6 +1438,7 @@ function syncMcpBridgeCallRecordBytes(record: McpBridgeCallRecord): void {
   const next = mcpBridgeRecordByteLength(record);
   mcpBridgeCallRecordBytes.set(record.key, next);
   mcpBridgeLedgerBytes += next - prev;
+  syncMcpBridgeRecordIndexes(record);
 }
 
 function deleteMcpBridgeCallRecord(key: string): boolean {
@@ -1335,6 +1448,7 @@ function deleteMcpBridgeCallRecord(key: string): boolean {
     mcpBridgeCallRecordBytes.delete(key);
     mcpBridgeLedgerBytes -= prev;
   }
+  removeMcpBridgeRecordIndexes(key);
   return removed;
 }
 
@@ -1342,6 +1456,12 @@ function clearMcpBridgeCallRecords(): void {
   mcpBridgeCallRecords.clear();
   mcpBridgeCallRecordBytes.clear();
   mcpBridgeLedgerBytes = 0;
+  mcpBridgeAttachmentRecords.clear();
+  mcpBridgeRecordAttachmentIds.clear();
+  mcpBridgeMutatingBySessionCall.clear();
+  mcpBridgeRecordSessionCallKey.clear();
+  mcpBridgeAdmittedKeys.clear();
+  mcpBridgeHotCompletedKeys.clear();
 }
 
 const mcpBridgeCallsInFlight = new Map<string, { fingerprint: string; requestFingerprint: string; mutating: boolean; sessionId?: string; input: McpBridgeCallInput; work: Promise<McpBridgeCallResult>;
@@ -1525,6 +1645,10 @@ function kickMcpBridgeLedgerDrain(): void {
     }
   });
   mcpBridgeLedgerDrain = drain;
+}
+
+function flushMcpBridgeLedgerIfDirty(): Promise<void> {
+  return mcpBridgeLedgerDrain ?? Promise.resolve();
 }
 
 function persistMcpBridgeLedger(): Promise<void> {
@@ -2180,7 +2304,7 @@ function pruneMcpBridgeLedger(
   for (const [key, record] of mcpBridgeCallRecords) {
     if (done()) return undo;
     if (!eligible(record) || isMutatingOrLegacy(record) || record.contextDocument ||
-        Boolean(record.contextReadScope) || mcpBridgeOverflowDocument(record)) continue;
+        Boolean(record.contextReadScope) || mcpBridgeRecordAttachmentIds.has(key)) continue;
     recordAndDeleteMcpBridgeRecord(key, record, undo);
   }
   if (done()) return undo;
@@ -2211,10 +2335,7 @@ function pruneMcpBridgeLedger(
 }
 
 function mcpBridgeAdmissionNeededBytes(newBytes: number): number {
-  let admitted = 0;
-  for (const item of mcpBridgeCallRecords.values()) {
-    if (item.state === 'admitted') admitted += 1;
-  }
+  const admitted = mcpBridgeAdmittedKeys.size;
   const perAdmitted = MCP_BRIDGE_MAX_RESULT_BYTES + MCP_BRIDGE_RECORD_OVERHEAD_MARGIN;
   return (mcpBridgeCallRecords.size > 0 ? 1 : 0) +
     admitted * perAdmitted +
@@ -2370,8 +2491,13 @@ async function completeMcpBridgeCall(record: McpBridgeCallRecord, response: McpB
   delete record.responseCompacted;
   syncMcpBridgeCallRecordBytes(record);
   const ttlUndo = emptyMcpBridgeLedgerUndo();
-  for (const prior of mcpBridgeCallRecords.values()) {
-    if (prior === record || prior.state !== 'completed' || prior.responseCompacted === true || mcpBridgeCallsInFlight.has(prior.key)) continue;
+  for (const priorKey of [...mcpBridgeHotCompletedKeys]) {
+    const prior = mcpBridgeCallRecords.get(priorKey);
+    if (!prior || prior.state !== 'completed' || prior.responseCompacted === true) {
+      mcpBridgeHotCompletedKeys.delete(priorKey);
+      continue;
+    }
+    if (prior === record || mcpBridgeCallsInFlight.has(prior.key)) continue;
     if (typeof prior.completedAt === 'number' && now - prior.completedAt >= MCP_BRIDGE_HOT_RESPONSE_TTL_MS) {
       compactMcpBridgeRecord(prior, ttlUndo);
     }
@@ -2423,23 +2549,28 @@ async function findCrossConversationMutatingReplay(
     }
     return { status: 409, body: { error: 'call_outcome_unknown', callId: input.callId } };
   }
-  for (const prior of mcpBridgeCallRecords.values()) {
-    if (prior.key === key || prior.mutating !== true || prior.sessionId !== sessionId || prior.callId !== input.callId) continue;
-    const priorFingerprint = prior.requestFingerprint ?? prior.fingerprint;
-    if (priorFingerprint !== requestFingerprint) {
-      return { status: 409, body: { error: 'call_id_conflict', ...(gemini ? { executed: false } : {}) } };
-    }
-    if (prior.state === 'completed' && prior.response) {
-      if ((prior.contextDocument || prior.contextReadScope) &&
-          !await contextDocumentCurrent(input, prior, input.name, true)) {
-        return revokedContextResult(prior);
+  const matchingKeys = mcpBridgeMutatingBySessionCall.get(`${sessionId}\0${input.callId}`);
+  if (matchingKeys) {
+    for (const priorKey of matchingKeys) {
+      if (priorKey === key) continue;
+      const prior = mcpBridgeCallRecords.get(priorKey);
+      if (!prior || prior.mutating !== true || prior.sessionId !== sessionId || prior.callId !== input.callId) continue;
+      const priorFingerprint = prior.requestFingerprint ?? prior.fingerprint;
+      if (priorFingerprint !== requestFingerprint) {
+        return { status: 409, body: { error: 'call_id_conflict', ...(gemini ? { executed: false } : {}) } };
       }
-      if (prior.responseCompacted === true) {
-        return { status: 409, body: { error: 'call_outcome_unknown', callId: input.callId, completed: true } };
+      if (prior.state === 'completed' && prior.response) {
+        if ((prior.contextDocument || prior.contextReadScope) &&
+            !await contextDocumentCurrent(input, prior, input.name, true)) {
+          return revokedContextResult(prior);
+        }
+        if (prior.responseCompacted === true) {
+          return { status: 409, body: { error: 'call_outcome_unknown', callId: input.callId, completed: true } };
+        }
+        return prior.response;
       }
-      return prior.response;
+      return { status: 409, body: { error: 'call_outcome_unknown', callId: input.callId } };
     }
-    return { status: 409, body: { error: 'call_outcome_unknown', callId: input.callId } };
   }
   return null;
 }
@@ -2640,9 +2771,7 @@ async function performMcpBridgeCall(
     return { record };
   };
 
-  const admitted = mutating
-    ? await withSessionCallAdmissionLock(session.id, input.callId, admitCall)
-    : await admitCall();
+  const admitted = await withSessionCallAdmissionLock(session.id, input.callId, admitCall);
   if ('result' in admitted) return admitted.result;
   const record = admitted.record;
   const requestId = record.requestId;
@@ -2720,17 +2849,34 @@ async function performMcpBridgeCall(
       }
     });
   }
+  const published = publishedMcpEndpoint(input.surface, endpoint);
+  const directCallTool = published && published.urls[input.surface] === endpoint ? published.callTool : undefined;
+  const upstreamLimit = gemini ? MCP_BRIDGE_GEMINI_MAX_UPSTREAM_BYTES : MCP_BRIDGE_MAX_RESPONSE_BYTES;
   let rpc: Record<string, unknown>;
   try {
-    rpc = await mcpBridgeJsonRpc(
-      endpoint,
-      input.surface,
-      'tools/call',
-      { name: input.name, arguments: input.args },
-      requestId,
-      gemini ? MCP_BRIDGE_GEMINI_MAX_UPSTREAM_BYTES : MCP_BRIDGE_MAX_RESPONSE_BYTES,
-      callAbort.signal
-    );
+    if (directCallTool) {
+      if (callAbort.signal.aborted) throw new McpBridgeUpstreamError('unavailable');
+      try {
+        rpc = await directCallTool(input.surface, input.name, input.args, { requestId, signal: callAbort.signal });
+      } catch (error) {
+        if (error instanceof McpBridgeUpstreamError) throw error;
+        throw new McpBridgeUpstreamError('unavailable');
+      }
+      if (callAbort.signal.aborted) throw new McpBridgeUpstreamError('unavailable');
+      if (Buffer.byteLength(JSON.stringify(rpc), 'utf8') > upstreamLimit) {
+        throw new McpBridgeUpstreamError('result_too_large', 502);
+      }
+    } else {
+      rpc = await mcpBridgeJsonRpc(
+        endpoint,
+        input.surface,
+        'tools/call',
+        { name: input.name, arguments: input.args },
+        requestId,
+        upstreamLimit,
+        callAbort.signal
+      );
+    }
   } catch (error) {
     if (error instanceof McpBridgeUpstreamError && error.code === 'result_too_large') {
       return completeMcpBridgeCall(record, { status: 502, body: { error: 'tool_result_too_large', callId: input.callId } });
@@ -3022,6 +3168,7 @@ async function executeMcpBridgeCall(input: McpBridgeCallInput): Promise<McpBridg
 
 function resetMcpBridgeCallsForTests(): void {
   abortInFlightMcpBridgeCalls();
+  abortRunningToolWaits();
   clearMcpBridgeCallRecords();
   mcpBridgeCallsInFlight.clear();
   mcpBridgeSessionCallLocks.clear();
@@ -3237,6 +3384,69 @@ function geminiStopPermitted(
   if (!session) return authSlot.slotId === mainGeminiBrowserOwner.selectedSlot();
   const { sourceSlotId } = geminiSessionSource(session, conversationId);
   return !sourceSlotId || authSlot.slotId === sourceSlotId;
+}
+
+function geminiExpectedRepairSlot(
+  repair: Repair,
+  repairSession: SessionSummary | null | undefined,
+  conversationId: string
+): string | null {
+  if (repair.claimedBySlotId) return repair.claimedBySlotId;
+  const { sourceSlotId } = geminiSessionSource(repairSession, conversationId);
+  return sourceSlotId;
+}
+
+/**
+ * Multi-account isolation gate for Gemini browser repairs (handout, claim and receipts).
+ * Outside staging, requires a valid `x-extension-gemini-proof` matching the exact bound slotId.
+ */
+function geminiRepairPermitted(
+  repair: Repair,
+  repairSession: SessionSummary | null | undefined,
+  conversationId: string,
+  req: http.IncomingMessage | null,
+  authSlot: { slotId: string; tier: GeminiAccountTier } | null
+): boolean {
+  if (normalizeChatProvider(repairSession?.provider) !== 'gemini') return true;
+  if (process.env.COS_GEMINI_STAGING === '1') return true;
+  const effectiveSlot = authSlot ?? (req ? mainGeminiRequestSlot(req) : null);
+  if (!effectiveSlot) return false;
+  const expectedSlotId = geminiExpectedRepairSlot(repair, repairSession, conversationId);
+  if (expectedSlotId) return effectiveSlot.slotId === expectedSlotId;
+  const selectedSlotId = mainGeminiBrowserOwner.selectedSlot();
+  return selectedSlotId !== null && effectiveSlot.slotId === selectedSlotId;
+}
+
+async function repairReceiptPermitted(
+  token: string,
+  req: http.IncomingMessage,
+  browser: string | null,
+  authSlot: { slotId: string; tier: GeminiAccountTier } | null
+): Promise<boolean> {
+  const found = [...repairsInFlight].find(([, repair]) => repair.token === token);
+  if (!found) return false;
+  const [conversationId, repair] = found;
+  if (repair.claimedByBrowser && repair.claimedByBrowser !== browser) {
+    logWarn(`bridge: refused repair receipt for ${conversationId} from mismatched browser`);
+    return false;
+  }
+  const repairSession = await getSession(repair.sessionId);
+  const repairProvider = normalizeChatProvider(repairSession?.provider);
+  if (repairProvider !== 'gemini' && dedicatedGeminiCompanion(req, authSlot?.tier ?? null, authSlot)) {
+    logWarn(`bridge: refused non-Gemini repair receipt for ${conversationId} from dedicated Gemini companion`);
+    return false;
+  }
+  if (repairProvider === 'gemini') {
+    if (!geminiRepairPermitted(repair, repairSession, conversationId, req, authSlot)) {
+      logWarn(`bridge: refused Gemini repair receipt for ${conversationId} from unauthorized or wrong slot`);
+      return false;
+    }
+    if (repair.claimedBySlotId && process.env.COS_GEMINI_STAGING !== '1' && authSlot?.slotId !== repair.claimedBySlotId) {
+      logWarn(`bridge: refused Gemini repair receipt for ${conversationId} from mismatched slot`);
+      return false;
+    }
+  }
+  return true;
 }
 
 function needsOrdinaryChromeCompanion(): boolean {
@@ -5285,18 +5495,28 @@ function resolveGeminiRequestedModelForSession(
 }
 
 /** The Gemini account slot (and tier) a top-level Gemini chat is running on right now. */
-function geminiSessionSource(session: SessionSummary, conversationId: string): { sourceSlotId: string | null; sourceTier: GeminiAccountTier | null } {
+function geminiSessionSource(
+  session: SessionSummary | null | undefined,
+  conversationId: string
+): { sourceSlotId: string | null; sourceTier: GeminiAccountTier | null } {
   const holderSlotId = chatHolders(conversationId)
     .map(browser => mainGeminiBrowserOwner.slotIdForBrowserId(browser))
     .find((slotId): slotId is string => slotId !== null) ?? null;
+  const convSlotId = session?.geminiConversationSlots?.[conversationId] ?? null;
+  const leaseSlotId = geminiPrimeLeases.get(conversationId)?.slotId ?? null;
+  const sessionSlotId = session && (!session.conversationId || session.conversationId === conversationId)
+    ? (session.geminiSlotId ?? null)
+    : null;
+  const ownerSlotId = convSlotId ?? leaseSlotId ?? sessionSlotId ?? holderSlotId;
   const catalog = getGeminiModels();
-  const observedModel = geminiSessionModelSelection(session, conversationId)?.model ?? null;
+  const observedModel = session ? (geminiSessionModelSelection(session, conversationId)?.model ?? null) : null;
   const observedTier = observedModel && geminiWorkerModel(observedModel, catalog)
     ? requiredGeminiAccount(observedModel, catalog)
     : null;
   const activeByTier = mainGeminiBrowserOwner.selectedSlots();
-  const sourceSlotId = holderSlotId ?? (observedTier ? activeByTier[observedTier] : mainGeminiBrowserOwner.selectedSlot());
-  const sourceTier = (holderSlotId ? mainGeminiBrowserOwner.slotTier(holderSlotId) : null) ?? observedTier ??
+  // When ownerSlotId is known, NEVER fall back to a different slotId of the same tier.
+  const sourceSlotId = ownerSlotId ?? (observedTier ? activeByTier[observedTier] : mainGeminiBrowserOwner.selectedSlot());
+  const sourceTier = (ownerSlotId ? mainGeminiBrowserOwner.slotTier(ownerSlotId) : null) ?? observedTier ??
     (sourceSlotId ? mainGeminiBrowserOwner.slotTier(sourceSlotId) : null);
   return { sourceSlotId, sourceTier };
 }
@@ -5316,11 +5536,9 @@ function resolveSameAccountGeminiResumeModel(
   const { sourceSlotId, sourceTier } = geminiSessionSource(session, conversationId);
   const validSlots = mainGeminiBrowserOwner.listSlots().filter(entry => entry.valid);
   const tierSlots = sourceTier ? validSlots.filter(entry => entry.tier === sourceTier) : validSlots;
-  const slot =
-    (sourceSlotId ? tierSlots.find(entry => entry.id === sourceSlotId) : undefined) ??
-    tierSlots.find(entry => entry.active) ??
-    tierSlots[0] ??
-    null;
+  const slot = sourceSlotId
+    ? (tierSlots.find(entry => entry.id === sourceSlotId) ?? null)
+    : (tierSlots.find(entry => entry.active) ?? tierSlots[0] ?? null);
   if (process.env.COS_GEMINI_STAGING !== '1' && !slot) {
     throw new Error(
       sourceTier
@@ -5970,6 +6188,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
     await revokeSilenceInputs(sessionId);
     coalescedPrimeWakes.delete(id);
     abortInFlightMcpBridgeCalls(id);
+    abortRunningToolWaits(id);
     endActivity(id);
     repairsInFlight.delete(id);
     const closed = await endTurnStoppedByApp(sessionId, id, expectedTurnId, 'Force-stopped in GemForge after repeated Stop request.');
@@ -6013,6 +6232,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   await revokeSilenceInputs(sessionId);
   coalescedPrimeWakes.delete(id);
   abortInFlightMcpBridgeCalls(id);
+  abortRunningToolWaits(id);
   endActivity(id);
   repairsInFlight.delete(id);
   if (!alreadyQueued) logInfo(`bridge: ${options.rotation ? 'fresh-turn' : `desktop (sent by ${options.from ?? 'the app'})`} Stop requested for session ${sessionId}, conversation ${id}, turn ${expectedTurnId}, command ${command.id}; native cancellation is unconfirmed`);
@@ -7823,30 +8043,46 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // chat now due one — the chats whose local tool calls stopped being attributable to them,
     // see `tickUnattributedIncident`. Reporting first is what makes a pass that says nothing
     // mean the last repair did not happen. Empty, which is almost always, costs one request.
+    const authSlot = mainGeminiRequestSlot(req);
+    const tier = authSlot?.tier ?? null;
+    const dedicated = dedicatedGeminiCompanion(req, tier, authSlot);
+    const browser = browserOf(req);
     const repaired = url.searchParams.get('repaired');
     const repairFailed = url.searchParams.get('repairFailed');
     const repairAction = url.searchParams.get('repairAction');
     const action = repairAction === 'reloaded' || repairAction === 'reopened' || repairAction === 'resumed' ||
       repairAction === 'preserved' || repairAction === 'present' ? repairAction : null;
     if (repaired) {
-      await confirmRepair(repaired.slice(0, 64), action);
-      recoveryMutated = true;
+      const token = repaired.slice(0, 64);
+      if (await repairReceiptPermitted(token, req, browser, authSlot)) {
+        await confirmRepair(token, action);
+        recoveryMutated = true;
+      }
     } else if (repairFailed) {
-      await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
-      recoveryMutated = true;
+      const token = repairFailed.slice(0, 64);
+      if (await repairReceiptPermitted(token, req, browser, authSlot)) {
+        await failRepairAttempt(token, action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
+        recoveryMutated = true;
+      }
     }
     const repairHeld = url.searchParams.get('repairHeld');
-    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
+    if (repairHeld) {
+      const token = repairHeld.slice(0, 64);
+      if (await repairReceiptPermitted(token, req, browser, authSlot)) {
+        noteRepairHeld(token, url.searchParams.get('why'));
+      }
+    }
     const repairCleared = url.searchParams.get('repairCleared');
-    if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
-    const authSlot = mainGeminiRequestSlot(req);
-    const tier = authSlot?.tier ?? null;
-    const dedicated = dedicatedGeminiCompanion(req, tier, authSlot);
+    if (repairCleared) {
+      const token = repairCleared.slice(0, 64);
+      if (await repairReceiptPermitted(token, req, browser, authSlot)) {
+        noteRepairCleared(token);
+      }
+    }
     const revivals = await pendingBrowserRevivals(req);
     const revival = revivals[0] ?? null;
     const inputRows = recoveryMutated ? await listInputs() : initialInputRows;
     const inputById = new Map(inputRows.map(entry => [entry.id, entry]));
-    const browser = browserOf(req);
     if (browser) browserSeenAt.set(browser, Date.now());
     if (browser && req.method === 'POST') browserChats.set(browser, openSet);
     const canReveal = !dedicated && req.method === 'POST' && revealRequested;
@@ -7998,7 +8234,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         ...(!dedicated && req.method === 'POST' && imageExportRequested ? { imageExports: pendingImageExports() } : {}),
         // A failure report closes this request. Reissuing the repair in the same response would
         // replace the visible failure with "Trying" before a renderer could ever observe it.
-        repairs: repairFailed || repairHeld || repairCleared ? [] : await takePendingRepairs(Date.now(), browser, takesWork, chosenBuiltIn, dedicated),
+        repairs: repairFailed || repairHeld || repairCleared ? [] : await takePendingRepairs(Date.now(), browser, takesWork, chosenBuiltIn, dedicated, authSlot, req),
         ...tabPolicy,
         recoveryMonitoring: browserRecoveryMonitoring(),
         // A newer extension build ships with this app. The extension reloads into it on its own
@@ -8358,6 +8594,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 200, { allowed: false }, origin);
     }
     const session = await getSession(repair.sessionId);
+    const authSlot = mainGeminiRequestSlot(req);
+    const repairProvider = normalizeChatProvider(session?.provider);
+    if (repairProvider === 'gemini' && !geminiRepairPermitted(repair, session, conversationId, req, authSlot)) {
+      return json(res, 200, { allowed: false }, origin);
+    }
+    if (repairProvider !== 'gemini' && dedicatedGeminiCompanion(req, authSlot?.tier ?? null, authSlot)) {
+      return json(res, 200, { allowed: false }, origin);
+    }
     // A Compact & resume the user pressed may act on the chat they closed: handout and claim agree.
     const current = session?.conversationId === conversationId && departureAllowsRepairFor(session, repair.reason, repair.episode) &&
       providerHistoryBackoff(conversationId) === null &&
@@ -8386,6 +8630,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     if (allowed) {
       repair.claimed = true;
+      repair.claimedByBrowser = browserOf(req);
+      repair.claimedBySlotId = authSlot?.slotId ?? null;
       if (repair.reason === 'assistant-error' && repair.assistantSource)
         turnRepairSpent.set(conversationId, { sessionId: repair.sessionId, turnKey: repair.assistantSource.key, token, at: Date.now() });
       if (repair.attribution && repair.attribution.incident.firstAttemptAt === null)
@@ -8490,6 +8736,21 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // This reports attachment only. The recorder below owns actual work and replay deduplication.
     const revived = noteAgentAlive(id, 'page');
     if (revived?.report) await recordAgentMessage(revived.report, 'sent', id);
+    const rawEvents = Array.isArray(body['events']) ? body['events'].slice(0, MAX_OBSERVATIONS) : [];
+    const eventReconnecting = body['reconnecting'] === true ||
+      rawEvents.some(raw => Boolean(raw && typeof raw === 'object' && (raw as Record<string, unknown>)['reconnecting'] === true));
+    const reconnectingTurnId = typeof body['turnId'] === 'string' && body['turnId'].length > 0 && body['turnId'].length <= 100
+      ? body['turnId']
+      : (() => {
+          for (let i = rawEvents.length - 1; i >= 0; i--) {
+            const raw = rawEvents[i];
+            if (raw && typeof raw === 'object' && (raw as Record<string, unknown>)['reconnecting'] === true) {
+              const tid = (raw as Record<string, unknown>)['turnId'];
+              if (typeof tid === 'string' && tid.length > 0 && tid.length <= 100) return tid;
+            }
+          }
+          return undefined;
+        })();
     const parsed = parseObservations(body['events']);
     // App sightings only teach connector identity (proof: a request this app served). They are
     // never transcript content and on their own must not create or touch a session.
@@ -8503,7 +8764,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const traces = parsed.flatMap(item => item.kind === 'request_trace' ? item.traces ?? [] : []);
     if (traces.length) noteRequestTraces(id, traces);
     const observations = parsed.filter(item => item.kind !== 'app_sightings' && item.kind !== 'request_trace');
-    if (!observations.length && parsed.length) return json(res, 200, { ok: true, stored: 0 }, origin);
+    if (!observations.length && parsed.length && !eventReconnecting) return json(res, 200, { ok: true, stored: 0 }, origin);
     observationWritesInFlight += 1;
     let committed: { sessionId: string | null; stored: number; wake: boolean } | undefined;
     try {
@@ -8597,7 +8858,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         forgetGoalWatch(id);
         compactionWatch.delete(id);
       } else {
-        await noteRecoveryObservations(id, result.sessionId, observations, result.activity);
+        const authSlot = provider === 'gemini' ? mainGeminiRequestSlot(req) : null;
+        if (authSlot && result.sessionId) {
+          const observedSession = await getSession(result.sessionId).catch(() => null);
+          maybeStampSessionGeminiSlot(observedSession, id, authSlot.slotId);
+        }
+        await noteRecoveryObservations(id, result.sessionId, observations, result.activity, {
+          reconnecting: eventReconnecting,
+          reconnectingTurnId
+        });
       }
       // How full this chat is, measured by the app's own session record rather than by
       // anything the model said about itself, and fed in before the finish reconciliation
@@ -8910,6 +9179,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
               }
             : {}),
           ...approvalReply(),
+          workerTurnFinished: Boolean(
+            agentInfoForOwnedConversation(id)?.role === 'worker' &&
+            (agentInfoForOwnedConversation(id)?.state === 'sleeping' || agentInfoForOwnedConversation(id)?.state === 'waking')
+          ),
           ...(retiredWorker ? { retiredWorker } : {})
         },
         origin
@@ -9263,6 +9536,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // service-worker/restart path. Redeem is still the exclusive ownership boundary.
         revival: revivals[0] ?? null,
         revivals,
+        workerTurnFinished: Boolean(
+          sleptWorker?.role === 'worker' &&
+          (sleptWorker.state === 'sleeping' ||
+            sleptWorker.state === 'waking' ||
+            Boolean(summary?.finishTurn?.turnId && summary.finishTurn.turnId === live.activeTurnId))
+        ),
         // Recovery only. A placement is normally collected by the `/compact` reply that
         // produced it; this is where it is still found if that reply never reached the page —
         // a navigation, a dropped socket — so a lost response becomes a correctly placed tab
@@ -10004,30 +10283,62 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return goalJson(res, 200, { acknowledged: false, deferred,
           ...(deferred ? { listenUntil: goalPendingReplyFor(id)?.listenUntil } : {}) }, origin);
       }
-      const acknowledged = await ackGoalDraftNow(id, token, clientId);
-      if (acknowledged && body['provider'] === 'gemini' && body['sent'] === true && /^[0-9a-f]{16}$/i.test(id)) {
-        if (!isChatBlocked(id) &&
-            agentInfoForOwnedConversation(id)?.role !== 'worker' &&
-            !isWorkerConversation(id) &&
-            retiredWorkerForConversation(id) === null &&
-            (process.env.COS_GEMINI_STAGING === '1' || mainGeminiRequestPermitted(req))) {
-          const source = geminiBridgeDocument(body['source'], browserOf(req));
-          if (source) {
-            const session = await findSessionByConversation(id, { requireUnique: true }).catch(() => null);
+      const source = (body['provider'] === 'gemini' && body['sent'] === true)
+        ? geminiBridgeDocument(body['source'], browserOf(req))
+        : null;
+      const ack = await ackGoalDraftForSendNow(id, token, clientId, source ?? undefined);
+      if (
+        ack.acknowledged &&
+        ack.grantPrimeLease &&
+        body['provider'] === 'gemini' &&
+        body['sent'] === true &&
+        /^[0-9a-f]{16}$/i.test(id) &&
+        source !== null
+      ) {
+        if (
+          !isChatBlocked(id) &&
+          agentInfoForOwnedConversation(id)?.role !== 'worker' &&
+          !isWorkerConversation(id) &&
+          retiredWorkerForConversation(id) === null
+        ) {
+          const session = await findSessionByConversation(id, { requireUnique: true }).catch(() => null);
+          const authSlot = mainGeminiRequestSlot(req);
+          if (
+            session &&
+            session.id === ack.sessionId &&
+            session.conversationId === id &&
+            session.endedAt === null &&
+            normalizeChatProvider(session.provider) === 'gemini' &&
+            (process.env.COS_GEMINI_STAGING === '1' || geminiStopPermitted(session, id, req, authSlot))
+          ) {
             const existingLease = geminiPrimeLeases.get(id);
-            if ((!session || normalizeChatProvider(session.provider) === 'gemini') && existingLease?.chatMode !== 'task') {
+            const inputRows = await listInputs();
+            const hasTaskInput = inputRows.some(r => r.conversationId === id && r.geminiChatMode === 'task');
+            const deliveredAt = ack.settledAt;
+            const hasNewerInput = inputRows.some(
+              r => r.conversationId === id && typeof r.deliveredAt === 'number' && r.deliveredAt > deliveredAt
+            );
+            if (existingLease?.chatMode !== 'task' && !hasTaskInput && !hasNewerInput) {
               const goalCommandId = 'goal:' + createHash('sha256').update(`${id}:${token}`).digest('hex').slice(0, 32);
-              const deliveredAt = existingLease && existingLease.commandId !== goalCommandId
-                ? Math.max(Date.now(), existingLease.deliveredAt + 1)
-                : Date.now();
-              const minted = mintGeminiPrimeLease(id, goalCommandId, source, 'chat', deliveredAt, session ?? undefined);
+              const minted = mintGeminiPrimeLease(
+                id,
+                goalCommandId,
+                source,
+                'chat',
+                deliveredAt,
+                session,
+                authSlot?.slotId ?? null
+              );
+              if (authSlot) {
+                maybeStampSessionGeminiSlot(session, id, authSlot.slotId, { allowOverwriteValidConvSlot: true });
+              }
               if (minted) logInfo(`bridge: geminiPrime lease minted from goal ack for ${id} (${goalCommandId})`);
               return goalJson(res, 200, { acknowledged: true, ...(minted ? { geminiPrime: true, commandId: goalCommandId } : {}) }, origin);
             }
           }
         }
       }
-      return goalJson(res, 200, { acknowledged }, origin);
+      return goalJson(res, 200, { acknowledged: ack.acknowledged }, origin);
     } catch (err) {
       logWarn(`bridge: Goal acknowledgement for ${id} is not durable yet — ${err instanceof Error ? err.message : String(err)}`);
       return goalJson(res, 503, { error: 'goal_ack_not_durable', retryable: true }, origin);
@@ -11142,9 +11453,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         } else {
           resumeFenceAfterCommit = Boolean(result.activationFenced) || Boolean(continuationCommitFenced(command.spec.token));
           if (geminiResumeAck && (result.status === 'committed' || result.status === 'already-committed')) {
+            const resumeAuthSlot = mainGeminiRequestSlot(req);
+            const current = await getSession(command.spec.sessionId).catch(() => null);
+            if (resumeAuthSlot) {
+              maybeStampSessionGeminiSlot(current, result.conversationId, resumeAuthSlot.slotId, { allowOverwriteValidConvSlot: true });
+            }
             const committedSelection = commandModelSelection(command);
             if (committedSelection?.model) {
-              const current = await getSession(command.spec.sessionId).catch(() => null);
               const aliasNeedsConcrete =
                 current?.selectedModel?.conversationId === result.conversationId &&
                 resumeAck?.requestedModel?.model !== undefined &&
@@ -11354,6 +11669,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const sameDelivery = () => command.spec === spec && command.claimedAt === claimedAt && command.owner === owner;
       const session = await findSessionByConversation(spec.conversationId, { requireUnique: true });
       if (!sameDelivery()) return json(res, 409, { error: 'command_identity_changed' }, origin);
+      if (geminiRevivalAck && session) {
+        const revivalAuthSlot = mainGeminiRequestSlot(req);
+        if (revivalAuthSlot) {
+          maybeStampSessionGeminiSlot(session, spec.conversationId, revivalAuthSlot.slotId, { allowOverwriteValidConvSlot: true });
+        }
+      }
       if (session?.conversationId === spec.conversationId &&
           !(await reconcileWorkerFinish(spec.conversationId, session.id))) {
         return json(res, 503, { error: 'worker_state_not_durable', retryable: true }, origin);
@@ -12208,7 +12529,10 @@ export async function stopBridge(): Promise<void> {
     // server that request is keeping (or is about to bring) up.
     if (bridgeDesiredRunning || epoch !== bridgeLifecycleEpoch) return;
     const instance = server;
-    if (!instance) { await Promise.all(bridgeDrains); return; }
+    if (!instance) {
+      await Promise.all([flushMcpBridgeLedgerIfDirty().catch(() => undefined), ...bridgeDrains]);
+      return;
+    }
     browserWake?.dispose();
     browserWake = null;
     browserControl.reset();
@@ -12252,7 +12576,7 @@ export async function stopBridge(): Promise<void> {
     silenceTimer = null;
     setCallAttributionListener(null);
     clearUnattributedIncident();
-    await Promise.all([drainBridgeListener(instance), ...bridgeDrains]);
+    await Promise.all([drainBridgeListener(instance), flushMcpBridgeLedgerIfDirty().catch(() => undefined), ...bridgeDrains]);
     logInfo('bridge stopped');
     changed();
   });
@@ -12309,6 +12633,7 @@ export function getPrimeWakeStatsForTest(): { fired: number; coalesced: number; 
 export function shutdownBridge(): Promise<void> {
   clearMcpBridgeToolsMemo();
   abortInFlightMcpBridgeCalls();
+  abortRunningToolWaits();
   clearCoalescedPrimeWakes();
   coalescedPrimeFlushScheduled = false;
   bridgeShutdownRequested = true;
@@ -12777,6 +13102,11 @@ async function settleGeminiWorkerAck(
       const origin = await specOrigin(spec);
       if (origin) await noteChatOrigin(conversation, origin).catch((err: Error) =>
         logWarn(`could not record the origin of a fresh Gemini chat: ${err.message}`));
+      const workerAuthSlot = mainGeminiRequestSlot(req);
+      if (workerAuthSlot) {
+        const workerSession = await findSessionByConversation(conversation, { requireUnique: true }).catch(() => null);
+        maybeStampSessionGeminiSlot(workerSession, conversation, workerAuthSlot.slotId, { allowOverwriteValidConvSlot: true });
+      }
       if (!candidateCurrent()) return [409, { error: 'gemini_worker_ack_identity_changed' }];
       receipt = { id: command.id, client, conversationId: conversation, outcome: 'committed', committed: true,
         error: null, completedAt: Date.now(), geminiLease: { document: source, agent: spec.agent, runId: spec.runId } };
@@ -13758,6 +14088,8 @@ interface ActivityGrant {
    * because it is quiet. Every `model === 'pro'` decision therefore stays exactly as it was.
    */
   deliberate?: true;
+  /** Explicit transport stall (e.g. visible Gemini "... Reconnecting") on an active app-leased MCP/worker turn. */
+  reconnecting?: boolean;
 }
 
 const activeUntil = new Map<string, ActivityGrant>();
@@ -13793,20 +14125,26 @@ const awaitingReturn = new Set<string>();
 
 /** A semantic turn start arms the silence deadline; later evidence of work pushes it forward. */
 function grantActivity(conversationId: string, sessionId: string, at = Date.now(), window = CHAT_SILENCE_MS,
-  turn?: Pick<ActivityGrant, 'turnId' | 'model' | 'mcpBacked' | 'deliberate'>): void {
+  turn?: Pick<ActivityGrant, 'turnId' | 'model' | 'mcpBacked' | 'deliberate' | 'reconnecting'>): void {
   if (!sessionId) return;
   const previous = activeUntil.get(conversationId);
   const ownership = turn ?? (previous?.sessionId === sessionId ? previous : { turnId: null, model: 'unknown' as const });
   if (isChatBlocked(conversationId) || (ownership.model === 'pro' && stopRequestedFor(conversationId) && !ownership.mcpBacked)) return;
-  const evidenceAt = previous?.sessionId === sessionId && previous.turnId === ownership.turnId ? Math.max(previous.evidenceAt, at) : at;
-  const mcpBacked = ownership.mcpBacked || (previous?.sessionId === sessionId && previous.turnId === ownership.turnId && previous.mcpBacked);
+  const sameTurn = previous?.sessionId === sessionId && previous.turnId === ownership.turnId;
+  const evidenceAt = sameTurn ? Math.max(previous.evidenceAt, at) : at;
+  const mcpBacked = ownership.mcpBacked || (sameTurn && previous.mcpBacked);
   // Carried the same way as `mcpBacked`: a renewal on the same turn must not lose the fact that
   // this is a thinking turn, or the window would snap back to two minutes mid-thought.
-  const deliberate = ownership.deliberate || (previous?.sessionId === sessionId && previous.turnId === ownership.turnId && previous.deliberate);
+  const deliberate = ownership.deliberate || (sameTurn && previous.deliberate);
+  const reconnecting = ownership.reconnecting !== undefined
+    ? ownership.reconnecting
+    : (sameTurn && previous.reconnecting === true);
   activeUntil.set(conversationId, { sessionId, evidenceAt,
-    until: evidenceAt + (ownership.model === 'pro' ? PRO_SILENCE_MS : deliberate ? DELIBERATE_SILENCE_MS : window),
+    until: evidenceAt + (ownership.model === 'pro' ? PRO_SILENCE_MS : deliberate && !reconnecting ? DELIBERATE_SILENCE_MS : window),
     turnId: ownership.turnId, model: ownership.model,
-    ...(mcpBacked ? { mcpBacked: true } : {}), ...(deliberate ? { deliberate: true as const } : {}) });
+    ...(mcpBacked ? { mcpBacked: true } : {}),
+    ...(deliberate ? { deliberate: true as const } : {}),
+    ...(reconnecting ? { reconnecting: true } : {}) });
   awaitingReturn.delete(conversationId);
   armSilenceSweep();
   void considerAutomaticCompaction(conversationId, sessionId);
@@ -13838,8 +14176,44 @@ const compactionFilings = new Set<string>();
  * take to the next message. Its turn may well still be open in the record — the page that
  * would have closed it is the page that broke.
  */
+const LAST_ATTRIBUTED_CALL_MAX = 1024;
+const LAST_ATTRIBUTED_CALL_TTL_MS = 30 * 60_000;
 const lastAttributedCallAt = new Map<string, number>();
 export const GOAL_QUIET_MS = 60_000;
+
+function recordLastAttributedCallAt(conversationId: string, now = Date.now()): void {
+  lastAttributedCallAt.delete(conversationId);
+  lastAttributedCallAt.set(conversationId, now);
+  while (lastAttributedCallAt.size > LAST_ATTRIBUTED_CALL_MAX) {
+    const oldest = lastAttributedCallAt.keys().next().value;
+    if (oldest === undefined) break;
+    lastAttributedCallAt.delete(oldest);
+  }
+}
+
+/** Coarse runtime GC sweep for bounded advisory bridge caches. */
+export function pruneBridgeRuntimeCaches(now = Date.now()): number {
+  let pruned = 0;
+  for (const [conversationId, at] of lastAttributedCallAt) {
+    if (now - at > LAST_ATTRIBUTED_CALL_TTL_MS) {
+      lastAttributedCallAt.delete(conversationId);
+      pruned += 1;
+    }
+  }
+  while (lastAttributedCallAt.size > LAST_ATTRIBUTED_CALL_MAX) {
+    const oldest = lastAttributedCallAt.keys().next().value;
+    if (oldest === undefined) break;
+    lastAttributedCallAt.delete(oldest);
+    pruned += 1;
+  }
+  for (const [key, entry] of mcpBridgeToolsMemo) {
+    if (entry.expiresAt <= now) {
+      mcpBridgeToolsMemo.delete(key);
+      pruned += 1;
+    }
+  }
+  return pruned;
+}
 
 const approvalWaitDeps: ApprovalWaitDeps = {
   record: (sessionId, progressId, text, anchor) => recordProgress(sessionId, progressId, text, anchor),
@@ -13917,13 +14291,34 @@ export const PRO_ACTIVITY_MS = 10 * 60_000;
  */
 export const DELIBERATE_SILENCE_MS = 20 * 60_000;
 
+/**
+ * Whether a turn's model/effort warrants extended silence tolerance (`DELIBERATE_SILENCE_MS`).
+ * ChatGPT keeps `isDeliberateEffort` (`xhigh`/`max`/`ultra`); Gemini also treats Ultra `carbon`
+ * and `reasoningEffort === 'high'` as deliberate so slow deep thinking is not flagged at 2 minutes.
+ */
+function isDeliberateTurn(
+  provider: ChatProvider | null | undefined,
+  model: string | null | undefined,
+  reasoningEffort: ReasoningEffort | null | undefined
+): boolean {
+  if (isDeliberateEffort(reasoningEffort)) return true;
+  if (normalizeChatProvider(provider) === 'gemini') {
+    const normalized = (model ?? '').trim().toLowerCase();
+    if (normalized === 'carbon' || /^carbon(?:[\s_-]|$)/.test(normalized) || reasoningEffort === 'high') {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Failure shortens Pro silence; it never counts as new model work. */
-function silenceWindowMs(grant: Pick<ActivityGrant, 'model' | 'thinkingFailed' | 'deliberate'>): number {
+function silenceWindowMs(grant: Pick<ActivityGrant, 'model' | 'thinkingFailed' | 'deliberate' | 'reconnecting'>): number {
   if (grant.model === 'pro') return grant.thinkingFailed ? 5 * 60_000 : PRO_SILENCE_MS;
-  // A turn thinking above high effort is quiet for minutes between tool calls, and two
-  // minutes of that used to buy it a reload that killed the stream. See `deliberate`.
-  // Thinking failed proves the thinking is over, so it keeps the ordinary window.
-  return grant.deliberate && !grant.thinkingFailed ? DELIBERATE_SILENCE_MS : CHAT_SILENCE_MS;
+  // A turn thinking above high effort (or Gemini carbon/high) is quiet for minutes between tool
+  // calls, and two minutes of that used to buy it a reload that killed the stream. See `deliberate`.
+  // Thinking failed or an explicit Gemini Reconnecting stall proves normal thinking is broken, so
+  // it keeps the ordinary two-minute window.
+  return grant.deliberate && !grant.thinkingFailed && !grant.reconnecting ? DELIBERATE_SILENCE_MS : CHAT_SILENCE_MS;
 }
 
 /** Display can outlive the silence deadline without granting a browser action. */
@@ -13947,6 +14342,23 @@ export function sessionInputActivity(summary: SessionSummary): InputActivity {
     possible: exact || !!silenceHeldByCalls(id, grant?.sessionId === summary.id ? grant : undefined) ||
     (expiry !== undefined && expiry !== null && expiry > Date.now()) };
 }
+/** O(active grants) earliest keep-awake expiry across live bridge grants and running tools. */
+export function earliestActiveGrantExpiry(now = Date.now()): number | null {
+  let earliest: number | null = null;
+  for (const [conversationId, grant] of activeUntil) {
+    if (grant.thinkingFailed || isChatBlocked(conversationId)) continue;
+    const deadline = activityDeadline(grant);
+    if (deadline > now) earliest = earliest === null ? deadline : Math.min(earliest, deadline);
+  }
+  for (const conversationId of runningToolConversations()) {
+    if (isChatBlocked(conversationId)) continue;
+    const grant = activeUntil.get(conversationId);
+    const deadline = now + (grant?.model === 'pro' ? PRO_ACTIVITY_MS : CHAT_ACTIVE_MS);
+    earliest = earliest === null ? deadline : Math.min(earliest, deadline);
+  }
+  return earliest;
+}
+
 export function sessionActivityExpiresAt(summary: SessionSummary): number | null | undefined {
   const id = summary.conversationId;
   if (id && isChatBlocked(id)) return null;
@@ -14277,7 +14689,7 @@ async function fileSilenceInputTicket(conversationId: string, now: number, liste
   const repair = repairsInFlight.get(conversationId);
   if (!grant?.turnId || now - grant.evidenceAt < silenceWindowMs(grant) ||
       repair?.reason !== 'silence' || repair.state !== 'done' || repair.sessionId !== grant.sessionId ||
-      !await answerHasMcpCall(grant.sessionId, conversationId, grant.turnId)) return false;
+      !await silenceRecoveryEligible(grant.sessionId, conversationId, grant.turnId, grant)) return false;
   const current = () => activeUntil.get(conversationId) === grant && repairsInFlight.get(conversationId) === repair &&
     !stopRequestedFor(conversationId) && !isChatBlocked(conversationId) &&
     !continuationForSession(grant.sessionId) && !silenceHeldByCalls(conversationId, grant) &&
@@ -14319,7 +14731,7 @@ async function restoreReturnedPageActivity(conversationId: string, sessionId: st
   const grant: ActivityGrant = { sessionId, turnId: session.activeTurnId,
     evidenceAt: session.lastToolCallAt, until: session.lastToolCallAt,
     model: selected?.conversationId === conversationId ? isProModel(selected.model, selected.reasoningEffort) ? 'pro' : 'other' : 'unknown',
-    ...(selected?.conversationId === conversationId && isDeliberateEffort(selected.reasoningEffort) ? { deliberate: true as const } : {}),
+    ...(selected?.conversationId === conversationId && isDeliberateTurn(session.provider, selected.model, selected.reasoningEffort) ? { deliberate: true as const } : {}),
     mcpBacked: true };
   if (!await silenceSourceCurrent(conversationId, grant) || activeUntil.has(conversationId)) return;
   grantActivity(conversationId, sessionId, Math.min(Date.now(), grant.evidenceAt), CHAT_SILENCE_MS, grant);
@@ -14586,7 +14998,7 @@ async function sessionRecoveryCountdowns(sessionId: string, conversationId: stri
   const source = boundary?.kind === 'turn_start' || boundary?.kind === 'turn_end' ? boundary.turnId : null;
   if (!source || (session.activeTurnId && session.activeTurnId !== source)) return result;
   if (boundary?.kind === 'turn_end' && boundary.outcome === 'stopped') return result;
-  if (!await answerHasMcpCall(sessionId, conversationId, source)) return result;
+  if (!await silenceRecoveryEligible(sessionId, conversationId, source, grant)) return result;
   const repair = repairsInFlight.get(conversationId);
   const confirmed = repair?.reason === 'silence' && repair.state === 'done' && repair.sessionId === sessionId;
   const owned = grant?.sessionId === sessionId && grant.turnId === source;
@@ -14633,6 +15045,9 @@ interface Repair {
   assistantSource?: { key: string; turnId: string | null; completed: boolean };
   attribution?: { incident: UnattributedIncident; candidate: UnattributedCandidate };
   claimed?: boolean;
+  /** Browser and authenticated Gemini slot that claimed this repair handout; receipts must match. */
+  claimedByBrowser?: string | null;
+  claimedBySlotId?: string | null;
   /**
    * How many times this exact repair has been offered to a browser that never claimed it.
    *
@@ -14874,7 +15289,7 @@ async function silenceRepairCurrent(conversationId: string, repair: Repair): Pro
 
 /** Scheduler, page return and pre-action claim share the same durable source verdict. */
 async function silenceSourceCurrent(conversationId: string, grant: ActivityGrant): Promise<boolean> {
-  if (!grant.turnId || !await answerHasMcpCall(grant.sessionId, conversationId, grant.turnId) ||
+  if (!grant.turnId || !await silenceRecoveryEligible(grant.sessionId, conversationId, grant.turnId, grant) ||
       await readCompletedFinal(grant.sessionId, conversationId, grant.turnId)) return false;
   const boundary = await readRecoveryBoundary(grant.sessionId, grant.turnId);
   const session = await getSession(grant.sessionId);
@@ -15390,7 +15805,8 @@ async function noteRecoveryObservations(
   conversationId: string,
   sessionId: string | null,
   observations: readonly ChatObservation[],
-  activity: { meaningful: boolean; working: boolean; terminal: boolean; at?: number; endedTurnId?: string }
+  activity: { meaningful: boolean; working: boolean; terminal: boolean; at?: number; endedTurnId?: string },
+  options?: { reconnecting?: boolean; reconnectingTurnId?: string }
 ): Promise<void> {
   const accessLimit = (item: ChatObservation): boolean => item.kind === 'chat_error' &&
     (item.blocking === true ||
@@ -15433,27 +15849,45 @@ async function noteRecoveryObservations(
     repaired?.reason === 'silence' && repaired.sessionId === sessionId &&
     (repaired.silenceGrant?.turnId ?? repaired.progress?.turnId) === ended.turnId ? repaired : null;
   const selected = recorded?.selectedModel;
+  const sessionProvider = normalizeChatProvider(recorded?.provider);
   const provenModel = selected?.conversationId === conversationId
     ? isProModel(selected.model, selected.reasoningEffort) ? 'pro' as const : 'other' as const
     : 'unknown' as const;
   const provenDeliberate: { deliberate?: true } =
-    selected?.conversationId === conversationId && isDeliberateEffort(selected.reasoningEffort) ? { deliberate: true } : {};
+    selected?.conversationId === conversationId && isDeliberateTurn(sessionProvider, selected.model, selected.reasoningEffort)
+      ? { deliberate: true }
+      : {};
   const unresolved = activeUntil.get(conversationId);
-  if (!activity.terminal && unresolved?.model === 'unknown' && unresolved.sessionId === sessionId &&
-      recorded?.conversationId === conversationId && (recorded.activeTurnId === unresolved.turnId || unresolved.thinkingFailed) && provenModel !== 'unknown') {
-    unresolved.model = provenModel;
-    if (provenDeliberate.deliberate) unresolved.deliberate = true;
+  if (!activity.terminal && unresolved && unresolved.sessionId === sessionId &&
+      recorded?.conversationId === conversationId && (recorded.activeTurnId === unresolved.turnId || unresolved.thinkingFailed)) {
+    let enriched = false;
+    if (unresolved.model === 'unknown' && provenModel !== 'unknown') {
+      unresolved.model = provenModel;
+      enriched = true;
+    }
+    if (provenDeliberate.deliberate && !unresolved.deliberate) {
+      unresolved.deliberate = true;
+      enriched = true;
+    }
     // Enrich identity, not activity. In particular, a replacement page's picker
     // must not spend or restart the listening window of its acknowledged reload.
-    if (!(repaired?.reason === 'silence' && repaired.state === 'done' && repaired.sessionId === sessionId)) {
+    if (enriched && !(repaired?.reason === 'silence' && repaired.state === 'done' && repaired.sessionId === sessionId)) {
       unresolved.until = unresolved.evidenceAt + silenceWindowMs(unresolved);
       armSilenceSweep();
     }
   }
+  const existingSameTurnForReconnect = Boolean(
+    options?.reconnecting === true &&
+    sessionProvider === 'gemini' &&
+    hasActiveGeminiAppLease(conversationId) &&
+    unresolved &&
+    unresolved.sessionId === sessionId &&
+    (!options.reconnectingTurnId || unresolved.turnId === options.reconnectingTurnId)
+  );
   // Access-limit diagnostics are recorded history, not renewed work. Preserve both the
   // existing deadline and repair/Goal pickup custody unless this batch proves work or a
   // terminal boundary. A completed answer must still retire the repair it supersedes.
-  if (activity.meaningful && (activity.working || activity.terminal)) {
+  if (activity.meaningful && (activity.working || activity.terminal) && !(existingSameTurnForReconnect && !activity.terminal)) {
     if (sessionId && activity.working && !activity.terminal) {
       // Withdraw reload authority before awaiting the serialized input owner.
       noteRecoveryActivity(conversationId);
@@ -15473,22 +15907,63 @@ async function noteRecoveryObservations(
       const workingTurn = liveTurn ?? (sourceBoundary?.kind === 'turn_end' &&
         ['stalled', 'failed', 'unknown'].includes(sourceBoundary.outcome) ? sourceBoundary.turnId : null);
       let selection: ChatObservation | undefined;
-      let turn: Pick<ActivityGrant, 'turnId' | 'model' | 'deliberate'> | undefined = !previous && workingTurn
-        ? { turnId: workingTurn, model: provenModel, ...provenDeliberate } : undefined;
+      let turn: Pick<ActivityGrant, 'turnId' | 'model' | 'deliberate' | 'reconnecting'> | undefined = !previous && workingTurn
+        ? { turnId: workingTurn, model: provenModel, ...provenDeliberate, ...(options?.reconnecting ? {} : { reconnecting: false }) }
+        : previous && !options?.reconnecting && previous.reconnecting
+          ? { turnId: previous.turnId, model: previous.model, ...(previous.deliberate ? { deliberate: true as const } : {}), reconnecting: false }
+          : undefined;
       for (const item of observations) {
         if (item.kind === 'model_selection') selection = item;
         if (item.kind === 'turn_start' && item.turnId === liveTurn && previous?.turnId !== item.turnId) {
           turn = { turnId: item.turnId ?? null, model: selection?.kind === 'model_selection' && selection.model ?
             isProModel(selection.model, selection.reasoningEffort) ? 'pro' : 'other' : provenModel,
             ...(selection?.kind === 'model_selection' && selection.model
-              ? isDeliberateEffort(selection.reasoningEffort) ? { deliberate: true as const } : {}
-              : provenDeliberate) };
+              ? isDeliberateTurn(sessionProvider, selection.model, selection.reasoningEffort) ? { deliberate: true as const } : {}
+              : provenDeliberate),
+            ...(options?.reconnecting ? {} : { reconnecting: false }) };
         }
         // A batch-local selection applies to its next start. Later starts reuse
         // the retained session selection, just as separate transport batches do.
         if (item.kind === 'turn_start') selection = undefined;
       }
       grantActivity(conversationId, sessionId, Math.min(Date.now(), activity.at ?? Date.now()), CHAT_SILENCE_MS, turn);
+    }
+  }
+  // Explicit Gemini "... Reconnecting" transport stall on an active app-leased MCP/worker turn:
+  // mark the live grant as reconnecting (shrinking deliberate tolerance back to CHAT_SILENCE_MS
+  // without extending evidenceAt) while never arming silence recovery on unrelated plain questions.
+  if (options?.reconnecting === true && sessionId && !activity.terminal && sessionProvider === 'gemini' && !isChatBlocked(conversationId)) {
+    const currentGrant = activeUntil.get(conversationId);
+    const activeTurn =
+      (currentGrant?.sessionId === sessionId ? currentGrant.turnId : null) ??
+      (recorded?.conversationId === conversationId ? recorded.activeTurnId : null) ??
+      liveConversations().find(entry => entry.conversationId === conversationId && entry.sessionId === sessionId)?.activeTurnId ??
+      options.reconnectingTurnId ??
+      null;
+    const leased = Boolean(
+      activeTurn && (
+        Boolean(currentGrant?.sessionId === sessionId && currentGrant.turnId === activeTurn && currentGrant.mcpBacked) ||
+        await geminiTurnAppOwnedForReconnect(sessionId, conversationId, activeTurn)
+      )
+    );
+    if (leased && activeTurn) {
+      const liveGrant = activeUntil.get(conversationId);
+      if (liveGrant && liveGrant.sessionId === sessionId && liveGrant.turnId === activeTurn) {
+        if (!liveGrant.reconnecting) {
+          liveGrant.reconnecting = true;
+          if (!(repaired?.reason === 'silence' && repaired.state === 'done' && repaired.sessionId === sessionId)) {
+            liveGrant.until = liveGrant.evidenceAt + silenceWindowMs(liveGrant);
+            armSilenceSweep();
+          }
+        }
+      } else if (!liveGrant && recorded?.conversationId === conversationId && recorded.activeTurnId === activeTurn) {
+        grantActivity(conversationId, sessionId, Math.min(Date.now(), activity.at ?? Date.now()), CHAT_SILENCE_MS, {
+          turnId: activeTurn,
+          model: provenModel,
+          ...provenDeliberate,
+          reconnecting: true
+        });
+      }
     }
   }
   const lastEnd = ended?.outcome ?? null;
@@ -15557,7 +16032,8 @@ async function noteRecoveryObservations(
       (['stalled', 'failed', 'unknown', 'interrupted', 'error'].includes(lastEnd) &&
         (recoveryInputAllowed(sessionId, conversationId) || loopAfterTurnFor(conversationId) || await hasQueuedAfterTurnInput(sessionId))));
   const mcpTerminal = !thinkingFailed && !terminalGrant?.thinkingFailed && terminalGrant?.turnId && activity.endedTurnId === terminalGrant.turnId && sessionId && activity.terminal &&
-    await turnHasMcpCall(sessionId, conversationId, terminalGrant.turnId);
+    (await turnHasMcpCall(sessionId, conversationId, terminalGrant.turnId) ||
+      await turnInActiveMcpChain(sessionId, conversationId, terminalGrant.turnId));
   const finalTurn = activity.endedTurnId ?? terminalGrant?.turnId;
   // A replacement page can first reveal the exact final after a completed end
   // control. That history backfill is not fresh activity, but its canonical
@@ -16149,22 +16625,76 @@ const silenceNotes = new Set<string>();
  * silent, and silence recovery refused it as having no tool call while every call sat on the turn
  * before it. An earlier turn answering the same question counts.
  */
+function hasActiveGeminiAppLease(conversationId: string): boolean {
+  const lease = geminiPrimeLeases.get(conversationId);
+  if (lease && lease.chatMode !== 'task') return true;
+  const owner = agentInfoForOwnedConversation(conversationId);
+  return Boolean(
+    owner?.role === 'worker' &&
+    normalizeChatProvider(owner.provider) === 'gemini' &&
+    (owner.state === 'active' || owner.state === 'waking')
+  );
+}
+
 async function answerHasMcpCall(sessionId: string, conversationId: string, turnId: string): Promise<boolean> {
   if (await turnHasMcpCall(sessionId, conversationId, turnId)) return true;
+  if (await turnInActiveMcpChain(sessionId, conversationId, turnId)) return true;
   if (await deliveredQuestionInWorkingChat(sessionId, conversationId, turnId)) return true;
   const session = await getSession(sessionId);
-  if (
-    normalizeChatProvider(session?.provider) === 'gemini' &&
-    ((session && session.toolCalls > 0) || geminiPrimeLeases.has(conversationId))
-  ) {
-    return true;
-  }
   const turns = session?.timelineTurns;
   const turn = turns?.[turnId];
   if (!turn?.questionId) return false;
   for (const [id, earlier] of Object.entries(turns!)) {
     if (id !== turnId && earlier.questionId === turn.questionId && earlier.origin < turn.origin &&
-        await turnHasMcpCall(sessionId, conversationId, id)) return true;
+        (await turnHasMcpCall(sessionId, conversationId, id) || await turnInActiveMcpChain(sessionId, conversationId, id))) return true;
+  }
+  return false;
+}
+
+/**
+ * Turn-scoped app ownership proof for Gemini `reconnecting: true` silence recovery.
+ * Rejects plain manual follow-up turns in an earlier app-leased chat (when a newer manual
+ * `user_message` without `inputId`/`automatic`/`mcpResult` owns the turn), while preserving
+ * recovery for active MCP turns, active Gemini workers, and app-delivered Prime turns.
+ */
+async function geminiTurnAppOwnedForReconnect(
+  sessionId: string,
+  conversationId: string,
+  turnId: string
+): Promise<boolean> {
+  if (await answerHasMcpCall(sessionId, conversationId, turnId)) return true;
+  const owner = agentInfoForOwnedConversation(conversationId);
+  if (owner?.role === 'worker' && normalizeChatProvider(owner.provider) === 'gemini' &&
+      (owner.state === 'active' || owner.state === 'waking')) {
+    return true;
+  }
+  const lease = geminiPrimeLeases.get(conversationId);
+  if (!lease || lease.chatMode === 'task') return false;
+  const latestQuestion = await readLatestUserMessage(sessionId, turnId).catch(() => undefined);
+  if (latestQuestion && (!latestQuestion.conversationId || latestQuestion.conversationId === conversationId)) {
+    const appDelivered = Boolean(
+      latestQuestion.inputId ||
+      latestQuestion.automatic ||
+      isInternalMcpResultMessage(latestQuestion)
+    );
+    if (!appDelivered) return false;
+  }
+  return true;
+}
+
+async function silenceRecoveryEligible(
+  sessionId: string,
+  conversationId: string,
+  turnId: string,
+  grant?: ActivityGrant
+): Promise<boolean> {
+  if (await answerHasMcpCall(sessionId, conversationId, turnId)) return true;
+  if (grant?.reconnecting === true && grant.sessionId === sessionId && grant.turnId === turnId) {
+    const session = await getSession(sessionId);
+    if (normalizeChatProvider(session?.provider) === 'gemini' &&
+        await geminiTurnAppOwnedForReconnect(sessionId, conversationId, turnId)) {
+      return true;
+    }
   }
   return false;
 }
@@ -16205,8 +16735,9 @@ async function inspectSilentChats(now: number): Promise<{ queued: boolean; spent
       continue;
     }
     // Observation owns liveness, never permission to interrupt the native page.
-    // Only an exactly recorded local call in this source turn earns silence repair.
-    if (!grant.turnId || !await answerHasMcpCall(grant.sessionId, conversationId, grant.turnId)) {
+    // Only an exactly recorded local call (or active Gemini MCP chain / explicit app-leased Reconnecting stall)
+    // in this source turn earns silence repair.
+    if (!grant.turnId || !await silenceRecoveryEligible(grant.sessionId, conversationId, grant.turnId, grant)) {
       if (activeUntil.get(conversationId) === grant) {
         const provider = grant.turnId
           ? normalizeChatProvider((await getSession(grant.sessionId))?.provider)
@@ -17287,7 +17818,7 @@ function noteCallAttribution(
     // canonical summary, not a later browser poll, owns the worker's context meter.
     if (currentConversation && filedSession?.id === sessionId && filedSession.conversationId === conversationId)
       noteAgentContextTokens(conversationId, filedSession.contextTokens);
-    if (currentConversation && !endsActivity) lastAttributedCallAt.set(conversationId, Date.now());
+    if (currentConversation && !endsActivity) recordLastAttributedCallAt(conversationId);
     // The recorder has just withdrawn a completed end the page reported: the same server turn
     // went on calling tools. Whatever Goal was drafting for that end — or had filed as owed —
     // was a reply to an answer that has not been given. The real end, when the page sees it,
@@ -17564,8 +18095,11 @@ async function takePendingRepairs(
   /** The chosen built-in browser, which takes a repair over from a browser that is not chosen (#1960). */
   chosen = false,
   /** True when the polling browser is an enrolled dedicated Gemini profile. */
-  dedicated = false
-): Promise<Array<{ conversationId: string; token: string; reason: Repair['reason']; focus: boolean; provider?: 'gemini' }>> {
+  dedicated = false,
+  /** Authenticated Gemini account slot for multi-account repair isolation. */
+  authSlot: { slotId: string; tier: GeminiAccountTier } | null = null,
+  req: http.IncomingMessage | null = null
+): Promise<Array<{ conversationId: string; token: string; reason: Repair['reason']; focus: boolean; provider?: 'gemini'; slotId?: string }>> {
   retireSpentRepairs();
   const pickupFloor = pickupWatchFloor;
   const owed = await owedPickups(now);
@@ -17629,6 +18163,7 @@ async function takePendingRepairs(
     token: string;
     reason: Repair['reason'];
     provider?: 'gemini';
+    slotId?: string;
     /** This app's own automatic sends in the chat, with their message ids: one restored into the box is not a draft (#2074). */
     ownSent?: Array<{ text: string; messageId: string }>;
     /** Raise the tab (or open the chat in front) before acting: a background tab is throttled. */
@@ -17643,6 +18178,9 @@ async function takePendingRepairs(
     const repairProvider = normalizeChatProvider(repairSession?.provider);
     if (dedicated && repairProvider !== 'gemini') continue;
     if (!dedicated && repairProvider === 'gemini' && hasEnrolledGeminiProfile) continue;
+    // Skip Gemini repairs owned by another account slot BEFORE offer counting so another slot's
+    // polls can never exhaust `repair.offers` or hand out a cross-account reload token.
+    if (repairProvider === 'gemini' && !geminiRepairPermitted(repair, repairSession, conversationId, req, authSlot)) continue;
     // Another browser holds this chat. Offered here, a reload finds no tab and opens a copy. Not for
     // the chosen built-in browser: the holder may not claim it, and the chat would sit (#1960, as
     // inputs do since #1516).
@@ -17737,8 +18275,11 @@ async function takePendingRepairs(
         !stopRequestedFor(conversationId) && !heldByApproval)
       {
         const ownSent = await ownSentResidue(conversationId).catch(() => []);
+        const expectedSlotId = repairProvider === 'gemini'
+          ? geminiExpectedRepairSlot(repair, repairSession, conversationId)
+          : null;
         ready.push({ conversationId, token: repair.token, reason: repair.reason, focus: repair.reason === 'compaction',
-          ...(repairProvider === 'gemini' ? { provider: 'gemini' as const } : {}),
+          ...(repairProvider === 'gemini' ? { provider: 'gemini' as const, ...(expectedSlotId ? { slotId: expectedSlotId } : {}) } : {}),
           ...(ownSent.length ? { ownSent } : {}),
           ...(repairNeedsClaim(repair) ? { requiresClaim: true } : {}),
           ...(repair.reason === 'silence' && recoveryInputAllowed(repair.sessionId, conversationId) ? { continueFollows: true } : {}) });
@@ -18013,6 +18554,8 @@ async function failRepairAttempt(
     else {
       repair.state = 'queued';
       repair.claimed = false;
+      repair.claimedByBrowser = null;
+      repair.claimedBySlotId = null;
       repairsInFlight.delete(conversationId);
       repairsInFlight.set(conversationId, repair);
     }

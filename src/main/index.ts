@@ -51,9 +51,10 @@ import { disposeCodeModePool } from './mcp/code-mode-runtime.js';
 import { terminateAllAgyRuns } from './agy.js';
 import { setAgySessionHooks } from './agy-session-runner.js';
 import { disposeAgyWorkerBroker, setAgyWorkerReadinessHook, sweepStaleAgyWorkerTickets } from './agy-worker-broker.js';
-import { handleAgyQuotaExhausted, notifyBridgeChanged, onSessionAutomationChange, recoverGhostBrowserOnStartup, repositionGhostBrowser, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setAgyResumeDispatcher, setBrowserOpener, setBrowserWorkArea, setGeminiLocalMcpEnsurer, setSessionAutomation, shutdownBridge, shutdownGhostBrowser, startBridge, stopSessionTurn } from './bridge.js';
+import { earliestActiveGrantExpiry, handleAgyQuotaExhausted, notifyBridgeChanged, onSessionAutomationChange, recoverGhostBrowserOnStartup, repositionGhostBrowser, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setAgyResumeDispatcher, setBrowserOpener, setBrowserWorkArea, setGeminiLocalMcpEnsurer, setSessionAutomation, shutdownBridge, shutdownGhostBrowser, startBridge, stopSessionTurn } from './bridge.js';
+import { isChatBlocked } from './session/blocked-chats.js';
 import { setStuckNotifier } from './stuck-notice.js';
-import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
+import { flushSessions, getSession, getSessionOrNullIfMissing, hasActiveSessionWork, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
 import { nextScheduleWakeDelayMs, onSchedulesChanged, runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
 import { deliveryProof, enqueueInput, listInputs } from './session/input.js';
 import { createTurnNotifier } from './turn-notifications.js';
@@ -298,6 +299,7 @@ function createWindow(): void {
   // corpse. Dropping it is what makes those paths take their existing null branch.
   window.on('closed', () => {
     window = null;
+    disposeIpcTimers();
     if (!quitting && process.platform !== 'darwin' && !getConfig().ui.minimizeToTray) void shutdownPetOverlay();
   });
 
@@ -564,7 +566,36 @@ void app.whenReady().then(async () => {
   await pluginManager.initialize(userData);
   // Codex's "Prevent sleep while running": a sleeping computer stops a long run (#1086).
   const keepAwake = createKeepAwake({
-    sessions: async () => (await listSessions()).map(summary => ({ ...summary, activityExpiresAt: sessionActivityExpiresAt(summary) })),
+    sessions: async () => {
+      const now = Date.now();
+      const activeExpiry = earliestActiveGrantExpiry(now) ?? (hasActiveSessionWork(now, isChatBlocked) ? now + 60_000 : null);
+      if (activeExpiry === null) return [];
+      return [{
+        id: 'keep-awake',
+        title: '',
+        conversationId: null,
+        chatIds: [],
+        startedAt: now,
+        updatedAt: now,
+        endedAt: null,
+        events: 0,
+        userMessages: 0,
+        toolCalls: 0,
+        lastToolCallAt: null,
+        processExitNonzero: 0,
+        toolRejected: 0,
+        toolInternalErrors: 0,
+        errors: 0,
+        estimatedTokens: 0,
+        contextTokens: 0,
+        lastHandoffId: null,
+        lastHandoffAt: null,
+        lastTurnOutcome: null,
+        agents: [],
+        origin: null,
+        activityExpiresAt: activeExpiry
+      }];
+    },
     enabled: () => getConfig().ui.keepAwake !== false,
     screen: () => getConfig().ui.keepScreenAwake === true,
     blocker: {

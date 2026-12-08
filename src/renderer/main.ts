@@ -3080,7 +3080,7 @@ function frag(before: string, bold: string, after: string): DocumentFragment {
  * which reads as the filter being broken rather than as the rows having aged out.
  */
 function paintProblems(): void {
-  const problems = $('fullFeed').querySelectorAll('p.bad').length;
+  const problems = Math.max(0, feedCounts.get('fullFeed')?.totalBad ?? 0);
   for (const id of ['homeProblems', 'logProblems']) {
     const badge = $(id);
     badge.hidden = problems === 0;
@@ -3153,20 +3153,23 @@ for (const id of FEEDS) {
   });
 }
 
-type FeedCounts = { total: number; visibleAll: number; visibleBad: number };
-const feedCounts = new Map<string, FeedCounts>(FEEDS.map(id => [id, { total: 0, visibleAll: 0, visibleBad: 0 }]));
+type FeedCounts = { total: number; totalBad: number; visibleAll: number; visibleBad: number };
+const feedCounts = new Map<string, FeedCounts>(FEEDS.map(id => [id, { total: 0, totalBad: 0, visibleAll: 0, visibleBad: 0 }]));
 
 function trackFeedRow(counts: FeedCounts, row: Element, delta: 1 | -1): void {
   counts.total += delta;
+  const bad = row.classList.contains('bad');
+  if (bad) counts.totalBad += delta;
   if (!(row as HTMLElement).hidden) {
     counts.visibleAll += delta;
-    if (row.classList.contains('bad')) counts.visibleBad += delta;
+    if (bad) counts.visibleBad += delta;
   }
 }
 
 function recountFeed(id: string): FeedCounts {
   const counts = feedCounts.get(id)!;
   counts.total = 0;
+  counts.totalBad = 0;
   counts.visibleAll = 0;
   counts.visibleBad = 0;
   const view = $(id);
@@ -3226,7 +3229,7 @@ function addLogLines(entries: readonly LogEntry[]): void {
   paintFeedEmpty();
 }
 
-function addLogLine(entry: LogEntry): void {
+export function addLogLine(entry: LogEntry): void {
   let evicted = false;
   for (const id of FEEDS) {
     const view = $(id);

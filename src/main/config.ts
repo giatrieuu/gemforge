@@ -394,6 +394,8 @@ const configSchema = z.object({
     projectLock: z.boolean().optional().default(false).catch(false),
     /** Which browser provider opens Temporary Chat for Goal, Loop and Plan when Separate Temporary Chat is selected. */
     goalTemporaryProvider: z.enum(GOAL_TEMPORARY_PROVIDERS).optional().default('prime').catch('prime'),
+    /** Optional opt-in: offload Gemini Goal temporary helper to AGY Plan when Gemini quota is high (>= 80%). */
+    goalAgyHighQuotaOffload: z.boolean().optional().catch(undefined),
     defaultChatReasoning: z.enum(REASONING_EFFORTS).optional().catch(undefined),
     chatBrowser: z.enum(CHAT_BROWSERS).optional().default('chrome'),
     chatGptChromeProfile: z.string().regex(/^(?:Default|Profile [1-9][0-9]*)$/).refine(

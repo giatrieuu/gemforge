@@ -26,6 +26,7 @@ interface GeminiPreloadBridge {
   requestGeminiModels?: (slotId?: string | null) => Promise<GeminiReply<GeminiModelCatalog>>;
   onGeminiModelsChanged?: (listener: (catalog: GeminiModelCatalog) => void) => () => void;
   getUsage?: (fresh?: boolean) => Promise<GeminiReply<UsageOverview>>;
+  getUsageLimits?: (options?: { fresh?: boolean; slotId?: string | null }) => Promise<GeminiReply<{ limits: ModelUsage[] }>>;
 }
 
 const LEGACY_RENDERED_IDS = ['neon', 'hydrogen', 'carbon'] as const;
@@ -50,6 +51,7 @@ let catalogSubscribed = false;
 let onComposerPaint: (() => void) | undefined;
 
 const GEMINI_USAGE_CACHE_TTL_MS = 60_000;
+export const GEMINI_USAGE_STALE_MS = 30 * 60_000;
 const CHATGPT_USAGE_STALE_MS = 10 * 60_000;
 let geminiUsageLimits: ModelUsage[] = [];
 let chatGptUsageLimits: ModelUsage[] = [];
@@ -64,6 +66,7 @@ export interface GeminiCompactQuota {
   tooltip: string;
   fiveHourUsed: number | null;
   fiveHourLeft: number | null;
+  weeklyUsed: number | null;
   weeklyLeft: number | null;
 }
 
@@ -546,30 +549,33 @@ function paintComposerChoices(): void {
   }
 }
 
-function matchingGeminiUsageLimits(slotId: string | null, tierOverride?: string | null): ModelUsage[] {
-  const entries = geminiUsageLimits.filter(entry => entry.scope === 'gemini');
+export function isGeminiLimitStale(entry: ModelUsage, now = Date.now()): boolean {
+  return (
+    now - entry.observedAt > GEMINI_USAGE_STALE_MS ||
+    (entry.resetAt !== null && entry.resetAt <= now)
+  );
+}
+
+function matchingGeminiUsageLimits(slotId: string | null, tierOverride?: string | null, now = Date.now()): ModelUsage[] {
+  const entries = geminiUsageLimits.filter(entry => entry.scope === 'gemini' && !isGeminiLimitStale(entry, now));
   if (!entries.length) return [];
-  const effectiveTier =
-    tierOverride !== undefined
-      ? (tierOverride?.trim().toLowerCase() || null)
-      : activeSlotTier;
+  const hasNamedSlots = entries.some(entry => Boolean(entry.slotId));
   if (slotId) {
     const exact = entries.filter(entry => entry.slotId === slotId);
     if (exact.length) return exact;
-    if (effectiveTier) {
-      const byTier = entries.filter(entry => !entry.slotId && entry.tier === effectiveTier);
-      if (byTier.length) return byTier;
+    // Only allow legacy unscoped (slotId === null) entries when zero named slots exist anywhere.
+    // Never borrow another paired slot's quota by tier or fallback.
+    if (!hasNamedSlots && entries.every(entry => !entry.slotId)) {
+      const effectiveTier =
+        tierOverride !== undefined
+          ? (tierOverride?.trim().toLowerCase() || null)
+          : activeSlotTier;
+      if (effectiveTier) {
+        return entries.filter(entry => !entry.tier || entry.tier === effectiveTier);
+      }
+      return entries;
     }
-    const unscoped = entries.filter(entry => !entry.slotId && !entry.tier);
-    if (unscoped.length && entries.every(entry => !entry.slotId)) return unscoped;
     return [];
-  }
-  if (effectiveTier) {
-    const byTier = entries.filter(entry => entry.tier === effectiveTier);
-    if (byTier.length) {
-      const tierSlots = new Set(byTier.map(entry => entry.slotId ?? ''));
-      if (tierSlots.size === 1) return byTier;
-    }
   }
   const distinctSlots = new Set(entries.map(entry => entry.slotId ?? ''));
   return distinctSlots.size === 1 ? entries : [];
@@ -633,7 +639,7 @@ export function formatGeminiSlotCompactQuota(
 ): GeminiCompactQuota {
   const matched = matchingGeminiUsageLimits(slotId, tier);
   if (!matched.length) {
-    return { badge: '', tooltip: '', fiveHourUsed: null, fiveHourLeft: null, weeklyLeft: null };
+    return { badge: '', tooltip: '', fiveHourUsed: null, fiveHourLeft: null, weeklyUsed: null, weeklyLeft: null };
   }
   const { fiveHourEntry, weeklyEntry } = splitGeminiWindows(matched);
   const five = usagePercents(fiveHourEntry);
@@ -675,6 +681,7 @@ export function formatGeminiSlotCompactQuota(
     tooltip: tooltipParts.join(' · '),
     fiveHourUsed: five.used,
     fiveHourLeft: five.left,
+    weeklyUsed: weekly.used,
     weeklyLeft: weekly.left
   };
 }
@@ -751,11 +758,16 @@ function formatGeminiComposerQuotaLine(slotId: string | null, tier?: string | nu
   const weekly = usagePercents(weeklyEntry);
   const resolvedTier =
     matched.find(entry => entry.tier)?.tier ??
-    (tier === 'pro' || tier === 'ultra' ? tier : activeSlotTier === 'pro' || activeSlotTier === 'ultra' ? activeSlotTier : null);
+    (tier === 'pro' || tier === 'ultra' || tier === 'education'
+      ? tier
+      : activeSlotTier === 'pro' || activeSlotTier === 'ultra' || activeSlotTier === 'education'
+        ? activeSlotTier
+        : null);
   const parts: string[] = [];
   if (resolvedTier) parts.push(resolvedTier.toUpperCase());
 
   const highFiveHour = five.used !== null && five.used >= 80;
+  const highWeekly = weekly.used !== null && weekly.used >= 80;
   if (fiveHourEntry && (five.used !== null || five.left !== null)) {
     const fiveLabel =
       fiveHourEntry.windowSeconds && fiveHourEntry.windowSeconds !== 18000
@@ -775,8 +787,15 @@ function formatGeminiComposerQuotaLine(slotId: string | null, tier?: string | nu
   }
 
   if (weeklyEntry && (weekly.used !== null || weekly.left !== null)) {
-    const reset = !fiveHourEntry ? formatGeminiCompactReset(weeklyEntry) : null;
-    if (weekly.used !== null && weekly.left !== null) {
+    const reset = !fiveHourEntry || highWeekly ? formatGeminiCompactReset(weeklyEntry) : null;
+    if (highWeekly && weekly.used !== null) {
+      const leftBit = weekly.left !== null ? ` (${weekly.left}% left${reset ? ` · ${reset}` : ''})` : reset ? ` (${reset})` : '';
+      parts.push(
+        highFiveHour
+          ? `⚠ Wk: ${weekly.used}% used${leftBit}`
+          : `⚠ Wk at ${weekly.used}% used${leftBit} — consider Hydrogen or Rotate Prime`
+      );
+    } else if (weekly.used !== null && weekly.left !== null) {
       parts.push(`Wk: ${weekly.used}% used (${weekly.left}% left${reset ? ` · ${reset}` : ''})`);
     } else if (weekly.left !== null) {
       parts.push(`Wk: ${weekly.left}% left${reset ? ` · ${reset}` : ''}`);
@@ -806,7 +825,9 @@ function paintComposerQuotaStatus(): void {
     ui(node, 'title', () => '');
     return;
   }
-  const warn = quota.fiveHourUsed !== null && quota.fiveHourUsed >= 80;
+  const warn =
+    (quota.fiveHourUsed !== null && quota.fiveHourUsed >= 80) ||
+    (quota.weeklyUsed !== null && quota.weeklyUsed >= 80);
   node.hidden = false;
   node.classList.toggle('is-quota-warn', warn);
   ui(node, 'textContent', () => formatGeminiComposerQuotaLine(currentSlotId(), activeSlotTier));
@@ -869,7 +890,9 @@ function formatGeminiContextStatus(slotId: string | null): string {
     }
   }
   if (!parts.length) return fallback();
-  const tier = sorted.find(entry => entry.tier)?.tier ?? (activeSlotTier === 'pro' || activeSlotTier === 'ultra' ? activeSlotTier : null);
+  const tier =
+    sorted.find(entry => entry.tier)?.tier ??
+    (activeSlotTier === 'pro' || activeSlotTier === 'ultra' || activeSlotTier === 'education' ? activeSlotTier : null);
   const header = tier ? `Gemini ${tier.toUpperCase()} quota` : 'Gemini quota';
   return `${header}: ${parts.join(' · ')} · GF .txt at ${GEMINI_LONG_TEXT_THRESHOLD.toLocaleString(currentLanguage())} UTF-16 units (max ${GEMINI_LONG_TEXT_MAX_BYTES / 1048576} MiB).`;
 }
@@ -889,7 +912,7 @@ function paintUsageDerivedControls(): void {
 
 function applyUsageLimitsSnapshot(limits: readonly ModelUsage[]): void {
   const now = Date.now();
-  geminiUsageLimits = limits.filter(entry => entry.scope === 'gemini');
+  geminiUsageLimits = limits.filter(entry => entry.scope === 'gemini' && !isGeminiLimitStale(entry, now));
   chatGptUsageLimits = limits.filter(entry => entry.scope === 'model' && !isChatGptLimitStale(entry, now));
   geminiUsageFetchedAt = now;
   paintUsageDerivedControls();
@@ -906,11 +929,13 @@ export function refreshGeminiUsageSummary(fresh = false): Promise<void> {
   }
   if (geminiUsageFlight && (!fresh || geminiUsageFlightFresh)) return geminiUsageFlight;
   const api = geminiApi();
-  if (!api.getUsage) return Promise.resolve();
+  if (!api.getUsageLimits && !api.getUsage) return Promise.resolve();
   const requested = ++geminiUsageGeneration;
   geminiUsageFlightFresh = fresh;
   const work = (async () => {
-    const reply = await api.getUsage!(fresh).catch(() => null);
+    const reply = api.getUsageLimits
+      ? await api.getUsageLimits({ fresh, slotId: currentSlotId() }).catch(() => null)
+      : await api.getUsage!(fresh).catch(() => null);
     if (requested !== geminiUsageGeneration || !reply?.ok || !reply.data || !Array.isArray(reply.data.limits)) return;
     applyUsageLimitsSnapshot(reply.data.limits);
   })();

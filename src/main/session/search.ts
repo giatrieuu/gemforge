@@ -20,12 +20,24 @@ import { foldCase } from '../../shared/fold-case.js';
 
 export { foldCase };
 import { logWarn } from '../logger.js';
+import {
+  currentSearchWorkerEpoch,
+  deleteSearchWorkerDoc,
+  querySearchWorkerCandidates,
+  resetSearchWorker,
+  upsertSearchWorkerBatch,
+  upsertSearchWorkerDoc,
+  type SearchWorkerDocRow
+} from './search-worker.js';
 
 /** Large indexes stay on disk and are searched in bounded windows, never cut. */
 const INDEX_READ_BYTES = 64 * 1024;
-const MAX_CACHED_INDEX_CHARS = 1_000_000;
-/** Lowercased indexes kept in memory between queries. */
-const CACHE_CHARS = 24_000_000;
+const MAX_CACHED_INDEX_CHARS = 250_000;
+/** Lowercased indexes kept in memory between queries (~3 MB L1 cap). */
+const CACHE_CHARS = 1_500_000;
+const BUFFERED_INDEX_MAX_CHARS = 4_000_000;
+const INDEX_CONCURRENCY = 6;
+const WORKER_BATCH_SIZE = 12;
 const CACHE_IDLE_CLEAR_MS = 10 * 60_000;
 const SNIPPET_CHARS = 140;
 export const MAX_SEARCH_RESULTS = 50;
@@ -41,6 +53,9 @@ const cache = new Map<string, { stamp: string; text: string; lower: string }>();
 let cachedChars = 0;
 let cacheIdleTimer: NodeJS.Timeout | null = null;
 const current = new Map<string, string>();
+/** Latest `(stamp, workerEpoch)` confirmed indexed inside the off-thread SQLite FTS5 worker per session. */
+const workerSyncedStamps = new Map<string, { stamp: string; epoch: number }>();
+let searchGeneration = 0;
 /** One cooldown and warning per failed chat revision; success or deletion retires it. */
 const failures = new Map<string, { stamp: string; retryAt: number }>();
 let indexing: Promise<void> | null = null;
@@ -131,71 +146,195 @@ async function storedIndex(id: string, stamp: string, visit?: (text: string) => 
   }
 }
 
-async function indexOne(summary: SessionSummary): Promise<void> {
+async function indexOne(
+  summary: SessionSummary,
+  gen: number,
+  pendingWorkerDocs: SearchWorkerDocRow[]
+): Promise<void> {
   const stamp = stampOf(summary);
-  if (current.get(summary.id) === stamp) return;
-  const valid = await storedIndex(summary.id, stamp).catch(error => {
+  const synced = workerSyncedStamps.get(summary.id);
+  const liveEpoch = currentSearchWorkerEpoch();
+  const workerSynced = Boolean(synced && synced.stamp === stamp && liveEpoch > 0 && synced.epoch === liveEpoch);
+  if (current.get(summary.id) === stamp && workerSynced) return;
+  const needsWorkerHydration = !workerSynced;
+  let storedParts: string[] = [];
+  let storedChars = 0;
+  let storedTooBig = false;
+  const valid = await storedIndex(
+    summary.id,
+    stamp,
+    needsWorkerHydration
+      ? (chunk) => {
+          if (storedTooBig) return;
+          storedChars += chunk.length;
+          if (storedChars < BUFFERED_INDEX_MAX_CHARS) {
+            storedParts.push(chunk);
+          } else {
+            storedParts = [];
+            storedTooBig = true;
+          }
+        }
+      : undefined
+  ).catch(error => {
     if (failures.get(summary.id)?.stamp !== stamp) logWarn(`search: chat ${summary.id} index unreadable; rebuilding: ${(error as Error).message}`);
     return false;
   });
-  if (!valid) {
-    const file = sessionSearchIndexPath(summary.id);
-    // One indexer owns this file; a restart truncates its unfinished predecessor instead of
-    // leaving another full-transcript temporary behind under a different process id.
-    const temporary = `${file}.tmp`;
-    try {
-      await fs.writeFile(temporary, `${stamp}\n`, 'utf8');
-      const handle = await fs.open(temporary, 'a');
-      try {
-        for await (const text of transcriptText(summary.id)) {
-          await handle.writeFile(text, 'utf8');
-          await handle.writeFile('\n', 'utf8');
-        }
-      } finally { await handle.close(); }
-      await fs.rename(temporary, file);
-    } catch (error) {
-      // A chat deleted meanwhile has no folder left; nothing to keep.
-      await fs.rm(temporary, { force: true }).catch(() => undefined);
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      return;
+  if (gen !== searchGeneration) return;
+  if (valid) {
+    current.set(summary.id, stamp);
+    if (needsWorkerHydration) {
+      if (!storedTooBig) {
+        pendingWorkerDocs.push({ id: summary.id, stamp, text: storedParts.join('') });
+      } else {
+        workerSyncedStamps.delete(summary.id);
+        void deleteSearchWorkerDoc(summary.id);
+      }
     }
+    return;
   }
+  const file = sessionSearchIndexPath(summary.id);
+  // One indexer owns this file; a restart truncates its unfinished predecessor instead of
+  // leaving another full-transcript temporary behind under a different process id.
+  const temporary = `${file}.tmp`;
+  let handle: Awaited<ReturnType<typeof fs.open>> | null = null;
+  let bodyForWorker: string | null = null;
+  try {
+    const parts: string[] = [];
+    let totalChars = 0;
+    for await (const text of transcriptText(summary.id)) {
+      const nextChars = totalChars + text.length + 1;
+      if (!handle) {
+        if (nextChars < BUFFERED_INDEX_MAX_CHARS) {
+          parts.push(text, '\n');
+          totalChars = nextChars;
+        } else {
+          await fs.writeFile(temporary, `${stamp}\n${parts.join('')}`, 'utf8');
+          parts.length = 0;
+          handle = await fs.open(temporary, 'a');
+          await handle.writeFile(`${text}\n`, 'utf8');
+          totalChars = nextChars;
+        }
+      } else {
+        await handle.writeFile(`${text}\n`, 'utf8');
+        totalChars = nextChars;
+      }
+    }
+    if (!handle) {
+      const body = parts.join('');
+      await fs.writeFile(temporary, `${stamp}\n${body}`, 'utf8');
+      bodyForWorker = body;
+    } else {
+      await handle.close();
+      handle = null;
+    }
+    await fs.rename(temporary, file);
+  } catch (error) {
+    if (handle) await handle.close().catch(() => undefined);
+    // A chat deleted meanwhile has no folder left; nothing to keep.
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return;
+  }
+  if (gen !== searchGeneration) return;
   current.set(summary.id, stamp);
+  if (bodyForWorker !== null) {
+    pendingWorkerDocs.push({ id: summary.id, stamp, text: bodyForWorker });
+  } else {
+    workerSyncedStamps.delete(summary.id);
+    void deleteSearchWorkerDoc(summary.id);
+  }
 }
 
-/** Brings every chat's index up to date, newest chats first, one at a time between other work. */
+/** Brings every chat's index up to date, newest chats first, with bounded parallel I/O. */
 function startIndexing(): void {
   indexingWanted = true;
   if (indexing) return;
   indexing = (async () => {
     while (indexingWanted) {
       indexingWanted = false;
+      const gen = searchGeneration;
       const summaries = (await indexedSessions()).filter(searchable);
+      if (gen !== searchGeneration) break;
       const live = new Set(summaries.map(summary => summary.id));
-      for (const id of [...current.keys()]) if (!live.has(id)) { current.delete(id); const old = cache.get(id); if (old) { cachedChars -= entryChars(old); cache.delete(id); } }
+      let cachePruned = false;
+      for (const id of [...current.keys()]) {
+        if (!live.has(id)) {
+          current.delete(id);
+          workerSyncedStamps.delete(id);
+          void deleteSearchWorkerDoc(id);
+          const old = cache.get(id);
+          if (old) { cachedChars -= entryChars(old); cache.delete(id); cachePruned = true; }
+        }
+      }
+      for (const id of [...workerSyncedStamps.keys()]) {
+        if (!live.has(id)) {
+          workerSyncedStamps.delete(id);
+          void deleteSearchWorkerDoc(id);
+        }
+      }
+      if (cachePruned && cache.size === 0) touchCacheIdleTimer();
       for (const id of failures.keys()) if (!live.has(id)) failures.delete(id);
-      let cacheHits = 0;
+
+      const liveWorkerEpoch = currentSearchWorkerEpoch();
+      const todo: SessionSummary[] = [];
       for (const summary of summaries) {
         const stamp = stampOf(summary);
-        if (current.get(summary.id) === stamp) {
+        const synced = workerSyncedStamps.get(summary.id);
+        const workerStale = synced !== undefined && (liveWorkerEpoch === 0 || synced.epoch !== liveWorkerEpoch);
+        if (current.get(summary.id) === stamp && !workerStale) {
           failures.delete(summary.id);
-          if (++cacheHits >= 64) {
-            cacheHits = 0;
-            await yieldToEvents();
-          }
           continue;
         }
         const failure = failures.get(summary.id);
         if (failure?.stamp === stamp && Date.now() < failure.retryAt) continue;
-        cacheHits = 0;
-        try {
-          await indexOne(summary);
-          failures.delete(summary.id);
-        } catch (error) {
-          failures.set(summary.id, { stamp, retryAt: Date.now() + INDEX_RETRY_MS });
-          if (failure?.stamp !== stamp) logWarn(`search: chat ${summary.id} not indexed; searches will retry after 30 seconds (changed chats retry immediately): ${(error as Error).message}`);
+        todo.push(summary);
+      }
+      if (todo.length === 0) continue;
+
+      const pendingWorkerDocs: SearchWorkerDocRow[] = [];
+      const workerFlushPromises: Promise<void>[] = [];
+      const flushWorkerBatch = (force: boolean): void => {
+        if (pendingWorkerDocs.length === 0) return;
+        if (!force && pendingWorkerDocs.length < WORKER_BATCH_SIZE) return;
+        const batch = pendingWorkerDocs.splice(0, pendingWorkerDocs.length);
+        const promise = upsertSearchWorkerBatch(batch).then((syncedEpoch) => {
+          if (syncedEpoch <= 0 || gen !== searchGeneration) return;
+          for (const row of batch) {
+            if (current.get(row.id) === row.stamp) {
+              workerSyncedStamps.set(row.id, { stamp: row.stamp, epoch: syncedEpoch });
+            }
+          }
+        }).catch(() => undefined);
+        workerFlushPromises.push(promise);
+      };
+
+      let nextIndex = 0;
+      const workerCount = Math.min(INDEX_CONCURRENCY, todo.length);
+      const runPoolWorker = async (): Promise<void> => {
+        while (gen === searchGeneration) {
+          const idx = nextIndex++;
+          if (idx >= todo.length) break;
+          const summary = todo[idx]!;
+          const stamp = stampOf(summary);
+          const failure = failures.get(summary.id);
+          try {
+            await indexOne(summary, gen, pendingWorkerDocs);
+            if (gen === searchGeneration) failures.delete(summary.id);
+            flushWorkerBatch(false);
+          } catch (error) {
+            if (gen === searchGeneration) {
+              failures.set(summary.id, { stamp, retryAt: Date.now() + INDEX_RETRY_MS });
+              if (failure?.stamp !== stamp) logWarn(`search: chat ${summary.id} not indexed; searches will retry after 30 seconds (changed chats retry immediately): ${(error as Error).message}`);
+            }
+          }
+          await yieldToEvents();
         }
-        await yieldToEvents();
+      };
+
+      await Promise.all(Array.from({ length: workerCount }, () => runPoolWorker()));
+      if (gen === searchGeneration) {
+        flushWorkerBatch(true);
+        if (workerFlushPromises.length > 0) await Promise.all(workerFlushPromises);
       }
     }
   })().finally(() => { indexing = null; });
@@ -266,6 +405,7 @@ async function matchIndex(id: string, stamp: string, title: string, terms: strin
     if (!terms.every(term => title.includes(term) || cached.lower.includes(term))) return null;
     return { snippet: snippetFor(cached.text, cached.lower, terms.filter(term => cached.lower.includes(term))) };
   }
+  const gen = searchGeneration;
   const matcher = indexMatcher(title, terms);
   let chars = 0, parts: string[] = [];
   try {
@@ -278,10 +418,14 @@ async function matchIndex(id: string, stamp: string, title: string, terms: strin
     if (!valid) {
       logWarn(`search: chat ${id} index missing or stale; skipped, will be rebuilt`);
       if (current.get(id) === stamp) current.delete(id);
+      if (workerSyncedStamps.get(id)?.stamp === stamp) workerSyncedStamps.delete(id);
+      void deleteSearchWorkerDoc(id);
       return null;
     }
   } catch (error) {
     if (current.get(id) === stamp) current.delete(id);
+    if (workerSyncedStamps.get(id)?.stamp === stamp) workerSyncedStamps.delete(id);
+    void deleteSearchWorkerDoc(id);
     logWarn(`search: chat ${id} index could not be read; will retry on the next search: ${(error as Error).message}`);
     return null;
   }
@@ -289,7 +433,19 @@ async function matchIndex(id: string, stamp: string, title: string, terms: strin
     logWarn(`search: chat ${id} changed while it was searched; skipped`);
     return null;
   }
-  if (chars <= MAX_CACHED_INDEX_CHARS) remember(id, stamp, parts.join(''));
+  if (chars <= MAX_CACHED_INDEX_CHARS) {
+    const joined = parts.join('');
+    remember(id, stamp, joined);
+    const synced = workerSyncedStamps.get(id);
+    const liveEpoch = currentSearchWorkerEpoch();
+    if (!synced || synced.stamp !== stamp || liveEpoch <= 0 || synced.epoch !== liveEpoch) {
+      void upsertSearchWorkerDoc(id, stamp, joined).then((syncedEpoch) => {
+        if (syncedEpoch > 0 && gen === searchGeneration && current.get(id) === stamp) {
+          workerSyncedStamps.set(id, { stamp, epoch: syncedEpoch });
+        }
+      }).catch(() => undefined);
+    }
+  }
   return matcher.finish();
 }
 
@@ -319,11 +475,34 @@ export async function searchSessions(query: string, limit = MAX_SEARCH_RESULTS):
       if (results.length > limit) return { results: results.slice(0, limit), indexed, total: summaries.length, limited: true };
     } else textCandidates.push({ summary, title });
   }
+  let ftsHits: Map<string, string> | null = null;
+  if (textCandidates.length > 8) {
+    const ftsTerms = terms.filter(term => term.length >= 3 && /^[a-z0-9_]+$/i.test(term));
+    if (ftsTerms.length > 0) {
+      // Only require terms in body that do not appear in any candidate's title; if every
+      // FTS-eligible term appears in at least one title and all query terms are eligible,
+      // every matching textCandidate must still contain at least one term in its body (OR).
+      const titleAbsentTerms = ftsTerms.filter(term => !textCandidates.some(candidate => candidate.title.includes(term)));
+      const queryLimit = Math.max(limit * 4, 200);
+      if (titleAbsentTerms.length > 0) {
+        ftsHits = await querySearchWorkerCandidates(titleAbsentTerms, queryLimit, 'and');
+      } else if (ftsTerms.length === terms.length) {
+        ftsHits = await querySearchWorkerCandidates(ftsTerms, queryLimit, 'or');
+      }
+    }
+  }
+  const ftsEpoch = ftsHits !== null ? currentSearchWorkerEpoch() : 0;
   for (const { summary, title } of textCandidates) {
     const stamp = stampOf(summary);
     // An old cache entry is not evidence of what a revised chat currently says. Until
     // its new index commits, it belongs only to the indexing progress, not the results.
     if (current.get(summary.id) !== stamp) continue;
+    // Skip disk/cache scanning only for sessions confirmed synced at this exact stamp AND
+    // this exact live worker incarnation. If the worker exited and respawned empty, fall through (0 false negatives).
+    const synced = workerSyncedStamps.get(summary.id);
+    if (ftsHits !== null && ftsEpoch > 0 && synced?.stamp === stamp && synced.epoch === ftsEpoch && ftsHits.get(summary.id) !== stamp) {
+      continue;
+    }
     const match = await matchIndex(summary.id, stamp, title, terms);
     if (match) results.push({ ...resultFor(summary, title), snippet: match.snippet });
     if (results.length > limit) break;
@@ -338,7 +517,9 @@ export async function searchIndexingSettled(): Promise<void> {
 }
 
 export function resetSessionSearchForTests(): void {
-  clearSearchCache(); current.clear(); failures.clear(); indexingWanted = false;
+  searchGeneration += 1;
+  clearSearchCache(); current.clear(); failures.clear(); workerSyncedStamps.clear(); indexingWanted = false;
+  void resetSearchWorker();
 }
 
 /** Most matches one find returns; a chat with more is searched with a longer phrase. */

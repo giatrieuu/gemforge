@@ -23,7 +23,7 @@ import {
 import { providerDisplayName, type ChatProvider } from '../shared/chat-provider.js';
 import type { SessionSummary } from '../shared/session.js';
 import type { AppState, Config } from '../shared/types.js';
-import { formatChatGptCompactQuota, formatGeminiSlotCompactQuota } from './gemini-models.js';
+import { formatChatGptCompactQuota, formatGeminiSlotCompactQuota, GEMINI_USAGE_STALE_MS } from './gemini-models.js';
 
 let cachedStatus: AgyStatusView | null = null;
 const listeners = new Set<(status: AgyStatusView | null) => void>();
@@ -52,9 +52,26 @@ function shortWindowLabel(windowLabel: string): string {
   return windowLabel.slice(0, 12);
 }
 
+function freshAgyUsage(status: AgyStatusView | null, now = Date.now()): readonly AgyUsageWindow[] {
+  if (!status || !status.usage.length) return [];
+  if (typeof status.checkedAt === 'number' && Number.isFinite(status.checkedAt) && now - status.checkedAt > GEMINI_USAGE_STALE_MS) {
+    return [];
+  }
+  return status.usage.filter(row => {
+    if (!row.resetsAt) return true;
+    const resetMs = Date.parse(row.resetsAt);
+    return !(Number.isFinite(resetMs) && resetMs <= now);
+  });
+}
+
 /** Compact one-line summary for a specific pool (`gemini` or `claude`), e.g. `32% 5h · 74% wk`. */
-export function formatPoolQuota(usage: readonly AgyUsageWindow[], pool: AgyQuotaPool): string {
-  const rows = usage.filter(row => row.pool === pool);
+export function formatPoolQuota(usage: readonly AgyUsageWindow[], pool: AgyQuotaPool, now = Date.now()): string {
+  const rows = usage.filter(row => {
+    if (row.pool !== pool) return false;
+    if (!row.resetsAt) return true;
+    const resetMs = Date.parse(row.resetsAt);
+    return !(Number.isFinite(resetMs) && resetMs <= now);
+  });
   if (rows.length === 0) return '';
   // Put shorter window (5h) before weekly so the tightest constraint reads first.
   const ordered = [...rows].sort((a, b) => {
@@ -178,7 +195,7 @@ export function populateAgyModelSelect(
     if (!list.length) continue;
     const og = document.createElement('optgroup');
     const pool: AgyQuotaPool = groupLabel === 'Claude / GPT' ? 'claude' : 'gemini';
-    const quota = status ? formatPoolQuota(status.usage, pool) : '';
+    const quota = status ? formatPoolQuota(freshAgyUsage(status), pool) : '';
     og.label = quota ? `${groupLabel} (${quota})` : groupLabel;
     for (const model of list) {
       const opt = document.createElement('option');
@@ -240,7 +257,7 @@ export function paintAgySettingsStatus(status: AgyStatusView | null, configuredM
   if (statusNode) statusNode.textContent = bits.join(' · ');
 
   if (usageNode) {
-    const line = formatAgyUsageLine(status.usage);
+    const line = formatAgyUsageLine(freshAgyUsage(status));
     usageNode.textContent = line
       ? `Quota remaining — ${line} (single OS keyring login; switch via "agy" → /logout)`
       : 'Quota: click Check to read live usage from agy (single OS keyring login).';
@@ -280,7 +297,7 @@ export function paintAgyComposerMenu(
   }
 
   if (usageEl) {
-    const line = status ? formatAgyUsageLine(status.usage) : '';
+    const line = status ? formatAgyUsageLine(freshAgyUsage(status)) : '';
     usageEl.hidden = !line;
     usageEl.textContent = line;
   }
@@ -348,8 +365,9 @@ export function paintAgyComposerMenu(
 
   if (optionsWrap) {
     const eligible = eligibleAgyModels(status);
-    const geminiQuota = status ? formatPoolQuota(status.usage, 'gemini') : '';
-    const claudeQuota = status ? formatPoolQuota(status.usage, 'claude') : '';
+    const agyUsage = freshAgyUsage(status);
+    const geminiQuota = status ? formatPoolQuota(agyUsage, 'gemini') : '';
+    const claudeQuota = status ? formatPoolQuota(agyUsage, 'claude') : '';
     const optSig = JSON.stringify([selectedModel, selectedEffort, geminiQuota, claudeQuota, eligible.map(m => [m.id, m.label])]);
     if (optionsWrap.dataset.signature === optSig) return;
     optionsWrap.dataset.signature = optSig;
@@ -468,8 +486,9 @@ export function paintRotatePrimeMenu(
   const chatReady = Boolean(appState?.bridge?.present || appState?.status?.state === 'connected');
   const agyEnabled = appState?.config?.ui?.agyEnabled === true;
   const agyReady = agyEnabled && status?.state === 'ready' && status.authenticated === true;
-  const claudeQuota = status ? formatPoolQuota(status.usage, 'claude') : '';
-  const geminiQuota = status ? formatPoolQuota(status.usage, 'gemini') : '';
+  const agyUsage = freshAgyUsage(status);
+  const claudeQuota = status ? formatPoolQuota(agyUsage, 'claude') : '';
+  const geminiQuota = status ? formatPoolQuota(agyUsage, 'gemini') : '';
   const agyMode: AgyMode = normalizeAgyMode(appState?.config?.ui?.agyMode);
   const eligible = eligibleAgyModels(status);
 

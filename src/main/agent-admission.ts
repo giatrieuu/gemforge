@@ -3,11 +3,11 @@ import nodePath from 'node:path';
 import { promisify } from 'node:util';
 import type { AgentInfo, SessionSummary } from '../shared/session.js';
 import { getConfig } from './config.js';
-import { MAX_MESSAGE_CHARS, noteAgentContextTokens, persistCriticalSwarmNow, stageSpawn, markStagedWorkerWorktree, swarmStateForCaller, type Caller, type SpawnInput } from './agents.js';
+import { MAX_MESSAGE_CHARS, noteAgentContextTokens, onAgentsReset, persistCriticalSwarmNow, stageSpawn, markStagedWorkerWorktree, swarmStateForCaller, type Caller, type SpawnInput } from './agents.js';
 import { logWarn } from './logger.js';
 import { getSessionProject } from './projects.js';
 import { setWorkspaceFor, workspaceForAgent, workspaceForChat } from './workspace.js';
-import { findSessionByConversation, getSession } from './session/store.js';
+import { findSessionByConversation, getSession, peekCachedSessionSummary } from './session/store.js';
 import { isGitRepository } from './toolchain.js';
 import { allocWorkerWorkspace, prepareWorkerWorkspaceSource, validateWorkerWorkspaceLease, WorkerWorktreeError, type WorkerWorktreeLease, type WorkerWorkspace } from './worktrees/index.js';
 
@@ -71,9 +71,20 @@ async function resolveWorkerGitCwd(info: AgentInfo): Promise<string | null> {
   return (await getSessionProject(summary.id).catch(() => null))?.real ?? null;
 }
 
+const SLEEPING_WORKER_MEASURE_CACHE_MAX = 256;
+const sleepingWorkerMeasureCache = new Map<string, { sleptAt: number; summary: SessionSummary }>();
+onAgentsReset(() => {
+  sleepingWorkerMeasureCache.clear();
+});
+
+export function resetSleepingWorkerMeasureCacheForTest(): void {
+  sleepingWorkerMeasureCache.clear();
+}
+
 export function resetWorkerGitSnapshotsForTest(): void {
   workerGitPorcelainByAgentKey.clear();
   inFlightPorcelainByCwd.clear();
+  sleepingWorkerMeasureCache.clear();
 }
 
 /** Capture a sleeping worker's `git status --porcelain` baseline right after `finish` commits. */
@@ -219,18 +230,58 @@ export async function measureSleepingWorkers(
       info.role === 'worker' && info.state === 'sleeping' && Boolean(info.conversationId)
   );
   if (sleeping.length > 0) {
-    const results = await Promise.all(
-      sleeping.map(info =>
-        findSessionByConversation(info.conversationId, { requireUnique: true })
-          .then(summary => ({ ok: true as const, summary }))
-          .catch(() => ({ ok: false as const, summary: null }))
-      )
-    );
-    for (let i = 0; i < sleeping.length; i++) {
-      const convId = sleeping[i]!.conversationId;
-      const result = results[i]!;
-      if (result.ok) measured.set(convId, result.summary);
-      if (result.summary) noteAgentContextTokens(convId, result.summary.contextTokens);
+    const toMeasure: Array<AgentInfo & { conversationId: string }> = [];
+    for (const info of sleeping) {
+      const convId = info.conversationId;
+      const sleptAt = info.sleptAt;
+      const cached = typeof sleptAt === 'number' ? sleepingWorkerMeasureCache.get(convId) : undefined;
+      const live = cached ? peekCachedSessionSummary(cached.summary.id) : null;
+      const fresh = Boolean(
+        cached &&
+        cached.sleptAt === sleptAt &&
+        live &&
+        live.conversationId === convId &&
+        live.updatedAt === cached.summary.updatedAt &&
+        live.events === cached.summary.events &&
+        live.contextTokens === cached.summary.contextTokens
+      );
+      if (cached && fresh) {
+        measured.set(convId, cached.summary);
+        noteAgentContextTokens(convId, cached.summary.contextTokens);
+      } else {
+        if (cached) sleepingWorkerMeasureCache.delete(convId);
+        toMeasure.push(info);
+      }
+    }
+    if (toMeasure.length > 0) {
+      const results = await Promise.all(
+        toMeasure.map(info =>
+          findSessionByConversation(info.conversationId, { requireUnique: true })
+            .then(summary => ({ ok: true as const, summary }))
+            .catch(() => ({ ok: false as const, summary: null }))
+        )
+      );
+      for (let i = 0; i < toMeasure.length; i++) {
+        const info = toMeasure[i]!;
+        const convId = info.conversationId;
+        const result = results[i]!;
+        if (result.ok) measured.set(convId, result.summary);
+        if (result.summary) {
+          noteAgentContextTokens(convId, result.summary.contextTokens);
+          const modelSettled =
+            result.summary.provider !== 'gemini' ||
+            result.summary.selectedModel?.conversationId === convId;
+          if (typeof info.sleptAt === 'number' && modelSettled) {
+            sleepingWorkerMeasureCache.delete(convId);
+            while (sleepingWorkerMeasureCache.size >= SLEEPING_WORKER_MEASURE_CACHE_MAX) {
+              const oldest = sleepingWorkerMeasureCache.keys().next().value;
+              if (oldest === undefined) break;
+              sleepingWorkerMeasureCache.delete(oldest);
+            }
+            sleepingWorkerMeasureCache.set(convId, { sleptAt: info.sleptAt, summary: result.summary });
+          }
+        }
+      }
     }
   }
   // Measurement is usually telemetry, but crossing the worker ceiling revokes durable revival

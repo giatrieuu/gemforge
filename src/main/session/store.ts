@@ -46,7 +46,8 @@ import type {
 } from '../../shared/session.js';
 import type { WorkerAssignmentSummary } from '../../shared/session.js';
 import { APPROVAL_PROGRESS_PREFIX, APPROVAL_WAITING_TEXT } from '../../shared/approval-wait.js';
-import { continuationMarkerOf, DEFAULT_RECORDING_STORAGE_GIB, eventTokens, MAX_TOOL_RESULT_TOKENS, normalizedToolOutcome, REASONING_EFFORTS, RECORDING_STORAGE_LIMITS_GIB, storedTextTokens, workSequence, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
+import { CHAT_ACTIVE_MS, continuationMarkerOf, DEFAULT_RECORDING_STORAGE_GIB, eventTokens, MAX_TOOL_RESULT_TOKENS, normalizedToolOutcome, REASONING_EFFORTS, RECORDING_STORAGE_LIMITS_GIB, storedTextTokens, workSequence, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
+import { sessionWorkingAt, workerReportedFinish } from '../../shared/session-activity.js';
 import { applyTurnIdentity, authoredTimeOf, chronological, continuedRequestTurn, effectiveFinalTurnId, injectedUserMessage, positionOf, projectTimeline, residenceOf, settledPositionOf,
   recordedRequestTurn, responseTurnId, type Chronological, type TimelineTurns } from '../../shared/chronology.js';
 import { automaticTitle, firstTitleMessage, legacyContextTitle, legacyLabelPending, projectPageTitle, providerTitleIgnored, refreshUserTitle, userTitle } from './title.js';
@@ -85,7 +86,87 @@ const MAX_SCANNED_SESSIONS = 5_000;
 /** Keep the uncapped authoritative scan fast without opening thousands of files at once. */
 const ATTACHMENT_CATALOG_READ_CONCURRENCY = 64;
 /** Small shard reads are latency-bound on Windows; keep parallelism bounded to avoid I/O bursts. */
-const CANONICAL_SHARD_READ_CONCURRENCY = 8;
+const CANONICAL_SHARD_READ_CONCURRENCY = 16;
+/** Coalescing window for non-final streaming assistant canonical shard writes. */
+const STREAMING_MESSAGE_WRITE_DEBOUNCE_MS = 350;
+/** Sparse journal byte-offset checkpoint stride (in events) and session cache cap. */
+const JOURNAL_OFFSET_INDEX_STRIDE = 64;
+const MAX_JOURNAL_OFFSET_INDEX_SESSIONS = 256;
+
+interface JournalOffsetCheckpoint {
+  seq: number;
+  byteOffset: number;
+}
+
+interface SessionJournalOffsetIndex {
+  ino: bigint;
+  checkpoints: JournalOffsetCheckpoint[];
+}
+
+const journalOffsetIndex = new Map<string, SessionJournalOffsetIndex>();
+
+function invalidateJournalOffsetIndex(sessionId: string): void {
+  journalOffsetIndex.delete(sessionId);
+}
+
+function clearJournalOffsetIndex(): void {
+  journalOffsetIndex.clear();
+}
+
+function recordJournalOffsetCheckpoint(sessionId: string, ino: bigint, seq: number, byteOffset: number): void {
+  if (!Number.isSafeInteger(seq) || seq < 1 || !Number.isSafeInteger(byteOffset) || byteOffset < 0) return;
+  let entry = journalOffsetIndex.get(sessionId);
+  if (entry && entry.ino !== ino) {
+    journalOffsetIndex.delete(sessionId);
+    entry = undefined;
+  }
+  if (!entry) {
+    entry = { ino, checkpoints: [{ seq, byteOffset }] };
+    journalOffsetIndex.set(sessionId, entry);
+    while (journalOffsetIndex.size > MAX_JOURNAL_OFFSET_INDEX_SESSIONS) {
+      const oldest = journalOffsetIndex.keys().next().value;
+      if (oldest === undefined) break;
+      journalOffsetIndex.delete(oldest);
+    }
+    return;
+  }
+  // Refresh LRU recency.
+  journalOffsetIndex.delete(sessionId);
+  journalOffsetIndex.set(sessionId, entry);
+  const checkpoints = entry.checkpoints;
+  const last = checkpoints[checkpoints.length - 1];
+  if (!last) {
+    checkpoints.push({ seq, byteOffset });
+    return;
+  }
+  if (seq > last.seq && byteOffset > last.byteOffset) {
+    if (seq - last.seq >= JOURNAL_OFFSET_INDEX_STRIDE) {
+      checkpoints.push({ seq, byteOffset });
+    }
+  }
+}
+
+function findJournalStartOffset(sessionId: string, fromSeq: number): { ino: bigint; byteOffset: number } | null {
+  const entry = journalOffsetIndex.get(sessionId);
+  if (!entry || entry.checkpoints.length === 0) return null;
+  journalOffsetIndex.delete(sessionId);
+  journalOffsetIndex.set(sessionId, entry);
+  const checkpoints = entry.checkpoints;
+  let low = 0;
+  let high = checkpoints.length - 1;
+  let best = -1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    if (checkpoints[mid]!.seq <= fromSeq) {
+      best = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  if (best < 0) return null;
+  return { ino: entry.ino, byteOffset: checkpoints[best]!.byteOffset };
+}
 
 let root = '';
 /**
@@ -196,11 +277,14 @@ export function initSessionStore(userDataDir: string): void {
   assetWrittenEpoch.clear();
   removedAssetEpoch.clear();
   missingCurrentConversations.clear();
+  verifiedPrimaryStat.clear();
+  clearJournalOffsetIndex();
   attachmentCatalog = null;
   attachmentCatalogLoading = null;
   attachmentEpoch = 0;
   resetSessionAttachmentFences();
-  startIdleSessionEvictionTimer();
+  if (open.size > 0) startIdleSessionEvictionTimer();
+  else stopIdleSessionEvictionTimer();
 }
 
 export function sessionsRoot(): string {
@@ -311,6 +395,10 @@ interface OpenSession {
   userRequestsCache?: { stat: SessionFileStatSnapshot | null; requests: UserRequest[]; unreadable: boolean };
   /** True once `messages/` directory creation succeeded for this live session entry. */
   messagesDirReady?: boolean;
+  /** True if `events.jsonl` may hold inline legacy user/assistant messages not mirrored in `messages/`. */
+  hasLegacyInlineOnlyMessages: boolean;
+  /** Coalesced non-final streaming assistant canonical message writes keyed by message key. */
+  pendingMessageWrites?: Map<string, { event: CanonicalEvent; timer: NodeJS.Timeout }>;
   /** Canonical messages and background calls, replaced by stable message/call identity. */
   messages: Map<string, CanonicalEvent>;
   /** Latest positive observation watermark per assistant message key, for turn_messages fencing. */
@@ -382,21 +470,57 @@ export function evictIdleOpenSessions(maxIdleMs = DEFAULT_IDLE_SESSION_EVICT_MS,
   for (const [id, entry] of open) {
     if (opening.has(id) || reconciling.has(id)) continue;
     if (entry.summary.activeTurnId) continue;
+    if (entry.lastAccessedAt > cutoff) continue;
+    if (entry.pendingMessageWrites && entry.pendingMessageWrites.size > 0) {
+      flushPendingMessageWritesSoon(id, entry);
+      continue;
+    }
     if (entry.metaDirty || entry.metaTimer !== null) continue;
     if (entry.journalWriting || entry.tailHydration) continue;
     if (entry.pendingWrites > 0) continue;
-    if (entry.lastAccessedAt > cutoff) continue;
     publishCachedSummary(entry.summary, false);
     open.delete(id);
     latestQuestionCache.delete(id);
+    verifiedPrimaryStat.delete(id);
     evicted += 1;
   }
+  if (open.size === 0) stopIdleSessionEvictionTimer();
   return evicted;
 }
 
 /** Number of currently hydrated entries in the in-memory `open` session map (diagnostics/tests). */
 export function openSessionCount(): number {
   return open.size;
+}
+
+/**
+ * O(open.size) check for whether any open, unblocked session currently has bounded active work
+ * (an active turn with recent activity within `CHAT_ACTIVE_MS` or recent live chat/tool activity),
+ * without cloning or listing closed historical summaries.
+ */
+export function hasActiveSessionWork(
+  now = Date.now(),
+  isBlocked?: (conversationId: string) => boolean
+): boolean {
+  for (const entry of open.values()) {
+    const summary = entry.summary;
+    if (summary.endedAt !== null) continue;
+    if (summary.conversationId && isBlocked?.(summary.conversationId)) continue;
+    if (workerReportedFinish(summary)) continue;
+    if (sessionWorkingAt(summary, now)) return true;
+    if (summary.activeTurnId !== null) {
+      const recentAt = Math.max(summary.updatedAt, summary.lastToolCallAt ?? 0, summary.startedAt);
+      if (now - recentAt < CHAT_ACTIVE_MS) return true;
+    }
+  }
+  return false;
+}
+
+/** O(1) non-cloning in-memory lookup of the latest live or catalog-cached session summary. */
+export function peekCachedSessionSummary(id: string): SessionSummary | null {
+  const live = open.get(id)?.summary;
+  if (live) return live;
+  return attachmentCatalog?.summaries.get(id) ?? null;
 }
 
 const open = new Map<string, OpenSession>();
@@ -407,6 +531,7 @@ interface DurableSessionSnapshot {
   messages: Map<string, CanonicalEvent>;
   historySeq: number;
   reconciled: boolean;
+  inlineJournalMessages: boolean | null;
 }
 /** Read-only recovery also shares one durable high-water check/rebuild per session. */
 const reconciling = new Map<string, Promise<DurableSessionSnapshot | null>>();
@@ -524,13 +649,27 @@ const META_HISTORY_SEQ = '__historySeq';
 const META_CANONICAL_PROJECTION = '__canonicalProjection';
 const META_TOKEN_ESTIMATE = '__tokenEstimate';
 const META_TOKEN_ESTIMATE_VERSION = 2;
-type PersistedSummary = SessionSummary & { [META_HISTORY_SEQ]?: number; [META_CANONICAL_PROJECTION]?: number; [META_TOKEN_ESTIMATE]?: number };
+/** 0 when `events.jsonl` is proven free of inline user/assistant messages; 1 otherwise. */
+const META_INLINE_JOURNAL_MESSAGES = '__inlineJournalMessages';
+/** Exact `events.jsonl` byte length when metadata was persisted (guards canonical fast-path). */
+const META_EVENTS_SIZE = '__eventsSize';
+type PersistedSummary = SessionSummary & {
+  [META_HISTORY_SEQ]?: number;
+  [META_CANONICAL_PROJECTION]?: number;
+  [META_TOKEN_ESTIMATE]?: number;
+  [META_INLINE_JOURNAL_MESSAGES]?: number;
+  [META_EVENTS_SIZE]?: number;
+};
 interface MetaCheckpoint {
   summary: SessionSummary;
   /** Null means metadata written by a version that did not yet persist a history watermark. */
   historySeq: number | null;
   canonicalProjectionCurrent: boolean;
   tokenEstimateCurrent: boolean;
+  /** False when proven no inline user/assistant messages exist in `events.jsonl`; null when unknown. */
+  inlineJournalMessages: boolean | null;
+  /** Exact `events.jsonl` byte length when checkpoint was persisted; null when unknown. */
+  eventsSize: number | null;
   /** Derived migration signal; never persisted. */
   outcomeCountersMissing: boolean;
   /** Derived final-message activity boundary was added after the original summaries. */
@@ -633,12 +772,73 @@ function clearPendingMetaFlush(entry: OpenSession): void {
   }
 }
 
-async function writeSummary(summary: SessionSummary, historySeq: number, cachedCurrentJson?: string): Promise<string> {
+/**
+ * Tracks the exact fsynced inode and serialized bytes last published by this process to
+ * `meta.json`, plus whether an initial durable `meta.backup.json` checkpoint has already been
+ * flushed via `writeFileDurably`. Steady-state rotations hardlink the already-fsynced primary
+ * inode into `meta.backup.json` (single fsync per flush, zero un-fsynced writes, separate inodes).
+ */
+const VERIFIED_PRIMARY_STAT_MAX = 512;
+const verifiedPrimaryStat = new Map<string, {
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  json: string;
+  backupEstablished: boolean;
+}>();
+
+function setVerifiedPrimaryStat(
+  id: string,
+  value: { ino: bigint; size: bigint; mtimeNs: bigint; json: string; backupEstablished: boolean }
+): void {
+  verifiedPrimaryStat.delete(id);
+  while (verifiedPrimaryStat.size >= VERIFIED_PRIMARY_STAT_MAX) {
+    const oldest = verifiedPrimaryStat.keys().next().value;
+    if (oldest === undefined) break;
+    verifiedPrimaryStat.delete(oldest);
+  }
+  verifiedPrimaryStat.set(id, value);
+}
+
+function isValidSummaryJsonFor(id: string, raw: string | undefined | null): raw is string {
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  try {
+    const parsed = JSON.parse(raw) as { id?: unknown } | null;
+    return Boolean(parsed && typeof parsed === 'object' && parsed.id === id);
+  } catch {
+    return false;
+  }
+}
+
+async function writeSummary(
+  summary: SessionSummary,
+  historySeq: number,
+  cachedCurrentJson?: string,
+  metaHints?: { inlineJournalMessages?: boolean | null; eventsSize?: number | null }
+): Promise<string> {
+  const liveForHints = open.get(summary.id);
+  if (liveForHints?.pendingMessageWrites && liveForHints.pendingMessageWrites.size > 0) {
+    await flushPendingMessageWritesNow(summary.id, liveForHints);
+  }
+  const inlineJournalMessages =
+    metaHints?.inlineJournalMessages !== undefined
+      ? metaHints.inlineJournalMessages
+      : liveForHints
+        ? liveForHints.hasLegacyInlineOnlyMessages
+        : null;
+  const eventsSize =
+    metaHints?.eventsSize !== undefined
+      ? metaHints.eventsSize
+      : liveForHints?.journalStatKnown
+        ? (liveForHints.journalStat?.size ?? 0)
+        : null;
   const persisted: PersistedSummary = {
     ...summary,
     [META_HISTORY_SEQ]: historySeq,
     [META_CANONICAL_PROJECTION]: 1,
-    [META_TOKEN_ESTIMATE]: META_TOKEN_ESTIMATE_VERSION
+    [META_TOKEN_ESTIMATE]: META_TOKEN_ESTIMATE_VERSION,
+    ...(inlineJournalMessages !== null ? { [META_INLINE_JOURNAL_MESSAGES]: inlineJournalMessages ? 1 : 0 } : {}),
+    ...(eventsSize !== null ? { [META_EVENTS_SIZE]: eventsSize } : {})
   };
   const serialized = JSON.stringify(persisted, null, 2);
   if (cachedCurrentJson !== undefined && serialized === cachedCurrentJson) {
@@ -648,57 +848,139 @@ async function writeSummary(summary: SessionSummary, historySeq: number, cachedC
   const target = path.join(dir, 'meta.json');
   const backup = path.join(dir, 'meta.backup.json');
   const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  const backupTmp = `${backup}.${process.pid}.${randomUUID()}.tmp`;
   await fs.mkdir(dir, { recursive: true });
   let renamed = false;
+  let backupTmpCreated = false;
+  let backupOk = false;
   try {
+    // 1. Always write and fsync the new primary candidate first (fsynced inode I_n).
     await writeFileDurably(tmp, serialized);
-    // Preserve the last validated checkpoint. Never copy arbitrary corrupt bytes over the
-    // backup: parse/id validation (or the last verified string serialized by this process)
-    // is what makes this a recovery source rather than a second name for the same damage.
-    // Primary `meta.json` always crosses a full `handle.sync()` barrier (`writeFileDurably`);
-    // once an initial durable `meta.backup.json` checkpoint exists, subsequent updates avoid
-    // a redundant second blocking `FlushFileBuffers` barrier.
+
+    // 2. Inspect existing primary metadata against our verified fsynced inode cache.
+    const curStat = await fs.lstat(target, { bigint: true }).catch(() => null);
+    const prev = verifiedPrimaryStat.get(summary.id);
     const liveEntry = open.get(summary.id);
-    try {
-      const backupEstablished =
-        liveEntry?.backupSynced === true ||
-        await fs.stat(backup).then((stat) => stat.size > 0, () => false);
-      let backupJson: string | null = cachedCurrentJson ?? null;
-      if (backupJson === null) {
-        const current = JSON.parse(await fs.readFile(target, 'utf8')) as SessionSummary;
-        if (current?.id === summary.id) {
-          backupJson = JSON.stringify(current, null, 2);
-        }
-      }
-      if (backupJson !== null) {
-        const backupTmp = `${backup}.${process.pid}.${randomUUID()}.tmp`;
-        let backupRenamed = false;
+    const backupEstablished = prev?.backupEstablished === true || liveEntry?.backupSynced === true;
+
+    let fastRotated = false;
+    // 3. Fast Verified Hardlink-Rotate Path: rotate already-fsynced I_{n-1} to meta.backup.json
+    // via atomic hardlink+rename (0 un-fsynced writes, 1 fsync total, distinct inodes, nlink=1).
+    if (
+      backupEstablished &&
+      curStat &&
+      curStat.isFile() &&
+      !curStat.isSymbolicLink() &&
+      curStat.nlink === 1n &&
+      prev &&
+      curStat.ino === prev.ino &&
+      curStat.size === prev.size &&
+      curStat.mtimeNs === prev.mtimeNs &&
+      (cachedCurrentJson === undefined || cachedCurrentJson === prev.json)
+    ) {
+      const diskText = await fs.readFile(target, 'utf8').catch(() => null);
+      if (diskText === prev.json) {
+        let linked = false;
         try {
-          if (backupEstablished) {
-            await fs.writeFile(backupTmp, backupJson, 'utf8');
-          } else {
-            await writeFileDurably(backupTmp, backupJson);
-          }
+          await fs.link(target, backupTmp);
+          backupTmpCreated = true;
+          linked = true;
           await fs.rename(backupTmp, backup);
-          backupRenamed = true;
-          if (liveEntry) liveEntry.backupSynced = true;
-        } finally {
-          if (!backupRenamed) await fs.rm(backupTmp, { force: true }).catch(() => undefined);
+          backupTmpCreated = false;
+          backupOk = true;
+        } catch {
+          if (backupTmpCreated) {
+            await fs.rm(backupTmp, { force: true }).catch(() => undefined);
+            backupTmpCreated = false;
+          }
+          if (!linked) {
+            // Filesystems without hardlinks (e.g. FAT32/ExFAT/cross-device): fall back to durable write.
+            try {
+              await writeFileDurably(backupTmp, prev.json);
+              backupTmpCreated = true;
+              await fs.rename(backupTmp, backup);
+              backupTmpCreated = false;
+              backupOk = true;
+            } catch {
+              if (backupTmpCreated) {
+                await fs.rm(backupTmp, { force: true }).catch(() => undefined);
+                backupTmpCreated = false;
+              }
+            }
+          }
+        }
+        await fs.rename(tmp, target);
+        renamed = true;
+        fastRotated = true;
+      }
+    }
+
+    // 4. Cold-Start / First-Backup / Externally-Damaged-Primary Path:
+    // Parse target on disk directly (never trust stat.size > 0; crash-zeroed files have size > 0).
+    if (!fastRotated) {
+      const targetRaw = await fs.readFile(target, 'utf8').catch(() => null);
+      if (isValidSummaryJsonFor(summary.id, targetRaw)) {
+        try {
+          await writeFileDurably(backupTmp, targetRaw);
+          backupTmpCreated = true;
+          await fs.rename(backupTmp, backup);
+          backupTmpCreated = false;
+          backupOk = true;
+        } catch {
+          if (backupTmpCreated) {
+            await fs.rm(backupTmp, { force: true }).catch(() => undefined);
+            backupTmpCreated = false;
+          }
+        }
+        await fs.rename(tmp, target);
+        renamed = true;
+      } else {
+        // Primary on disk is corrupt or missing: repair primary FIRST without touching meta.backup.json.
+        await fs.rename(tmp, target);
+        renamed = true;
+        if (isValidSummaryJsonFor(summary.id, cachedCurrentJson)) {
+          try {
+            await writeFileDurably(backupTmp, cachedCurrentJson);
+            backupTmpCreated = true;
+            await fs.rename(backupTmp, backup);
+            backupTmpCreated = false;
+            backupOk = true;
+          } catch {
+            if (backupTmpCreated) {
+              await fs.rm(backupTmp, { force: true }).catch(() => undefined);
+              backupTmpCreated = false;
+            }
+          }
         }
       }
-    } catch {
-      // First write, or an already damaged primary. Keep any existing valid backup.
     }
-    await fs.rename(tmp, target);
-    renamed = true;
-    if (liveEntry) liveEntry.lastWrittenMetaJson = serialized;
+
+    // 5. Record post-rename primary stat for future verified fast-path rotations.
+    if (liveEntry) {
+      liveEntry.lastWrittenMetaJson = serialized;
+      if (backupOk) liveEntry.backupSynced = true;
+    }
+    const postStat = await fs.lstat(target, { bigint: true }).catch(() => null);
+    if (postStat && postStat.isFile() && !postStat.isSymbolicLink()) {
+      setVerifiedPrimaryStat(summary.id, {
+        ino: postStat.ino,
+        size: postStat.size,
+        mtimeNs: postStat.mtimeNs,
+        json: serialized,
+        backupEstablished: backupOk || (fastRotated && backupEstablished)
+      });
+    } else {
+      verifiedPrimaryStat.delete(summary.id);
+    }
     return serialized;
   } finally {
     if (!renamed) await fs.rm(tmp, { force: true }).catch(() => undefined);
+    if (backupTmpCreated) await fs.rm(backupTmp, { force: true }).catch(() => undefined);
   }
 }
 
 async function writeMeta(entry: OpenSession): Promise<void> {
+  await flushPendingMessageWritesNow(entry.summary.id, entry);
   entry.lastWrittenMetaJson = await writeSummary(entry.summary, entry.historySeq, entry.lastWrittenMetaJson);
   // The attachment catalog is also the process-lifetime summary index used by the paged UI.
   // Ordinary event ticks stay in `open` and are overlaid live, but once metadata is actually
@@ -842,6 +1124,7 @@ async function flushSessionEntry(entry: OpenSession): Promise<void> {
     entry.metaTimer = null;
   }
   await enqueueSessionOperation(entry, 'meta flush', async () => {
+    await flushPendingMessageWritesNow(entry.summary.id, entry);
     if (entry.metaDirty) await writeMeta(entry);
   }).catch(() => undefined);
 }
@@ -892,11 +1175,13 @@ export async function createSession(options: {
     queue: Promise.resolve(),
     pendingWrites: 1,
     lastAccessedAt: Date.now(),
+    hasLegacyInlineOnlyMessages: false,
     messages: new Map(),
     metaDirty: false,
     metaTimer: null
   };
   open.set(id, entry);
+  startIdleSessionEvictionTimer();
   try {
     await fs.mkdir(sessionDir(id), { recursive: true });
     await fs.writeFile(path.join(sessionDir(id), 'events.jsonl'), '', { flag: 'a' });
@@ -914,8 +1199,10 @@ export async function createSession(options: {
     publishAttachmentSummary(entry.summary);
   } catch (error) {
     if (open.get(id) === entry) {
+      clearPendingMessageWrites(entry);
       open.delete(id);
       latestQuestionCache.delete(id);
+      if (open.size === 0) stopIdleSessionEvictionTimer();
     }
     throw error;
   } finally {
@@ -952,15 +1239,20 @@ async function lastSeqOnDisk(id: string): Promise<number> {
     throw error;
   }
   // One valid event line may be almost MAX_LINE_BYTES and a crash can leave another
-  // almost-full torn line after it. Read enough for both, otherwise the only parseable
-  // predecessor can sit outside the tail window and restart would reuse sequence 1.
-  const from = Math.max(0, size - (MAX_LINE_BYTES * 2 + 2));
+  // almost-full torn line after it. Probe the last 16 KiB first (skipping line 0 when
+  // mid-file so a partial leading line is never misparsed); only fall back to the full
+  // 2 * MAX_LINE_BYTES window if no complete valid line sits in the tail probe.
+  if (size === 0) return 0;
+  const FAST_TAIL_PROBE_BYTES = 16 * 1024;
+  const fullFrom = Math.max(0, size - (MAX_LINE_BYTES * 2 + 2));
+  const probeFrom = Math.max(fullFrom, size - FAST_TAIL_PROBE_BYTES);
   const handle = await fs.open(file, 'r');
-  try {
-    const buffer = Buffer.alloc(size - from);
-    await handle.read(buffer, 0, buffer.length, from);
-    const lines = buffer.toString('utf8').split('\n');
-    for (let i = lines.length - 1; i >= 0; i--) {
+  const parseLastSeq = async (fromOffset: number): Promise<number | null> => {
+    const buffer = Buffer.alloc(size - fromOffset);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, fromOffset);
+    const lines = buffer.subarray(0, bytesRead).toString('utf8').split('\n');
+    const firstCompleteIndex = fromOffset > 0 ? 1 : 0;
+    for (let i = lines.length - 1; i >= firstCompleteIndex; i--) {
       const line = lines[i]?.trim();
       if (!line) continue;
       try {
@@ -969,6 +1261,15 @@ async function lastSeqOnDisk(id: string): Promise<number> {
       } catch {
         // A torn final line is expected after a crash; keep looking backwards.
       }
+    }
+    return null;
+  };
+  try {
+    const fast = await parseLastSeq(probeFrom);
+    if (fast !== null) return fast;
+    if (probeFrom > fullFrom) {
+      const full = await parseLastSeq(fullFrom);
+      if (full !== null) return full;
     }
   } finally {
     await handle.close();
@@ -1005,23 +1306,30 @@ async function sealTornTail(id: string): Promise<void> {
 }
 
 /** Canonical message snapshot file. Unknown/legacy shapes are ignored, never guessed. */
-async function readCanonicalMessages(id: string, aliasesCollapsed?: () => void): Promise<Map<string, CanonicalEvent>> {
+async function readCanonicalMessages(
+  id: string,
+  aliasesCollapsed?: () => void,
+  options?: { onShardError?: () => void; skipLegacyJson?: boolean }
+): Promise<Map<string, CanonicalEvent>> {
   const out = new Map<string, CanonicalEvent>();
-  try {
-    const raw = await fs.readFile(path.join(sessionDir(id), 'messages.json'), 'utf8');
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out;
-    for (const [key, value] of Object.entries(parsed)) {
-      if (!value || typeof value !== 'object') continue;
-      const event = value as CanonicalEvent;
-      if ((event.kind !== 'user_message' && event.kind !== 'assistant_message' && event.kind !== 'native_image' && event.kind !== 'tool_call') || typeof event.seq !== 'number') continue;
-      const expected = messageKey(event);
-      if (!expected || expected !== key) continue;
-      out.set(key, event);
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-      logWarn(`session ${id}: canonical message file unreadable; legacy event log remains available`);
+  if (!options?.skipLegacyJson) {
+    try {
+      const raw = await fs.readFile(path.join(sessionDir(id), 'messages.json'), 'utf8');
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out;
+      for (const [key, value] of Object.entries(parsed)) {
+        if (!value || typeof value !== 'object') continue;
+        const event = value as CanonicalEvent;
+        if ((event.kind !== 'user_message' && event.kind !== 'assistant_message' && event.kind !== 'native_image' && event.kind !== 'tool_call') || typeof event.seq !== 'number') continue;
+        const expected = messageKey(event);
+        if (!expected || expected !== key) continue;
+        out.set(key, event);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        options?.onShardError?.();
+        logWarn(`session ${id}: canonical message file unreadable; legacy event log remains available`);
+      }
     }
   }
   // Incremental shards overlay the legacy whole-map snapshot. This makes migration lazy:
@@ -1031,19 +1339,30 @@ async function readCanonicalMessages(id: string, aliasesCollapsed?: () => void):
   try {
     const names = (await fs.readdir(shards)).filter(name => /^[0-9a-f]{64}\.json$/.test(name));
     // Reading thousands of tiny shards serially made the one-time correlation migration spend
-    // tens of seconds in Windows filesystem latency. Eight bounded reads overlap that latency
+    // tens of seconds in Windows filesystem latency. Bounded parallel reads overlap that latency
     // without opening every shard file at once or changing validation/publication order.
     for (let offset = 0; offset < names.length; offset += CANONICAL_SHARD_READ_CONCURRENCY) {
       const batch = await Promise.all(names.slice(offset, offset + CANONICAL_SHARD_READ_CONCURRENCY).map(async name => {
         try {
           const raw = await fs.readFile(path.join(shards, name), 'utf8');
-          if (Buffer.byteLength(raw, 'utf8') > MAX_CANONICAL_MESSAGE_BYTES) return null;
+          if (Buffer.byteLength(raw, 'utf8') > MAX_CANONICAL_MESSAGE_BYTES) {
+            options?.onShardError?.();
+            return null;
+          }
           const event = JSON.parse(raw) as CanonicalEvent;
           const key = messageKey(event);
-          if (!key) return null;
+          if (!key) {
+            options?.onShardError?.();
+            return null;
+          }
           const expectedName = `${createHash('sha256').update(key).digest('hex')}.json`;
-          return expectedName === name ? [key, event] as const : null;
+          if (expectedName !== name) {
+            options?.onShardError?.();
+            return null;
+          }
+          return [key, event] as const;
         } catch {
+          options?.onShardError?.();
           logWarn(`session ${id}: ignored unreadable canonical message shard ${name}`);
           return null;
         }
@@ -1053,7 +1372,10 @@ async function readCanonicalMessages(id: string, aliasesCollapsed?: () => void):
       }
     }
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') logWarn(`session ${id}: canonical message shards unreadable`);
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      options?.onShardError?.();
+      logWarn(`session ${id}: canonical message shards unreadable`);
+    }
   }
   // Older builds persisted reload timestamp aliases as separate shards. Project
   // those exact provider UUIDs as one message without deleting forensic history.
@@ -1145,6 +1467,87 @@ async function writeCanonicalMessage(id: string, key: string, event: CanonicalEv
   }
 }
 
+function cancelPendingMessageWrite(entry: OpenSession, key: string): void {
+  const pending = entry.pendingMessageWrites;
+  if (!pending) return;
+  const existing = pending.get(key);
+  if (!existing) return;
+  clearTimeout(existing.timer);
+  pending.delete(key);
+}
+
+function clearPendingMessageWrites(entry: OpenSession): void {
+  const pending = entry.pendingMessageWrites;
+  if (!pending || pending.size === 0) return;
+  for (const slot of pending.values()) clearTimeout(slot.timer);
+  pending.clear();
+}
+
+function scheduleCanonicalMessageWrite(
+  sessionId: string,
+  entry: OpenSession,
+  key: string,
+  event: CanonicalEvent
+): void {
+  let pending = entry.pendingMessageWrites;
+  if (!pending) {
+    pending = new Map();
+    entry.pendingMessageWrites = pending;
+  }
+  const existing = pending.get(key);
+  if (existing) {
+    existing.event = event;
+    return;
+  }
+  const slot: { event: CanonicalEvent; timer: NodeJS.Timeout } = {
+    event,
+    timer: null as unknown as NodeJS.Timeout
+  };
+  slot.timer = setTimeout(() => {
+    const currentSlot = entry.pendingMessageWrites?.get(key);
+    if (currentSlot !== slot) return;
+    entry.pendingMessageWrites!.delete(key);
+    if (open.get(sessionId) !== entry) return;
+    void enqueueSessionOperation(entry, 'canonical message flush', async () => {
+      const liveEvent = entry.messages.get(key);
+      if (!liveEvent || liveEvent.seq > slot.event.seq) return;
+      await writeCanonicalMessage(sessionId, key, slot.event);
+    });
+  }, STREAMING_MESSAGE_WRITE_DEBOUNCE_MS);
+  slot.timer.unref?.();
+  pending.set(key, slot);
+}
+
+/** Must be invoked inside an already-serialized `entry.queue` operation. */
+async function flushPendingMessageWritesNow(sessionId: string, entry: OpenSession): Promise<void> {
+  const pending = entry.pendingMessageWrites;
+  if (!pending || pending.size === 0) return;
+  const items = [...pending.entries()];
+  pending.clear();
+  for (const [, slot] of items) clearTimeout(slot.timer);
+  for (const [key, slot] of items) {
+    const liveEvent = entry.messages.get(key);
+    if (!liveEvent || liveEvent.seq > slot.event.seq) continue;
+    await writeCanonicalMessage(sessionId, key, slot.event);
+  }
+}
+
+/** Synchronous trigger for `evictIdleOpenSessions`: cancels timers and queues immediate shard flush. */
+function flushPendingMessageWritesSoon(sessionId: string, entry: OpenSession): void {
+  const pending = entry.pendingMessageWrites;
+  if (!pending || pending.size === 0) return;
+  const items = [...pending.entries()];
+  pending.clear();
+  for (const [, slot] of items) clearTimeout(slot.timer);
+  void enqueueSessionOperation(entry, 'canonical message flush', async () => {
+    for (const [key, slot] of items) {
+      const liveEvent = entry.messages.get(key);
+      if (!liveEvent || liveEvent.seq > slot.event.seq) continue;
+      await writeCanonicalMessage(sessionId, key, slot.event);
+    }
+  });
+}
+
 /**
  * Explicit slow-path reconstruction from the durable journal plus canonical message shards.
  *
@@ -1159,10 +1562,13 @@ async function rebuildSummaryFromHistory(
   checkpoint: SessionSummary | null,
   historySeq: number,
   preserveAttachmentTurn = false,
-  migrateTokenEstimate = false
+  migrateTokenEstimate = false,
+  onStats?: (stats: { inlineJournalMessages: boolean; eventsSize: number }) => void
 ): Promise<SessionSummary> {
   const rebuilt = emptySummary(id, 'Recovered session', null);
   let sawProjected = false;
+  let sawInlineJournalMessage = false;
+  let scannedJournalBytes = 0;
   let historicalReturnReduction = 0;
   // Canonical shards are applied after the journal for token accounting. Response identity
   // instead follows original authored order; retain only the small identity fields here.
@@ -1222,6 +1628,9 @@ async function rebuildSummaryFromHistory(
       if (key && messages.has(key)) {
         return;
       }
+      if (event.kind === 'user_message' || event.kind === 'assistant_message') {
+        sawInlineJournalMessage = true;
+      }
       if (!sawProjected) {
         rebuilt.startedAt = event.time;
         rebuilt.updatedAt = event.time;
@@ -1265,6 +1674,7 @@ async function rebuildSummaryFromHistory(
         carry = joined.subarray(start);
         if (carry.length > MAX_LINE_BYTES) carry = Buffer.alloc(0);
       }
+      scannedJournalBytes = position;
       accept(carry);
     }
   } finally {
@@ -1341,7 +1751,11 @@ async function rebuildSummaryFromHistory(
         agents: [...new Set([...checkpoint.agents, ...rebuilt.agents])]
       }
     : rebuilt;
-  await writeSummary(summary, historySeq);
+  await writeSummary(summary, historySeq, undefined, {
+    inlineJournalMessages: sawInlineJournalMessage,
+    eventsSize: scannedJournalBytes
+  });
+  onStats?.({ inlineJournalMessages: sawInlineJournalMessage, eventsSize: scannedJournalBytes });
   return summary;
 }
 
@@ -1384,8 +1798,17 @@ async function readDurableSnapshot(id: string): Promise<DurableSessionSnapshot |
       // A successful no-op migration is still a completed migration. Without this stamp,
       // every launch rereads all old transcripts that happened to contain no aliases.
       const migrated = !checkpoint.canonicalProjectionCurrent || titleRepaired;
-      if (migrated) await writeSummary(checkpoint.summary, historySeq);
-      return { summary: checkpoint.summary, messages, historySeq, reconciled: migrated };
+      if (migrated) await writeSummary(checkpoint.summary, historySeq, undefined, {
+        inlineJournalMessages: checkpoint.inlineJournalMessages,
+        eventsSize: checkpoint.eventsSize
+      });
+      return {
+        summary: checkpoint.summary,
+        messages,
+        historySeq,
+        reconciled: migrated,
+        inlineJournalMessages: checkpoint.inlineJournalMessages
+      };
     }
     if (checkpoint && historySeq === 0) {
       // Nothing to replay: stamp the empty legacy projection in place.
@@ -1401,12 +1824,21 @@ async function readDurableSnapshot(id: string): Promise<DurableSessionSnapshot |
         lastFinishReportAt: null,
         finishTurn: null
       };
-      await writeSummary(summary, 0);
-      return { summary, messages, historySeq: 0, reconciled: true };
+      await writeSummary(summary, 0, undefined, { inlineJournalMessages: false, eventsSize: 0 });
+      return { summary, messages, historySeq: 0, reconciled: true, inlineJournalMessages: false };
     }
     if (!checkpoint && historySeq === 0) return null;
 
-    const summary = await rebuildSummaryFromHistory(id, messages, checkpoint?.summary ?? null, historySeq, checkpoint?.historySeq === historySeq, !!checkpoint && !checkpoint.tokenEstimateCurrent);
+    let rebuiltInlineMessages: boolean | null = null;
+    const summary = await rebuildSummaryFromHistory(
+      id,
+      messages,
+      checkpoint?.summary ?? null,
+      historySeq,
+      checkpoint?.historySeq === historySeq,
+      !!checkpoint && !checkpoint.tokenEstimateCurrent,
+      (stats) => { rebuiltInlineMessages = stats.inlineJournalMessages; }
+    );
     // New derived fields and estimate versions deliberately replay old history after an
     // update. That is a migration, not evidence of damaged history. A known stale watermark
     // or missing checkpoint still needs a recovery warning, even during an upgrade.
@@ -1416,7 +1848,7 @@ async function readDurableSnapshot(id: string): Promise<DurableSessionSnapshot |
     } else {
       logWarn(`session ${id}: rebuilt metadata from durable event/message history (${checkpoint ? 'history checkpoint out of date' : 'metadata checkpoint unavailable'})`);
     }
-    return { summary, messages, historySeq, reconciled: true };
+    return { summary, messages, historySeq, reconciled: true, inlineJournalMessages: rebuiltInlineMessages };
   })();
   reconciling.set(id, work);
   try {
@@ -1467,6 +1899,9 @@ async function readAuthoritativeSummaryWithMessages(
 }
 
 async function readAuthoritativeSummary(id: string): Promise<SessionSummary | null> {
+  assertSessionId(id);
+  const live = open.get(id);
+  if (live) return live.summary;
   return (await readAuthoritativeSummaryWithMessages(id))?.summary ?? null;
 }
 
@@ -1496,11 +1931,13 @@ async function ensureOpen(id: string): Promise<OpenSession> {
       queue: Promise.resolve(),
       pendingWrites: 0,
       lastAccessedAt: Date.now(),
+      hasLegacyInlineOnlyMessages: snapshot.inlineJournalMessages !== false,
       messages: snapshot.messages,
       metaDirty: false,
       metaTimer: null
     };
     open.set(id, entry);
+    startIdleSessionEvictionTimer();
     if (snapshot.reconciled && (attachmentCatalog || attachmentCatalogLoading)) {
       publishAttachmentSummary(entry.summary);
     }
@@ -1802,12 +2239,20 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
       if (exactAppend) {
         entry.journalStat = postStat;
         entry.journalStatKnown = true;
+        recordJournalOffsetCheckpoint(sessionId, postStat.ino, full.seq, prevStat.size);
       } else {
         // An external writer appended/rewrote events.jsonl, or the baseline stat was unknown:
         // never bless a diverged stat as matching `entry.tail`.
         entry.journalStat = null;
         entry.journalStatKnown = false;
         entry.questionRevision = allocateQuestionRevision();
+        invalidateJournalOffsetIndex(sessionId);
+      }
+      if (full.kind === 'user_message' || full.kind === 'assistant_message') {
+        entry.hasLegacyInlineOnlyMessages = true;
+      }
+      if (full.kind === 'turn_end') {
+        await flushPendingMessageWritesNow(sessionId, entry);
       }
       entry.nextSeq += 1;
       entry.tail.push(full);
@@ -2106,7 +2551,17 @@ export function upsertMessageEvent(
         seq: entry.nextSeq
       } as MessageEvent;
 
-      await writeCanonicalMessage(sessionId, key, full);
+      const isStreamingAssistant =
+        full.kind === 'assistant_message' && full.state === 'streaming' && !full.final;
+      if (isStreamingAssistant) {
+        if (Buffer.byteLength(JSON.stringify(full), 'utf8') > MAX_CANONICAL_MESSAGE_BYTES) {
+          throw new Error('Canonical message is too large');
+        }
+        scheduleCanonicalMessageWrite(sessionId, entry, key, full);
+      } else {
+        cancelPendingMessageWrite(entry, key);
+        await writeCanonicalMessage(sessionId, key, full);
+      }
 
       const prevTurns = entry.summary.timelineTurns;
       entry.nextSeq += 1;
@@ -2230,6 +2685,7 @@ export async function retractTurnStreamingMessages(
         origin: event.origin ?? event.seq,
         seq: entry.nextSeq
       };
+      cancelPendingMessageWrite(entry, key);
       await writeCanonicalMessage(sessionId, key, retracted);
       entry.nextSeq += 1;
       entry.messages.set(key, retracted);
@@ -2444,9 +2900,99 @@ export async function completeProcessCall(sessionId: string, callId: string, com
 export interface ReadOptions {
   /** First sequence number to return, inclusive. */
   from?: number;
+  /** Optional upper sequence bound, exclusive. */
+  before?: number;
   limit?: number;
   kinds?: readonly SessionEvent['kind'][];
   agent?: string;
+}
+
+/**
+ * Cold O(M) fast-path for canonical-only message reads (`user_message` / `assistant_message`).
+ * Avoids scanning `events.jsonl` when `meta.json` proves canonical projection is current,
+ * `events.jsonl` contains no inline messages and has not grown/changed since `meta.json`,
+ * legacy `messages.json` is empty or absent, and all `messages/*.json` shards read cleanly.
+ */
+async function tryReadCanonicalMessagesFastPath(
+  sessionId: string,
+  options: ReadOptions
+): Promise<SessionEvent[] | null> {
+  const dir = sessionDir(sessionId);
+  const metaPath = path.join(dir, 'meta.json');
+  let metaStat: Awaited<ReturnType<typeof fs.stat>>;
+  let metaRaw: string;
+  try {
+    [metaStat, metaRaw] = await Promise.all([fs.stat(metaPath), fs.readFile(metaPath, 'utf8')]);
+  } catch {
+    return null;
+  }
+  const checkpoint = normalizeSummary(sessionId, metaRaw);
+  if (
+    !checkpoint ||
+    !checkpoint.canonicalProjectionCurrent ||
+    checkpoint.inlineJournalMessages !== false ||
+    checkpoint.historySeq === null
+  ) {
+    return null;
+  }
+  const statOrNull = async (name: string) => {
+    try { return await fs.stat(path.join(dir, name)); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  };
+  let messagesJsonStat: Awaited<ReturnType<typeof fs.stat>> | null;
+  let messagesDirStat: Awaited<ReturnType<typeof fs.stat>> | null;
+  let eventsStat: Awaited<ReturnType<typeof fs.stat>> | null;
+  try {
+    [messagesJsonStat, messagesDirStat, eventsStat] = await Promise.all([
+      statOrNull('messages.json'),
+      statOrNull('messages'),
+      statOrNull('events.jsonl')
+    ]);
+  } catch {
+    return null;
+  }
+  // Require `messages/` directory and no populated legacy `messages.json` (2-byte `{}` from createSession is empty).
+  if (!messagesDirStat?.isDirectory()) return null;
+  if (messagesJsonStat !== null && (!messagesJsonStat.isFile() || messagesJsonStat.size > 2)) return null;
+  // Guard against external modifications to `events.jsonl` after `meta.json` was written.
+  if (eventsStat !== null) {
+    if (checkpoint.eventsSize === null || eventsStat.size !== checkpoint.eventsSize) return null;
+    if (eventsStat.mtimeMs > metaStat.mtimeMs + 1) return null;
+  } else if (checkpoint.eventsSize !== null && checkpoint.eventsSize !== 0) {
+    return null;
+  }
+  let shardFailed = false;
+  const messages = await readCanonicalMessages(sessionId, undefined, {
+    onShardError: () => { shardFailed = true; },
+    skipLegacyJson: true
+  });
+  if (shardFailed) return null;
+  let maxShardSeq = 0;
+  for (const event of messages.values()) {
+    if (event.seq > maxShardSeq) maxShardSeq = event.seq;
+  }
+  if (maxShardSeq > checkpoint.historySeq) return null;
+
+  const from = options.from ?? 0;
+  const before = options.before;
+  const limit = options.limit ?? Number.MAX_SAFE_INTEGER;
+  const out: SessionEvent[] = [];
+  for (const message of messages.values()) {
+    if (message.seq < from) continue;
+    if (before !== undefined && message.seq >= before) continue;
+    if (options.from === undefined && message.kind === 'assistant_message' && message.retracted === true) continue;
+    if (options.kinds && !options.kinds.includes(message.kind)) continue;
+    if (options.agent && message.agent !== options.agent) continue;
+    out.push(message);
+  }
+  if (options.from !== undefined) {
+    const page = out.sort((left, right) => left.seq - right.seq).slice(0, limit);
+    return chronological(projectTimeline(page, checkpoint.summary.timelineTurns, checkpoint.summary.requestTurns, messages.values()));
+  }
+  return chronological(projectTimeline(out, checkpoint.summary.timelineTurns, checkpoint.summary.requestTurns, messages.values())).slice(0, limit);
 }
 
 /**
@@ -2460,11 +3006,42 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
   assertSessionId(sessionId);
   await settleSessionWrites(sessionId);
   const from = options.from ?? 0;
+  const before = options.before;
   const limit = options.limit ?? Number.MAX_SAFE_INTEGER;
+  const canonicalMessageKindsOnly = Boolean(
+    options.kinds?.length && options.kinds.every(k => k === 'user_message' || k === 'assistant_message')
+  );
 
   // /activity is an incremental feed. Canonical messages use their latest revision seq for
   // the cursor while preserving their first-appearance time/origin for chronology.
   const active = open.get(sessionId);
+  if (
+    active &&
+    canonicalMessageKindsOnly &&
+    !active.hasLegacyInlineOnlyMessages &&
+    active.journalStatKnown &&
+    sameFileStat(await statSessionEventsLogStrict(sessionId), active.journalStat)
+  ) {
+    const out: SessionEvent[] = [];
+    for (const message of active.messages.values()) {
+      if (message.seq < from) continue;
+      if (before !== undefined && message.seq >= before) continue;
+      if (options.from === undefined && message.kind === 'assistant_message' && message.retracted === true) continue;
+      if (options.kinds && !options.kinds.includes(message.kind)) continue;
+      if (options.agent && message.agent !== options.agent) continue;
+      out.push(message);
+    }
+    if (options.from !== undefined) {
+      const page = out.sort((left, right) => left.seq - right.seq).slice(0, limit);
+      return chronological(projectTimeline(page, active.summary.timelineTurns, active.summary.requestTurns, active.messages.values()));
+    }
+    return chronological(projectTimeline(out, active.summary.timelineTurns, active.summary.requestTurns, active.messages.values())).slice(0, limit);
+  }
+  if (!active && canonicalMessageKindsOnly) {
+    const fast = await tryReadCanonicalMessagesFastPath(sessionId, options);
+    if (fast !== null) return fast;
+  }
+
   const authoritative = active
     ? { summary: active.summary, messages: active.messages }
     : await readAuthoritativeSummaryWithMessages(sessionId);
@@ -2479,6 +3056,7 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
     const cached: SessionEvent[] = [];
     for (const parsed of active.tail) {
       if (parsed.seq < from) continue;
+      if (before !== undefined && parsed.seq >= before) continue;
       if (options.from === undefined) {
         const key = messageKey(parsed);
         if (key && active.messages.has(key)) continue;
@@ -2489,6 +3067,7 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
     }
     for (const message of active.messages.values()) {
       if (message.seq < from) continue;
+      if (before !== undefined && message.seq >= before) continue;
       if (options.from === undefined && message.kind === 'assistant_message' && message.retracted === true) continue;
       if (options.kinds && !options.kinds.includes(message.kind)) continue;
       if (options.agent && message.agent !== options.agent) continue;
@@ -2504,33 +3083,107 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
     return chronological(projectTimeline(cached, timeline?.timelineTurns, timeline?.requestTurns, active.messages.values())).slice(0, limit);
   }
   const kindNeedles = options.kinds?.length ? options.kinds.map(k => Buffer.from(`"kind":"${k}"`, 'utf8')) : null;
-  const journal: SessionEvent[] = [];
-  let damaged = 0;
-  const oversized = await scanJournalLines(sessionId, line => {
-    if (!line.trim()) return;
-    let parsed: SessionEvent;
-    try {
-      parsed = JSON.parse(line) as SessionEvent;
-    } catch {
-      damaged++;
+  const knownMessages = open.get(sessionId)?.messages ?? authoritative?.messages ?? null;
+  const canStopEarlyBase =
+    options.from !== undefined &&
+    options.limit !== undefined &&
+    Number.isFinite(limit) &&
+    limit > 0;
+  const seekBlockSize = canStopEarlyBase && limit < 500 ? 64 * 1024 : 256 * 1024;
+
+  const runJournalScan = async (
+    startOffset: number,
+    expectedIno: bigint | undefined,
+    allowEarlyStop: boolean
+  ): Promise<{ journal: SessionEvent[]; damaged: number; seekInvalid: boolean; stoppedEarly: boolean; stoppedByLimit: boolean }> => {
+    const journal: SessionEvent[] = [];
+    let damaged = 0;
+    let sawFirstLine = false;
+    let seekInvalid = false;
+    let prevSeq = -1;
+    let monotonic = true;
+    let confirmedCount = 0;
+    let stoppedByLimit = false;
+    const scanRes = await scanJournalLines(sessionId, (line, byteOffset, ino) => {
+      if (!line.trim()) return;
+      let parsed: SessionEvent;
+      try {
+        parsed = JSON.parse(line) as SessionEvent;
+      } catch {
+        if (startOffset > 0 && !sawFirstLine) {
+          seekInvalid = true;
+          return false;
+        }
+        damaged++;
+        return;
+      }
+      if (typeof parsed?.seq !== 'number' || typeof parsed?.kind !== 'string') {
+        if (startOffset > 0 && !sawFirstLine) {
+          seekInvalid = true;
+          return false;
+        }
+        damaged++;
+        return;
+      }
+      if (startOffset > 0 && !sawFirstLine) {
+        sawFirstLine = true;
+        if (parsed.seq > from) {
+          seekInvalid = true;
+          return false;
+        }
+      }
+      if (prevSeq !== -1 && parsed.seq < prevSeq) {
+        monotonic = false;
+        invalidateJournalOffsetIndex(sessionId);
+      } else if (monotonic) {
+        prevSeq = parsed.seq;
+        recordJournalOffsetCheckpoint(sessionId, ino, parsed.seq, byteOffset);
+      }
+      if (parsed.seq < from) return;
+      if (before !== undefined && parsed.seq >= before) {
+        if (monotonic && allowEarlyStop) return false;
+        return;
+      }
+      if (options.kinds && !options.kinds.includes(parsed.kind)) return;
+      if (options.agent && parsed.agent !== options.agent) return;
+      journal.push(parsed);
+      if (allowEarlyStop && monotonic) {
+        const key = messageKey(parsed);
+        if (!knownMessages || !key || !knownMessages.has(key)) {
+          confirmedCount += 1;
+          if (confirmedCount >= limit) {
+            stoppedByLimit = true;
+            return false;
+          }
+        }
+      }
       return;
+    }, kindNeedles, { startOffset, expectedIno, blockSize: seekBlockSize });
+    damaged += scanRes.damaged;
+    if (startOffset > 0 && (scanRes.inoMismatch || scanRes.offsetOutOfRange || seekInvalid || (!sawFirstLine && scanRes.fileSize > 0))) {
+      return { journal: [], damaged: 0, seekInvalid: true, stoppedEarly: false, stoppedByLimit: false };
     }
-    if (typeof parsed?.seq !== 'number' || typeof parsed?.kind !== 'string') {
-      damaged++;
-      return;
+    return { journal, damaged, seekInvalid: false, stoppedEarly: scanRes.stoppedEarly, stoppedByLimit };
+  };
+
+  let scan: { journal: SessionEvent[]; damaged: number; seekInvalid: boolean; stoppedEarly: boolean; stoppedByLimit: boolean };
+  const seek = options.from !== undefined && from > 1 ? findJournalStartOffset(sessionId, from) : null;
+  if (seek && seek.byteOffset > 0) {
+    scan = await runJournalScan(seek.byteOffset, seek.ino, canStopEarlyBase);
+    if (scan.seekInvalid) {
+      invalidateJournalOffsetIndex(sessionId);
+      scan = await runJournalScan(0, undefined, canStopEarlyBase);
     }
-    if (parsed.seq < from) return;
-    if (options.kinds && !options.kinds.includes(parsed.kind)) return;
-    if (options.agent && parsed.agent !== options.agent) return;
-    journal.push(parsed);
-  }, kindNeedles);
-  damaged += oversized;
+  } else {
+    scan = await runJournalScan(0, undefined, canStopEarlyBase);
+  }
+
   // Read the canonical overlay after the asynchronous scan, just as after the old whole-file
   // read. A message revised while the journal is read must still replace its legacy snapshots;
   // on a cold read that already reconstructed a durable snapshot, reuse its messages directly
   // instead of reading every canonical shard a second time.
-  const messages = open.get(sessionId)?.messages ?? authoritative?.messages ?? (await readCanonicalMessages(sessionId));
-  const out = journal.filter(parsed => {
+  let messages = open.get(sessionId)?.messages ?? authoritative?.messages ?? (await readCanonicalMessages(sessionId));
+  let out = scan.journal.filter(parsed => {
     // Once a message has a canonical record, a pre-1.8 append-only snapshot with the same
     // ChatGPT identity is legacy journal history, not another transcript item.
     const key = messageKey(parsed);
@@ -2541,12 +3194,31 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
   });
   for (const message of messages.values()) {
     if (message.seq < from) continue;
+    if (before !== undefined && message.seq >= before) continue;
     if (options.from === undefined && message.kind === 'assistant_message' && message.retracted === true) continue;
     if (options.kinds && !options.kinds.includes(message.kind)) continue;
     if (options.agent && message.agent !== options.agent) continue;
     out.push(message);
   }
-  if (damaged > 0) logWarn(`session ${sessionId}: skipped ${damaged} unreadable event line(s)`);
+  // If early-stop by limit landed short after filtering out journal rows shadowed by canonical shards,
+  // re-scan completely from byte 0 without early-stop so no rows are ever missed (including when `before` is set).
+  if (scan.stoppedByLimit && out.length < limit) {
+    scan = await runJournalScan(0, undefined, false);
+    messages = open.get(sessionId)?.messages ?? authoritative?.messages ?? messages;
+    out = scan.journal.filter(parsed => {
+      const key = messageKey(parsed);
+      return !(key && messages.has(key));
+    });
+    for (const message of messages.values()) {
+      if (message.seq < from) continue;
+      if (before !== undefined && message.seq >= before) continue;
+      if (options.from === undefined && message.kind === 'assistant_message' && message.retracted === true) continue;
+      if (options.kinds && !options.kinds.includes(message.kind)) continue;
+      if (options.agent && message.agent !== options.agent) continue;
+      out.push(message);
+    }
+  }
+  if (scan.damaged > 0) logWarn(`session ${sessionId}: skipped ${scan.damaged} unreadable event line(s)`);
   // `seq` is the immutable cursor domain; logical chronology is only allowed to reorder a
   // bounded turn whose `turn_start` is present in this read window. Global time sorting used
   // to move unrelated/replayed page history across turn boundaries and disagreed with the
@@ -2574,32 +3246,76 @@ export function readUsageEvents(sessionId: string): Promise<SessionEvent[]> {
   return readEvents(sessionId, { kinds: USAGE_EVENT_KINDS });
 }
 
-/** A bounded line scan, including torn/oversized legacy lines and UTF-8 split across blocks. */
-async function scanJournalLines(sessionId: string, accept: (line: string) => void, kindNeedles: Buffer[] | null = null): Promise<number> {
+interface JournalScanOptions {
+  startOffset?: number;
+  expectedIno?: bigint;
+  blockSize?: number;
+}
+
+interface JournalScanResult {
+  damaged: number;
+  ino: bigint | null;
+  fileSize: number;
+  inoMismatch: boolean;
+  offsetOutOfRange: boolean;
+  stoppedEarly: boolean;
+}
+
+/** A bounded line scan, including torn/oversized legacy lines, seek offsets, and UTF-8 split across blocks. */
+async function scanJournalLines(
+  sessionId: string,
+  accept: (line: string, byteOffset: number, ino: bigint) => boolean | void,
+  kindNeedles: Buffer[] | null = null,
+  options: JournalScanOptions = {}
+): Promise<JournalScanResult> {
   let handle: Awaited<ReturnType<typeof fs.open>>;
   try { handle = await fs.open(path.join(sessionDir(sessionId), 'events.jsonl'), 'r'); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0; throw error; }
-  const block = Buffer.alloc(256 * 1024);
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { damaged: 0, ino: null, fileSize: 0, inoMismatch: false, offsetOutOfRange: false, stoppedEarly: false };
+    }
+    throw error;
+  }
+  const blockSize = options.blockSize ?? 256 * 1024;
+  const block = Buffer.alloc(blockSize);
   const empty = Buffer.alloc(0);
-  let carry = empty, skipping = false, damaged = 0, position = 0;
+  const startOffset = Math.max(0, options.startOffset ?? 0);
+  let carry = empty, skipping = false, damaged = 0, position = startOffset, lineStartOffset = startOffset;
+  let stoppedEarly = false;
+  let deliveredFirstLine = startOffset === 0;
   try {
-    const { size } = await handle.stat();
+    const stat = await handle.stat({ bigint: true });
+    const size = Number(stat.size);
+    const ino = typeof stat.ino === 'bigint' ? stat.ino : BigInt(Math.trunc(stat.ino));
+    if (options.expectedIno !== undefined && ino !== options.expectedIno) {
+      return { damaged: 0, ino, fileSize: size, inoMismatch: true, offsetOutOfRange: false, stoppedEarly: false };
+    }
+    if (startOffset > 0 && startOffset >= size) {
+      return { damaged: 0, ino, fileSize: size, inoMismatch: false, offsetOutOfRange: true, stoppedEarly: false };
+    }
     // A live recorder may append during the scan. Read the captured journal extent once,
     // rather than chasing a moving EOF or borrowing a later generation's events.
-    while (position < size) {
+    while (position < size && !stoppedEarly) {
+      const chunkStart = position;
       const { bytesRead } = await handle.read(block, 0, Math.min(block.length, size - position), position);
       if (!bytesRead) break;
       position += bytesRead;
       const bytes = block.subarray(0, bytesRead);
       let start = 0;
-      while (start < bytes.length) {
+      while (start < bytes.length && !stoppedEarly) {
         const newline = bytes.indexOf(0x0a, start);
         const part = bytes.subarray(start, newline < 0 ? bytes.length : newline);
         if (!skipping) {
           if (carry.length + part.length > MAX_LINE_BYTES) { skipping = true; carry = empty; }
           else if (newline >= 0) {
             const raw = carry.length ? Buffer.concat([carry, part]) : part;
-            if (!kindNeedles || lineMatchesKindsBuffer(raw, kindNeedles)) accept(raw.toString('utf8'));
+            if (!deliveredFirstLine || !kindNeedles || lineMatchesKindsBuffer(raw, kindNeedles)) {
+              deliveredFirstLine = true;
+              if (accept(raw.toString('utf8'), lineStartOffset, ino) === false) {
+                stoppedEarly = true;
+                break;
+              }
+            }
           }
           else carry = carry.length ? Buffer.concat([carry, part]) : Buffer.from(part);
         }
@@ -2607,11 +3323,18 @@ async function scanJournalLines(sessionId: string, accept: (line: string) => voi
         if (skipping) { damaged++; skipping = false; }
         carry = empty;
         start = newline + 1;
+        lineStartOffset = chunkStart + start;
       }
     }
-    if (skipping) damaged++;
-    else if (carry.length && (!kindNeedles || lineMatchesKindsBuffer(carry, kindNeedles))) accept(carry.toString('utf8'));
-    return damaged;
+    if (!stoppedEarly) {
+      if (skipping) damaged++;
+      else if (carry.length && (!deliveredFirstLine || !kindNeedles || lineMatchesKindsBuffer(carry, kindNeedles))) {
+        if (accept(carry.toString('utf8'), lineStartOffset, ino) === false) {
+          stoppedEarly = true;
+        }
+      }
+    }
+    return { damaged, ino, fileSize: size, inoMismatch: false, offsetOutOfRange: false, stoppedEarly };
   } finally { await handle.close(); }
 }
 
@@ -3112,13 +3835,136 @@ export async function deliveredQuestionInWorkingChat(sessionId: string, conversa
     acceptEvent: event => event.kind === 'user_message' && event.messageId === questionId
   });
   // A Goal or Loop follow-up its page typed has no input id; the recorder marks it `automatic` (#1655).
-  if (!question || (!injectedUserMessage(question, turns) && !(question.kind === 'user_message' && question.automatic === true))) return false;
+  // A Gemini `cos-mcp-result` continuation has `mcpResult: true` and no `inputId`; ordinary manual
+  // user messages have none of these markers and always return false.
+  if (
+    !question ||
+    (
+      !injectedUserMessage(question, turns) &&
+      !(question.kind === 'user_message' && question.automatic === true) &&
+      !isInternalMcpResultMessage(question)
+    )
+  ) return false;
   const calls = await readRecentEventsFromDisk(sessionId, 1, {
     kinds: ['tool_call'], before: Number.POSITIVE_INFINITY,
     acceptEvent: call => call.kind === 'tool_call' && call.source === 'mcp' &&
       call.call?.conversationId === conversationId && call.call.attribution === 'request_id'
   });
   return calls.length > 0;
+}
+
+function isExactMcpCallForConversation(
+  event: SessionEvent,
+  conversationId: string
+): event is Extract<SessionEvent, { kind: 'tool_call' }> {
+  return (
+    event.kind === 'tool_call' &&
+    event.source === 'mcp' &&
+    event.call?.conversationId === conversationId &&
+    event.call.attribution === 'request_id' &&
+    (event.call.attributionMethod === undefined || event.call.attributionMethod === 'request_id')
+  );
+}
+
+/**
+ * Whether `turnId` belongs to an active MCP tool-call chain in `conversationId`:
+ * - the turn itself has an attributed MCP `tool_call`, OR
+ * - an earlier sibling turn answering the same `questionId` has one, OR
+ * - the turn answers a verified Gemini `cos-mcp-result` continuation (`mcpResult === true && !inputId`)
+ *   and an attributed MCP `tool_call` exists in `conversationId` at or after the latest
+ *   non-`mcpResult` authored `user_message` preceding this continuation.
+ */
+export async function turnInActiveMcpChain(
+  sessionId: string,
+  conversationId: string,
+  turnId: string
+): Promise<boolean> {
+  assertSessionId(sessionId);
+  if (await turnHasMcpCall(sessionId, conversationId, turnId)) return true;
+  const session = await getSession(sessionId);
+  if (!session) return false;
+  const turns = session.timelineTurns ?? {};
+  const turn = turns[turnId];
+  const questionId = turn?.questionId;
+  if (questionId) {
+    const siblings = new Set(
+      Object.entries(turns)
+        .filter(([id, entry]) => id !== turnId && entry.questionId === questionId)
+        .map(([id]) => id)
+    );
+    if (siblings.size > 0) {
+      const siblingCalls = await readRecentEventsFromDisk(sessionId, 1, {
+        kinds: ['tool_call'],
+        before: Number.POSITIVE_INFINITY,
+        acceptEvent: call => isExactMcpCallForConversation(call, conversationId) && !!call.turnId && siblings.has(call.turnId)
+      });
+      if (siblingCalls.length > 0) return true;
+    }
+  }
+
+  const events = await readRecentEventsFromDisk(sessionId, MAX_EVENT_TAIL, {
+    kinds: ['session_start', 'user_message', 'tool_call'],
+    before: Number.POSITIVE_INFINITY,
+    orderByOrigin: true
+  });
+  let activeConv: string | null = session.chatIds?.[0] ?? session.conversationId ?? null;
+  const convUserMessages: Array<Extract<SessionEvent, { kind: 'user_message' }>> = [];
+  const convMcpCalls: Array<Extract<SessionEvent, { kind: 'tool_call' }>> = [];
+  for (const event of events) {
+    if (event.kind === 'session_start') {
+      activeConv = event.conversationId;
+      continue;
+    }
+    if (event.kind === 'user_message') {
+      const ownerConv = event.conversationId ?? activeConv ?? session.conversationId;
+      if (ownerConv === conversationId) convUserMessages.push(event);
+      continue;
+    }
+    if (isExactMcpCallForConversation(event, conversationId)) {
+      convMcpCalls.push(event);
+    }
+  }
+
+  let question: Extract<SessionEvent, { kind: 'user_message' }> | undefined;
+  if (questionId) {
+    question =
+      convUserMessages.findLast(msg => msg.messageId === questionId) ??
+      events.findLast(
+        (event): event is Extract<SessionEvent, { kind: 'user_message' }> =>
+          event.kind === 'user_message' &&
+          event.messageId === questionId &&
+          (!event.conversationId || event.conversationId === conversationId)
+      );
+  } else {
+    question = convUserMessages.findLast(msg => msg.turnId === turnId);
+    if (!question) {
+      if (turn) {
+        const limitPos = turn.origin;
+        question = convUserMessages.findLast(msg => positionOf(msg) <= limitPos);
+      } else if (session.activeTurnId === turnId && session.conversationId === conversationId) {
+        question = convUserMessages.at(-1);
+      }
+    }
+  }
+
+  if (!question || !isInternalMcpResultMessage(question)) return false;
+  const questionPos = positionOf(question);
+  let boundaryPos = -1;
+  let nextAuthoredPos = Number.POSITIVE_INFINITY;
+  for (const msg of convUserMessages) {
+    const pos = positionOf(msg);
+    if (isInternalMcpResultMessage(msg)) continue;
+    if (pos <= questionPos) {
+      boundaryPos = pos;
+    } else if (pos < nextAuthoredPos) {
+      nextAuthoredPos = pos;
+      break;
+    }
+  }
+  return convMcpCalls.some(call => {
+    const pos = positionOf(call);
+    return pos >= boundaryPos && pos < nextAuthoredPos;
+  });
 }
 
 /**
@@ -3719,11 +4565,14 @@ export function rewriteUnattributedToolCalls(
     // the empty check and deletion share the same queue operation as concurrent-row capture.
     if (deleteEmpty && retainedCalls.length === 0 && isQueueTail()) {
       if (entry.metaTimer) clearTimeout(entry.metaTimer);
+      clearPendingMessageWrites(entry);
       await fs.rm(sessionDir(sessionId), { recursive: true, force: true });
       if (open.get(sessionId) === entry) {
         open.delete(sessionId);
         latestQuestionCache.delete(sessionId);
+        if (open.size === 0) stopIdleSessionEvictionTimer();
       }
+      invalidateJournalOffsetIndex(sessionId);
       invalidateAssetUsage(sessionId);
       publishAttachmentRemoval(sessionId);
       return { retained: 0, deleted: true };
@@ -3737,6 +4586,7 @@ export function rewriteUnattributedToolCalls(
     entry.journalStatKnown = false;
     entry.journalWriteGen = (entry.journalWriteGen ?? 0) + 1;
     entry.questionRevision = allocateQuestionRevision();
+    invalidateJournalOffsetIndex(sessionId);
     await fs.rename(tmp, target);
 
     const staged: SessionSummary = {
@@ -3794,10 +4644,53 @@ function normalizeSummary(id: string, raw: string): MetaCheckpoint | null {
       Number.isSafeInteger(parsed[META_HISTORY_SEQ]) && (parsed[META_HISTORY_SEQ] as number) >= 0
         ? (parsed[META_HISTORY_SEQ] as number)
         : null;
-    const { [META_HISTORY_SEQ]: _historySeq, [META_CANONICAL_PROJECTION]: canonicalProjection, [META_TOKEN_ESTIMATE]: tokenEstimate, ...publicFields } = parsed;
+    const {
+      [META_HISTORY_SEQ]: _historySeq,
+      [META_CANONICAL_PROJECTION]: canonicalProjection,
+      [META_TOKEN_ESTIMATE]: tokenEstimate,
+      [META_INLINE_JOURNAL_MESSAGES]: rawInlineJournalMessages,
+      [META_EVENTS_SIZE]: rawEventsSize,
+      ...publicFields
+    } = parsed;
+    const inlineJournalMessages =
+      rawInlineJournalMessages === 0 ? false : rawInlineJournalMessages === 1 ? true : null;
+    const eventsSize =
+      Number.isSafeInteger(rawEventsSize) && (rawEventsSize as number) >= 0
+        ? (rawEventsSize as number)
+        : null;
     const publicSummary = publicFields as SessionSummary;
     // Missing provider is a legacy ChatGPT session, never a cue to infer from a route id or tab.
     publicSummary.provider = normalizeChatProvider(publicSummary.provider);
+    const slottedSummary = publicSummary as SessionSummaryWithGeminiSlot;
+    if (
+      slottedSummary.geminiSlotId !== undefined &&
+      slottedSummary.geminiSlotId !== null &&
+      (typeof slottedSummary.geminiSlotId !== 'string' ||
+        !slottedSummary.geminiSlotId.trim() ||
+        slottedSummary.geminiSlotId.length > 64)
+    ) {
+      delete slottedSummary.geminiSlotId;
+    }
+    if (slottedSummary.geminiConversationSlots !== undefined) {
+      const rawSlots = slottedSummary.geminiConversationSlots;
+      if (!rawSlots || typeof rawSlots !== 'object' || Array.isArray(rawSlots)) {
+        delete slottedSummary.geminiConversationSlots;
+      } else {
+        const cleaned = Object.fromEntries(
+          Object.entries(rawSlots).filter(
+            ([conv, slot]) =>
+              typeof conv === 'string' &&
+              conv.length > 0 &&
+              conv.length <= 256 &&
+              typeof slot === 'string' &&
+              slot.trim().length > 0 &&
+              slot.length <= 64
+          )
+        );
+        if (Object.keys(cleaned).length > 0) slottedSummary.geminiConversationSlots = cleaned;
+        else delete slottedSummary.geminiConversationSlots;
+      }
+    }
     if (publicSummary.retiredChatAt !== undefined) {
       const retired = publicSummary.retiredChatAt;
       publicSummary.retiredChatAt = retired && typeof retired === 'object' && !Array.isArray(retired)
@@ -3881,6 +4774,8 @@ function normalizeSummary(id: string, raw: string): MetaCheckpoint | null {
       historySeq,
       canonicalProjectionCurrent: canonicalProjection === 1,
       tokenEstimateCurrent: tokenEstimate === META_TOKEN_ESTIMATE_VERSION,
+      inlineJournalMessages,
+      eventsSize,
       outcomeCountersMissing,
       activityBoundaryMissing,
       workerLineMissing,
@@ -5054,6 +5949,8 @@ export async function endSession(id: string, dismissBrowserRecovery = false, exp
   if (ended && open.get(id) === entry) {
     open.delete(id);
     latestQuestionCache.delete(id);
+    verifiedPrimaryStat.delete(id);
+    if (open.size === 0) stopIdleSessionEvictionTimer();
   }
 }
 
@@ -5315,6 +6212,46 @@ export async function recordWorkerAssignment(assignment: WorkerAssignmentSummary
   });
 }
 
+type SessionSummaryWithGeminiSlot = SessionSummary & {
+  geminiSlotId?: string | null;
+  geminiConversationSlots?: Record<string, string>;
+};
+
+/** Persist the paired Gemini account slot bound to this session (and optionally conversationId). */
+export async function setSessionGeminiSlot(
+  sessionId: string,
+  conversationId: string | null,
+  slotId: string
+): Promise<void> {
+  assertSessionId(sessionId);
+  const trimmedSlot = typeof slotId === 'string' ? slotId.trim().slice(0, 64) : '';
+  if (!trimmedSlot) return;
+  const trimmedConv = typeof conversationId === 'string' && conversationId.trim()
+    ? conversationId.trim().slice(0, 256)
+    : null;
+  await withOpenSessionOperation(sessionId, 'gemini-slot', async (entry) => {
+    const current = entry.summary as SessionSummaryWithGeminiSlot;
+    const prevSlots = current.geminiConversationSlots ?? {};
+    const sameSlot = current.geminiSlotId === trimmedSlot;
+    const sameConvSlot = !trimmedConv || prevSlots[trimmedConv] === trimmedSlot;
+    if (sameSlot && sameConvSlot) return;
+    const nextSlots = trimmedConv
+      ? { ...prevSlots, [trimmedConv]: trimmedSlot }
+      : current.geminiConversationSlots
+        ? { ...prevSlots }
+        : undefined;
+    const staged: SessionSummaryWithGeminiSlot = {
+      ...current,
+      geminiSlotId: trimmedSlot,
+      ...(nextSlots ? { geminiConversationSlots: nextSlots } : {})
+    };
+    entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
+    entry.summary = staged;
+    clearPendingMetaFlush(entry);
+    publishCachedSummary(staged, false);
+  });
+}
+
 /**
  * Attaches this durable session to a different ChatGPT conversation.
  *
@@ -5402,6 +6339,7 @@ export async function rebindSession(
 
     const prevProvider = entry.summary.provider;
     try {
+      await flushPendingMessageWritesNow(id, entry);
       await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
     } catch (err) {
       logWarn(`session ${id} could not be moved to ${toConversationId}: ${(err as Error).message}`);
@@ -5720,9 +6658,14 @@ export async function writeAsset(
   sessionId: string,
   data: Buffer,
   mimeType: string,
-  options?: { sha256Hex?: string }
+  options?: {
+    sha256Hex?: string;
+    onMeta?: (meta: { freshlyWritten: boolean; writtenStat: SessionFileStatSnapshot | null }) => void;
+  }
 ): Promise<AssetRef> {
-  return (await writeAssetWithMeta(sessionId, data, mimeType, options?.sha256Hex)).asset;
+  const result = await writeAssetWithMeta(sessionId, data, mimeType, options?.sha256Hex);
+  options?.onMeta?.({ freshlyWritten: result.freshlyWritten, writtenStat: result.writtenStat });
+  return result.asset;
 }
 
 async function directoryFileBytes(dir: string): Promise<number> {
@@ -6436,10 +7379,14 @@ export async function deleteSession(id: string): Promise<void> {
   const entry = open.get(id);
   if (entry) {
     if (entry.metaTimer) clearTimeout(entry.metaTimer);
+    clearPendingMessageWrites(entry);
     await entry.queue.catch(() => undefined);
     open.delete(id);
+    if (open.size === 0) stopIdleSessionEvictionTimer();
   }
+  invalidateJournalOffsetIndex(id);
   latestQuestionCache.delete(id);
+  verifiedPrimaryStat.delete(id);
   await fs.rm(sessionDir(id), { recursive: true, force: true });
   const sessionKeyPrefix = `${id}\u0000`;
   for (const key of [...traceCache.keys()]) if (key.startsWith(sessionKeyPrefix)) deleteTraceCacheKey(key);
@@ -6457,11 +7404,15 @@ export function resetSessionStoreForTests(): void {
   latestQuestionCache.clear();
   rejectedPromotedFinalLogRevision.clear();
   latestQuestionScans.clear();
-  for (const entry of open.values()) if (entry.metaTimer) clearTimeout(entry.metaTimer);
+  for (const entry of open.values()) {
+    if (entry.metaTimer) clearTimeout(entry.metaTimer);
+    clearPendingMessageWrites(entry);
+  }
   open.clear();
   opening.clear();
   reconciling.clear();
   clearTraceCache();
+  clearJournalOffsetIndex();
   sessionAssetUsage.clear();
   globalAssetUsage = null;
   recordingStoreFull = false;
@@ -6471,6 +7422,7 @@ export function resetSessionStoreForTests(): void {
   assetWrittenEpoch.clear();
   removedAssetEpoch.clear();
   missingCurrentConversations.clear();
+  verifiedPrimaryStat.clear();
   attachmentCatalog = null;
   attachmentCatalogLoading = null;
   attachmentEpoch = 0;
@@ -6485,11 +7437,13 @@ export function unsetSessionRootForTests(): void {
   sessionOverflowQuotaWarned.clear();
   sessionAssetUsage.clear();
   clearTraceCache();
+  clearJournalOffsetIndex();
   globalAssetUsage = null;
   assetMutationEpoch = 0;
   assetWrittenEpoch.clear();
   removedAssetEpoch.clear();
   missingCurrentConversations.clear();
+  verifiedPrimaryStat.clear();
   attachmentCatalog = null;
   attachmentCatalogLoading = null;
   attachmentEpoch = 0;

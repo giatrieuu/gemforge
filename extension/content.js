@@ -1042,6 +1042,9 @@
    */
   let bootstrap = null;
   let bootstrapOwner = null;
+  let liveRevivalIds = new Set();
+  let liveRevivalKnown = false;
+  let workerTurnFinished = false;
 
   /** The live state of this chat's Compact & resume job, straight from the app. */
   let job = null;
@@ -2422,6 +2425,9 @@
     bootstrap = null;
     bootstrapOwner = null;
     bootstrapAgent = null;
+    liveRevivalIds = new Set();
+    liveRevivalKnown = false;
+    workerTurnFinished = false;
     foldBootstrap();
     streamBySeq.clear();
     for (const root of streamRootsByKey.values()) {
@@ -2970,6 +2976,58 @@
     return '';
   }
 
+  const GEMINI_RECONNECTING_TEXT_RE = /^(?:(?:\.\.\.|…)\s*)?(?:reconnecting|đang kết nối lại)(?:\s*(?:\.\.\.|…))?$/i;
+  const GEMINI_RECONNECTING_SELECTOR =
+    '[role="status"], [role="alert"], [aria-live], [data-test-id*="status" i], [data-test-id*="reconnect" i], ' +
+    '[class*="status" i], [class*="reconnect" i], mat-snack-bar-container, simple-snack-bar, span, p, div';
+
+  function isGeminiReconnectingNodeVisible(node) {
+    if (!node || node.isConnected === false || node.hidden === true) return false;
+    if (node.getAttribute?.('aria-hidden') === 'true') return false;
+    try {
+      const style = getComputedStyle(node);
+      if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) return false;
+    } catch { /* ignore detached/jsdom style errors */ }
+    return true;
+  }
+
+  /**
+   * Explicit Gemini transport reconnect evidence (P1-02).
+   * Strictly gated to an active generating Gemini turn with no Stop control or final completion
+   * that visibly renders a literal `Reconnecting` / `Đang kết nối lại` status indicator.
+   */
+  function isGeminiTurnReconnecting(turnArg = null) {
+    if (!isGeminiProvider() || !generating || stopRequestedAt || fiberTerminalMessageId) return false;
+    if (CLF_DOM.stopButton?.()) return false;
+    const activeTurn = turnArg || generationTurn();
+    if (activeTurn) {
+      const text = answerText(activeTurn).replace(/\s+/g, ' ').trim();
+      if (text && text.length <= 64 && GEMINI_RECONNECTING_TEXT_RE.test(text)) return true;
+      const roots = (activeTurn.nodes || [activeTurn.node]).filter(Boolean);
+      for (const root of roots) {
+        let nodes = [];
+        try { nodes = root.querySelectorAll ? [...root.querySelectorAll(GEMINI_RECONNECTING_SELECTOR)] : []; } catch { nodes = []; }
+        for (const el of nodes) {
+          if (!el || el.closest?.('user-query, [data-test-id="user-query"], pre, code, code-block')) continue;
+          const raw = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!raw || raw.length > 64 || !GEMINI_RECONNECTING_TEXT_RE.test(raw)) continue;
+          if (isGeminiReconnectingNodeVisible(el)) return true;
+        }
+      }
+    }
+    let statusNodes = [];
+    try {
+      statusNodes = [...document.querySelectorAll('[role="status"], [aria-live], mat-snack-bar-container, simple-snack-bar')];
+    } catch { statusNodes = []; }
+    for (const el of statusNodes) {
+      if (!el || el.closest?.('user-query, [data-test-id="user-query"], message-content, .model-response-text, pre, code, code-block')) continue;
+      const raw = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!raw || raw.length > 64 || !GEMINI_RECONNECTING_TEXT_RE.test(raw)) continue;
+      if (isGeminiReconnectingNodeVisible(el)) return true;
+    }
+    return false;
+  }
+
   /** Local recorder generation proven to own this exact rendered error occurrence, if any. */
   function localErrorGeneration(error) {
     const section = sectionOf(error.node);
@@ -3434,7 +3492,9 @@
     // Same moment, the other reader: the goal loop wants this turn's answer while `ended`
     // still names its section. It decides for itself whether the turn is one to answer —
     // and waits for it to hold still first. See noteGoalTurn.
-    noteGoalTurn(ended, result.outcome, endedTurnId);
+    // A broker-authorized worker revival handoff closes stuck local `generating` as `unknown`
+    // and must never enter the Goal loop.
+    if (result.reason !== 'worker_revival_handoff') noteGoalTurn(ended, result.outcome, endedTurnId);
     turnStartedAt = 0;
     unwitnessedGeneration = false;
     genNode = null;
@@ -3555,6 +3615,9 @@
         // Only the former owns a pending goal. Without that send receipt, carrying the goal here
         // would silently attach it to whichever sidebar chat happened to be opened next.
         conversationId = id;
+        liveRevivalIds = new Set();
+        liveRevivalKnown = false;
+        workerTurnFinished = false;
         // An id-less page can navigate into an existing running chat. Resolve
         // its durable owner before observing Stop or its hydrated question, just
         // as on boot and identified-chat navigation. Keep an opening's receipt;
@@ -8177,10 +8240,13 @@
         // was bound. It may never weaken merely because a concurrent later scan has no local
         // claim: that was the 2026-08-31 final-without-turnId race. A contradictory positive
         // claim is different and fails closed instead of choosing either generation.
+        const geminiReconnecting = isGeminiProvider() && generating && state === 'streaming' &&
+          index === activeTurnIndex && isGeminiTurnReconnecting(generationTurn());
         const signature =
           `${state}\u0000${message.rawText}\u0000${message.renderedHtml}\u0000${owner}` +
           `\u0000${message.createTime || ''}\u0000${message.rawMessageId || ''}\u0000${message.resolvedModel || ''}` +
-          `\u0000${message.references ? JSON.stringify(message.references) : ''}`;
+          `\u0000${message.references ? JSON.stringify(message.references) : ''}` +
+          (geminiReconnecting ? '\u0000reconnecting' : '');
         if (priorMessage?.signature === signature) continue;
         messagesReported.set(message.messageId, { signature, owner, conflicted: ownerConflict, text: message.rawText });
         if (state === 'streaming' && owner && priorMessage?.text !== message.rawText && freshPublication) noteTurnProgress(owner, 'page-text');
@@ -8208,6 +8274,7 @@
           ...(liveAssistant && (state === 'final' || (freshPublication && priorMessage?.text !== message.rawText)) ? { activeNow: true } : {}),
           state,
           final: state === 'final',
+          ...(geminiReconnecting ? { reconnecting: true } : {}),
           ...(state === 'final' && localOwner && goalTerminalCandidate('completed', localOwner, markedTurns.some(([, marked]) =>
               marked.kind === 'HANDOFF' && marked.answer === turn))
             ? { goalEligible: true }
@@ -10194,6 +10261,7 @@
         // This document's own open turn, which it closes itself on end_turn or after ten
         // minutes without progress. Keeps a long-thinking worker from being slept as silent.
         generating,
+        ...(isGeminiTurnReconnecting() ? { reconnecting: true } : {}),
         // ChatGPT's own approval card: the turn waits for a person, so the app tells them and
         // shows its words, and an answer given in the app comes back on this same feed.
         approval: Boolean(approvalCard),
@@ -10470,6 +10538,27 @@
         releaseContinuationJournal();
       }
       bootstrapAgent = typeof data.bootstrapAgent === 'string' && data.bootstrapAgent ? data.bootstrapAgent : null;
+      if (Array.isArray(data.revivals)) {
+        liveRevivalKnown = true;
+        liveRevivalIds = new Set(
+          data.revivals
+            .filter((r) => r && typeof r.id === 'string' && r.id && (!r.conversationId || r.conversationId === forId))
+            .map((r) => r.id)
+        );
+      }
+      workerTurnFinished = data.workerTurnFinished === true;
+      if (
+        commandAttempt &&
+        commandAttempt.phase === 'waiting' &&
+        commandAttempt.conversationId === forId &&
+        liveRevivalKnown &&
+        !liveRevivalIds.has(commandAttempt.id)
+      ) {
+        const staleAttempt = commandAttempt;
+        staleAttempt.cancelled = true;
+        void ask({ type: 'forget_revival', id: staleAttempt.id, conversationId: forId }).catch(() => undefined);
+        notifyCommandReadiness();
+      }
       if (job && job.busy) pressedAt = 0;
       // The local phase describes this tab's part of a native compaction, which is over
       // the moment the app's job has moved past waiting for the handoff. Leaving it set
@@ -10488,6 +10577,7 @@
       // Checked again: refreshFiber() talks to the page context, so the tab can move
       // between the check above and the painting below.
       if (!current()) return;
+      if (hasWaitingRevivalFor(forId)) notifyCommandReadiness();
       paint();
       renderStreams();
       foldBootstrap();
@@ -15043,28 +15133,58 @@
     return Boolean(target && (revivalWaitingCounts.get(target) || 0) > 0);
   }
 
+  /** Matches the app's REVIVAL_DEADLINE_MS: past it an unredeemed revival waiter is stale. */
+  const REVIVAL_WAIT_DEADLINE_MS = 3 * 60_000;
+
   function maybeSettleStaleTurnForWaitingRevival(target, currentTurn = null) {
     if (!generating || !target || target !== conversationId || CLF_DOM.conversationId() !== target) return false;
     if (!hasWaitingRevivalFor(target)) return false;
-    if (CLF_DOM.generating() || CLF_DOM.stopButton?.() || approvalHolding() ||
+    if (bootstrap !== 'worker' || workerTurnFinished !== true) return false;
+    if (!commandAttempt || commandAttempt.phase !== 'waiting' || commandAttempt.cancelled ||
+        commandAttempt.conversationId !== target || !liveRevivalKnown || !liveRevivalIds.has(commandAttempt.id)) {
+      return false;
+    }
+    if (unwitnessedGeneration) return false;
+    if (stopRequestedAt || CLF_DOM.generating() || CLF_DOM.stopButton?.() || approvalHolding() ||
         pendingTools > 0 || nativeBusy || goalBusy || (job && job.busy) ||
         !CLF_DOM.composerWritable?.()) return false;
     if (quietSince <= 0 || Date.now() - quietSince < TURN_SETTLE_MS) return false;
-    finishGeneration(quietTurn || currentTurn || generationTurn(), { outcome: 'completed' });
+    const activeErrors = CLF_DOM.errors().filter(
+      (error) => !isStale(error.node) && Boolean(turnId) && localErrorGeneration(error) === turnId
+    );
+    if (activeErrors.length > 0) return false;
+    const ended = quietTurn || currentTurn || generationTurn();
+    if (!ended || CLF_DOM.interrupted?.(ended) || answerText(ended).trim().length === 0) return false;
+    // Broker-authorized handoff for a finished worker whose page never emitted a native final:
+    // close local `generating` as `unknown` (never fabricate `completed` and never trigger Goal).
+    finishGeneration(ended, { outcome: 'unknown', reason: 'worker_revival_handoff' }, false);
     return true;
   }
 
   function waitForRevivalSubmitReady(target, attempt, report = () => undefined) {
     if (!target || attempt?.cancelled || !alive || CLF_DOM.conversationId() !== target) return Promise.resolve(false);
+    const startedAt = Number.isFinite(attempt?.startedAt) ? attempt.startedAt : Date.now();
+    if (Date.now() - startedAt >= REVIVAL_WAIT_DEADLINE_MS) {
+      if (attempt && !attempt.cancelled) {
+        attempt.cancelled = true;
+        void ask({ type: 'forget_revival', id: attempt.id, conversationId: target }).catch(() => undefined);
+      }
+      return Promise.resolve(false);
+    }
     revivalWaitingCounts.set(target, (revivalWaitingCounts.get(target) || 0) + 1);
     return new Promise((resolve) => {
       let observer = null;
+      let staleTimer = null;
       let done = false;
       let flushingReadyBoundary = false;
       let boundaryEntries = null;
       const finish = (value) => {
         if (done) return;
         done = true;
+        if (staleTimer !== null) {
+          clearTimeout(staleTimer);
+          staleTimer = null;
+        }
         const remaining = (revivalWaitingCounts.get(target) || 1) - 1;
         if (remaining <= 0) revivalWaitingCounts.delete(target);
         else revivalWaitingCounts.set(target, remaining);
@@ -15073,15 +15193,23 @@
         resolve(value);
       };
       const check = () => {
-        if (attempt?.cancelled || !alive || CLF_DOM.conversationId() !== target) return finish(false);
+        const expired = Date.now() - startedAt >= REVIVAL_WAIT_DEADLINE_MS;
+        if (attempt?.cancelled || expired || !alive || CLF_DOM.conversationId() !== target) {
+          if (expired && attempt && !attempt.cancelled) {
+            attempt.cancelled = true;
+            void ask({ type: 'forget_revival', id: attempt.id, conversationId: target }).catch(() => undefined);
+          }
+          return finish(false);
+        }
         maybeSettleStaleTurnForWaitingRevival(target);
         // #882: an earlier wake that ChatGPT restored as this chat's draft is the only thing in the
         // way. Reclaim it once everything else is ready; the mutation it causes runs check again.
         if (!revivalSubmitReady(target) && revivalReadyButForDraft(target)) CLF_DOM.clearRevivalResidue?.();
         if (!revivalSubmitReady(target)) {
           if (generating && !CLF_DOM.generating() && !CLF_DOM.stopButton?.() && !approvalHolding() &&
-              pendingTools === 0 && !nativeBusy && CLF_DOM.composerWritable?.()) {
-            const waitMs = quietSince > 0 ? Math.max(150, TURN_SETTLE_MS - (Date.now() - quietSince) + 150) : TURN_SETTLE_MS + 150;
+              pendingTools === 0 && !nativeBusy && CLF_DOM.composerWritable?.() &&
+              quietSince > 0 && Date.now() - quietSince < TURN_SETTLE_MS) {
+            const waitMs = Math.max(150, TURN_SETTLE_MS - (Date.now() - quietSince) + 150);
             requestUnthrottledObserve(waitMs);
           }
           report(revivalWaitReason(target));
@@ -15134,6 +15262,12 @@
       } catch {
         // Recorder observations still call notifyCommandReadiness(), so MutationObserver is a
         // latency optimization rather than the only path out of the wait.
+      }
+      try {
+        const remainingWaitMs = Math.max(1, REVIVAL_WAIT_DEADLINE_MS - (Date.now() - startedAt));
+        staleTimer = setTimeout(() => check(), remainingWaitMs);
+      } catch {
+        staleTimer = null;
       }
       check();
     });
@@ -15237,19 +15371,31 @@
     // and then lives on, and the prime waking that worker later is a second command for the
     // same page: a document-wide latch would refuse every revival a worker ever gets.
     const source = fromUrl ? 'url' : options.deferredRecovery === true ? 'recovery' : 'handoff';
+    const attemptConversationId = fromUrl
+      ? (OPENED_CONVERSATION && !OPENED_PROJECT_ENTRY ? OPENED_CONVERSATION : null)
+      : (typeof options.conversationId === 'string' && options.conversationId ? options.conversationId : (CLF_DOM.conversationId() || null));
     const prior = commandAttempt;
+    const priorStaleRevival = Boolean(
+      prior &&
+      prior.phase === 'waiting' &&
+      prior.conversationId &&
+      liveRevivalKnown &&
+      !liveRevivalIds.has(prior.id)
+    );
     const maySupersede =
       Boolean(id) &&
       prior &&
       prior.id !== id &&
-      prior.source === 'recovery' &&
       prior.phase === 'waiting' &&
-      source !== 'recovery';
+      ((prior.source === 'recovery' && source !== 'recovery') || priorStaleRevival);
     if (maySupersede) {
       // No bridge redeem has started yet, so this is only cancellation of a browser-side waiter.
       // Wake its readiness observer immediately; its async finally block is identity-guarded and
       // cannot clear the newer attempt that takes over below.
       prior.cancelled = true;
+      if (priorStaleRevival && prior.conversationId) {
+        void ask({ type: 'forget_revival', id: prior.id, conversationId: prior.conversationId }).catch(() => undefined);
+      }
       notifyCommandReadiness();
     }
     if (!id || (commandAttempt && !maySupersede) || commandsHandled.has(id)) {
@@ -15261,7 +15407,9 @@
       id,
       source,
       phase: 'waiting',
-      cancelled: false
+      cancelled: false,
+      conversationId: attemptConversationId,
+      startedAt: Date.now()
     };
     commandAttempt = attempt;
     // Only a fresh worker/resume page needs the no-shadow-session journal gate: its first user
@@ -18888,6 +19036,7 @@
           // An active tool approval card also holds an open turn stream while hiding Stop.
           streaming: CLF_DOM.generating() || approval,
           approval,
+          ...(isGeminiTurnReconnecting() ? { reconnecting: true } : {}),
           // Only the current recorder generation's still-visible recoverable transport error.
           // Historical failed turns can remain mounted in the DOM and must not authorize a
           // reload of a newer response.
@@ -19017,7 +19166,7 @@
         }
         void runCommand(wanted, false, (claimed) => {
           sendResponse({ ok: true, claimed: claimed === true });
-        }, { deferredRecovery: message.deferredRecovery === true });
+        }, { deferredRecovery: message.deferredRecovery === true, conversationId: conversation });
         return true;
       }
       if (message.type === 'clf-activity-wake') {
@@ -19123,12 +19272,50 @@
 
   const THEME_SYNC_MS = 15_000;
   const HIDDEN_VISUAL_MS = 5_000;
+  const IDLE_FULL_SWEEP_MS = 10_000;
   let lastThemeSyncAt = Date.now();
   let lastHiddenVisualAt = 0;
+  let lastIdleTickEpoch = -1;
+  let lastIdleTickHref = '';
+  let lastFullIdleSweepAt = 0;
   every(OBSERVE_MS, () => {
+    const now = Date.now();
+    const domEpochNow = typeof CLF_DOM.domEpoch === 'function' ? CLF_DOM.domEpoch() : -1;
+    const hrefNow = typeof location === 'object' && location ? String(location.href || '') : '';
+    // On an idle, unmutated page with no active generation/revival/command/render-stream work,
+    // skip the redundant 1-second full-DOM sweep while keeping the 10-second safety sweep and
+    // immediate MutationObserver wakeup in watchTranscript().
+    if (
+      domEpochNow >= 0 &&
+      domEpochNow === lastIdleTickEpoch &&
+      hrefNow === lastIdleTickHref &&
+      !generating &&
+      !stopRequestedAt &&
+      pendingTools === 0 &&
+      !nativeBusy &&
+      !goalBusy &&
+      !(job && job.busy) &&
+      revivalWaitingCounts.size === 0 &&
+      !commandAttempt &&
+      !desktopInputBusy &&
+      !desktopDecision &&
+      !pluginRefreshBusy &&
+      !modelCatalogBusy &&
+      !pendingObjectiveSend &&
+      !(geminiNativeMcpTurn && !geminiNativeMcpTurn.dispatched) &&
+      !unrecordedGeneratingSince &&
+      !hasPendingStreamGrace &&
+      !loadFailureSince &&
+      !pendingHistoryRateLimit &&
+      fiberSettleUntil <= now &&
+      renderStreamsIdleKey() === lastCompletedRenderStreamsKey &&
+      !isGeminiUsagePage() &&
+      now - lastFullIdleSweepAt < IDLE_FULL_SWEEP_MS
+    ) {
+      return;
+    }
     recoverConversationLoad();
     observe();
-    const now = Date.now();
     const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
     if (!hidden && now - lastThemeSyncAt >= THEME_SYNC_MS) {
       lastThemeSyncAt = now;
@@ -19137,7 +19324,12 @@
     injectControl();
     injectStage();
     if (!generating && hidden) {
-      if (now - lastHiddenVisualAt < HIDDEN_VISUAL_MS) return;
+      if (now - lastHiddenVisualAt < HIDDEN_VISUAL_MS) {
+        lastIdleTickEpoch = typeof CLF_DOM.domEpoch === 'function' ? CLF_DOM.domEpoch() : -1;
+        lastIdleTickHref = typeof location === 'object' && location ? String(location.href || '') : '';
+        lastFullIdleSweepAt = now;
+        return;
+      }
       lastHiddenVisualAt = now;
     }
     // Relabelling on the observe tick as well as the activity tick: the calls are
@@ -19149,6 +19341,9 @@
       renderStreams();
     }
     foldBootstrap();
+    lastIdleTickEpoch = typeof CLF_DOM.domEpoch === 'function' ? CLF_DOM.domEpoch() : -1;
+    lastIdleTickHref = typeof location === 'object' && location ? String(location.href || '') : '';
+    lastFullIdleSweepAt = now;
   });
   scheduleActivityPull(ACTIVITY_MS);
   if (typeof document !== 'undefined' && document.addEventListener) {
@@ -19157,6 +19352,8 @@
       // The transcript first: a tab brought back in front owes the app whatever settled while
       // it was hidden, and the pull that follows reports against that state.
       lastHiddenVisualAt = 0;
+      lastIdleTickEpoch = -1;
+      lastFullIdleSweepAt = 0;
       lastThemeSyncAt = Date.now();
       syncTheme();
       observe();
@@ -19301,6 +19498,7 @@
     for (const check of pageViewChecks) void check();
     activityWakePending = false;
     resetActivityTimer();
+    notifyCommandReadiness();
     for (const cleanup of stopCleanups.splice(0)) {
       try {
         cleanup();

@@ -15,7 +15,7 @@ export interface ModelUsage {
   resetLabel?: string | null;
   slotId?: string | null;
   accountLabel?: string | null;
-  tier?: 'pro' | 'ultra' | null;
+  tier?: 'pro' | 'ultra' | 'education' | null;
 }
 export interface UsageModelTokens {
   model: string;

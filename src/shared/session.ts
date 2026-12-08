@@ -698,6 +698,10 @@ export interface NativeObservedModel {
 export interface SessionSummary {
   /** Native chat frontend fixed when this local session is accepted; legacy summaries normalize to ChatGPT. */
   provider?: import('./chat-provider.js').ChatProvider;
+  /** Bound Gemini account slot id for this session's active conversation (multi-account isolation). */
+  geminiSlotId?: string | null;
+  /** Per-conversation Gemini slot ownership map across Compact & Resume / cross-account moves. */
+  geminiConversationSlots?: Record<string, string>;
   /** Rebuildable transcript boundaries; no message bodies or execution authority. */
   timelineTurns?: import('./chronology.js').TimelineTurns;
   /** Rebuildable request-to-turn proof from recorded MCP calls, never a caller permission. */

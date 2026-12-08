@@ -1584,7 +1584,7 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
       ...getConfig(),
       roots: [{ name: 'ws', path: workspaceDir }],
       capabilities: { ...getConfig().capabilities, read: true },
-      goal: { ...getConfig().goal, enabled: true }
+      goal: { ...getConfig().goal, enabled: true, backend: 'templates' }
     });
 
     mainGeminiBrowserOwner.revoke();
@@ -1628,7 +1628,50 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
     await setGoalObjectiveNow(conv, 'Read hello.txt and confirm');
     await setGoalSwitchNow(conv, 'goal', true);
 
-    // Prepare a Goal draft for turn-1
+    const source = { tab: 77, documentId: 'doc-goal-77', navigationEpoch: 2 };
+
+    // 0. Security fence (P1-01): an unready (deferStart: true / stage: 'sending') draft MUST NOT mint a Gemini Prime lease
+    const unreadyDraft = startGoalDraft({
+      sessionId: session.id,
+      conversationId: conv,
+      turnId: 't0',
+      clientId: '77',
+      deferStart: true
+    });
+    expect(unreadyDraft.stage).toBe('sending');
+    const unreadyAck = await bridgeRequest('POST', '/goal/ack', {
+      browser: browserId,
+      geminiProof: proof,
+      body: {
+        conversationId: conv,
+        token: unreadyDraft.token,
+        clientId: '77',
+        sent: true,
+        provider: 'gemini',
+        source
+      }
+    });
+    expect(unreadyAck.status).toBe(200);
+    expect(unreadyAck.body).toEqual({ acknowledged: true });
+
+    // Record a completed Gemini turn ending with [[COS_GOAL:CONTINUE]] so offline templates settle a real `ready` draft
+    const evRes = await bridgeRequest('POST', '/events', {
+      browser: browserId,
+      geminiProof: proof,
+      body: {
+        conversationId: conv,
+        provider: 'gemini',
+        events: [
+          { kind: 'user_message', time: Date.now() - 2000, messageId: 'u-t1', text: 'Read hello.txt and confirm', authoredNow: true },
+          { kind: 'turn_start', time: Date.now() - 1500, turnId: 't1' },
+          { kind: 'assistant_message', time: Date.now() - 500, turnId: 't1', messageId: 'a-t1', state: 'final', final: true, text: 'Checking workspace.\n[[COS_GOAL:CONTINUE]]' },
+          { kind: 'turn_end', time: Date.now(), turnId: 't1', outcome: 'completed' }
+        ]
+      }
+    });
+    expect(evRes.status).toBe(200);
+
+    // Prepare and settle a genuinely ready Goal draft for turn-1
     await acceptGoalReplyNow({
       conversationId: conv,
       sessionId: session.id,
@@ -1641,10 +1684,17 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
       sessionId: session.id,
       conversationId: conv,
       turnId: 't1',
-      clientId: '77',
-      deferStart: true
+      clientId: '77'
     });
     expect(draft.token).toBeTruthy();
+    const readyDeadline = Date.now() + 2000;
+    let readyView = goalViewFor(conv, '77');
+    while (Date.now() < readyDeadline && readyView?.stage !== 'ready') {
+      await new Promise(resolve => setTimeout(resolve, 15));
+      readyView = goalViewFor(conv, '77');
+    }
+    expect(readyView?.stage).toBe('ready');
+    expect(readyView?.reply.trim().length).toBeGreaterThan(0);
     const expectedCommandId = 'goal:' + createHash('sha256').update(`${conv}:${draft.token}`).digest('hex').slice(0, 32);
     expect(expectedCommandId).toMatch(/^goal:[a-f0-9]{32}$/);
 
@@ -1669,8 +1719,7 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
     expect(cgAck.status).toBe(200);
     expect(cgAck.body.geminiPrime).toBeUndefined();
 
-    // 2. Authenticated Gemini /goal/ack with sent:true, provider:'gemini' & valid source mints deterministic goal:<32-hex> lease
-    const source = { tab: 77, documentId: 'doc-goal-77', navigationEpoch: 2 };
+    // 2. Authenticated Gemini /goal/ack on a settled `ready` draft with sent:true, provider:'gemini' & valid source mints deterministic goal:<32-hex> lease
     const ackRes = await bridgeRequest('POST', '/goal/ack', {
       browser: browserId,
       geminiProof: proof,
@@ -1690,6 +1739,22 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
       commandId: expectedCommandId
     });
     expect(goalViewFor(conv, '77')).toBeNull();
+
+    // Replayed /goal/ack MUST stay idempotent without re-minting a Gemini Prime lease
+    const replayAck = await bridgeRequest('POST', '/goal/ack', {
+      browser: browserId,
+      geminiProof: proof,
+      body: {
+        conversationId: conv,
+        token: draft.token,
+        clientId: '77',
+        sent: true,
+        provider: 'gemini',
+        source
+      }
+    });
+    expect(replayAck.status).toBe(200);
+    expect(replayAck.body).toEqual({ acknowledged: true });
 
     // 3. Minted goal:<32-hex> lease authorizes /mcp-bridge/call on that exact document!
     const mcpRes = await bridgeRequest('POST', '/mcp-bridge/call', {

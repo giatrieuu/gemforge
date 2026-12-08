@@ -198,6 +198,7 @@ let deps: Deps;
 let visible = false;
 
 const MAX_TRACKED_UI_ENTRIES = 200;
+const MAX_TRACKED_UI_SET_ENTRIES = 512;
 function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_TRACKED_UI_ENTRIES): void {
   if (map.has(key)) map.delete(key);
   map.set(key, value);
@@ -205,6 +206,16 @@ function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_TRACK
     const oldest = map.keys().next().value;
     if (oldest === undefined) break;
     map.delete(oldest);
+  }
+}
+
+function addBoundedSet<T>(set: Set<T>, key: T, max = MAX_TRACKED_UI_SET_ENTRIES): void {
+  if (set.has(key)) set.delete(key);
+  set.add(key);
+  while (set.size > max) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
   }
 }
 
@@ -2707,7 +2718,12 @@ function workerChildren(): Map<string, SessionSummary[]> {
     if (entry.origin?.kind !== 'worker') continue;
     const parent = entry.origin.fromSessionId;
     const key = parent && ids.has(parent) && parent !== entry.id ? parent : 'other-workers';
-    children.set(key, [...(children.get(key) ?? []), entry]);
+    let list = children.get(key);
+    if (!list) {
+      list = [];
+      children.set(key, list);
+    }
+    list.push(entry);
   }
   return children;
 }
@@ -5503,9 +5519,25 @@ interface StreamingMarkdownCache {
   /** Sanitized top-level nodes for `prefix`; always cloned via `cloneNode(true)` before DOM insertion. */
   nodes: Node[];
   codeLangs: Array<string | undefined>;
+  /** Unmutated template elements by `dataset.mdBlockSig`, for O(1) reconciliation and final-transition verification. */
+  blocksBySig: Map<string, HTMLElement>;
 }
 let streamingMarkdownCache: StreamingMarkdownCache | null = null;
 let activeStreamMarkdownKey: string | null = null;
+let streamMarkdownBlockSeq = 0;
+
+function tagStreamMarkdownBlocks(nodes: readonly Node[], blocksBySig: Map<string, HTMLElement>): Node[] {
+  return nodes.map(node => {
+    if (node instanceof HTMLElement) {
+      const sig = `s${++streamMarkdownBlockSeq}`;
+      node.dataset.mdBlockSig = sig;
+      const clone = node.cloneNode(true) as HTMLElement;
+      blocksBySig.set(sig, clone);
+      return clone;
+    }
+    return node.cloneNode(true);
+  });
+}
 
 /** Conservative split point for incremental streaming markdown: only after closed top-level blocks with no open fence/list/code/math/quote/table/HTML. */
 function safeStreamPrefixEnd(text: string): number {
@@ -5635,10 +5667,80 @@ function cloneCachedMarkdownNodes(cache: StreamingMarkdownCache): Node[] {
   });
 }
 
+const plainMarkdownMath: MathSlots = { formulas: [] };
+const plainMarkdownParser = new Marked({ gfm: true, breaks: true, extensions: [...mathExtensions(plainMarkdownMath)] });
+
+interface RichMarkdownParseState {
+  citations: Map<string, string>;
+  pills: Map<number, CitationPill>;
+  byIndex: Map<number, MessageReference>;
+  directives: number;
+}
+const EMPTY_RICH_MARKDOWN_STATE: RichMarkdownParseState = {
+  citations: new Map(),
+  pills: new Map(),
+  byIndex: new Map(),
+  directives: 0
+};
+let richMarkdownState: RichMarkdownParseState = EMPTY_RICH_MARKDOWN_STATE;
+const richMarkdownMath: MathSlots = { formulas: [] };
+const richMarkdownWriting: WritingSlot[] = [];
+// An inline tokenizer leaves literal citation examples inside code spans/fences intact.
+// ChatGPT draws answer paragraphs with white-space: pre-line: a single line break stays a line
+// (a poem, an address). `breaks` draws it the same way; the probes above keep plain soft breaks,
+// since they compare text with the page's own, which has them as newlines.
+const richMarkdownParser = new Marked({ gfm: true, breaks: true, extensions: [writingBlock(richMarkdownWriting), ...mathExtensions(richMarkdownMath), {
+  name: 'inlineReference', level: 'inline',
+  start: value => { const at = value.search(/:{1,2}chatgpt-content-reference\{/); return at < 0 ? undefined : at; },
+  tokenizer(value) { const match = value.match(INLINE_REFERENCE); return match ? { type: 'inlineReference', raw: match[0], probe: richMarkdownState.directives++ } : undefined; },
+  renderer(token) {
+    // A proven pill travels the sanitiser as a plain link; the pill itself is drawn afterwards.
+    const probe = Number((token as unknown as { probe: number }).probe);
+    const index = token.raw.match(/\bindex="(\d{1,4})"/)?.[1];
+    const recorded = index === undefined ? undefined : richMarkdownState.byIndex.get(Number(index));
+    if (recorded) richMarkdownState.pills.set(probe, { sources: recorded.sources, unrecorded: 0 });
+    const pill = richMarkdownState.pills.get(probe);
+    return pill ? `<a href="${escapeHtml(pill.sources[0]!.url)}">\uE000${probe}\uE001</a>` : '';
+  }
+}, {
+  name: 'providerReference', level: 'inline',
+  start: value => value.indexOf('\uE200'),
+  tokenizer(value) { const match = value.match(PROVIDER_URL) ?? value.match(PROVIDER_CITATION) ?? value.match(PROVIDER_WIDGET); return match ? { type: 'providerReference', raw: match[0] } : undefined; },
+  renderer(token) {
+    // A named thing ChatGPT links in its own page (`entity["people","Euclides"]`): its name, in the sentence.
+    if (PROVIDER_ENTITY.test(token.raw)) {
+      let name: unknown;
+      try { name = (JSON.parse(token.raw.slice('entity'.length, -1)) as unknown[])[1]; } catch { name = undefined; }
+      return typeof name === 'string' && name.trim() ? `<strong>${escapeHtml(name)}</strong>` : '';
+    }
+    if (!PROVIDER_URL.test(token.raw) && !PROVIDER_CITATION.test(token.raw)) return '';
+    const url = token.raw.match(PROVIDER_URL);
+    if (url) {
+      // Unlike opaque citation IDs, a native url token already carries its exact
+      // authored label and destination. Captured React anchors may have no href.
+      const link = document.createElement('a'); ui(link, 'textContent', () => url[1] || url[2] || t("Link"));
+      if (safeExternalLink(url[2] ?? '')) link.setAttribute('href', url[2]!);
+      return link.outerHTML;
+    }
+    if (richMarkdownState.citations.has(token.raw)) return richMarkdownState.citations.get(token.raw)!;
+    if (token.raw.startsWith('\uE200filecite\uE202')) return '';
+    const missing = document.createElement('span');
+    missing.title = t('The recording does not include this source URL');
+    missing.textContent = t('[source link unavailable]');
+    return missing.outerHTML;
+  }
+}] });
+
 function renderPlainMarkdownChunk(chunk: string): HTMLElement {
-  const math: MathSlots = { formulas: [] };
-  const parser = new Marked({ gfm: true, breaks: true, extensions: [...mathExtensions(math)] });
-  const html = parser.parse(separateDisplayMath(chunk), { async: false });
+  plainMarkdownMath.formulas.length = 0;
+  let html: string;
+  let math: MathSlots;
+  try {
+    html = plainMarkdownParser.parse(separateDisplayMath(chunk), { async: false });
+    math = { formulas: plainMarkdownMath.formulas.splice(0) };
+  } finally {
+    plainMarkdownMath.formulas.length = 0;
+  }
   const box = renderedMessage({ text: html, chars: html.length, truncated: html.length > MAX_RENDERED_HTML_CHARS }, chunk);
   drawMath(box, math);
   return box;
@@ -5675,7 +5777,7 @@ export function renderedMarkdown(source: string, capture?: StoredText, reference
             if (middleBox.classList.contains('rich')) {
               const middleNodes = [...middleBox.childNodes];
               cached.codeLangs.push(...collectCodePanelLangs(middleNodes));
-              cached.nodes.push(...middleNodes.map(node => node.cloneNode(true)));
+              cached.nodes.push(...tagStreamMarkdownBlocks(middleNodes, cached.blocksBySig));
               cached.prefix = text.slice(0, splitEnd);
             } else {
               valid = false;
@@ -5707,11 +5809,14 @@ export function renderedMarkdown(source: string, capture?: StoredText, reference
           const prefixBox = renderPlainMarkdownChunk(prefix);
           if (prefixBox.classList.contains('rich')) {
             const prefixNodes = [...prefixBox.childNodes];
+            const blocksBySig = new Map<string, HTMLElement>();
+            const cachedNodes = tagStreamMarkdownBlocks(prefixNodes, blocksBySig);
             streamingMarkdownCache = {
               key: activeStreamMarkdownKey,
               prefix,
-              nodes: prefixNodes.map(node => node.cloneNode(true)),
-              codeLangs: collectCodePanelLangs(prefixNodes)
+              nodes: cachedNodes,
+              codeLangs: collectCodePanelLangs(prefixNodes),
+              blocksBySig
             };
             const tail = text.slice(splitEnd);
             if (tail.trim()) {
@@ -5728,6 +5833,7 @@ export function renderedMarkdown(source: string, capture?: StoredText, reference
         streamingMarkdownCache = null;
       } else {
         streamingMarkdownCache = null;
+        return renderPlainMarkdownChunk(text);
       }
     }
   }
@@ -5752,55 +5858,21 @@ export function renderedMarkdown(source: string, capture?: StoredText, reference
   const citations = text.includes('\uE200') ? citationLabels(text, capture) : new Map<string, string>();
   const pills = text.includes('chatgpt-content-reference{') ? citationPills(text, capture) : new Map<number, CitationPill>();
   const byIndex = new Map((references ?? []).map(reference => [reference.index, reference]));
-  let directives = 0;
-  const math: MathSlots = { formulas: [] };
-  const writing: WritingSlot[] = [];
-  // An inline tokenizer leaves literal citation examples inside code spans/fences intact.
-  // ChatGPT draws answer paragraphs with white-space: pre-line: a single line break stays a line
-  // (a poem, an address). `breaks` draws it the same way; the probes above keep plain soft breaks,
-  // since they compare text with the page's own, which has them as newlines.
-  const parser = new Marked({ gfm: true, breaks: true, extensions: [writingBlock(writing), ...mathExtensions(math), {
-    name: 'inlineReference', level: 'inline',
-    start: value => { const at = value.search(/:{1,2}chatgpt-content-reference\{/); return at < 0 ? undefined : at; },
-    tokenizer(value) { const match = value.match(INLINE_REFERENCE); return match ? { type: 'inlineReference', raw: match[0], probe: directives++ } : undefined; },
-    renderer(token) {
-      // A proven pill travels the sanitiser as a plain link; the pill itself is drawn afterwards.
-      const probe = Number((token as unknown as { probe: number }).probe);
-      const index = token.raw.match(/\bindex="(\d{1,4})"/)?.[1];
-      const recorded = index === undefined ? undefined : byIndex.get(Number(index));
-      if (recorded) pills.set(probe, { sources: recorded.sources, unrecorded: 0 });
-      const pill = pills.get(probe);
-      return pill ? `<a href="${escapeHtml(pill.sources[0]!.url)}">\uE000${probe}\uE001</a>` : '';
-    }
-  }, {
-    name: 'providerReference', level: 'inline',
-    start: value => value.indexOf('\uE200'),
-    tokenizer(value) { const match = value.match(PROVIDER_URL) ?? value.match(PROVIDER_CITATION) ?? value.match(PROVIDER_WIDGET); return match ? { type: 'providerReference', raw: match[0] } : undefined; },
-    renderer(token) {
-      // A named thing ChatGPT links in its own page (`entity["people","Euclides"]`): its name, in the sentence.
-      if (PROVIDER_ENTITY.test(token.raw)) {
-        let name: unknown;
-        try { name = (JSON.parse(token.raw.slice('entity'.length, -1)) as unknown[])[1]; } catch { name = undefined; }
-        return typeof name === 'string' && name.trim() ? `<strong>${escapeHtml(name)}</strong>` : '';
-      }
-      if (!PROVIDER_URL.test(token.raw) && !PROVIDER_CITATION.test(token.raw)) return '';
-      const url = token.raw.match(PROVIDER_URL);
-      if (url) {
-        // Unlike opaque citation IDs, a native url token already carries its exact
-        // authored label and destination. Captured React anchors may have no href.
-        const link = document.createElement('a'); ui(link, 'textContent', () => url[1] || url[2] || t("Link"));
-        if (safeExternalLink(url[2] ?? '')) link.setAttribute('href', url[2]!);
-        return link.outerHTML;
-      }
-      if (citations.has(token.raw)) return citations.get(token.raw)!;
-      if (token.raw.startsWith('\uE200filecite\uE202')) return '';
-      const missing = document.createElement('span');
-      missing.title = t('The recording does not include this source URL');
-      missing.textContent = t('[source link unavailable]');
-      return missing.outerHTML;
-    }
-  }] });
-  const html = parser.parse(separateDisplayMath(text), { async: false });
+  richMarkdownMath.formulas.length = 0;
+  richMarkdownWriting.length = 0;
+  richMarkdownState = { citations, pills, byIndex, directives: 0 };
+  let html: string;
+  let math: MathSlots;
+  let writing: WritingSlot[];
+  try {
+    html = richMarkdownParser.parse(separateDisplayMath(text), { async: false });
+    math = { formulas: richMarkdownMath.formulas.splice(0) };
+    writing = richMarkdownWriting.splice(0);
+  } finally {
+    richMarkdownMath.formulas.length = 0;
+    richMarkdownWriting.length = 0;
+    richMarkdownState = EMPTY_RICH_MARKDOWN_STATE;
+  }
   const box = renderedMessage({ text: html, chars: html.length, truncated: html.length > MAX_RENDERED_HTML_CHARS }, text);
   drawMath(box, math);
   writingPanels(box, writing);
@@ -6585,7 +6657,7 @@ function toolBody(event: Extract<SessionEvent, { kind: 'tool_call' }>, context?:
   if (call.changes?.length || ['exec_command', 'write_stdin', 'apply_patch'].includes(call.tool)) box.classList.add('is-artifact');
   box.open = openTools.has(call.callId);
   box.addEventListener('toggle', () => {
-    if (box.open) openTools.add(call.callId);
+    if (box.open) addBoundedSet(openTools, call.callId);
     else openTools.delete(call.callId);
   });
 
@@ -7139,7 +7211,7 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
       summary.append(avatar, el('span', '', () => communicationTitle(event)));
       const communicationKey = `agent:${context?.id ?? selectedId}:${event.seq}`;
       box.open = openTools.has(communicationKey);
-      box.addEventListener('toggle', () => { if (box.open) openTools.add(communicationKey); else openTools.delete(communicationKey); });
+      box.addEventListener('toggle', () => { if (box.open) addBoundedSet(openTools, communicationKey); else openTools.delete(communicationKey); });
       box.append(summary);
       box.append(textBlock('msg', event.message.text, event.message.truncated, event.message.chars));
       if (!context) {
@@ -7163,6 +7235,20 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
     default:
       return el('p', 'meta', () => t("Unknown event"));
   }
+}
+
+/** Single delegated capture listener per Document to close open answer export menus on outside pointerdown without leaking per-row closures. */
+const answerExportDismissBound = new WeakSet<Document>();
+function ensureAnswerExportDismiss(doc: Document): void {
+  if (answerExportDismissBound.has(doc)) return;
+  answerExportDismissBound.add(doc);
+  doc.addEventListener('pointerdown', (event: Event) => {
+    const rawTarget = event.target;
+    const target = rawTarget && typeof (rawTarget as Node).nodeType === 'number' ? (rawTarget as Node) : null;
+    for (const openMenu of doc.querySelectorAll<HTMLDetailsElement>('details.answer-export[open]')) {
+      if (!target || !openMenu.contains(target)) openMenu.open = false;
+    }
+  }, true);
 }
 
 /**
@@ -7215,11 +7301,7 @@ function answerActions(turnId: string | null, messageId?: string, answer?: { tex
     choices.append(choice);
   }
   menu.append(trigger, choices);
-  const close = (event: Event) => { if (menu.open && !menu.contains(event.target as Node)) menu.open = false; };
-  menu.addEventListener('toggle', () => {
-    if (menu.open) document.addEventListener('pointerdown', close, true);
-    else document.removeEventListener('pointerdown', close, true);
-  });
+  ensureAnswerExportDismiss(menu.ownerDocument);
   menu.addEventListener('keydown', event => { if (event.key === 'Escape') { menu.open = false; trigger.focus(); } });
   bar.append(copy, menu);
   if (sessionId && messageId && NATIVE_ID.test(messageId) && answer) bar.append(bookmarkButton(sessionId, messageId, answer));
@@ -7619,7 +7701,7 @@ function compactionRow(block: CompactionBlock, previous?: HTMLElement, latest = 
   if (!previous) {
     box.open = openTools.has(key);
     box.addEventListener('toggle', () => {
-      if (box.open) openTools.add(key);
+      if (box.open) addBoundedSet(openTools, key);
       else openTools.delete(key);
     });
   }
@@ -7726,7 +7808,7 @@ function earlierVersionsRow(fold: EarlierVersions, key: string): HTMLElement {
   const fill = () => { if (group.open && !body.childElementCount) body.append(...messages.map(event => eventRow(event))); };
   group.open = openEarlierVersions.has(key);
   fill();
-  group.addEventListener('toggle', () => { if (group.open) openEarlierVersions.add(key); else openEarlierVersions.delete(key); fill(); });
+  group.addEventListener('toggle', () => { if (group.open) addBoundedSet(openEarlierVersions, key); else openEarlierVersions.delete(key); fill(); });
   return group;
 }
 
@@ -7843,7 +7925,7 @@ function foldRoutineActivity(rows: HTMLElement[]): HTMLElement[] {
       fold.open = openTools.has(`routine:${members[0]!.dataset.timelineKey}`);
       fold.addEventListener('toggle', () => {
         const key = `routine:${fold.dataset.firstKey}`;
-        if (fold.open) openTools.add(key); else openTools.delete(key);
+        if (fold.open) addBoundedSet(openTools, key); else openTools.delete(key);
       });
       fold.append(el('summary'), el('div', 'routine-activity-body'));
     }
@@ -7884,9 +7966,52 @@ function enter(node: HTMLElement): void {
  * now: an opened source card, a Copied label or a fade would make a kept block differ forever.
  */
 const drawnBlocks = new WeakMap<Node, string>();
+const MD_BLOCK_SIG_PREFIX = '\uE040sig:';
+
+function blockSignature(node: Node): string {
+  if (node instanceof HTMLElement && node.dataset.mdBlockSig) {
+    return `${MD_BLOCK_SIG_PREFIX}${node.dataset.mdBlockSig}`;
+  }
+  return node instanceof Element ? node.outerHTML : node.nodeValue ?? '';
+}
+
+function unannotatedBlockHtml(node: HTMLElement): string {
+  const clone = node.cloneNode(true) as HTMLElement;
+  delete clone.dataset.mdBlockSig;
+  clone.classList.remove('is-entering');
+  return clone.outerHTML;
+}
+
+function blockMatches(prev: Node, next: Node): boolean {
+  const prevSig = drawnBlocks.get(prev);
+  const nextSig = drawnBlocks.get(next);
+  if (prevSig === undefined || nextSig === undefined) return false;
+  if (prevSig === nextSig) return true;
+  // Streaming tail -> cached prefix promotion: compare once without the transient sig attribute
+  // and upgrade `prev` so subsequent chunks match in O(1) without replacing the live DOM node.
+  if (next instanceof HTMLElement && next.dataset.mdBlockSig && !(prev instanceof HTMLElement && prev.dataset.mdBlockSig)) {
+    if (prevSig === unannotatedBlockHtml(next)) {
+      if (prev instanceof HTMLElement) prev.dataset.mdBlockSig = next.dataset.mdBlockSig;
+      drawnBlocks.set(prev, nextSig);
+      return true;
+    }
+  }
+  // Streaming cached prefix -> final answer transition: compare once against the unmutated cached
+  // template (or `prev`) without `dataset.mdBlockSig`, preserving user selection and Find highlights.
+  if (prev instanceof HTMLElement && prev.dataset.mdBlockSig && !(next instanceof HTMLElement && next.dataset.mdBlockSig)) {
+    const source = streamingMarkdownCache?.blocksBySig.get(prev.dataset.mdBlockSig) ?? prev;
+    if (unannotatedBlockHtml(source) === nextSig) {
+      delete prev.dataset.mdBlockSig;
+      drawnBlocks.set(prev, nextSig);
+      return true;
+    }
+  }
+  return false;
+}
+
 function drawBlocks(row: Element): void {
   for (const node of row.querySelector('.said > .msg.rich')?.childNodes ?? []) {
-    drawnBlocks.set(node, node instanceof Element ? node.outerHTML : node.nodeValue ?? '');
+    drawnBlocks.set(node, blockSignature(node));
   }
 }
 
@@ -7894,7 +8019,7 @@ function drawBlocks(row: Element): void {
 function reviseChildren(parent: Element, next: Node[]): void {
   const old = [...parent.childNodes];
   let same = 0;
-  while (same < old.length && same < next.length && drawnBlocks.has(old[same]!) && drawnBlocks.get(old[same]!) === drawnBlocks.get(next[same]!)) same++;
+  while (same < old.length && same < next.length && blockMatches(old[same]!, next[same]!)) same++;
   for (const node of old.slice(same)) node.remove();
   for (let index = same; index < next.length; index++) {
     const node = next[index]!;
@@ -8049,7 +8174,7 @@ function roundGroup(part: Extract<RoundPart, { kind: 'work' }>, members: HTMLEle
     summary.append(el('span', 'activity-symbol'), el('span', 'activity-title'), el('span', 'activity-count'), disclosureChevron('ico activity-chevron'));
     group.append(summary, el('div', 'tool-group-body'));
     const opened = group;
-    group.addEventListener('toggle', () => { if (opened.open) openTools.add(key); else openTools.delete(key); });
+    group.addEventListener('toggle', () => { if (opened.open) addBoundedSet(openTools, key); else openTools.delete(key); });
     group.open = openTools.has(key) || members.some(row => row.querySelector('details[open]'));
     groups.set(key, group);
     enter(group);
@@ -8308,7 +8433,6 @@ function paintDetail(followBottom = historyBefore === null): void {
   const items = timelineItems(shown);
   const latestCompaction = items.filter(item => item.kind === 'compaction').at(-1);
   const writing = messageBeingWritten();
-  if (!writing) streamingMarkdownCache = null;
   heldAtPaint = writing?.seq ?? null;
   const laterMessages = laterMessageCounts(items);
   for (const item of items) {
@@ -8397,6 +8521,7 @@ function paintDetail(followBottom = historyBefore === null): void {
     rowCache.set(key, { sig, row });
     timelineRows.push(row);
   }
+  if (!writing) streamingMarkdownCache = null;
   appendRetiredInputs(Infinity);
   for (const key of rowCache.keys()) if (!keep.has(key)) rowCache.delete(key);
   placeTurnLines(timelineRows, workedSegments);
@@ -8978,7 +9103,7 @@ function decorateRecoveryEpisode(host: HTMLElement, episode: RecoveryEpisode | n
   meta.append(el('span', '', summary), disclosureChevron());
   meta.onclick = () => {
     if (expandedRecoveryEpisodes.has(sessionId)) expandedRecoveryEpisodes.delete(sessionId);
-    else expandedRecoveryEpisodes.add(sessionId);
+    else addBoundedSet(expandedRecoveryEpisodes, sessionId);
     paintRecoveryStatus();
     host.querySelector<HTMLElement>('.recovery-episode-meta')?.focus();
   };

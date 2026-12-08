@@ -75,6 +75,75 @@ var CLF_DOM = (() => {
     }
   };
 
+  // Synchronous takeRecords()-safe DOM mutation epoch shared by both ChatGPT and Gemini adapters.
+  // Any DOM mutation or route change bumps `domEpoch` immediately on read — even before
+  // microtask MutationObserver callbacks fire — so unit tests and React hooks never see stale caches.
+  let domEpoch = 1;
+  let lastEpochHref = '';
+  let domEpochObserver = null;
+  let domEpochObserverFailed = false;
+  function currentHrefSafe() {
+    try {
+      return typeof location === 'object' && location ? String(location.href || '') : '';
+    } catch {
+      return '';
+    }
+  }
+  function ensureDomEpochObserver() {
+    if (domEpochObserver) return true;
+    if (domEpochObserverFailed) return false;
+    try {
+      if (typeof MutationObserver !== 'function' || typeof document === 'undefined' || !document?.documentElement) {
+        return false;
+      }
+      const observer = new MutationObserver((records) => {
+        if (records && records.length > 0) domEpoch++;
+      });
+      if (typeof observer.takeRecords !== 'function') {
+        domEpochObserverFailed = true;
+        return false;
+      }
+      lastEpochHref = currentHrefSafe();
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true
+      });
+      domEpochObserver = observer;
+      return true;
+    } catch {
+      domEpochObserverFailed = true;
+      domEpochObserver = null;
+      return false;
+    }
+  }
+  function currentDomEpoch() {
+    if (!ensureDomEpochObserver()) {
+      domEpoch++;
+      return domEpoch;
+    }
+    const records = domEpochObserver.takeRecords();
+    const href = currentHrefSafe();
+    if ((records && records.length > 0) || href !== lastEpochHref) {
+      lastEpochHref = href;
+      domEpoch++;
+    }
+    return domEpoch;
+  }
+  function bumpDomEpoch() {
+    domEpoch++;
+    return domEpoch;
+  }
+  function disposeDomEpochObserver() {
+    if (domEpochObserver) {
+      try { domEpochObserver.disconnect(); } catch { /* ignore detached teardown */ }
+      domEpochObserver = null;
+    }
+    domEpochObserverFailed = false;
+    domEpoch++;
+  }
+
   // Gemini's Angular/Material page has no React Fiber to inspect. Keep its adapter
   // deliberately separate from the ChatGPT selectors below, and expose only the
   // DOM-backed subset that content.js can verify on this provider.
@@ -214,6 +283,24 @@ var CLF_DOM = (() => {
       unfulfilledErrorPhrases: []
     });
     let customDomRules = emptyCustomRules();
+    let geminiTurnNodesCache = null;
+    let geminiTurnNodesCacheEpoch = 0;
+    let geminiTurnsCache = null;
+    let geminiTurnsCacheEpoch = 0;
+    let geminiMessagesCache = null;
+    let geminiMessagesCacheEpoch = 0;
+    let geminiComposerCache = null;
+    let geminiComposerCacheEpoch = 0;
+    const resetGeminiEpochCaches = () => {
+      geminiTurnNodesCache = null;
+      geminiTurnNodesCacheEpoch = 0;
+      geminiTurnsCache = null;
+      geminiTurnsCacheEpoch = 0;
+      geminiMessagesCache = null;
+      geminiMessagesCacheEpoch = 0;
+      geminiComposerCache = null;
+      geminiComposerCacheEpoch = 0;
+    };
     const normalizeRuleStrings = (raw, maxLen = 300, maxItems = 24) => {
       const list = typeof raw === 'string' ? [raw] : Array.isArray(raw) ? raw : [];
       const out = [];
@@ -232,6 +319,8 @@ var CLF_DOM = (() => {
       const next = emptyCustomRules();
       if (!rules || typeof rules !== 'object' || Array.isArray(rules)) {
         customDomRules = next;
+        resetGeminiEpochCaches();
+        bumpDomEpoch();
         return customDomRules;
       }
       const nestedSelectors = rules.selectors && typeof rules.selectors === 'object' && !Array.isArray(rules.selectors)
@@ -247,6 +336,8 @@ var CLF_DOM = (() => {
         next[key] = normalizeRuleStrings(rawVal, 240, 32).map(phrase => phrase.normalize('NFKC').replace(/\s+/g, ' ').toLowerCase());
       }
       customDomRules = next;
+      resetGeminiEpochCaches();
+      bumpDomEpoch();
       return customDomRules;
     }, customDomRules);
     const activeRuleList = key => [...(customDomRules[key] || []), ...(DEFAULT_DOM_RULES[key] || [])];
@@ -359,12 +450,16 @@ var CLF_DOM = (() => {
       return null;
     };
     const turnNodes = () => {
+      const epoch = currentDomEpoch();
+      if (domEpochObserver && geminiTurnNodesCacheEpoch === epoch && geminiTurnNodesCache !== null) {
+        return geminiTurnNodesCache.slice();
+      }
       const seen = new Set();
       const combined = [
         ...safeQueryAll(document, TURN_SELECTOR),
         ...safeRuleQueryAll(document, 'taskContainer').filter(node => !insideStandardTurn(node))
       ];
-      return combined.filter(node => {
+      const result = combined.filter(node => {
         const role = roleOf(node);
         // A semantic component can contain another element with the same
         // data-test-id. They are one native turn, not two authored messages.
@@ -372,6 +467,11 @@ var CLF_DOM = (() => {
         seen.add(node);
         return true;
       }).slice(-MAX_TURNS);
+      if (domEpochObserver) {
+        geminiTurnNodesCache = result;
+        geminiTurnNodesCacheEpoch = epoch;
+      }
+      return result.slice();
     };
     const ensureTurnId = (node, index) => {
       let id = String(node?.getAttribute?.('data-turn-key') || '').trim();
@@ -592,6 +692,8 @@ var CLF_DOM = (() => {
         geminiFiberMessageListener = null;
       }
       geminiTurnTextCache = new WeakMap();
+      resetGeminiEpochCaches();
+      disposeDomEpochObserver();
     };
     const drainGeminiTurnMutations = () => {
       if (!geminiTurnTextObserver) return;
@@ -647,10 +749,26 @@ var CLF_DOM = (() => {
       }
       return null;
     }, null);
-    const currentTurns = () => turnNodes().map((node, index) => {
-      const id = ensureTurnId(node, index);
-      return { node, nodes: [node], id, role: roleOf(node) };
-    });
+    const currentTurns = () => {
+      const epoch = currentDomEpoch();
+      if (domEpochObserver && geminiTurnsCacheEpoch === epoch && geminiTurnsCache !== null) {
+        return geminiTurnsCache.slice();
+      }
+      const result = turnNodes().map((node, index) => {
+        const id = ensureTurnId(node, index);
+        return { node, nodes: [node], id, role: roleOf(node) };
+      });
+      if (domEpochObserver) {
+        // Drain our own ensureTurnId attribute stamps so subsequent reads in this tick hit cache.
+        const settledEpoch = currentDomEpoch();
+        geminiTurnsCache = result;
+        geminiTurnsCacheEpoch = settledEpoch;
+        if (geminiTurnNodesCache !== null && geminiTurnNodesCacheEpoch === epoch) {
+          geminiTurnNodesCacheEpoch = settledEpoch;
+        }
+      }
+      return result.slice();
+    };
     const turnIdOf = node => safe(() => {
       if (!roleOf(node)) return null;
       const stamped = String(node?.getAttribute?.('data-turn-key') || '').trim();
@@ -671,8 +789,27 @@ var CLF_DOM = (() => {
       return [{ id, role: turn.role, text: messageText(turn.node), turnId: turn.id, node: turn.node, interrupted: false, index }];
     }, []);
     const messages = () => {
+      const epoch = currentDomEpoch();
+      if (domEpochObserver && geminiMessagesCacheEpoch === epoch && geminiMessagesCache !== null) {
+        return geminiMessagesCache.slice();
+      }
       const seen = new Set();
-      return currentTurns().flatMap((turn, index) => messagesIn(turn, index, seen));
+      const turnsList = currentTurns();
+      const turnsEpoch = currentDomEpoch();
+      const result = turnsList.flatMap((turn, index) => messagesIn(turn, index, seen));
+      if (domEpochObserver) {
+        // Drain our own messageIdFor attribute stamps so subsequent reads in this tick hit cache.
+        const settledEpoch = currentDomEpoch();
+        geminiMessagesCache = result;
+        geminiMessagesCacheEpoch = settledEpoch;
+        if (geminiTurnsCache !== null && geminiTurnsCacheEpoch === turnsEpoch) {
+          geminiTurnsCacheEpoch = settledEpoch;
+        }
+        if (geminiTurnNodesCache !== null && (geminiTurnNodesCacheEpoch === epoch || geminiTurnNodesCacheEpoch === turnsEpoch)) {
+          geminiTurnNodesCacheEpoch = settledEpoch;
+        }
+      }
+      return result.slice();
     };
     const latestAssistant = () => [...turnNodes()].reverse().find(node => roleOf(node) === 'assistant') || null;
     const ARENA_PREFERENCE_HINT_RE = /hữu ích hơn|more helpful|prefer this|better response|chọn câu trả lời|lựa chọn\s*[ab12]|response\s*[ab12]|option\s*[ab12]|prefer response|use this response|choose this|select this response|pick this response|prefer option/i;
@@ -981,7 +1118,18 @@ var CLF_DOM = (() => {
           ? 'gemini_native_request_unfulfilled' : null;
       return code ? { code, reason: code, messageId: messageIdOf(node), conversationId: conversationFromPath(location.pathname) } : null;
     }, null);
-    const composer = () => safe(() => document.querySelector(COMPOSER_SELECTOR), null);
+    const composer = () => safe(() => {
+      const epoch = currentDomEpoch();
+      if (domEpochObserver && geminiComposerCacheEpoch === epoch) {
+        if (!geminiComposerCache || geminiComposerCache.isConnected) return geminiComposerCache;
+      }
+      const found = document.querySelector(COMPOSER_SELECTOR);
+      if (domEpochObserver) {
+        geminiComposerCache = found;
+        geminiComposerCacheEpoch = epoch;
+      }
+      return found;
+    }, null);
     const composerAuthoredText = () => safe(() => {
       const text = cleanText(composer()?.innerText ?? composer()?.textContent);
       return /^[\u200b\ufeff]+$/.test(text) ? '' : text;
@@ -3379,6 +3527,7 @@ var CLF_DOM = (() => {
       insertPrompt,
       clearPromptExact,
       send,
+      domEpoch: currentDomEpoch,
       dispose: disposeGeminiDom
     };
   }
@@ -3919,6 +4068,34 @@ var CLF_DOM = (() => {
     }
   }
 
+  let turnsCache = null;
+  let turnsCacheEpoch = 0;
+  let turnsCacheSnapshots = new WeakSet();
+  let lastTurnNodeCache = null;
+  let lastTurnNodeCacheEpoch = 0;
+  let messagesCache = null;
+  let messagesCacheEpoch = 0;
+  let composerCache = null;
+  let composerCacheEpoch = 0;
+  let errorsCache = null;
+  let errorsCacheEpoch = 0;
+  let errorsCacheBlockingText = null;
+
+  function resetChatGptEpochCaches() {
+    turnsCache = null;
+    turnsCacheEpoch = 0;
+    turnsCacheSnapshots = new WeakSet();
+    lastTurnNodeCache = null;
+    lastTurnNodeCacheEpoch = 0;
+    messagesCache = null;
+    messagesCacheEpoch = 0;
+    composerCache = null;
+    composerCacheEpoch = 0;
+    errorsCache = null;
+    errorsCacheEpoch = 0;
+    errorsCacheBlockingText = null;
+  }
+
   function dispose() {
     if (cacheObserver) {
       try { cacheObserver.disconnect(); } catch { /* ignore detached teardown */ }
@@ -3926,6 +4103,8 @@ var CLF_DOM = (() => {
     }
     cacheObserverFailed = false;
     sectionCache = new WeakMap();
+    resetChatGptEpochCaches();
+    disposeDomEpochObserver();
   }
 
   /** The memo for one section, valid as of now. Null when caching is unavailable. */
@@ -4050,13 +4229,39 @@ var CLF_DOM = (() => {
   }
   function turns() {
     return safe(() => {
+      const epoch = currentDomEpoch();
+      if (domEpochObserver && turnsCacheEpoch === epoch && turnsCache !== null) {
+        const copy = turnsCache.slice();
+        turnsCacheSnapshots.add(copy);
+        return copy;
+      }
       const out = [];
       let previous = null;
+      const keptByParent = new Map();
+      const pageHidden = new Map();
+      const isOnKeptPage = (node) => {
+        if (node.hasAttribute?.('data-app-shell-page-surface')) return onKeptPage(node);
+        const parent = node.parentElement;
+        if (!parent) return false;
+        if (keptByParent.has(parent)) return keptByParent.get(parent);
+        let hidden = false;
+        for (let page = parent.closest?.('[data-app-shell-page-surface]'); page;
+          page = page.parentElement?.closest('[data-app-shell-page-surface]')) {
+          let pageNone = pageHidden.get(page);
+          if (pageNone === undefined) {
+            pageNone = getComputedStyle(page).display === 'none';
+            pageHidden.set(page, pageNone);
+          }
+          if (pageNone) { hidden = true; break; }
+        }
+        keptByParent.set(parent, hidden);
+        return hidden;
+      };
       for (const node of document.querySelectorAll(TURN)) {
         if (node.closest?.(`${OWN_SURFACES},.markdown,[data-markdown-text-style],[data-content-search-unit-key],[contenteditable],form,[role="dialog"],[role="menu"],nav,aside`)) continue;
         // An earlier page kept undisplayed in this tab (the source chat after a Project resume)
         // holds another conversation's turns; they are not this page's.
-        if (onKeptPage(node)) continue;
+        if (isOnKeptPage(node)) continue;
         if (node.matches?.(SEARCH_TURN) && (node.closest?.(LEGACY_TURN) || node.closest?.(SHELL_TURN))) continue;
         if (node.matches?.(LEGACY_TURN) && node.parentElement?.closest?.(LEGACY_TURN)) continue;
         if (node.matches?.(SHELL_TURN) && node.parentElement?.closest?.('[data-turn-key]')) continue;
@@ -4095,12 +4300,26 @@ var CLF_DOM = (() => {
         previous = { node, nodes: [node], id, role };
         out.push(previous);
       }
+      if (domEpochObserver) {
+        turnsCache = out;
+        turnsCacheEpoch = epoch;
+        turnsCacheSnapshots = new WeakSet();
+        turnsCacheSnapshots.add(out);
+        const copy = out.slice();
+        turnsCacheSnapshots.add(copy);
+        return copy;
+      }
       return out;
     }, []);
   }
 
   function lastTurnNode() {
     return safe(() => {
+      const epoch = currentDomEpoch();
+      if (domEpochObserver && lastTurnNodeCacheEpoch === epoch) {
+        if (!lastTurnNodeCache || lastTurnNodeCache.isConnected) return lastTurnNodeCache;
+      }
+      let result = null;
       const nodes = document.querySelectorAll(TURN);
       for (let i = nodes.length - 1; i >= 0; i--) {
         const node = nodes[i];
@@ -4125,11 +4344,17 @@ var CLF_DOM = (() => {
             slot.getAttribute('data-clf-fiber-message') || '');
           const unrendered = users.length ? null : unrenderedUserIdOf(node);
           if (new Set(keys).size !== keys.length || (!users.length && !answered && !unrendered)) continue;
-          return node;
+          result = node;
+          break;
         }
-        return node;
+        result = node;
+        break;
       }
-      return null;
+      if (domEpochObserver) {
+        lastTurnNodeCache = result;
+        lastTurnNodeCacheEpoch = epoch;
+      }
+      return result;
     }, null);
   }
 
@@ -4169,9 +4394,18 @@ var CLF_DOM = (() => {
 
   function messages() {
     return safe(() => {
+      const epoch = currentDomEpoch();
+      if (domEpochObserver && messagesCacheEpoch === epoch && messagesCache !== null) {
+        return messagesCache.slice();
+      }
       const out = [];
       const seen = new Set();
       for (const [index, turn] of turns().entries()) out.push(...messagesIn(turn, index, seen));
+      if (domEpochObserver) {
+        messagesCache = out;
+        messagesCacheEpoch = epoch;
+        return out.slice();
+      }
       return out;
     }, []);
   }
@@ -5257,8 +5491,84 @@ var CLF_DOM = (() => {
   function accessNoticeSince(since) {
     return lastAccessNotice && lastAccessNotice.at >= since ? lastAccessNotice.text : '';
   }
+  const RETRY_ERROR_CONTAINER_SELECTOR =
+    '[role="alert"], [role="alertdialog"], [role="dialog"], .error, [data-testid*="error"]';
+  const RETRY_SKIP_TAGS = new Set([
+    'NAV', 'ASIDE', 'HEADER', 'FORM', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'PRE', 'CODE', 'TEXTAREA'
+  ]);
+  function collectRetryCandidateButtons(observedTurns) {
+    const buttons = [];
+    const seen = new Set();
+    const addButton = (button) => {
+      if (button && !seen.has(button)) {
+        seen.add(button);
+        buttons.push(button);
+      }
+    };
+    const addFromScope = (scope) => {
+      if (!scope || typeof scope.querySelectorAll !== 'function') return;
+      for (const button of scope.querySelectorAll('button') || []) addButton(button);
+    };
+    for (const container of document.querySelectorAll(RETRY_ERROR_CONTAINER_SELECTOR) || []) {
+      addFromScope(container);
+    }
+    const recentTurnNodes = new Set();
+    const recentStart = Math.max(0, observedTurns.length - 2);
+    for (let i = recentStart; i < observedTurns.length; i++) {
+      for (const section of turnNodes(observedTurns[i])) {
+        if (!section) continue;
+        recentTurnNodes.add(section);
+        addFromScope(section);
+      }
+    }
+    for (const button of document.querySelectorAll('form button') || []) addButton(button);
+    const body = document.body;
+    if (body && body.children && typeof body.children.length === 'number') {
+      const skippedTurnNodes = new Set();
+      for (let i = 0; i < recentStart; i++) {
+        for (const section of turnNodes(observedTurns[i])) {
+          if (section && !recentTurnNodes.has(section)) skippedTurnNodes.add(section);
+        }
+      }
+      const stack = [];
+      for (let i = body.children.length - 1; i >= 0; i--) stack.push(body.children[i]);
+      while (stack.length > 0) {
+        const el = stack.pop();
+        if (!el || el.nodeType !== 1) continue;
+        if (skippedTurnNodes.has(el) || recentTurnNodes.has(el)) continue;
+        const tag = el.tagName;
+        if (tag === 'BUTTON') {
+          addButton(el);
+          continue;
+        }
+        if (RETRY_SKIP_TAGS.has(tag)) continue;
+        if (el.hidden || el.hasAttribute?.('inert') || el.getAttribute?.('aria-hidden') === 'true') continue;
+        const role = el.getAttribute?.('role');
+        if (role === 'navigation' || role === 'menu') continue;
+        if (el.classList?.contains?.('markdown') || el.hasAttribute?.('data-message-author-role')) continue;
+        if (el.matches?.(OWN_SURFACES)) continue;
+        if (el.hasAttribute?.('data-app-shell-page-surface') && getComputedStyle(el).display === 'none') continue;
+        const kids = el.children;
+        if (kids && kids.length > 0) {
+          for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+        }
+      }
+    }
+    return buttons;
+  }
   function errors(turnsArg) {
     return safe(() => {
+      const epoch = currentDomEpoch();
+      const cacheable = domEpochObserver !== null && (
+        turnsArg === undefined ||
+        (Array.isArray(turnsArg) && turnsCacheEpoch === epoch && turnsCacheSnapshots.has(turnsArg))
+      );
+      if (cacheable && errorsCacheEpoch === epoch && errorsCache !== null) {
+        if (errorsCacheBlockingText !== null) {
+          lastAccessNotice = { text: errorsCacheBlockingText, at: Date.now() };
+        }
+        return errorsCache.slice();
+      }
       const out = [];
       const texts = new Set();
       // Live provider access throttling is a dialog, not a broken transport. Match
@@ -5298,16 +5608,19 @@ var CLF_DOM = (() => {
         out.push({ text: value, node, turnId: null, recoverable: true });
         texts.add(value);
       }
+      const observedTurns = Array.isArray(turnsArg) ? turnsArg : turns();
       // The current full-width failure card has no alert role. Its exact Retry control is
       // the stable semantic anchor; retryFailure() accepts only the nearest complete notice
       // whose whole text is already in the narrow transport-failure vocabulary above.
-      for (const button of document.querySelectorAll('button')) {
+      // Scope candidate buttons to alert/dialog/error containers, last 2 turns, composer forms,
+      // and non-turn/non-landmark containers instead of scanning every <button> in the document.
+      for (const button of collectRetryCandidateButtons(observedTurns)) {
         const failure = retryFailure(button);
         if (!failure || texts.has(failure.text)) continue;
         texts.add(failure.text);
         out.push({ ...failure, turnId: null, recoverable: true });
       }
-      for (const turn of (Array.isArray(turnsArg) ? turnsArg : turns())) {
+      for (const turn of observedTurns) {
         if (turn.role !== 'assistant') continue;
         for (const section of turnNodes(turn)) {
           // Native Pro failure header observed in Chrome, 2026-09-12: an
@@ -5333,6 +5646,13 @@ var CLF_DOM = (() => {
             out.push({ text: value, node: markdown, turnId: turn.id, turn, recoverable: true });
           }
         }
+      }
+      if (cacheable && currentDomEpoch() === epoch) {
+        errorsCache = out;
+        errorsCacheEpoch = epoch;
+        const blocking = out.find(error => error.blocking === true);
+        errorsCacheBlockingText = blocking ? blocking.text : null;
+        return out.slice();
       }
       return out;
     }, []);
@@ -5365,18 +5685,31 @@ var CLF_DOM = (() => {
 
   function composer() {
     return safe(() => {
+      const epoch = currentDomEpoch();
+      if (domEpochObserver && composerCacheEpoch === epoch) {
+        if (!composerCache || composerCache.isConnected) return composerCache;
+      }
+      let result = null;
       const classic = [...document.querySelectorAll('#prompt-textarea')].filter(composerCssVisible);
-      if (classic.length) return classic.length === 1 ? classic[0] : null;
-      // The current rich editor can remount before its surrounding form regains
-      // data-chatgpt-composer. Accept that stable editor identity, but only while
-      // the visible candidate remains unique.
-      const candidates = [...document.querySelectorAll(
-        'form[data-chatgpt-composer] [contenteditable="true"][role="textbox"], ' +
-        'form [data-composer-markdown][contenteditable="true"][role="textbox"]'
-      )]
-        .filter(node => !node.closest(`${OWN_SURFACES},[data-turn-key],.markdown,[hidden],[aria-hidden="true"],[inert]`) &&
-          composerCssVisible(node));
-      return candidates.length === 1 ? candidates[0] : null;
+      if (classic.length) {
+        result = classic.length === 1 ? classic[0] : null;
+      } else {
+        // The current rich editor can remount before its surrounding form regains
+        // data-chatgpt-composer. Accept that stable editor identity, but only while
+        // the visible candidate remains unique.
+        const candidates = [...document.querySelectorAll(
+          'form[data-chatgpt-composer] [contenteditable="true"][role="textbox"], ' +
+          'form [data-composer-markdown][contenteditable="true"][role="textbox"]'
+        )]
+          .filter(node => !node.closest(`${OWN_SURFACES},[data-turn-key],.markdown,[hidden],[aria-hidden="true"],[inert]`) &&
+            composerCssVisible(node));
+        result = candidates.length === 1 ? candidates[0] : null;
+      }
+      if (domEpochObserver) {
+        composerCache = result;
+        composerCacheEpoch = epoch;
+      }
+      return result;
     }, null);
   }
 
@@ -7943,6 +8276,7 @@ var CLF_DOM = (() => {
     insertPrompt,
     clearPromptExact,
     send,
+    domEpoch: currentDomEpoch,
     dispose
   };
 })();

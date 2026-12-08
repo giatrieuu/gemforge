@@ -12,7 +12,7 @@ import type { TaskProgress } from '../shared/task-progress.js';
 import type { BrowserPreferences } from '../shared/browser-preferences.js';
 import type { SessionControlsView } from '../main/bridge.js';
 import type { InputAttachment } from '../shared/input.js';
-import type { UsageOverview } from '../shared/usage.js';
+import type { ModelUsage, UsageOverview } from '../shared/usage.js';
 import type { ProviderUsage } from '../shared/provider-usage.js';
 import type { InputArgs, InputEntry } from '../main/session/input.js';
 import type { ChatgptProjectChoice, LocalProject, ProjectColor, RelatedFolderView } from '../shared/projects.js';
@@ -304,6 +304,8 @@ const api = {
   attachText: (text: string) => call<InputAttachment>('sessions:attachText', { text }),
   stageLongText: (text: string) => call<InputAttachment>('sessions:stageLongText', { text }),
   getUsage: (fresh = false) => call<UsageOverview>('usage:get', fresh ? { fresh: true } : undefined),
+  getUsageLimits: (options?: { fresh?: boolean; slotId?: string | null }) =>
+    call<{ limits: ModelUsage[] }>('usage:limits', options ?? undefined),
   /** Codex's and Claude Code's usage from their logs here; `fresh` skips the 30-second cache. */
   getProviderUsage: (fresh = false) => call<ProviderUsage>('usage:providers', { fresh }),
   /** Saves the Usage page as CSV through a save dialog; `divisor` is the page's token divisor. */

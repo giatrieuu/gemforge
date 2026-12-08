@@ -1029,7 +1029,7 @@ describe('Wave 7 Domain 4: Gemini ... Reconnecting silence recovery', () => {
       goal: { ...getConfig().goal, enabled: true, mode: 'loop' }
     });
 
-    // Case 1: Gemini session with toolCalls > 0 from Turn 1 goes silent during Turn 2 (cos-mcp-result continuation)
+    // Case 1: Gemini session with toolCalls > 0 from Turn 1 goes silent during Turn 2 (authentic cos-mcp-result continuation)
     const convWithTools = '1234567890abcdef';
     const sessionWithTools = await createSession({ conversationId: convWithTools, provider: 'gemini', title: 'Gemini Reconnecting Tools' });
     await recordToolCall({
@@ -1057,15 +1057,16 @@ describe('Wave 7 Domain 4: Gemini ... Reconnecting silence recovery', () => {
         conversationId: convWithTools,
         provider: 'gemini',
         events: [
+          { kind: 'user_message', messageId: 'u-mcp-res-1', text: '```cos-mcp-result\n{"ok":true}\n```', authoredNow: true, mcpResult: true, time: t0 - 100 },
           { kind: 'turn_start', turnId: 'turn-2-reconnecting', time: t0 },
-          { kind: 'assistant_message', messageId: 'm-reconn', turnId: 'turn-2-reconnecting', time: t0 + 100, text: '... Reconnecting', state: 'streaming', activeNow: true }
+          { kind: 'assistant_message', messageId: 'm-reconn', turnId: 'turn-2-reconnecting', time: t0 + 100, text: '... Reconnecting', state: 'streaming', activeNow: true, reconnecting: true }
         ]
       },
       headers
     );
     expect(ev1.status).toBe(200);
 
-    // Case 2: Gemini session with toolCalls === 0 BUT an active geminiPrimeLease -> qualifies for silence recovery!
+    // Case 2: Gemini session with toolCalls === 0 and an active geminiPrimeLease (normal slow thinking, NO reconnecting stall) -> NOT silence-repaired!
     const convWithLease = 'a1b2c3d4e5f60708';
     const leaseInputId = randomUUID();
     const claimSource = { tab: 71, documentId: 'doc-w7-prime', navigationEpoch: 0 };
@@ -1109,8 +1110,8 @@ describe('Wave 7 Domain 4: Gemini ... Reconnecting silence recovery', () => {
         conversationId: convWithLease,
         provider: 'gemini',
         events: [
-          { kind: 'turn_start', turnId: 'turn-lease-reconn', time: t0 },
-          { kind: 'assistant_message', messageId: 'm-lease-reconn', turnId: 'turn-lease-reconn', time: t0 + 100, text: '... Reconnecting', state: 'streaming', activeNow: true }
+          { kind: 'turn_start', turnId: 'turn-lease-thinking', time: t0 },
+          { kind: 'assistant_message', messageId: 'm-lease-thinking', turnId: 'turn-lease-thinking', time: t0 + 100, text: 'Analyzing workspace files...', state: 'streaming', activeNow: true }
         ]
       },
       headers
@@ -1154,15 +1155,41 @@ describe('Wave 7 Domain 4: Gemini ... Reconnecting silence recovery', () => {
     const ordinaryStatus = await httpJson(`${base}/status`, 'GET', undefined, ordinaryHeaders);
     expect((ordinaryStatus.body?.repairs ?? []).filter((r: any) => r.conversationId === convWithTools || r.conversationId === convWithLease)).toHaveLength(0);
 
-    // Dedicated Gemini browser receives BOTH Gemini silence repairs (toolCalls > 0 AND active geminiPrimeLease) with provider === 'gemini'
+    // Dedicated Gemini browser receives silence repair ONLY for authentic cos-mcp-result continuation (convWithTools),
+    // NEVER for convWithLease (toolCalls === 0 and no reconnecting stall) or convNoTools!
     const status1 = await httpJson(`${base}/status`, 'GET', undefined, headers);
     const repairs = status1.body?.repairs ?? [];
     const rTools = repairs.find((r: any) => r.conversationId === convWithTools);
     const rLease = repairs.find((r: any) => r.conversationId === convWithLease);
     const rPlain = repairs.find((r: any) => r.conversationId === convNoTools);
     expect(rTools).toMatchObject({ conversationId: convWithTools, reason: 'silence', provider: 'gemini' });
-    expect(rLease).toMatchObject({ conversationId: convWithLease, reason: 'silence', provider: 'gemini' });
+    expect(rLease).toBeUndefined();
     expect(rPlain).toBeUndefined();
+
+    // Case 1b: A subsequent manual user-typed question in convWithTools (no mcpResult, no turn tool calls, no reconnecting stall)
+    // MUST NOT inherit Turn 1's toolCalls and MUST NOT get silence-repaired!
+    const evManual = await httpJson(
+      `${base}/events`,
+      'POST',
+      {
+        conversationId: convWithTools,
+        provider: 'gemini',
+        events: [
+          { kind: 'turn_end', turnId: 'turn-2-reconnecting', outcome: 'completed', time: afterSilence + 100 },
+          { kind: 'user_message', messageId: 'u-manual-3', text: 'Explain how promises work in JavaScript.', authoredNow: true, time: afterSilence + 200 },
+          { kind: 'turn_start', turnId: 'turn-3-manual', time: afterSilence + 300 },
+          { kind: 'assistant_message', messageId: 'm-manual-3', turnId: 'turn-3-manual', time: afterSilence + 400, text: 'Working through the explanation...', state: 'streaming', activeNow: true }
+        ]
+      },
+      headers
+    );
+    expect(evManual.status).toBe(200);
+    const afterManualSilence = afterSilence + 400 + Math.max(CHAT_SILENCE_MS, 15 * 60_000) + 5_000;
+    vi.setSystemTime(afterManualSilence);
+    await sweepStaleSwarm(afterManualSilence);
+    const statusAfterManual = await httpJson(`${base}/status`, 'GET', undefined, headers);
+    const rManual = (statusAfterManual.body?.repairs ?? []).find((r: any) => r.conversationId === convWithTools);
+    expect(rManual).toBeUndefined();
 
     const silenceLogs = getLog().filter((entry) => entry.message.includes(`silence recovery for ${convNoTools}`));
     expect(silenceLogs.some((entry) => entry.message.includes('has no tool call recorded for this Gemini chat'))).toBe(true);
@@ -1281,7 +1308,7 @@ describe('Wave 7 Domain 5: Zero-burn AGY local Plan & low-cost Gemini Goal Judge
     expect(temp.reasoningEffort).not.toBe('high');
   });
 
-  it('auto-offloads ui.goalTemporaryProvider === "prime" on Gemini to AGY when 5h usedPercent >= 80, and falls back cleanly when AGY is unavailable', async () => {
+  it('does NOT silently offload ui.goalTemporaryProvider === "prime" on Gemini to AGY when goalAgyHighQuotaOffload is not opted in', async () => {
     await enrollGeminiSlot(dir!, 'pro', 'pro');
     await observeGeminiUsage(
       {
@@ -1300,7 +1327,35 @@ describe('Wave 7 Domain 5: Zero-burn AGY local Plan & low-cost Gemini Goal Judge
       goal: { ...getConfig().goal, enabled: true, backend: 'chatgpt', loopBackend: 'chatgpt' }
     });
 
-    // 1. AGY ready + Gemini 5h >= 80% -> auto-offload to local AGY Plan (0 browser helper inputs)
+    const convNoOptIn = '77777777-0000-4222-8333-444444444444';
+    const sessionNoOptIn = await seedGoalConversation(convNoOptIn, 'gemini');
+    startGoalDraft({ conversationId: convNoOptIn, sessionId: sessionNoOptIn.id, turnId: 't-1' });
+
+    await vi.waitFor(async () => expect((await listInputs()).filter((i) => i.lifetime === 'temporary-planner')).toHaveLength(1), { timeout: 4_000 });
+    expect((await listInputs()).find((i) => i.lifetime === 'temporary-planner')!.provider).toBe('gemini');
+    expect(goalViewFor(convNoOptIn)?.reply ?? '').not.toContain('AGY_PLAN_JUDGE_OK');
+  });
+
+  it('auto-offloads ui.goalTemporaryProvider === "prime" on Gemini to AGY when goalAgyHighQuotaOffload is opted in and 5h usedPercent >= 80, and falls back cleanly when AGY is unavailable', async () => {
+    await enrollGeminiSlot(dir!, 'pro', 'pro');
+    await observeGeminiUsage(
+      {
+        tier: 'pro',
+        observedAt: Date.now(),
+        windows: [
+          { kind: 'five_hour', usedPercent: 84, resetAt: Date.now() + 3_600_000, resetLabel: 'in 1h' },
+          { kind: 'weekly', usedPercent: 30, resetAt: Date.now() + 3 * 86_400_000, resetLabel: 'in 3d' }
+        ]
+      },
+      { slotId: 'pro', accountLabel: 'PRO Account' }
+    );
+    await saveConfig({
+      ...getConfig(),
+      ui: { ...getConfig().ui, agyEnabled: true, goalTemporaryProvider: 'prime', goalAgyHighQuotaOffload: true },
+      goal: { ...getConfig().goal, enabled: true, backend: 'chatgpt', loopBackend: 'chatgpt' }
+    });
+
+    // 1. Explicit opt-in goalAgyHighQuotaOffload: true + AGY ready + Gemini 5h >= 80% -> auto-offload to local AGY Plan (0 browser helper inputs)
     const convOffload = '77777777-1111-4222-8333-444444444444';
     const sessionOffload = await seedGoalConversation(convOffload, 'gemini');
     startGoalDraft({ conversationId: convOffload, sessionId: sessionOffload.id, turnId: 't-1' });
@@ -1372,8 +1427,8 @@ describe('Wave 7 Domain 6: ChatGPT SHELL_TURN DOM .markdown fallback & generatin
     return { win, reply };
   }
 
-  it('synthesizes 1 assistant message when Fiber has 0 assistant items, sets endMessageId only when idle, skips transport failures, avoids duplicates, and enforces fail-closed audit boundaries', async () => {
-    // 1. Idle shell section (Fiber yields 0 assistant items) -> synthesizes 1 assistant message + sets endMessageId
+  it('synthesizes 1 assistant message when Fiber has 0 assistant items, sets endMessageId only when shell proves complete, skips transport failures, avoids duplicates, and enforces fail-closed audit boundaries', async () => {
+    // 1. Idle shell section with shell === null (Fiber yields 0 assistant items and no shell status) -> synthesizes 1 assistant message, NEVER fabricates endMessageId
     const idleScan = await runFiberScan(
       `<div data-app-shell-main-surface>
          <article id="t1" data-turn-key="turn-dom-1">
@@ -1392,7 +1447,7 @@ describe('Wave 7 Domain 6: ChatGPT SHELL_TURN DOM .markdown fallback & generatin
     expect(idleAsst).toHaveLength(1);
     expect(idleAsst[0].rawText).toContain('Synthesized assistant prose.');
     expect(idleAsst[0].rawText).not.toContain('User prompt text');
-    expect(idleScan.reply.turns[0].endMessageId).toBe('asst-dom-1');
+    expect(idleScan.reply.turns[0].endMessageId).toBeNull();
 
     // 2. Generating (stop button visible) -> synthesizes assistant message, OMITS endMessageId
     const busyScan = await runFiberScan(

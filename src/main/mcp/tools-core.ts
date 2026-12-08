@@ -148,8 +148,11 @@ import {
 } from '../agents.js';
 import { repairPrimeFromResumeShadow } from '../session/continuation.js';
 import {
+  checkCallAbortForConversation,
   currentCall,
   currentCaller,
+  currentSignal,
+  currentWaitSignal,
   noteChanges,
   noteCount,
   noteDetail,
@@ -346,6 +349,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           const targets: ReadTarget[] = [];
           const notes: string[] = [];
           for (const item of paths) {
+            currentSignal()?.throwIfAborted();
             if (targets.length >= MAX_READ_TARGETS) {
               notes.push(`(stopped expanding at ${MAX_READ_TARGETS} paths)`);
               break;
@@ -356,6 +360,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               continue;
             }
             const expanded = await expandGlob(ctx.roots, requested);
+            currentSignal()?.throwIfAborted();
             if (expanded.matches.length === 0) {
               notes.push(
                 expanded.truncated === 'scan'
@@ -423,7 +428,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             await Promise.all(
               Array.from({ length: concurrency }, async () => {
                 for (;;) {
-                  if (preloadedBytes >= MAX_READ_BYTES) return;
+                  if (currentSignal()?.aborted || preloadedBytes >= MAX_READ_BYTES) return;
                   const index = cursor++;
                   if (index >= targets.length) return;
                   const target = targets[index]!;
@@ -448,9 +453,11 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
                 }
               })
             );
+            currentSignal()?.throwIfAborted();
           }
 
           for (let i = 0; i < targets.length; i++) {
+            currentSignal()?.throwIfAborted();
             const target = targets[i]!;
             if (remaining <= 0) {
               sections.push('(output cap reached; read the remaining paths in another call)');
@@ -491,6 +498,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
                 imageBytes += section.image.data.length;
               }
             } catch (err) {
+              if (currentSignal()?.aborted) throw err;
               failures++;
               // One stale or missing path must not destroy the useful reads. The requested
               // virtual path is safe to echo; friendlyError never exposes real paths.
@@ -593,7 +601,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           }
           const caller = currentCaller();
           const conversationId = caller.conversationId ??
-            (caller.requestId ? (await awaitRequestCorrelation(caller.requestId, 20_000))?.conversationId ?? null : null);
+            (caller.requestId ? (await raceAbort(awaitRequestCorrelation(caller.requestId, 20_000), currentSignal()))?.conversationId ?? null : null);
           // Never guessed from recent activity: a wrong guess would save another chat's image.
           if (!conversationId) {
             // Name the Core that answered: with one ChatGPT account on several computers, ChatGPT
@@ -761,6 +769,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             // Project Lock: "every folder" means this project and its related folders only.
             const lock = await currentProjectLockScope();
             for (const root of lock?.readRoots ?? []) {
+              currentSignal()?.throwIfAborted();
               // The lock scope already validated these folders; resolvePath keeps this from learning a workspace.
               const resolved = await resolvePath(ctx.roots, root.virtual, { remote: true }).catch(() => null);
               if (!resolved) continue;
@@ -768,6 +777,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             }
           } else {
             for (const root of ctx.roots) {
+              currentSignal()?.throwIfAborted();
               if (root.remote) {
                 try {
                   const resolved = await resolvePath(ctx.roots, `/${root.name}`, { remote: true });
@@ -788,6 +798,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           let scanned = 0;
           let elapsedMs = 0;
           for (const scope of scopes) {
+            currentSignal()?.throwIfAborted();
             if (Date.now() >= deadline) {
               stopReasons.add('time');
               break;
@@ -811,11 +822,13 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             try {
               outcome = await search(request);
             } catch (error) {
+              if (currentSignal()?.aborted) throw error;
               // A server that drops away mid-search costs its own folder, not the whole answer.
               if (!scope.server || p) throw error;
               unreachable.push(`${scope.virtual} (${friendlyError(error)})`);
               continue;
             }
+            currentSignal()?.throwIfAborted();
             scanned += outcome.filesScanned;
             elapsedMs += outcome.elapsedMs;
             if (outcome.stoppedBecause) stopReasons.add(outcome.stoppedBecause);
@@ -1291,11 +1304,14 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               // A later turn in the same chat can reach Core before the page reports this
               // request-id mate. Wait only for that exact correlation, then re-run the same
               // ownership check; the numeric session id never becomes authority by itself.
-              await awaitFreshCallOrigin(
-                'write_stdin',
-                currentCall()?.startedAt ?? Date.now(),
-                IDENTITY_EVIDENCE_MS,
-                { exact: true, requestId: caller.requestId }
+              await raceAbort(
+                awaitFreshCallOrigin(
+                  'write_stdin',
+                  currentCall()?.startedAt ?? Date.now(),
+                  IDENTITY_EVIDENCE_MS,
+                  { exact: true, requestId: caller.requestId }
+                ),
+                currentSignal()
               );
               asking = execPrincipal();
               denied = execOwnershipFailure(input.session_id, asking);
@@ -1479,7 +1495,8 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
     inputSchema: z.object({}),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   })), async () => guard('usage', async () => {
-    const report = usageReport(reportedUsageLimits(), await readProviderUsage(), Date.now());
+    await ensureGeminiUsageLoaded();
+    const report = usageReport([...reportedUsageLimits(), ...reportedGeminiUsageLimits()], await readProviderUsage(), Date.now());
     return { content: [{ type: 'text', text: report.text }], structuredContent: report.structured };
   }));
 
@@ -1487,6 +1504,32 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
   // ----------------------------------------------------------------- agents
 
   if (reg.agentToolsExposed) registerAgentsTool(reg);
+}
+
+/** Races an async wait against an optional AbortSignal, cleaning up the listener on settle. */
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      promise.catch(() => undefined);
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      err => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
 }
 
 
@@ -1677,7 +1720,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           let postWaitAgents: AgentInfo[] | null = null;
           if (input.wait_ms && input.wait_ms > 0) {
             const waitCaller: Caller = { ...spawnCaller, runId };
-            await waitForCallerWorkerEvent(waitCaller, input.wait_ms);
+            await waitForCallerWorkerEvent(waitCaller, input.wait_ms, currentWaitSignal());
             await measureSleepingWorkers(waitCaller);
             try {
               const postStatus = statusForCaller(waitCaller);
@@ -1745,7 +1788,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
             if (currentCall()) currentCall()!.caller.runId = staged.sourceRunId;
             await recordAgentMessage(staged.message, 'sent', caller.conversationId);
             if (input.wait_ms && input.wait_ms > 0) {
-              await waitForCallerWorkerEvent({ ...caller, runId: staged.sourceRunId }, input.wait_ms);
+              await waitForCallerWorkerEvent({ ...caller, runId: staged.sourceRunId }, input.wait_ms, currentWaitSignal());
             }
             return {
               content: [{
@@ -1785,9 +1828,13 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
             const source = caller.conversationId ? await findSessionByConversation(caller.conversationId, { requireUnique: true }) : null;
             for (const item of effectiveItems) {
               if (item.to === PRIME_ID) continue;
+              currentSignal()?.throwIfAborted();
               const id = createHash('sha256').update(`${caller.conversationId}:${item.to}:${item.text}`).digest('hex').slice(0, 32);
-              const verdict = await checkAutomaticSend({ kind: 'worker-message', id, attempt: 1, text: item.text,
-                chat: { session: source?.id ?? null, project: source?.projectId ?? null, worker: item.to } });
+              const verdict = await raceAbort(
+                checkAutomaticSend({ kind: 'worker-message', id, attempt: 1, text: item.text,
+                  chat: { session: source?.id ?? null, project: source?.projectId ?? null, worker: item.to } }),
+                currentSignal()
+              );
               if (!verdict.allowed) {
                 return fail(verdict.answered
                   ? `The person's send check held this message to ${item.to}${verdict.reason ? `: ${verdict.reason}` : ''}. Nothing was queued.`
@@ -1814,7 +1861,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           let waitedSummary = '';
           if (input.wait_ms && input.wait_ms > 0) {
             const waitCaller: Caller = { ...caller, runId };
-            await waitForCallerWorkerEvent(waitCaller, input.wait_ms);
+            await waitForCallerWorkerEvent(waitCaller, input.wait_ms, currentWaitSignal());
             await measureSleepingWorkers(waitCaller);
             try {
               const postStatus = statusForCaller(waitCaller);
@@ -1906,7 +1953,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               ? GEMINI_PRIME_STATUS_AUTO_WAIT_MS
               : 0;
         if (effectiveWaitMs > 0) {
-          await waitForCallerWorkerEvent(caller, effectiveWaitMs);
+          await waitForCallerWorkerEvent(caller, effectiveWaitMs, currentSignal());
           await measureSleepingWorkers(caller);
           status = statusForCaller(caller);
         }
@@ -2053,12 +2100,15 @@ async function callerNow(startedAt: number, options: { exact?: boolean; runId?: 
   const resolved =
     base.conversationId ??
     requestCorrelation(base.requestId)?.conversationId ??
-    (allowRequest && requestOwnsTarget ? null : await awaitFreshCallOrigin('agents', startedAt, window, {
-      ...options,
-      // ChatGPT's own id for this request, when it sent one. It names the conversation
-      // outright, so two workers calling at the same moment are no longer a hard case.
-      requestId: base.requestId
-    }));
+    (allowRequest && requestOwnsTarget ? null : await raceAbort(
+      awaitFreshCallOrigin('agents', startedAt, window, {
+        ...options,
+        // ChatGPT's own id for this request, when it sent one. It names the conversation
+        // outright, so two workers calling at the same moment are no longer a hard case.
+        requestId: base.requestId
+      }),
+      currentSignal()
+    ));
   const caller: Caller = {
     ...base,
     conversationId: resolved,
@@ -2068,7 +2118,11 @@ async function callerNow(startedAt: number, options: { exact?: boolean; runId?: 
   if (call) call.caller.runId = options.runId;
   if (resolved) {
     const call = currentCall();
-    if (call) call.caller.conversationId = resolved;
+    if (call) {
+      call.caller.conversationId = resolved;
+      checkCallAbortForConversation(call, resolved);
+      currentSignal()?.throwIfAborted();
+    }
     const proof = requestCorrelation(base.requestId);
     if (proof?.conversationId === resolved) {
       caller.sessionId = proof.sessionId;
@@ -2994,6 +3048,6 @@ function boundedNumberedRead(
 
 export type { ToolResult };
 import { firstTaskRoot } from '../skill-access.js';
-import { reportedUsageLimits } from '../session/usage.js';
+import { ensureGeminiUsageLoaded, reportedGeminiUsageLimits, reportedUsageLimits } from '../session/usage.js';
 import { readProviderUsage } from '../provider-usage.js';
 import { usageReport } from '../usage-tool.js';

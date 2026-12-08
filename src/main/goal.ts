@@ -44,7 +44,7 @@
 
 import { requestBrowserDecision, authorizeBrowserHelperRetry } from './session/input.js';
 import { admitAgyTurn, probeAgyStatus } from './agy.js';
-import { reportedGeminiUsageLimits } from './session/usage.js';
+import { GEMINI_USAGE_STALE_MS, reportedGeminiUsageLimits } from './session/usage.js';
 import { normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
 import { GEMINI_ACCOUNT_TIERS } from '../shared/gemini-account-routing.js';
 import { normalizeGeminiSuccessorMap, resolveGeminiModel } from '../shared/gemini-models.js';
@@ -59,14 +59,14 @@ import type { GoalBackend } from '../shared/types.js';
 import { defaultConfig, getConfig } from './config.js';
 import { getChatModels, refreshForUnoffered } from './chat-models.js';
 import { DEFAULT_HELPER_CHAT_MODEL, resolveChatModel } from '../shared/chat-models.js';
-import type { ReasoningEffort } from '../shared/session.js';
+import type { ReasoningEffort, SessionSummary } from '../shared/session.js';
 import { writeDurableNow, writeDurableSnapshotSoon, writeDurableSoon } from './durable.js';
 import { goalHelperPromptLimit, noteGoalHelperUnanswered, resetGoalHelperSizeForTests } from './goal-helper-size.js';
 export { GOAL_HELPER_SIZE_STATE, restoreGoalHelperSize } from './goal-helper-size.js';
 import { logInfo, logWarn } from './logger.js';
 import { checkAutomaticSend, sendCheckRetryMs } from './send-check.js';
 import { getSecret, secretsRevision } from './secrets.js';
-import { findSessionByConversation, getSession, readEvents, readHandoff, readRecentEvents, turnHasMcpCall } from './session/store.js';
+import { findSessionByConversation, getSession, readEvents, readHandoff, readRecentEvents, turnHasMcpCall, turnInActiveMcpChain } from './session/store.js';
 import { foldProgress } from '../shared/session.js';
 import { modelFacingText } from '../shared/content-reference.js';
 import { supportsFinishAutomation } from '../shared/finish.js';
@@ -408,6 +408,8 @@ interface GoalDraft extends Omit<GoalDraftView, 'retryable'> {
   settledAt: number;
   /** Set once the page has been told to type this, so it can never be typed twice. */
   acknowledged: boolean;
+  /** Latched synchronously on the first eligible send ACK so concurrent/replayed ACKs never double-mint a Gemini Prime lease. */
+  primeLeaseConsumed?: boolean;
   work: Promise<void> | null;
   abort: AbortController | null;
 }
@@ -418,7 +420,18 @@ function protocolFor(request: Pick<GoalRequest, 'mode' | 'shorter'>): string {
   return request.shorter ? `${protocol} ${REPLY_SHORTER_RULE}` : protocol;
 }
 /** Chats whose last helper message failed as reply_too_long; cleared by the next one that fits. */
+const TOO_LONG_REPLIES_MAX = 512;
 const tooLongReplies = new Set<string>();
+
+function markTooLongReply(conversationId: string): void {
+  tooLongReplies.delete(conversationId);
+  tooLongReplies.add(conversationId);
+  while (tooLongReplies.size > TOO_LONG_REPLIES_MAX) {
+    const oldest = tooLongReplies.values().next().value;
+    if (oldest === undefined) break;
+    tooLongReplies.delete(oldest);
+  }
+}
 
 export interface GoalChange {
   conversationId?: string;
@@ -705,7 +718,8 @@ export async function acceptGoalReplyNow(input: {
 }): Promise<void> {
   if (!input.handledOnly && await astraFinishOnly(input.sessionId, input.conversationId)) return;
   if (input.silenceSourceTurnId &&
-      !await turnHasMcpCall(input.sessionId, input.conversationId, input.silenceSourceTurnId)) return;
+      !await turnHasMcpCall(input.sessionId, input.conversationId, input.silenceSourceTurnId) &&
+      !await turnInActiveMcpChain(input.sessionId, input.conversationId, input.silenceSourceTurnId)) return;
   const superseded = (): boolean => {
     const latest = goalReplies.get(input.conversationId);
     return latest?.replyId === input.replyId || (!!latest && latest.eventSeq > input.eventSeq);
@@ -814,7 +828,7 @@ export async function automaticLoopHasMcpWork(sessionId: string, conversationId:
   const session = await getSession(sessionId);
   if (session?.conversationId !== conversationId) return false;
   const source = await goalReplySourceTurn(sessionId, turnId);
-  return !!source && await turnHasMcpCall(sessionId, conversationId, source);
+  return !!source && (await turnHasMcpCall(sessionId, conversationId, source) || await turnInActiveMcpChain(sessionId, conversationId, source));
 }
 
 /** Older restored automatic debt has no exemption; URL/reply-id prefixes grant none. */
@@ -1490,6 +1504,49 @@ export async function ackGoalDraftNow(
 }
 
 /**
+ * Single-use Gemini Prime lease authority for `/goal/ack`.
+ *
+ * Ordinary `ackGoalDraft` / `ackGoalDraftNow` remain idempotent so retryable browser receipts
+ * still settle cleanly. Only the first non-expired, genuinely ready draft acknowledged by the
+ * owning tab with valid document proof may mint a Gemini Prime lease; `primeLeaseConsumed` is
+ * latched synchronously before any await so concurrent or replayed ACKs can never double-mint.
+ */
+export async function ackGoalDraftForSendNow(
+  conversationId: string,
+  token: string,
+  clientId: string,
+  sentProof?: { tab: number; documentId: string; navigationEpoch: number }
+): Promise<{ acknowledged: boolean; grantPrimeLease: boolean; sessionId: string | null; turnId: string | null; settledAt: number }> {
+  const draft = drafts.get(conversationId);
+  if (draft) expireDraftPayload(draft);
+  const grantPrimeLease = Boolean(
+    draft &&
+    draft.token === token &&
+    !draft.acknowledged &&
+    !draft.primeLeaseConsumed &&
+    draft.stage === 'ready' &&
+    draft.reply.trim().length > 0 &&
+    clientId.length > 0 &&
+    draft.clientId === clientId &&
+    sentProof !== undefined &&
+    clientId === String(sentProof.tab) &&
+    sentProof.documentId.length > 0 &&
+    Number.isInteger(sentProof.navigationEpoch) &&
+    sentProof.navigationEpoch >= 0
+  );
+  if (grantPrimeLease && draft) draft.primeLeaseConsumed = true;
+  const acknowledged = ackGoalDraft(conversationId, token, clientId);
+  if (acknowledged) await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());
+  return {
+    acknowledged,
+    grantPrimeLease: acknowledged && grantPrimeLease,
+    sessionId: draft?.sessionId ?? null,
+    turnId: draft?.turnId ?? null,
+    settledAt: draft?.settledAt || Date.now()
+  };
+}
+
+/**
  * Revoke attempts made under replaced settings; pending source work survives.
  * Only an explicit master Off also discharges all automatic reply obligations.
  */
@@ -1894,7 +1951,18 @@ interface GoalRequest {
  * Kept for this run of the app, per endpoint and model.
  */
 type GoalResponseFormat = 'json_schema' | 'json_object' | 'none';
+const CUSTOM_RESPONSE_FORMATS_MAX = 256;
 const customResponseFormats = new Map<string, GoalResponseFormat>();
+
+function rememberCustomResponseFormat(formatKey: string, format: GoalResponseFormat): void {
+  customResponseFormats.delete(formatKey);
+  customResponseFormats.set(formatKey, format);
+  while (customResponseFormats.size > CUSTOM_RESPONSE_FORMATS_MAX) {
+    const oldest = customResponseFormats.keys().next().value;
+    if (oldest === undefined) break;
+    customResponseFormats.delete(oldest);
+  }
+}
 /** A refusal of the format, however it is worded ("response_format", "Response format", "JSON-schema"). */
 const FORMAT_REFUSED = /response[ _-]?format|json[ _-]?schema|json[ _-]?object|structured[ _-]?outputs?/i;
 /** The shape in words, when no schema carries it; Loop's never offers "stop" (its protocol forbids it). */
@@ -1959,9 +2027,10 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
     const highGeminiQuota =
       tempPref === 'prime' &&
       sourceProvider === 'gemini' &&
+      (cfg.ui as { goalAgyHighQuotaOffload?: boolean }).goalAgyHighQuotaOffload === true &&
       cfg.ui.agyEnabled === true &&
       (() => {
-        const used = activeGeminiFiveHourUsedPercent();
+        const used = activeGeminiFiveHourUsedPercent(sourceSession);
         return used !== null && used >= 80;
       })();
     if (helperProvider === 'agy' || highGeminiQuota) {
@@ -2119,7 +2188,7 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
       const next: GoalResponseFormat = format === 'json_schema' ? 'json_object' : 'none';
       logInfo(`goal: the custom endpoint refused response_format ${format} (${error}); asking with ${next === 'none' ? 'no response_format' : next} and the JSON in words`);
       format = next;
-      customResponseFormats.set(formatKey, format);
+      rememberCustomResponseFormat(formatKey, format);
       response = await send();
       continue;
     }
@@ -2191,20 +2260,37 @@ function isGeminiOwnerPaired(): boolean {
     mainGeminiBrowserOwner.listSlots().some(slot => slot.valid);
 }
 
-function activeGeminiFiveHourUsedPercent(now = Date.now()): number | null {
-  const activeSlotId = mainGeminiBrowserOwner.selectedSlot();
-  const fiveHour = reportedGeminiUsageLimits().filter(
+export function activeGeminiFiveHourUsedPercent(sourceSession?: SessionSummary | null, now = Date.now()): number | null {
+  const convId = sourceSession?.conversationId ?? '';
+  const boundSlotId =
+    (convId ? sourceSession?.geminiConversationSlots?.[convId] : undefined) ??
+    sourceSession?.geminiSlotId ??
+    null;
+  let targetSlotId: string | null = boundSlotId;
+  if (!targetSlotId) {
+    const validSlots = mainGeminiBrowserOwner.listSlots(now).filter(slot => slot.valid);
+    const selectedSlotId = mainGeminiBrowserOwner.selectedSlot();
+    if (selectedSlotId && validSlots.length <= 1 && (validSlots.length === 0 || validSlots[0]!.id === selectedSlotId)) {
+      targetSlotId = selectedSlotId;
+    }
+  }
+  if (!targetSlotId) return null;
+  const fiveHour = reportedGeminiUsageLimits(now).filter(
     entry =>
       entry.scope === 'gemini' &&
       entry.windowSeconds === 18_000 &&
       typeof entry.usedPercent === 'number' &&
       Number.isFinite(entry.usedPercent) &&
+      typeof entry.observedAt === 'number' &&
+      Number.isFinite(entry.observedAt) &&
+      now - entry.observedAt <= GEMINI_USAGE_STALE_MS &&
       (entry.resetAt === null || entry.resetAt > now)
   );
   if (fiveHour.length === 0) return null;
-  const matched = activeSlotId
-    ? (fiveHour.find(entry => entry.slotId === activeSlotId) ?? fiveHour.find(entry => entry.slotId === null))
-    : fiveHour[0];
+  if (!boundSlotId && fiveHour.some(entry => entry.slotId !== null && entry.slotId !== targetSlotId)) {
+    return null;
+  }
+  const matched = fiveHour.find(entry => entry.slotId === targetSlotId);
   return matched?.usedPercent ?? null;
 }
 
@@ -2374,7 +2460,7 @@ async function run(draft: GoalDraft): Promise<void> {
     // Logged like the exception path below. Ten rate limits in a row on 2026-09-02 left no
     // trace in app.log because a provider's refusal is an answer, not an exception.
     if (decision.action === 'http' || decision.action === 'invalid') {
-      if (decision.error === 'reply_too_long') tooLongReplies.add(draft.conversationId);
+      if (decision.error === 'reply_too_long') markTooLongReply(draft.conversationId);
       logWarn(`goal: draft for ${draft.conversationId} failed — ${decision.error}${decision.error === 'reply_too_long' ? '; the next draft for this chat asks for a shorter message' : ''}`);
       return settle(draft, 'failed', decision.error);
     }
@@ -2441,7 +2527,7 @@ async function run(draft: GoalDraft): Promise<void> {
       : detail === 'reply_too_long' || detail === 'stream_record_too_long' || detail.startsWith('goal_browser_')
         ? detail
         : `request_failed: ${detail}`;
-    if (failure === 'reply_too_long') tooLongReplies.add(draft.conversationId);
+    if (failure === 'reply_too_long') markTooLongReply(draft.conversationId);
     // A timeout names the limit that ended it: it differs by helper and reasoning effort (#2033).
     const limit = abort.signal.reason?.name === 'TimeoutError'
       ? ` (the ${limitMs / 60_000}-minute limit for the ${draft.backend} helper${effort ? ` at ${effort} reasoning` : ''})`
@@ -2493,9 +2579,14 @@ export async function draftFastFollowup(sessionId: string, signal: AbortSignal =
   const objective = goalObjectiveFor(session.conversationId);
   const { listInputs } = await import('./session/input.js');
   const inputs = await listInputs();
+  const automaticIds = new Set(inputs.filter(input => input.sessionId === sessionId && input.finishOwner).map(input => input.id));
+  let firstUserEventPromise: Promise<FirstUserMessageEvent | null> | null = null;
+  const getFirstUserEvent = (): Promise<FirstUserMessageEvent | null> =>
+    (firstUserEventPromise ??= findFirstUserMessageEvent(sessionId, automaticIds));
+  const sharedReadCache = { preloadedInputs: inputs, getFirstUserEvent };
   const appInput = inputs.filter(entry => entry.sessionId === sessionId && entry.purpose !== 'decision' && !entry.finishOwner &&
     ['tool', 'sent'].includes(entry.state)).slice(-5).map(entry => entry.text);
-  const messages = preparedMessages ?? await conversationMessages(sessionId, appInput);
+  const messages = preparedMessages ?? await conversationMessages(sessionId, appInput, new Set(), sharedReadCache);
   if (!objective && !messages.some(message => message.role === 'user')) throw new Error('No recorded user request is available for Goal');
   const prompt = mode === 'loop' ? settings.loopPrompt : objective ? settings.objectivePrompt : settings.prompt;
   const decision = backend === 'templates'
@@ -2503,7 +2594,7 @@ export async function draftFastFollowup(sessionId: string, signal: AbortSignal =
     : await requestDrivingDecision({ sourceSessionId: sessionId, backend, endpoint, reasoning: settings.reasoning, key: key ?? '', model: settings.model, mode,
     system: objective ? [prompt, goalObjectiveMessage(objective)] : [prompt],
     messages,
-    original: await originalRequestBlock(sessionId, messages),
+    original: await originalRequestBlock(sessionId, messages, sharedReadCache),
     trailer: mode === 'loop' ? GOAL_LOOP_TRAILER : objective ? GOAL_OBJECTIVE_TRAILER : GOAL_SYSTEM_TRAILER, signal, publish })
       .catch(error => {
         if (signal.aborted && signal.reason?.name === 'TimeoutError') throw nativeGoalFailure('timeout_or_cancelled: Goal request timed out', backend);
@@ -3028,12 +3119,29 @@ function clipOriginalRequest(text: string, limit: number): string {
   return text.slice(0, head) + marker(tail - head) + text.slice(tail);
 }
 
-async function originalRequestBlock(sessionId: string, messages: readonly ChatMessage[]): Promise<string | undefined> {
-  const { listInputs } = await import('./session/input.js');
-  const automaticIds = new Set((await listInputs()).filter(input => input.sessionId === sessionId && input.finishOwner).map(input => input.id));
-  const represented = await firstUserMessage(sessionId, automaticIds);
+type GoalInputSnapshot = Awaited<ReturnType<typeof import('./session/input.js').listInputs>>;
+type FirstUserMessageEvent = Extract<Awaited<ReturnType<typeof readEvents>>[number], { kind: 'user_message' }>;
+interface GoalConversationReadCache {
+  preloadedInputs?: GoalInputSnapshot;
+  getFirstUserEvent?: () => Promise<FirstUserMessageEvent | null>;
+}
+
+async function originalRequestBlock(
+  sessionId: string,
+  messages: readonly ChatMessage[],
+  cache?: GoalConversationReadCache
+): Promise<string | undefined> {
+  let event: FirstUserMessageEvent | null;
+  if (cache?.getFirstUserEvent) {
+    event = await cache.getFirstUserEvent();
+  } else {
+    const inputs = cache?.preloadedInputs ?? await (await import('./session/input.js')).listInputs();
+    const automaticIds = new Set(inputs.filter(input => input.sessionId === sessionId && input.finishOwner).map(input => input.id));
+    event = await findFirstUserMessageEvent(sessionId, automaticIds);
+  }
+  const represented = formatFirstUserMessage(event);
   if (represented && messages.some(message => message.role === 'user' && message.origin !== 'automatic' && message.content.trim() === represented.content)) return undefined;
-  const first = await firstUserMessage(sessionId, automaticIds, MAX_ORIGINAL_REQUEST_CHARS);
+  const first = formatFirstUserMessage(event, MAX_ORIGINAL_REQUEST_CHARS);
   return first
     ? 'Original request (reference): the first user message of this chat. It may be shortened; omissions do not prove completion. Judge against its requirements, not only the saved objective or a later summary:\n\n' + first.content
     : undefined;
@@ -3047,10 +3155,17 @@ async function originalRequestBlock(sessionId: string, messages: readonly ChatMe
 /** Positive-only compatibility proof for sessions resumed before committed provenance existed. */
 const legacyCommittedResumeCache = new Map<string, string>();
 
-async function firstUserMessage(sessionId: string, automaticIds: ReadonlySet<string>, originalLimit?: number): Promise<ChatMessage | null> {
+async function findFirstUserMessageEvent(
+  sessionId: string,
+  automaticIds: ReadonlySet<string>
+): Promise<FirstUserMessageEvent | null> {
   const references = await readEvents(sessionId, { kinds: ['user_message'], limit: MAX_CONTEXT_MESSAGES });
-  const event = references.find(event => event.kind === 'user_message' && (!event.inputId || !automaticIds.has(event.inputId)));
-  if (!event || event.kind !== 'user_message') return null;
+  const event = references.find(entry => entry.kind === 'user_message' && (!entry.inputId || !automaticIds.has(entry.inputId)));
+  return event && event.kind === 'user_message' ? event : null;
+}
+
+function formatFirstUserMessage(event: FirstUserMessageEvent | null, originalLimit?: number): ChatMessage | null {
+  if (!event) return null;
   const raw = event.authoredText ?? userPromptText(event.message.text) ?? event.message.text;
   let content = originalLimit === undefined ? clip(raw, MAX_USER_MESSAGE_CHARS) : clipOriginalRequest(raw, originalLimit);
   if (originalLimit !== undefined && event.authoredText === undefined && event.message.truncated) {
@@ -3059,6 +3174,10 @@ async function firstUserMessage(sessionId: string, automaticIds: ReadonlySet<str
   if (!content) return null;
   const message: ChatMessage = { role: 'user', content };
   return message;
+}
+
+async function firstUserMessage(sessionId: string, automaticIds: ReadonlySet<string>, originalLimit?: number): Promise<ChatMessage | null> {
+  return formatFirstUserMessage(await findFirstUserMessageEvent(sessionId, automaticIds), originalLimit);
 }
 
 /**
@@ -3115,15 +3234,23 @@ async function committedResumeHandoffId(
  * never enter this projection, including for older installs with includeToolCalls enabled.
  * That legacy preference now controls handoff briefs only. Finish uses this same projection.
  */
-export async function conversationMessages(sessionId: string, deliveredInput: readonly string[] = [], excludedInputIds: ReadonlySet<string> = new Set()): Promise<ChatMessage[]> {
+export async function conversationMessages(
+  sessionId: string,
+  deliveredInput: readonly string[] = [],
+  excludedInputIds: ReadonlySet<string> = new Set(),
+  cache?: GoalConversationReadCache
+): Promise<ChatMessage[]> {
   const recentLimit = MAX_CONTEXT_MESSAGES * 2;
-  const { listInputs } = await import('./session/input.js');
+  const loadInputs = (): Promise<GoalInputSnapshot> =>
+    cache?.preloadedInputs
+      ? Promise.resolve(cache.preloadedInputs)
+      : import('./session/input.js').then(({ listInputs }) => listInputs());
   const [recent, userReferences, inputs, toolCalls] = await Promise.all([
     readRecentEvents(sessionId, recentLimit, {
       kinds: ['user_message', 'assistant_message', 'progress']
     }),
     readRecentEvents(sessionId, MAX_CONTEXT_MESSAGES, { kinds: ['user_message'] }),
-    listInputs(),
+    loadInputs(),
     readRecentEvents(sessionId, MAX_TOOL_CALLS_COUNTED, { kinds: ['tool_call'] })
   ]);
   // Only how many CoS calls each turn made. Without it the helper cannot tell "ran the
@@ -3225,7 +3352,9 @@ export async function conversationMessages(sessionId: string, deliveredInput: re
   let firstUserAt = ordered.findIndex((message) => message.role === 'user' && message.origin !== 'automatic');
   let firstUser = firstUserAt >= 0 ? ordered[firstUserAt]! : null;
   if (recent.length >= recentLimit || userReferences.length >= MAX_CONTEXT_MESSAGES) {
-    const original = await firstUserMessage(sessionId, automaticIds);
+    const original = cache?.getFirstUserEvent
+      ? formatFirstUserMessage(await cache.getFirstUserEvent())
+      : await firstUserMessage(sessionId, automaticIds);
     if (original) {
       firstUser = original;
       // Equality by content is sufficient for the outgoing ChatMessage projection. If the

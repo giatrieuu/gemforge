@@ -28,6 +28,7 @@ import { workerBrief, workerOwnTask } from '../shared/worker-brief.js';
 import { getChatModels, refreshForUnoffered } from './chat-models.js';
 import { resolveChatModel, type ChatModelOption } from '../shared/chat-models.js';
 import { logInfo, logWarn } from './logger.js';
+import { abortRunningToolWaits } from './mcp/call-context.js';
 import { inheritWorkspace, releasePrimeWorkspace, bindAgentWorkspace } from './workspace.js';
 import { requestCorrelation } from './session/correlation.js';
 import { getSession, findSessionByConversation, recordWorkerAssignment } from './session/store.js';
@@ -1618,8 +1619,14 @@ export function waitForCallerWorkerEvent(
         clearTimeout(timer);
         timer = null;
       }
-      offChange?.();
-      offEnd?.();
+      if (offChange) {
+        offChange();
+        offChange = null;
+      }
+      if (offEnd) {
+        offEnd();
+        offEnd = null;
+      }
       signal?.removeEventListener('abort', onAbort);
       resolve({ waitedMs: Math.max(0, Date.now() - startedAt), reason });
     };
@@ -1659,10 +1666,18 @@ export function waitForCallerWorkerEvent(
 
     offChange = onSwarmChange(check);
     offEnd = onSwarmEnd(() => check());
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    timer = setTimeout(() => finish('timeout'), boundedMs);
-    timer.unref?.();
+    if (signal) {
+      if (signal.aborted) {
+        finish('aborted');
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     check();
+    if (!settled) {
+      timer = setTimeout(() => finish('timeout'), boundedMs);
+      timer.unref?.();
+    }
   });
 }
 
@@ -2024,6 +2039,8 @@ function endRun(run: Run, reason: string): void {
   markSwarmIndexDirty();
   for (const worker of retired) { consecutiveWakeFailures.delete(worker.conversationId); transientWakeRetries.delete(worker.conversationId); }
   logInfo(`multi-agent: ended run ${what} — ${reason}`);
+  if (run.primeConversationId) abortRunningToolWaits(run.primeConversationId);
+  for (const worker of retired) abortRunningToolWaits(worker.conversationId);
   for (const listener of endListeners) listener(reason, retired, run.runId);
   announceRetired(retired.map((worker) => worker.conversationId));
 }
@@ -5042,12 +5059,23 @@ export function noteAgentAlive(
   source: 'call' | 'page' | 'turn' | 'output' = 'call',
   at = Date.now()
 ): AliveResult | null {
-  const primeRuns = conversationId ? [...runs.values()].filter(owner => owner.primeConversationId === conversationId) : [];
+  if (!conversationId || runs.size === 0) return null;
+  const primeRuns = [...runs.values()].filter(owner => owner.primeConversationId === conversationId);
   if (primeRuns.length) {
+    const now = Date.now();
     let revived = false;
     for (const owner of primeRuns) {
       const prime = owner.agents.get(PRIME_ID)!;
-      prime.info.lastSeenAt = Date.now();
+      if (
+        owner.primeGoneAt === null &&
+        prime.info.state === 'active' &&
+        typeof prime.info.lastSeenAt === 'number' &&
+        now - prime.info.lastSeenAt < 5_000
+      ) {
+        prime.info.lastSeenAt = now;
+        continue;
+      }
+      prime.info.lastSeenAt = now;
       if (owner.primeGoneAt !== null || prime.info.state === 'detached') {
         owner.primeGoneAt = null;
         prime.info.state = 'active';
@@ -5059,7 +5087,7 @@ export function noteAgentAlive(
     return { agentId: PRIME_ID, revived, report: null };
   }
   const run = runForConversation(conversationId);
-  if (!run || !conversationId) return null;
+  if (!run) return null;
   const agent = boundAgent(conversationId);
   if (!agent) return null;
   if (nativeRevivalUncertain(agent)) return { agentId: agent.info.id, revived: false, report: null };
@@ -5083,6 +5111,16 @@ export function noteAgentAlive(
       changed();
       return { agentId: agent.info.id, revived: true, report: null };
     }
+    return { agentId: agent.info.id, revived: false, report: null };
+  }
+  // Hot-path liveness heartbeat: an already-active worker seen within the last 5s updates
+  // `lastSeenAt` in place without scanning queues or triggering a critical full-swarm persist.
+  if (
+    agent.info.state === 'active' &&
+    typeof agent.info.lastSeenAt === 'number' &&
+    now - agent.info.lastSeenAt < 5_000
+  ) {
+    agent.info.lastSeenAt = Math.max(agent.info.lastSeenAt, Math.min(now, at));
     return { agentId: agent.info.id, revived: false, report: null };
   }
   // A sleeping worker's *page* is not evidence that it is working. Its tab stays open after
@@ -5920,6 +5958,7 @@ export function pauseSwarmForDisable(reason = 'multi-agent mode was turned off')
   }
 
   parked = parkRun(run, reason) || parked;
+  if (run.primeConversationId) abortRunningToolWaits(run.primeConversationId);
   }
   for (const dormant of dormantRuns.values()) {
     for (const agent of dormant.agents.values()) {
@@ -5990,6 +6029,7 @@ export function clearAgent(id: string, runId?: string): ClearResult {
       'without it, or spawn a replacement worker if the work still needs doing.', {}, run?.runId
   );
   if (outcome) {
+    if (agent.info.conversationId) abortRunningToolWaits(agent.info.conversationId);
     retireManagedWorktreeCleanupOffers([agent], 'cleared');
     changed();
   }
@@ -6763,8 +6803,17 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
   return { agents, repaired };
 }
 
+const agentResetHooks = new Set<() => void>();
+
+/** Registers a module-local cache cleanup hook invoked synchronously by `resetAgentsForTests()`. */
+export function onAgentsReset(hook: () => void): () => void {
+  agentResetHooks.add(hook);
+  return () => agentResetHooks.delete(hook);
+}
+
 /** Test seam: forgets everything without touching disk. */
 export function resetAgentsForTests(): void {
+  for (const hook of agentResetHooks) hook();
   requestOwnerEpoch++;
   requestOwnerRecovery = null;
   requestOwnerRecoveryAgain = false;

@@ -248,6 +248,8 @@ export interface UiPrefs {
   projectLock?: boolean;
   /** Which browser provider opens Temporary Chat for Goal, Loop and Plan when Separate Temporary Chat is selected. */
   goalTemporaryProvider?: GoalTemporaryProvider;
+  /** Optional opt-in: offload Gemini Goal temporary helper to AGY Plan when Gemini quota is high (>= 80%). */
+  goalAgyHighQuotaOffload?: boolean;
   /** Maintenance may reuse existing tabs but cannot open helpers or missing chats. */
   browserOnly?: boolean;
   backgroundChats?: boolean;

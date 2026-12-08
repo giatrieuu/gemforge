@@ -1,6 +1,6 @@
 /** Read-only validation of an explicitly selected Chrome profile. Never open a browser. */
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, type BigIntStats, type Stats } from 'node:fs';
 import path from 'node:path';
 import type { GeminiAccountTier } from '../shared/gemini-account-routing.js';
 
@@ -12,6 +12,18 @@ const EXT_PROFILE_CACHE_MAX = 32;
 const EXT_PROFILE_NEGATIVE_TTL_MS = 30_000;
 const extProfileCache = new Map<string, { value: string | null; expiresAt: number }>();
 
+const CHECKED_DIR_CACHE_MAX = 64;
+const CHECKED_DIR_TTL_MS = 2_000;
+const checkedDirCache = new Map<string, { expiresAt: number }>();
+
+function checkedDirCacheKey(location: string, platform: NodeJS.Platform): string {
+  return `${platform}\0${platform === 'win32' ? location.toLowerCase() : location}`;
+}
+
+function invalidateCheckedDirectory(location: string, platform: NodeJS.Platform): void {
+  checkedDirCache.delete(checkedDirCacheKey(location, platform));
+}
+
 /** Direct Chrome profile folder name allowed for GemForge; protects CoS Profile 3/7 identities. */
 export function isAllowedChromeProfileDirectory(dir: unknown): dir is string {
   return typeof dir === 'string' && CHROME_PROFILE_DIR_PATTERN.test(dir) && !PROTECTED_COS_PROFILES.has(dir);
@@ -20,6 +32,7 @@ export function isAllowedChromeProfileDirectory(dir: unknown): dir is string {
 /** Test-only reset for the bounded extension-origin -> Chrome profile directory cache. */
 export function resetChromeProfileLookupCacheForTest(): void {
   extProfileCache.clear();
+  checkedDirCache.clear();
 }
 
 /**
@@ -52,8 +65,17 @@ export function findChromeProfileForExtensionBrowserId(
     const root = chromeDataRoot(env);
     if (!root || !checkedDirectory(root, platform)) return null;
     const registryPath = path.join(root, 'Local State');
-    const regStat = lstatSync(registryPath);
-    if (regStat.isSymbolicLink() || !regStat.isFile() || regStat.size > 8 * 1024 * 1024) return null;
+    let regStat: Stats;
+    try {
+      regStat = lstatSync(registryPath);
+    } catch {
+      invalidateCheckedDirectory(root, platform);
+      return null;
+    }
+    if (regStat.isSymbolicLink() || !regStat.isFile() || regStat.size > 8 * 1024 * 1024) {
+      invalidateCheckedDirectory(root, platform);
+      return null;
+    }
     const state: unknown = JSON.parse(readFileSync(registryPath, 'utf8'));
     if (!state || typeof state !== 'object') return null;
     const infoCache = (state as { profile?: { info_cache?: Record<string, unknown> } }).profile?.info_cache;
@@ -152,8 +174,26 @@ function samePath(a: string, b: string, platform: NodeJS.Platform): boolean {
 }
 
 function checkedDirectory(location: string, platform: NodeJS.Platform): boolean {
-  return !lstatSync(location).isSymbolicLink() && statSync(location).isDirectory() &&
-    samePath(realpathSync.native(location), location, platform);
+  const key = checkedDirCacheKey(location, platform);
+  const now = Date.now();
+  const cached = checkedDirCache.get(key);
+  if (cached && cached.expiresAt > now) return true;
+  if (cached) checkedDirCache.delete(key);
+  let ok = false;
+  try {
+    ok = !lstatSync(location).isSymbolicLink() && statSync(location).isDirectory() &&
+      samePath(realpathSync.native(location), location, platform);
+  } catch {
+    ok = false;
+  }
+  if (ok) {
+    if (checkedDirCache.size >= CHECKED_DIR_CACHE_MAX) {
+      const oldest = checkedDirCache.keys().next().value;
+      if (oldest !== undefined) checkedDirCache.delete(oldest);
+    }
+    checkedDirCache.set(key, { expiresAt: now + CHECKED_DIR_TTL_MS });
+  }
+  return ok;
 }
 
 function chromeDataRoot(env: ChromeProfileEnvironment): string | null {
@@ -196,6 +236,7 @@ export function localStateParseCountForTests(): number {
 /** Test seam clearing the in-memory `Local State` stat-keyed cache. */
 export function resetLocalStateCacheForTests(): void {
   localStateCache.clear();
+  checkedDirCache.clear();
   localStateParseCount = 0;
 }
 
@@ -267,8 +308,18 @@ export function verifiedApprovedChromeProfile(
     if (!samePath(path.dirname(resolved), root, platform) ||
         !checkedDirectory(root, platform) || !checkedDirectory(resolved, platform)) return null;
     const registryPath = path.join(root, 'Local State');
-    const stat = lstatSync(registryPath, { bigint: true });
+    let stat: BigIntStats;
+    try {
+      stat = lstatSync(registryPath, { bigint: true });
+    } catch {
+      invalidateCheckedDirectory(root, platform);
+      invalidateCheckedDirectory(resolved, platform);
+      localStateCache.delete(registryPath);
+      return null;
+    }
     if (stat.isSymbolicLink() || !stat.isFile() || stat.size < 0n || stat.size > MAX_LOCAL_STATE_BYTES) {
+      invalidateCheckedDirectory(root, platform);
+      invalidateCheckedDirectory(resolved, platform);
       localStateCache.delete(registryPath);
       return null;
     }

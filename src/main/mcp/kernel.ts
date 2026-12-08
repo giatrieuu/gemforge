@@ -27,7 +27,7 @@ import { WINDOWS_COMPUTER_STATE_INPUT_METHODS } from '../../shared/windows-compu
 
 import { rawPromises as fs } from '../rawfs.js';
 import { randomUUID } from 'node:crypto';
-import { beginToolTiming, inboundRequestId, inboundPublication, inboundProviderRequest, inboundIsLocalBridge } from './inbound.js';
+import { beginToolTiming, inboundRequestId, inboundPublication, inboundProviderRequest, inboundIsLocalBridge, inboundSignal } from './inbound.js';
 import { McpServer, type ServerContext } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import type { Capabilities, RemoteFolder, Root } from '../../shared/types.js';
@@ -95,6 +95,7 @@ import {
 import type { SurfaceId } from './surfaces.js';
 import { noteServedRequest } from '../connector-identity.js';
 import {
+  checkCallAbortForConversation,
   currentCall,
   emptyEvidence,
   noteOutcome,
@@ -328,9 +329,25 @@ async function withIdentityRecoveredNotice(context: CallContext, result: ToolRes
   return { ...result, content: [...result.content, { type: 'text', text }] };
 }
 
+function isAbortError(err: unknown): boolean {
+  if (err instanceof Error) {
+    if (err.name === 'AbortError') return true;
+    if (
+      err.message === 'client_disconnected' ||
+      err.message === 'conversation_interrupted' ||
+      err.message === 'server_stopping' ||
+      err.message === 'tool_waits_aborted'
+    ) {
+      return true;
+    }
+  }
+  return (err as { code?: unknown } | null)?.code === 'ABORT_ERR';
+}
+
 /** Maps runtime errors to short model-facing text without ever exposing real paths. */
 export function friendlyError(err: unknown): string {
   if (err instanceof SandboxError || err instanceof ComputerError) return err.message;
+  if (isAbortError(err)) return err instanceof Error && err.message ? err.message : 'Request cancelled';
   const code = (err as NodeJS.ErrnoException).code;
   if (code === 'ENOENT') return 'Not found';
   if (code === 'EACCES' || code === 'EPERM') return 'Access denied by the operating system';
@@ -410,7 +427,8 @@ export async function guard(name: string, fn: () => Promise<ToolResult>): Promis
       err instanceof ComputerError ||
       err instanceof FsOpError ||
       err instanceof ExecError ||
-      err instanceof AgentError
+      err instanceof AgentError ||
+      isAbortError(err)
     ) {
       noteOutcomeSafely('tool_rejected');
       logInfo(`tool ${name} rejected in ${elapsed} ms: ${message}`);
@@ -430,6 +448,38 @@ function noteOutcomeSafely(outcome: ToolOutcome): void {
   } catch {
     /* no call context: nothing to record against */
   }
+}
+
+async function awaitOriginOrAbort(
+  context: CallContext,
+  tool: string,
+  after: number,
+  within: number,
+  options: { exact?: boolean; requestId?: string | null }
+): Promise<string | null> {
+  const transport = context.signal;
+  const interrupt = context.interruptController?.signal;
+  if (transport?.aborted || interrupt?.aborted) return null;
+  const wait = awaitFreshCallOrigin(tool, after, within, options);
+  const sig = transport && interrupt ? AbortSignal.any([transport, interrupt]) : (transport ?? interrupt);
+  if (!sig) return wait;
+  return new Promise<string | null>((resolve, reject) => {
+    const onAbort = (): void => {
+      wait.catch(() => undefined);
+      resolve(null);
+    };
+    sig.addEventListener('abort', onAbort, { once: true });
+    wait.then(
+      value => {
+        sig.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      err => {
+        sig.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
 }
 
 /**
@@ -464,10 +514,21 @@ function setCallerConversation(context: CallContext, conversationId: string | nu
   const exact = conversationId ? requestCorrelation(context.caller.requestId) : null;
   context.caller.sessionId = exact?.conversationId === conversationId ? exact.sessionId : null;
   context.caller.providerSessionAnchor = exact?.conversationId === conversationId ? exact.providerSessionAnchor : undefined;
+  checkCallAbortForConversation(context, conversationId);
 }
 
-/** The only SDK handler context field this layer consumes; request identity comes from ingress ALS. */
-type McpCallContext = Pick<ServerContext, 'sessionId'>;
+/** The only SDK handler context fields this layer consumes; request identity comes from ingress ALS. */
+type McpCallContext = Pick<ServerContext, 'sessionId'> & {
+  mcpReq?: Pick<ServerContext['mcpReq'], 'signal'>;
+};
+
+function transportSignalOf(mcpCtx: McpCallContext | undefined): AbortSignal | undefined {
+  const mcpSig = mcpCtx?.mcpReq?.signal;
+  const httpSig = inboundSignal();
+  if (!mcpSig) return httpSig;
+  if (!httpSig || mcpSig === httpSig) return mcpSig;
+  return AbortSignal.any([mcpSig, httpSig]);
+}
 
 /**
  * ChatGPT's id for this request, from `x-request-id`, without the per-attempt suffix.
@@ -696,7 +757,8 @@ export async function dispatch(
   surface: SurfaceId,
   run: () => Promise<ToolResult>,
   parent?: CallContext,
-  setupProfileId: string | null = null
+  setupProfileId: string | null = null,
+  signal?: AbortSignal
 ): Promise<ToolResult> {
   // The context is built here, one layer out from where the work happens, because the
   // compaction barrier asks about the whole request and not just the handler. A call is
@@ -704,6 +766,8 @@ export async function dispatch(
   // recorded, and while its result is on the way back — and a handoff written in any of
   // those gaps describes a machine that has not finished changing. The counter therefore
   // opens with the request and closes with it.
+  const transportSignal = parent?.signal ?? signal ?? inboundSignal();
+  const interruptController = parent?.interruptController ?? new AbortController();
   const context: CallContext = {
     recordingContext: parent?.recordingContext ?? (inboundProviderRequest() && requestId ? captureRecordingContext(Date.now()) : null),
     publication: parent?.publication ?? inboundPublication() ?? { completedAt: null, failed: false },
@@ -716,7 +780,10 @@ export async function dispatch(
       ? { ...parent.caller }
       : { transportKey, requestId, conversationId: null, sessionId: null, setupProfileId },
     outcome: null,
-    evidence: emptyEvidence()
+    evidence: emptyEvidence(),
+    signal: transportSignal,
+    waitSignal: interruptController.signal,
+    interruptController
   };
   // Every call runs through here, so the proof is installed before any call can be running.
   setRequestOwner(requestOwner);
@@ -836,7 +903,7 @@ async function dispatchTracked(
       : IDENTITY_EVIDENCE_MS;
     setCallerConversation(
       context,
-      await awaitFreshCallOrigin(name, startedAt, identityWindow(wait), { requestId })
+      await awaitOriginOrAbort(context, name, startedAt, identityWindow(wait), { requestId })
     );
   }
   // A run that ended leaves an explicit short-lived lease tombstone for each open worker
@@ -845,7 +912,7 @@ async function dispatchTracked(
   if (!context.caller.conversationId && hasRetiredWorkerLeases() && requestId) {
     setCallerConversation(
       context,
-      await awaitFreshCallOrigin(name, startedAt, identityWindow(IDENTITY_EVIDENCE_MS), { requestId })
+      await awaitOriginOrAbort(context, name, startedAt, identityWindow(IDENTITY_EVIDENCE_MS), { requestId })
     );
   }
   // Dormant histories are long-lived identity fences, not active slot claims. An old worker tab
@@ -856,7 +923,7 @@ async function dispatchTracked(
   if (!context.caller.conversationId && hasDormantWorkerLeases() && requestId) {
     setCallerConversation(
       context,
-      await awaitFreshCallOrigin(name, startedAt, identityWindow(workerStarting() ? SPAWN_EVIDENCE_MS : IDENTITY_EVIDENCE_MS), { requestId })
+      await awaitOriginOrAbort(context, name, startedAt, identityWindow(workerStarting() ? SPAWN_EVIDENCE_MS : IDENTITY_EVIDENCE_MS), { requestId })
     );
   }
   // And the user's own block, which needs identity resolved to the same depth as everything
@@ -885,7 +952,7 @@ async function dispatchTracked(
   ) {
     setCallerConversation(
       context,
-      await awaitFreshCallOrigin(name, startedAt, identityWindow(REQUEST_ID_GRACE_MS), { requestId })
+      await awaitOriginOrAbort(context, name, startedAt, identityWindow(REQUEST_ID_GRACE_MS), { requestId })
     );
   }
   const supersededConversation = context.caller.conversationId
@@ -1080,6 +1147,9 @@ async function dispatchTracked(
   let handlerRan = false;
   markTiming('identity');
   const invokeHandler = (): Promise<ToolResult> => {
+    if (context.signal?.aborted || context.interruptController?.signal.aborted) {
+      return Promise.resolve(fail('REQUEST_ABORTED: the request was cancelled before execution.'));
+    }
     handlerRan = true;
     return run();
   };
@@ -1745,7 +1815,8 @@ export function createRegistrar(server: McpServer | null, ctx: ToolContext, surf
           surface,
           () => handler(args),
           undefined,
-          ctx.setupProfileId ?? null
+          ctx.setupProfileId ?? null,
+          transportSignalOf(mcpCtx)
         )) as never);
     },
     guarded(cap, name, fn) {

@@ -74,6 +74,50 @@ const SHOW_TIMES_KEY = 'showStreamTimes';
 let companionDiagnosticsFlight = null;
 
 /**
+ * Per-maintenance-pass tab-query snapshot reuse.
+ *
+ * `tabsCacheGeneration` bumps on every `chrome.tabs.onCreated` / `onUpdated` / `onRemoved`
+ * lifecycle event (and after explicit tab mutations within a pass). Multiple `chrome.tabs.query`
+ * calls within one `maintainOnce()` pass reuse the cached array whenever no tab lifecycle event
+ * intervened; the cache is always cleared when the pass exits.
+ */
+let tabsCache = null;
+let tabsCacheGeneration = 0;
+
+function invalidateTabsCache() {
+  tabsCacheGeneration++;
+  if (tabsCache) tabsCache.clear();
+}
+
+function tabsQueryCacheKey(query) {
+  if (!query || typeof query !== 'object') return '*';
+  const keys = Object.keys(query).sort();
+  if (keys.length === 0) return '*';
+  if (keys.length === 1 && keys[0] === 'url') {
+    const url = query.url;
+    if (Array.isArray(url)) return `url:${url.join('\u0000')}`;
+    if (typeof url === 'string') return `url:${url}`;
+  }
+  return null;
+}
+
+async function queryTabsCached(query) {
+  const key = tabsCache ? tabsQueryCacheKey(query) : null;
+  if (key !== null) {
+    const cached = tabsCache.get(key);
+    if (cached && cached.generation === tabsCacheGeneration) {
+      return cached.tabs.slice();
+    }
+  }
+  const genBefore = tabsCacheGeneration;
+  const result = await chrome.tabs.query(query);
+  if (key !== null && tabsCache && Array.isArray(result) && tabsCacheGeneration === genBefore) {
+    tabsCache.set(key, { generation: genBefore, tabs: result.slice() });
+  }
+  return result;
+}
+
+/**
  * Journal caps. The byte figure is what actually matters — chrome.storage.session has a
  * ten-megabyte budget for the whole extension — and the count keeps a pathological run
  * of tiny events from making every write expensive.
@@ -2298,7 +2342,26 @@ function syncGeminiOwnedTab(tabId, windowId, present, isWindowClosing = false) {
   }).catch(() => undefined);
   return geminiOwnedTabSync;
 }
+globalThis.chrome?.tabs?.onActivated?.addListener?.(() => {
+  if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
+});
+globalThis.chrome?.tabs?.onAttached?.addListener?.(() => {
+  if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
+});
+globalThis.chrome?.tabs?.onDetached?.addListener?.(() => {
+  if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
+});
+globalThis.chrome?.tabs?.onMoved?.addListener?.(() => {
+  if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
+});
+globalThis.chrome?.tabs?.onReplaced?.addListener?.(() => {
+  if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
+});
+globalThis.chrome?.tabGroups?.onUpdated?.addListener?.(() => {
+  if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
+});
 globalThis.chrome?.tabs?.onCreated?.addListener?.(tab => {
+  if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
   if (tab && Number.isInteger(tab.id) && Number.isInteger(geminiOwnedWindowId) &&
       tab.windowId === geminiOwnedWindowId && isCleanGeminiWindowTab(tab)) {
     void syncGeminiOwnedTab(tab.id, tab.windowId, true);
@@ -4200,7 +4263,7 @@ function inspectRequestedGeminiModels(request) {
     // Include pending about:blank -> /app navigations, which a URL-filtered
     // Chrome query can miss before commit. A missed helper is not authority
     // to create another tab.
-    const queried = await chrome.tabs.query({}).catch(() => null);
+    const queried = await (typeof queryTabsCached === 'function' ? queryTabsCached({}) : chrome.tabs.query({})).catch(() => null);
     if (!Array.isArray(queried) || !owned) { await waiting('page_unreachable'); return; }
     const helperNonce = tab => {
       try {
@@ -4305,7 +4368,7 @@ function inspectRequestedGeminiUsage(request) {
       if (!current() || !owned || !Number.isInteger(owned.id)) return;
     }
     try {
-      const queried = await chrome.tabs.query({}).catch(() => null);
+      const queried = await (typeof queryTabsCached === 'function' ? queryTabsCached({}) : chrome.tabs.query({})).catch(() => null);
       if (!Array.isArray(queried) || !current()) return;
       let tab = queried.find(candidate => candidate && Number.isInteger(candidate.id) &&
         !candidate.pinned && !candidate.incognito && !candidate.discarded && !candidate.frozen &&
@@ -4325,6 +4388,7 @@ function inspectRequestedGeminiUsage(request) {
             url: usageUrl,
             active: false
           }).catch(() => null);
+          if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
           if (!Number.isInteger(created?.id)) return;
           createdTabId = created.id;
           if (owned && Number.isInteger(owned.id) && created.windowId === owned.id && typeof syncGeminiOwnedTab === 'function') {
@@ -5559,7 +5623,7 @@ async function reloadForExtensionUpdate(offer, liveOpenings, liveCommands, liveS
   const attempt = `${workerStampValue}>${offer.build}`;
   if ((await chrome.storage.local.get('extensionReloadAttempt')).extensionReloadAttempt === attempt) { extensionUpdateHold = 'already-tried'; return; }
   let busyFor = 0;
-  for (const tab of await chrome.tabs.query({ url: CHATGPT_TAB_URLS })) {
+  for (const tab of await (typeof queryTabsCached === 'function' ? queryTabsCached({ url: CHATGPT_TAB_URLS }) : chrome.tabs.query({ url: CHATGPT_TAB_URLS }))) {
     if (!Number.isInteger(tab.id) || tab.discarded === true) continue;
     const ping = await tabReply(tab.id, { type: 'clf-recorder-ping' }).catch(() => null);
     // A page that cannot answer has nothing running here. One that answers without `busy` runs an
@@ -5596,6 +5660,9 @@ async function reloadForExtensionUpdate(offer, liveOpenings, liveCommands, liveS
 }
 
 async function maintainOnce() {
+  const ownTabsCache = tabsCache === null;
+  if (ownTabsCache) tabsCache = new Map();
+  try {
   // The app decides whether there is recovery work; a worker holding no tabs is not a worker
   // with nothing to do, it is the one that has to open the chat the app is owed.
   if (token === null) {
@@ -5619,7 +5686,7 @@ async function maintainOnce() {
   const dedicatedGeminiBefore = isDedicatedGeminiCompanion();
   const statusTabUrls = isStaging ? CHAT_TAB_URLS : dedicatedGeminiBefore ? GEMINI_TAB_URLS : CHATGPT_TAB_URLS;
   let observedTabs = [];
-  try { observedTabs = await chrome.tabs.query({ url: statusTabUrls }); } catch { /* Status/recovery still runs; no unobserved tab is pruned. */ }
+  try { observedTabs = await queryTabsCached({ url: statusTabUrls }); } catch { /* Status/recovery still runs; no unobserved tab is pruned. */ }
   if (isStaging)
     console.info('gemini-staging: maintenance observed tabs', { count: observedTabs.length });
   const openConversations = [...new Set(observedTabs.map(conversationForTab).filter(Boolean))];
@@ -5700,6 +5767,7 @@ async function maintainOnce() {
   }
   if (intent !== connectionEpoch || !token || disconnected) return;
   if (reply.data.placement) await placeSuccessorChat(reply.data.placement, null);
+  if (reply.data.placement && typeof invalidateTabsCache === 'function') invalidateTabsCache();
   if (intent !== connectionEpoch || !token || disconnected) return;
   await rememberBackgroundPlacement(reply.data.backgroundPlacement);
   const liveChats = new Set(Array.isArray(reply.data.nonDiscardableConversations) ? reply.data.nonDiscardableConversations : []);
@@ -5802,6 +5870,7 @@ async function maintainOnce() {
       token: entry && typeof entry.token === 'string' ? entry.token : '',
       reason: typeof entry?.reason === 'string' ? entry.reason : '',
       provider: entry?.provider === 'gemini' ? 'gemini' : 'chatgpt',
+      slotId: typeof entry?.slotId === 'string' && entry.slotId.trim() ? entry.slotId.trim() : null,
       requiresClaim: entry?.requiresClaim === true,
       continueFollows: entry?.continueFollows === true,
       suspended: entry?.reason === 'stalled',
@@ -5815,11 +5884,19 @@ async function maintainOnce() {
     .filter((entry) => entry.conversationId && entry.token);
   // Fulfilling a due repair must not wait behind window layout, input preparation
   // or serial idle-tab probes. Keep the same single maintenance owner and receipt.
-  // Dedicated Gemini profiles execute only Gemini repairs; ordinary profiles execute non-Gemini (or fallback) repairs.
+  // Dedicated Gemini profiles execute only Gemini repairs matching their enrolled slot;
+  // ordinary profiles never claim or reopen Gemini repairs outside isolated staging.
   const actionableRepairs = dedicatedGemini
-    ? repairs.filter((entry) => entry.provider === 'gemini')
-    : repairs;
-  if (actionableRepairs.length > 0) await performBrowserRepairs(actionableRepairs, reply.data);
+    ? repairs.filter((entry) =>
+        entry.provider === 'gemini' &&
+        mainGeminiGrantPresent() &&
+        (!entry.slotId || geminiMainGrant?.slotId === entry.slotId)
+      )
+    : repairs.filter((entry) => entry.provider !== 'gemini' || (isStaging && !entry.slotId));
+  if (actionableRepairs.length > 0) {
+    await performBrowserRepairs(actionableRepairs, reply.data);
+    if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
+  }
   if (PORTS.length === 1 && PORTS[0] === 48765)
     console.info('gemini-staging: maintenance passed repairs', { count: repairs.length });
   // Reuse this maintenance scan/cadence; recorder repair must never delay owed actions.
@@ -5837,6 +5914,7 @@ async function maintainOnce() {
       ...(Number.isInteger(bounds.left) && Number.isInteger(bounds.top) ? { left: bounds.left, top: bounds.top } : {}) };
   }
   const backgroundReady = dedicatedGemini ? true : await reconcileBackgroundWindow(reply.data);
+  if (!dedicatedGemini && typeof invalidateTabsCache === 'function') invalidateTabsCache();
   const keepAwakeLiveChats = Array.isArray(reply.data.nonDiscardableConversations) ? liveChats : null;
   const closableForKeepAwake = new Set(
     (Array.isArray(reply.data.closableConversations) ? reply.data.closableConversations : [])
@@ -5867,15 +5945,22 @@ async function maintainOnce() {
     ? reply.data.inputs.filter(input => !repairConversations.has(cleanConversationId(input?.conversationId)))
     : reply.data.inputs;
   await deliverDesktopInputs(inputs, reply.data.background === true, reply.data.reusableConversations, reply.data.inputOpeningIds, refreshRendering);
+  if (Array.isArray(inputs) && inputs.length > 0 && typeof invalidateTabsCache === 'function') invalidateTabsCache();
   if (!geminiDesktopInputPending) void inspectRequestedGeminiModels(reply.data.geminiModelCatalogRequest ?? null);
   void inspectRequestedGeminiUsage(reply.data.geminiUsageRequest ?? null);
-  if (!backgroundReady) await reconcileBackgroundWindow(reply.data);
+  if (!backgroundReady) {
+    await reconcileBackgroundWindow(reply.data);
+    if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
+  }
   const monitoring = reply.data.recoveryMonitoring === true;
   if (monitoring !== recoveryMonitoring) {
     recoveryMonitoring = monitoring;
     await persistLive().catch(() => undefined);
   }
-  if (await acceptBrowserRevivals(reply.data)) await recoverDeferredRevivals();
+  if (await acceptBrowserRevivals(reply.data)) {
+    await recoverDeferredRevivals();
+    if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
+  }
   const nonDiscardable = new Set(
     (Array.isArray(reply.data.nonDiscardableConversations) ? reply.data.nonDiscardableConversations : [])
       .map(cleanConversationId)
@@ -5897,7 +5982,7 @@ async function maintainOnce() {
   if (!protectionWork && !managedWork && closable.size === 0 && repairs.length === 0 && !geminiDiscardWork && !chatGptDiscardWork) return clearRetryIfIdle();
   let tabs = [];
   try {
-    tabs = await chrome.tabs.query({ url: statusTabUrls });
+    tabs = await queryTabsCached({ url: statusTabUrls });
   } catch {
     return;
   }
@@ -5936,6 +6021,7 @@ async function maintainOnce() {
       if (protect && tab.autoDiscardable !== false) {
         try {
           await chrome.tabs.update(tab.id, { autoDiscardable: false });
+          if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
           if (!ours) {
             discardProtectedTabs[key] = true;
             changed = true;
@@ -5946,6 +6032,7 @@ async function maintainOnce() {
       } else if (!protect && ours) {
         try {
           await chrome.tabs.update(tab.id, { autoDiscardable: true });
+          if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
           delete discardProtectedTabs[key];
           changed = true;
           releasedProtection = true;
@@ -5966,6 +6053,9 @@ async function maintainOnce() {
     await discardIdleChatGptTabs(tabs, reply.data).catch(() => undefined);
   }
   if (repairs.length === 0) return clearRetryIfIdle();
+  } finally {
+    if (ownTabsCache) tabsCache = null;
+  }
 }
 
 /** "changed-progress:app-progress" from a second repair check that saw the page move. */
@@ -5977,13 +6067,24 @@ function repairChangeDetail(latest) {
 }
 
 async function performBrowserRepairs(repairs, policy) {
-  for (const { conversationId, token, reason, provider, focus, requiresClaim, continueFollows, suspended, ownSent } of repairs) {
+  const isStaging = PORTS.length === 1 && PORTS[0] === 48765;
+  for (const { conversationId, token, reason, provider, slotId, focus, requiresClaim, continueFollows, suspended, ownSent } of repairs) {
+    // P1-03: Multi-slot Gemini repair isolation. Never inspect tabs, claim `/repairs/claim`,
+    // open a Gemini tab, or report repaired/repairFailed for a slot not owned by this browser's grant.
+    if (provider === 'gemini' && (!isStaging || slotId)) {
+      if (!isDedicatedGeminiCompanion() || !mainGeminiGrantPresent() || (slotId && geminiMainGrant?.slotId !== slotId)) {
+        continue;
+      }
+    }
     // Re-scanned per repair rather than reused from above. Earlier entries in this same batch
     // may have created a tab, and the scan has to be the state immediately before the action or
     // the duplicate rule below is deciding on a tab list that no longer exists.
     let live = [];
     try {
-      live = await chrome.tabs.query({ url: provider === 'gemini' ? GEMINI_TAB_URLS : CHATGPT_TAB_URLS });
+      const repairTabQuery = { url: provider === 'gemini' ? GEMINI_TAB_URLS : CHATGPT_TAB_URLS };
+      live = typeof queryTabsCached === 'function'
+        ? await queryTabsCached(repairTabQuery)
+        : await chrome.tabs.query(repairTabQuery);
     } catch {
       return;
     }
@@ -6015,6 +6116,7 @@ async function performBrowserRepairs(repairs, policy) {
       if (target && focus && (backgroundPlacement !== 'group' ||
           target.windowId === (await storedBackgroundWindow().catch(() => null))?.id)) {
         await chrome.tabs.update(target.id, { active: true });
+        if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
       }
       // The tab scan can yield while attribution recovers or a final/new question
       // retires an interrupted-response repair. Claim only at the action boundary.
@@ -6144,6 +6246,7 @@ async function performBrowserRepairs(repairs, policy) {
       } else {
         await createChatTab(`https://chatgpt.com/c/${encodeURIComponent(conversationId)}`, policy.background === true, focus);
       }
+      if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
     } catch {
       // A tab changed between the scan and action, or Chrome refused it. Report the exact failed
       // handout so the app can show the failure while keeping the same repair retryable. The
@@ -8395,6 +8498,7 @@ function conversationForTab(tab) {
 // Document unload is not conversation lifetime. A real tab close is: reload keeps the
 // same tab id, while closing it wakes the service worker and retires only that tab's claim.
 chrome.tabs.onRemoved.addListener((id) => {
+  if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
   void activeTabs?.navigation(id).catch(() => undefined);
   clearDeferredRevivalOffersForTab(id);
   if (discardProtectedTabs[String(id)]) {
@@ -8426,6 +8530,7 @@ chrome.tabs.onRemoved.addListener((id) => {
 // carries A's own URL and stays ambiguous until the replacement document binds. Chrome also
 // emits loading+URL for history.replaceState; only its exact document can prove that route.
 chrome.tabs.onUpdated.addListener((id, changeInfo, tab) => {
+  if (typeof invalidateTabsCache === 'function') invalidateTabsCache();
   if (!changeInfo) return;
   const documentId = tabDocuments[String(id)];
   // Chrome's InjectionResult owns document identity. Reading the new location in

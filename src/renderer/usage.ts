@@ -1,5 +1,6 @@
 import { currentLanguage, ui, t, tn } from './i18n.js';
 import { $, el, run, toast } from './dom.js';
+import { syncGeminiUsageLimits } from './gemini-models.js';
 import { DEFAULT_USAGE_FORMULA, usageDateKey as dateKey, usageEstimate, usageMessageTotals, usageModelGroups, usageRate, usageWeekStart, type UsageFormula, type UsageOverview } from '../shared/usage.js';
 import type { ProviderUsage } from '../shared/provider-usage.js';
 let snapshot: UsageOverview | null = null;
@@ -77,32 +78,68 @@ export async function refreshUsage(fresh = false): Promise<void> {
   status.setAttribute('role', 'status');
   try {
     const names = readProjectNames();
-    const value = await run(window.api.getUsage());
+    const value = await run(window.api.getUsage(fresh));
     if (generation !== loadGeneration) return;
     if (!value) { ui(status, 'textContent', () => t("Usage could not be loaded. Try Refresh.")); return; }
     snapshot = value;
+    syncGeminiUsageLimits(value.limits);
     paintMessages();
     const summary = $('usageSummary'); summary.replaceChildren();
     for (const [label, number] of [['Processed tokens · est.', value.tokens], ['Peak daily tokens', Math.max(0, ...value.days.map((day) => day.tokens))], ['Conversations', value.sessions], ['Active days', value.days.filter((day) => day.tokens > 0).length]] as const) {
       const item = el('div'); item.dataset.usageMetric = label; usageHint(item, () => `${Math.round(number).toLocaleString(currentLanguage())} ${t(label).toLowerCase()}`); item.append(el('strong', '', () => count.format(number)), el('span', '', () => t(label))); summary.append(item);
     }
     const limits = $('usageLimits'); limits.replaceChildren();
-    // Chat model limits first, then feature quotas, then Codex's windows.
-    const order = { model: 0, feature: 1, codex: 2 } as const;
+    // Gemini plan limits first, then ChatGPT model limits, feature quotas, and Codex's windows.
+    const order = { gemini: 0, model: 1, feature: 2, codex: 3 } as const;
     for (const entry of [...value.limits].sort((a, b) => order[a.scope] - order[b.scope])) {
-      const stale = Date.now() - entry.observedAt > 10 * 60000 || (entry.resetAt !== null && entry.resetAt <= Date.now());
+      const staleAfter = entry.scope === 'gemini' ? 30 * 60000 : 10 * 60000;
+      const stale = Date.now() - entry.observedAt > staleAfter || (entry.resetAt !== null && entry.resetAt <= Date.now());
       const row = el('div', 'usage-limit');
       const featureLabel = featureLabels[entry.model];
-      // Codex's windows are told apart by their window; the pool's own name comes first.
+      // Gemini and Codex windows are told apart by their window; the pool's own name comes first.
+      const geminiName = () => `${entry.model} · ${entry.windowSeconds === 604800 ? t("Weekly limit") : entry.windowSeconds ? t("{0}-hour limit", [Math.round(entry.windowSeconds / 3600)]) : t("Current usage")}`;
       const codexName = () => `${entry.model} · ${entry.windowSeconds === 604800 ? t("Weekly limit") : entry.windowSeconds ? t("{0}-hour limit", [Math.round(entry.windowSeconds / 3600)]) : t("Limit")}`;
-      const displayName = () => entry.scope === 'feature' && featureLabel ? t(featureLabel) : entry.scope === 'codex' ? codexName() : entry.model;
+      const displayName = () => entry.scope === 'gemini' ? geminiName() : entry.scope === 'feature' && featureLabel ? t(featureLabel) : entry.scope === 'codex' ? codexName() : entry.model;
       const name = el('div'); name.append(el('strong', '', displayName));
-      if (entry.scope !== 'model') name.append(el('small', 'muted', () => entry.scope === 'codex' ? t("Codex usage, not your ChatGPT chats") : t("Feature quota")));
+      if (entry.scope !== 'model') {
+        name.append(el('small', 'muted', () =>
+          entry.scope === 'gemini'
+            ? t("Gemini plan quota · gemini.google.com/usage")
+            : entry.scope === 'codex'
+              ? t("Codex usage, not your ChatGPT chats")
+              : t("Feature quota")
+        ));
+      }
       const detail = el('div');
-      detail.append(el('b', '', () => stale ? t("Refresh needed") : entry.remaining !== null ? t("{0} remaining", [entry.remaining.toLocaleString(currentLanguage())]) : entry.remainingPercent !== null ? t("{0}% remaining", [Math.round(entry.remainingPercent)]) : t("Not reported")));
-      const window = () => entry.scope === 'codex' ? '' : entry.windowSeconds === 604800 ? t("Weekly · ") : entry.windowSeconds ? t("{0}h window · ", [Math.round(entry.windowSeconds / 3600)]) : '';
-      detail.append(el('small', 'muted', () => window() + (entry.resetAt ? t("Resets {0}", [new Date(entry.resetAt).toLocaleString(currentLanguage())]) : t("Reset not reported"))));
-      if (entry.remainingPercent !== null && !stale) { const progress = document.createElement('progress'); progress.max = 100; progress.value = entry.remainingPercent; ui(progress, 'aria-label', () => t("{0}: {1}% remaining", [displayName(), entry.remainingPercent])); detail.append(progress); }
+      const remainingPct = entry.remainingPercent;
+      detail.append(el('b', '', () =>
+        stale
+          ? t("Refresh needed")
+          : entry.scope === 'gemini'
+            ? typeof entry.usedPercent === 'number' && Number.isFinite(entry.usedPercent) && remainingPct !== null
+              ? t("{0}% used · {1}% remaining", [Math.round(entry.usedPercent), Math.round(remainingPct)])
+              : remainingPct !== null
+                ? t("{0}% remaining", [Math.round(remainingPct)])
+                : t("Not reported")
+            : entry.remaining !== null
+              ? t("{0} remaining", [entry.remaining.toLocaleString(currentLanguage())])
+              : remainingPct !== null
+                ? t("{0}% remaining", [Math.round(remainingPct)])
+                : t("Not reported")
+      ));
+      const windowPrefix = () => entry.scope === 'codex' || entry.scope === 'gemini' ? '' : entry.windowSeconds === 604800 ? t("Weekly · ") : entry.windowSeconds ? t("{0}h window · ", [Math.round(entry.windowSeconds / 3600)]) : '';
+      detail.append(el('small', 'muted', () =>
+        entry.scope === 'gemini'
+          ? (entry.resetAt ? t("Resets {0}", [new Date(entry.resetAt).toLocaleString(currentLanguage())]) : (entry.resetLabel || t("Reset not reported")))
+          : windowPrefix() + (entry.resetAt ? t("Resets {0}", [new Date(entry.resetAt).toLocaleString(currentLanguage())]) : t("Reset not reported"))
+      ));
+      if (remainingPct !== null && !stale) {
+        const progress = document.createElement('progress');
+        progress.max = 100;
+        progress.value = remainingPct;
+        ui(progress, 'aria-label', () => t("{0}: {1}% remaining", [displayName(), Math.round(remainingPct)]));
+        detail.append(progress);
+      }
       row.append(name, detail); limits.append(row);
     }
     const totalCost = el('div'); totalCost.append(el('strong', '', '—'), el('span', '', () => t("Estimated equivalent · USD"))); totalCost.id = 'usageTotalCost'; usageHint(totalCost, ''); summary.prepend(totalCost);

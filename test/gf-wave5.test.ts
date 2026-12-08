@@ -2381,7 +2381,7 @@ describe('Wave 5.5 — Live Bugs #5 & #6: SHELL_TURN, fiberHasReadTurns, stale r
     expect(offeredRevivals[0]?.tab.id).toBe(9);
   });
 
-  it('input.ts + goal.ts + ipc.ts route temporary-planner decisions from Gemini Prime to provider: chatgpt (never gemini) and wakeDecision respects entry.provider', async () => {
+  it('input.ts + goal.ts + ipc.ts route temporary-planner decisions from Gemini Prime to gemini by default (goalTemporaryProvider: prime) and to chatgpt when ui.goalTemporaryProvider is chatgpt', async () => {
     dir = await initTempRuntime('gf-w5-bug6-goal-');
     await saveConfig({
       ...getConfig(),
@@ -2401,10 +2401,11 @@ describe('Wave 5.5 — Live Bugs #5 & #6: SHELL_TURN, fiberHasReadTurns, stale r
       title: 'Gemini Prime Goal Source'
     });
 
-    // 1. Direct requestBrowserDecision with lifetime:'temporary-planner' from Gemini Prime -> provider === 'chatgpt'
+    // 1. Default goalTemporaryProvider: 'prime' -> Gemini Prime routes direct requestBrowserDecision to 'gemini'
+    expect(getConfig().ui.goalTemporaryProvider).toBe('prime');
     wakeBrowserMocks.urls.length = 0;
     const ctrl1 = new AbortController();
-    const pending1 = requestBrowserDecision('Direct planner prompt', ctrl1.signal, {
+    const pending1 = requestBrowserDecision('Direct planner prompt (prime default)', ctrl1.signal, {
       sourceSessionId: geminiPrime.id,
       conversationId: null,
       lifetime: 'temporary-planner'
@@ -2413,13 +2414,13 @@ describe('Wave 5.5 — Live Bugs #5 & #6: SHELL_TURN, fiberHasReadTurns, stale r
     const rows1 = await listInputs();
     const decisionRow1 = rows1.find(r => r.purpose === 'decision' && r.decisionSourceSessionId === geminiPrime.id);
     expect(decisionRow1).toBeTruthy();
-    expect(decisionRow1!.provider).toBe('chatgpt');
-    expect(wakeBrowserMocks.urls[0]).toContain('https://chatgpt.com/?temporary-chat=true&cos-input=');
-    expect(wakeBrowserMocks.urls[0]).not.toContain('gemini.google.com');
+    expect(decisionRow1!.provider).toBe('gemini');
+    expect(wakeBrowserMocks.urls[0]).toContain('https://gemini.google.com/app?temporary-chat=true&cos-input=');
+    expect(wakeBrowserMocks.urls[0]).not.toContain('chatgpt.com');
     ctrl1.abort();
     await expect(pending1).rejects.toThrow();
 
-    // 2. End-to-end goal.ts draftFastFollowup(..., 'goal') from Gemini Prime -> provider === 'chatgpt' & ChatGPT Temporary Chat wake URL
+    // 2. Default goalTemporaryProvider: 'prime' -> goal.ts draftFastFollowup from Gemini Prime routes to 'gemini'
     wakeBrowserMocks.urls.length = 0;
     const ctrl2 = new AbortController();
     const pending2 = draftFastFollowup(
@@ -2434,14 +2435,62 @@ describe('Wave 5.5 — Live Bugs #5 & #6: SHELL_TURN, fiberHasReadTurns, stale r
     );
     await vi.waitFor(() => expect(wakeBrowserMocks.urls.length).toBeGreaterThanOrEqual(1), { timeout: 2000 });
     const rows2 = await listInputs();
-    const goalDecisionRows = rows2.filter(r => r.purpose === 'decision' && r.decisionSourceSessionId === geminiPrime.id);
-    expect(goalDecisionRows.length).toBeGreaterThanOrEqual(2);
-    for (const row of goalDecisionRows) {
-      expect(row.provider).toBe('chatgpt');
+    const primeDecisionRows = rows2.filter(r => r.purpose === 'decision' && r.decisionSourceSessionId === geminiPrime.id);
+    expect(primeDecisionRows.length).toBeGreaterThanOrEqual(2);
+    for (const row of primeDecisionRows) {
+      expect(row.provider).toBe('gemini');
     }
-    expect(wakeBrowserMocks.urls[0]).toContain('https://chatgpt.com/?temporary-chat=true&cos-input=');
+    expect(wakeBrowserMocks.urls[0]).toContain('https://gemini.google.com/app?temporary-chat=true&cos-input=');
     ctrl2.abort();
     await expect(pending2).rejects.toThrow();
+
+    // 3. Explicit ui.goalTemporaryProvider: 'chatgpt' -> still routes Gemini Prime temporary-planner decisions to 'chatgpt'
+    await saveConfig({
+      ...getConfig(),
+      ui: {
+        ...getConfig().ui,
+        goalTemporaryProvider: 'chatgpt'
+      }
+    });
+    wakeBrowserMocks.urls.length = 0;
+    const ctrl3 = new AbortController();
+    const pending3 = requestBrowserDecision('Direct planner prompt (chatgpt override)', ctrl3.signal, {
+      sourceSessionId: geminiPrime.id,
+      conversationId: null,
+      lifetime: 'temporary-planner'
+    });
+    await vi.waitFor(() => expect(wakeBrowserMocks.urls.length).toBeGreaterThanOrEqual(1), { timeout: 2000 });
+    const rows3 = await listInputs();
+    const chatgptDirectRow = rows3.find(
+      r => r.purpose === 'decision' && r.decisionSourceSessionId === geminiPrime.id && r.provider === 'chatgpt'
+    );
+    expect(chatgptDirectRow).toBeTruthy();
+    expect(wakeBrowserMocks.urls[0]).toContain('https://chatgpt.com/?temporary-chat=true&cos-input=');
+    expect(wakeBrowserMocks.urls[0]).not.toContain('gemini.google.com');
+    ctrl3.abort();
+    await expect(pending3).rejects.toThrow();
+
+    wakeBrowserMocks.urls.length = 0;
+    const ctrl4 = new AbortController();
+    const pending4 = draftFastFollowup(
+      geminiPrime.id,
+      ctrl4.signal,
+      [
+        { role: 'user', content: 'Implement feature end-to-end (chatgpt override)' },
+        { role: 'assistant', content: 'Finished step 1, checking next step.' }
+      ],
+      undefined,
+      'goal'
+    );
+    await vi.waitFor(() => expect(wakeBrowserMocks.urls.length).toBeGreaterThanOrEqual(1), { timeout: 2000 });
+    const rows4 = await listInputs();
+    const chatgptGoalRows = rows4.filter(
+      r => r.purpose === 'decision' && r.decisionSourceSessionId === geminiPrime.id && r.provider === 'chatgpt'
+    );
+    expect(chatgptGoalRows.length).toBeGreaterThanOrEqual(2);
+    expect(wakeBrowserMocks.urls[0]).toContain('https://chatgpt.com/?temporary-chat=true&cos-input=');
+    ctrl4.abort();
+    await expect(pending4).rejects.toThrow();
   });
 });
 

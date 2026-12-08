@@ -43,7 +43,11 @@
  */
 
 import { requestBrowserDecision, authorizeBrowserHelperRetry } from './session/input.js';
-import { normalizeChatProvider } from '../shared/chat-provider.js';
+import { normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
+import { GEMINI_ACCOUNT_TIERS } from '../shared/gemini-account-routing.js';
+import { normalizeGeminiSuccessorMap, resolveGeminiModel } from '../shared/gemini-models.js';
+import { getGeminiModels } from './gemini-models.js';
+import { mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
 import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
 import { userPromptText } from '../shared/user-prompt.js';
 import { planProgressText, type TaskProgressUpdate } from '../shared/task-progress.js';
@@ -64,7 +68,7 @@ import { findSessionByConversation, getSession, readEvents, readHandoff, readRec
 import { foldProgress } from '../shared/session.js';
 import { modelFacingText } from '../shared/content-reference.js';
 import { supportsFinishAutomation } from '../shared/finish.js';
-import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_MAX_ATTEMPTS, rotationMessage } from '../shared/recovery.js';
+import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_MAX_ATTEMPTS, isRotationMessage } from '../shared/recovery.js';
 
 /** A finish-only preference has authority only while the finish tool is available. */
 export async function astraFinishOnly(sessionId: string, conversationId: string): Promise<boolean> {
@@ -1947,16 +1951,47 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
     const prompt = render(reference, direction);
     const sourceSession = request.sourceSessionId ? await getSession(request.sourceSessionId) : null;
     const sourceProvider = sourceSession ? normalizeChatProvider(sourceSession.provider) : null;
-    const decision = normalizeGoalDecision(await requestBrowserDecision(prompt, request.signal, {
-      sourceSessionId: request.sourceSessionId, conversationId: null,
-      lifetime: 'temporary-planner',
-      ...(sourceProvider !== 'chatgpt' ? { provider: 'chatgpt' as const } : {}),
-      publish: request.publish,
-      // Only a timeout teaches the size: a newer turn or Goal switched off also cancels a prompt.
-      onSentUnanswered: () => { if (request.signal.reason?.name === 'TimeoutError') noteGoalHelperUnanswered(prompt.length); },
-      ...(request.helper ?? goalHelperSelection())
-    }).catch((error: unknown) => {
-      if (error instanceof Error && error.message.startsWith('goal_helper_model_unconfirmed')) noteHelperModelUnconfirmed();
+    const helperProvider = resolveTemporaryPlannerProvider(sourceProvider);
+    // Only a timeout teaches the size: a newer turn or Goal switched off also cancels a prompt.
+    const onSentUnanswered = () => { if (request.signal.reason?.name === 'TimeoutError') noteGoalHelperUnanswered(prompt.length); };
+    const decisionOptions: Parameters<typeof requestBrowserDecision>[2] = helperProvider === 'gemini'
+      ? (() => {
+          const catalog = getGeminiModels();
+          const slotId = mainGeminiBrowserOwner.selectedSlot();
+          const activeTier = slotId ? mainGeminiBrowserOwner.slotTier(slotId) : null;
+          const successorMap = normalizeGeminiSuccessorMap(getConfig().ui.geminiSuccessorMap);
+          const hasObservedCatalog = Boolean(catalog.observedAt);
+          const resolved = hasObservedCatalog
+            ? (resolveGeminiModel('gemini-fast', catalog, { activeTier, slotId, successorMap }) ??
+               resolveGeminiModel('gemini-flagship', catalog, { activeTier, slotId, successorMap }))
+            : null;
+          const model = resolved ? resolved.id : null;
+          const reasoningEffort: ReasoningEffort | null = resolved
+            ? (resolved.efforts.includes('high') ? 'high' : (resolved.efforts[0] ?? null))
+            : null;
+          const targetModeId = resolved?.modeId ?? null;
+          return {
+            sourceSessionId: request.sourceSessionId,
+            conversationId: null,
+            lifetime: 'temporary-planner' as const,
+            provider: 'gemini' as const,
+            model,
+            reasoningEffort,
+            ...(targetModeId ? { targetModeId } : {}),
+            publish: request.publish,
+            onSentUnanswered
+          };
+        })()
+      : {
+          sourceSessionId: request.sourceSessionId, conversationId: null,
+          lifetime: 'temporary-planner' as const,
+          ...(sourceProvider !== 'chatgpt' ? { provider: 'chatgpt' as const } : {}),
+          publish: request.publish,
+          onSentUnanswered,
+          ...(request.helper ?? goalHelperSelection())
+        };
+    const decision = normalizeGoalDecision(await requestBrowserDecision(prompt, request.signal, decisionOptions).catch((error: unknown) => {
+      if (helperProvider === 'chatgpt' && error instanceof Error && error.message.startsWith('goal_helper_model_unconfirmed')) noteHelperModelUnconfirmed();
       throw error;
     }), false);
     request.signal.throwIfAborted();
@@ -2102,6 +2137,22 @@ export function goalRequestTimeoutMs(backend: string, helper?: HelperSelection):
 }
 
 type HelperSelection = { model: string | null; reasoningEffort: ReasoningEffort | null };
+
+function isGeminiOwnerPaired(): boolean {
+  return GEMINI_ACCOUNT_TIERS.some(tier => mainGeminiBrowserOwner.isEnrolled(Date.now(), tier)) ||
+    mainGeminiBrowserOwner.listSlots().some(slot => slot.valid);
+}
+
+export function resolveTemporaryPlannerProvider(sourceProvider: ChatProvider | null): ChatProvider {
+  const pref = getConfig().ui.goalTemporaryProvider ?? 'prime';
+  if (pref === 'gemini') return 'gemini';
+  if (pref === 'chatgpt') return 'chatgpt';
+  if (sourceProvider === 'gemini') return 'gemini';
+  if (sourceProvider === 'chatgpt') return 'chatgpt';
+  return normalizeChatProvider(getConfig().ui.newChatProvider) === 'gemini' && isGeminiOwnerPaired()
+    ? 'gemini'
+    : 'chatgpt';
+}
 
 export function goalHelperSelection(): HelperSelection {
   const settings = getConfig().goal;
@@ -3032,7 +3083,7 @@ export async function conversationMessages(sessionId: string, deliveredInput: re
     let next: ChatMessage | null = null;
     if (event.kind === 'user_message') {
       // ChatGPT may keep a page-inserted message with its Markdown escaped.
-      if (event.message.text.replace(/\\(.)/g, '$1').includes(rotationMessage())) rotationSeqs.push(event.seq);
+      if (isRotationMessage(event.message.text.replace(/\\(.)/g, '$1'))) rotationSeqs.push(event.seq);
       if (event.inputId && excludedInputIds.has(event.inputId)) continue;
       // The helper judges the user's work, not the executor's transport guidance.
       const content = clip(event.authoredText ?? userPromptText(event.message.text) ?? event.message.text, MAX_USER_MESSAGE_CHARS);

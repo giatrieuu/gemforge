@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import * as sessionStore from './store.js';
@@ -34,6 +35,325 @@ export function observeUsage(raw: unknown, capturedAt: unknown = Date.now()): vo
 /** ChatGPT's latest reported limits, as the page last showed them. */
 export function reportedUsageLimits(): ModelUsage[] {
   return limits.map(row => ({ ...row }));
+}
+
+export const GEMINI_USAGE_STATE = 'gemini-usage';
+const GEMINI_USAGE_STORE_VERSION = 1;
+const MAX_GEMINI_USAGE_SLOTS = 32;
+const GEMINI_RESET_PAST_WINDOW_MS = 86_400_000;
+const GEMINI_RESET_FUTURE_WINDOW_MS = 14 * 86_400_000;
+const GEMINI_OBSERVED_FUTURE_SKEW_MS = 5000;
+
+type GeminiUsageWindowKind = 'five_hour' | 'weekly';
+type GeminiUsageTier = 'pro' | 'ultra';
+
+interface StoredGeminiUsageWindow {
+  kind: GeminiUsageWindowKind;
+  usedPercent: number;
+  resetAt: number | null;
+  resetLabel: string | null;
+}
+
+interface StoredGeminiUsageSlot {
+  slotKey: string;
+  slotId: string | null;
+  accountLabel: string | null;
+  tier: GeminiUsageTier | null;
+  observedAt: number;
+  windows: StoredGeminiUsageWindow[];
+}
+
+interface PendingGeminiUsageRefresh {
+  nonce: string;
+  slotId: string | null;
+  expiresAt: number;
+  promise: Promise<boolean>;
+  resolve: (value: boolean) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const geminiWindowInputSchema = z.object({
+  kind: z.enum(['five_hour', 'weekly']),
+  usedPercent: z.number().finite().min(0).max(100),
+  resetAt: z.union([z.number(), z.null()]).optional(),
+  resetLabel: z.union([z.string(), z.null()]).optional()
+});
+
+const geminiUsageInputSchema = z.object({
+  tier: z.enum(['pro', 'ultra']).nullable().optional(),
+  observedAt: z.number().finite().positive().nullable().optional(),
+  windows: z.array(geminiWindowInputSchema).min(1).max(8)
+});
+
+const persistedGeminiWindowSchema = z.object({
+  kind: z.enum(['five_hour', 'weekly']),
+  usedPercent: z.number().finite().min(0).max(100),
+  resetAt: z.number().finite().positive().nullable(),
+  resetLabel: z.string().max(120).nullable()
+});
+
+const persistedGeminiSlotSchema = z.object({
+  slotKey: z.string().min(1).max(64),
+  slotId: z.string().min(1).max(64).nullable(),
+  accountLabel: z.string().min(1).max(80).nullable(),
+  tier: z.enum(['pro', 'ultra']).nullable(),
+  observedAt: z.number().finite().positive(),
+  windows: z.array(persistedGeminiWindowSchema).min(1).max(4)
+});
+
+const geminiUsageStoreSchema = z.object({
+  version: z.literal(GEMINI_USAGE_STORE_VERSION),
+  slots: z.array(persistedGeminiSlotSchema).max(MAX_GEMINI_USAGE_SLOTS)
+});
+
+const geminiUsageBySlot = new Map<string, StoredGeminiUsageSlot>();
+let geminiUsageLoaded = false;
+let geminiUsageLoadFlight: Promise<void> | null = null;
+const geminiUsageRequests: PendingGeminiUsageRefresh[] = [];
+
+function normalizeGeminiSlotId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, 64) : null;
+}
+
+function normalizeGeminiAccountLabel(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, 80) : null;
+}
+
+function normalizeGeminiResetAt(value: number | null | undefined, now: number): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+  if (value < now - GEMINI_RESET_PAST_WINDOW_MS || value > now + GEMINI_RESET_FUTURE_WINDOW_MS) return null;
+  return value;
+}
+
+function normalizeGeminiResetLabel(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, 120) : null;
+}
+
+function projectGeminiSlot(slot: StoredGeminiUsageSlot): ModelUsage[] {
+  const model = `Gemini${slot.tier ? ` ${slot.tier.toUpperCase()}` : ''}${slot.accountLabel ? ` (${slot.accountLabel})` : ''}`;
+  const ordered = [...slot.windows].sort((a, b) => (a.kind === 'five_hour' ? 0 : 1) - (b.kind === 'five_hour' ? 0 : 1));
+  return ordered.map(window => {
+    const usedPercent = Math.round(window.usedPercent * 10) / 10;
+    const remainingPercent = Math.max(0, Math.min(100, Math.round((100 - window.usedPercent) * 10) / 10));
+    return {
+      model,
+      scope: 'gemini',
+      remaining: null,
+      remainingPercent,
+      usedPercent,
+      resetAt: window.resetAt,
+      resetLabel: window.resetLabel,
+      windowSeconds: window.kind === 'weekly' ? 604800 : 18000,
+      slotId: slot.slotId,
+      accountLabel: slot.accountLabel,
+      tier: slot.tier,
+      observedAt: slot.observedAt
+    };
+  });
+}
+
+function snapshotGeminiUsage(): { version: 1; slots: StoredGeminiUsageSlot[] } {
+  const slots = [...geminiUsageBySlot.values()]
+    .sort((a, b) => b.observedAt - a.observedAt)
+    .slice(0, MAX_GEMINI_USAGE_SLOTS)
+    .map(slot => ({
+      ...slot,
+      windows: slot.windows.map(window => ({ ...window }))
+    }));
+  return { version: GEMINI_USAGE_STORE_VERSION, slots };
+}
+
+function pruneExpiredGeminiUsageRequests(now = Date.now()): void {
+  for (let index = geminiUsageRequests.length - 1; index >= 0; index--) {
+    const request = geminiUsageRequests[index]!;
+    if (request.expiresAt <= now) {
+      clearTimeout(request.timer);
+      geminiUsageRequests.splice(index, 1);
+      request.resolve(false);
+    }
+  }
+}
+
+export async function ensureGeminiUsageLoaded(): Promise<void> {
+  if (geminiUsageLoaded) return;
+  if (geminiUsageLoadFlight) return geminiUsageLoadFlight;
+  geminiUsageLoadFlight = (async () => {
+    try {
+      const saved = geminiUsageStoreSchema.safeParse(await readDurable(GEMINI_USAGE_STATE));
+      if (saved.success) {
+        for (const slot of saved.data.slots) {
+          const existing = geminiUsageBySlot.get(slot.slotKey);
+          if (!existing || slot.observedAt > existing.observedAt) {
+            geminiUsageBySlot.set(slot.slotKey, {
+              ...slot,
+              windows: slot.windows.map(window => ({ ...window }))
+            });
+          }
+        }
+      }
+      geminiUsageLoaded = true;
+    } finally {
+      geminiUsageLoadFlight = null;
+    }
+  })();
+  return geminiUsageLoadFlight;
+}
+
+export function observeGeminiUsage(
+  raw: unknown,
+  meta?: { slotId?: string | null; accountLabel?: string | null; tier?: 'pro' | 'ultra' | null; nonce?: string | null }
+): ModelUsage[] {
+  const parsed = geminiUsageInputSchema.parse(raw);
+  const now = Date.now();
+  const observedAt = parsed.observedAt ?? now;
+  if (!Number.isFinite(observedAt) || observedAt <= 0 || observedAt > now + GEMINI_OBSERVED_FUTURE_SKEW_MS) {
+    throw new Error('invalid_gemini_usage_observed_at');
+  }
+  const slotId = normalizeGeminiSlotId(meta?.slotId);
+  const slotKey = slotId ?? 'default';
+  const accountLabel = normalizeGeminiAccountLabel(meta?.accountLabel);
+  const metaTier: GeminiUsageTier | null = meta?.tier === 'pro' || meta?.tier === 'ultra' ? meta.tier : null;
+  const tier: GeminiUsageTier | null = parsed.tier ?? metaTier;
+  const nonce = typeof meta?.nonce === 'string' && meta.nonce.trim() ? meta.nonce.trim().slice(0, 128) : null;
+
+  const byKind = new Map<GeminiUsageWindowKind, StoredGeminiUsageWindow>();
+  for (const window of parsed.windows) {
+    byKind.set(window.kind, {
+      kind: window.kind,
+      usedPercent: window.usedPercent,
+      resetAt: normalizeGeminiResetAt(window.resetAt, now),
+      resetLabel: normalizeGeminiResetLabel(window.resetLabel)
+    });
+  }
+  const windows = (['five_hour', 'weekly'] as const)
+    .map(kind => byKind.get(kind))
+    .filter((entry): entry is StoredGeminiUsageWindow => entry !== undefined);
+  if (!windows.length) throw new Error('invalid_gemini_usage_windows');
+
+  const existing = geminiUsageBySlot.get(slotKey);
+  let record: StoredGeminiUsageSlot;
+  if (existing && observedAt < existing.observedAt) {
+    record = existing;
+  } else {
+    record = {
+      slotKey,
+      slotId,
+      accountLabel: accountLabel ?? existing?.accountLabel ?? null,
+      tier: tier ?? existing?.tier ?? null,
+      observedAt,
+      windows
+    };
+    geminiUsageBySlot.set(slotKey, record);
+    if (geminiUsageBySlot.size > MAX_GEMINI_USAGE_SLOTS) {
+      const oldest = [...geminiUsageBySlot.values()].sort((a, b) => a.observedAt - b.observedAt);
+      for (const drop of oldest.slice(0, geminiUsageBySlot.size - MAX_GEMINI_USAGE_SLOTS)) {
+        geminiUsageBySlot.delete(drop.slotKey);
+      }
+    }
+    if (geminiUsageLoaded) {
+      writeDurableSoon(GEMINI_USAGE_STATE, snapshotGeminiUsage());
+    } else {
+      void ensureGeminiUsageLoaded()
+        .then(() => { writeDurableSoon(GEMINI_USAGE_STATE, snapshotGeminiUsage()); })
+        .catch(() => undefined);
+    }
+  }
+
+  pruneExpiredGeminiUsageRequests(now);
+  for (let index = geminiUsageRequests.length - 1; index >= 0; index--) {
+    const request = geminiUsageRequests[index]!;
+    const matches =
+      (nonce !== null && request.nonce === nonce && (request.slotId === null || slotId === null || request.slotId === slotId)) ||
+      request.slotId === null ||
+      (slotId !== null && request.slotId === slotId);
+    if (matches) {
+      clearTimeout(request.timer);
+      geminiUsageRequests.splice(index, 1);
+      request.resolve(true);
+    }
+  }
+
+  return projectGeminiSlot(record);
+}
+
+/** Durable Gemini `/usage` 5-hour and weekly quota readings across paired slots. */
+export function reportedGeminiUsageLimits(): ModelUsage[] {
+  const slots = [...geminiUsageBySlot.values()].sort((a, b) => b.observedAt - a.observedAt);
+  return slots.flatMap(slot => projectGeminiSlot(slot));
+}
+
+export function pendingGeminiUsageRequest(
+  slotId?: string | null
+): { nonce: string; slotId: string | null; expiresAt: number } | null {
+  pruneExpiredGeminiUsageRequests();
+  const normalized = normalizeGeminiSlotId(slotId);
+  if (normalized !== null) {
+    const exact = geminiUsageRequests.find(request => request.slotId === normalized);
+    if (exact) return { nonce: exact.nonce, slotId: exact.slotId, expiresAt: exact.expiresAt };
+    const wildcard = geminiUsageRequests.find(request => request.slotId === null);
+    return wildcard ? { nonce: wildcard.nonce, slotId: wildcard.slotId, expiresAt: wildcard.expiresAt } : null;
+  }
+  const first = geminiUsageRequests[0];
+  return first ? { nonce: first.nonce, slotId: first.slotId, expiresAt: first.expiresAt } : null;
+}
+
+export function requestGeminiUsageRefresh(options?: {
+  slotId?: string | null;
+  timeoutMs?: number;
+  wake?: () => Promise<void> | void;
+}): Promise<boolean> {
+  const now = Date.now();
+  pruneExpiredGeminiUsageRequests(now);
+  const slotId = normalizeGeminiSlotId(options?.slotId);
+  const existing = geminiUsageRequests.find(request => request.slotId === slotId && request.expiresAt > now);
+  if (existing) {
+    if (options?.wake) {
+      try { void Promise.resolve(options.wake()).catch(() => undefined); } catch { /* ignore wake failure */ }
+    }
+    return existing.promise;
+  }
+  const rawTimeout = options?.timeoutMs;
+  const timeoutMs = typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0
+    ? Math.max(10, Math.min(30_000, Math.round(rawTimeout)))
+    : 5000;
+  const nonce = randomUUID();
+  const expiresAt = now + timeoutMs;
+  let resolvePromise!: (value: boolean) => void;
+  const promise = new Promise<boolean>(resolve => { resolvePromise = resolve; });
+  const request: PendingGeminiUsageRefresh = {
+    nonce,
+    slotId,
+    expiresAt,
+    promise,
+    resolve: resolvePromise,
+    timer: setTimeout(() => {
+      const idx = geminiUsageRequests.indexOf(request);
+      if (idx >= 0) geminiUsageRequests.splice(idx, 1);
+      resolvePromise(false);
+    }, timeoutMs)
+  };
+  request.timer.unref?.();
+  geminiUsageRequests.push(request);
+  if (options?.wake) {
+    try { void Promise.resolve(options.wake()).catch(() => undefined); } catch { /* ignore wake failure */ }
+  }
+  return promise;
+}
+
+export function resetGeminiUsageForTests(): void {
+  geminiUsageBySlot.clear();
+  geminiUsageLoaded = false;
+  geminiUsageLoadFlight = null;
+  for (const request of geminiUsageRequests.splice(0)) {
+    clearTimeout(request.timer);
+    request.resolve(false);
+  }
 }
 // One derived cache owns token totals and verified sends. Display preferences project
 // this baseline; only changed canonical session revisions reread transcripts.
@@ -205,10 +525,16 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
   if (rebuilt > 0 || dirty || elapsed >= SLOW_OVERVIEW_MS) {
     logInfo(`usage overview sessions=${sessions.length} reused=${sessions.length - rebuilt} rebuilt=${rebuilt} elapsed_ms=${elapsed}`);
   }
+  await ensureGeminiUsageLoaded();
+  signal?.throwIfAborted();
+  const now = Date.now();
+  const chatgptLimits = limits
+    .filter((entry) => now - entry.observedAt <= FRESH_MS && (entry.resetAt === null || entry.resetAt > now))
+    .map((entry) => ({ ...entry }));
   return {
     contextTokenCap,
     messages: { through, days: [...messageDays.values()].sort((a, b) => a.date.localeCompare(b.date)) },
-    limits: limits.filter((entry) => Date.now() - entry.observedAt <= FRESH_MS && (entry.resetAt === null || entry.resetAt > Date.now())).map((entry) => ({ ...entry })),
+    limits: [...chatgptLimits, ...reportedGeminiUsageLimits()],
     days: [...days].sort(([a], [b]) => a.localeCompare(b)).map(([date, rows]) => ({ date, tokens: [...rows.values()].reduce((sum, row) => sum + row.tokens, 0), models: [...rows.values()] })),
     models: [...models.values()],
     projects: [...projects].map(([projectId, rows]) => ({ projectId, tokens: [...rows.values()].reduce((sum, row) => sum + row.tokens, 0), models: [...rows.values()] })).sort((a, b) => b.tokens - a.tokens),

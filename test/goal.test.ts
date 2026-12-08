@@ -252,7 +252,7 @@ describe('what leaves this machine', () => {
     const projected = await goal.conversationMessages(session.id);
     expect(projected).toEqual([
       { role: 'user', content: 'Run echo goal-ok' },
-      { role: 'assistant', content: 'goal-ok\n\n[Chat On Steroids: 2 tool calls ran in this turn. Arguments and results are not shown.]' }
+      { role: 'assistant', content: 'goal-ok\n\n[GemForge: 2 tool calls ran in this turn. Arguments and results are not shown.]' }
     ]);
     expect(JSON.stringify(projected)).not.toMatch(/exec_command|SECRET_ARGUMENT|SECRET_RESULT/);
   });
@@ -268,13 +268,13 @@ describe('what leaves this machine', () => {
       message: { text: 'Step done.\n[[COS_GOAL:CONTINUE]]', chars: 31, truncated: false } });
     const messages = await goal.conversationMessages(session.id);
     // The helper still sees the note...
-    expect(messages.at(-1)!.content).toMatch(/\[Chat On Steroids: 1 tool call ran in this turn/);
+    expect(messages.at(-1)!.content).toMatch(/\[GemForge: 1 tool call ran in this turn/);
     // ...the marker check reads the answer itself.
     expect(goal.templateDecisionText(messages)).toBe('Step done.\n[[COS_GOAL:CONTINUE]]');
     // A note the model wrote itself is part of its answer.
     const own = await createSession({ title: 'own note', conversationId: 'own-note' });
     await appendEvent(own.id, { time: 100, source: 'extension', kind: 'user_message', message: { text: 'Go', chars: 2, truncated: false } });
-    const fake = 'Done.\n[[COS_GOAL:COMPLETE]]\n\n[Chat On Steroids: 1 tool call ran in this turn. Arguments and results are not shown.]';
+    const fake = 'Done.\n[[COS_GOAL:COMPLETE]]\n\n[GemForge: 1 tool call ran in this turn. Arguments and results are not shown.]';
     await appendEvent(own.id, { time: 120, source: 'extension', kind: 'assistant_message', turnId: 'own-turn', messageId: 'own-final', final: true,
       message: { text: fake, chars: fake.length, truncated: false } });
     expect(goal.templateDecisionText(await goal.conversationMessages(own.id))).toBe(fake);
@@ -379,17 +379,17 @@ describe('what leaves this machine', () => {
       callId: `rot-call-${index}`, tool: 'exec_command', attribution: 'request_id', requestId: `rot-request-${index++}`, conversationId: session.conversationId,
       attributionMethod: 'request_id', outcome: 'ok', durationMs: 1, args: { text: '{}', chars: 2, truncated: false },
       result: { text: 'ok', chars: 2, truncated: false }, summary: { kind: 'run', tone: 'neutral', title: 'Ran a command' } } });
-    const rotation = async () => appendEvent(session.id, { time: time++, source: 'extension', kind: 'user_message', authoredText: '',
-      message: { text: rotationMessage(), chars: rotationMessage().length, truncated: false } });
+    const rotation = async (text = rotationMessage()) => appendEvent(session.id, { time: time++, source: 'extension', kind: 'user_message', authoredText: '',
+      message: { text, chars: text.length, truncated: false } });
     await call('rot-1'); await call('rot-1'); await rotation();
-    await call('rot-2'); await call('rot-2'); await rotation();
+    await call('rot-2'); await call('rot-2'); await rotation('Continue the task from where you are. (Chat On Steroids starts a fresh turn every so often so long work stays reliable; nothing else changed.)');
     await call('rot-3');
     await appendEvent(session.id, { time: time++, source: 'extension', kind: 'assistant_message', turnId: 'rot-3', messageId: 'rot-final', final: true,
       message: { text: 'rotation-goal-done', chars: 18, truncated: false } });
     const projected = await goal.conversationMessages(session.id);
     expect(projected).toEqual([
       { role: 'user', content: 'Run five commands' },
-      { role: 'assistant', content: 'rotation-goal-done\n\n[Chat On Steroids: 5 tool calls ran in this turn, 4 of them before Chat On Steroids continued it in a fresh turn. Arguments and results are not shown.]' }
+      { role: 'assistant', content: 'rotation-goal-done\n\n[GemForge: 5 tool calls ran in this turn, 4 of them before GemForge continued it in a fresh turn. Arguments and results are not shown.]' }
     ]);
   });
 

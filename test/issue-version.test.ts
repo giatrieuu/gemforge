@@ -74,7 +74,9 @@ const opened = { latest: '2.1.38', opened: true };
 it('accepts a new report with the version, the attached diagnostics file and the latest-release check', () => {
   expect(Date.parse(INTAKE_SINCE)).toBeLessThan(Date.parse('2026-10-16T09:00:00Z'));
   expect(intakeDecision(fresh(fullReport()), opened)).toEqual({ decision: 'none', missing: [] });
-  // Pasted instead of attached still carries the whole report.
+  // Pasted instead of attached still carries the whole report (both GemForge and legacy CoS headers).
+  const pastedGemForge = '```\n# GemForge diagnostics report\n\nCreated 2026-10-15T10:00:00.000Z.\n```';
+  expect(intakeDecision(fresh(fullReport({ diagnostics: pastedGemForge })), opened).missing).toEqual([]);
   const pasted = '```\n# Chat On Steroids diagnostics report\n\nCreated 2026-10-15T10:00:00.000Z.\n```';
   expect(intakeDecision(fresh(fullReport({ diagnostics: pasted })), opened).missing).toEqual([]);
 });

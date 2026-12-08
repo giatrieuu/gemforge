@@ -48,7 +48,7 @@ it('saves daily estimated tokens, the last week of sends and the latest limits a
   await expect(exportUsageCsv(2, null)).resolves.toEqual({ saved: true, name: 'usage.csv' });
   expect(electron.dialog.showSaveDialog.mock.calls[0]![0]).toMatchObject({
     title: 'Export usage as CSV', message: 'Export usage as CSV',
-    defaultPath: expect.stringMatching(/chat-on-steroids-usage-\d{4}-\d{2}-\d{2}\.csv$/),
+    defaultPath: expect.stringMatching(/gemforge-usage-\d{4}-\d{2}-\d{2}\.csv$/),
     filters: [{ name: 'CSV files', extensions: ['csv'] }]
   });
   const [file, csv, encoding] = files.writeFile.mock.calls[0]! as unknown as [string, string, string];
@@ -60,7 +60,7 @@ it('saves daily estimated tokens, the last week of sends and the latest limits a
   expect(files.rename).not.toHaveBeenCalled();
   expect(electron.dialog.showMessageBox).not.toHaveBeenCalled();
   // Excel reads UTF-8 only with a byte-order mark; rows end in CRLF as RFC 4180 has it.
-  expect(csv.startsWith('﻿Chat On Steroids usage export,')).toBe(true);
+  expect(csv.startsWith('﻿GemForge usage export,')).toBe(true);
   const lines = rows(csv);
   expect(lines[1]).toMatch(/^Note,"Estimated tokens are this app's local estimate .*divided by 2\), not a provider invoice/);
   expect(lines.slice(3, 9)).toEqual([

@@ -103,7 +103,7 @@ import { browserWindowBounds, currentBrowserWorkArea } from './browser-window-la
 export { setBrowserWorkArea } from './browser-window-layout.js';
 import { pendingBrowserPreferenceRequest, acknowledgeBrowserPreferences } from './browser-preferences.js';
 import { sessionFinishHeld, releaseSessionFinish, getSessionFinishDraft, sessionFinishWaiting } from './session/finish.js';
-import { observeUsage } from './session/usage.js';
+import { observeUsage, observeGeminiUsage, pendingGeminiUsageRequest } from './session/usage.js';
 import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, claimBrowserInput, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, lostBrowserOpening, completeBrowserDecision, listInputs, fileSilenceInput, fileRecoveryInput, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, queuedInputOfferBlocker, continueAsOrdinaryMessage, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, withdrawOwnContinuesAfterStop, endRecoveryInput, failBranchInput, retryUnclaimedInput, failInputsForDeletedConversation, ownUnsentTexts, ownSentResidue, retireMismatchedRecoveryInput, noteInputHeld } from './session/input.js';
 /**
  * The local bridge between the Chrome extension and this app.
@@ -7644,6 +7644,38 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (accepted) changed();
     return json(res, accepted ? 200 : 409, { ok: accepted }, origin);
   }
+  if (route === '/gemini/usage' && req.method === 'POST') {
+    const authSlot = mainGeminiRequestSlot(req);
+    if (process.env.COS_GEMINI_STAGING !== '1' && !authSlot && !mainGeminiRequestPermitted(req)) {
+      return json(res, 403, { error: 'gemini_main_browser_not_enrolled' }, origin);
+    }
+    let body: unknown;
+    try {
+      body = await readBody(req, 64 * 1024);
+    } catch (err) {
+      if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
+      return json(res, 400, { error: 'invalid_gemini_usage' }, origin);
+    }
+    try {
+      const accountLabel = authSlot
+        ? mainGeminiBrowserOwner.listSlots().find(slot => slot.id === authSlot.slotId)?.label ?? null
+        : null;
+      const tier = authSlot?.tier === 'pro' || authSlot?.tier === 'ultra' ? authSlot.tier : null;
+      const nonce = body && typeof body === 'object' && !Array.isArray(body) && typeof (body as Record<string, unknown>)['nonce'] === 'string'
+        ? (body as Record<string, unknown>)['nonce'] as string
+        : null;
+      observeGeminiUsage(body, {
+        slotId: authSlot?.slotId ?? null,
+        accountLabel,
+        tier,
+        nonce
+      });
+      changed();
+      return json(res, 200, { ok: true }, origin);
+    } catch {
+      return json(res, 400, { error: 'invalid_gemini_usage' }, origin);
+    }
+  }
   if (route === '/plugin-refresh' && req.method === 'POST') {
     const raw = await readBody(req);
     const body = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
@@ -7865,6 +7897,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       (geminiPendingRequest.slotId === null || geminiPendingRequest.slotId === authSlot?.slotId)
         ? geminiPendingRequest
         : null;
+    const geminiUsageRequest =
+      takesWork && (authSlot !== null || process.env.COS_GEMINI_STAGING === '1')
+        ? pendingGeminiUsageRequest(authSlot?.slotId ?? null)
+        : null;
     const stopTurns = (await pendingStopCommands()).flatMap(stop => {
       if (stop.provider === 'gemini') {
         if (!takesWork || !geminiStopPermitted(stop.session, stop.conversationId, req, authSlot)) return [];
@@ -7883,6 +7919,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       stopTurns.some(stop => 'provider' in stop && stop.provider === 'gemini') ||
       (!geminiPaused && revivals.some(rev => /^[a-f0-9]{16}$/i.test(rev.conversationId))) ||
       geminiModelCatalogRequest !== null ||
+      geminiUsageRequest !== null ||
       commands.some(entry => {
         if (entry.spec.type === 'worker' && entry.spec.provider === 'gemini') {
           if (geminiPaused) return false;
@@ -7909,6 +7946,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         stopTurns,
         modelCatalogRequest: otherBrowser || dedicated ? null : pendingChatModelRequest(),
         geminiModelCatalogRequest,
+        ...(geminiUsageRequest ? { geminiUsageRequest } : {}),
         geminiDomRules: getGeminiDomRules(),
         // This install's connector names, so the extension recognizes exactly its own traffic.
         connectorNames: connectorNames(getConfig().connectorSuffix),
@@ -7930,7 +7968,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           ...inputRows.filter(row => row.lifetime === 'temporary-planner' && ['sent', 'cancelled', 'failed'].includes(row.state))
             // After Send, ChatGPT moves a helper to /c/<id>?temporary-chat=true without its cos-input
             // marker; its chat is the only way a later close pass can find that tab again.
-            .map(row => ({ id: row.id, owner: row.owner, lifetime: row.lifetime, close: true,
+            .map(row => ({ id: row.id, owner: row.owner, provider: normalizeChatProvider(row.provider), lifetime: row.lifetime, close: true,
               retire: true, ...(row.conversationId ? { conversationId: row.conversationId } : {}) })),
           // A new chat's first message ended before Send was ever authorized, so nothing reached
           // ChatGPT. The tab opened for it showed only the start page and stayed open for good
@@ -9966,7 +10004,30 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return goalJson(res, 200, { acknowledged: false, deferred,
           ...(deferred ? { listenUntil: goalPendingReplyFor(id)?.listenUntil } : {}) }, origin);
       }
-      return goalJson(res, 200, { acknowledged: await ackGoalDraftNow(id, token, clientId) }, origin);
+      const acknowledged = await ackGoalDraftNow(id, token, clientId);
+      if (acknowledged && body['provider'] === 'gemini' && body['sent'] === true && /^[0-9a-f]{16}$/i.test(id)) {
+        if (!isChatBlocked(id) &&
+            agentInfoForOwnedConversation(id)?.role !== 'worker' &&
+            !isWorkerConversation(id) &&
+            retiredWorkerForConversation(id) === null &&
+            (process.env.COS_GEMINI_STAGING === '1' || mainGeminiRequestPermitted(req))) {
+          const source = geminiBridgeDocument(body['source'], browserOf(req));
+          if (source) {
+            const session = await findSessionByConversation(id, { requireUnique: true }).catch(() => null);
+            const existingLease = geminiPrimeLeases.get(id);
+            if ((!session || normalizeChatProvider(session.provider) === 'gemini') && existingLease?.chatMode !== 'task') {
+              const goalCommandId = 'goal:' + createHash('sha256').update(`${id}:${token}`).digest('hex').slice(0, 32);
+              const deliveredAt = existingLease && existingLease.commandId !== goalCommandId
+                ? Math.max(Date.now(), existingLease.deliveredAt + 1)
+                : Date.now();
+              const minted = mintGeminiPrimeLease(id, goalCommandId, source, 'chat', deliveredAt, session ?? undefined);
+              if (minted) logInfo(`bridge: geminiPrime lease minted from goal ack for ${id} (${goalCommandId})`);
+              return goalJson(res, 200, { acknowledged: true, ...(minted ? { geminiPrime: true, commandId: goalCommandId } : {}) }, origin);
+            }
+          }
+        }
+      }
+      return goalJson(res, 200, { acknowledged }, origin);
     } catch (err) {
       logWarn(`bridge: Goal acknowledgement for ${id} is not durable yet — ${err instanceof Error ? err.message : String(err)}`);
       return goalJson(res, 503, { error: 'goal_ack_not_durable', retryable: true }, origin);

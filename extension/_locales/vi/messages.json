@@ -753,7 +753,7 @@
     "message": "GemForge"
   },
   "extension_description": {
-    "message": "Kết nối ChatGPT với GemForge và điều khiển các tab trình duyệt ở chế độ nền bằng DOM, ảnh chụp màn hình và công cụ dành cho nhà phát triển."
+    "message": "Kết nối Gemini và ChatGPT trong trình duyệt với GemForge trên máy tính này."
   },
   "extension_name": {
     "message": "Tiện ích trình duyệt GemForge"

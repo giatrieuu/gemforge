@@ -774,7 +774,7 @@
     "message": "GemForge"
   },
   "extension_description": {
-    "message": "Connects ChatGPT to GemForge and controls browser tabs in the background with DOM, screenshots and developer tools."
+    "message": "Connect Gemini and ChatGPT in your browser to GemForge on this computer."
   },
   "extension_name": {
     "message": "GemForge browser extension"

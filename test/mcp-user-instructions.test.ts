@@ -103,7 +103,7 @@ describe('the user’s own connector instructions', () => {
   });
   it('starts with the coding guidance and explains connectors once beside the local tools without a setup link', () => {
     const text = serverInstructions(ctx, 'core', 'win32');
-    expect(text.startsWith('You are a coding agent working with the user through Chat On Steroids.')).toBe(true);
+    expect(text.startsWith('You are a coding agent working with the user through GemForge.')).toBe(true);
     const intro = text.split('\n').find(line => line.startsWith('Use the connected tools as needed:'))!;
     expect(intro).toContain('GemForge Core for files');
     expect(intro).toContain('GemForge Desktop for background browser tabs');

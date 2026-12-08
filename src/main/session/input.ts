@@ -149,6 +149,7 @@ const entrySchema = inputArgs.extend({
   /** `rotation`: the app's automatic continue that starts a fresh turn in a long one (#1402). */
   purpose: z.enum(['user', 'decision', 'rotation']).optional(),
   lifetime: z.literal('temporary-planner').optional(),
+  targetModeId: z.string().min(1).max(120).optional(),
   response: z.string().max(16000).optional(),
   state: z.enum(['queued', 'browser', 'tool', 'sent', 'cancelled', 'failed', 'decision']),
   offeredAt: z.number().optional(),
@@ -2404,9 +2405,9 @@ async function completedStageBoundary(entry: InputEntry, current: InputEntry[]):
       row.dueAt <= Date.now() && ['queued', 'browser', 'tool'].includes(row.state))) return null;
   return turnId;
 }
-export function pendingBrowserInputs(): Promise<Array<{ id: string; conversationId: string | null; provider: ChatProvider; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }>> {
+export function pendingBrowserInputs(): Promise<Array<{ id: string; conversationId: string | null; provider: ChatProvider; geminiChatMode?: 'task'; targetModeId?: string; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }>> {
   return serial(async () => {
-    const result: Array<{ id: string; conversationId: string | null; provider: ChatProvider; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }> = [];
+    const result: Array<{ id: string; conversationId: string | null; provider: ChatProvider; geminiChatMode?: 'task'; targetModeId?: string; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }> = [];
     const current = await load();
     const slotHeld = new Map<string, NonNullable<InputEntry['slotHold']>>();
     const scheduledPickupStarts = new Map<string, number>();
@@ -2447,6 +2448,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
           end.reason === 'thinking_failed' && end.turnId && await eligibleStageEnd(entry) === end.turnId ? end.turnId : undefined);
         result.push({ id: entry.id, conversationId, provider: normalizeChatProvider(entry.provider),
           ...(entry.geminiChatMode === 'task' ? { geminiChatMode: 'task' as const } : {}),
+          ...(entry.targetModeId ? { targetModeId: entry.targetModeId } : {}),
           ...(entry.recovery ? { recovery: { questionId: entry.recovery.questionId, stop: entry.silenceBoundary?.nativeBusy === true && entry.recovery.phase === 'ready' } } : {}),
           ...(silenceTurnId ? { silenceTurnId } : {}),
           ...(entry.directTurn ? { directTurn: entry.directTurn } : {}),
@@ -2923,7 +2925,7 @@ export function claimBrowserInput(
          !inputArgs.shape.attachments.safeParse([...entry.attachments ?? [], ...companion.attachments ?? []]).success)) companion = undefined;
     const observed = session?.selectedModel?.conversationId === conversationId ? session?.selectedModel : null;
     const rawSelection = browserInputModel(entry);
-    let targetModeId: string | undefined;
+    let targetModeId: string | undefined = entry.targetModeId;
     const selection = normalizeChatProvider(entry.provider) === 'gemini' && rawSelection.model
       ? (() => {
           const fallbackSlot = mainGeminiBrowserOwner.selectedSlot();
@@ -3508,6 +3510,7 @@ export async function requestBrowserDecision(text: string, signal: AbortSignal, 
   provider?: ChatProvider;
   sourceSessionId?: string; conversationId?: string | null; model?: string | null;
   reasoningEffort?: InputArgs['reasoningEffort'] | null;
+  targetModeId?: string | null;
   publish?: (text: string) => void;
   /** ChatGPT took the prompt (exact receipt) and it ended without an answer. */
   onSentUnanswered?: () => void;
@@ -3542,21 +3545,32 @@ export async function requestBrowserDecision(text: string, signal: AbortSignal, 
           row.state === 'cancelled' && row.cancelledByUser === true && !row.conversationId && row.deliveredAt === undefined)) {
         throw new Error('goal_browser_send_unconfirmed');
       }
+      const sourceSessionProvider = options.sourceSessionId
+        ? normalizeChatProvider((await getSession(options.sourceSessionId))?.provider)
+        : null;
+      const temporaryProvider = (() => {
+        const pref = getConfig().ui.goalTemporaryProvider ?? 'prime';
+        if (pref === 'gemini') return 'gemini' as const;
+        if (pref === 'chatgpt') return 'chatgpt' as const;
+        return sourceSessionProvider === 'gemini' ? 'gemini' as const : 'chatgpt' as const;
+      })();
       const decisionProvider = normalizeChatProvider(
         options.provider ??
           (options.lifetime === 'temporary-planner'
-            ? 'chatgpt'
-            : options.sourceSessionId
-              ? (await getSession(options.sourceSessionId))?.provider
-              : undefined)
+            ? temporaryProvider
+            : sourceSessionProvider ?? undefined)
       );
       if (decisionProvider === 'agy') {
         throw new Error('Browser decision prompts are not supported for AGY sessions.');
       }
+      const targetModeId = typeof options.targetModeId === 'string' && options.targetModeId.trim()
+        ? options.targetModeId.trim().slice(0, 120)
+        : undefined;
       const entry = entrySchema.parse({ id, sessionId: null, text, mode: 'after-turn', dueAt: Date.now(),
-        // null means ChatGPT's current selection; only an omitted value gets the historical default.
-        model: options.model === undefined ? DEFAULT_HELPER_CHAT_MODEL : options.model,
-        reasoningEffort: options.reasoningEffort === undefined ? 'high' : options.reasoningEffort,
+        // null means the provider's current selection; only an omitted ChatGPT value gets the historical default.
+        model: options.model === undefined ? (decisionProvider === 'gemini' ? null : DEFAULT_HELPER_CHAT_MODEL) : options.model,
+        reasoningEffort: options.reasoningEffort === undefined ? (decisionProvider === 'gemini' ? null : 'high') : options.reasoningEffort,
+        ...(targetModeId ? { targetModeId } : {}),
         provider: decisionProvider,
         decisionSourceSessionId: options.sourceSessionId, lifetime: options.lifetime, purpose: 'decision', state: 'queued', owner: null,
         createdAt: Date.now(), conversationId: options.conversationId ?? null });

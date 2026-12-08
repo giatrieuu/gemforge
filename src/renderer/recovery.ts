@@ -34,8 +34,8 @@ export function renderRecoveryCountdowns(host: HTMLElement, countdowns: readonly
       });
       ui(row, 'title', () => countdown.kind === 'compaction'
         ? countdown.phase === 'waiting' ? t('The handoff request is sent as soon as this turn ends.')
-          : countdown.phase === 'held' ? t("The ChatGPT tab shows the reason next to its message box. Chat On Steroids tries again on its own.")
-          : t('Chat On Steroids is sending ChatGPT the request to write the brief for a new chat.')
+          : countdown.phase === 'held' ? t("The ChatGPT tab shows the reason next to its message box. GemForge tries again on its own.")
+          : t('GemForge is sending ChatGPT the request to write the brief for a new chat.')
         : countdown.kind === 'provider-limit'
         ? t('Automatic recovery is paused during the history rate-limit wait. Reloading earlier can prolong the limit.')
         : countdown.kind === 'pickup-stopped' && countdown.exhausted

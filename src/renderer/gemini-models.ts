@@ -1,4 +1,4 @@
-import { ui, uiText, t } from './i18n.js';
+import { currentLanguage, ui, uiText, t } from './i18n.js';
 import {
   GEMINI_MODEL_ALIASES,
   GEMINI_REASONING_EFFORTS,
@@ -16,6 +16,7 @@ import {
 import type { GeminiAccountTier } from '../shared/gemini-account-routing.js';
 import type { Config } from '../shared/types.js';
 import type { GeminiModelFallbackReason, NativeObservedModel, ReasoningEffort } from '../shared/session.js';
+import type { ModelUsage, UsageOverview } from '../shared/usage.js';
 import { GEMINI_LONG_TEXT_THRESHOLD, GEMINI_LONG_TEXT_MAX_BYTES } from '../shared/input.js';
 import { el, icon, run } from './dom.js';
 
@@ -24,6 +25,7 @@ interface GeminiPreloadBridge {
   getGeminiModels?: () => Promise<GeminiReply<GeminiModelCatalog>>;
   requestGeminiModels?: (slotId?: string | null) => Promise<GeminiReply<GeminiModelCatalog>>;
   onGeminiModelsChanged?: (listener: (catalog: GeminiModelCatalog) => void) => () => void;
+  getUsage?: (fresh?: boolean) => Promise<GeminiReply<UsageOverview>>;
 }
 
 const LEGACY_RENDERED_IDS = ['neon', 'hydrogen', 'carbon'] as const;
@@ -46,6 +48,13 @@ let generation = 0;
 let discovery: Promise<void> | null = null;
 let catalogSubscribed = false;
 let onComposerPaint: (() => void) | undefined;
+
+const GEMINI_USAGE_CACHE_TTL_MS = 60_000;
+let geminiUsageLimits: ModelUsage[] = [];
+let geminiUsageFetchedAt = 0;
+let geminiUsageGeneration = 0;
+let geminiUsageFlight: Promise<void> | null = null;
+let geminiUsageFlightFresh = false;
 
 type ObservedSelection = {
   model: string;
@@ -85,6 +94,7 @@ export function setGeminiActiveSlot(slotId: string | null | undefined, tier?: Ge
   paintGeminiPair();
   paintComposerContext();
   paintStatus();
+  void refreshGeminiUsageSummary(false);
 }
 
 export function getGeminiCatalogSnapshot(): GeminiModelCatalog {
@@ -500,15 +510,135 @@ function paintComposerChoices(): void {
   }
 }
 
+function matchingGeminiUsageLimits(slotId: string | null): ModelUsage[] {
+  const entries = geminiUsageLimits.filter(entry => entry.scope === 'gemini');
+  if (!entries.length) return [];
+  if (slotId) {
+    const exact = entries.filter(entry => entry.slotId === slotId);
+    if (exact.length) return exact;
+    if (activeSlotTier) {
+      const byTier = entries.filter(entry => !entry.slotId && entry.tier === activeSlotTier);
+      if (byTier.length) return byTier;
+    }
+    return [];
+  }
+  if (activeSlotTier) {
+    const byTier = entries.filter(entry => entry.tier === activeSlotTier);
+    if (byTier.length) {
+      const tierSlots = new Set(byTier.map(entry => entry.slotId ?? ''));
+      if (tierSlots.size === 1) return byTier;
+    }
+  }
+  const distinctSlots = new Set(entries.map(entry => entry.slotId ?? ''));
+  return distinctSlots.size === 1 ? entries : [];
+}
+
+function formatGeminiCompactReset(entry: ModelUsage): string | null {
+  if (entry.resetAt !== null && Number.isFinite(entry.resetAt)) {
+    const resetDate = new Date(entry.resetAt);
+    const now = new Date();
+    const sameDay =
+      resetDate.getFullYear() === now.getFullYear() &&
+      resetDate.getMonth() === now.getMonth() &&
+      resetDate.getDate() === now.getDate();
+    const lang = currentLanguage();
+    const timeText = sameDay
+      ? resetDate.toLocaleTimeString(lang, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+      : resetDate.toLocaleString(lang, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    return `resets ${timeText}`;
+  }
+  const label = entry.resetLabel?.trim();
+  return label || null;
+}
+
+function formatGeminiContextStatus(slotId: string | null): string {
+  const fallback = () =>
+    t('Provider context, output, upload and quota unknown. GF local transport: .txt at {0} UTF-16 units, max {1} MiB UTF-8.', [
+      GEMINI_LONG_TEXT_THRESHOLD.toLocaleString(),
+      GEMINI_LONG_TEXT_MAX_BYTES / 1048576
+    ]);
+  const matched = matchingGeminiUsageLimits(slotId);
+  if (!matched.length) return fallback();
+  const sorted = [...matched].sort((a, b) => (a.windowSeconds ?? 0) - (b.windowSeconds ?? 0));
+  const parts: string[] = [];
+  for (const entry of sorted) {
+    const used =
+      typeof entry.usedPercent === 'number' && Number.isFinite(entry.usedPercent)
+        ? Math.round(entry.usedPercent)
+        : entry.remainingPercent !== null
+          ? Math.max(0, Math.min(100, Math.round(100 - entry.remainingPercent)))
+          : null;
+    const left =
+      entry.remainingPercent !== null
+        ? Math.max(0, Math.min(100, Math.round(entry.remainingPercent)))
+        : used !== null
+          ? Math.max(0, Math.min(100, 100 - used))
+          : null;
+    if (used === null && left === null) continue;
+    const label = entry.windowSeconds === 604800
+      ? 'Weekly'
+      : entry.windowSeconds
+        ? `${Math.round(entry.windowSeconds / 3600)}h`
+        : 'Current';
+    const reset = formatGeminiCompactReset(entry);
+    if (used !== null && left !== null) {
+      parts.push(`${label} ${used}% used (${left}% left${reset ? ` · ${reset}` : ''})`);
+    } else if (left !== null) {
+      parts.push(`${label} ${left}% left${reset ? ` · ${reset}` : ''}`);
+    } else {
+      parts.push(`${label} ${used}% used${reset ? ` · ${reset}` : ''}`);
+    }
+  }
+  if (!parts.length) return fallback();
+  const tier = sorted.find(entry => entry.tier)?.tier ?? (activeSlotTier === 'pro' || activeSlotTier === 'ultra' ? activeSlotTier : null);
+  const header = tier ? `Gemini ${tier.toUpperCase()} quota` : 'Gemini quota';
+  return `${header}: ${parts.join(' · ')} · GF .txt at ${GEMINI_LONG_TEXT_THRESHOLD.toLocaleString(currentLanguage())} UTF-16 units (max ${GEMINI_LONG_TEXT_MAX_BYTES / 1048576} MiB).`;
+}
+
+function paintContextStatus(): void {
+  const contextStatus = document.getElementById('geminiContextStatus');
+  if (!contextStatus) return;
+  ui(contextStatus, 'textContent', () => formatGeminiContextStatus(currentSlotId()));
+}
+
+export function syncGeminiUsageLimits(limits: readonly ModelUsage[]): void {
+  geminiUsageLimits = limits.filter(entry => entry.scope === 'gemini');
+  geminiUsageFetchedAt = Date.now();
+  paintContextStatus();
+}
+
+export function refreshGeminiUsageSummary(fresh = false): Promise<void> {
+  if (!fresh && geminiUsageFetchedAt > 0 && Date.now() - geminiUsageFetchedAt < GEMINI_USAGE_CACHE_TTL_MS) {
+    return Promise.resolve();
+  }
+  if (geminiUsageFlight && (!fresh || geminiUsageFlightFresh)) return geminiUsageFlight;
+  const api = geminiApi();
+  if (!api.getUsage) return Promise.resolve();
+  const requested = ++geminiUsageGeneration;
+  geminiUsageFlightFresh = fresh;
+  const work = (async () => {
+    const reply = await api.getUsage!(fresh).catch(() => null);
+    if (requested !== geminiUsageGeneration || !reply?.ok || !reply.data || !Array.isArray(reply.data.limits)) return;
+    geminiUsageLimits = reply.data.limits.filter(entry => entry.scope === 'gemini');
+    geminiUsageFetchedAt = Date.now();
+    paintContextStatus();
+  })();
+  const tracked = work.finally(() => {
+    if (geminiUsageFlight === tracked) {
+      geminiUsageFlight = null;
+      geminiUsageFlightFresh = false;
+    }
+  });
+  geminiUsageFlight = tracked;
+  return tracked;
+}
+
 function paintStatus(): void {
   paintComposerChoices();
   const slotId = currentSlotId();
   const capability = geminiSlotCapabilities(catalog, slotId, activeSlotTier);
   const matchingDiscovery = (catalog.requestedSlotId ?? null) === slotId;
-  const contextStatus = document.getElementById('geminiContextStatus');
-  if (contextStatus) {
-    ui(contextStatus, 'textContent', () => t('Provider context, output, upload and quota unknown. GF local transport: .txt at {0} UTF-16 units, max {1} MiB UTF-8.', [GEMINI_LONG_TEXT_THRESHOLD.toLocaleString(), GEMINI_LONG_TEXT_MAX_BYTES / 1048576]));
-  }
+  paintContextStatus();
   const error = () =>
     catalog.error?.startsWith('Model discovery timed out. ')
       ? t('Model discovery timed out. {0}', [t(catalog.error.slice('Model discovery timed out. '.length))])
@@ -655,4 +785,5 @@ export function initGeminiModels(onPaint?: () => void): void {
 
   paintGeminiPair(ordinaryDefaults.model, ordinaryDefaults.reasoningEffort);
   paintStatus();
+  void refreshGeminiUsageSummary(false);
 }

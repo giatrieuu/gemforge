@@ -3461,6 +3461,10 @@
   }
   function observe() {
     routeAge();
+    if (isGeminiUsagePage()) {
+      void maybeObserveGeminiUsagePage();
+      return;
+    }
     // This duplicate source document is only the native Project entry point. Its transcript
     // belongs to A's original recorder; do not adopt it while preparing the fresh composer.
     if (commandAttempt?.projectEntry && CLF_DOM.conversationId() === OPENED_CONVERSATION) return;
@@ -3876,7 +3880,10 @@
     // needs canonical MAIN-world text; requiring a recognized generation here would make
     // recognizing that generation depend on a scan we never admit. This only reads evidence
     // while an exact send receipt is pending; the usual route/message checks still decide it.
+    const pendingDecisionEvidence = isGeminiProvider() && Boolean(desktopDecision && !desktopDecision.response &&
+      desktopDecision.messageId && desktopDecision.onTarget() && !CLF_DOM.generating());
     const pendingSendEvidence = (pageViewChecks.size > 0 && desktopInputBusy) ||
+      pendingDecisionEvidence ||
       userSendReceipt && Date.now() - userSendReceipt.at < USER_SEND_RECEIPT_MS;
     if (continuationJournalPending || generating || pendingSendEvidence) {
       const receipt = userSendReceipt, observedEpoch = epoch, observedConversation = conversationId;
@@ -11308,6 +11315,7 @@
    * it cannot be interrupted by a repaint.
    */
   function injectControl() {
+    if (isGeminiUsagePage()) return;
     // A brand-new ChatGPT tab used to have nothing to offer — nothing to compact, no feed to
     // read, and a disabled "send a message first" button is not worth half a composer. It has
     // something now: a goal written here is what writes the chat's first message, so the sheet
@@ -12752,6 +12760,10 @@
    * control beside it: ChatGPT replaces this subtree whenever it feels like it.
    */
   function injectStage() {
+    if (isGeminiUsagePage()) {
+      removeStagePanel();
+      return;
+    }
     // Stage state is conversation-scoped. A concrete different route is handled by
     // resetConversation(); an id-less route is the New Chat/transient-router gap. In both
     // cases the current composer is not proven to belong to the state we would paint.
@@ -14456,11 +14468,29 @@
       return;
     }
     goalBusy = true;
-    const composerBefore = CLF_DOM.composerText() || '';
+    const gemini = isGeminiProvider();
+    let composerBefore = CLF_DOM.composerText() || '';
     let preparedDraft = null, sendAttempted = false, workResumed = false;
     try {
       if (goalTypingSince === 0) goalTypingSince = Date.now();
       setGoalPhase('sending');
+      const preInsertCurrent = () => onDocument() && goalUsable() &&
+        (((goalConfig?.afterTurn !== true && !goalConfig?.pending?.silenceSourceTurnId) || turnProgressRevision === workRevision) &&
+          goalDraft?.token === draft.token && !sourceBusy());
+      if (gemini) {
+        await maybeReassertGeminiModelBeforeSend(target, draft.turnId, preInsertCurrent);
+        if (!preInsertCurrent()) return;
+        composerBefore = CLF_DOM.composerText() || '';
+      }
+      const preSendGoalMessages = gemini ? CLF_DOM.messages() : [];
+      const previousGoalUserId = gemini
+        ? (preSendGoalMessages.filter(row => row.role === 'user').at(-1)?.id ?? null)
+        : null;
+      const priorAssistantRow = gemini
+        ? (preSendGoalMessages.filter(row => row.role === 'assistant' && row.node?.isConnected).at(-1) ?? null)
+        : null;
+      const priorAssistantId = priorAssistantRow?.id ?? null;
+      const priorAssistantText = priorAssistantRow ? sendText(priorAssistantRow.text) : '';
       // After whatever is already in the box, never instead of it and never blocked by it:
       // a character left behind is not somebody's draft, and the loop waiting on it was the
       // loop stopped for no reason. A refusal here is a composer that cannot be written to at
@@ -14479,11 +14509,14 @@
       // Reuse the same exact editor/draft lease as desktop delivery. Cancellation
       // must not restore text into a replacement editor or a user's intervening edit.
       preparedDraft = CLF_DOM.captureComposerDraft(CLF_DOM.composerText() || '', onDocument);
+      const submittedGoalText = gemini ? sendText(CLF_DOM.composerText() || draft.reply) : '';
       await sleep(200);
       const current = () => onDocument() && goalUsable() &&
         (sendAttempted || (((goalConfig?.afterTurn !== true && !goalConfig?.pending?.silenceSourceTurnId) || turnProgressRevision === workRevision) &&
           goalDraft?.token === draft.token && preparedDraft.current()));
       if (!current()) return;
+      let sentGoalUser = null;
+      let goalPrimeReceiptAt = 0;
       const sent = await sendSubmittedText(current, true, async sendCurrent => {
         // Off or a replacement task retires this exact token in the app. Re-read it
         // when native Send is ready, including after a delayed React update.
@@ -14504,7 +14537,12 @@
         rememberUserSend(true);
         sendAttempted = true;
         return true;
-      });
+      }, gemini ? (user, conversation) => {
+        if (!onDocument() || conversation !== target || !user?.id || user.id === previousGoalUserId) return false;
+        sentGoalUser = { id: user.id };
+        goalPrimeReceiptAt = Date.now();
+        return true;
+      } : null, gemini ? matchesSubmittedBootstrap : matchesSubmittedUser);
       if (!onDocument() || !sendAttempted) return;
       const ownsDraft = goalDraft?.token === draft.token;
       if (ownsDraft) goalDraft = null;
@@ -14516,7 +14554,54 @@
       // Sending is the irreversible step. Record it before the fallible ACK hop so a lost
       // receipt can never turn the same ready draft into a second user message.
       rememberGoalSpent(target, draft.token);
-      await ask({ type: 'goal_ack', conversationId: target, token: draft.token }).catch(() => undefined);
+      const ackReply = await ask({
+        type: 'goal_ack',
+        conversationId: target,
+        token: draft.token,
+        ...(gemini ? { sent: true, provider: 'gemini' } : {})
+      }).catch(() => undefined);
+      if (gemini && !agent && onDocument() && ackReply?.data?.geminiPrime === true &&
+          typeof ackReply.data.commandId === 'string' && ackReply.data.commandId && sentGoalUser?.id) {
+        clearGeminiPrimeArmTimer();
+        geminiMcpRole = 'prime';
+        agentCommandId = ackReply.data.commandId;
+        const primeReceipt = {
+          at: goalPrimeReceiptAt || Date.now(),
+          text: submittedGoalText,
+          priorAssistantId,
+          priorAssistantText,
+          attachmentReceipt: null,
+          reproofs: 0
+        };
+        if (armGeminiNativeMcpTurn(target, agentCommandId, sentGoalUser.id, 0, null)) {
+          geminiNativeMcpTurn.primeReceipt = primeReceipt;
+          reportGeminiMcpDiag('prime-armed', `arm=goal-armed rows=${CLF_DOM.messages().length}`, target);
+        } else {
+          const probe = {
+            epoch,
+            conversationId: target,
+            commandId: agentCommandId,
+            userMessageId: sentGoalUser.id,
+            primeReceipt
+          };
+          if (reproveGeminiPrimeUserRemount(probe, CLF_DOM.messages()) &&
+              armGeminiNativeMcpTurn(target, agentCommandId, probe.userMessageId, 0, null)) {
+            geminiNativeMcpTurn.primeReceipt = primeReceipt;
+            reportGeminiMcpDiag('prime-armed', `arm=goal-reproved rows=${CLF_DOM.messages().length}`, target);
+          } else {
+            geminiMcpArmState = 'prime-ack-row-settling';
+            scheduleCommittedGeminiPrimeArmReproof(
+              target,
+              agentCommandId,
+              sentGoalUser.id,
+              primeReceipt,
+              null,
+              epoch,
+              Math.min(Date.now() + 15_000, primeReceipt.at + 40_000)
+            );
+          }
+        }
+      }
       if (ownsDraft && !goalDraft) setGoalPhase('');
     } finally {
       // Undo only our unchanged, definitely pre-wire insertion. Never erase a user's
@@ -16815,9 +16900,36 @@
   } catch {
     // Unreadable storage loses only this hint; the live decision still identifies the helper.
   }
+  let geminiTemporaryPlannerArmed = false;
+  try {
+    const bootUrl = new URL(location.href);
+    const hasTempParam = bootUrl.searchParams.get('temporary-chat') === 'true';
+    const hasInputParam = Boolean(bootUrl.searchParams.get('cos-input') || new URLSearchParams(bootUrl.hash.slice(1)).get('cos-input'));
+    if ((hasTempParam && hasInputParam) || (isGeminiProvider() && servedPlanner !== null)) {
+      geminiTemporaryPlannerArmed = isGeminiProvider();
+      document.documentElement?.setAttribute?.('data-clf-want-temporary', '1');
+    }
+  } catch { /* ignore invalid boot URL */ }
+  function markTemporaryPlannerUrl(id) {
+    if (!id || !isGeminiProvider()) return;
+    try {
+      const url = new URL(location.href);
+      if (!/^\/app\/?$/i.test(url.pathname)) return;
+      const hashParams = new URLSearchParams(url.hash.slice(1));
+      if (url.searchParams.get('temporary-chat') === 'true' &&
+          url.searchParams.get('cos-input') === id &&
+          hashParams.get('cos-input') === id) return;
+      const marker = `cos-input=${encodeURIComponent(id)}`;
+      history.replaceState(history.state, '', `${location.pathname}?temporary-chat=true&${marker}#${marker}`);
+    } catch { /* ignore history restrictions */ }
+  }
   function rememberServedPlanner(id, owner) {
     if (typeof id !== 'string' || !id || typeof owner !== 'string') return;
     servedPlanner = { id, owner };
+    if (isGeminiProvider()) {
+      geminiTemporaryPlannerArmed = true;
+      document.documentElement?.setAttribute?.('data-clf-want-temporary', '1');
+    }
     try { sessionStorage.setItem(SERVED_PLANNER_STORAGE, JSON.stringify(servedPlanner)); } catch { /* Memory still holds it. */ }
   }
   let desktopInputBusy = false;
@@ -16846,9 +16958,19 @@
   }
   function temporaryPlannerPage() {
     if (!alive || !window.document) return false;
-    return new URL(location.href).searchParams.get('temporary-chat') === 'true' &&
-      (location.href.includes('cos-input=') || desktopDecisionSession?.temporary === true || desktopDecision?.temporary === true ||
-        servedPlanner !== null);
+    let url = null;
+    try { url = new URL(location.href); } catch { return false; }
+    const hasTempParam = url.searchParams.get('temporary-chat') === 'true';
+    const hasMarkerOrDecision = location.href.includes('cos-input=') ||
+      desktopDecisionSession?.temporary === true || desktopDecision?.temporary === true ||
+      servedPlanner !== null;
+    if (hasTempParam && hasMarkerOrDecision) return true;
+    if (isGeminiProvider() && /^\/app\/?$/i.test(location.pathname) &&
+        (geminiTemporaryPlannerArmed || document.documentElement?.getAttribute?.('data-clf-want-temporary') === '1') &&
+        (hasMarkerOrDecision || CLF_DOM.temporaryChatReady?.() === true)) {
+      return true;
+    }
+    return false;
   }
   function desktopDecisionChat() {
     return Boolean((desktopDecisionSession && desktopDecisionSession.conversationId === CLF_DOM.conversationId()) || desktopDecision?.onTarget());
@@ -17486,7 +17608,8 @@
         const why = target && deletedConversations.has(target.toLowerCase()) ? CONVERSATION_DELETED : error;
         await ask({ type: 'desktop_input', id: input.id, owner: input.owner, fail: true, error: why, ...(detail && why === error ? { detail } : {}) }); return false;
       };
-      if (geminiMode !== 'task' && input.opening === true && !target && isGeminiProvider() && ownsFreshPage()) {
+      if (geminiMode !== 'task' && input.opening === true && !target && isGeminiProvider() && ownsFreshPage() &&
+          input.purpose !== 'decision' && input.lifetime !== 'temporary-planner') {
         // Reading the tool catalog does not write to the composer. Angular may
         // briefly remount/disable it while the exact opening route is still ours.
         // Recheck an empty writable composer before inserting anything, rather
@@ -17571,16 +17694,24 @@
       // A message for the running turn keeps that turn's model: the picker belongs to the next turn.
       const intoRunningTurn = () => !!message.directTurn && CLF_DOM.generating();
       const temporary = input.lifetime === 'temporary-planner';
+      if (temporary && gemini) {
+        geminiTemporaryPlannerArmed = true;
+        document.documentElement?.setAttribute?.('data-clf-want-temporary', '1');
+        markTemporaryPlannerUrl(message.id);
+        await ensureGeminiInputRendering();
+      }
       // On the newer shell an empty temporary chat is proven only by the page-model stamp, and
       // nothing else scans a document with no conversation yet: ask for one before judging.
       const temporaryProven = async () => {
         CLF_DOM.confirmTemporaryChatIntroduction();
+        if (gemini) markTemporaryPlannerUrl(message.id);
         await askFiber();
         return CLF_DOM.temporaryChatReady();
       };
       if (temporary && temporaryPlannerPage() && !(await temporaryProven())) {
         await waitPageView(temporaryProven, onTarget, 5000, 250);
       }
+      if (temporary && gemini) markTemporaryPlannerUrl(message.id);
       if (temporary && (!temporaryPlannerPage() || !CLF_DOM.temporaryChatReady())) return fail(t(
         'content_delivery_temporary_chat_unconfirmed',
         'Temporary Chat was not confirmed. Open the helper tab and complete its Temporary Chat introduction.'
@@ -18448,6 +18579,49 @@
     }
     return null;
   }
+  function isGeminiUsagePage() {
+    return String(location.hostname || '').toLowerCase() === 'gemini.google.com' &&
+      /^\/usage(?:\/|$)/i.test(String(location.pathname || ''));
+  }
+  let lastGeminiUsageKey = null;
+  let lastGeminiUsageNonce = null;
+  let geminiUsagePostingKey = null;
+  async function maybeObserveGeminiUsagePage(forceNonce = null) {
+    if (!alive || !isGeminiUsagePage()) return null;
+    if (typeof CLF_DOM.geminiUsageSnapshot !== 'function') return null;
+    const snapshot = CLF_DOM.geminiUsageSnapshot();
+    if (!snapshot || !snapshot.ready || !Array.isArray(snapshot.windows) || !snapshot.windows.length) return snapshot;
+    const nonce = typeof forceNonce === 'string' && forceNonce ? forceNonce : null;
+    const key = JSON.stringify({
+      tier: snapshot.tier ?? null,
+      windows: snapshot.windows.map(w => ({
+        kind: w.kind,
+        usedPercent: w.usedPercent,
+        resetAt: w.resetAt ?? null,
+        resetLabel: w.resetLabel ?? null
+      }))
+    });
+    const requestKey = `${key}|${nonce || ''}`;
+    if (key === lastGeminiUsageKey && (!nonce || nonce === lastGeminiUsageNonce)) return snapshot;
+    if (geminiUsagePostingKey === requestKey) return snapshot;
+    geminiUsagePostingKey = requestKey;
+    try {
+      const res = await ask({
+        type: 'gemini_usage',
+        tier: snapshot.tier ?? null,
+        windows: snapshot.windows,
+        observedAt: snapshot.observedAt,
+        ...(nonce ? { nonce } : {})
+      }).catch(() => null);
+      if (res?.ok === true) {
+        lastGeminiUsageKey = key;
+        if (nonce) lastGeminiUsageNonce = nonce;
+      }
+    } finally {
+      if (geminiUsagePostingKey === requestKey) geminiUsagePostingKey = null;
+    }
+    return snapshot;
+  }
   function maybeReportPassiveGeminiModels() {
     if (!alive || !isGeminiProvider() || modelCatalogBusy || desktopInputBusy || generating || CLF_DOM.generating()) return;
     if (Date.now() - lastPassiveGeminiModelsAt < 300_000) return;
@@ -18565,6 +18739,21 @@
       if (message.type === 'clf-gemini-model-catalog') {
         void inspectGeminiModelCatalog(message).then(result => sendResponse({ ok: result === true,
           ...(!result ? { reason: catalogPageBlocker() || 'picker_unreadable' } : {}) })).catch(() => sendResponse({ ok: false, reason: 'inspection_failed' }));
+        return true;
+      }
+      if (message.type === 'clf-gemini-usage-inspect') {
+        void (async () => {
+          if (!isGeminiUsagePage()) {
+            sendResponse({ ok: false, count: 0 });
+            return;
+          }
+          const timeout = Math.min(6000, Math.max(1000, (message.expiresAt || Date.now() + 5000) - Date.now()));
+          if (CLF_DOM.geminiUsageSnapshot?.()?.ready !== true) {
+            await waitPageView(() => CLF_DOM.geminiUsageSnapshot?.()?.ready === true, () => alive && isGeminiUsagePage(), timeout, 200);
+          }
+          const snap = await maybeObserveGeminiUsagePage(message.nonce || null);
+          sendResponse({ ok: snap?.ready === true, count: snap?.windows?.length || 0 });
+        })().catch(() => sendResponse({ ok: false, count: 0 }));
         return true;
       }
       if (message.type === 'clf-plugin-refresh') {
@@ -18760,8 +18949,12 @@
           (servedPlanner?.id === message.id && servedPlanner?.owner === message.owner);
         // ChatGPT moves a sent temporary chat to /c/<id>?temporary-chat=true, dropping the
         // cos-input marker; the exact decision this page still holds proves the same helper.
-        const routedHelper = exact && (desktopDecision?.temporary === true || servedPlanner?.id === message.id) && /^\/c\/[0-9a-f-]{36}$/i.test(location.pathname) &&
-          new URL(location.href).searchParams.get('temporary-chat') === 'true';
+        // Gemini temporary chat stays on /app (and may rewrite query params).
+        const routedHelper = exact && (desktopDecision?.temporary === true || servedPlanner?.id === message.id) && (
+          (/^\/c\/[0-9a-f-]{36}$/i.test(location.pathname) &&
+            new URL(location.href).searchParams.get('temporary-chat') === 'true') ||
+          (isGeminiProvider() && /^\/app\/?$/i.test(location.pathname))
+        );
         sendResponse({ safe: temporaryPlannerPage() && (location.href.includes(`cos-input=${message.id}`) || routedHelper) &&
           !generating && !CLF_DOM.generating() && pendingTools === 0 && !CLF_DOM.hasComposerAttachments() &&
           !(CLF_DOM.composerText() || '').trim() &&
@@ -18890,10 +19083,10 @@
     listen(globalThis, 'keydown', notePresentationScrollInput, true);
   }
   watchComposer();
-  if (!isGeminiProvider()) watchToolRows();
+  if (!isGeminiProvider() && !isGeminiUsagePage()) watchToolRows();
   watchTranscript();
   watchChatEnd();
-  if (!isGeminiProvider()) every(PROJECT_LIST_MS, reportProjectList);
+  if (!isGeminiProvider() && !isGeminiUsagePage()) every(PROJECT_LIST_MS, reportProjectList);
 
   const THEME_SYNC_MS = 15_000;
   const HIDDEN_VISUAL_MS = 5_000;

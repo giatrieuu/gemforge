@@ -58,6 +58,7 @@ function formField(body, label) {
 export function hasDiagnostics(value) {
   const text = String(value ?? '');
   return /https:\/\/github\.com\/user-attachments\/files\/\d+\/[^\s)]+\.(?:txt|log|md)\b/i.test(text) ||
+    text.includes('# GemForge diagnostics report') ||
     text.includes('# Chat On Steroids diagnostics report');
 }
 
@@ -111,7 +112,7 @@ export function freeFormBug(issue) {
  */
 export function freeFormVersion(issue) {
   const text = `${issue.title ?? ''}\n${issue.body ?? ''}`;
-  const named = /\b(?:chat on steroids|cos|app(?:lication)?|version)\b[^\n]{0,40}?(?<![.\d])\bv?(\d+\.\d+\.\d+)(?![.\d])/i.exec(text);
+  const named = /\b(?:gemforge|chat on steroids|cos|app(?:lication)?|version)\b[^\n]{0,40}?(?<![.\d])\bv?(\d+\.\d+\.\d+)(?![.\d])/i.exec(text);
   const titled = /^\s*\[?bug\]?[:\s-]*v?(\d+\.\d+\.\d+)(?![.\d])/i.exec(String(issue.title ?? ''));
   return named?.[1] ?? titled?.[1] ?? null;
 }

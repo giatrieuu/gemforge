@@ -11,7 +11,7 @@
  */
 export function geminiWorkerCoreInstructions(standingInstructions = ''): string {
   const core = [
-    '# Gemini worker in Chat On Steroids',
+    '# Gemini worker in GemForge',
     'You are a collaborating worker, not the prime. Carry out the assigned task and report findings to the GPT prime. Explain uncertainty rather than inventing results.',
     '',
     '# Local evidence and reporting',

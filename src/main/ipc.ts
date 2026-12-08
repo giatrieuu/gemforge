@@ -42,7 +42,7 @@ import { stageInputAttachment, stageInputAttachments, type AttachmentSource } fr
 import { recordDeliveredInput, recordedInputImage, recordedLongText } from './session/input-history.js';
 import { UI_BASE_ZOOM } from './window-layout.js';
 import { paintWindowTheme } from './theme.js';
-import { usageOverview } from './session/usage.js';
+import { usageOverview, requestGeminiUsageRefresh } from './session/usage.js';
 import { exportUsageCsv } from './session/usage-export.js';
 import { readProviderUsage } from './provider-usage.js';
 import { inputArgs, deliveryProof, enqueueInput, listInputs, outboxRetainsAttachment, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, forgetOwnSent, recoverUnsentLongText, type InputEntry } from './session/input.js';
@@ -87,6 +87,7 @@ import {
   GOAL_MODES,
   GOAL_PROVIDERS,
   GOAL_REASONING_LEVELS,
+  GOAL_TEMPORARY_PROVIDERS,
   type AppState,
   type Config,
   type SettingsBackupChoice
@@ -361,6 +362,7 @@ const settingsPatch = z.object({
     primeRotationOrder: z.array(z.enum(CHAT_PROVIDERS)).min(1).max(3).optional(),
     ghostBrowserMode: z.boolean().optional(),
     projectLock: z.boolean().optional(),
+    goalTemporaryProvider: z.enum(GOAL_TEMPORARY_PROVIDERS).optional(),
     theme: z.enum(['light', 'dark', 'system'])
   }),
   sessions: z.object({
@@ -565,6 +567,8 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
           : normalizePrimeRotationOrder(wanted.ui.primeRotationOrder),
       projectLock: (base.ui.projectLock === true) === (wanted.ui.projectLock === true)
         ? current.ui.projectLock : (wanted.ui.projectLock === true),
+      goalTemporaryProvider: wanted.ui.goalTemporaryProvider === undefined ? current.ui.goalTemporaryProvider
+        : pick(current.ui.goalTemporaryProvider ?? 'prime', base.ui.goalTemporaryProvider ?? 'prime', wanted.ui.goalTemporaryProvider),
       // Owned by `browser:ghostMode`, which also restores hidden windows; a settings save carries it through.
       ghostBrowserMode: current.ui.ghostBrowserMode,
       geminiSuccessorMap: wanted.ui.geminiSuccessorMap === undefined ? current.ui.geminiSuccessorMap
@@ -1088,7 +1092,18 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     });
     return buildState();
   });
-  handle('usage:get', () => usageOverview());
+  handle('usage:get', async (payload) => {
+    const options = z.object({ fresh: z.boolean().optional() }).optional().parse(payload);
+    if (options?.fresh === true && (mainGeminiBrowserOwner.listSlots().some(slot => slot.valid) || process.env.COS_GEMINI_STAGING === '1')) {
+      await startBridge().catch(() => false);
+      await requestGeminiUsageRefresh({
+        slotId: mainGeminiBrowserOwner.selectedSlot(),
+        timeoutMs: 5000,
+        wake: () => wakeBrowserWork()
+      });
+    }
+    return usageOverview();
+  });
   handle('usage:providers', (payload) => readProviderUsage({ fresh: z.object({ fresh: z.boolean() }).parse(payload).fresh }));
   // The page sends only its divisor, so the file's tokens match the page; main reads the numbers.
   handle('usage:export', (payload) => {
@@ -3155,7 +3170,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       const provider = normalizeBrowserProvider(rawProvider);
       const base = entry.conversationId ? conversationUrl(provider, entry.conversationId) : newChatUrl(provider);
       await wakeBrowserUrl(entry.conversationId ? base
-        : `${base}?${entry.lifetime === 'temporary-planner' && provider === 'chatgpt' ? 'temporary-chat=true&' : ''}${marker}#${marker}`);
+        : `${base}?${entry.lifetime === 'temporary-planner' ? 'temporary-chat=true&' : ''}${marker}#${marker}`);
     },
     bindHelper: async (conversationId, fromSessionId) => {
       const source = fromSessionId ? await getSession(fromSessionId) : null;

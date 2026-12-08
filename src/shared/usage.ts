@@ -3,13 +3,19 @@ export interface ModelUsage {
   /**
    * `codex`: a window from ChatGPT's `wham/usage`, which is Codex's usage (the 5-hour and weekly
    * limits Codex's /status and ChatGPT's sidebar show), never a limit on ChatGPT chat messages.
+   * `gemini`: a 5-hour or weekly plan quota window observed from `gemini.google.com/usage`.
    */
-  scope: 'model' | 'feature' | 'codex';
+  scope: 'model' | 'feature' | 'codex' | 'gemini';
   remaining: number | null;
   remainingPercent: number | null;
   resetAt: number | null;
   windowSeconds: number | null;
   observedAt: number;
+  usedPercent?: number | null;
+  resetLabel?: string | null;
+  slotId?: string | null;
+  accountLabel?: string | null;
+  tier?: 'pro' | 'ultra' | null;
 }
 export interface UsageModelTokens {
   model: string;
@@ -148,7 +154,7 @@ export function usageCsv(overview: UsageOverview, divisor: number, exportedAt: n
   const tokens = new Map(overview.days.map(day => [day.date, day.tokens * 2 / divisor]));
   const dates = [...new Set([...tokens.keys(), ...sent.keys()])].sort();
   const rows: Array<Array<string | number | null>> = [
-    ['Chat On Steroids usage export', usageCsvTime(exportedAt)],
+    ['GemForge usage export', usageCsvTime(exportedAt)],
     ['Note', `Estimated tokens are this app's local estimate (final frontend context per unique tool call, divided by ${divisor}), not a provider invoice or exact token use. Messages sent count recorded native sends with verified model proof for the last 7 days only; they are not a quota. Limits are the latest reading only. Times are local.`],
     [],
     ['Date', 'Estimated tokens', 'GPT-5.6 messages sent', 'GPT-6 messages sent'],
@@ -160,7 +166,9 @@ export function usageCsv(overview: UsageOverview, divisor: number, exportedAt: n
     [],
     ['Limit', 'Kind', 'Remaining', 'Remaining percent', 'Window hours', 'Resets at', 'Read at'],
     ...overview.limits.map(limit => [limit.model, limit.scope, limit.remaining, limit.remainingPercent === null ? null : Math.round(limit.remainingPercent * 10) / 10,
-      limit.windowSeconds === null ? null : Math.round(limit.windowSeconds / 360) / 10, limit.resetAt === null ? null : usageCsvTime(limit.resetAt), usageCsvTime(limit.observedAt)])
+      limit.windowSeconds === null ? null : Math.round(limit.windowSeconds / 360) / 10,
+      limit.resetAt === null ? (limit.resetLabel ?? null) : usageCsvTime(limit.resetAt),
+      usageCsvTime(limit.observedAt)])
   ];
   // A byte-order mark makes Excel read the file as UTF-8.
   return `﻿${rows.map(row => row.map(usageCsvCell).join(',')).join('\r\n')}\r\n`;

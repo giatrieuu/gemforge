@@ -10665,6 +10665,7 @@ const CHAT_INPUTS = [
   'finishTool', 'finishHoldOnStop', 'finishLeadMinutes', 'rotateTurnMinutes', 'rotateStopFallback', 'localAppUsage', 'defaultChatModel', 'defaultChatReasoning', 'workerModel', 'workerReasoning', 'autoSelectSkills', 'backgroundChats', 'ghostBrowserSetting', 'backgroundPlacement', 'browserOnly', 'autoRefreshPlugins',
   'goalBackend',
   'loopBackend',
+  'goalTemporaryProvider',
   'helperModel', 'helperReasoning',
   'goalReviewer',
   'autoCompact',
@@ -10894,6 +10895,7 @@ export function chatApply(state: AppState, previous?: Config): void {
   // again matched no option and showed those settings blank (2.1.31 release check).
   applyChatValue($<HTMLSelectElement>('goalBackend'), config.goal.backend ?? 'chatgpt', previous?.goal.backend);
   applyChatValue($<HTMLSelectElement>('loopBackend'), config.goal.loopBackend ?? 'chatgpt', previous?.goal.loopBackend);
+  applyChatValue($<HTMLSelectElement>('goalTemporaryProvider'), config.ui.goalTemporaryProvider ?? 'prime', previous?.ui.goalTemporaryProvider);
   // The step reviewer is a worker chat (#1832): chosen while Sub-agents are off, it says so and offers them.
   $('goalReviewerWorkersRow').hidden = !config.goal.reviewerModel || config.multiAgent.enabled;
   applyGoal(state, previous);

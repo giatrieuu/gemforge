@@ -74,7 +74,7 @@ import {
 import type { SwarmState } from '../shared/session.js';
 import { $, ago, disclosureChevron, el, elapsedDurationText, icon, paintWhenShown, run, shortAgo, toast } from './dom.js';
 import { chatApply, chatGhostBrowserAttention, chatSettingsPatch, chatVisible, initChat, openChatSearch, openChatView, openFeedback, openScheduledChat } from './chat.js';
-import { setGeminiActiveSlot } from './gemini-models.js';
+import { refreshGeminiUsageSummary, setGeminiActiveSlot } from './gemini-models.js';
 import { geminiAccountTierLabel, isGeminiAccountTier } from '../shared/gemini-account-routing.js';
 import { publishStopNoticeTexts } from './stop-notices.js';
 import { publishMainTexts } from './main-texts.js';
@@ -259,7 +259,10 @@ $('geminiEnrollRevoke').addEventListener('click', async () => {
     button.disabled = !$<HTMLSelectElement>('geminiAccountManage').value;
   }
 });
-$('geminiEnrollRefresh').addEventListener('click', () => void refreshGeminiEnrollment());
+$('geminiEnrollRefresh').addEventListener('click', () => {
+  void refreshGeminiEnrollment();
+  void refreshGeminiUsageSummary(true);
+});
 void refreshGeminiEnrollment();
 /** Gemini Web uses a paired local MCP endpoint; the ChatGPT tunnel can remain connected. */
 const geminiBridgeReady = (next: AppState): boolean => next.status.localMcpReady === true;
@@ -1177,6 +1180,7 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
       finishTool: $<HTMLInputElement>('finishTool').checked,
       finishHoldOnStop: $<HTMLInputElement>('finishHoldOnStop').checked,
       planBackend: $<HTMLSelectElement>('planBackend').value as 'chatgpt' | 'api',
+      goalTemporaryProvider: ($<HTMLSelectElement>('goalTemporaryProvider').value || 'prime') as NonNullable<Config['ui']['goalTemporaryProvider']>,
       finishLeadMinutes: Number($<HTMLSelectElement>('finishLeadMinutes').value),
       rotateTurnMinutes: Number($<HTMLSelectElement>('rotateTurnMinutes').value),
       rotateStopFallback: $<HTMLInputElement>('rotateStopFallback').checked,

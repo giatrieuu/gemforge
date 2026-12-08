@@ -303,7 +303,7 @@ const api = {
   },
   attachText: (text: string) => call<InputAttachment>('sessions:attachText', { text }),
   stageLongText: (text: string) => call<InputAttachment>('sessions:stageLongText', { text }),
-  getUsage: () => call<UsageOverview>('usage:get'),
+  getUsage: (fresh = false) => call<UsageOverview>('usage:get', fresh ? { fresh: true } : undefined),
   /** Codex's and Claude Code's usage from their logs here; `fresh` skips the 30-second cache. */
   getProviderUsage: (fresh = false) => call<ProviderUsage>('usage:providers', { fresh }),
   /** Saves the Usage page as CSV through a save dialog; `divisor` is the page's token divisor. */

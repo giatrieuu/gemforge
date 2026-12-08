@@ -2695,6 +2695,531 @@ var CLF_DOM = (() => {
       } finally { await dismissModePicker(); }
     };
 
+    const isVisibleElement = node => safe(() => {
+      if (!node || node.isConnected === false ||
+          node.closest?.('[hidden], [aria-hidden="true"], [inert]')) return false;
+      if (typeof node.getClientRects === 'function' && node.getClientRects().length === 0) return false;
+      if (typeof getComputedStyle === 'function') {
+        try {
+          const style = getComputedStyle(node);
+          if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) return false;
+        } catch { /* mock DOM without getComputedStyle */ }
+      }
+      return true;
+    }, false);
+    const nodeText = node => cleanText(typeof node?.innerText === 'string' && node.innerText ? node.innerText : node?.textContent);
+
+    // ── Gemini Web /usage 5-hour & weekly quota snapshot ──────────────────────
+    const USAGE_FIVE_HOUR_RE = /mức sử dụng hiện tại|current usage|current limit|5[- ]?hour|5\s*giờ/i;
+    const USAGE_WEEKLY_RE = /hạn mức hằng tuần|hạn mức hàng tuần|weekly limit|weekly usage|7[- ]?day|1[- ]?week/i;
+    const USAGE_UPSELL_RE = /\b(?:upgrade|get|try|switch to|nâng cấp|mua|dùng thử)\b/i;
+    const USAGE_MONTHS = {
+      jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2, apr: 3, april: 3,
+      may: 4, jun: 5, june: 5, jul: 6, july: 6, aug: 7, august: 7,
+      sep: 8, sept: 8, september: 8, oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11
+    };
+    const parseUsagePercentNumber = raw => {
+      if (raw === null || raw === undefined || raw === '') return null;
+      const num = Number(String(raw).trim().replace(',', '.'));
+      if (!Number.isFinite(num) || num < 0 || num > 100) return null;
+      return Math.round(num * 10) / 10;
+    };
+    const applyMeridiem = (hourRaw, meridiemRaw) => {
+      let hour = Number(hourRaw);
+      if (!Number.isInteger(hour) || hour < 0) return null;
+      const mer = String(meridiemRaw || '').trim().toUpperCase();
+      if (mer === 'PM' || mer === 'CH') {
+        if (hour < 1 || hour > 12) return null;
+        if (hour < 12) hour += 12;
+      } else if (mer === 'AM' || mer === 'SA') {
+        if (hour < 1 || hour > 12) return null;
+        if (hour === 12) hour = 0;
+      } else if (hour > 23) {
+        return null;
+      }
+      return hour;
+    };
+    const buildValidatedDateMs = (year, monthIdx, day, hour, minute, now) => {
+      if (!Number.isInteger(monthIdx) || monthIdx < 0 || monthIdx > 11 ||
+          !Number.isInteger(day) || day < 1 || day > 31 ||
+          hour === null || !Number.isInteger(minute) || minute < 0 || minute > 59) return null;
+      const d = new Date(year, monthIdx, day, hour, minute, 0, 0);
+      if (d.getFullYear() !== year || d.getMonth() !== monthIdx || d.getDate() !== day) return null;
+      const ts = d.getTime();
+      if (!Number.isFinite(ts) || ts <= 0) return null;
+      if (ts < now - 86_400_000 || ts > now + 14 * 86_400_000) return null;
+      return ts;
+    };
+    const buildFlexibleMonthDayMs = (explicitYear, monthIdx, day, hour, minute, now) => {
+      const baseYear = explicitYear ? Number(explicitYear) : new Date(now).getFullYear();
+      if (explicitYear) return buildValidatedDateMs(baseYear, monthIdx, day, hour, minute, now);
+      for (const candidateYear of [baseYear, baseYear + 1, baseYear - 1]) {
+        const ts = buildValidatedDateMs(candidateYear, monthIdx, day, hour, minute, now);
+        if (ts !== null) return ts;
+      }
+      return null;
+    };
+    const parseUsageReset = (rawText, now) => {
+      const cleaned = cleanText(rawText);
+      if (!cleaned) return { resetAt: null, resetLabel: null };
+      const lines = cleaned.split(/\n+/).map(line => line.replace(/\s+/g, ' ').trim()).filter(Boolean);
+      let resetLine = lines.find(line => /đặt lại|resets?/i.test(line)) || '';
+      if (resetLine) {
+        const trimmed = /(?:đặt lại|resets?)[^\n\r·|]{1,100}/i.exec(resetLine);
+        if (trimmed) resetLine = trimmed[0].replace(/\s+/g, ' ').trim();
+      } else {
+        const inline = /(?:đặt lại|resets?)[^\n\r·|]{1,100}/i.exec(cleaned);
+        if (inline) resetLine = inline[0].replace(/\s+/g, ' ').trim();
+      }
+      if (!resetLine) return { resetAt: null, resetLabel: null };
+      const resetLabel = resetLine.slice(0, 120);
+      const nowDate = new Date(now);
+      let resetAt = null;
+
+      // 1. Vietnamese date + time: "Đặt lại vào 8 thg 12 lúc 12:01"
+      const viDate = /đặt lại(?:\s+vào)?\s+(\d{1,2})\s+th(?:g|áng)\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?\s+lúc\s+(\d{1,2})[:.](\d{2})(?:\s*([AP]M|SA|CH))?/i.exec(resetLine);
+      if (viDate) {
+        const day = Number(viDate[1]);
+        const month = Number(viDate[2]) - 1;
+        const hour = applyMeridiem(viDate[4], viDate[6]);
+        const minute = Number(viDate[5]);
+        resetAt = buildFlexibleMonthDayMs(viDate[3], month, day, hour, minute, now);
+      }
+
+      // 2. Vietnamese relative duration: "Đặt lại sau 3 giờ 20 phút"
+      if (resetAt === null) {
+        const viRel = /đặt lại\s+(?:sau|trong)\s+((?:\d+\s*(?:ngày|giờ|tiếng|phút|d|h|m)\s*)+)/i.exec(resetLine);
+        if (viRel) {
+          let totalMs = 0;
+          const unitRe = /(\d+)\s*(ngày|giờ|tiếng|phút|d|h|m)/gi;
+          let m;
+          while ((m = unitRe.exec(viRel[1])) !== null) {
+            const val = Number(m[1]);
+            const u = m[2].toLowerCase();
+            if (u === 'ngày' || u === 'd') totalMs += val * 86_400_000;
+            else if (u === 'giờ' || u === 'tiếng' || u === 'h') totalMs += val * 3_600_000;
+            else if (u === 'phút' || u === 'm') totalMs += val * 60_000;
+          }
+          if (totalMs > 0 && totalMs <= 14 * 86_400_000) resetAt = now + totalMs;
+        }
+      }
+
+      // 3. Vietnamese time-only: "Đặt lại lúc 11:01"
+      if (resetAt === null) {
+        const viTime = /đặt lại(?:\s+vào)?\s+lúc\s+(\d{1,2})[:.](\d{2})(?:\s*([AP]M|SA|CH))?/i.exec(resetLine);
+        if (viTime) {
+          const hour = applyMeridiem(viTime[1], viTime[3]);
+          const minute = Number(viTime[2]);
+          if (hour !== null && Number.isInteger(minute) && minute >= 0 && minute <= 59) {
+            const candidate = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), hour, minute, 0, 0);
+            if (candidate.getTime() <= now - 60_000) candidate.setDate(candidate.getDate() + 1);
+            const ts = candidate.getTime();
+            if (Number.isFinite(ts) && ts > now - 86_400_000 && ts <= now + 14 * 86_400_000) resetAt = ts;
+          }
+        }
+      }
+
+      // 4. English date + time: "Resets Dec 8 at 12:01 PM" / "Resets on 8 Dec, 12:01"
+      if (resetAt === null) {
+        const enDate = /resets?(?:\s+on)?\s+([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?(?:\s+at|,)?\s+(\d{1,2}):(\d{2})(?:\s*([AP]M))?/i.exec(resetLine);
+        if (enDate) {
+          const month = USAGE_MONTHS[enDate[1].toLowerCase()];
+          const day = Number(enDate[2]);
+          const hour = applyMeridiem(enDate[4], enDate[6]);
+          const minute = Number(enDate[5]);
+          if (month !== undefined) resetAt = buildFlexibleMonthDayMs(enDate[3], month, day, hour, minute, now);
+        }
+      }
+      if (resetAt === null) {
+        const enDateDayFirst = /resets?(?:\s+on)?\s+(\d{1,2})\s+([A-Za-z]{3,9})\.?(?:,?\s+(\d{4}))?(?:\s+at|,)?\s+(\d{1,2}):(\d{2})(?:\s*([AP]M))?/i.exec(resetLine);
+        if (enDateDayFirst) {
+          const day = Number(enDateDayFirst[1]);
+          const month = USAGE_MONTHS[enDateDayFirst[2].toLowerCase()];
+          const hour = applyMeridiem(enDateDayFirst[4], enDateDayFirst[6]);
+          const minute = Number(enDateDayFirst[5]);
+          if (month !== undefined) resetAt = buildFlexibleMonthDayMs(enDateDayFirst[3], month, day, hour, minute, now);
+        }
+      }
+
+      // 5. English relative duration: "Resets in 3h 20m"
+      if (resetAt === null) {
+        const enRel = /resets?\s+in\s+((?:\d+\s*(?:d(?:ays?)?|h(?:ours?|rs?)?|m(?:ins?|inutes?)?)\s*)+)/i.exec(resetLine);
+        if (enRel) {
+          let totalMs = 0;
+          const unitRe = /(\d+)\s*(d(?:ays?)?|h(?:ours?|rs?)?|m(?:ins?|inutes?)?)/gi;
+          let m;
+          while ((m = unitRe.exec(enRel[1])) !== null) {
+            const val = Number(m[1]);
+            const u = m[2].toLowerCase();
+            if (u.startsWith('d')) totalMs += val * 86_400_000;
+            else if (u.startsWith('h')) totalMs += val * 3_600_000;
+            else if (u.startsWith('m')) totalMs += val * 60_000;
+          }
+          if (totalMs > 0 && totalMs <= 14 * 86_400_000) resetAt = now + totalMs;
+        }
+      }
+
+      // 6. English time-only: "Resets at 11:01 AM"
+      if (resetAt === null) {
+        const enTime = /resets?(?:\s+at)?\s+(\d{1,2}):(\d{2})(?:\s*([AP]M))?/i.exec(resetLine);
+        if (enTime) {
+          const hour = applyMeridiem(enTime[1], enTime[3]);
+          const minute = Number(enTime[2]);
+          if (hour !== null && Number.isInteger(minute) && minute >= 0 && minute <= 59) {
+            const candidate = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), hour, minute, 0, 0);
+            if (candidate.getTime() <= now - 60_000) candidate.setDate(candidate.getDate() + 1);
+            const ts = candidate.getTime();
+            if (Number.isFinite(ts) && ts > now - 86_400_000 && ts <= now + 14 * 86_400_000) resetAt = ts;
+          }
+        }
+      }
+
+      return { resetAt, resetLabel };
+    };
+    const extractProgressPercent = bar => {
+      if (!bar) return null;
+      const ariaNow = bar.getAttribute?.('aria-valuenow');
+      if (ariaNow !== null && ariaNow !== undefined && ariaNow !== '') {
+        const rawVal = Number(String(ariaNow).trim().replace(',', '.'));
+        const ariaMax = Number(String(bar.getAttribute?.('aria-valuemax') ?? '100').trim().replace(',', '.'));
+        if (Number.isFinite(rawVal) && rawVal >= 0) {
+          const scaled = Number.isFinite(ariaMax) && ariaMax > 0 && ariaMax !== 100 ? (rawVal / ariaMax) * 100 : rawVal;
+          const pct = parseUsagePercentNumber(scaled);
+          if (pct !== null) return pct;
+        }
+      }
+      const tag = String(bar.tagName || '').toLowerCase();
+      if (tag === 'progress') {
+        const valAttr = bar.getAttribute?.('value');
+        const rawVal = valAttr !== null && valAttr !== undefined && valAttr !== ''
+          ? Number(String(valAttr).trim().replace(',', '.'))
+          : (typeof bar.value === 'number' ? bar.value : NaN);
+        const maxAttr = bar.getAttribute?.('max');
+        const rawMax = maxAttr !== null && maxAttr !== undefined && maxAttr !== ''
+          ? Number(String(maxAttr).trim().replace(',', '.'))
+          : (typeof bar.max === 'number' && bar.max > 0 ? bar.max : 100);
+        if (Number.isFinite(rawVal) && rawVal >= 0 && Number.isFinite(rawMax) && rawMax > 0) {
+          const pct = parseUsagePercentNumber(rawMax === 100 ? rawVal : (rawVal / rawMax) * 100);
+          if (pct !== null) return pct;
+        }
+      }
+      const ariaText = String(bar.getAttribute?.('aria-valuetext') || '');
+      const textMatch = /(\d{1,3}(?:[.,]\d+)?)\s*%/.exec(ariaText);
+      if (textMatch) return parseUsagePercentNumber(textMatch[1]);
+      return null;
+    };
+    const extractUsagePercentFromContainer = (container, bar = null) => {
+      const text = nodeText(container);
+      const usedBefore = /(?:đã\s+sử\s+dụng|used)\s*[:\-]?\s*(\d{1,3}(?:[.,]\d+)?)\s*%/i.exec(text);
+      if (usedBefore) {
+        const pct = parseUsagePercentNumber(usedBefore[1]);
+        if (pct !== null) return pct;
+      }
+      const usedAfter = /(\d{1,3}(?:[.,]\d+)?)\s*%\s*(?:used|đã\s+sử\s+dụng)/i.exec(text);
+      if (usedAfter) {
+        const pct = parseUsagePercentNumber(usedAfter[1]);
+        if (pct !== null) return pct;
+      }
+      const barTarget = bar || safeQueryAll(container, '[role="progressbar"], progress').find(isVisibleElement) || null;
+      const fromBar = extractProgressPercent(barTarget);
+      if (fromBar !== null) return fromBar;
+      const nonResetText = text.split(/\n+/).filter(line => !/đặt lại|resets?/i.test(line)).join(' ');
+      const remMatch = /(?:còn\s+lại|remaining|left)\s*[:\-]?\s*(\d{1,3}(?:[.,]\d+)?)\s*%|(\d{1,3}(?:[.,]\d+)?)\s*%\s*(?:còn\s+lại|remaining|left)/i.exec(nonResetText);
+      if (remMatch) {
+        const rem = parseUsagePercentNumber(remMatch[1] ?? remMatch[2]);
+        if (rem !== null) return Math.round((100 - rem) * 10) / 10;
+      }
+      const generic = /\b(\d{1,3}(?:[.,]\d+)?)\s*%/.exec(nonResetText);
+      if (generic) return parseUsagePercentNumber(generic[1]);
+      return null;
+    };
+    const USAGE_UPSELL_HREF_RE = /upgrade|upsell|subscriptions|one\.google\.com\/about\/plans|\/plans(?:\/|$|\?)/i;
+    const isUsageUpsellNode = node => {
+      for (let cur = node, depth = 0; cur && depth < 6; cur = cur.parentElement, depth += 1) {
+        const tag = String(cur.tagName || '').toLowerCase();
+        const role = String(cur.getAttribute?.('role') || '').toLowerCase();
+        const cls = typeof cur.className === 'string' ? cur.className : String(cur.getAttribute?.('class') || '');
+        const testId = String(cur.getAttribute?.('data-test-id') || '');
+        const aria = String(cur.getAttribute?.('aria-label') || '');
+        const title = String(cur.getAttribute?.('title') || '');
+        const href = String(cur.getAttribute?.('href') || '');
+        if (USAGE_UPSELL_RE.test(aria) || USAGE_UPSELL_RE.test(title) || USAGE_UPSELL_HREF_RE.test(href)) return true;
+        if (/\b(?:upsell|upgrade)\b/i.test(cls) || /upsell|upgrade/i.test(testId)) return true;
+        if (tag === 'a' || tag === 'button' || role === 'button') {
+          const ownText = nodeText(cur).replace(/\s+/g, ' ').trim();
+          if (ownText.length <= 160 && USAGE_UPSELL_RE.test(ownText)) return true;
+        }
+      }
+      return false;
+    };
+    const isLoadingUsageBar = bar => {
+      if (!bar) return true;
+      const tag = String(bar.tagName || '').toLowerCase();
+      if (tag === 'mat-spinner' || tag === 'mat-progress-spinner') return true;
+      if (String(bar.getAttribute?.('mode') || '').toLowerCase() === 'indeterminate') return true;
+      const cls = typeof bar.className === 'string' ? bar.className : String(bar.getAttribute?.('class') || '');
+      if (/\b(?:spinner|loading|skeleton|indeterminate)\b/i.test(cls)) return true;
+      const ariaLabel = String(bar.getAttribute?.('aria-label') || '');
+      if (/\b(?:loading|đang tải)\b/i.test(ariaLabel)) return true;
+      if (bar.closest?.('[aria-busy="true"], [class*="skeleton" i], [class*="loading" i], [class*="spinner" i]')) return true;
+      return false;
+    };
+    const detectGeminiUsageTier = () => {
+      const badgeCandidates = safeQueryAll(document,
+        '[data-test-id*="tier" i], [data-test-id*="plan" i], [data-test-id*="badge" i], [data-test-id*="pill" i], ' +
+        '[class*="tier" i], [class*="plan" i], [class*="badge" i], [class*="pill" i], ' +
+        'header span, header a, header button, h1, h2, h3, [role="heading"]'
+      ).filter(isVisibleElement);
+      for (const el of badgeCandidates) {
+        const t = nodeText(el).replace(/\s+/g, ' ').trim();
+        if (!t || t.length > 48 || USAGE_UPSELL_RE.test(t) || isUsageUpsellNode(el)) continue;
+        if (/^(?:google\s+ai\s+|gemini\s+)?ultra$/i.test(t)) return 'ultra';
+        if (/^(?:google\s+ai\s+|gemini\s+)?pro$/i.test(t)) return 'pro';
+      }
+      for (const el of badgeCandidates) {
+        const t = nodeText(el).replace(/\s+/g, ' ').trim();
+        if (!t || t.length > 80 || USAGE_UPSELL_RE.test(t) || isUsageUpsellNode(el)) continue;
+        if (/\bULTRA\b/i.test(t)) return 'ultra';
+        if (/\bPRO\b/i.test(t)) return 'pro';
+      }
+      const fallbackNodes = safeQueryAll(document, 'main span, main div, header div, span, strong, b').filter(isVisibleElement);
+      for (const el of fallbackNodes) {
+        const t = nodeText(el).replace(/\s+/g, ' ').trim();
+        if (!t || t.length > 32 || USAGE_UPSELL_RE.test(t) || isUsageUpsellNode(el)) continue;
+        if (/\bULTRA\b/i.test(t)) return 'ultra';
+        if (/\bPRO\b/i.test(t)) return 'pro';
+      }
+      return null;
+    };
+    const geminiUsageSnapshot = () => safe(() => {
+      if (!/^\/usage(?:\/|$)/i.test(String(location.pathname || ''))) return null;
+      const now = Date.now();
+      const tier = detectGeminiUsageTier();
+      const byKind = new Map();
+      const visibleBars = safeQueryAll(document, '[role="progressbar"], progress')
+        .filter(bar => isVisibleElement(bar) && !isLoadingUsageBar(bar));
+      const matchedBars = new Set();
+
+      const kindOfText = value => {
+        const has5h = USAGE_FIVE_HOUR_RE.test(value);
+        const hasWeekly = USAGE_WEEKLY_RE.test(value);
+        if (has5h && !hasWeekly) return 'five_hour';
+        if (hasWeekly && !has5h) return 'weekly';
+        return null;
+      };
+
+      // Strategy 1: Anchor from visible progressbars and walk up to the best single-window container.
+      for (const bar of visibleBars) {
+        let best = null;
+        let bestKind = null;
+        let cur = bar.parentElement;
+        for (let depth = 0; cur && depth < 7; depth += 1, cur = cur.parentElement) {
+          const tag = String(cur.tagName || '').toLowerCase();
+          if (tag === 'body' || tag === 'html') break;
+          const t = nodeText(cur);
+          if (!t || t.length > 1000) break;
+          const barsInside = safeQueryAll(cur, '[role="progressbar"], progress').filter(isVisibleElement);
+          if (barsInside.length > 1) break;
+          const k = kindOfText(t);
+          if (k) {
+            if (bestKind && k !== bestKind) break;
+            bestKind = k;
+            best = cur;
+            if (/đặt lại|resets?/i.test(t) && /%/.test(t)) break;
+          } else if (USAGE_FIVE_HOUR_RE.test(t) && USAGE_WEEKLY_RE.test(t)) {
+            break;
+          }
+        }
+        if (best && bestKind && !byKind.has(bestKind)) {
+          const usedPercent = extractUsagePercentFromContainer(best, bar);
+          if (usedPercent !== null) {
+            const { resetAt, resetLabel } = parseUsageReset(nodeText(best), now);
+            byKind.set(bestKind, { kind: bestKind, usedPercent, resetAt, resetLabel });
+            matchedBars.add(bar);
+          }
+        }
+      }
+
+      // Strategy 2: Scan visible cards/sections for any window not yet matched via progressbar.
+      if (byKind.size < 2) {
+        const containers = safeQueryAll(document,
+          'section, article, mat-card, [role="region"], [class*="card" i], [class*="limit" i], ' +
+          '[class*="quota" i], [class*="usage" i], [class*="meter" i], [class*="row" i], [class*="item" i], div, li'
+        ).filter(isVisibleElement);
+        const candidates = { five_hour: [], weekly: [] };
+        for (const el of containers) {
+          const t = nodeText(el);
+          if (!t || t.length > 800) continue;
+          const k = kindOfText(t);
+          if (!k || byKind.has(k)) continue;
+          const usedPercent = extractUsagePercentFromContainer(el);
+          if (usedPercent === null) continue;
+          const { resetAt, resetLabel } = parseUsageReset(t, now);
+          candidates[k].push({ el, usedPercent, resetAt, resetLabel, hasReset: Boolean(resetLabel), len: t.length });
+        }
+        for (const k of ['five_hour', 'weekly']) {
+          if (byKind.has(k) || !candidates[k].length) continue;
+          candidates[k].sort((a, b) => Number(b.hasReset) - Number(a.hasReset) || a.len - b.len);
+          const pick = candidates[k][0];
+          byKind.set(k, { kind: k, usedPercent: pick.usedPercent, resetAt: pick.resetAt, resetLabel: pick.resetLabel });
+        }
+      }
+
+      // Strategy 3: Structural [role="progressbar"] fallback (e.g. non-EN/VI locale labels).
+      if (byKind.size < 2 && visibleBars.length > 0) {
+        for (const bar of visibleBars) {
+          if (matchedBars.has(bar) || byKind.size >= 2) continue;
+          let scope = bar;
+          let cur = bar.parentElement;
+          for (let depth = 0; cur && depth < 5; depth += 1, cur = cur.parentElement) {
+            const tag = String(cur.tagName || '').toLowerCase();
+            if (tag === 'body' || tag === 'html' || tag === 'main') break;
+            const barsInside = safeQueryAll(cur, '[role="progressbar"], progress').filter(isVisibleElement);
+            if (barsInside.length > 1) break;
+            const t = nodeText(cur);
+            if (t.length > 600) break;
+            scope = cur;
+            if (/đặt lại|resets?/i.test(t) && /%/.test(t)) break;
+          }
+          const scopeText = nodeText(scope);
+          const ariaValueText = String(bar.getAttribute?.('aria-valuetext') || '');
+          if (/loading|đang tải/i.test(scopeText) || (!/%/.test(scopeText) && !/%/.test(ariaValueText))) continue;
+          const usedPercent = extractUsagePercentFromContainer(scope, bar);
+          if (usedPercent === null) continue;
+          const kind = !byKind.has('five_hour') ? 'five_hour' : !byKind.has('weekly') ? 'weekly' : null;
+          if (!kind) break;
+          const { resetAt, resetLabel } = parseUsageReset(scopeText, now);
+          byKind.set(kind, { kind, usedPercent, resetAt, resetLabel });
+        }
+      }
+
+      const windows = ['five_hour', 'weekly'].map(k => byKind.get(k)).filter(Boolean);
+      if (!windows.length) return null;
+      return { ready: true, tier, windows, observedAt: now };
+    }, null);
+
+    // ── Gemini Native Temporary Chat ("Cuộc trò chuyện tạm thời") ─────────────
+    const TEMP_CHAT_BUTTON_SELECTOR =
+      '[data-test-id="temp-chat-button"], [data-test-id*="temp-chat" i], [data-test-id*="temporary-chat" i], ' +
+      'button[aria-label*="Temporary chat" i], button[aria-label*="Cuộc trò chuyện tạm thời" i], ' +
+      'a[aria-label*="Temporary chat" i], a[aria-label*="Cuộc trò chuyện tạm thời" i], ' +
+      '[role="button"][aria-label*="Temporary chat" i], [role="button"][aria-label*="Cuộc trò chuyện tạm thời" i], ' +
+      'button[mattooltip*="Temporary chat" i], button[mattooltip*="Cuộc trò chuyện tạm thời" i]';
+    const SIDE_NAV_TOGGLE_SELECTOR =
+      '[data-test-id="side-nav-menu-button"], button[aria-label*="Main menu" i], ' +
+      'button[aria-label*="Trình đơn chính" i], button[aria-label*="Expand menu" i], ' +
+      'button[aria-label*="Mở rộng trình đơn" i]';
+    const TEMP_CHAT_BANNER_SELECTOR =
+      '[data-test-id="temp-chat-banner"], [data-test-id="temp-chat-header"], ' +
+      '[data-test-id="temp-chat-close-button"], [data-test-id="exit-temp-chat-button"], ' +
+      'temp-chat-banner, ' +
+      'button[aria-label*="Exit temporary" i], button[aria-label*="Turn off temporary" i], ' +
+      'button[aria-label*="Thoát cuộc trò chuyện tạm thời" i], button[aria-label*="Tắt cuộc trò chuyện tạm thời" i]';
+    const TEMP_CHAT_ACTIVE_CLASS_RE = /\b(?:active|selected|is-active|temp-chat-active|temporary-active|mdc-icon-button--on)\b/i;
+    const TEMP_CHAT_HEADING_EXACT_RE = /^(?:Temporary chat|Cuộc trò chuyện tạm thời)$/i;
+    const TEMP_CHAT_BANNER_COPY_RE = /Temporary chats won['’]t appear|Các cuộc trò chuyện tạm thời sẽ không xuất hiện|Cuộc trò chuyện tạm thời không xuất hiện|won['’]t appear in Recent Chats/i;
+    const TEMP_CHAT_EXCLUDED_BASE = 'user-query, [data-test-id="user-query"], model-response, [data-test-id="model-response"], .markdown, code-block, pre, code, rich-textarea';
+    const TEMP_CHAT_EXCLUDED_MAIN = `${TEMP_CHAT_EXCLUDED_BASE}, input-area-v2, nav, aside`;
+    const hasTempChatForbiddenAncestor = (node, includeChrome = false) => {
+      for (let cur = node; cur; cur = cur.parentElement) {
+        const tag = String(cur.tagName || '').toLowerCase();
+        const testId = String(cur.getAttribute?.('data-test-id') || '').toLowerCase();
+        const cls = cur.classList || [];
+        const hasMarkdownClass = typeof cls.contains === 'function' ? cls.contains('markdown') : Boolean(cls.includes?.('markdown'));
+        if (tag === 'user-query' || testId === 'user-query' ||
+            tag === 'model-response' || testId === 'model-response' ||
+            tag === 'code-block' || tag === 'pre' || tag === 'code' || tag === 'rich-textarea' ||
+            hasMarkdownClass || cur.hasAttribute?.('data-clf-composer') || cur.hasAttribute?.('data-clf-stage')) {
+          return true;
+        }
+        if (includeChrome && (tag === 'input-area-v2' || tag === 'nav' || tag === 'aside')) return true;
+      }
+      if (typeof node?.closest === 'function') {
+        try {
+          if (node.closest(includeChrome ? TEMP_CHAT_EXCLUDED_MAIN : TEMP_CHAT_EXCLUDED_BASE)) return true;
+        } catch { /* Mock closest already covered by parentElement walk. */ }
+      }
+      return false;
+    };
+    const temporaryChatReady = () => safe(() => {
+      // 1. Visible native Temporary Chat toggle with active state outside transcript/composer.
+      for (const btn of safeQueryAll(document, TEMP_CHAT_BUTTON_SELECTOR)) {
+        if (!isVisibleElement(btn) || hasTempChatForbiddenAncestor(btn, false)) continue;
+        const cls = Array.isArray(btn.classList)
+          ? btn.classList.join(' ')
+          : (typeof btn.className === 'string' ? btn.className : String(btn.getAttribute?.('class') || ''));
+        if (btn.getAttribute?.('aria-pressed') === 'true' ||
+            btn.getAttribute?.('aria-checked') === 'true' ||
+            btn.getAttribute?.('aria-selected') === 'true' ||
+            btn.getAttribute?.('data-active') === 'true' ||
+            TEMP_CHAT_ACTIVE_CLASS_RE.test(cls)) {
+          return true;
+        }
+      }
+      // 2. Visible native Temporary Chat banner / exit control outside transcript/composer.
+      for (const banner of safeQueryAll(document, TEMP_CHAT_BANNER_SELECTOR)) {
+        if (!isVisibleElement(banner) || hasTempChatForbiddenAncestor(banner, false)) continue;
+        return true;
+      }
+      // 3. Visible heading or banner copy inside <main>, strictly excluding transcript/composer/nav/aside.
+      const mainNodes = safeQueryAll(document, 'main h1, main h2, main h3, main [role="heading"], main p, main span, main div');
+      for (const el of mainNodes) {
+        if (!isVisibleElement(el) || hasTempChatForbiddenAncestor(el, true)) continue;
+        if (safeQueryAll(el, TEMP_CHAT_EXCLUDED_MAIN).length > 0) continue;
+        const t = nodeText(el).replace(/\s+/g, ' ').trim();
+        if (!t || t.length > 400) continue;
+        if (TEMP_CHAT_HEADING_EXACT_RE.test(t) || TEMP_CHAT_BANNER_COPY_RE.test(t)) return true;
+      }
+      return false;
+    }, false);
+    let lastTempChatClickAt = 0;
+    let lastTempChatNavToggleAt = 0;
+    const confirmTemporaryChatIntroduction = () => safe(() => {
+      // 1. Dismiss visible Temporary Chat intro dialog if shown.
+      const dialogs = safeQueryAll(document, '[role="dialog"], mat-dialog-container').filter(node =>
+        isVisibleElement(node) && !hasTempChatForbiddenAncestor(node, false));
+      const introDialog = dialogs.find(node => /Temporary chat|Cuộc trò chuyện tạm thời/i.test(nodeText(node)));
+      if (introDialog) {
+        const confirmRe = /^(?:Got it|Đã hiểu|OK|Okay|Continue|Tiếp tục)$/i;
+        const dismissRe = /^(?:Cancel|Close|Hủy|Hủy bỏ|Đóng)$/i;
+        const buttons = safeQueryAll(introDialog, 'button, [role="button"]').filter(visible);
+        const target = buttons.find(btn => confirmRe.test(nodeText(btn).replace(/\s+/g, ' ').trim())) ||
+          buttons.find(btn => {
+            const tid = String(btn.getAttribute?.('data-test-id') || '');
+            const label = nodeText(btn).replace(/\s+/g, ' ').trim();
+            return /confirm/i.test(tid) && !dismissRe.test(label);
+          });
+        if (target) {
+          target.click();
+          return;
+        }
+      }
+      // 2. When booted for Temporary Chat and not yet active on an empty page, toggle Gemini's native control.
+      const wantTemp = (() => {
+        try {
+          if (new URL(location.href).searchParams.get('temporary-chat') === 'true') return true;
+        } catch { /* ignore invalid URL */ }
+        return document.documentElement?.getAttribute?.('data-clf-want-temporary') === '1';
+      })();
+      if (!wantTemp || temporaryChatReady() || turnNodes().length > 0) return;
+      const now = Date.now();
+      const tempButton = safeQueryAll(document, TEMP_CHAT_BUTTON_SELECTOR).find(btn =>
+        visible(btn) && !hasTempChatForbiddenAncestor(btn, false));
+      if (tempButton) {
+        if (now - lastTempChatClickAt >= 700) {
+          lastTempChatClickAt = now;
+          tempButton.click();
+        }
+        return;
+      }
+      const navToggle = safeQueryAll(document, SIDE_NAV_TOGGLE_SELECTOR).find(btn =>
+        visible(btn) && !hasTempChatForbiddenAncestor(btn, false));
+      if (navToggle && now - lastTempChatNavToggleAt >= 1200) {
+        lastTempChatNavToggleAt = now;
+        navToggle.click();
+      }
+    }, undefined);
+
     // The request nonce and same-document checks mirror fiber.js. This reply is a bounded
     // DOM observation only; it never fabricates connector calls, request ids or tool authority.
     safe(() => {
@@ -2766,13 +3291,14 @@ var CLF_DOM = (() => {
       geminiClosedPickerSelection,
       geminiHighDemandFallback,
       geminiArenaState,
+      geminiUsageSnapshot,
       matchesUnfulfilledPhrase,
       selectModelSettings: selectGeminiModelSettings,
       selectGeminiChatMode,
       geminiChatMode,
       modelSelectionFailure: () => geminiModelSelectionWhy,
-      temporaryChatReady: no,
-      confirmTemporaryChatIntroduction: () => undefined,
+      temporaryChatReady,
+      confirmTemporaryChatIntroduction,
       conversationId: () => conversationFromPath(location.pathname),
       conversationFromPath,
       isNewChatPage: () => /^\/app\/?$/i.test(String(location.pathname || '')) && !conversationFromPath(location.pathname),

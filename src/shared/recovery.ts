@@ -101,6 +101,14 @@ export const recoveryBusyMs = (pro: boolean): number => (pro ? 5 : 1) * 60_000;
  * The app's automatic continue that starts a fresh turn in a long one (#1402). Plain on purpose:
  * it is sent into a turn the model is still working in, and only has to carry the work on.
  */
+const LEGACY_ROTATION_MESSAGE =
+  'Continue the task from where you are. (Chat On Steroids starts a fresh turn every so often so long work stays reliable; nothing else changed.)';
+
 export function rotationMessage(): string {
-  return 'Continue the task from where you are. (Chat On Steroids starts a fresh turn every so often so long work stays reliable; nothing else changed.)';
+  return 'Continue the task from where you are. (GemForge starts a fresh turn every so often so long work stays reliable; nothing else changed.)';
+}
+
+/** Recognizes both current GemForge and legacy Chat On Steroids fresh-turn continuation prompts. */
+export function isRotationMessage(text: string): boolean {
+  return text.includes(rotationMessage()) || text.includes(LEGACY_ROTATION_MESSAGE);
 }

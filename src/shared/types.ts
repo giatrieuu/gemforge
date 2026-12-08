@@ -246,6 +246,8 @@ export interface UiPrefs {
   primeRotationOrder?: import('./chat-provider.js').ChatProvider[];
   /** Unattended safe mode: confine files and terminal commands to the chat's project and pause desktop control. */
   projectLock?: boolean;
+  /** Which browser provider opens Temporary Chat for Goal, Loop and Plan when Separate Temporary Chat is selected. */
+  goalTemporaryProvider?: GoalTemporaryProvider;
   /** Maintenance may reuse existing tabs but cannot open helpers or missing chats. */
   browserOnly?: boolean;
   backgroundChats?: boolean;
@@ -433,6 +435,8 @@ export const GOAL_MODES = ['goal', 'loop'] as const;
 export type GoalMode = (typeof GOAL_MODES)[number];
 
 export type GoalBackend = 'api' | 'chatgpt' | 'templates';
+export const GOAL_TEMPORARY_PROVIDERS = ['prime', 'gemini', 'chatgpt'] as const;
+export type GoalTemporaryProvider = (typeof GOAL_TEMPORARY_PROVIDERS)[number];
 /**
  * Where the Goal/Loop second model runs when the backend is `api`.
  *

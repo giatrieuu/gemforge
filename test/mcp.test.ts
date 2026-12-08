@@ -1062,6 +1062,11 @@ describe('surface boundaries', () => {
     const revivalLabel = agentsTool.inputSchema.properties.messages.items.properties.label;
     expect(revivalLabel.description).toBe('New job name when waking.');
     expect(Buffer.byteLength(`,"label":${JSON.stringify(revivalLabel)}`, 'utf8')).toBe(97);
+    const waitMsOverhead = Buffer.byteLength(
+      `,"wait_ms":${JSON.stringify(agentsTool.inputSchema.properties.wait_ms)}`,
+      'utf8'
+    );
+    expect(waitMsOverhead).toBe(125);
   });
 
   it('removes the agents tool entirely once multi-agent is switched off', async () => {
@@ -1320,9 +1325,9 @@ describe('surface boundaries', () => {
           : tool.name === 'apply_patch'
             ? 5_000
             : tool.name === 'agents'
-              // Main's 3,400-byte guardrail plus the measured 148-byte target_run_id property and
-              // the measured 97-byte revival label (messages[].label).
-              ? 3_645
+              // Main's 3,400-byte guardrail plus the measured 148-byte target_run_id property,
+              // the measured 97-byte revival label (messages[].label), and the measured 125-byte wait_ms property.
+              ? 3_770
               : tool.name === 'exec_command'
                 // Windows carries `WINDOWS_SHELL_GUIDANCE` in the same description, and that text
                 // carries Codex's own shell advice in full (reworded for #1417) — it is not ours

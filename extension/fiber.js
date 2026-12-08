@@ -86,8 +86,8 @@
   // Shell anchors and typed items adapted from @ehkogh's #318. Keep one wire format.
   const LEGACY_TURN_SECTION = 'section[data-testid^="conversation-turn"], [data-testid^="conversation-turn"]';
   const SHELL_TURN = '[data-app-shell-main-surface] [data-thread-find-target="conversation"] [data-turn-key], [data-app-shell-main-surface] [data-turn-key], [data-thread-find-target="conversation"] [data-turn-key], main [data-turn-key], [data-app-shell-page-surface] [data-turn-key], [role="main"] [data-turn-key], #thread [data-turn-key]';
-  const SEARCH_TURN_ANCHOR = '[data-chatgpt-search-unit-key$=":user"]';
-  const SEARCH_TURN_UNIT = '[data-chatgpt-search-unit-key]';
+  const SEARCH_TURN_ANCHOR = '[data-chatgpt-search-unit-key$=":user"], [data-content-search-unit-key$=":user"]';
+  const SEARCH_TURN_UNIT = '[data-chatgpt-search-unit-key], [data-content-search-unit-key]';
   const TURN_SECTION = `${LEGACY_TURN_SECTION}, ${SHELL_TURN}, ${SEARCH_TURN_ANCHOR}`;
   /** ChatGPT-rendered authored prose. Tool rows and this extension's own surfaces are excluded. */
   const MARKDOWN = '.markdown, [data-markdown-text-style="assistant-message"]';
@@ -2234,9 +2234,12 @@
     const out = [], budget = { remaining: MAX_TRACE_TEXT };
     for (const item of shell.entry.turn.items) {
       // The turn's answer stands outside its rounds; naming it keeps it from reading as one more sentence.
-      if (item?.type === 'assistant-message' && item.phase === 'final_answer' && str(item.messageId)) {
-        out.push({ kind: 'answer', id: str(item.messageId) });
-        continue;
+      if (item?.type === 'assistant-message' && (item.phase === 'final_answer' || item.phase === 'final')) {
+        const answerId = str(item.messageId) || str(item.serverMessageId) || str(item.id);
+        if (answerId) {
+          out.push({ kind: 'answer', id: answerId });
+          continue;
+        }
       }
       if (item?.type !== 'chatgpt-reasoning-group' || !Array.isArray(item.items) || item.reasoningRecap?.type === 'hide_all') continue;
       for (const step of item.items) {
@@ -2327,7 +2330,11 @@
     if (!turn) return false;
     if (str(turn.id) === key || str(turn.turnId) === key) return true;
     if (Array.isArray(turn.messageIds) && turn.messageIds.includes(key)) return true;
-    return Array.isArray(turn.items) && turn.items.some(it => it && (str(it.messageId) === key || str(it.serverMessageId) === key));
+    return Array.isArray(turn.items) && turn.items.some(it => it && (
+      str(it.messageId) === key ||
+      str(it.serverMessageId) === key ||
+      (it.type === 'assistant-message' && str(it.id) === key)
+    ));
   }
   function entryConflictsWithOtherKeys(entry, otherKeys, entryFiber = null) {
     if (!entry || !otherKeys || otherKeys.size === 0) return false;
@@ -2344,7 +2351,8 @@
         if (!it) continue;
         const mid = str(it.messageId);
         const smid = str(it.serverMessageId);
-        if ((mid && otherKeys.has(mid)) || (smid && otherKeys.has(smid))) return true;
+        const aid = it.type === 'assistant-message' ? str(it.id) : null;
+        if ((mid && otherKeys.has(mid)) || (smid && otherKeys.has(smid)) || (aid && otherKeys.has(aid))) return true;
       }
     }
     return false;
@@ -2406,7 +2414,9 @@
     const remember = id => { if (!id || seen.has(id)) return false; seen.add(id); return true; };
     // GPT-6 (2026-10-12) writes each interim sentence as an assistant message inside the working
     // group while the turn runs. A top-level item owns its id; a nested copy of it is not read twice.
-    const topLevel = new Set(entry.turn.items.filter(item => item?.type === 'assistant-message').map(item => str(item.messageId)).filter(Boolean));
+    const assistantItemId = item => str(item?.messageId) || str(item?.serverMessageId) || str(item?.id);
+    const isFinalPhase = item => item?.type === 'assistant-message' && (item.phase === 'final_answer' || item.phase === 'final');
+    const topLevel = new Set(entry.turn.items.filter(item => item?.type === 'assistant-message').map(assistantItemId).filter(Boolean));
     let totalUserMessages = 0;
     let totalAssistantMessages = 0;
     for (const it of entry.turn.items) {
@@ -2448,14 +2458,19 @@
     // The turn's start is its opening question's; its end is its last answer's. A follow-up sent into the
     // running answer, or an answer a retry replaced, keeps only a time of its own.
     const opening = entry.turn.items.findIndex(item => item?.type === 'user-message');
-    const closing = entry.turn.items.findLastIndex(item => item?.type === 'assistant-message' && item.phase === 'final_answer');
+    const hasExplicitFinal = entry.turn.items.some(isFinalPhase);
+    const fallbackFinalIndex = !hasExplicitFinal && entry.turn.status === 'complete'
+      ? entry.turn.items.findLastIndex(item => item?.type === 'assistant-message' && item.completed === true && Boolean(assistantItemId(item)))
+      : -1;
+    const closing = hasExplicitFinal ? entry.turn.items.findLastIndex(isFinalPhase) : fallbackFinalIndex;
     for (const [index, item] of entry.turn.items.entries()) {
       if (item?.type === 'user-message' || item?.type === 'assistant-message') {
-        const user = item.type === 'user-message', id = str(item.messageId) || (user ? str(item.serverMessageId) : null);
+        const user = item.type === 'user-message';
+        const id = user ? (str(item.messageId) || str(item.serverMessageId)) : assistantItemId(item);
         if (!id) continue;
         if (!remember(id) || (user && item.serverMessageId && item.messageId && item.serverMessageId !== item.messageId)) return reject();
         const role = user ? 'user' : 'assistant', text = user ? item.message : shellItemText(item);
-        const final = !user && item.phase === 'final_answer';
+        const final = !user && (isFinalPhase(item) || index === fallbackFinalIndex);
         if (final) lastAnswer = item;
         const completed = final && item.completed === true && entry.turn.status === 'complete';
         const written = user ? at(item.sentAtMs) ?? (index === opening ? startedAt : undefined)
@@ -2525,7 +2540,7 @@
           }
           if (step?.type === 'assistant-message' && item !== step) {
             // Interim prose whatever phase it carries: only a top-level answer can end the turn.
-            const id = str(step.messageId);
+            const id = assistantItemId(step);
             if (!id || topLevel.has(id) || seen.has(id)) continue;
             // An empty or reference-only copy reserves nothing, so a later copy with text is still read.
             const shown = shellItemText(step);
@@ -2588,6 +2603,176 @@
     return false;
   }
 
+  const DOM_STOP_SELECTOR =
+    'button[data-testid="stop-button"], button[data-testid="composer-stop-button"], ' +
+    'button[aria-label="Stop streaming"], button[aria-label="Stop generating"], button[aria-label="Stop answering"], ' +
+    'button[aria-label*="Stop" i]:not([aria-label*="Dictat" i]):not([aria-label*="Voice" i]), ' +
+    'button[aria-label*="Dừng" i]:not([aria-label*="chính tả" i]):not([aria-label*="giọng nói" i]):not([aria-label*="thoại" i]):not([aria-label*="ghi âm" i])';
+  const DOM_STOP_SQUARE = /^\s*M4\.5 5\.75/;
+  const DOM_TRAILING_SELECTOR =
+    '[data-testid="composer-trailing-actions"], [data-testid="composer-footer-actions"], [class~="[grid-area:trailing]"]';
+  const DOM_SEND_OR_SPEECH =
+    'button[data-testid="send-button"], form button[aria-label^="Send" i], form[data-chatgpt-composer] button[type="submit"], ' +
+    'button[data-testid="composer-speech-button"], button[data-testid="composer-dictate-button"], ' +
+    'button[aria-label^="Dictate" i], button[aria-label^="Voice" i], ' +
+    'button[aria-label="Start dictation" i], button[aria-label="Start Voice" i]';
+  const SHELL_FALLBACK_EXCLUDED =
+    `${OWN_SURFACES}, ${TOOL}, [data-interrupted], [data-codex-approval-surface], details, form, ` +
+    '[data-content-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":user"], [data-message-author-role="user"], [data-turn="user"], [data-testid="user-message"]';
+
+  function isDomVisible(node) {
+    if (!node || !node.isConnected || onKeptPage(node)) return false;
+    if (node.closest?.('[hidden], [aria-hidden="true"], [inert]')) return false;
+    for (let cur = node; cur; cur = cur.parentElement) {
+      if (cur.hidden) return false;
+      try {
+        const style = getComputedStyle(cur);
+        if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) return false;
+      } catch { /* ignore */ }
+    }
+    return true;
+  }
+
+  function domTransportFailure(value) {
+    const line = String(value || '').replace(/\s+/g, ' ').trim();
+    if (/^(?:a entrega da mensagem atingiu o tempo limite(?:\. tente novamente\.?)?|conexão interrompida\.? aguardando a resposta completa\.?)(?: tentar novamente)?$/i.test(line)) return true;
+    if (/^(?:zeitüberschreitung bei der übermittlung der nachricht(?:\. bitte versuche es erneut\.?)?|verbindung unterbrochen\.? warten auf die vollständige antwort\.?)(?: erneut versuchen)?$/i.test(line)) return true;
+    return /^(?:message delivery timed out(?:\. please try again\.?)?|connection interrupted\.? waiting for the complete answer\.?|chatgpt stream recovery polling timed out\.?|stream cache expired\.?|unknown error occurred\.?|there was an error generating (?:a|the) response\.?|error in message stream\.?|network error\.?|a network error occurred\.?(?: please check your connection and try again\.?)?|resume stream unavailable\.?|something went wrong\.?|something went wrong while generating the response(?:\. if this issue persists please contact us through our help center at help\.openai\.com\.?)?\.?)(?: retry)?$/i.test(line);
+  }
+
+  function isDomStopSquare(button) {
+    if (!button || button.hasAttribute?.('data-state')) return false;
+    const paths = button.querySelectorAll('svg path');
+    const rects = button.querySelectorAll('svg rect');
+    if (paths.length === 1 && rects.length === 0) return DOM_STOP_SQUARE.test(paths[0].getAttribute('d') || '');
+    if (paths.length === 0 && rects.length === 1 &&
+        button.querySelectorAll('svg circle, svg ellipse, svg line, svg polyline, svg polygon, svg use').length === 0) {
+      const w = Number.parseFloat(rects[0].getAttribute('width') || '');
+      const h = Number.parseFloat(rects[0].getAttribute('height') || '');
+      if (Number.isFinite(w) && Number.isFinite(h)) {
+        return w > 0 && h > 0 && Math.abs(w - h) <= Math.max(w, h) * 0.2;
+      }
+      return !Number.isFinite(w) && !Number.isFinite(h);
+    }
+    return false;
+  }
+
+  function domStopVisible() {
+    try {
+      const composerBox = document.querySelector(
+        '#prompt-textarea, form[data-chatgpt-composer] [contenteditable="true"], form [contenteditable="true"][role="textbox"]'
+      );
+      const form = composerBox?.closest?.('form') || document.querySelector('form[data-chatgpt-composer]') || null;
+      const scope = form || document;
+      const labelled = [...scope.querySelectorAll(DOM_STOP_SELECTOR)].some(button =>
+        isDomVisible(button) &&
+        (!form || button.closest?.('form') === form) &&
+        !button.closest?.(`${OWN_SURFACES}, ${TURN_SECTION}, [data-message-author-role]`));
+      if (labelled) return true;
+      if (!form) return false;
+      let candidates = [...form.querySelectorAll('button[class*="size-token-button-composer"][class*="bg-composer-primary"]')]
+        .filter(button => isDomVisible(button) && button.closest?.('form') === form &&
+          !button.closest?.(`${OWN_SURFACES}, ${TURN_SECTION}, [data-message-author-role]`));
+      if (candidates.length === 0) {
+        const trailing = [...form.querySelectorAll(DOM_TRAILING_SELECTOR)].filter(el => el.closest?.('form') === form);
+        const seen = new Set();
+        for (const container of trailing) {
+          for (const button of container.querySelectorAll('button')) {
+            if (seen.has(button)) continue;
+            seen.add(button);
+            if (!isDomVisible(button) || button.closest?.('form') !== form) continue;
+            if (button.closest?.(`${OWN_SURFACES}, ${TURN_SECTION}, [data-message-author-role]`)) continue;
+            if (button.hasAttribute('data-state') || button.matches?.(DOM_SEND_OR_SPEECH)) continue;
+            candidates.push(button);
+          }
+        }
+      }
+      return candidates.some(isDomStopSquare);
+    } catch {
+      return false;
+    }
+  }
+
+  function domShellAssistantFallback(section, turnId, at, budget, conversationId, existingMessages, exactAnchors) {
+    if (!section || !budget || budget.remaining <= 0) return null;
+    let found;
+    try {
+      found = [...section.querySelectorAll('.markdown')];
+    } catch {
+      return null;
+    }
+    const userMessageIds = new Set(existingMessages.filter(msg => msg.role === 'user').map(msg => msg.rawMessageId));
+    const userAnchorNodes = [];
+    if (exactAnchors && userMessageIds.size > 0) {
+      for (const [node, msgId] of exactAnchors.entries()) {
+        if (userMessageIds.has(msgId)) userAnchorNodes.push(node);
+      }
+    }
+    const validBlocks = [];
+    const parts = [];
+    for (const block of found) {
+      if (!block || block.closest?.('[data-turn-key]') !== section) continue;
+      if (!isDomVisible(block)) continue;
+      if (block.closest?.(SHELL_FALLBACK_EXCLUDED)) continue;
+      if (userAnchorNodes.some(anchor => anchor === block || anchor.contains?.(block) || block.contains?.(anchor))) continue;
+      const parentMd = block.parentElement?.closest?.('.markdown');
+      if (parentMd && section.contains(parentMd)) continue;
+      const rawBlockText = typeof block.innerText === 'string' && block.innerText.trim()
+        ? block.innerText
+        : (block.textContent || '');
+      const cleaned = String(rawBlockText).replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n').trim();
+      if (!cleaned || domTransportFailure(cleaned)) continue;
+      validBlocks.push(block);
+      parts.push(cleaned);
+    }
+    if (validBlocks.length === 0) return null;
+    const joined = parts.join('\n\n').trim();
+    if (!joined || domTransportFailure(joined)) return null;
+    const rawText = budgetedText(joined, budget, MAX_RENDERED_TEXT);
+    if (!rawText) return null;
+    let explicitId = null;
+    for (const block of validBlocks) {
+      const holder = block.closest?.('[data-message-id]');
+      const direct = holder && section.contains(holder) ? str(holder.getAttribute('data-message-id')) : null;
+      if (direct) { explicitId = direct; break; }
+      const selected = block.closest?.('[data-chatgpt-selection-message-id]');
+      if (selected && section.contains(selected)) {
+        const selConv = str(selected.getAttribute('data-chatgpt-selection-conversation-id'));
+        if (!selConv || !conversationId || selConv === conversationId) {
+          const candidate = str(selected.getAttribute('data-chatgpt-selection-message-id'));
+          if (candidate) { explicitId = candidate; break; }
+        }
+      }
+    }
+    const usedExplicitId = explicitId && !existingMessages.some(msg => msg.rawMessageId === explicitId) ? explicitId : null;
+    const rawMessageId = usedExplicitId || `dom-shell:${turnId || at}:assistant`;
+    let renderedHtml = '';
+    if (validBlocks.length === 1) {
+      try {
+        const markup = validBlocks[0].innerHTML || '';
+        if (markup.length <= Math.min(MAX_RENDERED_HTML, budget.remaining)) {
+          renderedHtml = budgetedText(markup, budget, MAX_RENDERED_HTML);
+        }
+      } catch {
+        renderedHtml = '';
+      }
+    }
+    const order = existingMessages.reduce((max, msg) => Math.max(max, Number.isFinite(msg.order) ? msg.order : -1), -1) + 1;
+    return {
+      anchor: validBlocks.length === 1 ? validBlocks[0] : null,
+      message: {
+        messageId: rawMessageId,
+        rawMessageId,
+        role: 'assistant',
+        stable: Boolean(usedExplicitId),
+        order,
+        createTime: null,
+        rawText,
+        renderedHtml
+      }
+    };
+  }
+
   function turnsOf(scanToken) {
     const out = [];
     let sections;
@@ -2596,7 +2781,11 @@
         if (section.matches?.(SEARCH_TURN_ANCHOR) && section.closest?.(SHELL_TURN)) return false;
         if (section.matches?.(LEGACY_TURN_SECTION) && section.parentElement?.closest?.(LEGACY_TURN_SECTION)) return false;
         if (section.matches?.(SHELL_TURN) && section.parentElement?.closest?.('[data-turn-key]')) return false;
-        return !section.closest(`${OWN_SURFACES},.markdown,[data-markdown-text-style],[data-content-search-unit-key],[contenteditable],form,[role="dialog"],[role="menu"],nav,aside`) &&
+        const insideSearchUnit = section.matches?.(SEARCH_TURN_ANCHOR)
+          ? section.parentElement?.closest?.('[data-content-search-unit-key]')
+          : section.closest?.('[data-content-search-unit-key]');
+        return !section.closest(`${OWN_SURFACES},.markdown,[data-markdown-text-style],[contenteditable],form,[role="dialog"],[role="menu"],nav,aside`) &&
+          !insideSearchUnit &&
           !onKeptPage(section);
       });
     } catch {
@@ -2697,8 +2886,8 @@
         let messages = shell ? shell.messages : viewTurn ? messagesFromTurnView(viewTurn) : null;
         if (isShellSection && !shell) {
           // Fail closed whenever a shell entry existed and was rejected (mismatched key, duplicate id,
-          // size cap, unproven ancestor, cross-kind image id), or when an explicit non-fallback search key was present.
-          if (shellStatus.foundEntry || shellStatus.keyMismatch || shellStatus.rejected || Boolean(group.searchTurnKey)) continue;
+          // size cap, unproven ancestor, cross-kind image id).
+          if (shellStatus.foundEntry || shellStatus.keyMismatch || shellStatus.rejected) continue;
           viewTurn = turnViewOf(fiber);
           if (!viewTurn) {
             const searchAnchor = section.querySelector?.(SEARCH_TURN_ANCHOR);
@@ -2715,7 +2904,7 @@
             }
           }
           messages = viewTurn ? messagesFromTurnView(viewTurn) : turnMessagesOf(fiber);
-          if (!Array.isArray(messages) || messages.length === 0) continue;
+          if (!Array.isArray(messages)) messages = [];
         } else if (!shell && !viewTurn) {
           messages = turnMessagesOf(fiber);
         }
@@ -2744,6 +2933,18 @@
         const turnBudget = { remaining: Math.min(MAX_TURN_TEXT, responseBudget.remaining), truncated: false };
         const before = turnBudget.remaining;
         const renderedMessages = renderedMessagesOf(group.sections, messages, turnBudget, exactAnchors, conversation.conversationId);
+        let endMessageId = shell ? shell.endMessageId : turnEndMessageId(messages);
+        if (isShellSection && !shellStatus.keyMismatch && !shellStatus.rejected &&
+            !renderedMessages.some(message => message.role === 'assistant')) {
+          const domAssistant = domShellAssistantFallback(section, group.turnId, at, turnBudget, conversation.conversationId, renderedMessages, exactAnchors);
+          if (domAssistant) {
+            renderedMessages.push(domAssistant.message);
+            if (!endMessageId && !domStopVisible() && (!shell || shell.entry.turn.status === 'complete')) {
+              endMessageId = domAssistant.message.rawMessageId;
+            }
+            if (domAssistant.anchor && !conversation.conflict) exactAnchors.set(domAssistant.anchor, domAssistant.message.rawMessageId);
+          }
+        }
         const messagesComplete = Boolean(
           Array.isArray(messages) &&
           !messages.incomplete &&
@@ -2755,19 +2956,18 @@
         responseBudget.remaining -= before - turnBudget.remaining;
         const generatedImages = generatedImagesOf(group.sections, messages, exactImageNodes, shell?.images);
         const activities = nativeActivities.events;
-        const endMessageId = shell ? shell.endMessageId : turnEndMessageId(messages);
         // A tool-only exchange can be complete without any final message to name.
         // Do not use this for an unreadable/unfinished text or image answer.
         const terminalWithoutFinal = shell?.entry.turn.status === 'complete' && !endMessageId &&
           !shell.hasGeneratedImage &&
-          !shell.entry.turn.items.some(item => item?.type === 'assistant-message' && item.phase === 'final_answer') &&
+          !shell.entry.turn.items.some(item => item?.type === 'assistant-message' && (item.phase === 'final_answer' || item.phase === 'final')) &&
           shell.images.size === 0;
         const trace = shell ? shellTurnTrace(shell) : [];
         // The shell supplies the completed final item's own exact message id,
         // without the classic thought-parent/timestamp tuple. Preserve that
         // identity for handoff capture; streaming and cancelled items stay weak.
-        if (shell && !conversation.conflict && conversation.conversationId && endMessageId) {
-          const terminal = renderedMessages.find(message => message.role === 'assistant' && message.rawMessageId === endMessageId);
+        if (shell && !conversation.conflict && conversation.conversationId && shell.endMessageId) {
+          const terminal = renderedMessages.find(message => message.role === 'assistant' && message.rawMessageId === shell.endMessageId);
           if (terminal) terminal.stable = true;
         }
         if (

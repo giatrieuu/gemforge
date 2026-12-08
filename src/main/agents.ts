@@ -1551,6 +1551,121 @@ export function statusForCaller(caller: Caller): CallerSwarmStatus {
     freeWorkerSlots: getConfig().multiAgent.maxWorkers };
 }
 
+const isBusyWorkerState = (state: AgentState | undefined): boolean =>
+  state === 'active' || state === 'invited' || state === 'waking';
+
+function callerFamilyWorkerStates(input: Caller): Map<string, AgentState> {
+  const caller = exactCaller(input);
+  const states = new Map<string, AgentState>();
+  if (!getConfig().multiAgent.enabled || !hasCallerIdentity(caller)) return states;
+  const run = runForCaller(caller);
+  if (run) {
+    for (const agent of run.agents.values()) {
+      if (agent.info.role !== 'worker' || unpublishedAgents.has(agent)) continue;
+      states.set(agent.info.id, agent.info.state);
+    }
+    return states;
+  }
+  const dormant = dormantRunForCaller(caller);
+  if (dormant) {
+    for (const agent of dormant.agents.values()) {
+      if (agent.info.role !== 'worker' || unpublishedAgents.has(agent)) continue;
+      states.set(agent.info.id, agent.info.state);
+    }
+  }
+  return states;
+}
+
+export interface CallerWorkerWaitResult {
+  waitedMs: number;
+  reason: 'pending' | 'state_change' | 'idle' | 'timeout' | 'aborted';
+}
+
+/**
+ * Event-driven wait for a caller's worker family (subscribes to `onSwarmChange` + `onSwarmEnd`,
+ * zero polling intervals). Resolves immediately when the caller has an uncollected report/message,
+ * any busy worker (`active`/`invited`/`waking`) transitions out of busy state, no busy workers
+ * remain in the caller's family, or `maxMs` / `signal` fires.
+ */
+export function waitForCallerWorkerEvent(
+  caller: Caller,
+  maxMs: number,
+  signal?: AbortSignal
+): Promise<CallerWorkerWaitResult> {
+  const exact = exactCaller(caller);
+  const boundedMs = Number.isFinite(maxMs) ? Math.max(0, Math.min(120_000, Math.floor(maxMs))) : 0;
+  if (signal?.aborted) return Promise.resolve({ waitedMs: 0, reason: 'aborted' });
+  if (hasOfferableAgentMessages(exact)) return Promise.resolve({ waitedMs: 0, reason: 'pending' });
+  const initialStates = callerFamilyWorkerStates(exact);
+  const trackedBusy = new Set<string>();
+  for (const [id, state] of initialStates) {
+    if (isBusyWorkerState(state)) trackedBusy.add(id);
+  }
+  if (trackedBusy.size === 0) return Promise.resolve({ waitedMs: 0, reason: 'idle' });
+  if (boundedMs <= 0) return Promise.resolve({ waitedMs: 0, reason: 'timeout' });
+
+  const startedAt = Date.now();
+  return new Promise<CallerWorkerWaitResult>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let offChange: (() => void) | null = null;
+    let offEnd: (() => void) | null = null;
+
+    const finish = (reason: CallerWorkerWaitResult['reason']): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      offChange?.();
+      offEnd?.();
+      signal?.removeEventListener('abort', onAbort);
+      resolve({ waitedMs: Math.max(0, Date.now() - startedAt), reason });
+    };
+
+    const onAbort = (): void => {
+      finish('aborted');
+    };
+
+    const check = (): void => {
+      if (settled) return;
+      if (signal?.aborted) {
+        finish('aborted');
+        return;
+      }
+      if (hasOfferableAgentMessages(exact)) {
+        finish('pending');
+        return;
+      }
+      const currentStates = callerFamilyWorkerStates(exact);
+      let remainingBusy = 0;
+      for (const [id, state] of currentStates) {
+        if (isBusyWorkerState(state)) {
+          remainingBusy += 1;
+          trackedBusy.add(id);
+        }
+      }
+      for (const id of trackedBusy) {
+        if (!isBusyWorkerState(currentStates.get(id))) {
+          finish('state_change');
+          return;
+        }
+      }
+      if (remainingBusy === 0) {
+        finish('idle');
+      }
+    };
+
+    offChange = onSwarmChange(check);
+    offEnd = onSwarmEnd(() => check());
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(() => finish('timeout'), boundedMs);
+    timer.unref?.();
+    check();
+  });
+}
+
 /**
  * Who is calling, or null.
  *

@@ -50,7 +50,7 @@ import { isProjectMemoryVirtualPath, PROJECT_MEMORY_VIRTUAL_PATH, sanitizeProjec
 import { evaluateProjectLockCommands, projectLockEnabled } from '../project-lock.js';
 import type { Capabilities, Root } from '../../shared/types.js';
 import { commandHasSameArguments, evaluateCommandAllowlist } from '../../shared/command-allowlist.js';
-import type { FileChange } from '../../shared/session.js';
+import type { AgentInfo, FileChange } from '../../shared/session.js';
 import { REASONING_EFFORTS } from '../../shared/session.js';
 import { DEFAULT_EXCLUDES, MAX_CONTENT_FILE_BYTES, globToRegExp, search, searchOneFile } from '../search.js';
 import {
@@ -127,6 +127,7 @@ import { ensureDevToolchain } from '../toolchain.js';
 import {
   agentForCaller,
   agentFamiliesForCaller,
+  hasOfferableAgentMessages,
   reconcileAgentRequestOwners,
   PRIME_ID,
   primeOwnerSentence,
@@ -142,6 +143,7 @@ import {
   managedWorkerAllocationIdentity,
   swarmRunning,
   swarmState,
+  waitForCallerWorkerEvent,
   type Caller
 } from '../agents.js';
 import { repairPrimeFromResumeShadow } from '../session/continuation.js';
@@ -157,7 +159,7 @@ import {
   awaitFreshCallOrigin,
   recordAgentMessage
 } from '../session/recorder.js';
-import { findSessionByConversation, readRecentEvents } from '../session/store.js';
+import { findSessionByConversation, getSession, readRecentEvents } from '../session/store.js';
 import { currentToolContextReference, recordedLongTextChunk, recordedToolContextOriginal } from '../session/input-history.js';
 import { inspectContextOriginal } from '../session/context-inspection.js';
 import { requestCorrelation } from '../session/correlation.js';
@@ -329,7 +331,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             mode: z
               .enum(['full', 'outline'])
               .optional()
-              .describe('Default "full". Use "outline" for compact AST symbol signatures and Lstart-Lend spans on large files.')
+              .describe('Default "full"; "outline" returns AST signatures & line spans.')
           })
           .strict(),
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
@@ -1363,7 +1365,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
   // & Resume. No caller-supplied path or session id; request correlation must
   // prove the CURRENT top-level Gemini conversation before and after reading.
   if (exposedCaps.read && reg.sessionToolsExposed) reg.register('read_session_document', toolDeclaration('read_session_document', () => ({
-    description: 'Read an exact chunk of a long-text attachment or archived overflow tool output in your current top-level Gemini session. Use the given attachment_id and follow nextOffset until null. No other session or path is accessible.',
+    description: 'Read a chunk of a cited long-text attachment or archived tool output in this Gemini session; follow nextOffset until null.',
     inputSchema: z.object({ attachment_id: z.string().uuid(), offset: z.number().int().min(0).max(8 * 1024 * 1024).default(0) }).strict(),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   })), async ({ attachment_id, offset }) => guard('read_session_document', async () => {
@@ -1505,6 +1507,21 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
  * act on and is kept to a sentence or two; ids, states and counts are machine state and belong
  * in a shape the caller can read without parsing English.
  */
+const GEMINI_PRIME_STATUS_AUTO_WAIT_MS = 20_000;
+
+async function isGeminiSessionCaller(caller: Caller): Promise<boolean> {
+  const sessionId = currentCall()?.caller.sessionId ?? null;
+  if (sessionId) {
+    const session = await getSession(sessionId).catch(() => null);
+    if (session) return session.provider === 'gemini';
+  }
+  if (caller.conversationId) {
+    const session = await findSessionByConversation(caller.conversationId, { requireUnique: true }).catch(() => null);
+    if (session) return session.provider === 'gemini';
+  }
+  return false;
+}
+
 function registerAgentsTool(reg: SurfaceRegistrar): void {
   reg.register(
     'agents',
@@ -1591,10 +1608,17 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           .optional()
           .describe(
             'finish: factual handoff under RESULT / CHANGES / VALIDATION / BLOCKERS.'
-          )
+          ),
+        wait_ms: z
+          .number()
+          .int()
+          .min(0)
+          .max(120_000)
+          .optional()
+          .describe('Wait up to ms for a worker report or state change.')
       })
       .superRefine((input, ctx) => {
-        const reject = (field: 'context' | 'workers' | 'messages' | 'to' | 'target_run_id' | 'text' | 'result', message: string): void => {
+        const reject = (field: 'context' | 'workers' | 'messages' | 'to' | 'target_run_id' | 'text' | 'result' | 'wait_ms', message: string): void => {
           if (input[field] !== undefined) ctx.addIssue({ code: 'custom', path: [field], message });
         };
         if (input.action !== 'spawn') {
@@ -1608,6 +1632,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           reject('text', 'text is only valid with action=message');
         }
         if (input.action !== 'finish') reject('result', 'result is only valid with action=finish');
+        if (input.action === 'finish') reject('wait_ms', 'wait_ms is not valid with action=finish');
       })
       .strict(),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
@@ -1648,9 +1673,24 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           // visible only after the exact broker revision above is durable.
           requestWorkerBootstraps(created.map((worker) => worker.id), runId);
           await adoptAgent(PRIME_ID);
-          const invited = created.filter((worker) => worker.state === 'invited');
-          const createdIds = new Set(created.map((worker) => worker.id));
-          const reusableSleepers = swarmState(runId).agents.filter((worker) =>
+          let displayedCreated: AgentInfo[] = created;
+          let postWaitAgents: AgentInfo[] | null = null;
+          if (input.wait_ms && input.wait_ms > 0) {
+            const waitCaller: Caller = { ...spawnCaller, runId };
+            await waitForCallerWorkerEvent(waitCaller, input.wait_ms);
+            await measureSleepingWorkers(waitCaller);
+            try {
+              const postStatus = statusForCaller(waitCaller);
+              postWaitAgents = postStatus.state.agents;
+              const byId = new Map(postWaitAgents.map((worker) => [worker.id, worker]));
+              displayedCreated = created.map((worker) => byId.get(worker.id) ?? worker);
+            } catch {
+              // Run may have ended while waiting; retain the created snapshot.
+            }
+          }
+          const invited = displayedCreated.filter((worker) => worker.state === 'invited');
+          const createdIds = new Set(displayedCreated.map((worker) => worker.id));
+          const reusableSleepers = (postWaitAgents ?? swarmState(runId).agents).filter((worker) =>
             worker.role === 'worker' && !createdIds.has(worker.id) &&
             worker.state === 'sleeping' && worker.revivable && worker.affinityReusable !== false
           );
@@ -1660,7 +1700,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                 type: 'text' as const,
                 text:
                   (becamePrime ? primeOwnerSentence(currentCaller(), runId) : '') +
-                  `${created.length} worker(s) matched: ${created.map((info) => `${info.id} (${info.label}, ${info.state}${info.model ? `, model ${info.model}` : ''}${info.reasoningEffort ? `, reasoning ${info.reasoningEffort}` : ''})`).join(', ')}. ` +
+                  `${displayedCreated.length} worker(s) matched: ${displayedCreated.map((info) => `${info.id} (${info.label}, ${info.state}${info.model ? `, model ${info.model}` : ''}${info.reasoningEffort ? `, reasoning ${info.reasoningEffort}` : ''})`).join(', ')}. ` +
                   (invited.length > 0 ? 'New worker chats are opening with their briefs already in them. ' : '') +
                   (defaultNotes?.length ? `${defaultNotes.join(' ')} ` : '') +
                   (isolationNotes.length ? `${isolationNotes.join(' ')} ` : '') +
@@ -1681,7 +1721,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               run_id: runId,
               self: PRIME_ID,
               became_prime: becamePrime,
-              workers: created.map((info) => ({ id: info.id, label: info.label, state: info.state, provider: info.provider ?? 'chatgpt', model: info.model, reasoning_effort: info.reasoningEffort }))
+              workers: displayedCreated.map((info) => ({ id: info.id, label: info.label, state: info.state, provider: info.provider ?? 'chatgpt', model: info.model, reasoning_effort: info.reasoningEffort }))
             }
           };
         }
@@ -1704,6 +1744,9 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               'TARGET_RUN_UNAVAILABLE: the destination prime family changed before acceptance. Nothing was queued.');
             if (currentCall()) currentCall()!.caller.runId = staged.sourceRunId;
             await recordAgentMessage(staged.message, 'sent', caller.conversationId);
+            if (input.wait_ms && input.wait_ms > 0) {
+              await waitForCallerWorkerEvent({ ...caller, runId: staged.sourceRunId }, input.wait_ms);
+            }
             return {
               content: [{
                 type: 'text' as const,
@@ -1768,6 +1811,22 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           if (currentCall()) currentCall()!.caller.runId = runId;
           if (woken.length > 0 && runId) requestWorkerRevivals(woken, runId);
           for (const message of sent) await recordAgentMessage(message, 'sent', caller.conversationId);
+          let waitedSummary = '';
+          if (input.wait_ms && input.wait_ms > 0) {
+            const waitCaller: Caller = { ...caller, runId };
+            await waitForCallerWorkerEvent(waitCaller, input.wait_ms);
+            await measureSleepingWorkers(waitCaller);
+            try {
+              const postStatus = statusForCaller(waitCaller);
+              const targets = new Set(sent.map((message) => message.to));
+              const updated = postStatus.state.agents.filter((info) => targets.has(info.id));
+              if (updated.length > 0) {
+                waitedSummary = ` Current state: ${updated.map((info) => `${info.id} (${info.state})`).join(', ')}.`;
+              }
+            } catch {
+              // Run may have ended while waiting.
+            }
+          }
           return {
             content: [
               {
@@ -1776,7 +1835,8 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                   `Queued for ${[...new Set(sent.map((message) => message.to))].join(', ')}.` +
                   (woken.length > 0
                     ? ` Waking ${woken.join(', ')} in ${woken.length === 1 ? 'the same chat' : 'their existing chats'}.`
-                    : '')
+                    : '') +
+                  waitedSummary
               }
             ],
             structuredContent: {
@@ -1828,7 +1888,28 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
         // result, independent of whether another prime has workers; discovery grants no role.
         const caller = await callerNow(startedAt, { runId: input.run_id });
         await measureSleepingWorkers(caller);
-        const status = statusForCaller(caller);
+        let status = statusForCaller(caller);
+        const busyWorkers = status.state.agents.filter(
+          (info) => info.role === 'worker' && (info.state === 'active' || info.state === 'invited' || info.state === 'waking')
+        );
+        const allBusyAwaitingApproval =
+          busyWorkers.length > 0 &&
+          busyWorkers.every((info) => Boolean(info.conversationId) && approvalCardWaiting(info.conversationId!));
+        const effectiveWaitMs =
+          input.wait_ms !== undefined
+            ? input.wait_ms
+            : status.self?.id === PRIME_ID &&
+                busyWorkers.length > 0 &&
+                !allBusyAwaitingApproval &&
+                !hasOfferableAgentMessages(caller) &&
+                await isGeminiSessionCaller(caller)
+              ? GEMINI_PRIME_STATUS_AUTO_WAIT_MS
+              : 0;
+        if (effectiveWaitMs > 0) {
+          await waitForCallerWorkerEvent(caller, effectiveWaitMs);
+          await measureSleepingWorkers(caller);
+          status = statusForCaller(caller);
+        }
         const me = status.self;
         const state = status.state;
         const families = agentFamiliesForCaller(caller);

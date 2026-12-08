@@ -44,7 +44,9 @@ var CLF_DOM = (() => {
   const CONNECTOR = '[data-clf-fiber]';
   const STOP =
     'button[data-testid="stop-button"], button[data-testid="composer-stop-button"], ' +
-    'button[aria-label="Stop streaming"], button[aria-label="Stop generating"], button[aria-label="Stop answering"]';
+    'button[aria-label="Stop streaming"], button[aria-label="Stop generating"], button[aria-label="Stop answering"], ' +
+    'button[aria-label*="Stop" i]:not([aria-label*="Dictat" i]):not([aria-label*="Voice" i]), ' +
+    'button[aria-label*="Dừng" i]:not([aria-label*="chính tả" i]):not([aria-label*="giọng nói" i]):not([aria-label*="thoại" i]):not([aria-label*="ghi âm" i])';
   const SEND = 'button[data-testid="send-button"], form button[aria-label^="Send" i], form[data-chatgpt-composer] button[type="submit"]';
   /** The composer's own trailing controls, where the send and dictation buttons live. */
   const TRAILING =
@@ -3116,10 +3118,24 @@ var CLF_DOM = (() => {
       'button[aria-label*="Exit temporary" i], button[aria-label*="Turn off temporary" i], ' +
       'button[aria-label*="Thoát cuộc trò chuyện tạm thời" i], button[aria-label*="Tắt cuộc trò chuyện tạm thời" i]';
     const TEMP_CHAT_ACTIVE_CLASS_RE = /\b(?:active|selected|is-active|temp-chat-active|temporary-active|mdc-icon-button--on)\b/i;
-    const TEMP_CHAT_HEADING_EXACT_RE = /^(?:Temporary chat|Cuộc trò chuyện tạm thời)$/i;
+    const TEMP_CHAT_HEADING_EXACT_RE = /^(?:Temporary chat|Cuộc trò chuyện tạm thời|Trò chuyện tạm thời)$/i;
+    const TEMP_CHAT_CONTROL_SELECTOR = 'button, a, [role="button"], [role="menuitem"], mat-list-item';
+    const TEMP_CHAT_CONTROL_LABEL_RE = /^(?:Temporary chat|Cuộc trò chuyện tạm thời|Trò chuyện tạm thời)$/i;
     const TEMP_CHAT_BANNER_COPY_RE = /Temporary chats won['’]t appear|Các cuộc trò chuyện tạm thời sẽ không xuất hiện|Cuộc trò chuyện tạm thời không xuất hiện|won['’]t appear in Recent Chats/i;
     const TEMP_CHAT_EXCLUDED_BASE = 'user-query, [data-test-id="user-query"], model-response, [data-test-id="model-response"], .markdown, code-block, pre, code, rich-textarea';
     const TEMP_CHAT_EXCLUDED_MAIN = `${TEMP_CHAT_EXCLUDED_BASE}, input-area-v2, nav, aside`;
+    const isTempChatControlMatch = node => {
+      if (!node) return false;
+      const candidates = [
+        nodeText(node).replace(/\s+/g, ' ').trim(),
+        String(node.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim(),
+        String(node.getAttribute?.('mattooltip') || '').replace(/\s+/g, ' ').trim(),
+        String(node.getAttribute?.('title') || '').replace(/\s+/g, ' ').trim()
+      ];
+      return candidates.some(value => Boolean(value) && TEMP_CHAT_CONTROL_LABEL_RE.test(value));
+    };
+    const isEnabledTempControl = node =>
+      isVisibleElement(node) && !node.disabled && node.getAttribute?.('aria-disabled') !== 'true';
     const hasTempChatForbiddenAncestor = (node, includeChrome = false) => {
       for (let cur = node; cur; cur = cur.parentElement) {
         const tag = String(cur.tagName || '').toLowerCase();
@@ -3141,20 +3157,25 @@ var CLF_DOM = (() => {
       }
       return false;
     };
+    const isActiveTempChatControl = btn => {
+      const cls = Array.isArray(btn.classList)
+        ? btn.classList.join(' ')
+        : (typeof btn.className === 'string' ? btn.className : String(btn.getAttribute?.('class') || ''));
+      return btn.getAttribute?.('aria-pressed') === 'true' ||
+        btn.getAttribute?.('aria-checked') === 'true' ||
+        btn.getAttribute?.('aria-selected') === 'true' ||
+        btn.getAttribute?.('data-active') === 'true' ||
+        TEMP_CHAT_ACTIVE_CLASS_RE.test(cls);
+    };
     const temporaryChatReady = () => safe(() => {
       // 1. Visible native Temporary Chat toggle with active state outside transcript/composer.
       for (const btn of safeQueryAll(document, TEMP_CHAT_BUTTON_SELECTOR)) {
         if (!isVisibleElement(btn) || hasTempChatForbiddenAncestor(btn, false)) continue;
-        const cls = Array.isArray(btn.classList)
-          ? btn.classList.join(' ')
-          : (typeof btn.className === 'string' ? btn.className : String(btn.getAttribute?.('class') || ''));
-        if (btn.getAttribute?.('aria-pressed') === 'true' ||
-            btn.getAttribute?.('aria-checked') === 'true' ||
-            btn.getAttribute?.('aria-selected') === 'true' ||
-            btn.getAttribute?.('data-active') === 'true' ||
-            TEMP_CHAT_ACTIVE_CLASS_RE.test(cls)) {
-          return true;
-        }
+        if (isActiveTempChatControl(btn)) return true;
+      }
+      for (const btn of safeQueryAll(document, TEMP_CHAT_CONTROL_SELECTOR)) {
+        if (!isVisibleElement(btn) || hasTempChatForbiddenAncestor(btn, false) || !isTempChatControlMatch(btn)) continue;
+        if (isActiveTempChatControl(btn)) return true;
       }
       // 2. Visible native Temporary Chat banner / exit control outside transcript/composer.
       for (const banner of safeQueryAll(document, TEMP_CHAT_BANNER_SELECTOR)) {
@@ -3178,11 +3199,11 @@ var CLF_DOM = (() => {
       // 1. Dismiss visible Temporary Chat intro dialog if shown.
       const dialogs = safeQueryAll(document, '[role="dialog"], mat-dialog-container').filter(node =>
         isVisibleElement(node) && !hasTempChatForbiddenAncestor(node, false));
-      const introDialog = dialogs.find(node => /Temporary chat|Cuộc trò chuyện tạm thời/i.test(nodeText(node)));
+      const introDialog = dialogs.find(node => /Temporary chat|Cuộc trò chuyện tạm thời|Trò chuyện tạm thời/i.test(nodeText(node)));
       if (introDialog) {
         const confirmRe = /^(?:Got it|Đã hiểu|OK|Okay|Continue|Tiếp tục)$/i;
         const dismissRe = /^(?:Cancel|Close|Hủy|Hủy bỏ|Đóng)$/i;
-        const buttons = safeQueryAll(introDialog, 'button, [role="button"]').filter(visible);
+        const buttons = safeQueryAll(introDialog, 'button, [role="button"]').filter(isEnabledTempControl);
         const target = buttons.find(btn => confirmRe.test(nodeText(btn).replace(/\s+/g, ' ').trim())) ||
           buttons.find(btn => {
             const tid = String(btn.getAttribute?.('data-test-id') || '');
@@ -3203,8 +3224,11 @@ var CLF_DOM = (() => {
       })();
       if (!wantTemp || temporaryChatReady() || turnNodes().length > 0) return;
       const now = Date.now();
-      const tempButton = safeQueryAll(document, TEMP_CHAT_BUTTON_SELECTOR).find(btn =>
-        visible(btn) && !hasTempChatForbiddenAncestor(btn, false));
+      const tempButton =
+        safeQueryAll(document, TEMP_CHAT_BUTTON_SELECTOR).find(btn =>
+          isEnabledTempControl(btn) && !hasTempChatForbiddenAncestor(btn, false)) ||
+        safeQueryAll(document, TEMP_CHAT_CONTROL_SELECTOR).find(btn =>
+          isEnabledTempControl(btn) && !hasTempChatForbiddenAncestor(btn, false) && isTempChatControlMatch(btn));
       if (tempButton) {
         if (now - lastTempChatClickAt >= 700) {
           lastTempChatClickAt = now;
@@ -3213,7 +3237,7 @@ var CLF_DOM = (() => {
         return;
       }
       const navToggle = safeQueryAll(document, SIDE_NAV_TOGGLE_SELECTOR).find(btn =>
-        visible(btn) && !hasTempChatForbiddenAncestor(btn, false));
+        isEnabledTempControl(btn) && !hasTempChatForbiddenAncestor(btn, false));
       if (navToggle && now - lastTempChatNavToggleAt >= 1200) {
         lastTempChatNavToggleAt = now;
         navToggle.click();
@@ -4486,8 +4510,24 @@ var CLF_DOM = (() => {
   function primarySlotControls() {
     const form = composer()?.closest('form');
     if (!form) return [];
-    return [...form.querySelectorAll('button[class*="size-token-button-composer"][class*="bg-composer-primary"]')]
+    const primary = [...form.querySelectorAll('button[class*="size-token-button-composer"][class*="bg-composer-primary"]')]
       .filter(button => renderedComposerNode(button) && button.closest('form') === form);
+    if (primary.length > 0) return primary;
+    const trailing = [...form.querySelectorAll(TRAILING)].filter(container => container.closest('form') === form);
+    if (trailing.length === 0) return [];
+    const out = [];
+    const seen = new Set();
+    for (const container of trailing) {
+      for (const button of container.querySelectorAll('button')) {
+        if (seen.has(button)) continue;
+        seen.add(button);
+        if (!renderedComposerNode(button) || button.closest('form') !== form) continue;
+        if (button.hasAttribute('data-state')) continue;
+        if (button.matches(SEND) || button.matches(SPEECH)) continue;
+        out.push(button);
+      }
+    }
+    return out;
   }
 
   /** The rounded square, which is the one thing about stop that nobody translates. */
@@ -4495,7 +4535,18 @@ var CLF_DOM = (() => {
     // The dictation control keeps a popover state on itself; stop never does.
     if (!button || button.hasAttribute('data-state')) return false;
     const paths = button.querySelectorAll('svg path');
-    return paths.length === 1 && STOP_SQUARE.test(paths[0].getAttribute('d') || '');
+    const rects = button.querySelectorAll('svg rect');
+    if (paths.length === 1 && rects.length === 0) return STOP_SQUARE.test(paths[0].getAttribute('d') || '');
+    if (paths.length === 0 && rects.length === 1 &&
+        button.querySelectorAll('svg circle, svg ellipse, svg line, svg polyline, svg polygon, svg use').length === 0) {
+      const w = Number.parseFloat(rects[0].getAttribute('width') || '');
+      const h = Number.parseFloat(rects[0].getAttribute('height') || '');
+      if (Number.isFinite(w) && Number.isFinite(h)) {
+        return w > 0 && h > 0 && Math.abs(w - h) <= Math.max(w, h) * 0.2;
+      }
+      return !Number.isFinite(w) && !Number.isFinite(h);
+    }
+    return false;
   }
 
   function localeFreeStopControls() {
@@ -4540,6 +4591,7 @@ var CLF_DOM = (() => {
         if (!renderedComposerNode(button) || button.closest('form') !== form || stops.has(button)) return false;
         // Dictation keeps a popover state on itself; send never does.
         if (button.hasAttribute('data-state')) return false;
+        if (isStopSquare(button)) return false;
         const paths = button.querySelectorAll('svg path');
         // Not the stop square, and not the four-path microphone.
         if (paths.length === 1 && STOP_SQUARE.test(paths[0].getAttribute('d') || '')) return false;
@@ -5398,7 +5450,7 @@ var CLF_DOM = (() => {
    * How every Compact & Resume brief begins (src/main/session/handoff.ts resumeBootstrapText),
    * compared without whitespace: its marker, then the fixed first sentence.
    */
-  const RESUME_RESIDUE = /^\[\[CLF-RESUME:[A-Za-z0-9_-]{8,64}\]\]ContinuingaChatOnSteroidssessionthatwascompacted\./;
+  const RESUME_RESIDUE = /^\[\[CLF-RESUME:[A-Za-z0-9_-]{8,64}\]\]Continuinga(?:GemForge|ChatOnSteroids)sessionthatwascompacted\./;
   /**
    * How the app's first message of a chat begins: its context block (src/main/agents.ts). ChatGPT keeps
    * this one on a Project home too after it was sent from there, with the connector mention's label

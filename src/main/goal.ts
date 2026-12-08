@@ -43,6 +43,8 @@
  */
 
 import { requestBrowserDecision, authorizeBrowserHelperRetry } from './session/input.js';
+import { admitAgyTurn, probeAgyStatus } from './agy.js';
+import { reportedGeminiUsageLimits } from './session/usage.js';
 import { normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
 import { GEMINI_ACCOUNT_TIERS } from '../shared/gemini-account-routing.js';
 import { normalizeGeminiSuccessorMap, resolveGeminiModel } from '../shared/gemini-models.js';
@@ -1952,14 +1954,60 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
     const sourceSession = request.sourceSessionId ? await getSession(request.sourceSessionId) : null;
     const sourceProvider = sourceSession ? normalizeChatProvider(sourceSession.provider) : null;
     const helperProvider = resolveTemporaryPlannerProvider(sourceProvider);
+    const cfg = getConfig();
+    const tempPref = cfg.ui.goalTemporaryProvider ?? 'prime';
+    const highGeminiQuota =
+      tempPref === 'prime' &&
+      sourceProvider === 'gemini' &&
+      cfg.ui.agyEnabled === true &&
+      (() => {
+        const used = activeGeminiFiveHourUsedPercent();
+        return used !== null && used >= 80;
+      })();
+    if (helperProvider === 'agy' || highGeminiQuota) {
+      try {
+        const agyStatus = await probeAgyStatus({ includeUsage: false });
+        request.signal.throwIfAborted();
+        if (agyStatus.state === 'ready' && agyStatus.authenticated === true) {
+          const admitted = await admitAgyTurn(
+            { mode: 'plan', prompt, projectId: sourceSession?.projectId ?? null, timeoutMs: 90_000 },
+            { signal: request.signal }
+          );
+          const agyRes = await admitted.promise;
+          request.signal.throwIfAborted();
+          if (agyRes.ok && agyRes.response.trim()) {
+            const agyDecision = normalizeGoalDecision(agyRes.response, false);
+            if (agyDecision.action === 'continue' || agyDecision.action === 'stop') {
+              return agyDecision;
+            }
+            logWarn('goal: AGY local Goal Judge returned malformed decision; falling back to browser Temporary Chat');
+          } else {
+            logWarn(`goal: AGY local Goal Judge failed (${agyRes.reason ?? 'error'}); falling back to browser Temporary Chat`);
+          }
+        }
+      } catch (error) {
+        request.signal.throwIfAborted();
+        logWarn(`goal: AGY local Goal Judge unavailable (${error instanceof Error ? error.message : String(error)}); falling back to browser Temporary Chat`);
+      }
+    }
+    const browserHelperProvider: 'gemini' | 'chatgpt' =
+      helperProvider === 'gemini'
+        ? 'gemini'
+        : helperProvider === 'chatgpt'
+          ? 'chatgpt'
+          : sourceProvider === 'gemini'
+            ? 'gemini'
+            : sourceProvider === 'chatgpt'
+              ? 'chatgpt'
+              : (normalizeChatProvider(cfg.ui.newChatProvider) === 'gemini' && isGeminiOwnerPaired() ? 'gemini' : 'chatgpt');
     // Only a timeout teaches the size: a newer turn or Goal switched off also cancels a prompt.
     const onSentUnanswered = () => { if (request.signal.reason?.name === 'TimeoutError') noteGoalHelperUnanswered(prompt.length); };
-    const decisionOptions: Parameters<typeof requestBrowserDecision>[2] = helperProvider === 'gemini'
+    const decisionOptions: Parameters<typeof requestBrowserDecision>[2] = browserHelperProvider === 'gemini'
       ? (() => {
           const catalog = getGeminiModels();
           const slotId = mainGeminiBrowserOwner.selectedSlot();
           const activeTier = slotId ? mainGeminiBrowserOwner.slotTier(slotId) : null;
-          const successorMap = normalizeGeminiSuccessorMap(getConfig().ui.geminiSuccessorMap);
+          const successorMap = normalizeGeminiSuccessorMap(cfg.ui.geminiSuccessorMap);
           const hasObservedCatalog = Boolean(catalog.observedAt);
           const resolved = hasObservedCatalog
             ? (resolveGeminiModel('gemini-fast', catalog, { activeTier, slotId, successorMap }) ??
@@ -1967,7 +2015,7 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
             : null;
           const model = resolved ? resolved.id : null;
           const reasoningEffort: ReasoningEffort | null = resolved
-            ? (resolved.efforts.includes('high') ? 'high' : (resolved.efforts[0] ?? null))
+            ? (resolved.efforts.includes('low') ? 'low' : resolved.efforts.includes('medium') ? 'medium' : (resolved.efforts[0] ?? null))
             : null;
           const targetModeId = resolved?.modeId ?? null;
           return {
@@ -1991,7 +2039,7 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
           ...(request.helper ?? goalHelperSelection())
         };
     const decision = normalizeGoalDecision(await requestBrowserDecision(prompt, request.signal, decisionOptions).catch((error: unknown) => {
-      if (helperProvider === 'chatgpt' && error instanceof Error && error.message.startsWith('goal_helper_model_unconfirmed')) noteHelperModelUnconfirmed();
+      if (browserHelperProvider === 'chatgpt' && error instanceof Error && error.message.startsWith('goal_helper_model_unconfirmed')) noteHelperModelUnconfirmed();
       throw error;
     }), false);
     request.signal.throwIfAborted();
@@ -2143,10 +2191,29 @@ function isGeminiOwnerPaired(): boolean {
     mainGeminiBrowserOwner.listSlots().some(slot => slot.valid);
 }
 
+function activeGeminiFiveHourUsedPercent(now = Date.now()): number | null {
+  const activeSlotId = mainGeminiBrowserOwner.selectedSlot();
+  const fiveHour = reportedGeminiUsageLimits().filter(
+    entry =>
+      entry.scope === 'gemini' &&
+      entry.windowSeconds === 18_000 &&
+      typeof entry.usedPercent === 'number' &&
+      Number.isFinite(entry.usedPercent) &&
+      (entry.resetAt === null || entry.resetAt > now)
+  );
+  if (fiveHour.length === 0) return null;
+  const matched = activeSlotId
+    ? (fiveHour.find(entry => entry.slotId === activeSlotId) ?? fiveHour.find(entry => entry.slotId === null))
+    : fiveHour[0];
+  return matched?.usedPercent ?? null;
+}
+
 export function resolveTemporaryPlannerProvider(sourceProvider: ChatProvider | null): ChatProvider {
   const pref = getConfig().ui.goalTemporaryProvider ?? 'prime';
+  if (pref === 'agy') return 'agy';
   if (pref === 'gemini') return 'gemini';
   if (pref === 'chatgpt') return 'chatgpt';
+  if (sourceProvider === 'agy') return 'agy';
   if (sourceProvider === 'gemini') return 'gemini';
   if (sourceProvider === 'chatgpt') return 'chatgpt';
   return normalizeChatProvider(getConfig().ui.newChatProvider) === 'gemini' && isGeminiOwnerPaired()

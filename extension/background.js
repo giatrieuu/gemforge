@@ -5801,6 +5801,7 @@ async function maintainOnce() {
       conversationId: cleanConversationId(entry && entry.conversationId),
       token: entry && typeof entry.token === 'string' ? entry.token : '',
       reason: typeof entry?.reason === 'string' ? entry.reason : '',
+      provider: entry?.provider === 'gemini' ? 'gemini' : 'chatgpt',
       requiresClaim: entry?.requiresClaim === true,
       continueFollows: entry?.continueFollows === true,
       suspended: entry?.reason === 'stalled',
@@ -5814,7 +5815,11 @@ async function maintainOnce() {
     .filter((entry) => entry.conversationId && entry.token);
   // Fulfilling a due repair must not wait behind window layout, input preparation
   // or serial idle-tab probes. Keep the same single maintenance owner and receipt.
-  if (!dedicatedGemini) await performBrowserRepairs(repairs, reply.data);
+  // Dedicated Gemini profiles execute only Gemini repairs; ordinary profiles execute non-Gemini (or fallback) repairs.
+  const actionableRepairs = dedicatedGemini
+    ? repairs.filter((entry) => entry.provider === 'gemini')
+    : repairs;
+  if (actionableRepairs.length > 0) await performBrowserRepairs(actionableRepairs, reply.data);
   if (PORTS.length === 1 && PORTS[0] === 48765)
     console.info('gemini-staging: maintenance passed repairs', { count: repairs.length });
   // Reuse this maintenance scan/cadence; recorder repair must never delay owed actions.
@@ -5972,13 +5977,13 @@ function repairChangeDetail(latest) {
 }
 
 async function performBrowserRepairs(repairs, policy) {
-  for (const { conversationId, token, reason, focus, requiresClaim, continueFollows, suspended, ownSent } of repairs) {
+  for (const { conversationId, token, reason, provider, focus, requiresClaim, continueFollows, suspended, ownSent } of repairs) {
     // Re-scanned per repair rather than reused from above. Earlier entries in this same batch
     // may have created a tab, and the scan has to be the state immediately before the action or
     // the duplicate rule below is deciding on a tab list that no longer exists.
     let live = [];
     try {
-      live = await chrome.tabs.query({ url: CHATGPT_TAB_URLS });
+      live = await chrome.tabs.query({ url: provider === 'gemini' ? GEMINI_TAB_URLS : CHATGPT_TAB_URLS });
     } catch {
       return;
     }
@@ -6134,7 +6139,9 @@ async function performBrowserRepairs(repairs, policy) {
         }
       }
       if (target) await chrome.tabs.reload(target.id);
-      else {
+      else if (provider === 'gemini') {
+        await createDesktopInputTab(`https://gemini.google.com/app/${encodeURIComponent(conversationId)}`, 'gemini', policy.background === true);
+      } else {
         await createChatTab(`https://chatgpt.com/c/${encodeURIComponent(conversationId)}`, policy.background === true, focus);
       }
     } catch {

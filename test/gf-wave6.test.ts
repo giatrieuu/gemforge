@@ -1058,7 +1058,7 @@ describe('Wave 6 Domain 4 — Renderer 5h & 1-Week Usage UI', () => {
     // Also verify #goalTemporaryProvider select options exist in index.html
     const tempSelect = dom.window.document.getElementById('goalTemporaryProvider') as HTMLSelectElement;
     expect(tempSelect).toBeTruthy();
-    expect([...tempSelect.options].map(o => o.value)).toEqual(['prime', 'gemini', 'chatgpt']);
+    expect([...tempSelect.options].map(o => o.value)).toEqual(['prime', 'agy', 'gemini', 'chatgpt']);
 
     const now = Date.now();
     const getUsage = vi.fn(async (_fresh?: boolean) => ({

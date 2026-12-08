@@ -23,6 +23,7 @@ import {
 import { providerDisplayName, type ChatProvider } from '../shared/chat-provider.js';
 import type { SessionSummary } from '../shared/session.js';
 import type { AppState, Config } from '../shared/types.js';
+import { formatChatGptCompactQuota, formatGeminiSlotCompactQuota } from './gemini-models.js';
 
 let cachedStatus: AgyStatusView | null = null;
 const listeners = new Set<(status: AgyStatusView | null) => void>();
@@ -459,6 +460,11 @@ export function paintRotatePrimeMenu(
   }
 
   const validSlots = geminiSlots.filter(s => s.valid);
+  const slotQuotas = validSlots.map(slot => ({
+    slot,
+    quota: formatGeminiSlotCompactQuota(slot.id, slot.tier)
+  }));
+  const chatGptQuota = formatChatGptCompactQuota();
   const chatReady = Boolean(appState?.bridge?.present || appState?.status?.state === 'connected');
   const agyEnabled = appState?.config?.ui?.agyEnabled === true;
   const agyReady = agyEnabled && status?.state === 'ready' && status.authenticated === true;
@@ -479,7 +485,9 @@ export function paintRotatePrimeMenu(
     agyMode,
     claudeQuota,
     geminiQuota,
-    validSlots.map(s => [s.id, s.label ?? '', s.tier, Boolean(s.active)]),
+    chatGptQuota.badge,
+    chatGptQuota.tooltip,
+    slotQuotas.map(({ slot, quota }) => [slot.id, slot.label ?? '', slot.tier, Boolean(slot.active), quota.badge, quota.tooltip]),
     eligible.map(m => [m.id, m.label])
   ]);
   if (optionsEl.dataset.signature === rotateSig) {
@@ -497,13 +505,16 @@ export function paintRotatePrimeMenu(
     disabled: boolean,
     isCurrent: boolean,
     handler: () => void,
-    isStatusRow = false
+    isStatusRow = false,
+    tooltip = ''
   ) => {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = isStatusRow ? 'rotate-prime-item is-status' : 'rotate-prime-item';
     btn.disabled = busy || disabled;
-    btn.title = meta ? `${title} — ${meta}` : title;
+    btn.title = tooltip
+      ? `${title}${meta ? ` · ${meta}` : ''} — ${tooltip}`
+      : (meta ? `${title} — ${meta}` : title);
     if (isCurrent) btn.setAttribute('aria-current', 'true');
     const left = document.createElement('span');
     left.className = 'rotate-prime-name';
@@ -527,33 +538,40 @@ export function paintRotatePrimeMenu(
 
   // 1. Gemini Web paired slots
   appendHeading(frag, 'Gemini Web');
-  if (validSlots.length === 0) {
+  if (slotQuotas.length === 0) {
     addItem('No paired Gemini account', 'Pair in Settings → Browser', true, false, () => {}, true);
   } else {
-    for (const slot of validSlots) {
+    for (const { slot, quota } of slotQuotas) {
       const name = slot.label?.trim() || slot.id;
       const tierTag = slot.tier.toUpperCase();
       const isCur = currentProvider === 'gemini' && Boolean(slot.active);
+      const meta = [tierTag, quota.badge, isCur ? 'fresh chat' : ''].filter(Boolean).join(' · ');
       addItem(
         name,
-        isCur ? `${tierTag} · fresh chat` : tierTag,
+        meta,
         false,
         isCur,
-        () => onRotate({ provider: 'gemini', geminiSlotId: slot.id, reason: 'manual' })
+        () => onRotate({ provider: 'gemini', geminiSlotId: slot.id, reason: 'manual' }),
+        false,
+        quota.tooltip
       );
     }
   }
 
   // 2. ChatGPT Web
   appendHeading(frag, 'ChatGPT Web');
+  const chatBaseMeta = currentProvider === 'chatgpt'
+    ? 'Fresh handoff'
+    : (chatReady ? 'Ready' : 'Connect browser');
+  const chatMeta = chatGptQuota.badge ? `${chatGptQuota.badge} · ${chatBaseMeta}` : chatBaseMeta;
   addItem(
     'ChatGPT Web',
-    currentProvider === 'chatgpt'
-      ? 'Fresh handoff'
-      : (chatReady ? 'Ready' : 'Connect browser'),
+    chatMeta,
     false,
     currentProvider === 'chatgpt',
-    () => onRotate({ provider: 'chatgpt', reason: 'manual' })
+    () => onRotate({ provider: 'chatgpt', reason: 'manual' }),
+    false,
+    chatGptQuota.tooltip
   );
 
   // 3. AGY CLI (split by independent quota pool; quota printed ONCE per heading)

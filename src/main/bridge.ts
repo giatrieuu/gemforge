@@ -7998,7 +7998,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         ...(!dedicated && req.method === 'POST' && imageExportRequested ? { imageExports: pendingImageExports() } : {}),
         // A failure report closes this request. Reissuing the repair in the same response would
         // replace the visible failure with "Trying" before a renderer could ever observe it.
-        repairs: dedicated || repairFailed || repairHeld || repairCleared ? [] : await takePendingRepairs(Date.now(), browser, takesWork, chosenBuiltIn),
+        repairs: repairFailed || repairHeld || repairCleared ? [] : await takePendingRepairs(Date.now(), browser, takesWork, chosenBuiltIn, dedicated),
         ...tabPolicy,
         recoveryMonitoring: browserRecoveryMonitoring(),
         // A newer extension build ships with this app. The extension reloads into it on its own
@@ -16152,7 +16152,14 @@ const silenceNotes = new Set<string>();
 async function answerHasMcpCall(sessionId: string, conversationId: string, turnId: string): Promise<boolean> {
   if (await turnHasMcpCall(sessionId, conversationId, turnId)) return true;
   if (await deliveredQuestionInWorkingChat(sessionId, conversationId, turnId)) return true;
-  const turns = (await getSession(sessionId))?.timelineTurns;
+  const session = await getSession(sessionId);
+  if (
+    normalizeChatProvider(session?.provider) === 'gemini' &&
+    ((session && session.toolCalls > 0) || geminiPrimeLeases.has(conversationId))
+  ) {
+    return true;
+  }
+  const turns = session?.timelineTurns;
   const turn = turns?.[turnId];
   if (!turn?.questionId) return false;
   for (const [id, earlier] of Object.entries(turns!)) {
@@ -16201,8 +16208,14 @@ async function inspectSilentChats(now: number): Promise<{ queued: boolean; spent
     // Only an exactly recorded local call in this source turn earns silence repair.
     if (!grant.turnId || !await answerHasMcpCall(grant.sessionId, conversationId, grant.turnId)) {
       if (activeUntil.get(conversationId) === grant) {
+        const provider = grant.turnId
+          ? normalizeChatProvider((await getSession(grant.sessionId))?.provider)
+          : null;
+        if (activeUntil.get(conversationId) !== grant) continue;
         noteSilence(conversationId, grant, grant.turnId
-          ? `not available: turn ${grant.turnId} has no tool call recorded for this chat (calls from ChatGPT's code mode are often not attributed)`
+          ? provider === 'gemini'
+            ? `not available: turn ${grant.turnId} has no tool call recorded for this Gemini chat`
+            : `not available: turn ${grant.turnId} has no tool call recorded for this chat (calls from ChatGPT's code mode are often not attributed)`
           : 'not available: the silent work has no turn');
         markSpent(conversationId, grant);
       }
@@ -17549,8 +17562,10 @@ async function takePendingRepairs(
   /** Whether this browser may claim what it is offered; only its offers count toward the no-page budget. */
   canClaim = true,
   /** The chosen built-in browser, which takes a repair over from a browser that is not chosen (#1960). */
-  chosen = false
-): Promise<Array<{ conversationId: string; token: string; reason: Repair['reason']; focus: boolean }>> {
+  chosen = false,
+  /** True when the polling browser is an enrolled dedicated Gemini profile. */
+  dedicated = false
+): Promise<Array<{ conversationId: string; token: string; reason: Repair['reason']; focus: boolean; provider?: 'gemini' }>> {
   retireSpentRepairs();
   const pickupFloor = pickupWatchFloor;
   const owed = await owedPickups(now);
@@ -17613,6 +17628,7 @@ async function takePendingRepairs(
     conversationId: string;
     token: string;
     reason: Repair['reason'];
+    provider?: 'gemini';
     /** This app's own automatic sends in the chat, with their message ids: one restored into the box is not a draft (#2074). */
     ownSent?: Array<{ text: string; messageId: string }>;
     /** Raise the tab (or open the chat in front) before acting: a background tab is throttled. */
@@ -17621,7 +17637,12 @@ async function takePendingRepairs(
     /** A silence repair whose confirmation files an automatic Continue, so an error page may be kept. */
     continueFollows?: boolean;
   }> = [];
+  const hasEnrolledGeminiProfile = mainGeminiBrowserOwner.listSlots(now).some(slot => slot.valid);
   for (const [conversationId, repair] of repairsInFlight) {
+    const repairSession = await getSession(repair.sessionId);
+    const repairProvider = normalizeChatProvider(repairSession?.provider);
+    if (dedicated && repairProvider !== 'gemini') continue;
+    if (!dedicated && repairProvider === 'gemini' && hasEnrolledGeminiProfile) continue;
     // Another browser holds this chat. Offered here, a reload finds no tab and opens a copy. Not for
     // the chosen built-in browser: the holder may not claim it, and the chat would sit (#1960, as
     // inputs do since #1516).
@@ -17717,6 +17738,7 @@ async function takePendingRepairs(
       {
         const ownSent = await ownSentResidue(conversationId).catch(() => []);
         ready.push({ conversationId, token: repair.token, reason: repair.reason, focus: repair.reason === 'compaction',
+          ...(repairProvider === 'gemini' ? { provider: 'gemini' as const } : {}),
           ...(ownSent.length ? { ownSent } : {}),
           ...(repairNeedsClaim(repair) ? { requiresClaim: true } : {}),
           ...(repair.reason === 'silence' && recoveryInputAllowed(repair.sessionId, conversationId) ? { continueFollows: true } : {}) });

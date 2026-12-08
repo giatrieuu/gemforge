@@ -435,7 +435,7 @@ export const GOAL_MODES = ['goal', 'loop'] as const;
 export type GoalMode = (typeof GOAL_MODES)[number];
 
 export type GoalBackend = 'api' | 'chatgpt' | 'templates';
-export const GOAL_TEMPORARY_PROVIDERS = ['prime', 'gemini', 'chatgpt'] as const;
+export const GOAL_TEMPORARY_PROVIDERS = ['prime', 'agy', 'gemini', 'chatgpt'] as const;
 export type GoalTemporaryProvider = (typeof GOAL_TEMPORARY_PROVIDERS)[number];
 /**
  * Where the Goal/Loop second model runs when the backend is `api`.

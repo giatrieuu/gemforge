@@ -3094,7 +3094,7 @@ it.each(['different-result', 'extra-user', 'old-receipt', 'other-conversation'])
     const rows = fixture.win.CLF_DOM.messages();
     expect(fixture.hook().armGeminiNativeMcpTurnForTest(CONVERSATION, 'f00dbabecafe0001', rows[2].id)).toBe(true);
     fixture.hook().setGeminiResultReceiptForTest({
-      at: Date.now() - (condition === 'old-receipt' ? 41000 : 0),
+      at: Date.now() - (condition === 'old-receipt' ? 301_000 : 0),
       text: resultText, priorAssistantId: rows[1].id
     });
     const remount = fixture.win.document.createElement('user-query');
@@ -3118,6 +3118,38 @@ it.each(['different-result', 'extra-user', 'old-receipt', 'other-conversation'])
     fixture.win.__CLF_CONTENT_RECORDER__?.stop();
   }
 );
+
+it('accepts Gemini MCP result remount after 52s within the 300s reproof window', async () => {
+  const resultText = '```cos-mcp-result\n{"ok":true}\n```';
+  const fixture = startContentPage(`/app/${CONVERSATION}`, `
+    <user-query><div class="query-text">Initial original</div></user-query>
+    <model-response><message-content>Previous read</message-content></model-response>
+    <user-query><div class="query-text"></div></user-query>
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>`, {
+    toolRows: [{ name: 'agents', inputSchema: { type: 'object' } }]
+  });
+  fixture.win.document.querySelectorAll('user-query .query-text')[1].textContent = resultText;
+  await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+  fixture.hook().observe();
+  const rows = fixture.win.CLF_DOM.messages();
+  expect(fixture.hook().armGeminiNativeMcpTurnForTest(CONVERSATION, 'f00dbabecafe0001', rows[2].id)).toBe(true);
+  fixture.hook().setGeminiResultReceiptForTest({
+    at: Date.now() - 52_000,
+    text: resultText, priorAssistantId: rows[1].id
+  });
+  const remount = fixture.win.document.createElement('user-query');
+  remount.innerHTML = `<div class="query-text"></div>`;
+  remount.querySelector('.query-text').textContent = resultText;
+  fixture.win.document.querySelectorAll('user-query')[1].replaceWith(remount);
+  const final = fixture.win.document.createElement('model-response');
+  final.innerHTML = '<message-content><pre><code class="language-json"></code></pre></message-content>';
+  final.querySelector('code').textContent = JSON.stringify({ cos_mcp: true, surface: 'core', name: 'agents',
+    arguments: { action: 'message', to: 'prime', text: 'Reproved at 52s' } });
+  fixture.win.document.querySelector('main').append(final);
+  await vi.waitFor(() => expect(fixture.bridgeCalls.length).toBeGreaterThanOrEqual(1), { timeout: 3000 });
+  expect(fixture.bridgeCalls[0].name).toBe('agents');
+  fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});
 
 it('invalidates the pending Gemini stability timer on a native conversation change', async () => {
   const fixture = startContentPage(`/app/${CONVERSATION}`, `

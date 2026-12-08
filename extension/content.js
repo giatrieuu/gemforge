@@ -5502,7 +5502,7 @@
     if (!receipt || proof.epoch !== epoch || proof.conversationId !== conversationId ||
         CLF_DOM.conversationId() !== proof.conversationId ||
         !geminiMcpActor() || agentCommandId !== proof.commandId ||
-        Date.now() - receipt.at > 40_000 || Date.now() < receipt.at ||
+        Date.now() - receipt.at > 300_000 || Date.now() < receipt.at ||
         (receipt.reproofs || 0) >= 6) return false;
     // No positional fallback to a recent user: require the exact immediately
     // preceding assistant that dispatched the authenticated result, exactly
@@ -5584,7 +5584,7 @@
     if (!receipt || proof.epoch !== epoch || proof.conversationId !== conversationId ||
         CLF_DOM.conversationId() !== proof.conversationId ||
         !agent || agentCommandId !== proof.commandId ||
-        Date.now() - receipt.at > 40_000 || Date.now() < receipt.at) return false;
+        Date.now() - receipt.at > 300_000 || Date.now() < receipt.at) return false;
     const matchingUsers = rows.filter(row => row.role === 'user' && row.id &&
       row.node?.isConnected && sendText(row.text) === receipt.text);
     if (matchingUsers.length !== 1) return false;
@@ -6125,12 +6125,12 @@
     const safeDetail = String(detail || '').replace(/[^a-z0-9_:=,./ -]/gi, '').trim().slice(0, 220);
     if (!safeStage || !safeDetail) return;
     const conv = targetConv || conversationId || CLF_DOM.conversationId() || null;
-    const key = `${conv || ''}|${safeStage}|${safeDetail}`;
+    const rateKey = `${conv || ''}|${safeStage}|${safeDetail.replace(/\b((?:res|pri|opn|rev)_exp_)\d+s\b/g, '$1Ns')}`;
     const now = Date.now();
-    const last = geminiMcpDiagSent.get(key) || 0;
+    const last = geminiMcpDiagSent.get(rateKey) || 0;
     if (now - last < 60_000) return;
-    geminiMcpDiagSent.delete(key);
-    geminiMcpDiagSent.set(key, now);
+    geminiMcpDiagSent.delete(rateKey);
+    geminiMcpDiagSent.set(rateKey, now);
     while (geminiMcpDiagSent.size > 64) geminiMcpDiagSent.delete(geminiMcpDiagSent.keys().next().value);
     void ask({
       type: 'page_note',
@@ -6146,7 +6146,7 @@
     const receipt = proof?.resultReceipt || proof?.primeReceipt || proof?.openingReceipt || proof?.revivalReceipt;
     if (!receipt) return 'no_rcpt';
     const age = Date.now() - receipt.at;
-    const limit = (kind === 'pri' || kind === 'opn') ? 180_000 : 40_000;
+    const limit = (kind === 'res' || kind === 'rev') ? 300_000 : 180_000;
     if (!Number.isFinite(age) || age > limit || age < 0) return `${kind}_exp_${Number.isFinite(age) ? Math.round(age / 1000) : 'nan'}s`;
     if ((receipt.reproofs || 0) >= 6) return `${kind}_cap`;
     if (kind === 'opn' && (rows.length < 1 || rows.length > 2 || rows[0]?.role !== 'user' ||
@@ -14002,6 +14002,32 @@
     );
   }
 
+  function geminiTurnCarriesMcpToolRequest(ended, observedText = '') {
+    if (!isGeminiProvider()) return false;
+    if (geminiNativeMcpTurn && !geminiNativeMcpTurn.dispatched &&
+        (geminiNativeMcpTurn.dispatching === true || Boolean(geminiNativeFinalCandidate(geminiNativeMcpTurn)))) {
+      return true;
+    }
+    if (CLF_DOM.geminiArenaState?.()?.active) return true;
+    if (typeof observedText === 'string' && observedText &&
+        (/"cos_mcp"\s*:\s*true\b/i.test(observedText) || parseGeminiMcpFences(observedText).length > 0)) {
+      return true;
+    }
+    const endedMessages = ended ? CLF_DOM.messagesIn(ended) : [];
+    for (const msg of endedMessages) {
+      if (msg?.role !== 'assistant') continue;
+      if (assistantHasMcpSignal(msg) || geminiMcpBlocksFromMessage({ rawText: msg.text }, msg.node).length > 0) {
+        return true;
+      }
+    }
+    const latest = CLF_DOM.messages().at(-1);
+    if (latest?.role === 'assistant' &&
+        (assistantHasMcpSignal(latest) || geminiMcpBlocksFromMessage({ rawText: latest.text }, latest.node).length > 0)) {
+      return true;
+    }
+    return false;
+  }
+
   /**
    * A turn just ended. Decide whether the goal loop wants to answer it.
    *
@@ -14020,6 +14046,8 @@
     // A compaction owns this turn: its answer is the brief, not a message to reply to, and
     // the chat is about to be replaced anyway.
     if (nativeBusy || (job && job.busy)) return;
+    // On Gemini, a cos-mcp tool request is never a final answer for Goal mode.
+    if (geminiTurnCarriesMcpToolRequest(ended)) return;
     // One draft per generation, and this is the near half of that rule; the app holds the
     // other half against a retried request. See /goal/draft.
     if (goalTurnId === endedTurnId) return;
@@ -14136,6 +14164,7 @@
     }
     if (goalDraft || (generating && !goalRecoveryReady(pending)) || CLF_DOM.generating()) return;
     if (nativeBusy || (job && job.busy)) return;
+    if (geminiTurnCarriesMcpToolRequest(null)) return;
     const acceptedAt = Number(pending.acceptedAt);
     const ticketId = `${pending.replyId}:${Number.isFinite(acceptedAt) && acceptedAt > 0 ? acceptedAt : pending.eventSeq}`;
     if (goalTicketId === ticketId) return;
@@ -14170,6 +14199,7 @@
    * the last one.
    */
   async function watchGoalTurn(ended, forTurn) {
+    if (geminiTurnCarriesMcpToolRequest(ended)) return;
     goalBusy = true;
     setGoalPhase('settling');
     const forId = conversationId;
@@ -14187,10 +14217,12 @@
         if (generating) return void setGoalPhase('');
         if (nativeBusy || (job && job.busy)) return void setGoalPhase('');
         if (!goalUsable()) return void setGoalPhase('');
+        if (geminiTurnCarriesMcpToolRequest(ended, text)) return void setGoalPhase('');
         const nextText = briefSoFar(ended, text);
         const nextActivity = briefActivityMark(ended);
         const pending = await peekPendingTools();
         if (!current()) return;
+        if (geminiTurnCarriesMcpToolRequest(ended, nextText)) return void setGoalPhase('');
         const busy = CLF_DOM.generating() || pending === null || pending > 0;
         if (busy || nextText !== text || nextActivity !== activity) {
           text = nextText;
@@ -14207,6 +14239,7 @@
           void pullActivity();
           return;
         }
+        if (geminiTurnCarriesMcpToolRequest(ended, text)) return void setGoalPhase('');
         await requestGoalDraft(forTurn, current);
         return;
       }
@@ -17709,7 +17742,7 @@
         return CLF_DOM.temporaryChatReady();
       };
       if (temporary && temporaryPlannerPage() && !(await temporaryProven())) {
-        await waitPageView(temporaryProven, onTarget, 5000, 250);
+        await waitPageView(temporaryProven, onTarget, gemini ? 10000 : 5000, 250);
       }
       if (temporary && gemini) markTemporaryPlannerUrl(message.id);
       if (temporary && (!temporaryPlannerPage() || !CLF_DOM.temporaryChatReady())) return fail(t(

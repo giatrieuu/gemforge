@@ -1185,7 +1185,7 @@
                   <div class="setting"><label class="setting-text" for="goalReviewer"><b>Review each Goal step's changes</b><em>A reviewer worker checks each Goal step's edits; its findings go into the next step. Uses more of your ChatGPT usage and covers only edits made with the edit tools.</em></label><select id="goalReviewer"></select></div>
                   <div class="setting" id="goalReviewerWorkersRow" hidden><span class="setting-text"><b>Sub-agents are off</b><em>The reviewer runs as a worker chat, so it needs Sub-agents. Nothing is reviewed until they are on.</em></span><button class="btn" id="goalReviewerWorkers" type="button">Turn on Sub-agents</button></div>
                   <div class="setting"><span class="setting-text"><b id="goalBackendTitle">Goal response source</b><em>Where Goal's next message comes from: a Separate Temporary Chat matching the active Prime (Gemini or ChatGPT) or the selected provider below, your API key (most reliable), or Offline (prepared messages, no API cost).</em></span><select id="goalBackend" aria-labelledby="goalBackendTitle"><option value="chatgpt">Separate Temporary Chat (browser)</option><option value="api">API key · Most reliable</option><option value="templates">Offline · No API cost</option></select></div>
-                  <div class="setting"><span class="setting-text"><b id="goalTemporaryProviderTitle">Temporary Chat provider</b><em>Which browser provider opens Temporary Chat for Goal, Loop and Plan when Separate Temporary Chat is selected.</em></span><select id="goalTemporaryProvider" aria-labelledby="goalTemporaryProviderTitle"><option value="prime">Match active Prime (Gemini ↔ ChatGPT)</option><option value="gemini">Always Gemini Temporary Chat</option><option value="chatgpt">Always ChatGPT Temporary Chat</option></select></div>
+                  <div class="setting"><span class="setting-text"><b id="goalTemporaryProviderTitle">Temporary Chat provider</b><em>Which browser provider opens Temporary Chat for Goal, Loop and Plan when Separate Temporary Chat is selected.</em></span><select id="goalTemporaryProvider" aria-labelledby="goalTemporaryProviderTitle"><option value="prime">Match active Prime (Gemini ↔ ChatGPT)</option><option value="agy">AGY Local Plan (0% browser quota)</option><option value="gemini">Always Gemini Temporary Chat</option><option value="chatgpt">Always ChatGPT Temporary Chat</option></select></div>
                 </div>
                 <header class="settings-section-head automation-section-head" data-agents-page="goal"><div><h2 class="settings-section-title">Loop</h2><p>Where Loop writes its next message.</p></div></header>
                 <div class="settings-surface pane" data-agents-page="goal">
@@ -1699,7 +1699,7 @@
                         <strong>Rotate Prime</strong>
                         <span>Switch mid-session from local history</span>
                       </div>
-                      <button class="btn model-reload" id="refreshRotatePrime" data-keep-menu="true" type="button" title="Refresh AGY quota &amp; accounts" aria-label="Refresh quota"><i class="ico ph ph-arrow-clockwise" aria-hidden="true"></i></button>
+                      <button class="btn model-reload" id="refreshRotatePrime" data-keep-menu="true" type="button" title="Refresh Gemini &amp; AGY quota" aria-label="Refresh quota"><i class="ico ph ph-arrow-clockwise" aria-hidden="true"></i></button>
                     </div>
                     <div id="rotatePrimeOptions" class="rotate-prime-list"></div>
                     <p id="rotatePrimeStatus" class="muted rotate-prime-note" role="status"></p>
@@ -1743,6 +1743,7 @@
                   <summary><span id="geminiComposerModelLabel" translate="no">Gemini Flagship</span><svg class="disclosure-chevron dropdown-chevron picker-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg></summary>
                   <div class="composer-popover">
                     <p id="geminiComposerModelStatus" class="muted" role="status" hidden></p>
+                    <p id="geminiComposerQuotaStatus" class="muted" role="status" hidden></p>
                     <div class="power-header">
                       <div class="power-caption">
                         <strong id="geminiComposerPowerTitle">Thinking effort</strong>

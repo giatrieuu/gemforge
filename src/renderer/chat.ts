@@ -18,7 +18,15 @@ import { currentLanguage, ui, t, tn } from './i18n.js';
 import { APP_COMMANDS, initSkills } from './skills.js';
 import { imageStorageButton } from './image-storage.js';
 import { applyChatModels, applyComposerSessionModel, initChatModels, confirmedComposerModel, composerSendModel, ensureComposerModel, chatModelName } from './chat-models.js';
-import { applyGeminiModels, applyGeminiComposerSessionModel, initGeminiModels, geminiComposerSendModel, geminiComposerConfirmedModel } from './gemini-models.js';
+import {
+  applyGeminiModels,
+  applyGeminiComposerSessionModel,
+  initGeminiModels,
+  geminiComposerSendModel,
+  geminiComposerConfirmedModel,
+  onGeminiUsageChange,
+  refreshGeminiUsageSummary
+} from './gemini-models.js';
 import { normalizeChatProvider, providerDisplayName, type ChatProvider } from '../shared/chat-provider.js';
 import { agyModelRequiredEffort, normalizeAgyEffort, normalizeAgyMode, type AgyEffort, type PrimeRotationRequest } from '../shared/agy.js';
 import { getLastAgyStatus, onAgyStatusUpdated, paintAgyComposerMenu, paintAgySettingsStatus, paintRotatePrimeMenu, populateAgyModelSelect, setLastAgyStatus, type GeminiSlotChoice } from './agy-ui.js';
@@ -4313,6 +4321,7 @@ async function refreshRotatePrimeData(refreshAgy: boolean): Promise<void> {
         }
       }).catch(() => undefined)
     );
+    tasks.push(refreshGeminiUsageSummary(refreshAgy));
     if (refreshAgy || !getLastAgyStatus()) {
       tasks.push(refreshComposerAgyStatus(refreshAgy));
     }
@@ -12176,6 +12185,7 @@ export function initChat(next: Deps): void {
     void refreshRotatePrimeData(true);
   });
   onAgyStatusUpdated(() => paintGeminiComposerControls());
+  onGeminiUsageChange(() => paintGeminiComposerControls());
   wireRadioGroupKeys(document.getElementById('geminiChatModeSwitch'));
   document.getElementById('geminiChatModeSwitch')?.addEventListener('click', event => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-gemini-chat-mode]');

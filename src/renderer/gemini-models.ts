@@ -50,11 +50,44 @@ let catalogSubscribed = false;
 let onComposerPaint: (() => void) | undefined;
 
 const GEMINI_USAGE_CACHE_TTL_MS = 60_000;
+const CHATGPT_USAGE_STALE_MS = 10 * 60_000;
 let geminiUsageLimits: ModelUsage[] = [];
+let chatGptUsageLimits: ModelUsage[] = [];
 let geminiUsageFetchedAt = 0;
 let geminiUsageGeneration = 0;
 let geminiUsageFlight: Promise<void> | null = null;
 let geminiUsageFlightFresh = false;
+const usageChangeListeners = new Set<() => void>();
+
+export interface GeminiCompactQuota {
+  badge: string;
+  tooltip: string;
+  fiveHourUsed: number | null;
+  fiveHourLeft: number | null;
+  weeklyLeft: number | null;
+}
+
+export interface ChatGptCompactQuota {
+  badge: string;
+  tooltip: string;
+}
+
+export function onGeminiUsageChange(listener: () => void): () => void {
+  usageChangeListeners.add(listener);
+  return () => {
+    usageChangeListeners.delete(listener);
+  };
+}
+
+function notifyGeminiUsageChange(): void {
+  for (const listener of usageChangeListeners) {
+    try {
+      listener();
+    } catch {
+      /* ignore listener errors */
+    }
+  }
+}
 
 type ObservedSelection = {
   model: string;
@@ -423,10 +456,13 @@ function paintComposerLabel(): void {
   } else {
     delete node.dataset.geminiWebFallback;
   }
-  const fullText = () =>
-    fallback
+  const fullText = () => {
+    const base = fallback
       ? `${modelText()} · ${effortLabel(reasoningEffort)} · Web: ${fallback.nativeLabel} — ${webFallbackTooltip(fallback)}`
       : `${modelText()} · ${effortLabel(reasoningEffort)}`;
+    const quota = formatGeminiSlotCompactQuota(currentSlotId(), activeSlotTier);
+    return quota.tooltip ? `${base} · ${quota.tooltip}` : base;
+  };
   node.replaceChildren(...children);
   ui(node, 'title', fullText);
   onComposerPaint?.();
@@ -510,20 +546,26 @@ function paintComposerChoices(): void {
   }
 }
 
-function matchingGeminiUsageLimits(slotId: string | null): ModelUsage[] {
+function matchingGeminiUsageLimits(slotId: string | null, tierOverride?: string | null): ModelUsage[] {
   const entries = geminiUsageLimits.filter(entry => entry.scope === 'gemini');
   if (!entries.length) return [];
+  const effectiveTier =
+    tierOverride !== undefined
+      ? (tierOverride?.trim().toLowerCase() || null)
+      : activeSlotTier;
   if (slotId) {
     const exact = entries.filter(entry => entry.slotId === slotId);
     if (exact.length) return exact;
-    if (activeSlotTier) {
-      const byTier = entries.filter(entry => !entry.slotId && entry.tier === activeSlotTier);
+    if (effectiveTier) {
+      const byTier = entries.filter(entry => !entry.slotId && entry.tier === effectiveTier);
       if (byTier.length) return byTier;
     }
+    const unscoped = entries.filter(entry => !entry.slotId && !entry.tier);
+    if (unscoped.length && entries.every(entry => !entry.slotId)) return unscoped;
     return [];
   }
-  if (activeSlotTier) {
-    const byTier = entries.filter(entry => entry.tier === activeSlotTier);
+  if (effectiveTier) {
+    const byTier = entries.filter(entry => entry.tier === effectiveTier);
     if (byTier.length) {
       const tierSlots = new Set(byTier.map(entry => entry.slotId ?? ''));
       if (tierSlots.size === 1) return byTier;
@@ -531,6 +573,30 @@ function matchingGeminiUsageLimits(slotId: string | null): ModelUsage[] {
   }
   const distinctSlots = new Set(entries.map(entry => entry.slotId ?? ''));
   return distinctSlots.size === 1 ? entries : [];
+}
+
+function usagePercents(entry: ModelUsage | undefined): { used: number | null; left: number | null } {
+  if (!entry) return { used: null, left: null };
+  const used =
+    typeof entry.usedPercent === 'number' && Number.isFinite(entry.usedPercent)
+      ? Math.max(0, Math.min(100, Math.round(entry.usedPercent)))
+      : entry.remainingPercent !== null && Number.isFinite(entry.remainingPercent)
+        ? Math.max(0, Math.min(100, Math.round(100 - entry.remainingPercent)))
+        : null;
+  const left =
+    entry.remainingPercent !== null && Number.isFinite(entry.remainingPercent)
+      ? Math.max(0, Math.min(100, Math.round(entry.remainingPercent)))
+      : used !== null
+        ? Math.max(0, Math.min(100, 100 - used))
+        : null;
+  return { used, left };
+}
+
+function isChatGptLimitStale(entry: ModelUsage, now = Date.now()): boolean {
+  return (
+    now - entry.observedAt > CHATGPT_USAGE_STALE_MS ||
+    (entry.resetAt !== null && entry.resetAt <= now)
+  );
 }
 
 function formatGeminiCompactReset(entry: ModelUsage): string | null {
@@ -551,6 +617,230 @@ function formatGeminiCompactReset(entry: ModelUsage): string | null {
   return label || null;
 }
 
+function splitGeminiWindows(matched: readonly ModelUsage[]): {
+  fiveHourEntry: ModelUsage | undefined;
+  weeklyEntry: ModelUsage | undefined;
+} {
+  const sorted = [...matched].sort((a, b) => (a.windowSeconds ?? 0) - (b.windowSeconds ?? 0));
+  const weeklyEntry = sorted.find(entry => entry.windowSeconds === 604800);
+  const fiveHourEntry = sorted.find(entry => entry !== weeklyEntry);
+  return { fiveHourEntry, weeklyEntry };
+}
+
+export function formatGeminiSlotCompactQuota(
+  slotId: string | null,
+  tier?: string | null
+): GeminiCompactQuota {
+  const matched = matchingGeminiUsageLimits(slotId, tier);
+  if (!matched.length) {
+    return { badge: '', tooltip: '', fiveHourUsed: null, fiveHourLeft: null, weeklyLeft: null };
+  }
+  const { fiveHourEntry, weeklyEntry } = splitGeminiWindows(matched);
+  const five = usagePercents(fiveHourEntry);
+  const weekly = usagePercents(weeklyEntry);
+
+  const badgeParts: string[] = [];
+  const tooltipParts: string[] = [];
+
+  if (fiveHourEntry && (five.used !== null || five.left !== null)) {
+    const fiveLabel =
+      fiveHourEntry.windowSeconds && fiveHourEntry.windowSeconds !== 18000
+        ? `${Math.round(fiveHourEntry.windowSeconds / 3600)}h`
+        : '5h';
+    if (five.left !== null) badgeParts.push(`${five.left}% ${fiveLabel}`);
+    const reset = formatGeminiCompactReset(fiveHourEntry);
+    if (five.used !== null && five.left !== null) {
+      tooltipParts.push(`${fiveLabel}: ${five.used}% used (${five.left}% left${reset ? ` · ${reset}` : ''})`);
+    } else if (five.left !== null) {
+      tooltipParts.push(`${fiveLabel}: ${five.left}% left${reset ? ` · ${reset}` : ''}`);
+    } else if (five.used !== null) {
+      tooltipParts.push(`${fiveLabel}: ${five.used}% used${reset ? ` · ${reset}` : ''}`);
+    }
+  }
+
+  if (weeklyEntry && (weekly.used !== null || weekly.left !== null)) {
+    if (weekly.left !== null) badgeParts.push(`${weekly.left}% wk`);
+    const reset = formatGeminiCompactReset(weeklyEntry);
+    if (weekly.used !== null && weekly.left !== null) {
+      tooltipParts.push(`Weekly: ${weekly.used}% used (${weekly.left}% left${reset ? ` · ${reset}` : ''})`);
+    } else if (weekly.left !== null) {
+      tooltipParts.push(`Weekly: ${weekly.left}% left${reset ? ` · ${reset}` : ''}`);
+    } else if (weekly.used !== null) {
+      tooltipParts.push(`Weekly: ${weekly.used}% used${reset ? ` · ${reset}` : ''}`);
+    }
+  }
+
+  return {
+    badge: badgeParts.join(' · '),
+    tooltip: tooltipParts.join(' · '),
+    fiveHourUsed: five.used,
+    fiveHourLeft: five.left,
+    weeklyLeft: weekly.left
+  };
+}
+
+export function formatChatGptCompactQuota(): ChatGptCompactQuota {
+  const now = Date.now();
+  const fresh = chatGptUsageLimits.filter(entry => {
+    if (entry.scope !== 'model' || isChatGptLimitStale(entry, now)) return false;
+    const { left } = usagePercents(entry);
+    return left !== null || (entry.remaining !== null && Number.isFinite(entry.remaining));
+  });
+  if (!fresh.length) return { badge: '', tooltip: '' };
+
+  const ordered = [...fresh].sort((a, b) => (a.windowSeconds ?? Number.MAX_SAFE_INTEGER) - (b.windowSeconds ?? Number.MAX_SAFE_INTEGER));
+  const pctByWindow = new Map<string, number>();
+  let tightestCount: { remaining: number; win: string } | null = null;
+  const tooltipParts: string[] = [];
+
+  for (const entry of ordered) {
+    const { left } = usagePercents(entry);
+    const shortWin = entry.windowSeconds === 604800
+      ? 'wk'
+      : entry.windowSeconds
+        ? `${Math.round(entry.windowSeconds / 3600)}h`
+        : '';
+    const longWin = entry.windowSeconds === 604800
+      ? 'Weekly'
+      : entry.windowSeconds
+        ? `${Math.round(entry.windowSeconds / 3600)}h`
+        : '';
+    const reset = formatGeminiCompactReset(entry);
+
+    if (left !== null) {
+      const existing = pctByWindow.get(shortWin);
+      if (existing === undefined || left < existing) pctByWindow.set(shortWin, left);
+    } else if (entry.remaining !== null && Number.isFinite(entry.remaining)) {
+      const rem = Math.max(0, Math.round(entry.remaining));
+      if (!tightestCount || rem < tightestCount.remaining) {
+        tightestCount = { remaining: rem, win: shortWin };
+      }
+    }
+
+    const detailBits: string[] = [];
+    if (left !== null) detailBits.push(`${left}% left`);
+    if (entry.remaining !== null && Number.isFinite(entry.remaining)) {
+      detailBits.push(`${Math.max(0, Math.round(entry.remaining))} remaining`);
+    }
+    const metaBits = [longWin, reset].filter(Boolean).join(' · ');
+    tooltipParts.push(
+      metaBits ? `${entry.model}: ${detailBits.join(' · ')} (${metaBits})` : `${entry.model}: ${detailBits.join(' · ')}`
+    );
+  }
+
+  let badge = '';
+  if (pctByWindow.size > 0) {
+    badge = [...pctByWindow.entries()]
+      .slice(0, 2)
+      .map(([win, pct]) => (win ? `${pct}% ${win}` : `${pct}% left`))
+      .join(' · ');
+  } else if (tightestCount) {
+    badge = tightestCount.win
+      ? `${tightestCount.remaining} left (${tightestCount.win})`
+      : `${tightestCount.remaining} left`;
+  }
+
+  return { badge, tooltip: tooltipParts.join(' · ') };
+}
+
+function formatGeminiComposerQuotaLine(slotId: string | null, tier?: string | null): string {
+  const matched = matchingGeminiUsageLimits(slotId, tier);
+  if (!matched.length) return '';
+  const { fiveHourEntry, weeklyEntry } = splitGeminiWindows(matched);
+  const five = usagePercents(fiveHourEntry);
+  const weekly = usagePercents(weeklyEntry);
+  const resolvedTier =
+    matched.find(entry => entry.tier)?.tier ??
+    (tier === 'pro' || tier === 'ultra' ? tier : activeSlotTier === 'pro' || activeSlotTier === 'ultra' ? activeSlotTier : null);
+  const parts: string[] = [];
+  if (resolvedTier) parts.push(resolvedTier.toUpperCase());
+
+  const highFiveHour = five.used !== null && five.used >= 80;
+  if (fiveHourEntry && (five.used !== null || five.left !== null)) {
+    const fiveLabel =
+      fiveHourEntry.windowSeconds && fiveHourEntry.windowSeconds !== 18000
+        ? `${Math.round(fiveHourEntry.windowSeconds / 3600)}h`
+        : '5h';
+    const reset = formatGeminiCompactReset(fiveHourEntry);
+    if (highFiveHour && five.used !== null) {
+      const leftBit = five.left !== null ? ` (${five.left}% left${reset ? ` · ${reset}` : ''})` : reset ? ` (${reset})` : '';
+      parts.push(`⚠ ${fiveLabel} at ${five.used}% used${leftBit} — consider Hydrogen or Rotate Prime`);
+    } else if (five.used !== null && five.left !== null) {
+      parts.push(`${fiveLabel}: ${five.used}% used (${five.left}% left${reset ? ` · ${reset}` : ''})`);
+    } else if (five.left !== null) {
+      parts.push(`${fiveLabel}: ${five.left}% left${reset ? ` · ${reset}` : ''}`);
+    } else if (five.used !== null) {
+      parts.push(`${fiveLabel}: ${five.used}% used${reset ? ` · ${reset}` : ''}`);
+    }
+  }
+
+  if (weeklyEntry && (weekly.used !== null || weekly.left !== null)) {
+    const reset = !fiveHourEntry ? formatGeminiCompactReset(weeklyEntry) : null;
+    if (weekly.used !== null && weekly.left !== null) {
+      parts.push(`Wk: ${weekly.used}% used (${weekly.left}% left${reset ? ` · ${reset}` : ''})`);
+    } else if (weekly.left !== null) {
+      parts.push(`Wk: ${weekly.left}% left${reset ? ` · ${reset}` : ''}`);
+    } else if (weekly.used !== null) {
+      parts.push(`Wk: ${weekly.used}% used${reset ? ` · ${reset}` : ''}`);
+    }
+  }
+
+  return parts.join(' · ');
+}
+
+function paintComposerQuotaStatus(): void {
+  const node = document.getElementById('geminiComposerQuotaStatus');
+  if (!node) return;
+  const slotId = currentSlotId();
+  const quota = formatGeminiSlotCompactQuota(slotId, activeSlotTier);
+  if (!quota.badge) {
+    node.classList.remove('is-quota-warn');
+    if (!slotId) {
+      node.hidden = true;
+      ui(node, 'textContent', () => '');
+      ui(node, 'title', () => '');
+      return;
+    }
+    node.hidden = false;
+    ui(node, 'textContent', () => t('Quota not read yet — click ↻ to check'));
+    ui(node, 'title', () => '');
+    return;
+  }
+  const warn = quota.fiveHourUsed !== null && quota.fiveHourUsed >= 80;
+  node.hidden = false;
+  node.classList.toggle('is-quota-warn', warn);
+  ui(node, 'textContent', () => formatGeminiComposerQuotaLine(currentSlotId(), activeSlotTier));
+  ui(node, 'title', () => formatGeminiSlotCompactQuota(currentSlotId(), activeSlotTier).tooltip);
+}
+
+function paintComposerSlotQuota(): void {
+  for (const id of ['geminiComposerAccount', 'geminiAccountActive']) {
+    const select = document.getElementById(id) as HTMLSelectElement | null;
+    if (!select) continue;
+    let selectedTitle = '';
+    for (const option of [...select.options]) {
+      const slotId = option.value.trim();
+      if (!slotId) continue;
+      const baseLabel = option.dataset.baseLabel ?? (option.dataset.baseLabel = option.textContent ?? '');
+      const baseTitle = option.dataset.baseTitle ?? (option.dataset.baseTitle = option.title ?? '');
+      const tier = option.dataset.tier || (slotId === activeSlotId ? activeSlotTier : null);
+      const quota = formatGeminiSlotCompactQuota(slotId, tier);
+      const nextText = quota.badge ? `${baseLabel} · ${quota.badge}` : baseLabel;
+      if (option.textContent !== nextText) option.textContent = nextText;
+      const nextTitle = quota.tooltip
+        ? (baseTitle ? `${baseTitle} · ${quota.tooltip}` : quota.tooltip)
+        : baseTitle;
+      if (option.title !== nextTitle) option.title = nextTitle;
+      if (option.value === select.value) selectedTitle = nextTitle;
+    }
+    if (select.value) {
+      const fallbackTitle = select.dataset.baseTitle ?? (select.dataset.baseTitle = select.title ?? '');
+      const nextSelectTitle = selectedTitle || fallbackTitle;
+      if (select.title !== nextSelectTitle) select.title = nextSelectTitle;
+    }
+  }
+}
+
 function formatGeminiContextStatus(slotId: string | null): string {
   const fallback = () =>
     t('Provider context, output, upload and quota unknown. GF local transport: .txt at {0} UTF-16 units, max {1} MiB UTF-8.', [
@@ -562,18 +852,7 @@ function formatGeminiContextStatus(slotId: string | null): string {
   const sorted = [...matched].sort((a, b) => (a.windowSeconds ?? 0) - (b.windowSeconds ?? 0));
   const parts: string[] = [];
   for (const entry of sorted) {
-    const used =
-      typeof entry.usedPercent === 'number' && Number.isFinite(entry.usedPercent)
-        ? Math.round(entry.usedPercent)
-        : entry.remainingPercent !== null
-          ? Math.max(0, Math.min(100, Math.round(100 - entry.remainingPercent)))
-          : null;
-    const left =
-      entry.remainingPercent !== null
-        ? Math.max(0, Math.min(100, Math.round(entry.remainingPercent)))
-        : used !== null
-          ? Math.max(0, Math.min(100, 100 - used))
-          : null;
+    const { used, left } = usagePercents(entry);
     if (used === null && left === null) continue;
     const label = entry.windowSeconds === 604800
       ? 'Weekly'
@@ -601,10 +880,24 @@ function paintContextStatus(): void {
   ui(contextStatus, 'textContent', () => formatGeminiContextStatus(currentSlotId()));
 }
 
-export function syncGeminiUsageLimits(limits: readonly ModelUsage[]): void {
-  geminiUsageLimits = limits.filter(entry => entry.scope === 'gemini');
-  geminiUsageFetchedAt = Date.now();
+function paintUsageDerivedControls(): void {
   paintContextStatus();
+  paintComposerQuotaStatus();
+  paintComposerSlotQuota();
+  paintComposerLabel();
+}
+
+function applyUsageLimitsSnapshot(limits: readonly ModelUsage[]): void {
+  const now = Date.now();
+  geminiUsageLimits = limits.filter(entry => entry.scope === 'gemini');
+  chatGptUsageLimits = limits.filter(entry => entry.scope === 'model' && !isChatGptLimitStale(entry, now));
+  geminiUsageFetchedAt = now;
+  paintUsageDerivedControls();
+  notifyGeminiUsageChange();
+}
+
+export function syncGeminiUsageLimits(limits: readonly ModelUsage[]): void {
+  applyUsageLimitsSnapshot(limits);
 }
 
 export function refreshGeminiUsageSummary(fresh = false): Promise<void> {
@@ -619,9 +912,7 @@ export function refreshGeminiUsageSummary(fresh = false): Promise<void> {
   const work = (async () => {
     const reply = await api.getUsage!(fresh).catch(() => null);
     if (requested !== geminiUsageGeneration || !reply?.ok || !reply.data || !Array.isArray(reply.data.limits)) return;
-    geminiUsageLimits = reply.data.limits.filter(entry => entry.scope === 'gemini');
-    geminiUsageFetchedAt = Date.now();
-    paintContextStatus();
+    applyUsageLimitsSnapshot(reply.data.limits);
   })();
   const tracked = work.finally(() => {
     if (geminiUsageFlight === tracked) {
@@ -639,6 +930,8 @@ function paintStatus(): void {
   const capability = geminiSlotCapabilities(catalog, slotId, activeSlotTier);
   const matchingDiscovery = (catalog.requestedSlotId ?? null) === slotId;
   paintContextStatus();
+  paintComposerQuotaStatus();
+  paintComposerSlotQuota();
   const error = () =>
     catalog.error?.startsWith('Model discovery timed out. ')
       ? t('Model discovery timed out. {0}', [t(catalog.error.slice('Model discovery timed out. '.length))])
@@ -763,6 +1056,9 @@ export function initGeminiModels(onPaint?: () => void): void {
     menu.open = false;
     menu.querySelector('summary')?.focus();
   });
+  menu?.addEventListener('toggle', () => {
+    if (menu.open) void refreshGeminiUsageSummary(false);
+  });
 
   const modelSelect = document.getElementById('geminiComposerModel') as HTMLSelectElement | null;
   const effortSelect = document.getElementById('geminiComposerReasoning') as HTMLSelectElement | null;
@@ -780,6 +1076,7 @@ export function initGeminiModels(onPaint?: () => void): void {
   for (const id of ['refreshGeminiModels', 'refreshComposerGeminiModels']) {
     document.getElementById(id)?.addEventListener('click', () => {
       void refreshGeminiModelCatalog();
+      void refreshGeminiUsageSummary(true);
     });
   }
 

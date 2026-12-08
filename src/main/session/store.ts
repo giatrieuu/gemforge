@@ -295,6 +295,8 @@ interface OpenSession {
   lastAccessedAt: number;
   /** Last validated serialized `meta.json` text written for this session (reused for `meta.backup.json`). */
   lastWrittenMetaJson?: string;
+  /** True once `meta.backup.json` has an established durable checkpoint on disk. */
+  backupSynced?: boolean;
   /** Cached `/activity` user-message headers keyed on `questionRevision` and active `conversationId`. */
   activityHeaderCache?: {
     questionRevision: number;
@@ -653,7 +655,14 @@ async function writeSummary(summary: SessionSummary, historySeq: number, cachedC
     // Preserve the last validated checkpoint. Never copy arbitrary corrupt bytes over the
     // backup: parse/id validation (or the last verified string serialized by this process)
     // is what makes this a recovery source rather than a second name for the same damage.
+    // Primary `meta.json` always crosses a full `handle.sync()` barrier (`writeFileDurably`);
+    // once an initial durable `meta.backup.json` checkpoint exists, subsequent updates avoid
+    // a redundant second blocking `FlushFileBuffers` barrier.
+    const liveEntry = open.get(summary.id);
     try {
+      const backupEstablished =
+        liveEntry?.backupSynced === true ||
+        await fs.stat(backup).then((stat) => stat.size > 0, () => false);
       let backupJson: string | null = cachedCurrentJson ?? null;
       if (backupJson === null) {
         const current = JSON.parse(await fs.readFile(target, 'utf8')) as SessionSummary;
@@ -665,9 +674,14 @@ async function writeSummary(summary: SessionSummary, historySeq: number, cachedC
         const backupTmp = `${backup}.${process.pid}.${randomUUID()}.tmp`;
         let backupRenamed = false;
         try {
-          await writeFileDurably(backupTmp, backupJson);
+          if (backupEstablished) {
+            await fs.writeFile(backupTmp, backupJson, 'utf8');
+          } else {
+            await writeFileDurably(backupTmp, backupJson);
+          }
           await fs.rename(backupTmp, backup);
           backupRenamed = true;
+          if (liveEntry) liveEntry.backupSynced = true;
         } finally {
           if (!backupRenamed) await fs.rm(backupTmp, { force: true }).catch(() => undefined);
         }
@@ -677,7 +691,6 @@ async function writeSummary(summary: SessionSummary, historySeq: number, cachedC
     }
     await fs.rename(tmp, target);
     renamed = true;
-    const liveEntry = open.get(summary.id);
     if (liveEntry) liveEntry.lastWrittenMetaJson = serialized;
     return serialized;
   } finally {

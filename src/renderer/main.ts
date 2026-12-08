@@ -74,7 +74,7 @@ import {
 import type { SwarmState } from '../shared/session.js';
 import { $, ago, disclosureChevron, el, elapsedDurationText, icon, paintWhenShown, run, shortAgo, toast } from './dom.js';
 import { chatApply, chatGhostBrowserAttention, chatSettingsPatch, chatVisible, initChat, openChatSearch, openChatView, openFeedback, openScheduledChat } from './chat.js';
-import { refreshGeminiUsageSummary, setGeminiActiveSlot } from './gemini-models.js';
+import { formatGeminiSlotCompactQuota, refreshGeminiUsageSummary, setGeminiActiveSlot } from './gemini-models.js';
 import { geminiAccountTierLabel, isGeminiAccountTier } from '../shared/gemini-account-routing.js';
 import { publishStopNoticeTexts } from './stop-notices.js';
 import { publishMainTexts } from './main-texts.js';
@@ -169,8 +169,13 @@ async function setGhostMode(enabled: boolean, activate = false): Promise<void> {
 // browser folder. The renderer never receives the pairing code or proof.
 const geminiEnrollStatus = $('geminiEnrollStatus');
 let latestGeminiEnrollment: GeminiEnrollmentStatus | null = null;
-const slotDescription = (slot: GeminiEnrollmentStatus['slots'][number]): string =>
+const slotBaseDescription = (slot: GeminiEnrollmentStatus['slots'][number]): string =>
   `${slot.label} · ${slot.tier.toUpperCase()} · ${slot.profile.split(/[\\/]/).pop() ?? 'Chrome'}${slot.valid ? '' : ' (profile unavailable)'}`;
+const slotDescription = (slot: GeminiEnrollmentStatus['slots'][number]): string => {
+  const base = slotBaseDescription(slot);
+  const quota = formatGeminiSlotCompactQuota(slot.id, slot.tier);
+  return quota.tooltip ? `${base} · ${quota.tooltip}` : base;
+};
 const paintGeminiEnrollmentStatus = (status: GeminiEnrollmentStatus) => {
   latestGeminiEnrollment = status;
   const available = status.slots.filter(slot => slot.valid).length;
@@ -185,8 +190,14 @@ const paintGeminiEnrollmentStatus = (status: GeminiEnrollmentStatus) => {
   const activeOptions = (includeInvalid: boolean, compact = false) => {
     const placeholder = new Option(status.slots.length ? (compact ? 'Account' : 'Choose Gemini account') : 'No paired accounts', '');
     return [placeholder, ...status.slots.filter(slot => includeInvalid || slot.valid).map(slot => {
-      const opt = new Option(compact ? composerSlotLabel(slot) : slotDescription(slot), slot.id);
-      opt.title = slotDescription(slot);
+      const baseLabel = compact ? composerSlotLabel(slot) : slotBaseDescription(slot);
+      const baseTitle = slotBaseDescription(slot);
+      const quota = formatGeminiSlotCompactQuota(slot.id, slot.tier);
+      const opt = new Option(quota.badge ? `${baseLabel} · ${quota.badge}` : baseLabel, slot.id);
+      opt.dataset.baseLabel = baseLabel;
+      opt.dataset.baseTitle = baseTitle;
+      opt.dataset.tier = slot.tier;
+      opt.title = quota.tooltip ? `${baseTitle} · ${quota.tooltip}` : baseTitle;
       return opt;
     })];
   };
@@ -199,6 +210,7 @@ const paintGeminiEnrollmentStatus = (status: GeminiEnrollmentStatus) => {
     select.replaceChildren(...activeOptions(false, compact));
     select.value = selectedValidSlot ? selectedValidSlot.id : '';
     select.disabled = available === 0;
+    select.dataset.baseTitle = selectedValidSlot ? slotBaseDescription(selectedValidSlot) : '';
     select.title = selectedValidSlot ? slotDescription(selectedValidSlot) : '';
   }
   $('geminiComposerAccountWrap').hidden = status.slots.length === 0;
@@ -1180,7 +1192,10 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
       finishTool: $<HTMLInputElement>('finishTool').checked,
       finishHoldOnStop: $<HTMLInputElement>('finishHoldOnStop').checked,
       planBackend: $<HTMLSelectElement>('planBackend').value as 'chatgpt' | 'api',
-      goalTemporaryProvider: ($<HTMLSelectElement>('goalTemporaryProvider').value || 'prime') as NonNullable<Config['ui']['goalTemporaryProvider']>,
+      goalTemporaryProvider: ((): NonNullable<Config['ui']['goalTemporaryProvider']> => {
+        const value = $<HTMLSelectElement>('goalTemporaryProvider').value;
+        return value === 'agy' || value === 'gemini' || value === 'chatgpt' ? value : 'prime';
+      })(),
       finishLeadMinutes: Number($<HTMLSelectElement>('finishLeadMinutes').value),
       rotateTurnMinutes: Number($<HTMLSelectElement>('rotateTurnMinutes').value),
       rotateStopFallback: $<HTMLInputElement>('rotateStopFallback').checked,

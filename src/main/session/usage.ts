@@ -49,22 +49,22 @@ import type {
 
 declare module '../../shared/usage.js' {
   export interface UsageTopSession {
-    /** True when this session's hourly buckets exceeded MAX_HOURLY_BUCKET_ROWS and dropped oldest rows. */
+    /** True when this session's hourly buckets exceeded MAX_HOURLY_BUCKET_ROWS or MAX_HOURLY_INTEL_BUCKETS and dropped oldest rows. */
     hourlyBucketsTruncated?: boolean;
   }
 
   export interface UsageLocalEstimated {
-    /** True when any session's hourly buckets exceeded MAX_HOURLY_BUCKET_ROWS and dropped oldest rows. */
+    /** True when any session's hourly buckets exceeded MAX_HOURLY_BUCKET_ROWS or MAX_HOURLY_INTEL_BUCKETS and dropped oldest rows. */
     hourlyBucketsTruncated?: boolean;
   }
 
   export interface UsageUnknownMetrics {
-    /** Sessions whose hourly buckets exceeded MAX_HOURLY_BUCKET_ROWS and dropped oldest rows. */
+    /** Sessions whose hourly buckets exceeded MAX_HOURLY_BUCKET_ROWS or MAX_HOURLY_INTEL_BUCKETS and dropped oldest rows. */
     hourlyBucketsTruncatedSessionsCount?: number;
   }
 
   export interface UsageIntelligence {
-    /** True when any session's hourly buckets exceeded MAX_HOURLY_BUCKET_ROWS and dropped oldest rows. */
+    /** True when any session's hourly buckets exceeded MAX_HOURLY_BUCKET_ROWS or MAX_HOURLY_INTEL_BUCKETS and dropped oldest rows. */
     hourlyBucketsTruncated?: boolean;
   }
 }
@@ -975,13 +975,23 @@ export const UNATTRIBUTED_SLOT_ID = 'unattributed' as const;
 export const MAX_RAW_TAIL_EVENTS = 1024;
 export const RAW_TAIL_WINDOW_MS = 6 * 3_600_000;
 const CACHE_VERSION = 11;
+/**
+ * Schema version for per-session `CachedSessionIntelligence` payloads.
+ * Bumped to 2 in FP-E3 so pre-patch cached intelligence lacking exact truncated
+ * hourly evidence (`truncatedHourlyTokensEst`, `truncatedHourlyRequests`,
+ * `truncatedHourlyMinHourTs`, `truncatedHourlyMaxHourTs`) is invalidated on read
+ * and cleanly rebuilt from transcript/summary.
+ */
+export const INTEL_CACHE_VERSION = 2;
+export const TRUNCATED_BOUNDS_UNAVAILABLE_REASON = 'truncated_evidence_missing_bounds' as const;
 const SLOW_OVERVIEW_MS = 250;
 const OVERSIZED_TOOL_RESULT_CHARS = 10_000;
 const HIGH_REPLAY_PEAK_THRESHOLD = 150_000;
 const HIGH_REPLAY_RATIO_THRESHOLD = 8;
-const MAX_HOURLY_INTEL_BUCKETS = 768;
+export const MAX_HOURLY_INTEL_BUCKETS = 768;
 export const MAX_HOURLY_BUCKET_ROWS = 2048;
 const TOP_SESSIONS_LIMIT = 15;
+const ROLLING_WINDOW_KEYS = ['5h', '24h', '7d', '30d'] as const;
 const WINDOW_DURATIONS_MS: Record<Exclude<UsageWindowKey, 'all'>, number> = {
   '5h': 5 * 3_600_000,
   '24h': 24 * 3_600_000,
@@ -1069,6 +1079,7 @@ const cachedIntelBucketSchema = z.tuple([
 type CachedIntelBucket = z.infer<typeof cachedIntelBucketSchema>;
 
 const cachedSessionIntelSchema = z.object({
+  intelVersion: z.number().int().positive().optional(),
   inputTokensEst: z.number().finite().nonnegative(),
   outputTokensEst: z.number().finite().nonnegative(),
   unbucketedTokensEst: z.number().finite().nonnegative().optional(),
@@ -1083,6 +1094,10 @@ const cachedSessionIntelSchema = z.object({
   ]).optional(),
   rawTailOverflow: z.boolean().optional(),
   hourlyBucketsTruncated: z.boolean().optional(),
+  truncatedHourlyTokensEst: z.number().finite().nonnegative().optional(),
+  truncatedHourlyRequests: z.number().int().nonnegative().optional(),
+  truncatedHourlyMinHourTs: z.number().finite().nonnegative().nullable().optional(),
+  truncatedHourlyMaxHourTs: z.number().finite().nonnegative().nullable().optional(),
   contextPeakTokens: z.number().finite().nonnegative(),
   contextReplayTokensEst: z.number().finite().nonnegative(),
   aiRequests: z.number().int().nonnegative(),
@@ -1314,8 +1329,179 @@ function emptyWindowBounds(): UsageWindowBoundaryBounds {
     lowerBoundRequests: 0,
     upperBoundRequests: 0,
     approximateEdge: false,
-    rawTailOverflow: false
+    rawTailOverflow: false,
+    finiteBoundsAvailable: true,
+    unavailableReason: null,
+    truncatedTokensIncludedEst: 0,
+    truncatedRequestsIncluded: 0
   };
+}
+
+function isCurrentCachedIntelVersion(
+  intel: CachedSessionIntelligence | undefined
+): intel is CachedSessionIntelligence {
+  return Boolean(intel && intel.intelVersion === INTEL_CACHE_VERSION);
+}
+
+function isSessionHourlyBucketsTruncated(intel: CachedSessionIntelligence): boolean {
+  return (
+    intel.hourlyBucketsTruncated === true ||
+    (typeof intel.truncatedHourlyTokensEst === 'number' && intel.truncatedHourlyTokensEst > 0) ||
+    (typeof intel.truncatedHourlyRequests === 'number' && intel.truncatedHourlyRequests > 0)
+  );
+}
+
+function hasValidTruncationBoundsEvidence(
+  intel: CachedSessionIntelligence
+): intel is CachedSessionIntelligence & {
+  truncatedHourlyTokensEst: number;
+  truncatedHourlyRequests: number;
+  truncatedHourlyMinHourTs: number;
+  truncatedHourlyMaxHourTs: number;
+} {
+  const tok = intel.truncatedHourlyTokensEst;
+  const req = intel.truncatedHourlyRequests;
+  const minTs = intel.truncatedHourlyMinHourTs;
+  const maxTs = intel.truncatedHourlyMaxHourTs;
+  return (
+    typeof tok === 'number' && Number.isFinite(tok) && tok >= 0 &&
+    typeof req === 'number' && Number.isFinite(req) && Number.isInteger(req) && req >= 0 &&
+    typeof minTs === 'number' && Number.isFinite(minTs) && minTs > 0 &&
+    typeof maxTs === 'number' && Number.isFinite(maxTs) && maxTs >= minTs
+  );
+}
+
+function addToWindowUpperBounds(
+  bounds: UsageWindowBoundaryBounds,
+  tokensDelta: number,
+  requestsDelta: number
+): void {
+  if (bounds.finiteBoundsAvailable === false) {
+    bounds.upperBoundTokensEst = null;
+    bounds.upperBoundRequests = null;
+    return;
+  }
+  bounds.upperBoundTokensEst = (bounds.upperBoundTokensEst ?? 0) + tokensDelta;
+  bounds.upperBoundRequests = (bounds.upperBoundRequests ?? 0) + requestsDelta;
+}
+
+function markWindowBoundsUnavailable(bounds: UsageWindowBoundaryBounds, reason: string): void {
+  bounds.approximateEdge = true;
+  bounds.finiteBoundsAvailable = false;
+  bounds.upperBoundTokensEst = null;
+  bounds.upperBoundRequests = null;
+  bounds.truncatedTokensIncludedEst = 0;
+  bounds.truncatedRequestsIncluded = 0;
+  if (!bounds.unavailableReason) {
+    bounds.unavailableReason = reason;
+  }
+}
+
+/**
+ * Accumulates a single session's rolling-window totals (`5h`, `24h`, `7d`, `30d`) and
+ * mathematically valid `[lowerBound, upperBound]` intervals.
+ *
+ * Each hourly bucket with start timestamp `h` spans `[h, h + 3_600_000)`.
+ * A dropped hourly range `[minHourTs, maxHourTs]` can intersect `[cutoff, now]` iff
+ * `maxHourTs + 3_600_000 > cutoff && minHourTs <= now`.
+ * When truncation exists without valid finite dropped totals or timestamp range,
+ * upper bounds fail closed (`finiteBoundsAvailable: false`, `upperBound*: null`).
+ */
+export function accumulateSessionRollingWindows(
+  intel: CachedSessionIntelligence,
+  now: number,
+  windows: Record<Exclude<UsageWindowKey, 'all'>, UsageWindowTotals>,
+  windowBounds: Record<Exclude<UsageWindowKey, 'all'>, UsageWindowBoundaryBounds>
+): void {
+  // 1. Exact <6h raw event tail (millisecond timestamps — zero hourly flooring error).
+  for (const entry of intel.rawTail) {
+    const ts = entry[0];
+    if (ts > now) continue;
+    const entryTokens = entry[5] + entry[6];
+    const entryRequests = entry[7];
+    for (const key of ROLLING_WINDOW_KEYS) {
+      const cutoff = now - WINDOW_DURATIONS_MS[key];
+      if (ts >= cutoff) {
+        const target = windows[key];
+        target.requests += entryRequests;
+        target.toolCalls += entry[8];
+        target.toolFailures += entry[9];
+        target.localEstimatedTokens += entryTokens;
+        target.replayTokensEst += entry[10];
+        target.completedTurns += entry[11];
+        target.failedTurns += entry[12];
+
+        const bounds = windowBounds[key];
+        bounds.lowerBoundTokensEst += entryTokens;
+        bounds.lowerBoundRequests += entryRequests;
+        addToWindowUpperBounds(bounds, entryTokens, entryRequests);
+      }
+    }
+  }
+
+  // 2. Hourly-compacted buckets: each bucket at `hourTs` spans `[hourTs, hourTs + 3_600_000)`.
+  for (const bucket of intel.buckets) {
+    const hourTs = bucket[0];
+    if (hourTs > now) continue;
+    const bucketTokens = bucket[5] + bucket[6];
+    const bucketRequests = bucket[7];
+    for (const key of ROLLING_WINDOW_KEYS) {
+      const cutoff = now - WINDOW_DURATIONS_MS[key];
+      const bounds = windowBounds[key];
+      if (hourTs >= cutoff) {
+        // Entire hour is strictly inside the rolling window.
+        const target = windows[key];
+        target.requests += bucketRequests;
+        target.toolCalls += bucket[8];
+        target.toolFailures += bucket[9];
+        target.localEstimatedTokens += bucketTokens;
+        target.replayTokensEst += bucket[10];
+        target.completedTurns += bucket[11];
+        target.failedTurns += bucket[12];
+
+        bounds.lowerBoundTokensEst += bucketTokens;
+        bounds.lowerBoundRequests += bucketRequests;
+        addToWindowUpperBounds(bounds, bucketTokens, bucketRequests);
+        if (intel.rawTailOverflow) bounds.rawTailOverflow = true;
+      } else if (hourTs + 3_600_000 > cutoff) {
+        // Straddling edge bucket: may contain events inside [cutoff, hourTs + 3_600_000).
+        bounds.approximateEdge = true;
+        addToWindowUpperBounds(bounds, bucketTokens, bucketRequests);
+        if (intel.rawTailOverflow) bounds.rawTailOverflow = true;
+      }
+    }
+  }
+
+  // 3. Truncated hourly buckets: conservatively account for dropped rows whose
+  //    `[minHourTs, maxHourTs + 3_600_000)` span can intersect `[cutoff, now]`.
+  if (isSessionHourlyBucketsTruncated(intel)) {
+    if (hasValidTruncationBoundsEvidence(intel)) {
+      const droppedTokens = intel.truncatedHourlyTokensEst;
+      const droppedRequests = intel.truncatedHourlyRequests;
+      const minHourTs = intel.truncatedHourlyMinHourTs;
+      const maxHourTs = intel.truncatedHourlyMaxHourTs;
+      for (const key of ROLLING_WINDOW_KEYS) {
+        const cutoff = now - WINDOW_DURATIONS_MS[key];
+        const bounds = windowBounds[key];
+        const intersects = maxHourTs + 3_600_000 > cutoff && minHourTs <= now;
+        if (intersects) {
+          bounds.approximateEdge = true;
+          if (intel.rawTailOverflow) bounds.rawTailOverflow = true;
+          if (bounds.finiteBoundsAvailable !== false) {
+            addToWindowUpperBounds(bounds, droppedTokens, droppedRequests);
+            bounds.truncatedTokensIncludedEst = (bounds.truncatedTokensIncludedEst ?? 0) + droppedTokens;
+            bounds.truncatedRequestsIncluded = (bounds.truncatedRequestsIncluded ?? 0) + droppedRequests;
+          }
+        }
+      }
+    } else {
+      for (const key of ROLLING_WINDOW_KEYS) {
+        const bounds = windowBounds[key];
+        markWindowBoundsUnavailable(bounds, TRUNCATED_BOUNDS_UNAVAILABLE_REASON);
+        if (intel.rawTailOverflow) bounds.rawTailOverflow = true;
+      }
+    }
+  }
 }
 
 function emptyIntelStrings(): CachedIntelStrings {
@@ -1363,6 +1549,9 @@ function finalizeRecentAndHourlyBuckets(
   rawTailOverflow: boolean;
   hourlyBucketsTruncated: boolean;
   truncatedHourlyTokensEst: number;
+  truncatedHourlyRequests: number;
+  truncatedHourlyMinHourTs: number | null;
+  truncatedHourlyMaxHourTs: number | null;
 } {
   rawTailCandidates.sort((a, b) => a[0] - b[0]);
   let rawTailOverflow = false;
@@ -1381,6 +1570,23 @@ function finalizeRecentAndHourlyBuckets(
   );
   let hourlyBucketsTruncated = false;
   let truncatedHourlyTokensEst = 0;
+  let truncatedHourlyRequests = 0;
+  let truncatedHourlyMinHourTs: number | null = null;
+  let truncatedHourlyMaxHourTs: number | null = null;
+
+  const recordDroppedRow = (dropped: CachedIntelBucket): void => {
+    hourlyBucketsTruncated = true;
+    truncatedHourlyTokensEst += dropped[5] + dropped[6];
+    truncatedHourlyRequests += dropped[7];
+    const hourTs = dropped[0];
+    if (truncatedHourlyMinHourTs === null || hourTs < truncatedHourlyMinHourTs) {
+      truncatedHourlyMinHourTs = hourTs;
+    }
+    if (truncatedHourlyMaxHourTs === null || hourTs > truncatedHourlyMaxHourTs) {
+      truncatedHourlyMaxHourTs = hourTs;
+    }
+  };
+
   if (hourlySorted.length > 0) {
     // Cap to newest MAX_HOURLY_INTEL_BUCKETS (768 = 32d) distinct hours, plus row cap.
     const distinctHours: number[] = [];
@@ -1390,20 +1596,35 @@ function finalizeRecentAndHourlyBuckets(
       }
     }
     if (distinctHours.length > MAX_HOURLY_INTEL_BUCKETS) {
-      const minHourTs = distinctHours[distinctHours.length - MAX_HOURLY_INTEL_BUCKETS]!;
-      hourlySorted = hourlySorted.filter(row => row[0] >= minHourTs);
+      const keepMinHourTs = distinctHours[distinctHours.length - MAX_HOURLY_INTEL_BUCKETS]!;
+      const kept: CachedIntelBucket[] = [];
+      for (const row of hourlySorted) {
+        if (row[0] < keepMinHourTs) {
+          recordDroppedRow(row);
+        } else {
+          kept.push(row);
+        }
+      }
+      hourlySorted = kept;
     }
     if (hourlySorted.length > MAX_HOURLY_BUCKET_ROWS) {
-      hourlyBucketsTruncated = true;
       const dropCount = hourlySorted.length - MAX_HOURLY_BUCKET_ROWS;
       for (let i = 0; i < dropCount; i++) {
-        const dropped = hourlySorted[i]!;
-        truncatedHourlyTokensEst += dropped[5] + dropped[6];
+        recordDroppedRow(hourlySorted[i]!);
       }
       hourlySorted = hourlySorted.slice(dropCount);
     }
   }
-  return { rawTail, buckets: hourlySorted, rawTailOverflow, hourlyBucketsTruncated, truncatedHourlyTokensEst };
+  return {
+    rawTail,
+    buckets: hourlySorted,
+    rawTailOverflow,
+    hourlyBucketsTruncated,
+    truncatedHourlyTokensEst,
+    truncatedHourlyRequests,
+    truncatedHourlyMinHourTs,
+    truncatedHourlyMaxHourTs
+  };
 }
 
 function intelFromSessionSummary(
@@ -1464,6 +1685,7 @@ function intelFromSessionSummary(
       }]
     : [];
   return {
+    intelVersion: INTEL_CACHE_VERSION,
     inputTokensEst: 0,
     outputTokensEst: 0,
     unbucketedTokensEst: localEstimatedTokens,
@@ -1471,6 +1693,10 @@ function intelFromSessionSummary(
     accountingStatus: hasUnbucketedHistory ? 'unbucketed' : 'exact',
     rawTailOverflow: false,
     hourlyBucketsTruncated: false,
+    truncatedHourlyTokensEst: 0,
+    truncatedHourlyRequests: 0,
+    truncatedHourlyMinHourTs: null,
+    truncatedHourlyMaxHourTs: null,
     contextPeakTokens,
     contextReplayTokensEst,
     aiRequests,
@@ -1559,7 +1785,13 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
     const saved = cacheSchema.safeParse(await readDurable('usage-cache'));
     if (saved.success) {
       for (const row of saved.data.rows) {
-        dayCache.set(row.id, { revision: row.revision, days: new Map(row.days), messages: row.messages, ...(row.intel ? { intel: row.intel } : {}) });
+        const validIntel = isCurrentCachedIntelVersion(row.intel) ? row.intel : undefined;
+        dayCache.set(row.id, {
+          revision: row.revision,
+          days: new Map(row.days),
+          messages: row.messages,
+          ...(validIntel ? { intel: validIntel } : {})
+        });
       }
     }
     cacheLoaded = true;
@@ -1602,7 +1834,7 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
         : '';
     const revision = `${contextTokenCap}:${timezone}:${sessionProvider}:${currentRole}:${convSlotSig}:${chatIdsSig}:${session.updatedAt}:${session.events}:${session.estimatedTokens}`.slice(0, 200);
     let cached = dayCache.get(session.id);
-    if (cached?.revision !== revision || !cached.intel) {
+    if (cached?.revision !== revision || !isCurrentCachedIntelVersion(cached.intel)) {
       const hasSummaryActivity =
         (session.userMessages ?? 0) > 0 ||
         (session.toolCalls ?? 0) > 0 ||
@@ -2143,7 +2375,10 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
           buckets: finalBuckets,
           rawTailOverflow,
           hourlyBucketsTruncated,
-          truncatedHourlyTokensEst
+          truncatedHourlyTokensEst,
+          truncatedHourlyRequests,
+          truncatedHourlyMinHourTs,
+          truncatedHourlyMaxHourTs
         } = finalizeRecentAndHourlyBuckets(
           rawTailCandidates,
           hourlyBuckets
@@ -2159,6 +2394,7 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
         const intel: CachedSessionIntelligence = !hasEventActivity && hasLegacySummaryTotals
           ? intelFromSessionSummary(session, sessionProvider)
           : {
+              intelVersion: INTEL_CACHE_VERSION,
               inputTokensEst,
               outputTokensEst,
               unbucketedTokensEst: effectiveUnbucketedTokensEst,
@@ -2166,6 +2402,10 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
               accountingStatus: sessionStatus,
               rawTailOverflow,
               hourlyBucketsTruncated,
+              truncatedHourlyTokensEst,
+              truncatedHourlyRequests,
+              truncatedHourlyMinHourTs,
+              truncatedHourlyMaxHourTs,
               contextPeakTokens,
               contextReplayTokensEst,
               aiRequests,
@@ -2308,10 +2548,13 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
   for (const item of sessionIntels) {
     const { session, provider, role, intel } = item;
     const roleAttributedTokens = intel.inputTokensEst + intel.outputTokensEst;
-    const sessionUnbucketedTokens = intel.unbucketedTokensEst ?? 0;
+    const sessionUnbucketedTokens = Math.max(
+      intel.unbucketedTokensEst ?? 0,
+      intel.truncatedHourlyTokensEst ?? 0
+    );
     const localEstimatedTokens = roleAttributedTokens > 0 ? roleAttributedTokens : sessionUnbucketedTokens;
     const hasSessionBuckets = intel.rawTail.length > 0 || intel.buckets.length > 0;
-    const sessionHourlyBucketsTruncated = intel.hourlyBucketsTruncated === true;
+    const sessionHourlyBucketsTruncated = isSessionHourlyBucketsTruncated(intel);
     const sessionAccountingStatus: UsageAccountingStatus = intel.accountingStatus ?? (
       intel.rawTailOverflow
         ? 'raw_tail_overflow'
@@ -2383,14 +2626,16 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
           replayTokensEst: 0
         }];
     let sessionHasAttributedGeminiSlot = false;
+    let sessionUnattributedSlotTokens = 0;
     for (const slotEntry of sessionSlotEntries) {
+      const normalizedSlotId = normalizeGeminiSlotId(slotEntry.slotId);
       const effectiveSlotId = provider === 'gemini'
-        ? (slotEntry.slotId ?? UNATTRIBUTED_SLOT_ID)
+        ? (normalizedSlotId ?? UNATTRIBUTED_SLOT_ID)
         : null;
       const isUnattributedGemini = provider === 'gemini' && effectiveSlotId === UNATTRIBUTED_SLOT_ID;
       if (provider === 'gemini') {
         if (isUnattributedGemini) {
-          totalUnattributedSlotTokensEst += slotEntry.localEstimatedTokens;
+          sessionUnattributedSlotTokens += slotEntry.localEstimatedTokens;
         } else if (effectiveSlotId) {
           sessionHasAttributedGeminiSlot = true;
           observedGeminiSlots.add(effectiveSlotId);
@@ -2417,17 +2662,25 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
       slotRow.replayTokensEst += slotEntry.replayTokensEst;
       slotMap.set(slotAggKey, slotRow);
     }
+    if (provider === 'gemini') {
+      totalUnattributedSlotTokensEst += Math.max(
+        sessionUnattributedSlotTokens,
+        intel.unattributedSlotTokensEst ?? 0
+      );
+    }
     if (provider === 'gemini' && !sessionHasAttributedGeminiSlot) {
       sessionsWithoutSlotCount += 1;
     }
 
     // By provider/model
     for (const modelEntry of intel.models) {
-      const modelAggKey = JSON.stringify([provider, modelEntry.model, modelEntry.reasoningEffort]);
+      const normalizedModel = modelEntry.model.trim() || 'unknown';
+      const normalizedEffort = modelEntry.reasoningEffort?.trim() || null;
+      const modelAggKey = JSON.stringify([provider, normalizedModel, normalizedEffort]);
       const modelRow = providerModelMap.get(modelAggKey) ?? {
         provider,
-        model: modelEntry.model,
-        reasoningEffort: modelEntry.reasoningEffort,
+        model: normalizedModel,
+        reasoningEffort: normalizedEffort,
         requests: 0,
         toolCalls: 0,
         failedTurns: 0,
@@ -2489,67 +2742,7 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
     windows.all.completedTurns += intel.turns.completed;
     windows.all.failedTurns += sessionFailedTurns;
 
-    // 1. Exact <6h raw event tail (millisecond timestamps — zero hourly flooring error).
-    for (const entry of intel.rawTail) {
-      const ts = entry[0];
-      if (ts > now) continue;
-      const entryTokens = entry[5] + entry[6];
-      const entryRequests = entry[7];
-      for (const key of ['5h', '24h', '7d', '30d'] as const) {
-        const cutoff = now - WINDOW_DURATIONS_MS[key];
-        if (ts >= cutoff) {
-          const target = windows[key];
-          target.requests += entryRequests;
-          target.toolCalls += entry[8];
-          target.toolFailures += entry[9];
-          target.localEstimatedTokens += entryTokens;
-          target.replayTokensEst += entry[10];
-          target.completedTurns += entry[11];
-          target.failedTurns += entry[12];
-
-          const bounds = windowBounds[key];
-          bounds.lowerBoundTokensEst += entryTokens;
-          bounds.upperBoundTokensEst += entryTokens;
-          bounds.lowerBoundRequests += entryRequests;
-          bounds.upperBoundRequests += entryRequests;
-        }
-      }
-    }
-
-    // 2. Hourly-compacted buckets: each bucket at `hourTs` spans `[hourTs, hourTs + 3_600_000)`.
-    for (const bucket of intel.buckets) {
-      const hourTs = bucket[0];
-      if (hourTs > now) continue;
-      const bucketTokens = bucket[5] + bucket[6];
-      const bucketRequests = bucket[7];
-      for (const key of ['5h', '24h', '7d', '30d'] as const) {
-        const cutoff = now - WINDOW_DURATIONS_MS[key];
-        const bounds = windowBounds[key];
-        if (hourTs >= cutoff) {
-          // Entire hour is strictly inside the rolling window.
-          const target = windows[key];
-          target.requests += bucketRequests;
-          target.toolCalls += bucket[8];
-          target.toolFailures += bucket[9];
-          target.localEstimatedTokens += bucketTokens;
-          target.replayTokensEst += bucket[10];
-          target.completedTurns += bucket[11];
-          target.failedTurns += bucket[12];
-
-          bounds.lowerBoundTokensEst += bucketTokens;
-          bounds.upperBoundTokensEst += bucketTokens;
-          bounds.lowerBoundRequests += bucketRequests;
-          bounds.upperBoundRequests += bucketRequests;
-          if (intel.rawTailOverflow) bounds.rawTailOverflow = true;
-        } else if (hourTs + 3_600_000 > cutoff) {
-          // Straddling edge bucket: may contain events inside [cutoff, hourTs + 3_600_000).
-          bounds.approximateEdge = true;
-          bounds.upperBoundTokensEst += bucketTokens;
-          bounds.upperBoundRequests += bucketRequests;
-          if (intel.rawTailOverflow) bounds.rawTailOverflow = true;
-        }
-      }
-    }
+    accumulateSessionRollingWindows(intel, now, windows, windowBounds);
   }
 
   const freshGeminiSlotIds = new Set(

@@ -54,7 +54,7 @@ import { setGoalAdmissionPausedChecker } from './goal.js';
 import { terminateAllAgyRuns } from './agy.js';
 import { setAgySessionHooks } from './agy-session-runner.js';
 import { disposeAgyWorkerBroker, setAgyWorkerReadinessHook, sweepStaleAgyWorkerTickets } from './agy-worker-broker.js';
-import { earliestActiveGrantExpiry, handleAgyQuotaExhausted, notifyBridgeChanged, onSessionAutomationChange, recoverGhostBrowserOnStartup, repositionGhostBrowser, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setAgyResumeDispatcher, setBrowserOpener, setBrowserWorkArea, setGeminiLocalMcpEnsurer, setSessionAutomation, shutdownBridge, shutdownGhostBrowser, startBridge, stopSessionTurn } from './bridge.js';
+import { earliestActiveGrantExpiry, ensureMcpBridgeLedger, handleAgyQuotaExhausted, notifyBridgeChanged, onSessionAutomationChange, recoverGhostBrowserOnStartup, repositionGhostBrowser, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setAgyResumeDispatcher, setBrowserOpener, setBrowserWorkArea, setGeminiLocalMcpEnsurer, setSessionAutomation, shutdownBridge, shutdownGhostBrowser, startBridge, stopSessionTurn } from './bridge.js';
 import { isChatBlocked } from './session/blocked-chats.js';
 import { setStuckNotifier } from './stuck-notice.js';
 import { flushSessions, getSession, getSessionOrNullIfMissing, hasActiveSessionWork, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
@@ -81,6 +81,7 @@ import {
   agentConversation,
   archiveWorkerAssignments,
   bindConversation,
+  isSwarmAuthorityHealthy,
   onRetiredWorkersPersist,
   onRetiredWorkersPersistNow,
   onWorkerChatsRetired,
@@ -92,12 +93,9 @@ import {
   primeFleetIn, repairPrimeConversationAfterRecovery,
   reconcileAgentRequestOwners,
   reconcileSwarmPrimeProviders,
-  restoreRetiredWorkers,
-  restoreSwarm,
+  restoreSwarmAuthorityNow,
   snapshotRetiredWorkers,
-  snapshotSwarm,
-  type RetiredWorkersSnapshot,
-  type SwarmSnapshot
+  snapshotSwarm
 } from './agents.js';
 import { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableSoon } from './durable.js';
 import { performance } from 'node:perf_hooks';
@@ -808,8 +806,6 @@ void app.whenReady().then(async () => {
     savedGoalOutcomes,
     savedGoalReplies,
     savedGoalHelperSize,
-    retiredWorkers,
-    savedSwarm,
     savedContinuations
   ] = await Promise.all([
     readDurable<GoalObjectivesSnapshot>(GOAL_OBJECTIVES_STATE),
@@ -817,8 +813,6 @@ void app.whenReady().then(async () => {
     readDurable<GoalOutcomesSnapshot>(GOAL_OUTCOMES_STATE),
     readDurable<GoalRepliesSnapshot>(GOAL_REPLIES_STATE),
     readDurable(GOAL_HELPER_SIZE_STATE),
-    readDurable<RetiredWorkersSnapshot>(RETIRED_WORKERS_STATE),
-    readDurable<SwarmSnapshot>(SWARM_STATE),
     readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE)
   ]);
   if (windowActivation.isDisabled()) return;
@@ -922,12 +916,25 @@ void app.whenReady().then(async () => {
   // as a fresh one, rather than being stranded with a key nobody has.
   onRetiredWorkersPersist(() => writeDurableSoon(RETIRED_WORKERS_STATE, snapshotRetiredWorkers()));
   onRetiredWorkersPersistNow((snapshot) => writeDurableNow(RETIRED_WORKERS_STATE, snapshot, { sync: true }));
-  restoreRetiredWorkers(retiredWorkers);
-  // From the saved snapshot itself, so families the restore prunes as expired keep their names in
-  // history; in the background, since startup does not wait on presentation.
-  void archiveWorkerAssignments(savedSwarm);
-  restoreSwarm(savedSwarm);
-  await reconcileSwarmPrimeProviders();
+  // P1-1: Strict authoritative boot load for both `retired-workers.json` and `swarm.json`.
+  // Unreadable or malformed files remain untouched on disk and fail closed instead of restoring null!
+  const swarmAuthorityHealth = await restoreSwarmAuthorityNow();
+  if (windowActivation.isDisabled()) return;
+  const restoredSwarm = isSwarmAuthorityHealthy() ? snapshotSwarm() : null;
+  if (restoredSwarm) {
+    // From the restored snapshot itself, so families keep their names in history;
+    // in the background, since startup does not wait on presentation.
+    void archiveWorkerAssignments(restoredSwarm);
+  } else if (!swarmAuthorityHealth.healthy) {
+    logWarn(
+      `multi-agent: swarm authority store unhealthy on boot (${swarmAuthorityHealth.status}${
+        swarmAuthorityHealth.reason ? `: ${swarmAuthorityHealth.reason}` : ''
+      }); failing closed without overwriting disk`
+    );
+  }
+  if (isSwarmAuthorityHealthy()) {
+    await reconcileSwarmPrimeProviders();
+  }
   // Restore only marker-verified leases after broker identity is loaded and before any
   // browser/MCP worker can execute. An existing isolated worker retains its assigned
   // checkout even if autoWorktrees has subsequently been turned Off in Settings.
@@ -944,15 +951,15 @@ void app.whenReady().then(async () => {
     }
     if (windowActivation.isDisabled()) return;
   }
-  if (!getConfig().multiAgent.enabled) {
+  if (!getConfig().multiAgent.enabled && isSwarmAuthorityHealthy()) {
     // A feature toggle is a pause, not Clear swarm. Canonicalize any active incarnation left by
     // a crash into stopped prime-owned history before the bridge exists, then make that safer
     // projection durable. Re-enabling later in this process or after another restart recovers the
     // same exact worker conversations without letting disabled workers consume execution slots.
     pauseSwarmForDisable('multi-agent mode is disabled');
     const pausedSnapshot = snapshotSwarm();
-    if (savedSwarm !== null || pausedSnapshot !== null) {
-      await writeDurableNow(SWARM_STATE, pausedSnapshot);
+    if (restoredSwarm !== null || pausedSnapshot !== null) {
+      await writeDurableNow(SWARM_STATE, pausedSnapshot, { sync: true });
     }
     if (windowActivation.isDisabled()) return;
   }
@@ -965,6 +972,12 @@ void app.whenReady().then(async () => {
   await restoreContinuations(savedContinuations);
   if (windowActivation.isDisabled()) return;
   await reconcileAgentRequestOwners();
+  if (windowActivation.isDisabled()) return;
+  // P2-2: Wire custody hooks and recover parent ledger + barrier sidecar witnesses BEFORE
+  // IPC, Control API, or ordinary MCP connections can offer any agent report.
+  await ensureMcpBridgeLedger().catch((error: Error) =>
+    logWarn(`mcp bridge custody boot recovery failed: ${error.message}`)
+  );
   if (windowActivation.isDisabled()) return;
   // Runtime GC consumes restored broker/session/exec ownership only. It owns no worker lifecycle
   // state and does not run until its first coarse interval after this point.

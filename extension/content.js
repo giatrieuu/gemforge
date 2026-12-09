@@ -10790,78 +10790,114 @@
       if (!pageReady() || CLF_DOM.composerAuthoredText().trim()) return false;
 
       const claim = claimReply.data;
-      const outputs = [];
-      const priorList = Array.isArray(claim.priorOutputs) ? claim.priorOutputs : [];
-      for (const prior of priorList) {
-        if (!prior || typeof prior.callId !== 'string' || !prior.callId) continue;
-        const parsed = geminiMcpReplyText({
-          ok: prior.status === 200,
-          status: prior.status,
-          data: prior.body
-        });
-        if (parsed) {
-          outputs.push({
-            callId: prior.callId,
-            surface: typeof prior.surface === 'string' ? prior.surface : null,
-            name: typeof prior.name === 'string' ? prior.name : null,
-            ...parsed
-          });
-        } else {
-          outputs.push(
-            formatGeminiMcpFailure(
-              prior.callId,
-              {
-                surface: typeof prior.surface === 'string' ? prior.surface : null,
-                name: typeof prior.name === 'string' ? prior.name : null
-              },
-              { ok: false, status: prior.status, data: prior.body }
-            ).entry
-          );
+      const resultRevision = typeof claim.resultRevision === 'string' && claim.resultRevision.trim()
+        ? claim.resultRevision.trim()
+        : null;
+      const serverCanonicalText = typeof claim.canonicalDeliveryText === 'string' && claim.canonicalDeliveryText.trim()
+        ? claim.canonicalDeliveryText
+        : null;
+      const serverCanonicalSha256 = typeof claim.canonicalPayloadSha256 === 'string' && claim.canonicalPayloadSha256.trim()
+        ? claim.canonicalPayloadSha256.trim().toLowerCase()
+        : null;
+      const serverArchived = claim.archivedDelivery && typeof claim.archivedDelivery === 'object'
+        ? claim.archivedDelivery
+        : null;
+      let deliveryMode = 'canonical';
+      let payloadText = '';
+      let expectedCanonicalPayloadSha256 = null;
+      if (serverCanonicalText) {
+        // Gate FP-B (B1): Use the server-authorized canonical delivery envelope (or server-verified
+        // archived envelope when canonical text exceeds the composer limit). Never client-truncate
+        // or rewrite a server-authorized barrier envelope.
+        payloadText = serverCanonicalText;
+        expectedCanonicalPayloadSha256 = serverCanonicalSha256;
+        if (payloadText.length > GEMINI_MCP_RESULT_LIMIT) {
+          const archivedText = typeof serverArchived?.deliveryText === 'string' && serverArchived.deliveryText.trim()
+            ? serverArchived.deliveryText
+            : null;
+          const archivedSha = typeof serverArchived?.payloadSha256 === 'string' && serverArchived.payloadSha256.trim()
+            ? serverArchived.payloadSha256.trim().toLowerCase()
+            : null;
+          if (archivedText && archivedText.length <= GEMINI_MCP_RESULT_LIMIT) {
+            deliveryMode = 'archived';
+            payloadText = archivedText;
+            expectedCanonicalPayloadSha256 = archivedSha || null;
+          } else {
+            reportGeminiMcpDiag('barrier-canonical-delivery-blocked', `barrierId=${barrierId} chars=${payloadText.length}`, target);
+            emit({ kind: 'chat_error', text: 'Completed barrier tool results could not be delivered in full. Do not rerun the tools; inspect the recorded results in GemForge.' });
+            return false;
+          }
         }
-      }
-      const barrierCallId = typeof claim.callId === 'string' && claim.callId
-        ? claim.callId
-        : (typeof barrier.callId === 'string' && barrier.callId ? barrier.callId : barrierId);
-      const barrierParsed = geminiMcpReplyText({
-        ok: true,
-        status: 200,
-        data: claim.result
-      });
-      if (!barrierParsed) {
-        reportGeminiMcpDiag('barrier-format-invalid', `barrierId=${barrierId}`, target);
-        return false;
-      }
-      outputs.push({
-        callId: barrierCallId,
-        surface: typeof claim.surface === 'string' ? claim.surface : 'core',
-        name: typeof claim.name === 'string' ? claim.name : 'agents',
-        ...barrierParsed
-      });
+      } else {
+        const outputs = [];
+        const priorList = Array.isArray(claim.priorOutputs) ? claim.priorOutputs : [];
+        for (const prior of priorList) {
+          if (!prior || typeof prior.callId !== 'string' || !prior.callId) continue;
+          const parsed = geminiMcpReplyText({
+            ok: prior.status === 200,
+            status: prior.status,
+            data: prior.body
+          });
+          if (parsed) {
+            outputs.push({
+              callId: prior.callId,
+              surface: typeof prior.surface === 'string' ? prior.surface : null,
+              name: typeof prior.name === 'string' ? prior.name : null,
+              ...parsed
+            });
+          } else {
+            outputs.push(
+              formatGeminiMcpFailure(
+                prior.callId,
+                {
+                  surface: typeof prior.surface === 'string' ? prior.surface : null,
+                  name: typeof prior.name === 'string' ? prior.name : null
+                },
+                { ok: false, status: prior.status, data: prior.body }
+              ).entry
+            );
+          }
+        }
+        const barrierCallId = typeof claim.callId === 'string' && claim.callId
+          ? claim.callId
+          : (typeof barrier.callId === 'string' && barrier.callId ? barrier.callId : barrierId);
+        const barrierParsed = geminiMcpReplyText({
+          ok: true,
+          status: 200,
+          data: claim.result
+        });
+        if (!barrierParsed) {
+          reportGeminiMcpDiag('barrier-format-invalid', `barrierId=${barrierId}`, target);
+          return false;
+        }
+        outputs.push({
+          callId: barrierCallId,
+          surface: typeof claim.surface === 'string' ? claim.surface : 'core',
+          name: typeof claim.name === 'string' ? claim.name : 'agents',
+          ...barrierParsed
+        });
 
-      const fullResponse = fullGeminiMcpResult(outputs);
-      const preserveContextResults = outputs.some(result => result.contextMode === true);
-      const allArchived = outputs.length > 0 && outputs.every(r => Boolean(r?.overflowDocument?.attachmentId));
-      const anyArchived = outputs.some(r => Boolean(r?.overflowDocument?.attachmentId));
-      let payloadText = fullResponse;
-      if (preserveContextResults && (
-        (allArchived && fullResponse.length > 6_144) ||
-        (anyArchived && fullResponse.length > GEMINI_MCP_INLINE_SOFT_LIMIT)
-      )) {
-        const archived = await archivedGeminiMcpResult(outputs);
-        if (archived && archived.length < fullResponse.length) payloadText = archived;
-      }
-      if (payloadText.length > GEMINI_MCP_RESULT_LIMIT) {
-        if (preserveContextResults) {
+        const fullResponse = fullGeminiMcpResult(outputs);
+        const preserveContextResults = outputs.some(result => result.contextMode === true);
+        const allArchived = outputs.length > 0 && outputs.every(r => Boolean(r?.overflowDocument?.attachmentId));
+        const anyArchived = outputs.some(r => Boolean(r?.overflowDocument?.attachmentId));
+        payloadText = fullResponse;
+        if (preserveContextResults && (
+          (allArchived && fullResponse.length > 6_144) ||
+          (anyArchived && fullResponse.length > GEMINI_MCP_INLINE_SOFT_LIMIT)
+        )) {
           const archived = await archivedGeminiMcpResult(outputs);
-          if (archived) {
+          if (archived && archived.length < fullResponse.length) payloadText = archived;
+        }
+        if (payloadText.length > GEMINI_MCP_RESULT_LIMIT) {
+          const archived = preserveContextResults ? await archivedGeminiMcpResult(outputs) : null;
+          if (archived && archived.length <= GEMINI_MCP_RESULT_LIMIT) {
             payloadText = archived;
           } else {
             reportGeminiMcpDiag('barrier-context-delivery-blocked', `barrierId=${barrierId} chars=${payloadText.length}`, target);
             emit({ kind: 'chat_error', text: 'Completed barrier tool results could not be delivered in full. Do not rerun the tools; inspect the recorded results in GemForge.' });
             return false;
           }
-        } else {
-          payloadText = boundedGeminiMcpResult(outputs, GEMINI_MCP_FALLBACK_INLINE_LIMIT);
         }
       }
       if (!payloadText || payloadText.length > GEMINI_MCP_RESULT_LIMIT) return false;
@@ -10944,6 +10980,9 @@
         conversationId: target,
         deliveryAttemptId,
         payloadText,
+        ...(resultRevision ? { resultRevision } : {}),
+        deliveryMode,
+        ...(expectedCanonicalPayloadSha256 ? { expectedCanonicalPayloadSha256 } : {}),
         ...(priorRowAnchorId ? { priorRowAnchorId } : {}),
         observedPriorAssistantId: priorAssistantId,
         geminiChatMode
@@ -11024,6 +11063,7 @@
           barrierId,
           conversationId: target,
           deliveryAttemptId,
+          ...(resultRevision ? { resultRevision } : {}),
           clicked: true,
           sent: false,
           reason: 'post_click_document_changed'
@@ -11041,6 +11081,7 @@
           barrierId,
           conversationId: target,
           deliveryAttemptId,
+          ...(resultRevision ? { resultRevision } : {}),
           clicked: true,
           sent: false,
           reason
@@ -11066,6 +11107,7 @@
           barrierId,
           conversationId: target,
           deliveryAttemptId,
+          ...(resultRevision ? { resultRevision } : {}),
           clicked: true,
           sent: false,
           reason: 'ambiguous_manual_duplicate'
@@ -11082,6 +11124,7 @@
         barrierId,
         conversationId: target,
         deliveryAttemptId,
+        ...(resultRevision ? { resultRevision } : {}),
         clicked: true,
         sent: true,
         acceptedUserMessageId: acceptedResultUser.id,

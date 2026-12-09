@@ -3604,6 +3604,7 @@ describe('AT-02: crash-safe Goal Send Intent & 6-state unknown outcome machine',
         priorRowAnchorId: 'row-prev-1'
       });
       expect(denied).toEqual({ authorized: false, reason: 'send_intent_not_durable' });
+      expect(goal.getGoalSendIntentStoreHealth().status).toBe('persistence_ambiguous');
 
       // Zero state mutation: draft remains ready, no send_intent or unknown_outcome recorded.
       expect(goal.goalViewFor(conversationId, clientId)?.stage).toBe('ready');
@@ -3619,7 +3620,25 @@ describe('AT-02: crash-safe Goal Send Intent & 6-state unknown outcome machine',
       writeSpy.mockRestore();
     }
 
-    // Once durable storage recovers, arming succeeds and hides the ready reply from duplicate senders.
+    // Immediate re-arm WITHOUT reconciling healthy disk state fails closed after persistence_ambiguous.
+    expect(
+      await goal.armGoalSendIntentNow({
+        conversationId,
+        token: draft.token,
+        clientId,
+        sendAttemptId: 'attempt-fsync-unreconciled',
+        source,
+        slotId: 'slot-a',
+        slotGeneration: 2,
+        priorRowAnchorId: 'row-prev-1'
+      })
+    ).toEqual({ authorized: false, reason: 'goal_send_intent_store_unhealthy' });
+
+    // Reconcile healthy disk state explicitly before re-arming.
+    const reconciledHealth = await goal.restoreGoalSendIntentsNow();
+    expect(reconciledHealth.healthy).toBe(true);
+
+    // Once durable storage recovers and is reconciled, arming succeeds and hides the ready reply from duplicate senders.
     const armed = await goal.armGoalSendIntentNow({
       conversationId,
       token: draft.token,

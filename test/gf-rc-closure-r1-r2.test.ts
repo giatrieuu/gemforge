@@ -131,6 +131,7 @@ import {
   getSystemQuiescenceStatus,
   reconcileOperatorPendingConsumptionsNow,
   resetBridgeForTests,
+  retireGeminiAuthorityGenerationNow,
   selectGeminiEnrollment,
   setBrowserOpener,
   setMcpBridgeLedgerWriteFaultHookForTests,
@@ -146,7 +147,10 @@ import {
   canonicalBarrierPayloadSha256,
   getBarrierById,
   markBarrierDeliveryUnknownNow,
+  noteBarrierTabLifecycle,
+  persistSuspendedBarrier,
   resetBarriersForTests,
+  resolveUnknownBarrierByUserNow,
   setBarrierWriteFaultHookForTests,
   setDurableWaitBarriersEnabled,
   type DurableWaitBarrierSnapshot
@@ -544,7 +548,8 @@ describe('Gate R1 — Atomic Durability, Cross-Lane Arbitration & Delivery Witne
         barrierId: bA.barrierId,
         conversationId: 'aa11000000000001',
         deliveryAttemptId: 'att-cross-A',
-        payloadText: claimA.body.result.content[0].text,
+        payloadText: claimA.body.canonicalDeliveryText,
+        resultRevision: claimA.body.resultRevision,
         priorRowAnchorId: 'a-src-A',
         observedPriorAssistantId: 'a-src-A',
         source: bA.prime.source
@@ -560,7 +565,8 @@ describe('Gate R1 — Atomic Durability, Cross-Lane Arbitration & Delivery Witne
         barrierId: bB.barrierId,
         conversationId: 'aa11000000000002',
         deliveryAttemptId: 'att-cross-B',
-        payloadText: claimB.body.result.content[0].text,
+        payloadText: claimB.body.canonicalDeliveryText,
+        resultRevision: claimB.body.resultRevision,
         priorRowAnchorId: 'a-src-B',
         observedPriorAssistantId: 'a-src-B',
         source: bB.prime.source
@@ -594,42 +600,67 @@ describe('Gate R1 — Atomic Durability, Cross-Lane Arbitration & Delivery Witne
     expect(getBarrierById(bA.barrierId)?.phase).toBe('delivery_unknown');
   });
 
-  it('R1.2: per-barrier cross-lane fence arbitrates Cancel vs Arm, ACK vs Cancel, and Feature Disable vs Arm without conflicting authority', async () => {
+  it('R1.2: per-barrier cross-lane fence arbitrates Cancel vs Arm, concurrent ACK vs Cancel, and Feature Disable vs Arm at real persistence boundaries', async () => {
     const rt = await initTempRuntime('gf-rc-r12-');
     activeDir = rt.dir;
     const boot = await bootPairedBridge(rt.dir, rt.workspaceDir);
     activeEndpoints.push(boot.endpoint);
 
-    // (a) Cancel vs Arm on same barrier: mutually exclusive outcome (either cancel won OR intent won -> cancel leaves delivery_unknown)
+    // (a) Concurrent Cancel vs Arm on same barrier gated at sidecar persistence boundary:
+    //     mutually exclusive outcome (either cancel won OR arm won -> queued cancel leaves delivery_unknown)
     const conv1 = 'aa12000000000001';
     const b1 = await createReadyBarrier(boot.base, boot.slotA.headers, conv1, 21, 'a-r12-1');
     const c1 = await httpJson(`${boot.base}/mcp-bridge/barrier/claim`, 'POST', { barrierId: b1.barrierId, conversationId: conv1, source: b1.prime.source }, boot.slotA.headers);
-    const [cancelOutcome, armOutcome] = await Promise.all([
-      cancelBarrierForConversationNow(conv1, 'cancel_wait', 'race_cancel'),
-      armBarrierDeliveryIntentNow({
-        barrierId: b1.barrierId,
-        conversationId: conv1,
-        slotId: boot.slotA.slotId,
-        slotGeneration: mainGeminiBrowserOwner.slotGeneration(boot.slotA.slotId),
-        document: { browserId: boot.slotA.browserId, ...b1.prime.source },
-        deliveryAttemptId: 'att-r12-race',
-        payloadText: c1.body.result.content[0].text,
-        priorRowAnchorId: 'a-r12-1',
-        observedPriorAssistantId: 'a-r12-1'
-      })
-    ]);
-    if (cancelOutcome.cancelled) {
-      expect(armOutcome.authorized).toBe(false);
-      expect(getBarrierById(b1.barrierId)).toBeNull();
-    } else {
-      expect(armOutcome.authorized).toBe(true);
-      expect(getBarrierById(b1.barrierId)?.phase).toBe('delivery_unknown');
-    }
+    expect(c1.status).toBe(200);
+    let releaseArm1Write!: () => void;
+    let arm1EnteredWrite!: () => void;
+    const arm1Entered = new Promise<void>((resolve) => { arm1EnteredWrite = resolve; });
+    const arm1Gate = new Promise<void>((resolve) => { releaseArm1Write = resolve; });
+    let arm1Gated = false;
+    setBarrierWriteFaultHookForTests(async (stage) => {
+      if (stage === 'delivery_intent' && !arm1Gated) {
+        arm1Gated = true;
+        arm1EnteredWrite();
+        await arm1Gate;
+      }
+    });
+    const arm1Promise = armBarrierDeliveryIntentNow({
+      barrierId: b1.barrierId,
+      conversationId: conv1,
+      slotId: boot.slotA.slotId,
+      slotGeneration: mainGeminiBrowserOwner.slotGeneration(boot.slotA.slotId),
+      document: { browserId: boot.slotA.browserId, ...b1.prime.source },
+      deliveryAttemptId: 'att-r12-race',
+      payloadText: c1.body.canonicalDeliveryText,
+      resultRevision: c1.body.resultRevision,
+      priorRowAnchorId: 'a-r12-1',
+      observedPriorAssistantId: 'a-r12-1'
+    });
+    await arm1Entered;
+    let cancel1SettledBeforeRelease = false;
+    const cancel1Promise = cancelBarrierForConversationNow(conv1, 'cancel_wait', 'race_cancel').then((r) => {
+      cancel1SettledBeforeRelease = true;
+      return r;
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    // `withBarrierOpFence(key)` MUST hold cancel queued while Arm is mid-fsync!
+    expect(cancel1SettledBeforeRelease).toBe(false);
+    setBarrierWriteFaultHookForTests(null);
+    releaseArm1Write();
+    const [armOutcome, cancelOutcome] = await Promise.all([arm1Promise, cancel1Promise]);
+    expect(armOutcome.authorized).toBe(true);
+    expect(cancelOutcome.cancelled).toBe(false);
+    expect(cancelOutcome.blockedByPhase).toBe('delivery_unknown');
+    expect(getBarrierById(b1.barrierId)?.phase).toBe('delivery_unknown');
+    expect(getBarrierById(b1.barrierId)?.cancelAmbiguous).toBe(true);
 
-    // (b) Arm wins -> subsequent cancel preserves uncertainty (`delivery_unknown`, never silently deletes barrier!)
+    // (b) ACTUAL concurrent ACK vs Cancel race gated at parent ledger persistence boundary!
     const conv2 = 'aa12000000000002';
     const b2 = await createReadyBarrier(boot.base, boot.slotA.headers, conv2, 22, 'a-r12-2');
     const c2 = await httpJson(`${boot.base}/mcp-bridge/barrier/claim`, 'POST', { barrierId: b2.barrierId, conversationId: conv2, source: b2.prime.source }, boot.slotA.headers);
+    expect(c2.status).toBe(200);
+    const p2 = c2.body.canonicalDeliveryText as string;
+    const rev2 = c2.body.resultRevision as string;
     const arm2 = await httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-intent`,
       'POST',
@@ -637,7 +668,8 @@ describe('Gate R1 — Atomic Durability, Cross-Lane Arbitration & Delivery Witne
         barrierId: b2.barrierId,
         conversationId: conv2,
         deliveryAttemptId: 'att-r12-2',
-        payloadText: c2.body.result.content[0].text,
+        payloadText: p2,
+        resultRevision: rev2,
         priorRowAnchorId: 'a-r12-2',
         observedPriorAssistantId: 'a-r12-2',
         source: b2.prime.source
@@ -645,35 +677,163 @@ describe('Gate R1 — Atomic Durability, Cross-Lane Arbitration & Delivery Witne
       boot.slotA.headers
     );
     expect(arm2.status).toBe(200);
-    const cancelAfterArm = await cancelBarrierForConversationNow(conv2, 'stop', 'user_stop_during_send');
-    expect(cancelAfterArm.cancelled).toBe(false);
-    expect(cancelAfterArm.blockedByPhase).toBe('delivery_unknown');
-    expect(getBarrierById(b2.barrierId)?.phase).toBe('delivery_unknown');
 
-    // (c) Same-key competing abort vs unknown serialized cleanly (at most one wins)
+    let releaseAck2Write!: () => void;
+    let ack2EnteredWrite!: () => void;
+    const ack2Entered = new Promise<void>((resolve) => { ack2EnteredWrite = resolve; });
+    const ack2Gate = new Promise<void>((resolve) => { releaseAck2Write = resolve; });
+    let ack2Gated = false;
+    setMcpBridgeLedgerWriteFaultHookForTests(async (_rev, includedKeys) => {
+      if (includedKeys.has(b2.parentKey) && !ack2Gated) {
+        ack2Gated = true;
+        ack2EnteredWrite();
+        await ack2Gate;
+      }
+    });
+
+    const ack2Promise = httpJson(
+      `${boot.base}/mcp-bridge/barrier/delivery-ack`,
+      'POST',
+      {
+        barrierId: b2.barrierId,
+        conversationId: conv2,
+        deliveryAttemptId: 'att-r12-2',
+        resultRevision: rev2,
+        sent: true,
+        acceptedUserMessageId: 'u-r12-ack-won',
+        observedPayloadSha256: canonicalBarrierPayloadSha256(p2),
+        observedPriorAssistantId: 'a-r12-2',
+        observedPriorUserRowId: 'a-r12-2',
+        source: b2.prime.source
+      },
+      boot.slotA.headers
+    );
+    await ack2Entered;
+
+    // While ACK holds `withBarrierOpFence(b2.parentKey)` mid-parent-fsync, fire competing Stop Cancel!
+    let cancel2ResolvedEarly = false;
+    const cancel2Promise = cancelBarrierForConversationNow(conv2, 'stop', 'concurrent_stop_during_ack').then((r) => {
+      cancel2ResolvedEarly = true;
+      return r;
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(cancel2ResolvedEarly).toBe(false);
+    expect(getBarrierById(b2.barrierId)?.phase).toBe('delivery_intent');
+
+    setMcpBridgeLedgerWriteFaultHookForTests(null);
+    releaseAck2Write();
+    const [ack2Res, cancel2Res] = await Promise.all([ack2Promise, cancel2Promise]);
+    expect(ack2Res.status).toBe(200);
+    expect(ack2Res.body).toMatchObject({ ok: true, phase: 'completed', consumedMessages: 1 });
+    expect(cancel2Res.cancelled).toBe(false);
+    expect(getBarrierById(b2.barrierId)).toBeNull();
+    const diskB2 = await readDurable<{ calls: any[] }>('mcp-bridge-calls');
+    const rowB2 = diskB2?.calls.find((c) => c.key === b2.parentKey);
+    expect(rowB2?.state).toBe('completed');
+    expect(rowB2?.deliveryWitness?.acceptedUserMessageId).toBe('u-r12-ack-won');
+
+    // (c) ACTUAL concurrent Feature Disable vs Arm race gated at real persistence boundaries!
     const conv3 = 'aa12000000000003';
     const b3 = await createReadyBarrier(boot.base, boot.slotA.headers, conv3, 23, 'a-r12-3');
     const c3 = await httpJson(`${boot.base}/mcp-bridge/barrier/claim`, 'POST', { barrierId: b3.barrierId, conversationId: conv3, source: b3.prime.source }, boot.slotA.headers);
-    await httpJson(
+    expect(c3.status).toBe(200);
+    // Also create an actively suspended barrier `bSusp` so feature-disable must wake it mid-race.
+    const convSusp = 'aa12000000000004';
+    const sessSusp = await createSession({ conversationId: convSusp, provider: 'gemini', title: 'R1.2 Susp' });
+    const primeSusp = await mintGeminiPrime(boot.base, boot.slotA.headers, sessSusp.id, convSusp, 24);
+    const spawnSusp = spawnAgents({ caller: { requestId: null, conversationId: convSusp, sessionId: sessSusp.id }, workers: [{ task: 'Stay active', provider: 'chatgpt' }] });
+    expect(bindConversation(spawnSusp.created[0]!.id, randomUUID(), spawnSusp.runId)).toBe(true);
+    const waitSusp = await httpJson(
+      `${boot.base}/mcp-bridge/call`,
+      'POST',
+      {
+        ...primeSusp.authority,
+        callId: 'wait-r12-susp',
+        surface: 'core',
+        name: 'agents',
+        arguments: { action: 'wait', mode: 'all_terminal', timeout_ms: 60_000 },
+        capabilities: { durableWaitBarrier: 1 },
+        fastPathMs: 10,
+        sourceAssistantTurn: { messageId: 'a-r12-susp', turnId: 't-24', blocksSignature: 'sig-24' }
+      },
+      boot.slotA.headers
+    );
+    expect(waitSusp.status).toBe(202);
+    const suspBarrierId = waitSusp.body.barrierId as string;
+
+    let releaseArm3Write!: () => void;
+    let arm3EnteredWrite!: () => void;
+    const arm3Entered = new Promise<void>((resolve) => { arm3EnteredWrite = resolve; });
+    const arm3Gate = new Promise<void>((resolve) => { releaseArm3Write = resolve; });
+    let arm3Gated = false;
+    setBarrierWriteFaultHookForTests(async (stage) => {
+      if (stage === 'delivery_intent' && !arm3Gated) {
+        arm3Gated = true;
+        arm3EnteredWrite();
+        await arm3Gate;
+      }
+    });
+    const arm3Promise = httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-intent`,
       'POST',
       {
         barrierId: b3.barrierId,
         conversationId: conv3,
         deliveryAttemptId: 'att-r12-3',
-        payloadText: c3.body.result.content[0].text,
+        payloadText: c3.body.canonicalDeliveryText,
+        resultRevision: c3.body.resultRevision,
         priorRowAnchorId: 'a-r12-3',
         observedPriorAssistantId: 'a-r12-3',
         source: b3.prime.source
       },
       boot.slotA.headers
     );
+    await arm3Entered;
+    // Concurrently disable durable wait barriers while `b3` Arm is mid-fsync!
+    let disableSettledEarly = false;
+    const disablePromise = setDurableWaitBarriersEnabled(false).then(() => {
+      disableSettledEarly = true;
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    // Disable MUST drain `barrierWriteChain` before settling!
+    expect(disableSettledEarly).toBe(false);
+    setBarrierWriteFaultHookForTests(null);
+    releaseArm3Write();
+    const [arm3Res] = await Promise.all([arm3Promise, disablePromise]);
+    expect(arm3Res.status).toBe(200);
+    // `b3` remains cleanly armed in `delivery_intent`, while `bSusp` woke cleanly to `result_ready` (`feature_disabled_early_wake`)!
+    expect(getBarrierById(b3.barrierId)?.phase).toBe('delivery_intent');
+    expect(getBarrierById(suspBarrierId)?.phase).toBe('result_ready');
+    expect(getBarrierById(suspBarrierId)?.resultPayload?.wakeReason).toBe('feature_disabled_early_wake');
+    // New suspend admission while disabled fails closed!
+    const blockedNewSuspend = await persistSuspendedBarrier({
+      key: mcpCallKey('aa12000000000099', 'blocked-while-disabled'),
+      callId: 'blocked-while-disabled',
+      agentCommandId: 'cmd-dis',
+      primeRunId: randomUUID(),
+      sessionId: 'sess-dis',
+      conversationId: 'aa12000000000099',
+      slotId: boot.slotA.slotId,
+      slotGeneration: mainGeminiBrowserOwner.slotGeneration(boot.slotA.slotId),
+      document: { browserId: boot.slotA.browserId, tab: 99, documentId: 'doc-99', navigationEpoch: 1 },
+      sourceAssistantTurn: { messageId: 'a-99', turnId: 't-99', blocksSignature: 'sig-99' },
+      mode: 'all_terminal',
+      targets: ['worker-1'],
+      urgentPreempt: true,
+      coalesceMs: 0,
+      deadlineAt: Date.now() + 30_000,
+      pinnedPriorBatchKeys: []
+    });
+    expect(blockedNewSuspend).toEqual({ ok: false, error: 'durable_wait_barriers_disabled' });
+
+    // (d) Same-key competing abort vs unknown serialized cleanly (at most one wins)
     const [aborted, markedUnknown] = await Promise.all([
       abortBarrierDeliveryPreClickNow(b3.barrierId, 'att-r12-3'),
       markBarrierDeliveryUnknownNow(b3.barrierId, 'att-r12-3', 'competing_unknown')
     ]);
     expect(aborted !== markedUnknown).toBe(true);
     expect(getBarrierById(b3.barrierId)?.phase).toBe(aborted ? 'result_ready' : 'delivery_unknown');
+    await setDurableWaitBarriersEnabled(true);
   });
 
   it('R1.3: pendingCompletions overlay hides provisional completion before fsync, coalesces independent keys, rejects conflicting completion, and fences ambiguous writes', async () => {
@@ -682,29 +842,269 @@ describe('Gate R1 — Atomic Durability, Cross-Lane Arbitration & Delivery Witne
     const boot = await bootPairedBridge(rt.dir, rt.workspaceDir);
     activeEndpoints.push(boot.endpoint);
 
-    const conv = 'aa13000000000001';
-    const b = await createReadyBarrier(boot.base, boot.slotA.headers, conv, 31, 'a-r13-1');
-    const claim = await httpJson(`${boot.base}/mcp-bridge/barrier/claim`, 'POST', { barrierId: b.barrierId, conversationId: conv, source: b.prime.source }, boot.slotA.headers);
-    const payloadText = claim.body.result.content[0].text as string;
-    const intent = await httpJson(
-      `${boot.base}/mcp-bridge/barrier/delivery-intent`,
+    // Prepare 3 distinct barriers across 3 independent conversations to prove:
+    //  (1) provisional completion invisibility while parent fsync is held
+    //  (2) independent-key write coalescing across distinct parent keys in a single drain write
+    const conv1 = 'aa13000000000001';
+    const conv2 = 'aa13000000000002';
+    const conv3 = 'aa13000000000003';
+    const b1 = await createReadyBarrier(boot.base, boot.slotA.headers, conv1, 31, 'a-r13-1');
+    const b2 = await createReadyBarrier(boot.base, boot.slotA.headers, conv2, 32, 'a-r13-2');
+    const b3 = await createReadyBarrier(boot.base, boot.slotA.headers, conv3, 33, 'a-r13-3');
+
+    const claim1 = await httpJson(`${boot.base}/mcp-bridge/barrier/claim`, 'POST', { barrierId: b1.barrierId, conversationId: conv1, source: b1.prime.source }, boot.slotA.headers);
+    const claim2 = await httpJson(`${boot.base}/mcp-bridge/barrier/claim`, 'POST', { barrierId: b2.barrierId, conversationId: conv2, source: b2.prime.source }, boot.slotA.headers);
+    const claim3 = await httpJson(`${boot.base}/mcp-bridge/barrier/claim`, 'POST', { barrierId: b3.barrierId, conversationId: conv3, source: b3.prime.source }, boot.slotA.headers);
+    expect(claim1.status).toBe(200);
+    expect(claim2.status).toBe(200);
+    expect(claim3.status).toBe(200);
+
+    const p1 = claim1.body.canonicalDeliveryText as string;
+    const p2 = claim2.body.canonicalDeliveryText as string;
+    const p3 = claim3.body.canonicalDeliveryText as string;
+    const rev1 = claim1.body.resultRevision as string;
+    const rev2 = claim2.body.resultRevision as string;
+    const rev3 = claim3.body.resultRevision as string;
+
+    for (const [b, conv, att, payloadText, rev, anchor] of [
+      [b1, conv1, 'att-r13-1', p1, rev1, 'a-r13-1'],
+      [b2, conv2, 'att-r13-2', p2, rev2, 'a-r13-2'],
+      [b3, conv3, 'att-r13-3', p3, rev3, 'a-r13-3']
+    ] as const) {
+      const armRes = await httpJson(
+        `${boot.base}/mcp-bridge/barrier/delivery-intent`,
+        'POST',
+        {
+          barrierId: b.barrierId,
+          conversationId: conv,
+          deliveryAttemptId: att,
+          payloadText,
+          resultRevision: rev,
+          priorRowAnchorId: anchor,
+          observedPriorAssistantId: anchor,
+          source: b.prime.source
+        },
+        boot.slotA.headers
+      );
+      expect(armRes.status).toBe(200);
+    }
+
+    // Hold parent fsync on flight #1 (`b1.parentKey`) while concurrently launching ACKs for `b2` & `b3`!
+    let releaseFlight1!: () => void;
+    let flight1Entered!: () => void;
+    const flight1EnteredPromise = new Promise<void>((resolve) => { flight1Entered = resolve; });
+    const flight1Gate = new Promise<void>((resolve) => { releaseFlight1 = resolve; });
+    const observedWriteBatches: Array<Set<string>> = [];
+    let gatedFlight1 = false;
+
+    setMcpBridgeLedgerWriteFaultHookForTests(async (_rev, includedKeys) => {
+      observedWriteBatches.push(new Set(includedKeys));
+      if (!gatedFlight1 && includedKeys.has(b1.parentKey)) {
+        gatedFlight1 = true;
+        flight1Entered();
+        await flight1Gate;
+      }
+    });
+
+    const ack1Promise = httpJson(
+      `${boot.base}/mcp-bridge/barrier/delivery-ack`,
       'POST',
       {
-        barrierId: b.barrierId,
-        conversationId: conv,
+        barrierId: b1.barrierId,
+        conversationId: conv1,
         deliveryAttemptId: 'att-r13-1',
-        payloadText,
-        priorRowAnchorId: 'a-r13-1',
+        resultRevision: rev1,
+        sent: true,
+        acceptedUserMessageId: 'u-r13-1',
+        observedPayloadSha256: canonicalBarrierPayloadSha256(p1),
         observedPriorAssistantId: 'a-r13-1',
-        source: b.prime.source
+        observedPriorUserRowId: 'a-r13-1',
+        source: b1.prime.source
       },
       boot.slotA.headers
     );
-    expect(intent.status).toBe(200);
+    await flight1EnteredPromise;
 
-    // Inject parent ledger write failure during delivery-ack -> fences key into ambiguous state (503) & NEVER cleans sidecar!
+    // 1. Provisional completion invisibility BEFORE parent fsync lands:
+    //    - Disk parent ledger STILL shows `admitted` (NEVER prematurely `completed`!)
+    //    - Sidecar STILL holds `delivery_intent`
+    //    - Quiescence reports `pendingCompletionFlights >= 1`
+    //    - Replay of `b1`'s callId blocks behind `mcpBridgePendingCompletions` until fsync settles!
+    const diskMidFlight = await readDurable<{ calls: any[] }>('mcp-bridge-calls');
+    expect(diskMidFlight?.calls.find((c) => c.key === b1.parentKey)?.state).toBe('admitted');
+    expect(getBarrierById(b1.barrierId)?.phase).toBe('delivery_intent');
+    expect(getSystemQuiescenceStatus().pendingCompletionFlights).toBeGreaterThanOrEqual(1);
+
+    let replayResolvedEarly = false;
+    const b1CallId = getBarrierById(b1.barrierId)!.callId;
+    const replayWhileHeld = httpJson(
+      `${boot.base}/mcp-bridge/call`,
+      'POST',
+      {
+        ...b1.prime.authority,
+        callId: b1CallId,
+        surface: 'core',
+        name: 'agents',
+        arguments: { action: 'wait', mode: 'all_terminal', timeout_ms: 60_000 },
+        capabilities: { durableWaitBarrier: 1 }
+      },
+      boot.slotA.headers
+    ).then((r) => {
+      replayResolvedEarly = true;
+      return r;
+    });
+
+    // 2. Enqueue BOTH independent keys (`b2` & `b3`) while flight #1 is held so drain coalesces them in 1 batch!
+    const ack2Promise = httpJson(
+      `${boot.base}/mcp-bridge/barrier/delivery-ack`,
+      'POST',
+      {
+        barrierId: b2.barrierId,
+        conversationId: conv2,
+        deliveryAttemptId: 'att-r13-2',
+        resultRevision: rev2,
+        sent: true,
+        acceptedUserMessageId: 'u-r13-2',
+        observedPayloadSha256: canonicalBarrierPayloadSha256(p2),
+        observedPriorAssistantId: 'a-r13-2',
+        observedPriorUserRowId: 'a-r13-2',
+        source: b2.prime.source
+      },
+      boot.slotA.headers
+    );
+    const ack3Promise = httpJson(
+      `${boot.base}/mcp-bridge/barrier/delivery-ack`,
+      'POST',
+      {
+        barrierId: b3.barrierId,
+        conversationId: conv3,
+        deliveryAttemptId: 'att-r13-3',
+        resultRevision: rev3,
+        sent: true,
+        acceptedUserMessageId: 'u-r13-3',
+        observedPayloadSha256: canonicalBarrierPayloadSha256(p3),
+        observedPriorAssistantId: 'a-r13-3',
+        observedPriorUserRowId: 'a-r13-3',
+        source: b3.prime.source
+      },
+      boot.slotA.headers
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    expect(replayResolvedEarly).toBe(false);
+
+    releaseFlight1();
+    const [ack1Res, ack2Res, ack3Res, replayRes] = await Promise.all([ack1Promise, ack2Promise, ack3Promise, replayWhileHeld]);
+    setMcpBridgeLedgerWriteFaultHookForTests(null);
+
+    expect(ack1Res.status).toBe(200);
+    expect(ack2Res.status).toBe(200);
+    expect(ack3Res.status).toBe(200);
+    expect(replayRes.status).toBe(200);
+    expect(replayRes.body.acceptedUserMessageId).toBe('u-r13-1');
+    // Independent keys `b2.parentKey` AND `b3.parentKey` MUST have coalesced into a single drain write batch!
+    expect(observedWriteBatches.some((batch) => batch.has(b2.parentKey) && batch.has(b3.parentKey))).toBe(true);
+
+    // 3. Conflicting completion identity returns conflict & NEVER overwrites committed deliveryWitness:
+    //    Fault Stage 4 cleanup so sidecar survives after Stage 1 commits `barrier_delivered`, mark it
+    //    `delivery_unknown`, then attempt a conflicting `barrier_cancelled` dismiss via `resolveUnknownBarrierByUserNow`!
+    const convConflict = 'aa13000000000004';
+    const bConf = await createReadyBarrier(boot.base, boot.slotA.headers, convConflict, 34, 'a-r13-4');
+    const cConf = await httpJson(`${boot.base}/mcp-bridge/barrier/claim`, 'POST', { barrierId: bConf.barrierId, conversationId: convConflict, source: bConf.prime.source }, boot.slotA.headers);
+    const pConf = cConf.body.canonicalDeliveryText as string;
+    const revConf = cConf.body.resultRevision as string;
+    expect(
+      (
+        await httpJson(
+          `${boot.base}/mcp-bridge/barrier/delivery-intent`,
+          'POST',
+          {
+            barrierId: bConf.barrierId,
+            conversationId: convConflict,
+            deliveryAttemptId: 'att-r13-conf',
+            payloadText: pConf,
+            resultRevision: revConf,
+            priorRowAnchorId: 'a-r13-4',
+            observedPriorAssistantId: 'a-r13-4',
+            source: bConf.prime.source
+          },
+          boot.slotA.headers
+        )
+      ).status
+    ).toBe(200);
+    setBarrierWriteFaultHookForTests((stage) => {
+      if (stage === 'cleanup') throw new Error('EIO: keep sidecar to test conflicting parent completion');
+    });
+    const ackConf = await httpJson(
+      `${boot.base}/mcp-bridge/barrier/delivery-ack`,
+      'POST',
+      {
+        barrierId: bConf.barrierId,
+        conversationId: convConflict,
+        deliveryAttemptId: 'att-r13-conf',
+        resultRevision: revConf,
+        sent: true,
+        acceptedUserMessageId: 'u-r13-conf-delivered',
+        observedPayloadSha256: canonicalBarrierPayloadSha256(pConf),
+        observedPriorAssistantId: 'a-r13-4',
+        observedPriorUserRowId: 'a-r13-4',
+        source: bConf.prime.source
+      },
+      boot.slotA.headers
+    );
+    expect(ackConf.status).toBe(200);
+    setBarrierWriteFaultHookForTests(null);
+    // Sidecar still holds `delivery_intent`; move to `delivery_unknown` and attempt conflicting `dismiss` (`barrier_cancelled`)!
+    expect(await markBarrierDeliveryUnknownNow(bConf.barrierId, 'att-r13-conf', 'test_conflict_path')).toBe(true);
+    const conflictingDismiss = await resolveUnknownBarrierByUserNow({ barrierId: bConf.barrierId, action: 'dismiss' });
+    expect(conflictingDismiss).toEqual({ ok: false, reason: 'dismiss_failed' });
+    // Conflicting `delivery-ack` with a different deliveryAttemptId ALSO fails closed 409!
+    const conflictingAck = await httpJson(
+      `${boot.base}/mcp-bridge/barrier/delivery-ack`,
+      'POST',
+      {
+        barrierId: bConf.barrierId,
+        conversationId: convConflict,
+        deliveryAttemptId: 'att-r13-conf-WRONG',
+        resultRevision: revConf,
+        sent: true,
+        acceptedUserMessageId: 'u-r13-conf-wrong',
+        observedPayloadSha256: canonicalBarrierPayloadSha256(pConf),
+        observedPriorAssistantId: 'a-r13-4',
+        observedPriorUserRowId: 'a-r13-4',
+        source: bConf.prime.source
+      },
+      boot.slotA.headers
+    );
+    expect(conflictingAck.status).toBe(409);
+    expect(conflictingAck.body.error).toBe('delivery_attempt_mismatch');
+    const diskConf = await readDurable<{ calls: any[] }>('mcp-bridge-calls');
+    expect(diskConf?.calls.find((c) => c.key === bConf.parentKey)?.deliveryWitness?.acceptedUserMessageId).toBe('u-r13-conf-delivered');
+
+    // 4. Ambiguous parent ledger write failure during delivery-ack -> fences key (503) & NEVER cleans sidecar!
+    const convAmbig = 'aa13000000000005';
+    const bAmbig = await createReadyBarrier(boot.base, boot.slotA.headers, convAmbig, 35, 'a-r13-5');
+    const claimAmbig = await httpJson(`${boot.base}/mcp-bridge/barrier/claim`, 'POST', { barrierId: bAmbig.barrierId, conversationId: convAmbig, source: bAmbig.prime.source }, boot.slotA.headers);
+    const payloadAmbig = claimAmbig.body.canonicalDeliveryText as string;
+    const revAmbig = claimAmbig.body.resultRevision as string;
+    const intentAmbig = await httpJson(
+      `${boot.base}/mcp-bridge/barrier/delivery-intent`,
+      'POST',
+      {
+        barrierId: bAmbig.barrierId,
+        conversationId: convAmbig,
+        deliveryAttemptId: 'att-r13-ambig',
+        payloadText: payloadAmbig,
+        resultRevision: revAmbig,
+        priorRowAnchorId: 'a-r13-5',
+        observedPriorAssistantId: 'a-r13-5',
+        source: bAmbig.prime.source
+      },
+      boot.slotA.headers
+    );
+    expect(intentAmbig.status).toBe(200);
+
     setMcpBridgeLedgerWriteFaultHookForTests(async (_rev, includedKeys) => {
-      if (includedKeys.has(b.parentKey)) {
+      if (includedKeys.has(bAmbig.parentKey)) {
         throw new Error('EIO: parent completion write ambiguous');
       }
     });
@@ -712,24 +1112,25 @@ describe('Gate R1 — Atomic Durability, Cross-Lane Arbitration & Delivery Witne
       `${boot.base}/mcp-bridge/barrier/delivery-ack`,
       'POST',
       {
-        barrierId: b.barrierId,
-        conversationId: conv,
-        deliveryAttemptId: 'att-r13-1',
+        barrierId: bAmbig.barrierId,
+        conversationId: convAmbig,
+        deliveryAttemptId: 'att-r13-ambig',
+        resultRevision: revAmbig,
         sent: true,
         acceptedUserMessageId: 'u-r13-delivered',
-        observedPayloadSha256: canonicalBarrierPayloadSha256(payloadText),
-        observedPriorAssistantId: 'a-r13-1',
-        observedPriorUserRowId: 'a-r13-1',
-        source: b.prime.source
+        observedPayloadSha256: canonicalBarrierPayloadSha256(payloadAmbig),
+        observedPriorAssistantId: 'a-r13-5',
+        observedPriorUserRowId: 'a-r13-5',
+        source: bAmbig.prime.source
       },
       boot.slotA.headers
     );
     expect(failedAck.status).toBe(503);
     expect(failedAck.body.ok).toBe(false);
     // Sidecar MUST NOT have been cleaned up and parent MUST NOT have become durably completed!
-    expect(getBarrierById(b.barrierId)).not.toBeNull();
+    expect(getBarrierById(bAmbig.barrierId)).not.toBeNull();
     const diskAfterFail = await readDurable<{ calls: any[] }>('mcp-bridge-calls');
-    expect(diskAfterFail?.calls.find((c) => c.key === b.parentKey)?.state).toBe('admitted');
+    expect(diskAfterFail?.calls.find((c) => c.key === bAmbig.parentKey)?.state).toBe('admitted');
 
     // Clear write fault: ambiguous key remains fenced against ordinary replay (503 call_outcome_unknown)
     setMcpBridgeLedgerWriteFaultHookForTests(null);
@@ -737,8 +1138,8 @@ describe('Gate R1 — Atomic Durability, Cross-Lane Arbitration & Delivery Witne
       `${boot.base}/mcp-bridge/call`,
       'POST',
       {
-        ...b.prime.authority,
-        callId: getBarrierById(b.barrierId)!.callId,
+        ...bAmbig.prime.authority,
+        callId: getBarrierById(bAmbig.barrierId)!.callId,
         surface: 'core',
         name: 'agents',
         arguments: { action: 'wait', mode: 'all_terminal', timeout_ms: 60_000 },
@@ -750,16 +1151,120 @@ describe('Gate R1 — Atomic Durability, Cross-Lane Arbitration & Delivery Witne
     expect(replayAfterAmbiguous.body.error).toBe('call_outcome_unknown');
   });
 
-  it('R1.4 & R1.5: 4-stage delivery witness survives Stage 1->2 crash, suppresses pending reports before & after restart, and reconciles idempotently across Compact & Resume', async () => {
+  it('R1.4 & R1.5: 4-stage delivery witness enforces pending & ambiguous custody before consumption, survives Stage 1->2 crash, and reconciles idempotently across Compact & Resume', async () => {
     const rt = await initTempRuntime('gf-rc-r14-');
     activeDir = rt.dir;
     const boot1 = await bootPairedBridge(rt.dir, rt.workspaceDir);
     activeEndpoints.push(boot1.endpoint);
 
+    // (A) Pending & ambiguous custody BEFORE consumption reconciliation:
+    //     suppresses re-offer WITHOUT prematurely consuming reports until parent commits!
+    const convCustody = 'aa14000000000002';
+    const bCustody = await createReadyBarrier(boot1.base, boot1.slotA.headers, convCustody, 42, 'a-r14-custody');
+    const claimCustody = await httpJson(`${boot1.base}/mcp-bridge/barrier/claim`, 'POST', { barrierId: bCustody.barrierId, conversationId: convCustody, source: bCustody.prime.source }, boot1.slotA.headers);
+    expect(claimCustody.status).toBe(200);
+    const payloadCustody = claimCustody.body.canonicalDeliveryText as string;
+    const revCustody = claimCustody.body.resultRevision as string;
+    expect(peekOfferableAgentMessages(bCustody.caller)).toHaveLength(1);
+
+    const armCustody = await httpJson(
+      `${boot1.base}/mcp-bridge/barrier/delivery-intent`,
+      'POST',
+      {
+        barrierId: bCustody.barrierId,
+        conversationId: convCustody,
+        deliveryAttemptId: 'att-r14-custody',
+        payloadText: payloadCustody,
+        resultRevision: revCustody,
+        priorRowAnchorId: 'a-r14-custody',
+        observedPriorAssistantId: 'a-r14-custody',
+        source: bCustody.prime.source
+      },
+      boot1.slotA.headers
+    );
+    expect(armCustody.status).toBe(200);
+    // Armed delivery_intent already suppresses re-offer without consuming report!
+    expect(peekOfferableAgentMessages(bCustody.caller)).toHaveLength(0);
+
+    let failCustodyParent!: () => void;
+    let custodyEnteredParent!: () => void;
+    const custodyEnteredPromise = new Promise<void>((resolve) => { custodyEnteredParent = resolve; });
+    const custodyGate = new Promise<void>((resolve) => { failCustodyParent = resolve; });
+    let custodyHooked = false;
+    setMcpBridgeLedgerWriteFaultHookForTests(async (_rev, includedKeys) => {
+      if (!custodyHooked && includedKeys.has(bCustody.parentKey)) {
+        custodyHooked = true;
+        custodyEnteredParent();
+        await custodyGate;
+        throw new Error('EIO: parent write failed ambiguously during custody test');
+      }
+    });
+
+    const custodyAckPromise = httpJson(
+      `${boot1.base}/mcp-bridge/barrier/delivery-ack`,
+      'POST',
+      {
+        barrierId: bCustody.barrierId,
+        conversationId: convCustody,
+        deliveryAttemptId: 'att-r14-custody',
+        resultRevision: revCustody,
+        sent: true,
+        acceptedUserMessageId: 'u-r14-custody',
+        observedPayloadSha256: canonicalBarrierPayloadSha256(payloadCustody),
+        observedPriorAssistantId: 'a-r14-custody',
+        observedPriorUserRowId: 'a-r14-custody',
+        source: bCustody.prime.source
+      },
+      boot1.slotA.headers
+    );
+    await custodyEnteredPromise;
+    // While parent fsync is HELD (provisional pending completion):
+    // report is suppressed from offerable view, AND reconciliation refuses to prematurely consume it!
+    expect(peekOfferableAgentMessages(bCustody.caller)).toHaveLength(0);
+    expect(await reconcileOperatorPendingConsumptionsNow()).toEqual({ reconciled: 0, remaining: 0 });
+    expect(getSystemQuiescenceStatus().quiescent).toBe(false);
+
+    // Fail parent write -> moves into ambiguous completion overlay (`mcpBridgeAmbiguousCompletionOverlays`):
+    // report MUST stay suppressed, AND reconciliation MUST STILL refuse premature consumption!
+    failCustodyParent();
+    const custodyAckRes = await custodyAckPromise;
+    setMcpBridgeLedgerWriteFaultHookForTests(null);
+    expect(custodyAckRes.status).toBe(503);
+    expect(peekOfferableAgentMessages(bCustody.caller)).toHaveLength(0);
+    expect(await reconcileOperatorPendingConsumptionsNow()).toEqual({ reconciled: 0, remaining: 0 });
+    expect(getSystemQuiescenceStatus().quiescent).toBe(false);
+
+    // While parentLedger is in `persistence_ambiguous`, new Gemini admissions fail closed (503 authoritative_store_unhealthy):
+    const blockedWhileAmbig = await httpJson(
+      `${boot1.base}/mcp-bridge/call`,
+      'POST',
+      {
+        ...bCustody.prime.authority,
+        callId: 'blocked-while-parent-ambiguous',
+        surface: 'core',
+        name: 'read',
+        arguments: { paths: ['/ws/hello.txt'] }
+      },
+      boot1.slotA.headers
+    );
+    expect(blockedWhileAmbig.status).toBe(503);
+    expect(blockedWhileAmbig.body.error).toBe('authoritative_store_unhealthy');
+
+    // An unrelated durable parent ledger commit (authority watermark persist) includes & promotes the ambiguous overlay
+    // to committed consumption authority and heals parentLedger health; ONLY AFTER that revision commits may
+    // reconciliation consume the report and clean up the sidecar!
+    await retireGeminiAuthorityGenerationNow('sess-unrelated-promo', 'aa14000000000098', 'prime', 2, 'cmd-unrelated-promo');
+    const afterPromotionRecon = await reconcileOperatorPendingConsumptionsNow();
+    expect(afterPromotionRecon).toEqual({ reconciled: 1, remaining: 0 });
+    expect(getBarrierById(bCustody.barrierId)).toBeNull();
+    expect(peekOfferableAgentMessages(bCustody.caller)).toHaveLength(0);
+
+    // (B) Stage 1 -> Stage 2 crash, cold restart boot reconciliation, and Compact & Resume lineage!
     const conv = 'aa14000000000001';
     const b = await createReadyBarrier(boot1.base, boot1.slotA.headers, conv, 41, 'a-r14-1');
     const claim = await httpJson(`${boot1.base}/mcp-bridge/barrier/claim`, 'POST', { barrierId: b.barrierId, conversationId: conv, source: b.prime.source }, boot1.slotA.headers);
-    const payloadText = claim.body.result.content[0].text as string;
+    const payloadText = claim.body.canonicalDeliveryText as string;
+    const resultRevision = claim.body.resultRevision as string;
     const deliveredIds = claim.body.result.peekedMessageIds as string[];
     expect(deliveredIds.length).toBeGreaterThanOrEqual(1);
 
@@ -771,6 +1276,7 @@ describe('Gate R1 — Atomic Durability, Cross-Lane Arbitration & Delivery Witne
         conversationId: conv,
         deliveryAttemptId: 'att-r14-1',
         payloadText,
+        resultRevision,
         priorRowAnchorId: 'a-r14-1',
         observedPriorAssistantId: 'a-r14-1',
         source: b.prime.source
@@ -792,6 +1298,7 @@ describe('Gate R1 — Atomic Durability, Cross-Lane Arbitration & Delivery Witne
         barrierId: b.barrierId,
         conversationId: conv,
         deliveryAttemptId: 'att-r14-1',
+        resultRevision,
         sent: true,
         acceptedUserMessageId: 'u-r14-delivered',
         observedPayloadSha256: canonicalBarrierPayloadSha256(payloadText),
@@ -894,7 +1401,8 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
     const convStrict = 'aa21000000000002';
     const b2 = await createReadyBarrier(boot.base, boot.slotA.headers, convStrict, 52, 'a-r21-strict');
     const claim2 = await httpJson(`${boot.base}/mcp-bridge/barrier/claim`, 'POST', { barrierId: b2.barrierId, conversationId: convStrict, source: b2.prime.source }, boot.slotA.headers);
-    const payloadText = claim2.body.result.content[0].text as string;
+    const payloadText = claim2.body.canonicalDeliveryText as string;
+    const rev2 = claim2.body.resultRevision as string;
 
     // Missing priorRowAnchorId -> 409
     expect(
@@ -902,7 +1410,7 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
         await httpJson(
           `${boot.base}/mcp-bridge/barrier/delivery-intent`,
           'POST',
-          { barrierId: b2.barrierId, conversationId: convStrict, deliveryAttemptId: 'att-no-anchor', payloadText, observedPriorAssistantId: 'a-r21-strict', source: b2.prime.source },
+          { barrierId: b2.barrierId, conversationId: convStrict, deliveryAttemptId: 'att-no-anchor', payloadText, resultRevision: rev2, observedPriorAssistantId: 'a-r21-strict', source: b2.prime.source },
           boot.slotA.headers
         )
       ).status
@@ -914,7 +1422,7 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
         await httpJson(
           `${boot.base}/mcp-bridge/barrier/delivery-intent`,
           'POST',
-          { barrierId: b2.barrierId, conversationId: convStrict, deliveryAttemptId: 'att-bad-asst', payloadText, priorRowAnchorId: 'a-r21-strict', observedPriorAssistantId: 'a-WRONG-TURN', source: b2.prime.source },
+          { barrierId: b2.barrierId, conversationId: convStrict, deliveryAttemptId: 'att-bad-asst', payloadText, resultRevision: rev2, priorRowAnchorId: 'a-r21-strict', observedPriorAssistantId: 'a-WRONG-TURN', source: b2.prime.source },
           boot.slotA.headers
         )
       ).status
@@ -931,6 +1439,7 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
             conversationId: convStrict,
             deliveryAttemptId: 'att-bad-doc',
             payloadText,
+            resultRevision: rev2,
             priorRowAnchorId: 'a-r21-strict',
             observedPriorAssistantId: 'a-r21-strict',
             source: { ...b2.prime.source, navigationEpoch: 99 }
@@ -949,6 +1458,7 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
         conversationId: convStrict,
         deliveryAttemptId: 'att-strict-ok',
         payloadText,
+        resultRevision: rev2,
         priorRowAnchorId: 'a-r21-strict',
         observedPriorAssistantId: 'a-r21-strict',
         source: b2.prime.source
@@ -965,6 +1475,7 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
         barrierId: b2.barrierId,
         conversationId: convStrict,
         deliveryAttemptId: 'att-strict-ok',
+        resultRevision: rev2,
         sent: true,
         acceptedUserMessageId: 'u-wrong-payload',
         observedPayloadSha256: '0'.repeat(64),
@@ -982,8 +1493,9 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
     const convDup = 'aa21000000000003';
     const b3 = await createReadyBarrier(boot.base, boot.slotA.headers, convDup, 53, 'a-r21-dup');
     const claim3 = await httpJson(`${boot.base}/mcp-bridge/barrier/claim`, 'POST', { barrierId: b3.barrierId, conversationId: convDup, source: b3.prime.source }, boot.slotA.headers);
-    const p3 = claim3.body.result.content[0].text as string;
-    await httpJson(
+    const p3 = claim3.body.canonicalDeliveryText as string;
+    const rev3 = claim3.body.resultRevision as string;
+    const armDup = await httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-intent`,
       'POST',
       {
@@ -991,12 +1503,14 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
         conversationId: convDup,
         deliveryAttemptId: 'att-dup-1',
         payloadText: p3,
+        resultRevision: rev3,
         priorRowAnchorId: 'a-r21-dup',
         observedPriorAssistantId: 'a-r21-dup',
         source: b3.prime.source
       },
       boot.slotA.headers
     );
+    expect(armDup.status).toBe(200);
     const dupAck = await httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-ack`,
       'POST',
@@ -1004,6 +1518,7 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
         barrierId: b3.barrierId,
         conversationId: convDup,
         deliveryAttemptId: 'att-dup-1',
+        resultRevision: rev3,
         sent: true,
         acceptedUserMessageId: 'u-ambig-dup',
         observedPayloadSha256: canonicalBarrierPayloadSha256(p3),
@@ -1478,7 +1993,8 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
         barrierId: bP02.barrierId,
         conversationId: convP02,
         deliveryAttemptId: 'att-spoof-p02',
-        payloadText: legClaim.body.result.content[0].text,
+        payloadText: legClaim.body.canonicalDeliveryText,
+        resultRevision: legClaim.body.resultRevision,
         priorRowAnchorId: 'a-rt-p02',
         observedPriorAssistantId: 'a-WRONG',
         source: spoofDoc,
@@ -1507,7 +2023,8 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
         barrierId: bP02.barrierId,
         conversationId: convP02,
         deliveryAttemptId: 'att-ambig-p11',
-        payloadText: legClaim.body.result.content[0].text,
+        payloadText: legClaim.body.canonicalDeliveryText,
+        resultRevision: legClaim.body.resultRevision,
         priorRowAnchorId: 'a-rt-p02',
         observedPriorAssistantId: 'a-rt-p02',
         source: bP02.prime.source
@@ -1516,14 +2033,27 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
     );
     expect(ambigIntent.status).toBe(503);
     expect(getBarrierById(bP02.barrierId)?.phase).toBe('delivery_unknown');
-    // Subsequent unrelated write for bOther MUST persist bP02 as `delivery_unknown` (NEVER `result_ready`!)
+    // Gate FP-E1: While barrierSidecar is `persistence_ambiguous`, new claims fail closed (503 authoritative_store_unhealthy).
     setBarrierWriteFaultHookForTests(null);
+    const claimWhileAmbig = await httpJson(
+      `${boot.base}/mcp-bridge/barrier/claim`,
+      'POST',
+      { barrierId: bOther.barrierId, conversationId: convOther, source: bOther.prime.source },
+      boot.slotA.headers
+    );
+    expect(claimWhileAmbig.status).toBe(503);
+    expect(claimWhileAmbig.body.error).toBe('authoritative_store_unhealthy');
+    // Subsequent unrelated sidecar write for bOther persists bP02 as `delivery_unknown` (NEVER `result_ready`!) and heals sidecar health:
+    await noteBarrierTabLifecycle(convOther, 'discarded');
+    const diskP11 = await readDurable<DurableWaitBarrierSnapshot>(MCP_BRIDGE_BARRIERS_STATE);
+    expect(diskP11?.barriers.find((b) => b.barrierId === bP02.barrierId)?.phase).toBe('delivery_unknown');
     const otherClaim = await httpJson(
       `${boot.base}/mcp-bridge/barrier/claim`,
       'POST',
       { barrierId: bOther.barrierId, conversationId: convOther, source: bOther.prime.source },
       boot.slotA.headers
     );
+    expect(otherClaim.status).toBe(200);
     const otherIntent = await httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-intent`,
       'POST',
@@ -1531,7 +2061,8 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
         barrierId: bOther.barrierId,
         conversationId: convOther,
         deliveryAttemptId: 'att-other-ok',
-        payloadText: otherClaim.body.result.content[0].text,
+        payloadText: otherClaim.body.canonicalDeliveryText,
+        resultRevision: otherClaim.body.resultRevision,
         priorRowAnchorId: 'a-rt-other',
         observedPriorAssistantId: 'a-rt-other',
         source: bOther.prime.source
@@ -1539,8 +2070,8 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
       boot.slotA.headers
     );
     expect(otherIntent.status).toBe(200);
-    const diskP11 = await readDurable<DurableWaitBarrierSnapshot>(MCP_BRIDGE_BARRIERS_STATE);
-    expect(diskP11?.barriers.find((b) => b.barrierId === bP02.barrierId)?.phase).toBe('delivery_unknown');
+    const diskP11After = await readDurable<DurableWaitBarrierSnapshot>(MCP_BRIDGE_BARRIERS_STATE);
+    expect(diskP11After?.barriers.find((b) => b.barrierId === bP02.barrierId)?.phase).toBe('delivery_unknown');
 
     // 3. P1-4(a): Omitting proof fields on HTTP `/mcp-bridge/barrier/delivery-ack` fails closed 409 -> `delivery_unknown`!
     const bareAck = await httpJson(
@@ -1574,7 +2105,8 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
         barrierId: bIntent.barrierId,
         conversationId: convInterjIntent,
         deliveryAttemptId: 'att-interj-intent',
-        payloadText: cIntent.body.result.content[0].text,
+        payloadText: cIntent.body.canonicalDeliveryText,
+        resultRevision: cIntent.body.resultRevision,
         priorRowAnchorId: 'a-rt-intent',
         observedPriorAssistantId: 'a-rt-intent',
         source: bIntent.prime.source
@@ -1604,21 +2136,27 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
       { barrierId: bStage12.barrierId, conversationId: convStage12, source: bStage12.prime.source },
       boot.slotA.headers
     );
-    const pStage12 = cStage12.body.result.content[0].text as string;
-    await httpJson(
-      `${boot.base}/mcp-bridge/barrier/delivery-intent`,
-      'POST',
-      {
-        barrierId: bStage12.barrierId,
-        conversationId: convStage12,
-        deliveryAttemptId: 'att-s12',
-        payloadText: pStage12,
-        priorRowAnchorId: 'a-rt-s12',
-        observedPriorAssistantId: 'a-rt-s12',
-        source: bStage12.prime.source
-      },
-      boot.slotA.headers
-    );
+    const pStage12 = cStage12.body.canonicalDeliveryText as string;
+    const revStage12 = cStage12.body.resultRevision as string;
+    expect(
+      (
+        await httpJson(
+          `${boot.base}/mcp-bridge/barrier/delivery-intent`,
+          'POST',
+          {
+            barrierId: bStage12.barrierId,
+            conversationId: convStage12,
+            deliveryAttemptId: 'att-s12',
+            payloadText: pStage12,
+            resultRevision: revStage12,
+            priorRowAnchorId: 'a-rt-s12',
+            observedPriorAssistantId: 'a-rt-s12',
+            source: bStage12.prime.source
+          },
+          boot.slotA.headers
+        )
+      ).status
+    ).toBe(200);
     onSwarmPersistNow(async () => {
       throw new Error('EIO: swarm persist failed during Stage 2');
     });
@@ -1629,6 +2167,7 @@ describe('Gate R2 — Browser Boundary Proof, Goal Send Authority, Option B & St
         barrierId: bStage12.barrierId,
         conversationId: convStage12,
         deliveryAttemptId: 'att-s12',
+        resultRevision: revStage12,
         sent: true,
         acceptedUserMessageId: 'u-s12-ok',
         observedPayloadSha256: canonicalBarrierPayloadSha256(pStage12),

@@ -38,15 +38,20 @@ interface PendingWrite {
   background?: boolean;
   work?: Promise<void>;
   onPersisted?: () => void;
+  onFailure?: (err: unknown) => void;
 }
 
 export interface DurableWriteOptions {
   /** Called exactly once when this generation (or its retained retry) reaches disk. */
   onPersisted?: () => void;
+  /** Called whenever a disk write attempt for this generation fails. */
+  onFailure?: (err: unknown) => void;
   /** When true and `value` is a string, writes that UTF-8 JSON string verbatim without calling `JSON.stringify` again. */
   preSerialized?: boolean;
   /** When true, writes to a unique temp file and fsyncs its descriptor before atomic rename. */
   sync?: boolean;
+  /** When true (or when `sync: true`), failed writes are dropped from the pending queue instead of scheduling background retry. */
+  noBackgroundRetry?: boolean;
 }
 
 const pending = new Map<string, PendingWrite>();
@@ -238,6 +243,8 @@ async function flushOne(name: string, slot: PendingWrite): Promise<void> {
     }
   } catch (err) {
     logWarn(`could not save ${name} state: ${safeWriteFailure(err)}`);
+    try { slot.onFailure?.(err); }
+    catch { logWarn(`could not notify failure after ${name} state save`); }
     throw err;
   }
 
@@ -252,8 +259,19 @@ async function flushOne(name: string, slot: PendingWrite): Promise<void> {
   // pending slot in the meantime. Its receipt must not be lost in that race.
   const onPersisted = slot.onPersisted;
   delete slot.onPersisted;
+  delete slot.onFailure;
   try { onPersisted?.(); }
   catch { logWarn(`could not notify after ${name} state save`); }
+}
+
+/** Read-only check for whether a named durable file has an unflushed or in-flight write. */
+export function hasPendingDurableWrite(name: string): boolean {
+  return pending.has(name) || inFlight.has(name);
+}
+
+/** Read-only count of retry attempts currently scheduled for a named durable file. */
+export function durableRetryCount(name: string): number {
+  return retryAttempts.get(name) ?? 0;
 }
 
 /** Queues a write. Repeated calls before the timer fires collapse into one. */
@@ -265,9 +283,20 @@ export function writeDurableSoon(name: string, value: unknown): void {
 }
 
 /** Coalesces background projections before allocating a snapshot. Never use for a commit barrier. */
-export function writeDurableSnapshotSoon(name: string, snapshot: () => unknown, delayMs = WRITE_DELAY_MS): void {
+export function writeDurableSnapshotSoon(
+  name: string,
+  snapshot: () => unknown,
+  delayMs = WRITE_DELAY_MS,
+  options?: Pick<DurableWriteOptions, 'onPersisted' | 'onFailure'>
+): void {
   if (!root) return;
-  pending.set(name, { ...nextWrite(undefined), snapshot, background: true });
+  pending.set(name, {
+    ...nextWrite(undefined),
+    snapshot,
+    background: true,
+    ...(options?.onPersisted ? { onPersisted: options.onPersisted } : {}),
+    ...(options?.onFailure ? { onFailure: options.onFailure } : {})
+  });
   // A longer delay is for a change that only refreshes a timestamp; a later short one still saves sooner.
   schedule(name, delayMs);
 }
@@ -290,7 +319,8 @@ export async function writeDurableNow(name: string, value: unknown, options: Dur
     ...nextWrite(value),
     ...(options.preSerialized ? { preSerialized: true } : {}),
     ...(options.sync ? { sync: true } : {}),
-    ...(options.onPersisted ? { onPersisted: options.onPersisted } : {})
+    ...(options.onPersisted ? { onPersisted: options.onPersisted } : {}),
+    ...(options.onFailure ? { onFailure: options.onFailure } : {})
   };
   pending.set(name, slot);
   try {
@@ -299,6 +329,13 @@ export async function writeDurableNow(name: string, value: unknown, options: Dur
     // not merely that some later state happened to be written instead.
     await enqueueSlot(name, slot);
   } catch (err) {
+    if (options.sync === true || options.noBackgroundRetry === true) {
+      if (pending.get(name)?.generation === slot.generation) {
+        pending.delete(name);
+        retryAttempts.delete(name);
+      }
+      throw err;
+    }
     // Keep the newest pending generation recoverable. Callers which deliberately roll a
     // failed staged transition back can supersede it by queueing their safe snapshot.
     scheduleRetry(name);

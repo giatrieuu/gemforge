@@ -1182,11 +1182,21 @@ export type UsageAccountingStatus =
 /** Boundary uncertainty bounds for rolling time windows containing hourly-compacted edge buckets. */
 export interface UsageWindowBoundaryBounds {
   lowerBoundTokensEst: number;
-  upperBoundTokensEst: number;
+  /** Null when a valid finite upper bound cannot be mathematically reconstructed (`finiteBoundsAvailable === false`). */
+  upperBoundTokensEst: number | null;
   lowerBoundRequests: number;
-  upperBoundRequests: number;
+  /** Null when a valid finite upper bound cannot be mathematically reconstructed (`finiteBoundsAvailable === false`). */
+  upperBoundRequests: number | null;
   approximateEdge: boolean;
   rawTailOverflow: boolean;
+  /** False when a finite upper bound cannot be mathematically reconstructed (e.g. missing dropped timestamp range or request totals). */
+  finiteBoundsAvailable?: boolean;
+  /** Explicit reason why finite bounds are unavailable (`null` when finite bounds are valid). */
+  unavailableReason?: string | null;
+  /** Conservative truncated token total included in `upperBoundTokensEst` due to dropped-range intersection. */
+  truncatedTokensIncludedEst?: number;
+  /** Conservative truncated request total included in `upperBoundRequests` due to dropped-range intersection. */
+  truncatedRequestsIncluded?: number;
 }
 
 /** Outcome of an explicit IPC Gemini `/usage` refresh request (never conflated with quota exhaustion). */
@@ -1214,11 +1224,43 @@ export interface GeminiUsageRefreshOutcome {
   staleOrUnapplied: boolean;
 }
 
+/** Health classification for required authoritative durable stores (Gate FP-E1 / LC-05). */
+export type AuthoritativeStoreHealthStatus =
+  | 'not_loaded'
+  | 'absent_empty'
+  | 'loaded_valid'
+  | 'unreadable'
+  | 'malformed'
+  | 'persistence_ambiguous';
+
+export interface AuthoritativeStoreHealth {
+  store: string;
+  status: AuthoritativeStoreHealthStatus;
+  healthy: boolean;
+  reason: string | null;
+  updatedAt: number;
+}
+
+/** Bounded replay-retirement watermark capacity diagnostics (Gate FP-D / LC-06 / FP-04). */
+export interface WatermarkCapacityDiagnostics {
+  watermarkCount: number;
+  watermarkLimit: number;
+  commandIdLimitPerWatermark: number;
+  maxCommandIdsInAnyWatermark: number;
+  capacityExhausted: boolean;
+  exhaustedReason: string | null;
+  compactionUnavailableReason: string | null;
+  recoveryPrerequisites: string;
+}
+
 /** Unified quiescence & recovery status across barriers, Goal Send intents, parent ledger, and consumption. */
 export interface SystemQuiescenceStatus {
   quiescent: boolean;
   admissionsPaused: boolean;
   admissionsPausedDurable: boolean;
+  allAuthoritativeStoresHealthy?: boolean;
+  unresolvedCallOutcomeUnknowns?: number;
+  storeHealth?: Record<string, AuthoritativeStoreHealth>;
   activeSuspended: number;
   pendingDeliveries: number;
   deliveryIntents: number;
@@ -1242,6 +1284,7 @@ export interface OperatorRecoveryBarrierItem {
   phase: 'suspended' | 'result_ready' | 'delivery_intent' | 'delivery_unknown';
   updatedAt: number;
   unknownReason: string | null;
+  cancelAmbiguous?: boolean;
   payloadSha256: string | null;
   preservedReportCount: number;
   canRetryWithDuplicateRisk?: boolean;
@@ -1272,6 +1315,8 @@ export interface OperatorRecoverySnapshot {
   barriers: OperatorRecoveryBarrierItem[];
   goalSends: OperatorRecoveryGoalItem[];
   pendingConsumptions: OperatorRecoveryConsumptionItem[];
+  storeHealth?: AuthoritativeStoreHealth[];
+  watermarkCapacity?: WatermarkCapacityDiagnostics;
 }
 
 declare module './usage.js' {

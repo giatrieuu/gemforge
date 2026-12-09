@@ -807,7 +807,10 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
 
     // `POST /mcp-bridge/barrier/delivery-intent` fsyncs `delivery_intent` BEFORE DOM click.
     const deliveryAttemptId = `attempt-${randomUUID().slice(0, 8)}`;
-    const payloadText = claimRes.body.result.content[0].text as string;
+    const payloadText = claimRes.body.canonicalDeliveryText as string;
+    const resultRevision = claimRes.body.resultRevision as string;
+    expect(payloadText).toBeTruthy();
+    expect(resultRevision).toBeTruthy();
     const intentRes = await httpJson(
       `${base}/mcp-bridge/barrier/delivery-intent`,
       'POST',
@@ -816,6 +819,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         conversationId: primeConv,
         deliveryAttemptId,
         payloadText,
+        resultRevision,
         priorRowAnchorId: 'a-prime-turn-e2e',
         observedPriorAssistantId: 'a-prime-turn-e2e',
         source: prime.source
@@ -830,7 +834,9 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
     });
     const intentDisk = await readDurable<DurableWaitBarrierSnapshot>(MCP_BRIDGE_BARRIERS_STATE);
     expect(intentDisk?.barriers.find((b) => b.barrierId === barrierId)?.phase).toBe('delivery_intent');
-    expect(peekOfferableAgentMessages(primeCaller)).toHaveLength(2);
+    // Gate FP-A (LC-01): Armed `delivery_intent` suppresses re-offer from ordinary inbox without consuming reports yet
+    // (`ackRes.body.consumedMessages === 2` below proves they remain unconsumed until delivery_confirmed!).
+    expect(peekOfferableAgentMessages(primeCaller)).toHaveLength(0);
 
     // `POST /mcp-bridge/barrier/delivery-ack` commits parent `completed` FIRST, consumes exact reports ONLY NOW,
     // cleans up sidecar SECOND, and leaves quiescence === true!
@@ -841,6 +847,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         barrierId,
         conversationId: primeConv,
         deliveryAttemptId,
+        resultRevision,
         sent: true,
         acceptedUserMessageId: 'u-barrier-delivered-1',
         observedPayloadSha256: canonicalBarrierPayloadSha256(payloadText),
@@ -1103,7 +1110,8 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         barrierId,
         conversationId: primeConv,
         deliveryAttemptId: 'attempt-fault-c-1',
-        payloadText: claimRes.body.result.content[0].text,
+        payloadText: claimRes.body.canonicalDeliveryText,
+        resultRevision: claimRes.body.resultRevision,
         priorRowAnchorId: 'a-anchor-c',
         source: prime.source
       },
@@ -1142,7 +1150,8 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         barrierId,
         conversationId: primeConv,
         deliveryAttemptId: 'attempt-fault-c-replay',
-        payloadText: claimRes.body.result.content[0].text,
+        payloadText: claimRes.body.canonicalDeliveryText,
+        resultRevision: claimRes.body.resultRevision,
         priorRowAnchorId: 'a-anchor-c',
         source: prime.source
       },
@@ -1151,11 +1160,14 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
     expect(replayIntent.status).toBe(409);
     expect(replayIntent.body).toMatchObject({ authorized: false, error: 'delivery_outcome_unknown' });
 
-    // `/activity` exposes `delivery_unknown` and reports remain unconsumed.
+    // `/activity` exposes `delivery_unknown`, reports remain suppressed under custody (never re-offered while unknown),
+    // and native dismiss proves both reports were preserved unconsumed rather than prematurely consumed!
     const act = await httpJson(`${restarted.base}/activity?conversationId=${primeConv}&since=0`, 'GET', undefined, restarted.headers);
     expect(act.body.pendingMcpBarrier?.phase).toBe('delivery_unknown');
-    expect(peekOfferableAgentMessages(primeCaller)).toHaveLength(2);
+    expect(peekOfferableAgentMessages(primeCaller)).toHaveLength(0);
     expect(barrierRollbackQuiescenceStatus()).toMatchObject({ quiescent: false, unknownOutcomes: 1 });
+    expect(await resolveUnknownBarrierByUserNow({ barrierId, action: 'dismiss' })).toEqual({ ok: true });
+    expect(peekOfferableAgentMessages(primeCaller)).toHaveLength(2);
   });
 
   it('5. Fault D (Crash between parent completed and sidecar cleanup): restart discards orphan sidecar and NEVER resurrects completed barrier', async () => {
@@ -1203,6 +1215,8 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
     expect(claimRes.status).toBe(200);
 
     const deliveryAttemptId = 'attempt-fault-d-1';
+    const payloadTextD = claimRes.body.canonicalDeliveryText as string;
+    const resultRevisionD = claimRes.body.resultRevision as string;
     const intentRes = await httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-intent`,
       'POST',
@@ -1210,7 +1224,8 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         barrierId,
         conversationId: primeConv,
         deliveryAttemptId,
-        payloadText: claimRes.body.result.content[0].text,
+        payloadText: payloadTextD,
+        resultRevision: resultRevisionD,
         priorRowAnchorId: 'a-fault-d-turn',
         source: prime.source
       },
@@ -1237,9 +1252,10 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         barrierId,
         conversationId: primeConv,
         deliveryAttemptId,
+        resultRevision: resultRevisionD,
         sent: true,
         acceptedUserMessageId: 'u-fault-d-delivered',
-        observedPayloadSha256: canonicalBarrierPayloadSha256(claimRes.body.result.content[0].text),
+        observedPayloadSha256: canonicalBarrierPayloadSha256(payloadTextD),
         observedPriorUserRowId: 'a-fault-d-turn',
         source: prime.source
       },
@@ -1419,7 +1435,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
       { barrierId, conversationId: primeConv, source: prime.source },
       boot.headers
     );
-    const payloadText = claimRes.body.result.content[0].text as string;
+    const payloadText = claimRes.body.canonicalDeliveryText as string;
     const priorRowAnchorId = 'a-row-anchor-f-exact';
     const deliveryAttemptId = 'attempt-fault-f-1';
 
@@ -1433,6 +1449,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
             conversationId: primeConv,
             deliveryAttemptId,
             payloadText,
+            resultRevision: claimRes.body.resultRevision,
             priorRowAnchorId,
             source: prime.source
           },
@@ -1459,17 +1476,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
     expect(unconfirmedAck.body).toEqual({ ok: false, outcome: 'delivery_unknown' });
     expect(getBarrierById(barrierId)?.phase).toBe('delivery_unknown');
 
-    // Ordinary cancel MUST NOT silently discard `delivery_unknown`!
-    const refusedCancel = await httpJson(
-      `${boot.base}/mcp-bridge/barrier/cancel`,
-      'POST',
-      { conversationId: primeConv, kind: 'cancel_delivery', reason: 'ordinary_cancel' },
-      boot.headers
-    );
-    expect(refusedCancel.body.cancelled).toBe(false);
-    expect(getBarrierById(barrierId)?.phase).toBe('delivery_unknown');
-
-    // Reconcile rejections:
+    // Reconcile rejections on pure ACK-lost `delivery_unknown`:
     // (a) ambiguousManualDuplicate: true
     const ambigRes = await httpJson(
       `${boot.base}/mcp-bridge/barrier/reconcile-unknown`,
@@ -1583,7 +1590,8 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
     expect(peekOfferableAgentMessages(primeCaller)).toHaveLength(0);
     expect(barrierRollbackQuiescenceStatus()).toMatchObject({ quiescent: true });
 
-    // Now test `POST /mcp-bridge/barrier/resolve-unknown` (retry requires userConfirmedDuplicateRisk: true).
+    // Now test `POST /mcp-bridge/barrier/resolve-unknown` (retry requires userConfirmedDuplicateRisk: true)
+    // AND ordinary cancel on `delivery_unknown` (never silently discards, sets `cancelAmbiguous: true` blocking retry).
     const primeConv2 = 'a507000000000002';
     const primeSession2 = await createSession({ conversationId: primeConv2, provider: 'gemini', title: 'Fault F2 Prime' });
     const prime2 = await mintGeminiPrime(boot.base, boot.headers, primeSession2.id, primeConv2, 38);
@@ -1614,19 +1622,24 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
       { barrierId: barrierId2, conversationId: primeConv2, source: prime2.source },
       boot.headers
     );
-    await httpJson(
-      `${boot.base}/mcp-bridge/barrier/delivery-intent`,
-      'POST',
-      {
-        barrierId: barrierId2,
-        conversationId: primeConv2,
-        deliveryAttemptId: 'attempt-f2-1',
-        payloadText: claim2.body.result.content[0].text,
-        priorRowAnchorId: 'a-fault-f2-turn',
-        source: prime2.source
-      },
-      boot.headers
-    );
+    expect(
+      (
+        await httpJson(
+          `${boot.base}/mcp-bridge/barrier/delivery-intent`,
+          'POST',
+          {
+            barrierId: barrierId2,
+            conversationId: primeConv2,
+            deliveryAttemptId: 'attempt-f2-1',
+            payloadText: claim2.body.canonicalDeliveryText,
+            resultRevision: claim2.body.resultRevision,
+            priorRowAnchorId: 'a-fault-f2-turn',
+            source: prime2.source
+          },
+          boot.headers
+        )
+      ).status
+    ).toBe(200);
     await httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-ack`,
       'POST',
@@ -1666,25 +1679,46 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
 
     // Put back into `delivery_unknown`: browser HTTP dismiss MUST also return 403 native_ipc_required,
     // while native resolveUnknownBarrierByUserNow dismiss cleans up and preserves reports unconsumed!
-    await httpJson(
-      `${boot.base}/mcp-bridge/barrier/delivery-intent`,
-      'POST',
-      {
-        barrierId: barrierId2,
-        conversationId: primeConv2,
-        deliveryAttemptId: 'attempt-f2-2',
-        payloadText: claim2.body.result.content[0].text,
-        priorRowAnchorId: 'a-fault-f2-turn',
-        source: prime2.source
-      },
-      boot.headers
-    );
+    expect(
+      (
+        await httpJson(
+          `${boot.base}/mcp-bridge/barrier/delivery-intent`,
+          'POST',
+          {
+            barrierId: barrierId2,
+            conversationId: primeConv2,
+            deliveryAttemptId: 'attempt-f2-2',
+            payloadText: claim2.body.canonicalDeliveryText,
+            resultRevision: claim2.body.resultRevision,
+            priorRowAnchorId: 'a-fault-f2-turn',
+            source: prime2.source
+          },
+          boot.headers
+        )
+      ).status
+    ).toBe(200);
     await httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-ack`,
       'POST',
       { barrierId: barrierId2, conversationId: primeConv2, deliveryAttemptId: 'attempt-f2-2', clicked: true, sent: false },
       boot.headers
     );
+    // Ordinary cancel on `delivery_unknown` MUST NOT silently discard it and marks `cancelAmbiguous: true` (Gate FP-B B4),
+    // preventing retry while keeping native IPC dismiss available!
+    const refusedCancel = await httpJson(
+      `${boot.base}/mcp-bridge/barrier/cancel`,
+      'POST',
+      { conversationId: primeConv2, kind: 'cancel_delivery', reason: 'ordinary_cancel' },
+      boot.headers
+    );
+    expect(refusedCancel.status).toBe(409);
+    expect(refusedCancel.body.cancelled).toBe(false);
+    expect(getBarrierById(barrierId2)?.phase).toBe('delivery_unknown');
+    expect(getBarrierById(barrierId2)?.cancelAmbiguous).toBe(true);
+    expect(
+      await resolveUnknownBarrierByUserNow({ barrierId: barrierId2, action: 'retry', userConfirmedDuplicateRisk: true })
+    ).toEqual({ ok: false, reason: 'cancel_outcome_ambiguous' });
+
     const httpDismissDenied = await httpJson(
       `${boot.base}/mcp-bridge/barrier/resolve-unknown`,
       'POST',
@@ -1769,19 +1803,21 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
       { barrierId: unknownBarrierId, conversationId: convUnknown, source: primeUnknown.source },
       boot.headers
     );
-    await httpJson(
+    const intentUnknown = await httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-intent`,
       'POST',
       {
         barrierId: unknownBarrierId,
         conversationId: convUnknown,
         deliveryAttemptId: 'cap-attempt-1',
-        payloadText: claimUnknown.body.result.content[0].text,
+        payloadText: claimUnknown.body.canonicalDeliveryText,
+        resultRevision: claimUnknown.body.resultRevision,
         priorRowAnchorId: 'a-cap-unknown-turn',
         source: primeUnknown.source
       },
       boot.headers
     );
+    expect(intentUnknown.status).toBe(200);
     expect(await markBarrierDeliveryUnknownNow(unknownBarrierId, 'cap-attempt-1', 'cap_test_unknown')).toBe(true);
 
     // Fill slots 2..31 up to exact MAX_ACTIVE_BARRIERS (32) with active suspended barriers.
@@ -1949,19 +1985,21 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
       { barrierId: fenceBarrierId, conversationId: convFence, source: primeFence.source },
       boot.headers
     );
-    await httpJson(
+    const fenceIntent = await httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-intent`,
       'POST',
       {
         barrierId: fenceBarrierId,
         conversationId: convFence,
         deliveryAttemptId: 'fence-attempt-1',
-        payloadText: fenceClaim.body.result.content[0].text,
+        payloadText: fenceClaim.body.canonicalDeliveryText,
+        resultRevision: fenceClaim.body.resultRevision,
         priorRowAnchorId: 'a-fence-turn',
         source: primeFence.source
       },
       boot.headers
     );
+    expect(fenceIntent.status).toBe(200);
     await markBarrierDeliveryUnknownNow(fenceBarrierId, 'fence-attempt-1', 'fence_test');
 
     expect(barrierRollbackQuiescenceStatus()).toMatchObject({
@@ -2028,34 +2066,40 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
       boot.headers
     );
     expect(wokenClaim.status).toBe(200);
-    await httpJson(
+    const wokenPayloadText = wokenClaim.body.canonicalDeliveryText as string;
+    const wokenRevision = wokenClaim.body.resultRevision as string;
+    const wokenIntent = await httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-intent`,
       'POST',
       {
         barrierId: suspendedBarrierId,
         conversationId: convNew,
         deliveryAttemptId: 'woken-attempt-1',
-        payloadText: wokenClaim.body.result.content[0].text,
+        payloadText: wokenPayloadText,
+        resultRevision: wokenRevision,
         priorRowAnchorId: 'a-woken-turn',
         source: primeNew.source
       },
       boot.headers
     );
-    await httpJson(
+    expect(wokenIntent.status).toBe(200);
+    const wokenAck = await httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-ack`,
       'POST',
       {
         barrierId: suspendedBarrierId,
         conversationId: convNew,
         deliveryAttemptId: 'woken-attempt-1',
+        resultRevision: wokenRevision,
         sent: true,
         acceptedUserMessageId: 'u-woken-delivered',
-        observedPayloadSha256: canonicalBarrierPayloadSha256(wokenClaim.body.result.content[0].text),
+        observedPayloadSha256: canonicalBarrierPayloadSha256(wokenPayloadText),
         observedPriorUserRowId: 'a-woken-turn',
         source: primeNew.source
       },
       boot.headers
     );
+    expect(wokenAck.status).toBe(200);
     expect(barrierRollbackQuiescenceStatus()).toMatchObject({
       quiescent: false,
       pendingDeliveries: 0,

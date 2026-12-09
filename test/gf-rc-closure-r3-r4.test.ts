@@ -1031,9 +1031,11 @@ describe('R3.1 — Slot-Aware Immutable Usage Attribution & Exact 5h Window Cuto
     expect(intel.unknown.rawTailOverflowSessionsCount).toBeGreaterThanOrEqual(1);
     expect(bounds5h.rawTailOverflow).toBe(true);
     expect(bounds5h.approximateEdge).toBe(true);
+    expect(bounds5h.finiteBoundsAvailable).toBe(true);
+    expect(bounds5h.upperBoundTokensEst).not.toBeNull();
     expect(bounds5h.lowerBoundTokensEst).toBeLessThanOrEqual(win5h.localEstimatedTokens);
-    expect(win5h.localEstimatedTokens).toBeLessThanOrEqual(bounds5h.upperBoundTokensEst);
-    expect(bounds5h.upperBoundTokensEst).toBeGreaterThan(bounds5h.lowerBoundTokensEst);
+    expect(win5h.localEstimatedTokens).toBeLessThanOrEqual(bounds5h.upperBoundTokensEst!);
+    expect(bounds5h.upperBoundTokensEst!).toBeGreaterThan(bounds5h.lowerBoundTokensEst);
     expect(bounds5h.lowerBoundTokensEst).toBe(1024 * 100);
     expect(bounds5h.upperBoundTokensEst).toBe((1024 + 76) * 100);
   });
@@ -1632,10 +1634,10 @@ describe('R3.3 & R3.4 — Per-Invocation Lifecycle Telemetry & Combined Storage 
     expect(summary.byObservedEffort['low']).toBe(1);
   });
 
-  it('emits real lifecycle telemetry from Goal Judge (goal.ts) and optional Reviewer (goal-reviewer.ts)', async () => {
+  it('records Gate FP-C orchestration decisions for offline templates & reviewer slot contention, queued on spawn, and reviewer invocation on actual execution', async () => {
     dir = await initTempRuntime('gf-rc-r33-goal-reviewer-');
 
-    // 1. Goal Judge (goal.ts) with explicit token model & effort using offline templates backend
+    // 1. Offline templates backend (`goal.ts`): emits `orchestration_decision` (`goal_offline_template`) and 0 `goal_judge` invocations!
     await saveConfig({
       ...defaultConfig(),
       sessions: { ...defaultConfig().sessions, record: true },
@@ -1681,13 +1683,14 @@ describe('R3.3 & R3.4 — Per-Invocation Lifecycle Telemetry & Combined Storage 
     });
 
     const afterGoal = getInvocationLifecycleSummary();
-    expect(afterGoal.byRole.goal_judge).toBe(1);
-    expect(afterGoal.byState.terminal).toBe(1);
-    expect(afterGoal.byConfiguredModel['gpt-6-thinking']).toBe(1);
-    expect(afterGoal.byConfiguredEffort['high']).toBe(1);
-    expect(afterGoal.byObservedModel['unknown']).toBe(1);
+    expect(afterGoal.byRole.goal_judge).toBe(0);
+    expect(afterGoal.totalUniqueInvocations).toBe(0);
+    expect(afterGoal.decisionCounts.goal_offline_template).toBe(1);
 
-    // 2. Optional Reviewer (goal-reviewer.ts) — dispatched -> accepted -> terminal (plus slot-busy retry lineage)
+    // 2. Optional Reviewer (`goal-reviewer.ts`):
+    //    - `NO_FREE_SLOT` emits `reviewer_busy_or_paused` (NOT a phantom failed invocation!)
+    //    - `spawn` emits `queued` (NOT `accepted`!)
+    //    - Observable active progress emits `accepted`, and actual completion records `byRole.reviewer === 1` (`terminal`)!
     let nowVal = Date.now();
     let spawnCount = 0;
     let reviewerInfo: any = null;
@@ -1725,7 +1728,7 @@ describe('R3.3 & R3.4 — Per-Invocation Lifecycle Telemetry & Combined Storage 
           runId: 'run-rev-1',
           role: 'worker',
           provider: 'chatgpt',
-          state: 'working',
+          state: 'starting',
           model: model ?? 'gpt-6-thinking',
           reasoningEffort: 'xhigh',
           result: null
@@ -1743,7 +1746,22 @@ describe('R3.3 & R3.4 — Per-Invocation Lifecycle Telemetry & Combined Storage 
     expect(startOutcome).toBe('asked');
     expect(spawnCount).toBe(2);
 
-    // Reviewer finishes with answer
+    const afterSpawn = getInvocationLifecycleSummary();
+    expect(afterSpawn.decisionCounts.reviewer_busy_or_paused).toBe(1);
+    expect(afterSpawn.byState.failed).toBe(0);
+    expect(afterSpawn.byState.queued).toBe(1);
+    expect(afterSpawn.byState.accepted).toBe(0);
+    expect(afterSpawn.byRole.reviewer).toBe(0);
+
+    // Observable active worker progress transitions queued -> accepted:
+    reviewerInfo = { ...reviewerInfo, state: 'active' };
+    expect(reviewForDraft(conv, 't-gj-1', reviewDeps)).toEqual({ pending: true });
+    const afterAccepted = getInvocationLifecycleSummary();
+    expect(afterAccepted.byState.queued).toBe(0);
+    expect(afterAccepted.byState.accepted).toBe(1);
+    expect(afterAccepted.byRole.reviewer).toBe(1);
+
+    // Reviewer finishes with answer -> terminal:
     reviewerInfo = {
       ...reviewerInfo,
       state: 'sleeping',
@@ -1754,21 +1772,23 @@ describe('R3.3 & R3.4 — Per-Invocation Lifecycle Telemetry & Combined Storage 
     expect(draftReview).toEqual({ text: 'No problems found.' });
 
     const afterReviewer = getInvocationLifecycleSummary();
-    // 2 reviewer attempts (1 failed on NO_FREE_SLOT + 1 terminal) sharing one lineageCommandId!
-    expect(afterReviewer.byRole.reviewer).toBe(2);
-    expect(afterReviewer.byState.failed).toBe(1);
-    expect(afterReviewer.byState.terminal).toBe(2); // 1 goal_judge + 1 reviewer
+    expect(afterReviewer.byRole.goal_judge).toBe(0);
+    expect(afterReviewer.byRole.reviewer).toBe(1);
+    expect(afterReviewer.byState.failed).toBe(0);
+    expect(afterReviewer.byState.terminal).toBe(1);
+    expect(afterReviewer.decisionCounts.goal_offline_template).toBe(1);
+    expect(afterReviewer.decisionCounts.reviewer_busy_or_paused).toBe(1);
     const revEvents = telemetrySnapshot().events.filter(
       (e): e is TelemetryInvocationEvent => e.kind === 'invocation' && e.role === 'reviewer'
     );
-    expect(revEvents).toHaveLength(2);
-    expect(revEvents[0]!.lineageCommandIdHash).toBe(revEvents[1]!.lineageCommandIdHash);
-    expect(revEvents[0]!.attemptIdHash).not.toBe(revEvents[1]!.attemptIdHash);
-    expect(revEvents[1]!.isRetry).toBe(true);
+    expect(revEvents).toHaveLength(1);
+    expect(revEvents[0]!.lifecycleState).toBe('terminal');
+    expect(revEvents[0]!.configuredModel).toBe('gpt-6-thinking');
+    expect(revEvents[0]!.observedModel).toBe('unknown');
     expect(draft.token).toBeTruthy();
   });
 
-  it('emits goal_judge lifecycle telemetry even with default Goal config (DEFAULT_GOAL_MODEL="z-ai/glm-5.3", reasoning="default")', async () => {
+  it('records goal_offline_template decision (0 phantom goal_judge invocations) with default Goal config on offline templates backend', async () => {
     dir = await initTempRuntime('gf-rc-r33-goal-default-');
     await saveConfig({
       ...defaultConfig(),
@@ -1814,8 +1834,15 @@ describe('R3.3 & R3.4 — Per-Invocation Lifecycle Telemetry & Combined Storage 
     });
 
     const summary = getInvocationLifecycleSummary();
-    expect(summary.byRole.goal_judge).toBe(1);
-    expect(summary.byState.terminal).toBe(1);
+    expect(summary.byRole.goal_judge).toBe(0);
+    expect(summary.totalUniqueInvocations).toBe(0);
+    expect(summary.decisionCounts.goal_offline_template).toBe(1);
+    const snap = telemetrySnapshot();
+    expect(
+      snap.orchestrationDecisions.some(
+        (d) => d.decisionKind === 'goal_offline_template' && d.reasonCode === 'offline_templates'
+      )
+    ).toBe(true);
   });
 
   it('enforces single combined 512 KiB / 14-day storage budget across BOTH events and seenInvocationKeys tombstones', async () => {
@@ -2313,6 +2340,18 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
     });
     const prime = await mintGeminiPrime(bridge.base, bridge.headers, session.id, conv, 51);
 
+    // Separate conversation for testing paused new admission rejection while keeping `conv`'s restored Prime lease
+    // completely intact & unretired for draining `bar-inflight-drain-1`!
+    const convPausedNew = randomUUID();
+    const sessionPausedNew = await createSession({
+      conversationId: convPausedNew,
+      provider: 'gemini',
+      title: 'Admission Pause New Rejection',
+      geminiSlotId: SLOT_A,
+      geminiConversationSlots: { [convPausedNew]: SLOT_A }
+    });
+    const primePausedNew = await mintGeminiPrime(bridge.base, bridge.headers, sessionPausedNew.id, convPausedNew, 52);
+
     // Stage an IN-FLIGHT barrier BEFORE pausing so we can prove delivery-ack drain still succeeds while paused!
     const primeCaller: Caller = { requestId: null, conversationId: conv, sessionId: session.id };
     const spawned = spawnAgents({
@@ -2340,6 +2379,7 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
 
     // Persist an in-flight barrier already in `result_ready` -> `delivery_intent`
     const payloadText = 'Wait barrier completed with settled worker state.';
+    const drainResultRevision = 'rev-inflight-drain-1';
     const deliveryAttemptId = 'att-inflight-drain-1';
     const priorAnchor = 'u-anchor-prev-1';
     const barrierRec = {
@@ -2370,6 +2410,8 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
         ok: true,
         wakeReason: 'all_settled',
         content: [{ type: 'text' as const, text: payloadText }],
+        resultRevision: drainResultRevision,
+        canonicalDeliveryText: payloadText,
         canonicalPayloadSha256: canonicalBarrierPayloadSha256(payloadText),
         peekedMessageIds: [],
         assembledAt: Date.now() - 5_000
@@ -2435,20 +2477,20 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
     // Trigger ledger load + hook wiring by querying snapshot after restart
     await setOperatorAdmissionsPausedNow(true, 'rc42_operator_drain');
 
-    // Re-mint Prime lease on conv so HTTP auth passes and we hit the exact admission-pause fence!
-    const primeAfterRestart = await mintGeminiPrime(restarted.base, restarted.headers, session.id, conv, 51, prime.source);
+    // Keep restored Prime lease on `conv` intact for draining `bar-inflight-drain-1`,
+    // and use `convPausedNew`'s restored Prime lease (`primePausedNew`) for new-admission rejection checks!
 
     // 3a. Blocks new durable wait barrier admission (`admissions_paused`)
     const newBarrierRes = await persistSuspendedBarrier({
-      key: mcpCallKey(conv, 'call-new-barrier-blocked'),
+      key: mcpCallKey(convPausedNew, 'call-new-barrier-blocked'),
       callId: 'call-new-barrier-blocked',
-      agentCommandId: primeAfterRestart.inputId,
+      agentCommandId: primePausedNew.inputId,
       primeRunId: spawned.runId,
-      sessionId: session.id,
-      conversationId: conv,
+      sessionId: sessionPausedNew.id,
+      conversationId: convPausedNew,
       slotId: SLOT_A,
       slotGeneration: restarted.slot.slotGeneration,
-      document: { browserId: restarted.slot.browserId, ...primeAfterRestart.source },
+      document: { browserId: restarted.slot.browserId, ...primePausedNew.source },
       sourceAssistantTurn: { messageId: 'a-2', turnId: 't-2', blocksSignature: 'sig-2' },
       mode: 'any',
       targets: [workerId],
@@ -2469,14 +2511,14 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
         token: goalDraft.token,
         sendAttemptId: 'goal-att-blocked-1',
         provider: 'gemini',
-        source: primeAfterRestart.source
+        source: prime.source
       },
       restarted.headers
     );
     expect(intentRes.status).toBe(503);
     expect(intentRes.body).toMatchObject({ authorized: false, error: 'admissions_paused' });
 
-    // 3c. Blocks new mutating `/mcp-bridge/call` (`503 admissions_paused`, executed: false)
+    // 3c. Blocks new mutating `/mcp-bridge/call` (`503 admissions_paused`, executed: false) on separate conversation
     const mutCallRes = await httpJson(
       `${restarted.base}/mcp-bridge/call`,
       'POST',
@@ -2487,7 +2529,7 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
         arguments: {
           patch: '*** Begin Patch\n*** Add File: /workspace/paused-blocked.txt\n+nope\n*** End Patch'
         },
-        ...primeAfterRestart.authority
+        ...primePausedNew.authority
       },
       restarted.headers
     );
@@ -2495,8 +2537,9 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
     expect(mutCallRes.body).toMatchObject({ error: 'admissions_paused', executed: false });
     await expect(fs.stat(path.join(workspaceDir, 'paused-blocked.txt'))).rejects.toThrow();
 
-    // 3d. Blocks new continuation commit via journal `RESUME` marker (`503 admissions_paused`)
-    const cont = await openLocalHistoryResumeNow(session.id, { targetSlotId: SLOT_A });
+    // 3d. Blocks new continuation commit via journal `RESUME` marker (`503 admissions_paused`) on separate session
+    //     so `conv` stays non-compacting for in-flight barrier drain in step 4!
+    const cont = await openLocalHistoryResumeNow(sessionPausedNew.id, { targetSlotId: SLOT_A });
     expect(cont).not.toBeNull();
     const claimed = await claimContinuationNow(cont!.token, 'cmd-resume-paused-1');
     expect(claimed).not.toBeNull();
@@ -2533,6 +2576,7 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
       document: { browserId: restarted.slot.browserId, ...prime.source },
       deliveryAttemptId,
       payloadText,
+      resultRevision: drainResultRevision,
       priorRowAnchorId: priorAnchor,
       observedPriorAssistantId: 'a-src-1',
       requireStrictProof: true
@@ -2546,6 +2590,8 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
         barrierId: 'bar-inflight-drain-1',
         conversationId: conv,
         deliveryAttemptId,
+        resultRevision: drainResultRevision,
+        sent: true,
         acceptedUserMessageId: 'u-delivered-ok-1',
         observedPayloadSha256: canonicalBarrierPayloadSha256(payloadText),
         observedPriorAssistantId: 'a-src-1',
@@ -2614,8 +2660,18 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
     expect((await getSession(session.id))?.conversationId).toBe(convA);
   });
 
-  it('handles concurrent setAdmissionsPausedNow(true) vs admission race and write faults deterministically with zero torn state', async () => {
+  it('FI-18: handles concurrent mutating admission vs setOperatorAdmissionsPausedNow(true) race and write faults deterministically at real persistence boundaries', async () => {
     dir = await initTempRuntime('gf-rc-r42-race-');
+    const workspaceDir = path.join(dir, 'ws');
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await saveConfig({
+      ...defaultConfig(),
+      readOnly: false,
+      roots: [{ name: 'workspace', path: workspaceDir }],
+      capabilities: { ...DEFAULT_CAPABILITIES, read: true, create: true, edit: true, browse: true, command: true },
+      sessions: { ...defaultConfig().sessions, record: true },
+      multiAgent: { ...defaultConfig().multiAgent, enabled: true, allowUnattributedCalls: false, autoWorktrees: false }
+    });
 
     // 1. Write fault must leave in-memory state untouched (no torn state) and keep lane healthy
     setAdmissionFenceWriteFaultHookForTests(() => {
@@ -2660,6 +2716,153 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
     const diskState = await readDurable<{ version: 1; admissionsPaused: boolean; reason: string | null }>(ADMISSION_FENCE_STATE);
     expect(diskState?.admissionsPaused).toBe(memState.admissionsPaused);
     expect(diskState?.reason).toBe(memState.reason);
+
+    // 3. ACTUAL concurrent mutating `/mcp-bridge/call` admission racing against `setOperatorAdmissionsPausedNow(true)`
+    //    gated at real persistence boundaries!
+    await setAdmissionsPausedNow(false);
+    const bridge = await startPairedBridgeWithMcp(dir, workspaceDir);
+    endpoint = bridge.endpoint;
+
+    const convRace = randomUUID();
+    const sessRace = await createSession({
+      conversationId: convRace,
+      provider: 'gemini',
+      title: 'FI-18 Concurrent Mutating Admission vs Pause',
+      geminiSlotId: SLOT_A,
+      geminiConversationSlots: { [convRace]: SLOT_A }
+    });
+    const primeRace = await mintGeminiPrime(bridge.base, bridge.headers, sessRace.id, convRace, 66);
+
+    // Hold mutating call #1 right at its parent-ledger admission fsync boundary:
+    let releaseAdmit1!: () => void;
+    let admit1Entered!: () => void;
+    const admit1EnteredPromise = new Promise<void>((resolve) => { admit1Entered = resolve; });
+    const admit1Gate = new Promise<void>((resolve) => { releaseAdmit1 = resolve; });
+    let gatedAdmit1 = false;
+    setMcpBridgeLedgerWriteFaultHookForTests(async () => {
+      if (!gatedAdmit1) {
+        gatedAdmit1 = true;
+        admit1Entered();
+        await admit1Gate;
+      }
+    });
+
+    const mutCall1Promise = httpJson(
+      `${bridge.base}/mcp-bridge/call`,
+      'POST',
+      {
+        callId: 'fi18-mut-admitting-1',
+        surface: 'core',
+        name: 'apply_patch',
+        arguments: {
+          patch: '*** Begin Patch\n*** Add File: /workspace/fi18-admitted-before-pause.txt\n+admitted before pause\n*** End Patch'
+        },
+        ...primeRace.authority
+      },
+      bridge.headers
+    );
+    await admit1EnteredPromise;
+
+    // Concurrently execute durable `setOperatorAdmissionsPausedNow(true)` while call #1 is mid-admission fsync!
+    const pauseDuringAdmit = await setOperatorAdmissionsPausedNow(true, 'fi18_pause_during_mutating_admit');
+    expect(pauseDuringAdmit.quiescence.admissionsPausedDurable).toBe(true);
+    // Quiescence MUST stay FALSE while call #1 is still in-flight!
+    expect(pauseDuringAdmit.quiescence.quiescent).toBe(false);
+    expect(pauseDuringAdmit.quiescence.inFlightAuthorityOperations).toBeGreaterThanOrEqual(1);
+
+    // A competing new mutating admission arriving right after pause MUST fail closed `503 admissions_paused` (0 disk write)!
+    const mutCall2Res = await httpJson(
+      `${bridge.base}/mcp-bridge/call`,
+      'POST',
+      {
+        callId: 'fi18-mut-blocked-after-pause',
+        surface: 'core',
+        name: 'apply_patch',
+        arguments: {
+          patch: '*** Begin Patch\n*** Add File: /workspace/fi18-blocked-after-pause.txt\n+must never exist\n*** End Patch'
+        },
+        ...primeRace.authority
+      },
+      bridge.headers
+    );
+    expect(mutCall2Res.status).toBe(503);
+    expect(mutCall2Res.body).toMatchObject({ error: 'admissions_paused', executed: false });
+    await expect(fs.stat(path.join(workspaceDir, 'fi18-blocked-after-pause.txt'))).rejects.toThrow();
+
+    // Release call #1's admission fsync -> Core MCP defense-in-depth refuses mutation under active pause
+    // (0 file written) and call #1 settles cleanly so quiescence becomes true!
+    setMcpBridgeLedgerWriteFaultHookForTests(null);
+    releaseAdmit1();
+    const mutCall1Res = await mutCall1Promise;
+    expect(mutCall1Res.status).toBe(200);
+    expect(mutCall1Res.body.isError).toBe(true);
+    await expect(fs.stat(path.join(workspaceDir, 'fi18-admitted-before-pause.txt'))).rejects.toThrow();
+
+    await vi.waitFor(() => {
+      expect(getSystemQuiescenceStatus().quiescent).toBe(true);
+    });
+
+    // 4. Reverse persistence-boundary race: hold `admission-fence.json` write during `setOperatorAdmissionsPausedNow(true)`
+    //    while a mutating call races concurrently; fence write lands cleanly with zero torn state and blocks subsequent calls!
+    await setOperatorAdmissionsPausedNow(false);
+    let releasePauseFence!: () => void;
+    let pauseFenceEntered!: () => void;
+    const pauseFenceEnteredPromise = new Promise<void>((resolve) => { pauseFenceEntered = resolve; });
+    const pauseFenceGate = new Promise<void>((resolve) => { releasePauseFence = resolve; });
+    let gatedPauseFence = false;
+    setAdmissionFenceWriteFaultHookForTests(async () => {
+      if (!gatedPauseFence) {
+        gatedPauseFence = true;
+        pauseFenceEntered();
+        await pauseFenceGate;
+      }
+    });
+
+    const pauseRacePromise = setOperatorAdmissionsPausedNow(true, 'fi18_pause_write_race');
+    await pauseFenceEnteredPromise;
+    expect(isAdmissionsPausedDurable()).toBe(false);
+    // Call arriving before durable pause commits executes cleanly:
+    const mutBeforePauseCommit = await httpJson(
+      `${bridge.base}/mcp-bridge/call`,
+      'POST',
+      {
+        callId: 'fi18-mut-before-pause-commits',
+        surface: 'core',
+        name: 'apply_patch',
+        arguments: {
+          patch: '*** Begin Patch\n*** Add File: /workspace/fi18-before-pause-commits.txt\n+written before pause committed\n*** End Patch'
+        },
+        ...primeRace.authority
+      },
+      bridge.headers
+    );
+    expect(mutBeforePauseCommit.status).toBe(200);
+    expect((await fs.readFile(path.join(workspaceDir, 'fi18-before-pause-commits.txt'), 'utf8')).trim()).toBe('written before pause committed');
+
+    setAdmissionFenceWriteFaultHookForTests(null);
+    releasePauseFence();
+    const pauseRaceSnap = await pauseRacePromise;
+    expect(pauseRaceSnap.quiescence.admissionsPausedDurable).toBe(true);
+    expect(pauseRaceSnap.quiescence.quiescent).toBe(true);
+
+    // Subsequent mutating call strictly blocked 503 admissions_paused:
+    const mutAfterPauseCommit = await httpJson(
+      `${bridge.base}/mcp-bridge/call`,
+      'POST',
+      {
+        callId: 'fi18-mut-after-pause-commits',
+        surface: 'core',
+        name: 'apply_patch',
+        arguments: {
+          patch: '*** Begin Patch\n*** Add File: /workspace/fi18-after-pause-commits.txt\n+blocked\n*** End Patch'
+        },
+        ...primeRace.authority
+      },
+      bridge.headers
+    );
+    expect(mutAfterPauseCommit.status).toBe(503);
+    expect(mutAfterPauseCommit.body).toMatchObject({ error: 'admissions_paused', executed: false });
+    await expect(fs.stat(path.join(workspaceDir, 'fi18-after-pause-commits.txt'))).rejects.toThrow();
   });
 
   it('keeps getSystemQuiescenceStatus().quiescent === false until Goal unknowns/intents, pending consumption witnesses, and busy writer lanes are ALL clear', async () => {

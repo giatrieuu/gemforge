@@ -7375,6 +7375,11 @@ const HANDLERS = {
         conversationId: String(message.conversationId || ''),
         deliveryAttemptId: String(message.deliveryAttemptId || ''),
         payloadText: String(message.payloadText || ''),
+        ...(typeof message.resultRevision === 'string' && message.resultRevision ? { resultRevision: message.resultRevision } : {}),
+        ...(message.deliveryMode === 'canonical' || message.deliveryMode === 'archived' ? { deliveryMode: message.deliveryMode } : {}),
+        ...(typeof message.expectedCanonicalPayloadSha256 === 'string' && message.expectedCanonicalPayloadSha256
+          ? { expectedCanonicalPayloadSha256: message.expectedCanonicalPayloadSha256 }
+          : {}),
         ...(typeof message.priorRowAnchorId === 'string' && message.priorRowAnchorId ? { priorRowAnchorId: message.priorRowAnchorId } : {}),
         observedPriorAssistantId: typeof message.observedPriorAssistantId === 'string' && message.observedPriorAssistantId
           ? message.observedPriorAssistantId
@@ -7406,6 +7411,7 @@ const HANDLERS = {
         barrierId: String(message.barrierId || ''),
         conversationId: String(message.conversationId || ''),
         deliveryAttemptId: String(message.deliveryAttemptId || ''),
+        ...(typeof message.resultRevision === 'string' && message.resultRevision ? { resultRevision: message.resultRevision } : {}),
         source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch },
         ...(message.sent === true
           ? {

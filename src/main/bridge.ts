@@ -82,25 +82,33 @@ import {
   cancelPrimeTransfer as cancelSwarmPrimeTransfer,
   commitPrimeTransfer as commitSwarmPrimeTransfer,
   freezePrimeTransfer as freezeSwarmPrimeTransfer,
+  getSwarmAuthorityStoreHealth,
   hasSwarmPersistSink,
   isSwarmCriticalPersistIdle,
   isWorkerGenerationAdmitting,
   retryClosingWorkerGenerations,
   setWorkerClosureDrainHooks,
-  thawPrimeTransfer as thawSwarmPrimeTransfer
+  thawPrimeTransfer as thawSwarmPrimeTransfer,
+  verifySwarmAuthorityStoreHealthNow
 } from './agents.js';
 import {
   abortBarrierDeliveryPreClickNow,
   activeBarrierCount,
   armBarrierDeliveryIntentNow,
+  BarrierCrossFileConflictError,
   barrierRollbackQuiescenceStatus,
   cancelBarrierForConversationNow,
+  canonicalBarrierPayloadSha256,
   claimBarrierForDeliveryNow,
   confirmBarrierDeliveryNow,
+  ensureBarrierAgentProvidersRegistered,
   estimatedBarrierSidecarBytes,
+  formatCanonicalBarrierDeliveryText,
   getBarrierById,
   getBarrierByParentKey,
   getBarrierForConversation,
+  getBarrierSidecarStoreHealth,
+  isBarrierSidecarHealthy,
   isBarrierWriteLaneIdle,
   isDurableWaitBarriersEnabled,
   isMcpBridgeKeyPinnedByBarrier,
@@ -118,15 +126,20 @@ import {
   resetBarriersForTests,
   setBarrierHostHooks,
   startRestoredBarrierWatchers,
+  type BarrierAuthorizedArchivedDelivery,
   type BarrierConsumptionReconciliation,
+  type BarrierDeliveryMode,
   type BarrierDeliveryWitness,
   type BarrierParentCommitMeta,
   type BarrierParentCommitResult,
+  type BarrierPinnedPriorOutput,
   type BarrierSourceAssistantTurn,
+  type BarrierWitnessEntry,
   type DurableWaitBarrierRecord
 } from './mcp-bridge-barriers.js';
 import {
   ensureAdmissionFenceLoaded,
+  getAdmissionFenceStoreHealth,
   isAdmissionFenceWriteLaneIdle,
   isAdmissionsPaused,
   isAdmissionsPausedDurable,
@@ -186,6 +199,8 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { isDeepStrictEqual } from 'node:util';
 import http from 'node:http';
 import type {
+  AuthoritativeStoreHealth,
+  AuthoritativeStoreHealthStatus,
   BridgeStatus,
   CompanionDiagnostics,
   CompanionEnvironment,
@@ -195,7 +210,8 @@ import type {
   GhostBrowserStatus,
   OperatorRecoveryConsumptionItem,
   OperatorRecoverySnapshot,
-  SystemQuiescenceStatus
+  SystemQuiescenceStatus,
+  WatermarkCapacityDiagnostics
 } from '../shared/types.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_BACKOFF_MS, BROWSER_PICKUP_MAX_ATTEMPTS, BROWSER_PICKUP_SLOW_MS, browserPickupDelay, recoveryBusyMs } from '../shared/recovery.js';
 import { CHAT_ACTIVE_MS, CHAT_SILENCE_MS, continuationMarkerOf, isReasoningEffort, normalizedToolOutcome, toolCallSummary, unescapeMarkdown,
@@ -226,11 +242,13 @@ import {
   REQUEST_TIMEOUT_MS,
   goalDraftOwner,
   goalKeyPresent,
+  getGoalSendIntentStoreHealth,
   goalSendQuiescenceCounts,
   goalUnknownSendFor,
   invalidateGoalSendIntentDocument,
   listUnresolvedGoalSendIntents,
   reconcileUnknownGoalSendNow,
+  restoreGoalSendIntentsNow,
   setGoalAdmissionPausedChecker,
   updateGoalSendAuthorityOutcomeNow,
   type GoalDraftSource,
@@ -346,6 +364,7 @@ import { ownCoreHint,
   agentConversation,
   agentForConversation,
   agentInfoForOwnedConversation,
+  listRevivableWorkerConversations,
   liveAgentForOwnedConversation,
   primeForOwnedConversation,
   agentForOwnedConversation,
@@ -400,7 +419,7 @@ import { ownCoreHint,
   workerRevivalNativeSendIntent,
   type WorkerRevival
 } from './agents.js';
-import { reviewWaitUntil } from './goal-reviewer.js';
+import { observeReviewerAccepted, reviewWaitUntil } from './goal-reviewer.js';
 import { lookupWorkerWorkspace, validateWorkerWorkspaceLease } from './worktrees/index.js';
 import {
   abortContinuation,
@@ -729,6 +748,8 @@ interface Command {
   wasHeldByGeminiSlot?: boolean;
   /** Timestamp when a previously held unclaimed Gemini worker first became unblocked. Memory only. */
   unblockedAt?: number;
+  /** Normalized SHA-256 of the prompt text handed out by `/commands/redeem` (P0-2). Memory only. */
+  dispatchedPromptSha256?: string | null;
   /**
    * How far opening this chat got, for the message when it runs out of time. Memory only, and
    * only step names and times: never text, titles or addresses. `opened` says who was asked to
@@ -834,6 +855,7 @@ interface GeminiBridgeWorkerLease {
   document: GeminiBridgeDocument;
   agent: string;
   runId: string;
+  generationSeq?: number;
 }
 
 /**
@@ -1019,6 +1041,8 @@ interface RetiredAuthorityWatermark {
   retiredBeforeGenerationSeq: number;
   retiredBeforeDeliveredAt?: number;
   retiredCommandIds: string[];
+  /** Optional worker generation sequence per retired commandId for safe generation-covered compaction (Gate FP-D). */
+  retiredCommandGenerations?: Record<string, number>;
   updatedAt: number;
 }
 
@@ -1031,6 +1055,11 @@ interface McpBridgeCallRecord {
   callId: string;
   requestId: string;
   state: 'admitted' | 'completed';
+  /** Surface and tool name bound at admission for canonical pinned prior-output formatting (Gate FP-B). */
+  surface?: SurfaceId;
+  toolName?: string;
+  /** Durable wait barrier ID attached to this admitted parent record (for cross-file consistency check). */
+  barrierId?: string;
   /** Conversation owning this call for active-session eviction protection. */
   conversationId?: string;
   /** Local session owning a mutating call for cross-conversation replay/conflict fencing. */
@@ -1313,7 +1342,16 @@ function mintGeminiPrimeLease(
   const nextGenerationSeq = (existing?.generationSeq ?? 0) + 1;
   if (existing) {
     const retiredSessionId = existing.sessionId ?? session?.id ?? '';
-    recordRetiredAuthorityWatermark(
+    const capCheck = checkWatermarkRetirementCapacity({
+      conversationId: conversation,
+      authorityKind: 'prime',
+      commandId: existing.commandId
+    });
+    if (!capCheck.ok) {
+      logWarn(`bridge: refusing Gemini Prime lease rotation for ${conversation} (${commandId}) — ${capCheck.reason}`);
+      return false;
+    }
+    const recorded = recordRetiredAuthorityWatermark(
       retiredSessionId,
       conversation,
       'prime',
@@ -1321,7 +1359,10 @@ function mintGeminiPrimeLease(
       existing.commandId,
       existing.deliveredAt
     );
-    // FC-07 / R4.1: Durably persist the retired authority watermark into `mcp-bridge-calls.json`
+    if (!recorded.ok) {
+      return false;
+    }
+    // FC-07 / R4.1 / FP-D: Durably persist the retired authority watermark into `mcp-bridge-calls.json`
     // so an immediate cold restart preserves retirement proof across receipt pruning.
     void retireGeminiAuthorityGenerationNow(
       retiredSessionId,
@@ -1330,7 +1371,15 @@ function mintGeminiPrimeLease(
       nextGenerationSeq,
       existing.commandId,
       existing.deliveredAt
-    ).catch(() => undefined);
+    ).catch((err) => {
+      const detail = err instanceof Error && err.message ? err.message : 'prime_retirement_persist_failed';
+      logWarn(
+        `bridge: failed to durably persist Prime authority retirement for ${conversation} (${existing.commandId}) — ${detail}`
+      );
+      if (parentLedgerStoreStatus !== 'unreadable' && parentLedgerStoreStatus !== 'malformed') {
+        setParentLedgerStoreHealth('persistence_ambiguous', `prime_retirement_persist_failed:${detail}`.slice(0, 160));
+      }
+    });
   }
   geminiPrimeLeases.delete(conversation);
   geminiPrimeLeases.set(conversation, {
@@ -1364,10 +1413,17 @@ function mintGeminiPrimeLease(
 function authorizeGeminiBridgeSession(conversation: string, commandId: string | undefined,
   source: GeminiBridgeDocument | undefined): GeminiBridgeAuthority | null {
   if (!commandId || !source) return null;
-  if (agentInfoForOwnedConversation(conversation)?.role === 'worker') {
-    if (isGeminiAuthorityRetired(conversation, commandId, undefined)) return null;
+  const workerOwner = agentInfoForOwnedConversation(conversation);
+  if (workerOwner?.role === 'worker') {
+    const receiptLease = receiptFor(commandId)?.geminiLease;
+    const effectiveGenSeq = receiptLease?.generationSeq ?? workerOwner.assignmentSeq;
+    if (isGeminiAuthorityRetired(conversation, commandId, effectiveGenSeq)) return null;
     const lease = geminiWorkerLease(conversation, commandId, source);
-    return lease ? { kind: 'worker', lease } : null;
+    if (!lease) return null;
+    if (lease.generationSeq !== undefined && isGeminiAuthorityRetired(conversation, commandId, lease.generationSeq)) {
+      return null;
+    }
+    return { kind: 'worker', lease };
   }
   if (isWorkerConversation(conversation) || retiredWorkerForConversation(conversation) !== null) return null;
   const lease = geminiPrimeLeases.get(conversation);
@@ -1899,6 +1955,348 @@ const retiredAuthorityWatermarks = new Map<string, RetiredAuthorityWatermark>();
 const persistedRetiredAuthorityWatermarks = new Map<string, RetiredAuthorityWatermark>();
 let mcpBridgeLedgerWriteFaultHookForTests: ((snapRev: number, includedKeys: ReadonlySet<string>) => Promise<void> | void) | null = null;
 
+// Gate FP-E1: Authoritative parent ledger store health tracking.
+let parentLedgerStoreStatus: AuthoritativeStoreHealthStatus = 'not_loaded';
+let parentLedgerStoreReason: string | null = 'not_loaded';
+let parentLedgerStoreUpdatedAt = Date.now();
+
+function setParentLedgerStoreHealth(status: AuthoritativeStoreHealthStatus, reason: string | null): void {
+  parentLedgerStoreStatus = status;
+  parentLedgerStoreReason = reason;
+  parentLedgerStoreUpdatedAt = Date.now();
+}
+
+export function isParentLedgerHealthy(): boolean {
+  return parentLedgerStoreStatus === 'absent_empty' || parentLedgerStoreStatus === 'loaded_valid';
+}
+
+export function getParentLedgerStoreHealth(): AuthoritativeStoreHealth {
+  return {
+    store: 'parentLedger',
+    status: parentLedgerStoreStatus,
+    healthy: isParentLedgerHealthy(),
+    reason: parentLedgerStoreReason,
+    updatedAt: parentLedgerStoreUpdatedAt
+  };
+}
+
+export function setParentLedgerStoreHealthForTests(
+  status: AuthoritativeStoreHealthStatus,
+  reason: string | null = status === 'absent_empty' || status === 'loaded_valid' ? null : status
+): void {
+  setParentLedgerStoreHealth(status, reason);
+  if (status === 'not_loaded') {
+    mcpBridgeLedgerLoaded = null;
+  }
+}
+
+export function getAllAuthoritativeStoreHealth(): Record<
+  'parentLedger' | 'barrierSidecar' | 'admissionFence' | 'goalSendIntents' | 'swarmAuthority',
+  AuthoritativeStoreHealth
+> {
+  return {
+    parentLedger: getParentLedgerStoreHealth(),
+    barrierSidecar: getBarrierSidecarStoreHealth(),
+    admissionFence: getAdmissionFenceStoreHealth(),
+    goalSendIntents: getGoalSendIntentStoreHealth(),
+    swarmAuthority: getSwarmAuthorityStoreHealth()
+  };
+}
+
+function checkRequiredAuthoritativeStoresHealthy(): {
+  ok: boolean;
+  reason?: string;
+  store?: string;
+  status?: AuthoritativeStoreHealthStatus;
+} {
+  const all = getAllAuthoritativeStoreHealth();
+  for (const health of Object.values(all)) {
+    if (!health.healthy) {
+      return {
+        ok: false,
+        reason: `authoritative_store_unhealthy:${health.store}:${health.status}`,
+        store: health.store,
+        status: health.status
+      };
+    }
+  }
+  return { ok: true };
+}
+
+// Gate FP-C: Active app-dispatched Prime & Worker invocation attempt lineage tracker.
+interface ActiveAppInvocationAttempt {
+  invocationAttemptId: string;
+  lineageCommandId: string;
+  ownerTag?: string;
+  conversationId: string;
+  scopeId: string;
+  role: 'prime' | 'gemini_worker' | 'gpt_worker';
+  provider: 'gemini' | 'chatgpt' | 'local';
+  sessionId?: string;
+  workerId?: string;
+  configuredModel?: string | null;
+  configuredEffort?: string | null;
+  slotId?: string;
+  tier?: 'pro' | 'ultra' | 'education' | 'chatgpt_plus' | 'chatgpt_pro' | 'unknown';
+  isRetry?: boolean;
+  canonicalTurnId?: string;
+  acceptedUserMessageId?: string | null;
+  promptSha256?: string | null;
+  matchedUserMessageId?: string | null;
+  dispatchedAt: number;
+  settled: boolean;
+}
+
+function normalizeAppPromptSha256(text: string | null | undefined): string | null {
+  if (typeof text !== 'string') return null;
+  const normalized = text
+    .normalize('NFKC')
+    .replace(/[\u0000\u200B-\u200D\u2060\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) return null;
+  return createHash('sha256').update(normalized, 'utf8').digest('hex');
+}
+
+const MAX_TRACKED_APP_ATTEMPTS = 512;
+const activeAppAttemptsByKey = new Map<string, ActiveAppInvocationAttempt>();
+const latestAppAttemptByConv = new Map<string, ActiveAppInvocationAttempt>();
+const appAttemptByCanonicalTurn = new Map<string, ActiveAppInvocationAttempt>();
+const appDispatchCountsByCommandId = new Map<string, number>();
+
+function pruneTrackedAppAttempts(): void {
+  while (activeAppAttemptsByKey.size > MAX_TRACKED_APP_ATTEMPTS) {
+    const oldestKey = activeAppAttemptsByKey.keys().next().value;
+    if (!oldestKey) break;
+    activeAppAttemptsByKey.delete(oldestKey);
+  }
+  while (latestAppAttemptByConv.size > MAX_TRACKED_APP_ATTEMPTS) {
+    const oldestConv = latestAppAttemptByConv.keys().next().value;
+    if (!oldestConv) break;
+    latestAppAttemptByConv.delete(oldestConv);
+  }
+  while (appAttemptByCanonicalTurn.size > MAX_TRACKED_APP_ATTEMPTS * 2) {
+    const oldestTurn = appAttemptByCanonicalTurn.keys().next().value;
+    if (!oldestTurn) break;
+    appAttemptByCanonicalTurn.delete(oldestTurn);
+  }
+  while (appDispatchCountsByCommandId.size > MAX_TRACKED_APP_ATTEMPTS * 2) {
+    const oldestCmd = appDispatchCountsByCommandId.keys().next().value;
+    if (!oldestCmd) break;
+    appDispatchCountsByCommandId.delete(oldestCmd);
+  }
+}
+
+function resetAppInvocationAttemptTracking(): void {
+  activeAppAttemptsByKey.clear();
+  latestAppAttemptByConv.clear();
+  appAttemptByCanonicalTurn.clear();
+  appDispatchCountsByCommandId.clear();
+}
+
+function noteAppInvocationDispatched(params: {
+  conversationId: string;
+  lineageCommandId: string;
+  ownerTag?: string;
+  role: 'prime' | 'gemini_worker' | 'gpt_worker';
+  provider: 'gemini' | 'chatgpt' | 'local';
+  sessionId?: string;
+  workerId?: string;
+  configuredModel?: string | null;
+  configuredEffort?: string | null;
+  slotId?: string;
+  tier?: 'pro' | 'ultra' | 'education' | 'chatgpt_plus' | 'chatgpt_pro' | 'unknown';
+  state?: 'dispatched' | 'accepted';
+  invocationAttemptId?: string;
+  acceptedUserMessageId?: string | null;
+  promptSha256?: string | null;
+}): ActiveAppInvocationAttempt {
+  const attemptKey = `${params.conversationId}\0${params.lineageCommandId}`;
+  const existing = activeAppAttemptsByKey.get(attemptKey);
+  const cleanAcceptedUserMessageId =
+    typeof params.acceptedUserMessageId === 'string' && params.acceptedUserMessageId.trim()
+      ? params.acceptedUserMessageId.trim()
+      : null;
+  const cleanPromptSha256 =
+    typeof params.promptSha256 === 'string' && /^[0-9a-f]{64}$/i.test(params.promptSha256.trim())
+      ? params.promptSha256.trim().toLowerCase()
+      : null;
+  // Reuse the same invocationAttemptId ONLY if this is the exact same unsettled dispatch/owner (e.g. claim -> ack);
+  // any genuine new dispatch/retry (different owner or previously settled attempt) mints a fresh invocationAttemptId!
+  const sameOwnerReplay = Boolean(
+    existing &&
+    !existing.settled &&
+    (!params.ownerTag || !existing.ownerTag || existing.ownerTag === params.ownerTag) &&
+    (!params.invocationAttemptId || existing.invocationAttemptId === params.invocationAttemptId)
+  );
+  let attempt: ActiveAppInvocationAttempt;
+  if (sameOwnerReplay && existing) {
+    attempt = existing;
+    if (params.ownerTag && !attempt.ownerTag) attempt.ownerTag = params.ownerTag;
+    if (params.sessionId && !attempt.sessionId) attempt.sessionId = params.sessionId;
+    if (params.slotId && !attempt.slotId) attempt.slotId = params.slotId;
+    if (params.tier && (!attempt.tier || attempt.tier === 'unknown')) attempt.tier = params.tier;
+    if (params.configuredModel && !attempt.configuredModel) attempt.configuredModel = params.configuredModel;
+    if (params.configuredEffort && !attempt.configuredEffort) attempt.configuredEffort = params.configuredEffort;
+    if (cleanAcceptedUserMessageId && !attempt.acceptedUserMessageId) {
+      attempt.acceptedUserMessageId = cleanAcceptedUserMessageId;
+    }
+    if (cleanPromptSha256 && !attempt.promptSha256) {
+      attempt.promptSha256 = cleanPromptSha256;
+    }
+  } else {
+    const count = (appDispatchCountsByCommandId.get(params.lineageCommandId) ?? 0) + 1;
+    appDispatchCountsByCommandId.set(params.lineageCommandId, count);
+    attempt = {
+      invocationAttemptId: params.invocationAttemptId?.trim() || randomUUID(),
+      lineageCommandId: params.lineageCommandId,
+      ...(params.ownerTag ? { ownerTag: params.ownerTag } : {}),
+      conversationId: params.conversationId,
+      scopeId: params.conversationId,
+      role: params.role,
+      provider: params.provider,
+      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      ...(params.workerId ? { workerId: params.workerId } : {}),
+      configuredModel: params.configuredModel ?? null,
+      configuredEffort: params.configuredEffort ?? null,
+      ...(params.slotId ? { slotId: params.slotId } : {}),
+      tier: params.tier ?? 'unknown',
+      isRetry: count > 1,
+      ...(cleanAcceptedUserMessageId ? { acceptedUserMessageId: cleanAcceptedUserMessageId } : {}),
+      ...(cleanPromptSha256 ? { promptSha256: cleanPromptSha256 } : {}),
+      dispatchedAt: Date.now(),
+      settled: false
+    };
+    activeAppAttemptsByKey.set(attemptKey, attempt);
+  }
+  latestAppAttemptByConv.set(params.conversationId, attempt);
+  pruneTrackedAppAttempts();
+  recordInvocationLifecycle({
+    role: attempt.role,
+    provider: attempt.provider,
+    state: params.state ?? 'dispatched',
+    scopeId: attempt.scopeId,
+    conversationId: attempt.conversationId,
+    ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}),
+    ...(attempt.workerId ? { workerId: attempt.workerId } : {}),
+    invocationAttemptId: attempt.invocationAttemptId,
+    lineageCommandId: attempt.lineageCommandId,
+    ...(attempt.isRetry ? { isRetry: true } : {}),
+    configuredModel: attempt.configuredModel ?? 'unknown',
+    configuredEffort: attempt.configuredEffort ?? 'unknown',
+    ...(attempt.slotId ? { slotId: attempt.slotId } : {}),
+    tier: attempt.tier ?? 'unknown'
+  });
+  return attempt;
+}
+
+function noteAppInvocationFailed(
+  conversationId: string | null | undefined,
+  lineageCommandId: string,
+  role: 'prime' | 'gemini_worker' | 'gpt_worker',
+  provider: 'gemini' | 'chatgpt' | 'local'
+): void {
+  if (!conversationId) return;
+  const attempt = activeAppAttemptsByKey.get(`${conversationId}\0${lineageCommandId}`);
+  if (!attempt || attempt.settled) return;
+  attempt.settled = true;
+  recordInvocationLifecycle({
+    role: attempt.role || role,
+    provider: attempt.provider || provider,
+    state: 'failed',
+    scopeId: attempt.scopeId,
+    conversationId: attempt.conversationId,
+    ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}),
+    ...(attempt.workerId ? { workerId: attempt.workerId } : {}),
+    invocationAttemptId: attempt.invocationAttemptId,
+    lineageCommandId: attempt.lineageCommandId,
+    ...(attempt.isRetry ? { isRetry: true } : {}),
+    configuredModel: attempt.configuredModel ?? 'unknown',
+    configuredEffort: attempt.configuredEffort ?? 'unknown',
+    ...(attempt.slotId ? { slotId: attempt.slotId } : {}),
+    tier: attempt.tier ?? 'unknown'
+  });
+}
+
+function clearUnsettledAppAttemptOnManualUserTurn(conversationId: string): void {
+  const latest = latestAppAttemptByConv.get(conversationId);
+  if (latest && !latest.settled && !latest.canonicalTurnId) {
+    latestAppAttemptByConv.delete(conversationId);
+  }
+}
+
+/**
+ * P0-2: Matches an echoed `user_message` (`authoredNow: true` set by `extension/content.js::rememberUserSend`)
+ * against the conversation's active unsettled app-dispatched attempt so app sends (desktop input, Goal,
+ * worker bootstrap/revival, resume) are NEVER mistaken for manual interjections and double-counted.
+ * Genuine manual user messages (different messageId after match, mismatched prompt hash, or after settlement)
+ * return false so they still clear unsettled attempts and cancel wait barriers.
+ */
+function isEchoOfActiveAppAttempt(conversationId: string, obs: ChatObservation): boolean {
+  const attempt = latestAppAttemptByConv.get(conversationId);
+  if (!attempt || attempt.settled || attempt.canonicalTurnId) return false;
+  const obsMsgId = typeof obs.messageId === 'string' && obs.messageId.trim() ? obs.messageId.trim() : null;
+  const obsText = typeof obs.text === 'string' ? obs.text : '';
+  const matchesPromptHash = (): boolean => {
+    if (!attempt.promptSha256 || !obsText) return false;
+    const unwrapped = userPromptText(obsText);
+    const unescaped = unescapeMarkdown(obsText);
+    const unwrappedUnescaped = unescaped !== obsText ? userPromptText(unescaped) : null;
+    const candidates = [obsText, unwrapped, unescaped, unwrappedUnescaped];
+    return candidates.some((candidate) => candidate && normalizeAppPromptSha256(candidate) === attempt.promptSha256);
+  };
+  if (obsMsgId) {
+    if (attempt.acceptedUserMessageId && obsMsgId === attempt.acceptedUserMessageId) {
+      attempt.matchedUserMessageId = obsMsgId;
+      return true;
+    }
+    if (attempt.matchedUserMessageId && obsMsgId === attempt.matchedUserMessageId) {
+      return true;
+    }
+    if (attempt.matchedUserMessageId) {
+      return false;
+    }
+  } else if (attempt.matchedUserMessageId) {
+    return matchesPromptHash();
+  }
+  if (attempt.promptSha256) {
+    if (matchesPromptHash()) {
+      attempt.matchedUserMessageId = obsMsgId ?? '__matched__';
+      return true;
+    }
+    return false;
+  }
+  if (!attempt.acceptedUserMessageId) {
+    attempt.matchedUserMessageId = obsMsgId ?? '__matched__';
+    return true;
+  }
+  return false;
+}
+
+function matchActiveAppAttemptForTurnEnd(
+  conversationId: string,
+  canonicalTurnId: string,
+  role: 'prime' | 'gemini_worker' | 'gpt_worker',
+  provider: 'gemini' | 'chatgpt' | 'local'
+): ActiveAppInvocationAttempt | null {
+  const turnKey = `${conversationId}\0${canonicalTurnId}`;
+  const alreadyJoined = appAttemptByCanonicalTurn.get(turnKey);
+  if (alreadyJoined) return alreadyJoined;
+  const latest = latestAppAttemptByConv.get(conversationId);
+  if (
+    latest &&
+    !latest.settled &&
+    (!latest.canonicalTurnId || latest.canonicalTurnId === canonicalTurnId) &&
+    latest.role === role &&
+    latest.provider === provider
+  ) {
+    return latest;
+  }
+  return null;
+}
+
 export function setMcpBridgeLedgerWriteFaultHookForTests(
   hook: ((snapRev: number, includedKeys: ReadonlySet<string>) => Promise<void> | void) | null
 ): void {
@@ -1908,7 +2306,7 @@ export function setMcpBridgeLedgerWriteFaultHookForTests(
 function recordIsUnknownOutcome(record: McpBridgeCallRecord | undefined): boolean {
   if (!record || record.state !== 'completed' || !record.response) return false;
   const body = record.response.body as Record<string, unknown> | null;
-  return record.response.status === 409 && body?.['error'] === 'call_outcome_unknown';
+  return (record.response.status === 409 || record.response.status === 503) && body?.['error'] === 'call_outcome_unknown';
 }
 
 function recordHasPendingConsumption(record: McpBridgeCallRecord | undefined): boolean {
@@ -1919,39 +2317,295 @@ function retiredWatermarkKey(conversationId: string, authorityKind: 'prime' | 'w
   return `${authorityKind}:${conversationId}`;
 }
 
+function cloneRetiredAuthorityWatermark(wm: RetiredAuthorityWatermark): RetiredAuthorityWatermark {
+  return {
+    ...wm,
+    retiredCommandIds: [...wm.retiredCommandIds],
+    ...(wm.retiredCommandGenerations ? { retiredCommandGenerations: { ...wm.retiredCommandGenerations } } : {})
+  };
+}
+
 function syncPersistedRetiredAuthorityWatermarks(
   watermarks: Record<string, RetiredAuthorityWatermark> | undefined
 ): void {
   persistedRetiredAuthorityWatermarks.clear();
   if (!watermarks) return;
   for (const [wmKey, wm] of Object.entries(watermarks)) {
-    persistedRetiredAuthorityWatermarks.set(wmKey, {
-      ...wm,
-      retiredCommandIds: [...wm.retiredCommandIds]
-    });
+    persistedRetiredAuthorityWatermarks.set(wmKey, cloneRetiredAuthorityWatermark(wm));
   }
 }
 
+/**
+ * Gate FP-D: Returns ONLY command IDs inside `wm` that are proven superseded by a stronger
+ * retained durable fence covering ALL entry points (strictly worker generation-scoped commands
+ * strictly `< effectiveRetiredBeforeSeq`, never unscoped or Prime command IDs!).
+ */
+function findSafelyCompactableWorkerCommandIds(
+  wm: RetiredAuthorityWatermark,
+  effectiveRetiredBeforeSeq: number
+): Set<string> {
+  const compactable = new Set<string>();
+  if (wm.authorityKind !== 'worker' || effectiveRetiredBeforeSeq <= 0 || !wm.retiredCommandGenerations) {
+    return compactable;
+  }
+  for (const cmdId of wm.retiredCommandIds) {
+    const cmdSeq = wm.retiredCommandGenerations[cmdId];
+    if (typeof cmdSeq !== 'number' || !Number.isSafeInteger(cmdSeq) || cmdSeq <= 0 || cmdSeq >= effectiveRetiredBeforeSeq) {
+      continue;
+    }
+    // Never compact if any live command receipt for this command lacks a strictly covered generationSeq.
+    const liveReceipt = commandReceipts.find((r) => r.id === cmdId && r.conversationId === wm.conversationId);
+    if (liveReceipt?.geminiLease && (liveReceipt.geminiLease.generationSeq === undefined || liveReceipt.geminiLease.generationSeq >= effectiveRetiredBeforeSeq)) {
+      continue;
+    }
+    // Never compact if any live parent ledger record depends on this commandId without an authorityGenerationSeq < seq.
+    let unscopedDependent = false;
+    for (const rec of mcpBridgeCallRecords.values()) {
+      if (rec.conversationId !== wm.conversationId || rec.agentCommandId !== cmdId) continue;
+      if (typeof rec.authorityGenerationSeq !== 'number' || rec.authorityGenerationSeq >= effectiveRetiredBeforeSeq) {
+        unscopedDependent = true;
+        break;
+      }
+    }
+    if (unscopedDependent) continue;
+    compactable.add(cmdId);
+  }
+  return compactable;
+}
+
+/**
+ * Computes capacity headroom reserved for ALREADY-ADMITTED active commands/authorities so
+ * existing admitted work can ALWAYS finish and safely retire even when new admissions hit the ceiling.
+ */
+function collectReservedWatermarkCapacity(): {
+  reservedNewWatermarkKeys: Set<string>;
+  reservedCommandIdsByWmKey: Map<string, Set<string>>;
+} {
+  const reservedNewWatermarkKeys = new Set<string>();
+  const reservedCommandIdsByWmKey = new Map<string, Set<string>>();
+
+  const reserve = (conversationId: string, authorityKind: 'prime' | 'worker', commandId?: string | null): void => {
+    if (!conversationId) return;
+    const wmKey = retiredWatermarkKey(conversationId, authorityKind);
+    const existingWm = retiredAuthorityWatermarks.get(wmKey);
+    if (!existingWm) {
+      reservedNewWatermarkKeys.add(wmKey);
+    }
+    if (commandId && commandId.trim()) {
+      const cleanCmd = commandId.trim();
+      if (!existingWm?.retiredCommandIds.includes(cleanCmd)) {
+        let set = reservedCommandIdsByWmKey.get(wmKey);
+        if (!set) {
+          set = new Set<string>();
+          reservedCommandIdsByWmKey.set(wmKey, set);
+        }
+        set.add(cleanCmd);
+      }
+    }
+  };
+
+  for (const [conv, lease] of geminiPrimeLeases) {
+    if (geminiPrimeLeaseValid(lease)) {
+      reserve(conv, 'prime', lease.commandId);
+    }
+  }
+  for (const worker of listRevivableWorkerConversations()) {
+    if (normalizeChatProvider(worker.provider) === 'gemini') {
+      reserve(worker.conversationId, 'worker', worker.commandId);
+    }
+  }
+  for (const key of mcpBridgeAdmittedKeys) {
+    const rec = mcpBridgeCallRecords.get(key);
+    if (!rec?.conversationId) continue;
+    const kind: 'prime' | 'worker' =
+      agentInfoForOwnedConversation(rec.conversationId)?.role === 'worker' ? 'worker' : 'prime';
+    reserve(rec.conversationId, kind, rec.agentCommandId ?? null);
+  }
+  for (const active of mcpBridgeCallsInFlight.values()) {
+    if (!active.mutating) continue;
+    const conv = active.input.conversationId;
+    if (!conv) continue;
+    const kind: 'prime' | 'worker' =
+      agentInfoForOwnedConversation(conv)?.role === 'worker' ? 'worker' : 'prime';
+    reserve(conv, kind, active.input.agentCommandId ?? null);
+  }
+
+  return { reservedNewWatermarkKeys, reservedCommandIdsByWmKey };
+}
+
+/**
+ * Gate FP-D capacity check BEFORE admitting a new authority-bearing operation requiring
+ * additional watermark table or per-watermark command-ID capacity.
+ * Preserves unrelated valid operations and reserves headroom for already-admitted work.
+ */
+function checkWatermarkRetirementCapacity(params: {
+  conversationId: string;
+  authorityKind: 'prime' | 'worker';
+  commandId?: string | null;
+}): { ok: true } | { ok: false; reason: string } {
+  const { conversationId, authorityKind, commandId } = params;
+  if (!conversationId) return { ok: true };
+  const wmKey = retiredWatermarkKey(conversationId, authorityKind);
+  const existingWm = retiredAuthorityWatermarks.get(wmKey);
+  const { reservedNewWatermarkKeys, reservedCommandIdsByWmKey } = collectReservedWatermarkCapacity();
+
+  // 1. Check watermark table limit (`MAX_RETIRED_AUTHORITY_WATERMARKS = 512`)
+  if (!existingWm) {
+    const alreadyReserved = reservedNewWatermarkKeys.has(wmKey);
+    // Count how many OTHER already-admitted active authorities need their own new watermark slot
+    const otherReservedCount = reservedNewWatermarkKeys.size - (alreadyReserved ? 1 : 0);
+    if (retiredAuthorityWatermarks.size + otherReservedCount + 1 > MAX_RETIRED_AUTHORITY_WATERMARKS) {
+      return { ok: false, reason: 'watermark_table_capacity_exhausted' };
+    }
+  }
+
+  // 2. Check per-watermark command-ID limit (`MAX_RETIRED_COMMAND_IDS_PER_WATERMARK = 32`)
+  const cleanCmd = commandId && commandId.trim() ? commandId.trim() : null;
+  if (existingWm && cleanCmd && !existingWm.retiredCommandIds.includes(cleanCmd)) {
+    const compactable = findSafelyCompactableWorkerCommandIds(existingWm, existingWm.retiredBeforeGenerationSeq);
+    const effectiveStored = existingWm.retiredCommandIds.length - compactable.size;
+    const reservedForKey = reservedCommandIdsByWmKey.get(wmKey);
+    const alreadyReservedCmd = reservedForKey?.has(cleanCmd) === true;
+    const otherReservedCmds = (reservedForKey?.size ?? 0) - (alreadyReservedCmd ? 1 : 0);
+    if (effectiveStored + otherReservedCmds + 1 > MAX_RETIRED_COMMAND_IDS_PER_WATERMARK) {
+      return { ok: false, reason: 'watermark_command_id_capacity_exhausted' };
+    }
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Non-mutating batch capacity check matching `recordRetiredAuthorityWatermark` (including safe worker
+ * generation-scoped compaction) so worker revivals and retirements fail closed BEFORE mutating state (P2-3).
+ */
+function checkBatchWatermarkRetirementCapacity(
+  conversationId: string,
+  authorityKind: 'prime' | 'worker',
+  retiredBeforeGenerationSeq: number,
+  entries: ReadonlyArray<{ commandId: string; generationSeq?: number | null }>
+): { ok: true } | { ok: false; reason: string } {
+  if (!conversationId) return { ok: true };
+  const key = retiredWatermarkKey(conversationId, authorityKind);
+  const existing = retiredAuthorityWatermarks.get(key);
+  if (!existing && retiredAuthorityWatermarks.size >= MAX_RETIRED_AUTHORITY_WATERMARKS) {
+    return { ok: false, reason: 'watermark_table_capacity_exhausted' };
+  }
+  const nextSeq = Math.max(
+    existing?.retiredBeforeGenerationSeq ?? 0,
+    Math.max(0, Math.floor(retiredBeforeGenerationSeq))
+  );
+  const cmdIds = [...(existing?.retiredCommandIds ?? [])];
+  const cmdGens: Record<string, number> = { ...(existing?.retiredCommandGenerations ?? {}) };
+  for (const entry of entries) {
+    const clean = entry.commandId.trim();
+    if (!clean) continue;
+    if (!cmdIds.includes(clean)) cmdIds.push(clean);
+    if (
+      authorityKind === 'worker' &&
+      typeof entry.generationSeq === 'number' &&
+      Number.isSafeInteger(entry.generationSeq) &&
+      entry.generationSeq > 0
+    ) {
+      cmdGens[clean] = entry.generationSeq;
+    }
+  }
+  let finalCmdIds = cmdIds;
+  if (finalCmdIds.length > MAX_RETIRED_COMMAND_IDS_PER_WATERMARK) {
+    const candidateWm: RetiredAuthorityWatermark = {
+      sessionId: existing?.sessionId ?? '',
+      conversationId,
+      authorityKind,
+      retiredBeforeGenerationSeq: nextSeq,
+      retiredCommandIds: finalCmdIds,
+      ...(Object.keys(cmdGens).length > 0 ? { retiredCommandGenerations: cmdGens } : {}),
+      updatedAt: Date.now()
+    };
+    const compactable = findSafelyCompactableWorkerCommandIds(candidateWm, nextSeq);
+    if (compactable.size > 0) {
+      finalCmdIds = finalCmdIds.filter((id) => !compactable.has(id));
+    }
+  }
+  if (finalCmdIds.length > MAX_RETIRED_COMMAND_IDS_PER_WATERMARK) {
+    return { ok: false, reason: 'watermark_command_id_capacity_exhausted' };
+  }
+  return { ok: true };
+}
+
+/**
+ * Gate FP-D safe bounded fail-closed watermark recorder:
+ * NEVER evicts any watermark from `retiredAuthorityWatermarks` and NEVER drops unscoped/Prime
+ * `retiredCommandIds`. Only compacts worker generation-scoped command IDs strictly covered
+ * by `retiredBeforeGenerationSeq` across all entry points. Fails closed on capacity exhaustion.
+ */
 function recordRetiredAuthorityWatermark(
   sessionId: string,
   conversationId: string,
   authorityKind: 'prime' | 'worker',
   retiredBeforeGenerationSeq: number,
   retiredCommandId?: string | null,
-  retiredBeforeDeliveredAt?: number | null
-): void {
-  if (!conversationId) return;
+  retiredBeforeDeliveredAt?: number | null,
+  retiredCommandGenerationSeq?: number | null
+): { ok: true } | { ok: false; reason: string } {
+  if (!conversationId) return { ok: true };
   const key = retiredWatermarkKey(conversationId, authorityKind);
   const existing = retiredAuthorityWatermarks.get(key);
-  const cmdIds = new Set(existing?.retiredCommandIds ?? []);
-  if (retiredCommandId && retiredCommandId.trim()) {
-    cmdIds.add(retiredCommandId.trim());
+
+  if (!existing && retiredAuthorityWatermarks.size >= MAX_RETIRED_AUTHORITY_WATERMARKS) {
+    return { ok: false, reason: 'watermark_table_capacity_exhausted' };
   }
-  const list = [...cmdIds];
-  const boundedList = list.length > MAX_RETIRED_COMMAND_IDS_PER_WATERMARK
-    ? list.slice(list.length - MAX_RETIRED_COMMAND_IDS_PER_WATERMARK)
-    : list;
+
   const nextSeq = Math.max(existing?.retiredBeforeGenerationSeq ?? 0, Math.max(0, Math.floor(retiredBeforeGenerationSeq)));
+  const cmdIds = [...(existing?.retiredCommandIds ?? [])];
+  const cmdGens: Record<string, number> = { ...(existing?.retiredCommandGenerations ?? {}) };
+  const incomingCmd = retiredCommandId && retiredCommandId.trim() ? retiredCommandId.trim() : null;
+  if (incomingCmd) {
+    if (!cmdIds.includes(incomingCmd)) {
+      cmdIds.push(incomingCmd);
+    }
+    if (
+      authorityKind === 'worker' &&
+      typeof retiredCommandGenerationSeq === 'number' &&
+      Number.isSafeInteger(retiredCommandGenerationSeq) &&
+      retiredCommandGenerationSeq > 0
+    ) {
+      cmdGens[incomingCmd] = retiredCommandGenerationSeq;
+    }
+  }
+
+  // If over per-watermark command-ID ceiling, ONLY compact worker generation-scoped command IDs
+  // strictly proven superseded by `nextSeq`. NEVER slice unscoped or Prime command IDs!
+  let finalCmdIds = cmdIds;
+  if (finalCmdIds.length > MAX_RETIRED_COMMAND_IDS_PER_WATERMARK) {
+    const candidateWm: RetiredAuthorityWatermark = {
+      sessionId: sessionId || existing?.sessionId || '',
+      conversationId,
+      authorityKind,
+      retiredBeforeGenerationSeq: nextSeq,
+      retiredCommandIds: finalCmdIds,
+      ...(Object.keys(cmdGens).length > 0 ? { retiredCommandGenerations: cmdGens } : {}),
+      updatedAt: Date.now()
+    };
+    const compactable = findSafelyCompactableWorkerCommandIds(candidateWm, nextSeq);
+    if (compactable.size > 0) {
+      finalCmdIds = finalCmdIds.filter((id) => !compactable.has(id));
+      for (const removedId of compactable) {
+        delete cmdGens[removedId];
+      }
+    }
+  }
+  if (finalCmdIds.length > MAX_RETIRED_COMMAND_IDS_PER_WATERMARK) {
+    return { ok: false, reason: 'watermark_command_id_capacity_exhausted' };
+  }
+
+  const boundedCmdGens: Record<string, number> = {};
+  for (const id of finalCmdIds) {
+    const g = cmdGens[id];
+    if (typeof g === 'number' && Number.isSafeInteger(g) && g > 0) {
+      boundedCmdGens[id] = g;
+    }
+  }
+
   const incomingDeliveredAt =
     typeof retiredBeforeDeliveredAt === 'number' && Number.isFinite(retiredBeforeDeliveredAt) && retiredBeforeDeliveredAt > 0
       ? retiredBeforeDeliveredAt
@@ -1963,15 +2617,53 @@ function recordRetiredAuthorityWatermark(
     authorityKind,
     retiredBeforeGenerationSeq: nextSeq,
     ...(nextDeliveredAt > 0 ? { retiredBeforeDeliveredAt: nextDeliveredAt } : {}),
-    retiredCommandIds: boundedList,
+    retiredCommandIds: finalCmdIds,
+    ...(Object.keys(boundedCmdGens).length > 0 ? { retiredCommandGenerations: boundedCmdGens } : {}),
     updatedAt: Date.now()
   });
-  while (retiredAuthorityWatermarks.size > MAX_RETIRED_AUTHORITY_WATERMARKS) {
-    const oldest = retiredAuthorityWatermarks.keys().next().value;
-    if (!oldest) break;
-    retiredAuthorityWatermarks.delete(oldest);
-  }
   recomputeMcpBridgeWatermarksBytes();
+  return { ok: true };
+}
+
+export function getWatermarkCapacityDiagnostics(): WatermarkCapacityDiagnostics {
+  const { reservedNewWatermarkKeys, reservedCommandIdsByWmKey } = collectReservedWatermarkCapacity();
+  let maxCommandIdsInAnyWatermark = 0;
+  let anyWatermarkCommandIdsFull = false;
+  for (const [wmKey, wm] of retiredAuthorityWatermarks) {
+    if (wm.retiredCommandIds.length > maxCommandIdsInAnyWatermark) {
+      maxCommandIdsInAnyWatermark = wm.retiredCommandIds.length;
+    }
+    const compactable = findSafelyCompactableWorkerCommandIds(wm, wm.retiredBeforeGenerationSeq);
+    const effectiveStored = wm.retiredCommandIds.length - compactable.size;
+    const reservedCmds = reservedCommandIdsByWmKey.get(wmKey)?.size ?? 0;
+    if (effectiveStored + reservedCmds >= MAX_RETIRED_COMMAND_IDS_PER_WATERMARK) {
+      anyWatermarkCommandIdsFull = true;
+    }
+  }
+  const tableFull = retiredAuthorityWatermarks.size + reservedNewWatermarkKeys.size >= MAX_RETIRED_AUTHORITY_WATERMARKS;
+  const capacityExhausted = tableFull || anyWatermarkCommandIdsFull;
+  const exhaustedReason =
+    tableFull && anyWatermarkCommandIdsFull
+      ? 'watermark_table_and_command_id_capacity_exhausted'
+      : tableFull
+        ? 'watermark_table_capacity_exhausted'
+        : anyWatermarkCommandIdsFull
+          ? 'watermark_command_id_capacity_exhausted'
+          : null;
+  const compactionUnavailableReason = capacityExhausted
+    ? 'Retained watermarks protect evicted Pass-4 receipts or unscoped/Prime command IDs without a stronger covering generation fence; unsafe eviction is forbidden.'
+    : null;
+  return {
+    watermarkCount: retiredAuthorityWatermarks.size,
+    watermarkLimit: MAX_RETIRED_AUTHORITY_WATERMARKS,
+    commandIdLimitPerWatermark: MAX_RETIRED_COMMAND_IDS_PER_WATERMARK,
+    maxCommandIdsInAnyWatermark,
+    capacityExhausted,
+    exhaustedReason,
+    compactionUnavailableReason,
+    recoveryPrerequisites:
+      'Pause admissions, drain all active barriers, Goal sends, and in-flight calls to stable quiescence, verify all authoritative stores are healthy, and inspect archived replay history offline before any manual migration. Never reset or clear live replay ledgers.'
+  };
 }
 
 export async function retireGeminiAuthorityGenerationNow(
@@ -1980,19 +2672,24 @@ export async function retireGeminiAuthorityGenerationNow(
   authorityKind: 'prime' | 'worker',
   retiredBeforeGenerationSeq: number,
   retiredCommandId?: string | null,
-  retiredBeforeDeliveredAt?: number | null
+  retiredBeforeDeliveredAt?: number | null,
+  retiredCommandGenerationSeq?: number | null
 ): Promise<void> {
   const capturedGen = mcpBridgeLedgerGeneration;
-  await ensureMcpBridgeLedger().catch(() => undefined);
+  await ensureMcpBridgeLedger();
   if (capturedGen !== mcpBridgeLedgerGeneration) return;
-  recordRetiredAuthorityWatermark(
+  const recorded = recordRetiredAuthorityWatermark(
     sessionId,
     conversationId,
     authorityKind,
     retiredBeforeGenerationSeq,
     retiredCommandId,
-    retiredBeforeDeliveredAt
+    retiredBeforeDeliveredAt,
+    retiredCommandGenerationSeq
   );
+  if (!recorded.ok) {
+    throw new Error(`idempotency_capacity_exhausted: ${recorded.reason}`);
+  }
   await persistMcpBridgeLedger();
 }
 
@@ -2010,20 +2707,24 @@ function retireGeminiWorkerAuthorityCommands(
       Boolean(row.geminiLease) &&
       row.id !== excludeCommandId
   );
-  const oldCommandIds = new Set<string>(matchingReceipts.map(row => row.id));
+  const oldCommandSeqs = new Map<string, number | undefined>();
+  for (const row of matchingReceipts) {
+    oldCommandSeqs.set(row.id, row.geminiLease?.generationSeq);
+  }
   if (
     workerInfo &&
     workerInfo.role === 'worker' &&
     normalizeChatProvider(workerInfo.provider) === 'gemini'
   ) {
-    if (workerInfo.activeCommandId && workerInfo.activeCommandId !== excludeCommandId) {
-      oldCommandIds.add(workerInfo.activeCommandId);
+    const seq = workerInfo.assignmentSeq;
+    if (workerInfo.activeCommandId && workerInfo.activeCommandId !== excludeCommandId && !oldCommandSeqs.has(workerInfo.activeCommandId)) {
+      oldCommandSeqs.set(workerInfo.activeCommandId, seq);
     }
-    if (workerInfo.lastRevivalCommandId && workerInfo.lastRevivalCommandId !== excludeCommandId) {
-      oldCommandIds.add(workerInfo.lastRevivalCommandId);
+    if (workerInfo.lastRevivalCommandId && workerInfo.lastRevivalCommandId !== excludeCommandId && !oldCommandSeqs.has(workerInfo.lastRevivalCommandId)) {
+      oldCommandSeqs.set(workerInfo.lastRevivalCommandId, seq);
     }
   }
-  if (oldCommandIds.size === 0) return;
+  if (oldCommandSeqs.size === 0) return;
   const capturedGen = mcpBridgeLedgerGeneration;
   const existingWm = retiredAuthorityWatermarks.get(retiredWatermarkKey(workerConv, 'worker'));
   const retiredBeforeSeq = Math.max(
@@ -2031,19 +2732,51 @@ function retireGeminiWorkerAuthorityCommands(
     workerInfo ? (workerInfo.assignmentSeq ?? 0) + 1 : 0
   );
   void (async () => {
-    await ensureMcpBridgeLedger().catch(() => undefined);
+    await ensureMcpBridgeLedger();
     if (capturedGen !== mcpBridgeLedgerGeneration) return;
-    for (const oldCommandId of oldCommandIds) {
-      recordRetiredAuthorityWatermark(
+    const batchEntries = [...oldCommandSeqs.entries()].map(([commandId, generationSeq]) => ({
+      commandId,
+      generationSeq: generationSeq ?? null
+    }));
+    const capCheck = checkBatchWatermarkRetirementCapacity(workerConv, 'worker', retiredBeforeSeq, batchEntries);
+    if (!capCheck.ok) {
+      logWarn(`bridge: worker authority retirement capacity exhausted for ${workerConv} — ${capCheck.reason}`);
+      if (parentLedgerStoreStatus !== 'unreadable' && parentLedgerStoreStatus !== 'malformed') {
+        setParentLedgerStoreHealth('persistence_ambiguous', `worker_retirement_capacity_exhausted:${capCheck.reason}`.slice(0, 160));
+      }
+      return;
+    }
+    let recordedAny = false;
+    for (const [oldCommandId, cmdSeq] of oldCommandSeqs) {
+      const res = recordRetiredAuthorityWatermark(
         sessionId,
         workerConv,
         'worker',
         retiredBeforeSeq,
-        oldCommandId
+        oldCommandId,
+        undefined,
+        cmdSeq ?? null
       );
+      if (res.ok) {
+        recordedAny = true;
+      } else {
+        logWarn(`bridge: could not record worker authority retirement for ${workerConv} (${oldCommandId}) — ${res.reason}`);
+        if (parentLedgerStoreStatus !== 'unreadable' && parentLedgerStoreStatus !== 'malformed') {
+          setParentLedgerStoreHealth('persistence_ambiguous', `worker_retirement_capacity_exhausted:${res.reason}`.slice(0, 160));
+        }
+        return;
+      }
     }
-    await persistMcpBridgeLedger();
-  })().catch(() => undefined);
+    if (recordedAny) {
+      await persistMcpBridgeLedger();
+    }
+  })().catch((err) => {
+    const detail = err instanceof Error && err.message ? err.message : 'worker_retirement_persist_failed';
+    logWarn(`bridge: worker authority retirement persistence failed for ${workerConv} — ${detail}`);
+    if (parentLedgerStoreStatus !== 'unreadable' && parentLedgerStoreStatus !== 'malformed') {
+      setParentLedgerStoreHealth('persistence_ambiguous', `worker_retirement_persist_failed:${detail}`.slice(0, 160));
+    }
+  });
 }
 
 function isGeminiAuthorityRetiredInMap(
@@ -2118,14 +2851,18 @@ let mcpBridgeLedgerWaiters: McpBridgeLedgerWaiter[] = [];
 
 function mcpBridgeLedgerSnapshot(
   includedCompletionKeys?: ReadonlySet<string>,
-  includedReconciliationKeys?: ReadonlySet<string>
+  includedReconciliationKeys?: ReadonlySet<string>,
+  includedAmbiguousOverlays?: ReadonlyMap<string, McpBridgeCallRecord>
 ): McpBridgeCallLedger {
   const calls: McpBridgeCallRecord[] = [];
   for (const [key, record] of mcpBridgeCallRecords) {
     const overlay = includedCompletionKeys?.has(key)
       ? mcpBridgePendingCompletions.get(key)?.provisionalRecord
       : undefined;
-    const baseRecord = overlay ?? mcpBridgeAmbiguousCompletionOverlays.get(key) ?? record;
+    const ambigOverlay = includedAmbiguousOverlays
+      ? includedAmbiguousOverlays.get(key)
+      : mcpBridgeAmbiguousCompletionOverlays.get(key);
+    const baseRecord = overlay ?? ambigOverlay ?? record;
     const reconciliationOverlay = includedReconciliationKeys?.has(key)
       ? mcpBridgePendingReconciliations.get(key)?.reconciliation
       : undefined;
@@ -2139,7 +2876,7 @@ function mcpBridgeLedgerSnapshot(
     ? Object.fromEntries(
         [...retiredAuthorityWatermarks.entries()].map(([wmKey, wm]) => [
           wmKey,
-          { ...wm, retiredCommandIds: [...wm.retiredCommandIds] }
+          cloneRetiredAuthorityWatermark(wm)
         ])
       )
     : undefined;
@@ -2159,6 +2896,9 @@ function validMcpBridgeCallRecord(value: unknown): value is McpBridgeCallRecord 
       typeof row['requestId'] !== 'string' || !/^cosmcp_[a-f0-9]{64}$/.test(row['requestId']) ||
       (row['state'] !== 'admitted' && row['state'] !== 'completed')) return false;
   if (row['conversationId'] !== undefined && (typeof row['conversationId'] !== 'string' || row['conversationId'].length < 1 || row['conversationId'].length > 128)) return false;
+  if (row['surface'] !== undefined && row['surface'] !== 'core' && row['surface'] !== 'desktop' && row['surface'] !== 'plugins') return false;
+  if (row['toolName'] !== undefined && (typeof row['toolName'] !== 'string' || row['toolName'].length < 1 || row['toolName'].length > 128)) return false;
+  if (row['barrierId'] !== undefined && (typeof row['barrierId'] !== 'string' || row['barrierId'].length < 1 || row['barrierId'].length > 128)) return false;
   if (row['sessionId'] !== undefined && (typeof row['sessionId'] !== 'string' || row['sessionId'].length < 1 || row['sessionId'].length > 128)) return false;
   if (row['slotId'] !== undefined && row['slotId'] !== null && (typeof row['slotId'] !== 'string' || row['slotId'].length > 128)) return false;
   if (row['agentCommandId'] !== undefined && (typeof row['agentCommandId'] !== 'string' || row['agentCommandId'].length > 200)) return false;
@@ -2239,7 +2979,213 @@ function unknownOutcomeCallsForConversation(convId: string): number {
   return count;
 }
 
+function resolveBarrierPinnedPriorOutputs(pinnedPriorBatchKeys: readonly string[]): {
+  ok: boolean;
+  missingKeys: string[];
+  outputs: BarrierPinnedPriorOutput[];
+} {
+  const outputs: BarrierPinnedPriorOutput[] = [];
+  const missingKeys: string[] = [];
+  for (const pinnedKey of pinnedPriorBatchKeys) {
+    const sibling = mcpBridgeCallRecords.get(pinnedKey);
+    if (!sibling || sibling.state !== 'completed' || !sibling.response || sibling.responseCompacted === true) {
+      missingKeys.push(pinnedKey);
+      continue;
+    }
+    outputs.push({
+      key: pinnedKey,
+      callId: sibling.callId,
+      surface: sibling.surface ?? sibling.contextDelivery?.surface ?? null,
+      name: sibling.toolName ?? sibling.contextDelivery?.tool ?? null,
+      status: sibling.response.status,
+      body: sibling.response.body
+    });
+  }
+  return {
+    ok: missingKeys.length === 0,
+    missingKeys,
+    outputs
+  };
+}
+
+const BARRIER_ARCHIVE_INLINE_THRESHOLD = 24_000;
+
+async function buildBarrierAuthorizedArchivedDelivery(
+  barrier: DurableWaitBarrierRecord,
+  priorOutputs: readonly BarrierPinnedPriorOutput[],
+  barrierBodyText: string,
+  peekedReportIds: readonly string[]
+): Promise<BarrierAuthorizedArchivedDelivery | null> {
+  const fullCanonical = formatCanonicalBarrierDeliveryText(priorOutputs, barrier.callId, barrierBodyText, 'core', 'agents');
+  if (fullCanonical.length <= BARRIER_ARCHIVE_INLINE_THRESHOLD) return null;
+  if (getConfig().sessions.record === false) return null;
+  const session = await getSession(barrier.sessionId).catch(() => null);
+  if (!session || session.conversationId !== barrier.conversationId) return null;
+  const archived = await archiveToolOverflowDocument(barrier.sessionId, fullCanonical, {
+    projectId: session.projectId ?? null,
+    projectEpoch: session.contextProjectEpoch ?? null,
+    projectRootSha256: null,
+    conversationId: barrier.conversationId,
+    requestId: mcpBridgeRequestId(barrier.conversationId, barrier.callId),
+    tool: 'agents',
+    surface: 'core'
+  }).catch(() => null);
+  if (!archived) return null;
+  const verifiedRef = await currentToolContextReference(barrier.sessionId, archived.attachmentId).catch(() => null);
+  if (!verifiedRef || verifiedRef.sha256 !== archived.sha256) return null;
+  const argsJson = JSON.stringify({ attachment_id: archived.attachmentId, offset: 0 });
+  const archiveSummary =
+    `This barrier result envelope (${archived.totalChars} UTF-16 chars, including all pinned prior outputs and worker reports) is archived. ` +
+    `Do not rerun tools. Read it via core.read_session_document with ${argsJson}; follow nextOffset until null before continuing.`;
+  const deliveryText =
+    '```cos-mcp-result\n' +
+    JSON.stringify({
+      callId: barrier.callId,
+      surface: 'core',
+      name: 'agents',
+      ok: true,
+      archivedResult: {
+        attachmentId: archived.attachmentId,
+        sha256: archived.sha256,
+        totalChars: archived.totalChars,
+        totalBytes: archived.totalBytes,
+        offsetUnit: 'utf16',
+        pinnedPriorCallIds: priorOutputs.map((p) => p.callId)
+      },
+      result: archiveSummary
+    }) +
+    '\n```';
+  return {
+    deliveryText,
+    payloadSha256: canonicalBarrierPayloadSha256(deliveryText),
+    archivedArtifactPath: archived.attachmentId,
+    archivedReportIds: [...peekedReportIds],
+    preservedPriorBatchKeys: priorOutputs.map((p) => p.key)
+  };
+}
+
+async function verifyBarrierAuthorizedArchivedDelivery(
+  barrier: DurableWaitBarrierRecord,
+  archived: BarrierAuthorizedArchivedDelivery
+): Promise<boolean> {
+  if (!archived.archivedArtifactPath || !archived.deliveryText || !archived.payloadSha256) return false;
+  if (canonicalBarrierPayloadSha256(archived.deliveryText) !== archived.payloadSha256) return false;
+  const ref = await currentToolContextReference(barrier.sessionId, archived.archivedArtifactPath).catch(() => null);
+  if (!ref) return false;
+  const original = await recordedToolContextOriginal(barrier.sessionId, archived.archivedArtifactPath).catch(() => null);
+  return Boolean(original && original.sha256 === ref.sha256);
+}
+
+function listCommittedPendingWitnessEntries(): BarrierWitnessEntry[] {
+  const out: BarrierWitnessEntry[] = [];
+  for (const [key, rec] of mcpBridgeCallRecords) {
+    if (rec.deliveryWitness && rec.consumptionReconciliation?.status === 'pending') {
+      out.push({
+        key,
+        witness: rec.deliveryWitness,
+        reconciliation: rec.consumptionReconciliation,
+        source: 'committed_pending'
+      });
+    }
+  }
+  return out;
+}
+
+function listCustodyWitnessEntries(): BarrierWitnessEntry[] {
+  const byKey = new Map<string, BarrierWitnessEntry>();
+  for (const entry of listCommittedPendingWitnessEntries()) {
+    byKey.set(entry.key, entry);
+  }
+  for (const [key, pending] of mcpBridgePendingCompletions) {
+    const rec = pending.provisionalRecord;
+    if (rec.deliveryWitness && rec.consumptionReconciliation?.status === 'pending') {
+      byKey.set(key, {
+        key,
+        witness: rec.deliveryWitness,
+        reconciliation: rec.consumptionReconciliation,
+        source: 'pending_completion'
+      });
+    }
+  }
+  for (const [key, overlay] of mcpBridgeAmbiguousCompletionOverlays) {
+    if (overlay.deliveryWitness && overlay.consumptionReconciliation?.status === 'pending') {
+      byKey.set(key, {
+        key,
+        witness: overlay.deliveryWitness,
+        reconciliation: overlay.consumptionReconciliation,
+        source: 'ambiguous_overlay'
+      });
+    }
+  }
+  return [...byKey.values()];
+}
+
+function isBarrierDeliveryAuthorityCurrent(barrier: DurableWaitBarrierRecord): { ok: boolean; reason?: string } {
+  const storeHealth = checkRequiredAuthoritativeStoresHealthy();
+  if (!storeHealth.ok) {
+    return { ok: false, reason: storeHealth.reason ?? 'authoritative_store_unhealthy' };
+  }
+  if (process.env.COS_GEMINI_STAGING !== '1' && barrier.slotId) {
+    const hasValidSlot = mainGeminiBrowserOwner.listSlots().some((slot) => slot.valid && slot.id === barrier.slotId);
+    if (!hasValidSlot) {
+      return { ok: false, reason: 'gemini_slot_revoked' };
+    }
+    if (
+      barrier.slotGeneration !== null &&
+      !mainGeminiBrowserOwner.isSlotGenerationCurrent(barrier.slotId, barrier.slotGeneration)
+    ) {
+      return { ok: false, reason: 'gemini_slot_revoked' };
+    }
+  }
+  if (isChatBlocked(barrier.conversationId) || stopRequestedFor(barrier.conversationId)) {
+    return { ok: false, reason: 'barrier_delivery_blocked' };
+  }
+  if (compactingConversation(barrier.conversationId) !== null) {
+    return { ok: false, reason: 'barrier_delivery_compacting' };
+  }
+  if (isWorkerConversation(barrier.conversationId) || retiredWorkerForConversation(barrier.conversationId) !== null) {
+    return { ok: false, reason: 'invalid_gemini_document_lease' };
+  }
+  const parent = mcpBridgeCallRecords.get(barrier.key);
+  if (
+    !parent ||
+    parent.state !== 'admitted' ||
+    mcpBridgePendingCompletions.has(barrier.key) ||
+    mcpBridgeAmbiguousCompletionKeys.has(barrier.key) ||
+    mcpBridgeAmbiguousCompletionOverlays.has(barrier.key)
+  ) {
+    return { ok: false, reason: 'parent_ledger_not_admitted' };
+  }
+  if (isGeminiAuthorityRetired(barrier.conversationId, barrier.agentCommandId, parent.authorityGenerationSeq)) {
+    return { ok: false, reason: 'gemini_authority_retired' };
+  }
+  const lease = geminiPrimeLeases.get(barrier.conversationId);
+  if (lease) {
+    if (!geminiPrimeLeaseValid(lease, barrier.sessionId)) {
+      return { ok: false, reason: 'gemini_prime_lease_invalid' };
+    }
+    if (!sameGeminiBridgeDocument(lease.document, barrier.document)) {
+      return { ok: false, reason: 'document_provenance_mismatch' };
+    }
+    if (barrier.slotId && lease.slotId && lease.slotId !== barrier.slotId) {
+      return { ok: false, reason: 'gemini_slot_mismatch' };
+    }
+    if (
+      barrier.slotGeneration !== null &&
+      lease.slotGeneration !== undefined &&
+      lease.slotGeneration !== null &&
+      lease.slotGeneration !== barrier.slotGeneration
+    ) {
+      return { ok: false, reason: 'gemini_slot_revoked' };
+    }
+  }
+  // Note: Existing admitted barriers ARE permitted to drain while `isAdmissionsPaused()` is true
+  // (as long as `admissionFence` is healthy, which `checkRequiredAuthoritativeStoresHealthy()` already verified!).
+  return { ok: true };
+}
+
 function ensureBarrierHostHooks(): void {
+  ensureBarrierAgentProvidersRegistered();
   setGoalAdmissionPausedChecker(isAdmissionsPaused);
   setWorkerClosureDrainHooks({
     inFlightBridgeCallsForConversation: inFlightBridgeKeysCount,
@@ -2251,7 +3197,8 @@ function ensureBarrierHostHooks(): void {
     hasAdmittedParentRecord: (key: string) =>
       mcpBridgeCallRecords.get(key)?.state === 'admitted' &&
       !mcpBridgePendingCompletions.has(key) &&
-      !mcpBridgeAmbiguousCompletionKeys.has(key),
+      !mcpBridgeAmbiguousCompletionKeys.has(key) &&
+      !mcpBridgeAmbiguousCompletionOverlays.has(key),
     commitParentCompleted: async (
       key: string,
       response: { status: number; body: Record<string, unknown> },
@@ -2299,83 +3246,191 @@ function ensureBarrierHostHooks(): void {
         return promise;
       }
     },
-    listPendingDeliveryWitnesses: () => {
-      const out: Array<{ key: string; witness: BarrierDeliveryWitness; reconciliation: BarrierConsumptionReconciliation }> = [];
-      for (const [key, rec] of mcpBridgeCallRecords) {
-        if (rec.deliveryWitness && rec.consumptionReconciliation?.status === 'pending') {
-          out.push({ key, witness: rec.deliveryWitness, reconciliation: rec.consumptionReconciliation });
-        }
-      }
-      return out;
-    },
+    listCustodyDeliveryWitnesses: listCustodyWitnessEntries,
+    listCommittedPendingDeliveryWitnesses: listCommittedPendingWitnessEntries,
+    listPendingDeliveryWitnesses: listCommittedPendingWitnessEntries,
+    resolvePinnedPriorOutputs: resolveBarrierPinnedPriorOutputs,
+    buildAuthorizedArchivedDelivery: buildBarrierAuthorizedArchivedDelivery,
+    verifyAuthorizedArchivedDelivery: verifyBarrierAuthorizedArchivedDelivery,
+    isDeliveryAuthorityCurrent: isBarrierDeliveryAuthorityCurrent,
+    isRequiredAuthoritativeStoresHealthy: checkRequiredAuthoritativeStoresHealthy,
+    isReportCustodyReady: () => isParentLedgerHealthy() && isBarrierSidecarHealthy(),
     isAdmissionsPaused: () => isAdmissionsPaused(),
     isParentLedgerDrainIdle: () => mcpBridgeLedgerDrain === null && mcpBridgeLedgerPersistedRevision >= mcpBridgeLedgerRevision,
-    countParentAdmittedAndPending: () => ({
-      admittedParentRecords: mcpBridgeAdmittedKeys.size,
-      pendingCompletionFlights: mcpBridgePendingCompletions.size + mcpBridgeAmbiguousCompletionKeys.size,
-      inFlightAuthorityOperations: mcpBridgeCallsInFlight.size + observationWritesInFlight
-    }),
+    countParentAdmittedAndPending: () => {
+      const pendingKeys = new Set<string>([
+        ...mcpBridgePendingCompletions.keys(),
+        ...mcpBridgeAmbiguousCompletionKeys,
+        ...mcpBridgeAmbiguousCompletionOverlays.keys()
+      ]);
+      return {
+        admittedParentRecords: mcpBridgeAdmittedKeys.size,
+        pendingCompletionFlights: pendingKeys.size,
+        inFlightAuthorityOperations: mcpBridgeCallsInFlight.size + observationWritesInFlight
+      };
+    },
     onBarrierChanged: () => changed()
   });
 }
 
-async function ensureMcpBridgeLedger(): Promise<void> {
+function validRetiredAuthorityWatermarkStrict(value: unknown): value is RetiredAuthorityWatermark {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const wm = value as Record<string, unknown>;
+  if (
+    typeof wm['conversationId'] !== 'string' ||
+    wm['conversationId'].length === 0 ||
+    (wm['authorityKind'] !== 'prime' && wm['authorityKind'] !== 'worker') ||
+    typeof wm['retiredBeforeGenerationSeq'] !== 'number' ||
+    !Number.isSafeInteger(wm['retiredBeforeGenerationSeq']) ||
+    wm['retiredBeforeGenerationSeq'] < 0 ||
+    !Array.isArray(wm['retiredCommandIds']) ||
+    wm['retiredCommandIds'].length > MAX_RETIRED_COMMAND_IDS_PER_WATERMARK ||
+    !wm['retiredCommandIds'].every((c) => typeof c === 'string' && c.length > 0)
+  ) {
+    return false;
+  }
+  if (
+    wm['retiredBeforeDeliveredAt'] !== undefined &&
+    (typeof wm['retiredBeforeDeliveredAt'] !== 'number' ||
+      !Number.isFinite(wm['retiredBeforeDeliveredAt']) ||
+      wm['retiredBeforeDeliveredAt'] < 0)
+  ) {
+    return false;
+  }
+  if (wm['retiredCommandGenerations'] !== undefined) {
+    const gens = wm['retiredCommandGenerations'];
+    if (!gens || typeof gens !== 'object' || Array.isArray(gens)) return false;
+    for (const seq of Object.values(gens as Record<string, unknown>)) {
+      if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) return false;
+    }
+  }
+  return true;
+}
+
+export async function ensureMcpBridgeLedger(): Promise<void> {
   ensureBarrierHostHooks();
-  await ensureAdmissionFenceLoaded().catch(() => undefined);
+  await ensureAdmissionFenceLoaded();
+  if (getGoalSendIntentStoreHealth().status === 'not_loaded') {
+    await restoreGoalSendIntentsNow();
+  }
+  await verifySwarmAuthorityStoreHealthNow();
   if (!mcpBridgeLedgerLoaded) {
     let loadPromise: Promise<void> | null = null;
     loadPromise = (async () => {
       try {
-        const stored = await readDurable<McpBridgeCallLedger>(MCP_BRIDGE_CALLS_STATE, { strict: true });
+        let stored: unknown;
+        try {
+          stored = await readDurable<unknown>(MCP_BRIDGE_CALLS_STATE, { strict: true });
+        } catch (readErr) {
+          // Gate FP-E1: NEVER clear `mcpBridgeCallRecords` or overwrite disk on unreadable/damaged ledger!
+          const damaged = (readErr as { damaged?: boolean } | null)?.damaged === true;
+          setParentLedgerStoreHealth(
+            damaged ? 'malformed' : 'unreadable',
+            readErr instanceof Error && readErr.message ? readErr.message : `parent_ledger_${damaged ? 'malformed' : 'unreadable'}`
+          );
+          throw readErr;
+        }
         if (stored === null) {
-          await reconcileBarriersWithParentLedger(new Map());
+          try {
+            await reconcileBarriersWithParentLedger(new Map(), { parentStoreAbsentEmpty: true });
+          } catch (reconcileErr) {
+            if (reconcileErr instanceof BarrierCrossFileConflictError) {
+              setParentLedgerStoreHealth('malformed', reconcileErr.message);
+            }
+            throw reconcileErr;
+          }
+          setParentLedgerStoreHealth('absent_empty', null);
           return;
         }
-        if (!stored || stored.version !== 1 || !Array.isArray(stored.calls) ||
-            stored.calls.length > MCP_BRIDGE_MAX_CALLS || stored.calls.some((row) => !validMcpBridgeCallRecord(row))) {
+        if (
+          !stored ||
+          typeof stored !== 'object' ||
+          Array.isArray(stored) ||
+          (stored as Record<string, unknown>)['version'] !== 1 ||
+          !Array.isArray((stored as Record<string, unknown>)['calls']) ||
+          ((stored as Record<string, unknown>)['calls'] as unknown[]).length > MCP_BRIDGE_MAX_CALLS ||
+          ((stored as Record<string, unknown>)['calls'] as unknown[]).some((row) => !validMcpBridgeCallRecord(row))
+        ) {
+          setParentLedgerStoreHealth('malformed', 'invalid_mcp_bridge_call_ledger_schema');
           throw new Error('Invalid MCP bridge call ledger');
         }
-        const bytes = Buffer.byteLength(JSON.stringify(stored));
-        if (bytes > MCP_BRIDGE_MAX_LEDGER_BYTES) throw new Error('MCP bridge call ledger exceeds its limit');
-        const preLoadWatermarks = [...retiredAuthorityWatermarks.values()].map(wm => ({
-          ...wm,
-          retiredCommandIds: [...wm.retiredCommandIds]
-        }));
-        clearMcpBridgeCallRecords();
-        if (stored.retiredAuthorityWatermarks && typeof stored.retiredAuthorityWatermarks === 'object') {
-          for (const [wmKey, wm] of Object.entries(stored.retiredAuthorityWatermarks)) {
-            if (
-              wm &&
-              typeof wm.conversationId === 'string' &&
-              (wm.authorityKind === 'prime' || wm.authorityKind === 'worker') &&
-              typeof wm.retiredBeforeGenerationSeq === 'number' &&
-              Array.isArray(wm.retiredCommandIds)
-            ) {
-              const normalized: RetiredAuthorityWatermark = {
-                sessionId: typeof wm.sessionId === 'string' ? wm.sessionId : '',
-                conversationId: wm.conversationId,
-                authorityKind: wm.authorityKind,
-                retiredBeforeGenerationSeq: wm.retiredBeforeGenerationSeq,
-                ...(typeof wm.retiredBeforeDeliveredAt === 'number' &&
-                Number.isFinite(wm.retiredBeforeDeliveredAt) &&
-                wm.retiredBeforeDeliveredAt > 0
-                  ? { retiredBeforeDeliveredAt: wm.retiredBeforeDeliveredAt }
-                  : {}),
-                retiredCommandIds: wm.retiredCommandIds.filter((c): c is string => typeof c === 'string').slice(-MAX_RETIRED_COMMAND_IDS_PER_WATERMARK),
-                updatedAt: typeof wm.updatedAt === 'number' ? wm.updatedAt : Date.now()
-              };
-              retiredAuthorityWatermarks.set(wmKey, normalized);
-              persistedRetiredAuthorityWatermarks.set(wmKey, {
-                ...normalized,
-                retiredCommandIds: [...normalized.retiredCommandIds]
-              });
+        const ledger = stored as McpBridgeCallLedger;
+        if (ledger.retiredAuthorityWatermarks !== undefined) {
+          if (
+            !ledger.retiredAuthorityWatermarks ||
+            typeof ledger.retiredAuthorityWatermarks !== 'object' ||
+            Array.isArray(ledger.retiredAuthorityWatermarks)
+          ) {
+            setParentLedgerStoreHealth('malformed', 'invalid_retired_authority_watermarks_schema');
+            throw new Error('Invalid MCP bridge call ledger watermarks');
+          }
+          const wmEntries = Object.entries(ledger.retiredAuthorityWatermarks);
+          if (wmEntries.length > MAX_RETIRED_AUTHORITY_WATERMARKS) {
+            setParentLedgerStoreHealth('malformed', 'retired_authority_watermarks_exceed_limit');
+            throw new Error('MCP bridge call ledger watermarks exceed limit');
+          }
+          for (const [, wm] of wmEntries) {
+            if (!validRetiredAuthorityWatermarkStrict(wm)) {
+              setParentLedgerStoreHealth('malformed', 'invalid_retired_authority_watermark_entry');
+              throw new Error('Invalid MCP bridge call ledger watermark entry');
             }
+          }
+        }
+        const bytes = Buffer.byteLength(JSON.stringify(ledger));
+        if (bytes > MCP_BRIDGE_MAX_LEDGER_BYTES) {
+          setParentLedgerStoreHealth('malformed', 'mcp_bridge_call_ledger_exceeds_byte_limit');
+          throw new Error('MCP bridge call ledger exceeds its limit');
+        }
+        const rawByKey = new Map<string, McpBridgeCallRecord>();
+        for (const row of ledger.calls) {
+          if (rawByKey.has(row.key)) {
+            setParentLedgerStoreHealth('malformed', 'duplicate_mcp_bridge_call_ledger_key');
+            throw new Error('Duplicate MCP bridge call ledger key');
+          }
+          rawByKey.set(row.key, row);
+        }
+        // Addendum 1 + Gate FP-E1: reconcile sidecar barriers against parent ledger strictly BEFORE
+        // modifying `mcpBridgeCallRecords` or converting non-barrier `admitted` rows to `409 call_outcome_unknown`!
+        let barrierOwnedAdmittedKeys: Set<string>;
+        try {
+          barrierOwnedAdmittedKeys = await reconcileBarriersWithParentLedger(rawByKey, {
+            deferWatchers: true,
+            parentStoreAbsentEmpty: false
+          });
+        } catch (reconcileErr) {
+          if (reconcileErr instanceof BarrierCrossFileConflictError) {
+            setParentLedgerStoreHealth('malformed', reconcileErr.message);
+          }
+          throw reconcileErr;
+        }
+        const preLoadWatermarks = [...retiredAuthorityWatermarks.values()].map(cloneRetiredAuthorityWatermark);
+        clearMcpBridgeCallRecords();
+        if (ledger.retiredAuthorityWatermarks) {
+          for (const [wmKey, wm] of Object.entries(ledger.retiredAuthorityWatermarks)) {
+            const normalized: RetiredAuthorityWatermark = {
+              sessionId: typeof wm.sessionId === 'string' ? wm.sessionId : '',
+              conversationId: wm.conversationId,
+              authorityKind: wm.authorityKind,
+              retiredBeforeGenerationSeq: wm.retiredBeforeGenerationSeq,
+              ...(typeof wm.retiredBeforeDeliveredAt === 'number' &&
+              Number.isFinite(wm.retiredBeforeDeliveredAt) &&
+              wm.retiredBeforeDeliveredAt > 0
+                ? { retiredBeforeDeliveredAt: wm.retiredBeforeDeliveredAt }
+                : {}),
+              retiredCommandIds: [...wm.retiredCommandIds],
+              ...(wm.retiredCommandGenerations ? { retiredCommandGenerations: { ...wm.retiredCommandGenerations } } : {}),
+              updatedAt: typeof wm.updatedAt === 'number' ? wm.updatedAt : Date.now()
+            };
+            retiredAuthorityWatermarks.set(wmKey, normalized);
+            persistedRetiredAuthorityWatermarks.set(wmKey, cloneRetiredAuthorityWatermark(normalized));
           }
           recomputeMcpBridgeWatermarksBytes();
         }
-        // Merge any watermarks recorded in memory prior to lazy ledger load so they are never wiped.
+        // Merge any watermarks recorded in memory prior to lazy ledger load without evicting persisted ones.
+        // P2-3: Check capacity on every pre-load retirement and fail closed rather than silently dropping!
+        let preLoadMerged = false;
         for (const wm of preLoadWatermarks) {
-          recordRetiredAuthorityWatermark(
+          const baseRes = recordRetiredAuthorityWatermark(
             wm.sessionId,
             wm.conversationId,
             wm.authorityKind,
@@ -2383,51 +3438,69 @@ async function ensureMcpBridgeLedger(): Promise<void> {
             undefined,
             wm.retiredBeforeDeliveredAt
           );
+          if (!baseRes.ok) {
+            const reason = `preload_watermark_merge_capacity_exhausted:${baseRes.reason}`;
+            logWarn(`bridge: ${reason} for ${wm.authorityKind}:${wm.conversationId}`);
+            setParentLedgerStoreHealth('persistence_ambiguous', reason);
+            throw new Error(`idempotency_capacity_exhausted: ${baseRes.reason}`);
+          }
+          preLoadMerged = true;
           for (const cmdId of wm.retiredCommandIds) {
-            recordRetiredAuthorityWatermark(
+            const cmdRes = recordRetiredAuthorityWatermark(
               wm.sessionId,
               wm.conversationId,
               wm.authorityKind,
               wm.retiredBeforeGenerationSeq,
               cmdId,
-              wm.retiredBeforeDeliveredAt
+              wm.retiredBeforeDeliveredAt,
+              wm.retiredCommandGenerations?.[cmdId] ?? null
             );
+            if (!cmdRes.ok) {
+              const reason = `preload_watermark_merge_capacity_exhausted:${cmdRes.reason}`;
+              logWarn(`bridge: ${reason} for ${wm.authorityKind}:${wm.conversationId}:${cmdId}`);
+              setParentLedgerStoreHealth('persistence_ambiguous', reason);
+              throw new Error(`idempotency_capacity_exhausted: ${cmdRes.reason}`);
+            }
           }
         }
-        const rawByKey = new Map<string, McpBridgeCallRecord>();
-        for (const row of stored.calls) {
-          if (rawByKey.has(row.key)) throw new Error('Duplicate MCP bridge call ledger key');
-          rawByKey.set(row.key, row);
-        }
-        // Addendum 1: reconcile sidecar barriers against parent ledger BEFORE converting
-        // non-barrier `admitted` rows to `409 call_outcome_unknown`, deferring watcher startup
-        // until `mcpBridgeCallRecords` / `mcpBridgeAdmittedKeys` are repopulated below.
-        const barrierOwnedAdmittedKeys = await reconcileBarriersWithParentLedger(rawByKey, { deferWatchers: true });
         let recoveredAdmission = false;
-        for (const row of stored.calls) {
-          if (mcpBridgeCallRecords.has(row.key)) throw new Error('Duplicate MCP bridge call ledger key');
+        for (const row of ledger.calls) {
           if (row.state === 'admitted' && !barrierOwnedAdmittedKeys.has(row.key)) {
             row.state = 'completed';
+            delete row.barrierId;
             row.response = { status: 409, body: { error: 'call_outcome_unknown', callId: row.callId } };
             recoveredAdmission = true;
           }
           setMcpBridgeCallRecord(row);
         }
-        // FC-03: Reconcile any pending parent deliveryWitness report consumption BEFORE
+        setParentLedgerStoreHealth('loaded_valid', null);
+        // FC-03 / FP-A: Reconcile strictly committed pending parent deliveryWitness report consumption BEFORE
         // watchers start or ordinary report peeking runs!
         await reconcileAllPendingDeliveryWitnessesNow().catch(() => undefined);
         startRestoredBarrierWatchers();
         const now = Date.now();
         const compactUndo = emptyMcpBridgeLedgerUndo();
         for (const row of mcpBridgeCallRecords.values()) {
-          if (row.state !== 'completed' || row.responseCompacted === true || isMcpBridgeKeyPinnedByBarrier(row.key) || recordHasPendingConsumption(row)) continue;
+          if (
+            row.state !== 'completed' ||
+            row.responseCompacted === true ||
+            isMcpBridgeKeyPinnedByBarrier(row.key) ||
+            recordHasPendingConsumption(row) ||
+            recordIsUnknownOutcome(row)
+          ) continue;
           if (typeof row.completedAt === 'number' && now - row.completedAt >= MCP_BRIDGE_HOT_RESPONSE_TTL_MS) {
             compactMcpBridgeRecord(row, compactUndo);
           }
         }
         if (mcpBridgeEstimatedLedgerBytes() > MCP_BRIDGE_SOFT_LEDGER_BYTES) {
           for (const row of mcpBridgeCallRecords.values()) {
-            if (row.state !== 'completed' || row.responseCompacted === true || isMcpBridgeKeyPinnedByBarrier(row.key) || recordHasPendingConsumption(row)) continue;
+            if (
+              row.state !== 'completed' ||
+              row.responseCompacted === true ||
+              isMcpBridgeKeyPinnedByBarrier(row.key) ||
+              recordHasPendingConsumption(row) ||
+              recordIsUnknownOutcome(row)
+            ) continue;
             if (typeof row.completedAt !== 'number') {
               compactMcpBridgeRecord(row, compactUndo);
             }
@@ -2436,19 +3509,33 @@ async function ensureMcpBridgeLedger(): Promise<void> {
         if (mcpBridgeEstimatedLedgerBytes() > MCP_BRIDGE_SOFT_LEDGER_BYTES) {
           for (const row of mcpBridgeCallRecords.values()) {
             if (mcpBridgeEstimatedLedgerBytes() <= MCP_BRIDGE_SOFT_LEDGER_BYTES) break;
-            if (row.state !== 'completed' || row.responseCompacted === true || isMcpBridgeKeyPinnedByBarrier(row.key) || recordHasPendingConsumption(row)) continue;
+            if (
+              row.state !== 'completed' ||
+              row.responseCompacted === true ||
+              isMcpBridgeKeyPinnedByBarrier(row.key) ||
+              recordHasPendingConsumption(row) ||
+              recordIsUnknownOutcome(row)
+            ) continue;
             compactMcpBridgeRecord(row, compactUndo);
           }
         }
         if (recoveredAdmission) {
           const recoverySnapshot = mcpBridgeLedgerSnapshot();
-          await writeDurableNow(MCP_BRIDGE_CALLS_STATE, recoverySnapshot, { sync: true });
+          try {
+            await writeDurableNow(MCP_BRIDGE_CALLS_STATE, recoverySnapshot, { sync: true });
+          } catch (writeErr) {
+            setParentLedgerStoreHealth(
+              'persistence_ambiguous',
+              writeErr instanceof Error && writeErr.message ? writeErr.message : 'parent_ledger_recovery_write_failed'
+            );
+            throw writeErr;
+          }
           syncPersistedRetiredAuthorityWatermarks(recoverySnapshot.retiredAuthorityWatermarks);
-        } else if (compactUndo.hadChanges) {
+        } else if (compactUndo.hadChanges || preLoadMerged) {
           void persistMcpBridgeLedger().catch(() => undefined);
         }
       } catch (err) {
-        clearMcpBridgeCallRecords();
+        // Gate FP-E1: NEVER clear `mcpBridgeCallRecords` on corrupt/unreadable disk file!
         if (mcpBridgeLedgerLoaded === loadPromise) mcpBridgeLedgerLoaded = null;
         throw err;
       }
@@ -2497,9 +3584,20 @@ function kickMcpBridgeLedgerDrain(): void {
           includedReconciliationKeys.add(pending.key);
         }
       }
+      // Gate FP-A: Snapshot the exact ambiguous completion overlays included in this committed revision
+      // so they promote to committed `mcpBridgeCallRecords` (and consumption authority) ONLY when this write succeeds!
+      const includedAmbiguousOverlays = new Map<string, McpBridgeCallRecord>();
+      for (const [ambigKey, ambigRec] of mcpBridgeAmbiguousCompletionOverlays) {
+        if (!includedKeys.has(ambigKey)) {
+          includedAmbiguousOverlays.set(ambigKey, ambigRec);
+        }
+      }
       let writeAttempted = false;
       try {
-        const snapshot = mcpBridgeLedgerSnapshot(includedKeys, includedReconciliationKeys);
+        if (parentLedgerStoreStatus === 'unreadable' || parentLedgerStoreStatus === 'malformed') {
+          throw new Error(`parent_ledger_store_unhealthy: refusing to overwrite ${parentLedgerStoreStatus} ledger`);
+        }
+        const snapshot = mcpBridgeLedgerSnapshot(includedKeys, includedReconciliationKeys, includedAmbiguousOverlays);
         if (snapshot.calls.length > MCP_BRIDGE_MAX_CALLS) {
           throw new Error('MCP bridge call ledger exceeds its limit');
         }
@@ -2514,7 +3612,7 @@ function kickMcpBridgeLedgerDrain(): void {
         }
         await writeDurableNow(MCP_BRIDGE_CALLS_STATE, raw, { preSerialized: true, sync: true });
         if (gen !== mcpBridgeLedgerGeneration) return;
-        // P2-2: Publish persisted authority watermarks strictly AFTER durable write succeeds.
+        // P2-2 / FP-D: Publish persisted authority watermarks strictly AFTER durable write succeeds.
         syncPersistedRetiredAuthorityWatermarks(snapshot.retiredAuthorityWatermarks);
         // Publish ONLY the overlays that were actually committed in `snapRev`!
         for (const pending of includedCompletions) {
@@ -2528,10 +3626,25 @@ function kickMcpBridgeLedgerDrain(): void {
           if (mcpBridgePendingCompletions.get(pending.key) === pending) {
             mcpBridgePendingCompletions.delete(pending.key);
           }
+          mcpBridgeAmbiguousCompletionKeys.delete(pending.key);
+          mcpBridgeAmbiguousCompletionOverlays.delete(pending.key);
           pending.resolve({
             committed: true,
             response: pending.provisionalRecord.response ?? { status: 200, body: { ok: true } }
           });
+        }
+        // Gate FP-A: Promote previously ambiguous overlays that were durably written inside this committed `snapRev`!
+        for (const [ambigKey, overlayRec] of includedAmbiguousOverlays) {
+          if (mcpBridgeAmbiguousCompletionOverlays.get(ambigKey) !== overlayRec) continue;
+          const live = mcpBridgeCallRecords.get(ambigKey);
+          if (live) {
+            Object.assign(live, overlayRec);
+            syncMcpBridgeCallRecordBytes(live);
+          } else {
+            setMcpBridgeCallRecord(overlayRec);
+          }
+          mcpBridgeAmbiguousCompletionOverlays.delete(ambigKey);
+          mcpBridgeAmbiguousCompletionKeys.delete(ambigKey);
         }
         // P1-2: Publish staged consumption reconciliations strictly AFTER durable write succeeds.
         for (const pending of includedReconciliations) {
@@ -2545,26 +3658,50 @@ function kickMcpBridgeLedgerDrain(): void {
           }
           pending.resolve(true);
         }
+        if (
+          parentLedgerStoreStatus === 'absent_empty' ||
+          parentLedgerStoreStatus === 'not_loaded' ||
+          (parentLedgerStoreStatus === 'persistence_ambiguous' &&
+            mcpBridgeAmbiguousCompletionKeys.size === 0 &&
+            mcpBridgeAmbiguousCompletionOverlays.size === 0)
+        ) {
+          setParentLedgerStoreHealth('loaded_valid', null);
+        }
         mcpBridgeLedgerPersistedRevision = snapRev;
         settleMcpBridgeLedgerWaiters(snapRev, false);
       } catch (error) {
         if (gen !== mcpBridgeLedgerGeneration) return;
-        // FC-04 / P1-1: A thrown write error leaves disk outcome ambiguous — fence all included overlays
-        // and preserve their provisional records so no later unrelated snapshot can downgrade disk state.
+        if (writeAttempted) {
+          setParentLedgerStoreHealth(
+            'persistence_ambiguous',
+            error instanceof Error && error.message ? error.message : 'parent_ledger_write_ambiguous'
+          );
+        }
+        // FC-04 / P1-1 / P2-1: Only mark keys ambiguous when `writeDurableNow` was actually attempted.
+        // Deterministic pre-write rejections (`writeAttempted === false`) never touched disk and must not
+        // permanently wedge `mcpBridgeAmbiguousCompletionKeys`!
+        const errReason = error instanceof Error && error.message ? error.message : 'parent_write_rejected';
         for (const pending of includedCompletions) {
           if (mcpBridgePendingCompletions.get(pending.key) === pending) {
             mcpBridgePendingCompletions.delete(pending.key);
           }
-          mcpBridgeAmbiguousCompletionKeys.add(pending.key);
           if (writeAttempted) {
+            mcpBridgeAmbiguousCompletionKeys.add(pending.key);
             mcpBridgeAmbiguousCompletionOverlays.set(pending.key, structuredClone(pending.provisionalRecord));
+            pending.resolve({
+              committed: false,
+              ambiguous: true,
+              reason: 'parent_write_ambiguous',
+              response: { status: 503, body: { error: 'call_outcome_unknown' } }
+            });
+          } else {
+            pending.resolve({
+              committed: false,
+              ambiguous: false,
+              reason: errReason,
+              response: { status: 503, body: { error: 'idempotency_state_unavailable' } }
+            });
           }
-          pending.resolve({
-            committed: false,
-            ambiguous: true,
-            reason: 'parent_write_ambiguous',
-            response: { status: 503, body: { error: 'call_outcome_unknown' } }
-          });
         }
         for (const pending of includedReconciliations) {
           if (mcpBridgePendingReconciliations.get(pending.key) === pending) {
@@ -3367,11 +4504,13 @@ function compactMcpBridgeRecord(record: McpBridgeCallRecord, undo: McpBridgeLedg
     isMcpBridgeKeyPinnedByBarrier(record.key) ||
     mcpBridgePendingCompletions.has(record.key) ||
     mcpBridgeAmbiguousCompletionKeys.has(record.key) ||
+    mcpBridgeAmbiguousCompletionOverlays.has(record.key) ||
     mcpBridgePendingReconciliations.has(record.key) ||
-    recordHasPendingConsumption(record)
+    recordHasPendingConsumption(record) ||
+    recordIsUnknownOutcome(record)
   ) return;
   const responseBody = record.response.body as { error?: unknown; executed?: unknown } | null;
-  if (record.response.status === 409 && responseBody?.error === 'call_outcome_unknown') return;
+  if ((record.response.status === 409 || record.response.status === 503) && responseBody?.error === 'call_outcome_unknown') return;
   if (responseBody?.executed === false) return;
   const overflow = mcpBridgeOverflowDocument(record);
   const compactResponse: McpBridgeCallResult = {
@@ -3413,6 +4552,7 @@ function pruneMcpBridgeLedger(
     !mcpBridgeCallsInFlight.has(record.key) &&
     !mcpBridgePendingCompletions.has(record.key) &&
     !mcpBridgeAmbiguousCompletionKeys.has(record.key) &&
+    !mcpBridgeAmbiguousCompletionOverlays.has(record.key) &&
     !mcpBridgePendingReconciliations.has(record.key) &&
     !isMcpBridgeKeyPinnedByBarrier(record.key) &&
     !recordHasPendingConsumption(record) &&
@@ -3702,6 +4842,7 @@ async function completeMcpBridgeCallWithOutcome(
     ...(meta?.consumptionReconciliation ? { consumptionReconciliation: { ...meta.consumptionReconciliation } } : {})
   };
   delete provisionalRecord.responseCompacted;
+  delete provisionalRecord.barrierId;
 
   // Compact cold unrelated completed records before snapshotting (never touching provisional or pinned keys).
   const ttlUndo = emptyMcpBridgeLedgerUndo();
@@ -3861,7 +5002,7 @@ async function performMcpBridgeCall(
       }
       return committedRecord.response;
     }
-    if (mcpBridgeAmbiguousCompletionKeys.has(key)) {
+    if (mcpBridgeAmbiguousCompletionKeys.has(key) || mcpBridgeAmbiguousCompletionOverlays.has(key)) {
       return { status: 503, body: { error: 'call_outcome_unknown', callId: input.callId } };
     }
     const existingBarrier = getBarrierByParentKey(key);
@@ -3882,6 +5023,22 @@ async function performMcpBridgeCall(
     return { status: 409, body: { error: 'call_outcome_unknown', callId: input.callId } };
   }
 
+  // Gate FP-E1/E2: Fail closed on authority-bearing admissions when any required authoritative store is unhealthy or not loaded.
+  if (mutating || gemini) {
+    const storeHealth = checkRequiredAuthoritativeStoresHealthy();
+    if (!storeHealth.ok) {
+      return {
+        status: 503,
+        body: {
+          error: 'authoritative_store_unhealthy',
+          reason: storeHealth.reason,
+          ...(storeHealth.store ? { store: storeHealth.store } : {}),
+          ...(storeHealth.status ? { storeStatus: storeHealth.status } : {}),
+          executed: false
+        }
+      };
+    }
+  }
   // R4.4: Persisted operator admission-pause fence blocks new mutating MCP admissions.
   if (mutating && isAdmissionsPaused()) {
     return { status: 503, body: { error: 'admissions_paused', executed: false } };
@@ -3981,12 +5138,33 @@ async function performMcpBridgeCall(
       primeLease.lineageConversationIds = committedResumeAncestorsFromSummary(current, input.conversationId);
     }
     const workerOwner = authority?.kind === 'worker' ? agentInfoForOwnedConversation(input.conversationId) : null;
+    if (mutating) {
+      const wmCap = checkWatermarkRetirementCapacity({
+        conversationId: input.conversationId,
+        authorityKind: authority?.kind === 'worker' ? 'worker' : 'prime',
+        commandId: input.agentCommandId ?? null
+      });
+      if (!wmCap.ok) {
+        return {
+          result: {
+            status: 503,
+            body: {
+              error: 'idempotency_capacity_exhausted',
+              reason: wmCap.reason,
+              executed: false
+            }
+          }
+        };
+      }
+    }
     const record: McpBridgeCallRecord = {
       key,
       fingerprint,
       callId: input.callId,
       requestId,
       state: 'admitted',
+      surface: input.surface,
+      toolName: input.name,
       conversationId: input.conversationId,
       sessionId: session.id,
       slotId: primeLease?.slotId ?? geminiStrictBoundSlot(current, input.conversationId) ?? null,
@@ -4278,6 +5456,12 @@ async function performMcpBridgeCall(
       });
       if (!persisted.ok) {
         return completeMcpBridgeCall(record, { status: 503, body: { error: persisted.error, callId: input.callId, ...(mutating ? { executed: true } : {}) } });
+      }
+      // Stamp `barrierId` onto admitted parent record so out-of-band sidecar deletion is detected as a cross-file conflict on boot (Gate FP-E1).
+      if (mcpBridgeCallRecords.get(key) === record && record.state === 'admitted') {
+        record.barrierId = persisted.barrier.barrierId;
+        syncMcpBridgeCallRecordBytes(record);
+        await persistMcpBridgeLedger().catch(() => undefined);
       }
       return {
         status: 202,
@@ -4579,8 +5763,8 @@ async function executeMcpBridgeCall(input: McpBridgeCallInput): Promise<McpBridg
   }
 }
 
-function resetMcpBridgeCallsForTests(): void {
-  resetBarriersForTests();
+function resetMcpBridgeCallsForTests(options?: { notLoaded?: boolean }): void {
+  resetBarriersForTests(options);
   abortInFlightMcpBridgeCalls();
   abortRunningToolWaits();
   clearMcpBridgeCallRecords();
@@ -4591,9 +5775,17 @@ function resetMcpBridgeCallsForTests(): void {
   mcpBridgeLedgerRevision = 0;
   mcpBridgeLedgerPersistedRevision = 0;
   mcpBridgeLedgerDrain = null;
+  setParentLedgerStoreHealth(
+    options?.notLoaded === true ? 'not_loaded' : 'absent_empty',
+    options?.notLoaded === true ? 'not_loaded' : null
+  );
   const staleWaiters = mcpBridgeLedgerWaiters;
   mcpBridgeLedgerWaiters = [];
   for (const waiter of staleWaiters) waiter.reject(new Error('MCP bridge call ledger reset'));
+}
+
+export function markAuthoritativeStoresNotLoadedForTests(): void {
+  resetMcpBridgeCallsForTests({ notLoaded: true });
 }
 /**
  * Worker/revival transports already removed from live delivery but still kept in durable
@@ -9437,40 +10629,73 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return { ok: true, authSlot };
   };
 
-  if (route === '/mcp-bridge/barrier/claim' && req.method === 'POST') {
-    let body: Record<string, unknown>;
-    try { body = (await readBody(req)) as Record<string, unknown>; } catch { return json(res, 400, { ok: false, error: 'bad_request' }, origin); }
-    const barrierId = typeof body['barrierId'] === 'string' ? body['barrierId'].trim() : '';
-    const conv = conversationId(body['conversationId']);
-    const source = geminiBridgeDocument(body['source'], browserOf(req));
-    if (!barrierId || !conv || !source) return json(res, 400, { ok: false, error: 'bad_request' }, origin);
-    await ensureMcpBridgeLedger().catch(() => undefined);
-    const existing = getBarrierById(barrierId);
-    if (!existing || existing.conversationId !== conv) return json(res, 404, { ok: false, error: 'barrier_not_found' }, origin);
+  if (
+    (route === '/mcp-bridge/barrier/claim' && (req.method === 'POST' || req.method === 'GET')) ||
+    (route === '/mcp-bridge/barrier/pending' && req.method === 'GET')
+  ) {
+    let barrierId = '';
+    let conv: string | null = null;
+    let source: GeminiBridgeDocument | null = null;
+    if (req.method === 'GET') {
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      conv = conversationId(reqUrl.searchParams.get('conversationId'));
+      barrierId = (reqUrl.searchParams.get('barrierId') ?? '').trim();
+      const tabParam = reqUrl.searchParams.get('tab');
+      const docIdParam = reqUrl.searchParams.get('documentId');
+      const epochParam = reqUrl.searchParams.get('navigationEpoch');
+      if (tabParam !== null && docIdParam !== null && epochParam !== null) {
+        source = geminiBridgeDocument(
+          { tab: Number(tabParam), documentId: docIdParam, navigationEpoch: Number(epochParam) },
+          browserOf(req)
+        );
+      }
+    } else {
+      let body: Record<string, unknown>;
+      try { body = (await readBody(req)) as Record<string, unknown>; } catch { return json(res, 400, { ok: false, error: 'bad_request' }, origin); }
+      barrierId = typeof body['barrierId'] === 'string' ? body['barrierId'].trim() : '';
+      conv = conversationId(body['conversationId']);
+      source = geminiBridgeDocument(body['source'], browserOf(req));
+      if (!barrierId || !conv || !source) return json(res, 400, { ok: false, error: 'bad_request' }, origin);
+    }
+    try { await ensureMcpBridgeLedger(); }
+    catch { return json(res, 503, { ok: false, error: 'idempotency_state_unavailable' }, origin); }
+    const existing = barrierId ? getBarrierById(barrierId) : (conv ? getBarrierForConversation(conv) : null);
+    if (!existing || (conv && existing.conversationId !== conv)) {
+      return json(res, 404, { ok: false, error: 'barrier_not_found' }, origin);
+    }
+    const resolvedConv = conv ?? existing.conversationId;
+    const resolvedBarrierId = barrierId || existing.barrierId;
     const slotAuth = requireBarrierSlotAuth(req, existing);
     if (!slotAuth.ok) return json(res, slotAuth.status, { ok: false, error: slotAuth.error }, origin);
-    if (isChatBlocked(conv) || stopRequestedFor(conv) || compactingConversation(conv) !== null) {
+    if (isChatBlocked(resolvedConv) || stopRequestedFor(resolvedConv) || compactingConversation(resolvedConv) !== null) {
       return json(res, 409, { ok: false, error: 'barrier_delivery_blocked' }, origin);
     }
     const claimed = await claimBarrierForDeliveryNow({
-      barrierId,
-      conversationId: conv,
+      barrierId: resolvedBarrierId,
+      conversationId: resolvedConv,
       slotId: slotAuth.authSlot?.slotId ?? null,
       slotGeneration: slotAuth.authSlot?.slotGeneration ?? null,
       document: source
     });
     if (!claimed.ok) {
-      const status = claimed.reason === 'barrier_not_found' ? 404 : claimed.reason.startsWith('gemini_slot') ? 403 : 409;
+      const status =
+        claimed.reason === 'barrier_not_found' ? 404
+          : claimed.reason === 'authoritative_store_unhealthy' || claimed.reason.startsWith('authoritative_store_unhealthy:') ? 503
+            : claimed.reason.startsWith('gemini_slot') ? 403 : 409;
       return json(res, status, { ok: false, error: claimed.reason, ...(claimed.phase ? { phase: claimed.phase } : {}), ...(claimed.unknownReason !== undefined ? { unknownReason: claimed.unknownReason } : {}) }, origin);
     }
     const barrier = claimed.barrier;
-    const priorOutputs: Array<{ callId: string; status: number; body: unknown }> = [];
-    for (const pinnedKey of barrier.pinnedPriorBatchKeys) {
-      const sibling = mcpBridgeCallRecords.get(pinnedKey);
-      if (sibling && sibling.state === 'completed' && sibling.response && !sibling.responseCompacted) {
-        priorOutputs.push({ callId: sibling.callId, status: sibling.response.status, body: sibling.response.body });
-      }
+    const pinnedRes = resolveBarrierPinnedPriorOutputs(barrier.pinnedPriorBatchKeys);
+    if (!pinnedRes.ok) {
+      return json(res, 409, { ok: false, error: 'pinned_prior_outputs_missing', missingKeys: pinnedRes.missingKeys }, origin);
     }
+    const priorOutputs = pinnedRes.outputs.map((p) => ({
+      callId: p.callId,
+      surface: p.surface,
+      name: p.name,
+      status: p.status,
+      body: p.body
+    }));
     return json(res, 200, {
       ok: true,
       barrierId: barrier.barrierId,
@@ -9478,13 +10703,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       agentCommandId: barrier.agentCommandId,
       document: barrier.document,
       sourceAssistantTurn: barrier.sourceAssistantTurn,
+      resultRevision: barrier.resultPayload?.resultRevision ?? null,
+      canonicalDeliveryText: barrier.resultPayload?.canonicalDeliveryText ?? null,
       canonicalPayloadSha256: barrier.resultPayload?.canonicalPayloadSha256 ?? null,
+      ...(barrier.resultPayload?.archivedDelivery ? { archivedDelivery: barrier.resultPayload.archivedDelivery } : {}),
       priorOutputs,
       result: barrier.resultPayload
     }, origin);
   }
 
-  if (route === '/mcp-bridge/barrier/delivery-intent' && req.method === 'POST') {
+  if ((route === '/mcp-bridge/barrier/delivery-intent' || route === '/mcp-bridge/barrier/arm') && req.method === 'POST') {
     let body: Record<string, unknown>;
     try { body = (await readBody(req)) as Record<string, unknown>; } catch { return json(res, 400, { authorized: false, error: 'bad_request' }, origin); }
     const barrierId = typeof body['barrierId'] === 'string' ? body['barrierId'].trim() : '';
@@ -9495,7 +10723,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!barrierId || !conv || !deliveryAttemptId || !payloadText || !source) {
       return json(res, 400, { authorized: false, error: 'bad_request' }, origin);
     }
-    await ensureMcpBridgeLedger().catch(() => undefined);
+    try { await ensureMcpBridgeLedger(); }
+    catch { return json(res, 503, { authorized: false, error: 'idempotency_state_unavailable' }, origin); }
     const barrier = getBarrierById(barrierId);
     if (!barrier || barrier.conversationId !== conv) return json(res, 404, { authorized: false, error: 'barrier_not_found' }, origin);
     const slotAuth = requireBarrierSlotAuth(req, barrier);
@@ -9503,6 +10732,31 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (isChatBlocked(conv) || stopRequestedFor(conv) || compactingConversation(conv) !== null || body['geminiChatMode'] === 'task') {
       return json(res, 409, { authorized: false, error: 'barrier_delivery_blocked' }, origin);
     }
+    const rawDeliveryMode = body['deliveryMode'];
+    const deliveryMode: BarrierDeliveryMode =
+      rawDeliveryMode === undefined ? 'canonical'
+        : rawDeliveryMode === 'canonical' || rawDeliveryMode === 'archived'
+          ? rawDeliveryMode
+          : ('invalid' as BarrierDeliveryMode);
+    if (deliveryMode !== 'canonical' && deliveryMode !== 'archived') {
+      return json(res, 400, { authorized: false, error: 'invalid_delivery_mode' }, origin);
+    }
+    // Gate FP-B (B1): NEVER skip server-authorized canonical/archived payload digest validation!
+    const serverExpectedDigest =
+      deliveryMode === 'archived'
+        ? barrier.resultPayload?.archivedDelivery?.payloadSha256 ?? null
+        : barrier.resultPayload?.canonicalPayloadSha256 ?? null;
+    const suppliedDigest =
+      typeof body['expectedCanonicalPayloadSha256'] === 'string' && body['expectedCanonicalPayloadSha256'].trim()
+        ? body['expectedCanonicalPayloadSha256'].trim()
+        : null;
+    if (suppliedDigest && serverExpectedDigest && suppliedDigest.toLowerCase() !== serverExpectedDigest.toLowerCase()) {
+      return json(res, 409, { authorized: false, error: 'canonical_payload_hash_mismatch' }, origin);
+    }
+    const resultRevision =
+      typeof body['resultRevision'] === 'string'
+        ? body['resultRevision'].trim()
+        : undefined;
     const armed = await armBarrierDeliveryIntentNow({
       barrierId,
       conversationId: conv,
@@ -9513,13 +10767,29 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       payloadText,
       priorRowAnchorId: typeof body['priorRowAnchorId'] === 'string' ? body['priorRowAnchorId'].trim().slice(0, 256) : null,
       observedPriorAssistantId: typeof body['observedPriorAssistantId'] === 'string' ? body['observedPriorAssistantId'].trim().slice(0, 256) : null,
+      expectedCanonicalPayloadSha256: serverExpectedDigest,
+      ...(resultRevision !== undefined ? { resultRevision } : {}),
+      requireResultRevision: route === '/mcp-bridge/barrier/arm',
+      deliveryMode,
       requireStrictProof: true
     });
     if (!armed.authorized) {
-      const status = armed.reason === 'delivery_intent_not_durable' ? 503 : armed.reason.startsWith('gemini_slot') ? 403 : 409;
+      const status =
+        armed.reason === 'delivery_intent_not_durable' ||
+        armed.reason === 'authoritative_store_unhealthy' ||
+        armed.reason.startsWith('authoritative_store_unhealthy:')
+          ? 503
+          : armed.reason.startsWith('gemini_slot') ? 403 : 409;
       return json(res, status, { authorized: false, error: armed.reason }, origin);
     }
-    return json(res, 200, { authorized: true, barrierId, deliveryAttemptId, payloadSha256: armed.payloadSha256 }, origin);
+    return json(res, 200, {
+      authorized: true,
+      barrierId,
+      deliveryAttemptId,
+      resultRevision: armed.barrier.deliveryReceipt?.resultRevision ?? armed.barrier.resultPayload?.resultRevision ?? null,
+      deliveryMode: armed.barrier.deliveryReceipt?.deliveryMode ?? deliveryMode,
+      payloadSha256: armed.payloadSha256
+    }, origin);
   }
 
   if (route === '/mcp-bridge/barrier/delivery-abort' && req.method === 'POST') {
@@ -9530,7 +10800,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!barrierId || !deliveryAttemptId || body['clicked'] !== false) {
       return json(res, 400, { ok: false, error: 'pre_click_proof_required' }, origin);
     }
-    await ensureMcpBridgeLedger().catch(() => undefined);
+    try { await ensureMcpBridgeLedger(); }
+    catch { return json(res, 503, { ok: false, error: 'idempotency_state_unavailable' }, origin); }
     const barrier = getBarrierById(barrierId);
     if (!barrier) return json(res, 404, { ok: false, error: 'barrier_not_found' }, origin);
     const slotAuth = requireBarrierSlotAuth(req, barrier);
@@ -9546,14 +10817,25 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const conv = conversationId(body['conversationId']);
     const deliveryAttemptId = typeof body['deliveryAttemptId'] === 'string' ? body['deliveryAttemptId'].trim().slice(0, 128) : '';
     if (!barrierId || !conv || !deliveryAttemptId) return json(res, 400, { ok: false, error: 'bad_request' }, origin);
-    await ensureMcpBridgeLedger().catch(() => undefined);
+    try { await ensureMcpBridgeLedger(); }
+    catch { return json(res, 503, { ok: false, error: 'idempotency_state_unavailable' }, origin); }
     const barrier = getBarrierById(barrierId);
     if (!barrier || barrier.conversationId !== conv) return json(res, 404, { ok: false, error: 'barrier_not_found' }, origin);
     const slotAuth = requireBarrierSlotAuth(req, barrier);
     if (!slotAuth.ok) return json(res, slotAuth.status, { ok: false, error: slotAuth.error }, origin);
-    if (body['clicked'] === true && body['sent'] !== true) {
-      const marked = await markBarrierDeliveryUnknownNow(barrierId, deliveryAttemptId, typeof body['reason'] === 'string' ? body['reason'] : 'post_click_receipt_missing');
-      return json(res, 200, { ok: false, outcome: marked ? 'delivery_unknown' : 'unchanged' }, origin);
+    // Gate FP-B (B2): Positive delivery proof requires explicit `sent === true`!
+    // If `sent !== true`: if `clicked === true`, transition to `delivery_unknown` and NEVER consume reports;
+    // otherwise fail closed 409 without consuming reports!
+    if (body['sent'] !== true) {
+      if (body['clicked'] === true) {
+        const marked = await markBarrierDeliveryUnknownNow(
+          barrierId,
+          deliveryAttemptId,
+          typeof body['reason'] === 'string' && body['reason'].trim() ? body['reason'].trim() : 'post_click_receipt_missing'
+        );
+        return json(res, 200, { ok: false, outcome: marked ? 'delivery_unknown' : 'unchanged' }, origin);
+      }
+      return json(res, 409, { ok: false, error: 'positive_send_proof_required' }, origin);
     }
     const acceptedUserMessageId = typeof body['acceptedUserMessageId'] === 'string' ? body['acceptedUserMessageId'].trim() : '';
     if (!acceptedUserMessageId) return json(res, 400, { ok: false, error: 'missing_accepted_user_message_id' }, origin);
@@ -9570,11 +10852,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       typeof body['observedPriorUserRowId'] === 'string' && body['observedPriorUserRowId'].trim()
         ? body['observedPriorUserRowId'].trim()
         : null;
+    const resultRevision =
+      typeof body['resultRevision'] === 'string' && body['resultRevision'].trim()
+        ? body['resultRevision'].trim()
+        : undefined;
     const confirmed = await confirmBarrierDeliveryNow({
       barrierId,
       conversationId: conv,
       deliveryAttemptId,
       acceptedUserMessageId,
+      sent: true,
+      clicked: body['clicked'] !== false,
+      ...(resultRevision !== undefined ? { resultRevision } : {}),
       document: ackSource,
       observedPayloadSha256,
       observedPriorAssistantId,
@@ -9599,7 +10888,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     try { body = (await readBody(req)) as Record<string, unknown>; } catch { return json(res, 400, { ok: false, error: 'bad_request' }, origin); }
     const conv = conversationId(body['conversationId']);
     if (!conv) return json(res, 400, { ok: false, error: 'bad_conversation_id' }, origin);
-    await ensureMcpBridgeLedger().catch(() => undefined);
+    try { await ensureMcpBridgeLedger(); }
+    catch { return json(res, 503, { ok: false, error: 'idempotency_state_unavailable' }, origin); }
     const barrier = getBarrierForConversation(conv);
     if (barrier) {
       const slotAuth = requireBarrierSlotAuth(req, barrier);
@@ -9638,7 +10928,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const conv = conversationId(body['conversationId']);
     const source = geminiBridgeDocument(body['source'], browserOf(req));
     if (!barrierId || !conv || !source) return json(res, 400, { reconciled: false, error: 'bad_request' }, origin);
-    await ensureMcpBridgeLedger().catch(() => undefined);
+    try { await ensureMcpBridgeLedger(); }
+    catch { return json(res, 503, { reconciled: false, error: 'idempotency_state_unavailable' }, origin); }
     const barrier = getBarrierById(barrierId);
     if (!barrier || barrier.conversationId !== conv) return json(res, 404, { reconciled: false, error: 'barrier_not_found' }, origin);
     const slotAuth = requireBarrierSlotAuth(req, barrier);
@@ -10506,6 +11797,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         if (body.provider === 'gemini') requestGeminiModels(false);
         else requestChatModels(false);
       }
+      if (ok && entry && entry.purpose !== 'decision') {
+        const failProvider = normalizeChatProvider(entry.provider) === 'gemini' ? 'gemini' : 'chatgpt';
+        const failRoleOwner = entry.conversationId ? agentInfoForOwnedConversation(entry.conversationId) : null;
+        const failRole = failRoleOwner?.role === 'worker'
+          ? (failProvider === 'gemini' ? 'gemini_worker' : 'gpt_worker')
+          : 'prime';
+        noteAppInvocationFailed(entry.conversationId, entry.id, failRole, failProvider);
+      }
       return json(res, 200, { ok }, origin);
     }
     if (route === '/input/progress') {
@@ -10573,6 +11872,33 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // its conversation's Prime tool lease, superseding any earlier send in that chat.
       const geminiPrime = acknowledged && body.provider === 'gemini' &&
         await mintGeminiPrimeInputLease(req, entry, body, deliveredConversation);
+      // Gate FP-C / P0-2 / P1-4: Record app-dispatched Prime/Worker invocation acceptance keyed by conversation + commandId.
+      if (acknowledged && deliveredConversation && entry.purpose !== 'decision') {
+        const prov = normalizeChatProvider(entry.provider) === 'gemini' ? 'gemini' : 'chatgpt';
+        const roleOwner = agentInfoForOwnedConversation(deliveredConversation);
+        if (roleOwner?.reviewer !== true) {
+          const role = roleOwner?.role === 'worker'
+            ? (prov === 'gemini' ? 'gemini_worker' : 'gpt_worker')
+            : 'prime';
+          const ackSlot = prov === 'gemini' ? mainGeminiRequestSlot(req) : null;
+          noteAppInvocationDispatched({
+            conversationId: deliveredConversation,
+            lineageCommandId: entry.id,
+            ownerTag: entry.owner ?? undefined,
+            role,
+            provider: prov,
+            sessionId: entry.sessionId ?? undefined,
+            workerId: roleOwner?.role === 'worker' ? roleOwner.id : undefined,
+            configuredModel: entry.model ?? null,
+            configuredEffort: entry.reasoningEffort ?? null,
+            slotId: ackSlot?.slotId,
+            tier: ackSlot?.tier ?? 'unknown',
+            acceptedUserMessageId: typeof body.messageId === 'string' && body.messageId.trim() ? body.messageId.trim() : null,
+            promptSha256: normalizeAppPromptSha256(entry.text),
+            state: 'accepted'
+          });
+        }
+      }
       return json(res, 200, { ok: acknowledged, ...(geminiPrime ? { geminiPrime: true } : {}) }, origin);
     }
     const target = body.conversationId === null ? null : conversationId(body.conversationId);
@@ -10704,6 +12030,31 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       });
       // The first message for an existing chat after a new tunnel-client is what the hold learns from.
       if (input && target) noteRouteExistingChatSend(target);
+      // Gate FP-C / P0-2 / P1-4: Emit `dispatched` lifecycle attempt on claim for existing-conversation app inputs.
+      if (input && target && input.purpose !== 'decision') {
+        const prov = normalizeChatProvider(input.provider) === 'gemini' ? 'gemini' : 'chatgpt';
+        const roleOwner = agentInfoForOwnedConversation(target);
+        if (roleOwner?.reviewer !== true) {
+          const role = roleOwner?.role === 'worker'
+            ? (prov === 'gemini' ? 'gemini_worker' : 'gpt_worker')
+            : 'prime';
+          noteAppInvocationDispatched({
+            conversationId: target,
+            lineageCommandId: input.id,
+            ownerTag: typeof body.owner === 'string' ? body.owner : undefined,
+            role,
+            provider: prov,
+            sessionId: input.sessionId ?? undefined,
+            workerId: roleOwner?.role === 'worker' ? roleOwner.id : undefined,
+            configuredModel: input.model ?? null,
+            configuredEffort: input.reasoningEffort ?? null,
+            slotId: authGeminiSlot?.slotId,
+            tier: authGeminiSlot?.tier ?? 'unknown',
+            promptSha256: normalizeAppPromptSha256(input.text),
+            state: 'dispatched'
+          });
+        }
+      }
       // The app's own unsent messages for this chat, so the page can replace one left in the composer (#1922).
       const ownUnsent = input && target ? await ownUnsentTexts(target, input.id) : [];
       const claimedInput = input && activeGeminiTier && normalizeChatProvider(input.provider) === 'gemini'
@@ -10716,6 +12067,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   }
 
   if (route === '/repairs/claim' && req.method === 'POST') {
+    const repairStoreHealth = checkRequiredAuthoritativeStoresHealthy();
+    if (!repairStoreHealth.ok) {
+      return json(res, 503, { allowed: false, error: 'authoritative_store_unhealthy', reason: repairStoreHealth.reason, retryable: true }, origin);
+    }
     if (isAdmissionsPaused()) {
       return json(res, 503, { allowed: false, error: 'admissions_paused', retryable: true }, origin);
     }
@@ -11013,6 +12368,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           if (observation.kind !== 'user_message' || !observation.messageId || !observation.text) continue;
           const marker = continuationMarkerOf(observation.text);
           if (marker?.kind !== 'RESUME') continue;
+          // Gate FP-E1/E2: Refuse new continuation commits when any required authoritative store is unhealthy.
+          const resumeStoreHealth = checkRequiredAuthoritativeStoresHealthy();
+          if (!resumeStoreHealth.ok) {
+            json(res, 503, { error: 'authoritative_store_unhealthy', reason: resumeStoreHealth.reason, retryable: true }, origin);
+            return;
+          }
           // R4.4: Pause fence blocks new continuation commits while admissions are paused.
           if (isAdmissionsPaused()) {
             json(res, 503, { error: 'admissions_paused', retryable: true }, origin);
@@ -11108,15 +12469,27 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         if (observations.length > 0 && getBarrierForConversation(id)?.tabDeliberatelyClosed) {
           await noteBarrierTabLifecycle(id, 'reopened').catch(() => undefined);
         }
-        // R2.1 / RC-04: Genuine manual user interjection cancels BOTH `suspended` AND `result_ready`
-        // wait barriers so stale results never inject into a newer manual turn (while preserving
-        // `delivery_intent` uncertainty via `delivery_unknown` inside `cancelBarrierForConversationNow`).
-        const manualInterjection = observations.some(obs =>
-          obs.kind === 'user_message' &&
-          obs.authoredNow === true &&
-          !isInternalMcpResultMessage(obs) &&
-          !(obs.text && continuationMarkerOf(obs.text))
-        );
+        // R2.1 / RC-04 / P0-2: Genuine manual user interjection cancels BOTH `suspended` AND `result_ready`
+        // wait barriers and clears unsettled app attempts, while echoed app-dispatched user messages
+        // (`rememberUserSend()` sets `authoredNow: true` on all sends) match the active attempt cleanly.
+        let manualInterjection = false;
+        for (const obs of observations) {
+          if (
+            obs.kind !== 'user_message' ||
+            obs.authoredNow !== true ||
+            isInternalMcpResultMessage(obs) ||
+            (obs.text && continuationMarkerOf(obs.text))
+          ) {
+            continue;
+          }
+          if (isEchoOfActiveAppAttempt(id, obs)) {
+            continue;
+          }
+          manualInterjection = true;
+        }
+        if (manualInterjection) {
+          clearUnsettledAppAttemptOnManualUserTurn(id);
+        }
         const existingBarrierPhase = getBarrierForConversation(id)?.phase;
         if (
           manualInterjection &&
@@ -11164,28 +12537,72 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           json(res, 403, { error: 'gemini_slot_revoked' }, origin);
           return;
         }
-        // R3.4 / RC-11 / FC-06: Record lifecycle telemetry strictly AFTER recorder acceptance & dedupe,
-        // keyed by canonical accepted turn ID so duplicate posts, 503 retries, and restarts never double-count.
+        // R3.4 / RC-11 / FC-06 / Gate FP-C / P1-4: Record lifecycle telemetry strictly AFTER recorder acceptance & dedupe,
+        // joining app-dispatched attempts via `invocationAttemptId` + `canonicalTurnId` without double-counting,
+        // while keeping pure manual user turns cleanly separated and routing reviewer workers strictly through
+        // `observeReviewerAccepted` (never emitting a duplicate `gpt_worker`/`gemini_worker` row).
+        const eventRoleOwner = agentInfoForOwnedConversation(id);
+        const reviewerPrimeConv = eventRoleOwner?.reviewer === true ? primeForOwnedConversation(id) : null;
         if (result.acceptedTurnEnds.length > 0) {
-          const roleOwner = agentInfoForOwnedConversation(id);
-          const obsRole = roleOwner?.role === 'worker'
-            ? (provider === 'gemini' ? 'gemini_worker' : 'gpt_worker')
-            : 'prime';
-          const obsProvider = provider === 'gemini' || provider === 'chatgpt' ? provider : 'local';
-          for (const turn of result.acceptedTurnEnds) {
-            recordInvocationLifecycle({
-              role: obsRole,
-              provider: obsProvider,
-              sessionId: turn.sessionId,
-              conversationId: turn.conversationId,
-              canonicalTurnId: turn.turnId,
-              state: turn.status ?? 'terminal',
-              observedModel: turn.model ?? 'unknown',
-              observedEffort: turn.effort ?? 'unknown',
-              observedAt: turn.observedAt,
-              slotId: admittedGeminiSlot?.slotId,
-              tier: admittedGeminiSlot?.tier ?? 'unknown'
-            });
+          if (eventRoleOwner?.reviewer === true) {
+            if (reviewerPrimeConv) {
+              for (const turn of result.acceptedTurnEnds) {
+                observeReviewerAccepted(reviewerPrimeConv, eventRoleOwner.id, {
+                  observedAt: turn.observedAt,
+                  canonicalTurnId: turn.turnId,
+                  observedModel: turn.model ?? 'unknown',
+                  observedEffort: turn.effort ?? 'unknown'
+                });
+              }
+            }
+          } else {
+            const obsRole = eventRoleOwner?.role === 'worker'
+              ? (provider === 'gemini' ? 'gemini_worker' : 'gpt_worker')
+              : 'prime';
+            const obsProvider = provider === 'gemini' || provider === 'chatgpt' ? provider : 'local';
+            for (const turn of result.acceptedTurnEnds) {
+              const matchedAttempt = matchActiveAppAttemptForTurnEnd(id, turn.turnId, obsRole, obsProvider);
+              if (matchedAttempt) {
+                matchedAttempt.canonicalTurnId = turn.turnId;
+                matchedAttempt.settled = true;
+                appAttemptByCanonicalTurn.set(`${id}\0${turn.turnId}`, matchedAttempt);
+                pruneTrackedAppAttempts();
+                recordInvocationLifecycle({
+                  role: matchedAttempt.role,
+                  provider: matchedAttempt.provider,
+                  sessionId: turn.sessionId ?? matchedAttempt.sessionId,
+                  conversationId: turn.conversationId,
+                  scopeId: matchedAttempt.scopeId,
+                  invocationAttemptId: matchedAttempt.invocationAttemptId,
+                  lineageCommandId: matchedAttempt.lineageCommandId,
+                  canonicalTurnId: turn.turnId,
+                  ...(matchedAttempt.workerId ? { workerId: matchedAttempt.workerId } : {}),
+                  ...(matchedAttempt.isRetry ? { isRetry: true } : {}),
+                  state: turn.status ?? 'terminal',
+                  configuredModel: matchedAttempt.configuredModel ?? 'unknown',
+                  configuredEffort: matchedAttempt.configuredEffort ?? 'unknown',
+                  observedModel: turn.model ?? 'unknown',
+                  observedEffort: turn.effort ?? 'unknown',
+                  observedAt: turn.observedAt,
+                  slotId: admittedGeminiSlot?.slotId ?? matchedAttempt.slotId,
+                  tier: admittedGeminiSlot?.tier ?? matchedAttempt.tier ?? 'unknown'
+                });
+              } else {
+                recordInvocationLifecycle({
+                  role: obsRole,
+                  provider: obsProvider,
+                  sessionId: turn.sessionId,
+                  conversationId: turn.conversationId,
+                  canonicalTurnId: turn.turnId,
+                  state: turn.status ?? 'terminal',
+                  observedModel: turn.model ?? 'unknown',
+                  observedEffort: turn.effort ?? 'unknown',
+                  observedAt: turn.observedAt,
+                  slotId: admittedGeminiSlot?.slotId,
+                  tier: admittedGeminiSlot?.tier ?? 'unknown'
+                });
+              }
+            }
           }
         }
         const superseded = await conversationWasSuperseded(id);
@@ -11194,6 +12611,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           return;
         }
         if (!superseded && !isChatBlocked(id) && result.activity.working && result.activity.at) {
+          if (eventRoleOwner?.reviewer === true && reviewerPrimeConv) {
+            observeReviewerAccepted(reviewerPrimeConv, eventRoleOwner.id, {
+              observedAt: result.activity.at
+            });
+          }
           const woke = result.activity.startedAt !== undefined
             ? noteAgentAlive(id, 'turn', result.activity.startedAt)
             : noteAgentAlive(id, 'output', result.activity.at);
@@ -12228,6 +13650,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 200, { released: true, sourceSend: released, job: resumeJobFor(entry.sessionId) }, origin);
     }
     if (body['sourceAttempt'] === true) {
+      const compactStoreHealth = checkRequiredAuthoritativeStoresHealthy();
+      if (!compactStoreHealth.ok) {
+        return json(res, 503, { error: 'authoritative_store_unhealthy', reason: compactStoreHealth.reason, retryable: true }, origin);
+      }
       if (isAdmissionsPaused()) {
         return json(res, 503, { error: 'admissions_paused', retryable: true }, origin);
       }
@@ -12267,6 +13693,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         : json(res, 200, { bound: true, job: resumeJobFor(entry.sessionId) }, origin);
     }
     if (typeof body['destinationMessageId'] === 'string') {
+      const compactDestStoreHealth = checkRequiredAuthoritativeStoresHealthy();
+      if (!compactDestStoreHealth.ok) {
+        return json(res, 503, { error: 'authoritative_store_unhealthy', reason: compactDestStoreHealth.reason, retryable: true }, origin);
+      }
       if (isAdmissionsPaused()) {
         return json(res, 503, { error: 'admissions_paused', retryable: true }, origin);
       }
@@ -12906,6 +14336,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return goalJson(res, 403, { authorized: false, error: 'gemini_slot_revoked' }, origin);
       }
     }
+    const goalStoreHealth = checkRequiredAuthoritativeStoresHealthy();
+    if (!goalStoreHealth.ok) {
+      return goalJson(res, 503, { authorized: false, error: 'authoritative_store_unhealthy', reason: goalStoreHealth.reason }, origin);
+    }
     if (isAdmissionsPaused()) {
       return goalJson(res, 503, { authorized: false, error: 'admissions_paused' }, origin);
     }
@@ -12918,9 +14352,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       token,
       ...(clientId ? { clientId } : {}),
       sendAttemptId,
-      slotId: authSlot?.slotId ?? null,
-      slotGeneration: authSlot?.slotGeneration ?? null,
-      source: sourceDoc ? { ...sourceDoc, slotId: authSlot?.slotId ?? null } : null,
+      slotId: isGeminiConversation ? (authSlot?.slotId ?? null) : null,
+      slotGeneration: isGeminiConversation ? (authSlot?.slotGeneration ?? null) : null,
+      source: isGeminiConversation && sourceDoc ? { ...sourceDoc, slotId: authSlot?.slotId ?? null } : null,
       priorRowAnchorId
     });
     if (!armed.authorized) {
@@ -13169,6 +14603,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return goalJson(res, 200, { acknowledged: false, deferred,
           ...(deferred ? { listenUntil: goalPendingReplyFor(id)?.listenUntil } : {}) }, origin);
       }
+      const draftViewBeforeAck = goalViewFor(id, clientId);
       const sourceDoc = (body['provider'] === 'gemini' && body['sent'] === true)
         ? geminiBridgeDocument(body['source'], browserOf(req))
         : null;
@@ -13186,6 +14621,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const rawNormalizedPromptHash = typeof body['reply'] === 'string' && body['reply'].trim().length > 0
         ? createHash('sha256').update(body['reply'].normalize('NFKC').replace(/[\u0000\u200B-\u200D\u2060\uFEFF]/g, '').replace(/\u00A0/g, ' ').replace(/\r\n?/g, '\n').replace(/\s+/g, ' ').trim(), 'utf8').digest('hex')
         : undefined;
+      const goalPromptSha256 =
+        rawNormalizedPromptHash ??
+        normalizeAppPromptSha256(draftViewBeforeAck?.stage === 'ready' ? draftViewBeforeAck.reply : null) ??
+        armedIntentMeta?.normalizedPromptHash ??
+        null;
       const sentProof: GoalSendProof | undefined = (
         body['provider'] === 'gemini' &&
         body['sent'] === true &&
@@ -13313,6 +14753,21 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             } else {
               logInfo(`bridge: geminiPrime lease minted from goal ack for ${id} (${goalCommandId})`);
             }
+            noteAppInvocationDispatched({
+              conversationId: id,
+              lineageCommandId: token,
+              invocationAttemptId: rawSendAttemptId || undefined,
+              role: 'prime',
+              provider: 'gemini',
+              sessionId: freshSession.id,
+              configuredModel: freshSession.selectedModel?.model ?? null,
+              configuredEffort: freshSession.selectedModel?.reasoningEffort ?? null,
+              slotId: freshAuthSlot?.slotId,
+              tier: freshAuthSlot?.tier ?? 'unknown',
+              acceptedUserMessageId: rawMessageId || null,
+              promptSha256: goalPromptSha256,
+              state: 'accepted'
+            });
             return goalJson(res, 200, {
               acknowledged: true,
               draftRetired: ack.draftRetired,
@@ -13329,6 +14784,37 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (finalAuthorityOutcome === 'denied' && ack.authorityOutcome === 'granted') {
         await updateGoalSendAuthorityOutcomeNow(id, token, rawSendAttemptId || null, 'denied').catch((err) => {
           logWarn(`bridge: failed to reconcile denied Goal authorityOutcome for ${id} — ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
+      // P0-2 & P3-3: Track accepted app-dispatched Goal prompts for BOTH ChatGPT and Gemini
+      // (including Gemini Goal sends whose Prime lease was denied/not minted) so `/events` joins them cleanly.
+      const goalPromptWasSent =
+        ack.acknowledged &&
+        (body['sent'] === true ||
+          (draftMeta?.stage === 'ready' &&
+            body['sent'] !== false &&
+            body['clicked'] !== false &&
+            ack.outcome !== 'unknown_outcome' &&
+            ack.outcome !== 'rejected'));
+      if (goalPromptWasSent) {
+        const goalProvider: 'gemini' | 'chatgpt' =
+          body['provider'] === 'gemini' || (body['provider'] !== 'chatgpt' && isGeminiConversation)
+            ? 'gemini'
+            : 'chatgpt';
+        noteAppInvocationDispatched({
+          conversationId: id,
+          lineageCommandId: token,
+          invocationAttemptId: rawSendAttemptId || draftMeta?.sendAttemptId || armedIntentMeta?.sendAttemptId || undefined,
+          role: 'prime',
+          provider: goalProvider,
+          sessionId: targetSession?.id ?? ack.sessionId ?? draftMeta?.sessionId ?? undefined,
+          configuredModel: targetSession?.selectedModel?.model ?? null,
+          configuredEffort: targetSession?.selectedModel?.reasoningEffort ?? null,
+          ...(goalProvider === 'gemini' && authSlot?.slotId ? { slotId: authSlot.slotId } : {}),
+          tier: goalProvider === 'gemini' ? (authSlot?.tier ?? 'unknown') : 'unknown',
+          acceptedUserMessageId: rawMessageId || null,
+          promptSha256: goalPromptSha256,
+          state: 'accepted'
         });
       }
       return goalJson(res, 200, {
@@ -14005,6 +15491,28 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const claimedCommand = claimedTier && described.provider === 'gemini'
       ? { ...described, geminiAccountTier: claimedTier }
       : described;
+    command.dispatchedPromptSha256 = normalizeAppPromptSha256(described.text);
+    if (command.spec.type === 'revive') {
+      const reviveOwnerNow = agentInfoForOwnedConversation(command.spec.conversationId);
+      if (reviveOwnerNow?.reviewer !== true) {
+        const reviveSlot = mainGeminiRequestSlot(req);
+        noteAppInvocationDispatched({
+          conversationId: command.spec.conversationId,
+          lineageCommandId: command.id,
+          ownerTag: client,
+          role: geminiOpening ? 'gemini_worker' : 'gpt_worker',
+          provider: geminiOpening ? 'gemini' : 'chatgpt',
+          ...(reviveSession?.id ? { sessionId: reviveSession.id } : {}),
+          workerId: command.spec.agent,
+          configuredModel: reviveOwnerNow?.model ?? reviveSession?.selectedModel?.model ?? null,
+          configuredEffort: reviveOwnerNow?.reasoningEffort ?? reviveSession?.selectedModel?.reasoningEffort ?? null,
+          ...(reviveSlot?.slotId ? { slotId: reviveSlot.slotId } : {}),
+          tier: reviveSlot?.tier ?? 'unknown',
+          promptSha256: command.dispatchedPromptSha256,
+          state: 'dispatched'
+        });
+      }
+    }
     return json(res, 200, { command: claimedCommand }, origin);
   }
 
@@ -14467,6 +15975,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         const woke = alreadySent || (messageIds !== undefined &&
           noteWorkerRevived(revive.agent, conversation, messageIds, command.id, revive.runId));
         if (woke) {
+          const reviveWorkerSeq = agentInfoForOwnedConversation(conversation)?.assignmentSeq;
           receipt = {
             id,
             client: client || command.owner,
@@ -14476,7 +15985,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             error: null,
             completedAt: Date.now(),
             ...(geminiAckDocument ? { geminiLease: { document: geminiAckDocument,
-              agent: revive.agent, runId: revive.runId } } : {})
+              agent: revive.agent, runId: revive.runId,
+              ...(typeof reviveWorkerSeq === 'number' && Number.isSafeInteger(reviveWorkerSeq) && reviveWorkerSeq > 0
+                ? { generationSeq: reviveWorkerSeq }
+                : {}) } } : {})
           };
         } else {
           const why = wrongChat
@@ -14793,6 +16305,66 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             row.geminiLease?.agent === receipt.geminiLease!.agent &&
             row.geminiLease?.runId === receipt.geminiLease!.runId
         );
+        if (priorWorkerReceipts.length > 0) {
+          // P2-3: Enforce watermark retirement capacity BEFORE retiring prior receipts or committing the new revival lease!
+          try {
+            await ensureMcpBridgeLedger();
+          } catch {
+            return json(res, 503, { error: 'idempotency_state_unavailable', retryable: true }, origin);
+          }
+          if (!commands.includes(command) || !sameDelivery()) {
+            return json(res, 409, { error: 'command_identity_changed' }, origin);
+          }
+          const wmKey = retiredWatermarkKey(spec.conversationId, 'worker');
+          const existingWm = retiredAuthorityWatermarks.get(wmKey);
+          const currentWorkerSeq = agentInfoForOwnedConversation(spec.conversationId)?.assignmentSeq ?? 0;
+          const retiredBeforeSeq = Math.max(existingWm?.retiredBeforeGenerationSeq ?? 0, currentWorkerSeq);
+          const capCheck = checkBatchWatermarkRetirementCapacity(
+            spec.conversationId,
+            'worker',
+            retiredBeforeSeq,
+            priorWorkerReceipts.map(prior => ({
+              commandId: prior.id,
+              generationSeq: prior.geminiLease?.generationSeq ?? null
+            }))
+          );
+          if (!capCheck.ok) {
+            logWarn(`bridge: refusing Gemini worker revival ACK for ${spec.conversationId} (${id}) — ${capCheck.reason}`);
+            return json(res, 503, { error: 'idempotency_capacity_exhausted', reason: capCheck.reason, retryable: true }, origin);
+          }
+          const prevWmSnapshot = existingWm ? cloneRetiredAuthorityWatermark(existingWm) : null;
+          let anyRecorded = false;
+          for (const prior of priorWorkerReceipts) {
+            const wmRes = recordRetiredAuthorityWatermark(
+              session?.id ?? '',
+              spec.conversationId,
+              'worker',
+              retiredBeforeSeq,
+              prior.id,
+              null,
+              prior.geminiLease?.generationSeq ?? null
+            );
+            if (!wmRes.ok) {
+              if (prevWmSnapshot) retiredAuthorityWatermarks.set(wmKey, prevWmSnapshot);
+              else retiredAuthorityWatermarks.delete(wmKey);
+              recomputeMcpBridgeWatermarksBytes();
+              logWarn(`bridge: could not record prior worker retirement watermark for ${prior.id}: ${wmRes.reason}`);
+              return json(res, 503, { error: 'idempotency_capacity_exhausted', reason: wmRes.reason, retryable: true }, origin);
+            }
+            anyRecorded = true;
+          }
+          if (anyRecorded) {
+            try {
+              await persistMcpBridgeLedger();
+            } catch (err) {
+              logWarn(`bridge: prior worker retirement watermark not durable for ${spec.conversationId} — ${err instanceof Error ? err.message : String(err)}`);
+              return json(res, 503, { error: 'gemini_worker_lease_not_durable', retryable: true }, origin);
+            }
+          }
+          if (!commands.includes(command) || !sameDelivery()) {
+            return json(res, 409, { error: 'command_identity_changed' }, origin);
+          }
+        }
         const durable = await writeCommandTransition(command, async () => {
           if (receiptFor(id)?.committed) return true;
           if (!commands.includes(command) || !sameDelivery()) return false;
@@ -14808,25 +16380,34 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         if (!durable) {
           return json(res, 503, { error: 'gemini_worker_lease_not_durable', retryable: true }, origin);
         }
-        if (priorWorkerReceipts.length > 0) {
-          const capturedGen = mcpBridgeLedgerGeneration;
-          const existingWm = retiredAuthorityWatermarks.get(retiredWatermarkKey(spec.conversationId, 'worker'));
-          const currentWorkerSeq = agentInfoForOwnedConversation(spec.conversationId)?.assignmentSeq ?? 0;
-          const retiredBeforeSeq = Math.max(existingWm?.retiredBeforeGenerationSeq ?? 0, currentWorkerSeq);
-          void (async () => {
-            await ensureMcpBridgeLedger().catch(() => undefined);
-            if (capturedGen !== mcpBridgeLedgerGeneration) return;
-            for (const prior of priorWorkerReceipts) {
-              recordRetiredAuthorityWatermark(
-                session?.id ?? '',
-                spec.conversationId,
-                'worker',
-                retiredBeforeSeq,
-                prior.id
-              );
-            }
-            await persistMcpBridgeLedger();
-          })().catch(() => undefined);
+      }
+      {
+        const reviveOwnerNow = agentInfoForOwnedConversation(spec.conversationId);
+        if (reviveOwnerNow?.reviewer !== true) {
+          const reviveSlot = mainGeminiRequestSlot(req);
+          const isGeminiWorker = geminiRevivalAck || normalizeChatProvider(reviveOwnerNow?.provider ?? session?.provider) === 'gemini';
+          const reviveMsgId = typeof body['messageId'] === 'string' && body['messageId'].trim() ? body['messageId'].trim() : null;
+          const revivePromptSha =
+            command.dispatchedPromptSha256 ??
+            (typeof body['promptSha256'] === 'string' && /^[0-9a-f]{64}$/i.test(body['promptSha256'].trim())
+              ? body['promptSha256'].trim().toLowerCase()
+              : null);
+          noteAppInvocationDispatched({
+            conversationId: spec.conversationId,
+            lineageCommandId: command.id,
+            ...(client || command.owner ? { ownerTag: (client || command.owner) ?? undefined } : {}),
+            role: isGeminiWorker ? 'gemini_worker' : 'gpt_worker',
+            provider: isGeminiWorker ? 'gemini' : 'chatgpt',
+            ...(session?.id ? { sessionId: session.id } : {}),
+            workerId: spec.agent,
+            configuredModel: reviveOwnerNow?.model ?? session?.selectedModel?.model ?? null,
+            configuredEffort: reviveOwnerNow?.reasoningEffort ?? session?.selectedModel?.reasoningEffort ?? null,
+            ...(reviveSlot?.slotId ? { slotId: reviveSlot.slotId } : {}),
+            tier: reviveSlot?.tier ?? 'unknown',
+            acceptedUserMessageId: reviveMsgId,
+            promptSha256: revivePromptSha,
+            state: 'accepted'
+          });
         }
       }
       if (agentInfoForOwnedConversation(spec.conversationId)?.state !== 'waking') {
@@ -14876,6 +16457,55 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     if (status === 'failed' && command.spec.type === 'resume' && projectEntryDetail) {
       logWarn(`bridge: command ${id} failed: project entry ${projectEntryDetail}`);
+    }
+    if (command.spec.type === 'worker' || command.spec.type === 'revive' || command.spec.type === 'resume') {
+      const cmdSpec = command.spec;
+      const ackConv = receipt.conversationId ?? (cmdSpec.type === 'revive' ? cmdSpec.conversationId : null);
+      const workerInfo =
+        cmdSpec.type !== 'resume'
+          ? ((ackConv ? agentInfoForOwnedConversation(ackConv) : null) ??
+             swarmState(cmdSpec.runId).agents.find(a => a.id === cmdSpec.agent) ??
+             null)
+          : null;
+      if (workerInfo?.reviewer !== true) {
+        const isGeminiCmd = command.spec.type === 'worker'
+          ? command.spec.provider === 'gemini'
+          : command.spec.type === 'resume'
+            ? Boolean(geminiResumeAck)
+            : Boolean(geminiRevivalAck || normalizeChatProvider(ackConv ? agentInfoForOwnedConversation(ackConv)?.provider : undefined) === 'gemini');
+        const ackRole: 'prime' | 'gemini_worker' | 'gpt_worker' = command.spec.type === 'resume'
+          ? 'prime'
+          : (isGeminiCmd ? 'gemini_worker' : 'gpt_worker');
+        const ackProvider: 'gemini' | 'chatgpt' = isGeminiCmd ? 'gemini' : 'chatgpt';
+        if (receipt.committed && ackConv) {
+          const ackSlot = mainGeminiRequestSlot(req);
+          const selection = commandModelSelection(command);
+          const ackMsgId = typeof body['messageId'] === 'string' && body['messageId'].trim() ? body['messageId'].trim() : null;
+          const ackPromptSha =
+            command.dispatchedPromptSha256 ??
+            (typeof body['promptSha256'] === 'string' && /^[0-9a-f]{64}$/i.test(body['promptSha256'].trim())
+              ? body['promptSha256'].trim().toLowerCase()
+              : null);
+          noteAppInvocationDispatched({
+            conversationId: ackConv,
+            lineageCommandId: command.id,
+            ...(client || command.owner ? { ownerTag: (client || command.owner) ?? undefined } : {}),
+            role: ackRole,
+            provider: ackProvider,
+            ...(command.spec.type === 'resume' ? { sessionId: command.spec.sessionId } : {}),
+            ...(command.spec.type !== 'resume' ? { workerId: command.spec.agent } : {}),
+            configuredModel: selection?.model ?? workerInfo?.model ?? null,
+            configuredEffort: selection?.reasoningEffort ?? workerInfo?.reasoningEffort ?? null,
+            ...(ackSlot?.slotId ? { slotId: ackSlot.slotId } : {}),
+            tier: ackSlot?.tier ?? 'unknown',
+            acceptedUserMessageId: ackMsgId,
+            promptSha256: ackPromptSha,
+            state: 'accepted'
+          });
+        } else if (receipt.outcome === 'terminal-failure') {
+          noteAppInvocationFailed(ackConv, command.id, ackRole, ackProvider);
+        }
+      }
     }
     logInfo(`bridge: ${specKey(command.spec)} completed with ${receipt.outcome}`);
     void deliver();
@@ -15406,6 +17036,10 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
   if (epoch !== bridgeLifecycleEpoch) return closeCancelledBridgeStart(instance, actual);
   server = instance;
   port = actual;
+  // Gate FP-A: Register barrier host hooks & agent offer-suppression providers during boot
+  // BEFORE command recovery and BEFORE ordinary report offering can run.
+  ensureBarrierHostHooks();
+  ensureBarrierAgentProvidersRegistered();
   // Commands from the previous run come back first, so a bootstrap that has already
   // failed three times keeps its history. Registering the spawn handler then replays
   // any worker chat the broker is still owed — a run restored from disk at startup
@@ -16367,8 +18001,12 @@ async function settleGeminiWorkerAck(
       if (workerAuthSlot && workerSession) {
         await maybeStampSessionGeminiSlot(workerSession, conversation, workerAuthSlot.slotId);
       }
+      const boundWorkerSeq = agentInfoForOwnedConversation(conversation)?.assignmentSeq;
       receipt = { id: command.id, client, conversationId: conversation, outcome: 'committed', committed: true,
-        error: null, completedAt: Date.now(), geminiLease: { document: source, agent: spec.agent, runId: spec.runId } };
+        error: null, completedAt: Date.now(), geminiLease: { document: source, agent: spec.agent, runId: spec.runId,
+          generationSeq: typeof boundWorkerSeq === 'number' && Number.isSafeInteger(boundWorkerSeq) && boundWorkerSeq > 0
+            ? boundWorkerSeq
+            : 1 } };
     }
     try {
       if (!(await persistCriticalSwarmNow())) return [503, { error: 'worker_state_not_durable', retryable: true }];
@@ -16384,6 +18022,38 @@ async function settleGeminiWorkerAck(
       await persistCriticalSwarmNow().catch((err) =>
         logWarn(`bridge: failed to persist quiescent run parking after Gemini worker ACK — ${err instanceof Error ? err.message : String(err)}`)
       );
+    }
+    const geminiWorkerInfo =
+      (receipt.conversationId ? agentInfoForOwnedConversation(receipt.conversationId) : null) ??
+      swarmState(spec.runId).agents.find(a => a.id === spec.agent) ??
+      null;
+    if (geminiWorkerInfo?.reviewer !== true) {
+      if (receipt.committed && receipt.conversationId) {
+        const ackSlot = mainGeminiRequestSlot(req);
+        const ackMsgId = typeof body['messageId'] === 'string' && body['messageId'].trim() ? body['messageId'].trim() : null;
+        const ackPromptSha =
+          command.dispatchedPromptSha256 ??
+          (typeof body['promptSha256'] === 'string' && /^[0-9a-f]{64}$/i.test(body['promptSha256'].trim())
+            ? body['promptSha256'].trim().toLowerCase()
+            : null);
+        noteAppInvocationDispatched({
+          conversationId: receipt.conversationId,
+          lineageCommandId: command.id,
+          ownerTag: client,
+          role: 'gemini_worker',
+          provider: 'gemini',
+          workerId: spec.agent,
+          configuredModel: spec.model ?? null,
+          configuredEffort: spec.reasoningEffort ?? null,
+          ...(ackSlot?.slotId ? { slotId: ackSlot.slotId } : {}),
+          tier: ackSlot?.tier ?? 'unknown',
+          acceptedUserMessageId: ackMsgId,
+          promptSha256: ackPromptSha,
+          state: 'accepted'
+        });
+      } else if (receipt.outcome === 'terminal-failure') {
+        noteAppInvocationFailed(receipt.conversationId, command.id, 'gemini_worker', 'gemini');
+      }
     }
     return [200, receiptReply(receipt)];
   });
@@ -23297,7 +24967,10 @@ function restoredReceipt(raw: Partial<CommandReceipt>, now: number): CommandRece
     completedAt: Number(raw.completedAt),
     ...(primeDocument ? { geminiPrimeDocument: primeDocument, geminiPrimeSessionId: raw.geminiPrimeSessionId } : {}),
     ...(rawGeminiLease && restoredDocument ? { geminiLease: {
-      document: restoredDocument, agent: rawGeminiLease.agent, runId: rawGeminiLease.runId
+      document: restoredDocument, agent: rawGeminiLease.agent, runId: rawGeminiLease.runId,
+      ...(typeof rawGeminiLease.generationSeq === 'number' && Number.isSafeInteger(rawGeminiLease.generationSeq) && rawGeminiLease.generationSeq > 0
+        ? { generationSeq: rawGeminiLease.generationSeq }
+        : {})
     } } : {})
   };
 }
@@ -23728,6 +25401,7 @@ export function resetBridgeForTests(): void {
   mainGeminiBrowserOwner.revoke();
   clearConversationReadLedger();
   resetMcpBridgeCallsForTests();
+  resetAppInvocationAttemptTracking();
   clearSiblingWakeTimer();
   coalescedPrimeWakes.clear();
   coalescedPrimeFlushScheduled = false;
@@ -23818,9 +25492,24 @@ export function getSystemQuiescenceStatus(): SystemQuiescenceStatus {
   const gq = goalSendQuiescenceCounts();
   const admissionsPaused = isAdmissionsPaused();
   const admissionsPausedDurable = isAdmissionsPausedDurable();
+  const storeHealth = getAllAuthoritativeStoreHealth();
+  const allAuthoritativeStoresHealthy = Object.values(storeHealth).every((entry) => entry.healthy);
   const pendingConsumptionReconciliations = [...mcpBridgeCallRecords.values()].filter(recordHasPendingConsumption).length;
   const admittedParentRecords = mcpBridgeAdmittedKeys.size;
-  const pendingCompletionFlights = mcpBridgePendingCompletions.size + mcpBridgeAmbiguousCompletionKeys.size;
+  const pendingFlightKeys = new Set<string>([
+    ...mcpBridgePendingCompletions.keys(),
+    ...mcpBridgeAmbiguousCompletionKeys,
+    ...mcpBridgeAmbiguousCompletionOverlays.keys()
+  ]);
+  const pendingCompletionFlights = pendingFlightKeys.size;
+  const unresolvedUnknownKeys = new Set<string>();
+  for (const [key, rec] of mcpBridgeCallRecords) {
+    if (recordIsUnknownOutcome(rec)) unresolvedUnknownKeys.add(key);
+  }
+  for (const [key, rec] of mcpBridgeAmbiguousCompletionOverlays) {
+    if (recordIsUnknownOutcome(rec)) unresolvedUnknownKeys.add(key);
+  }
+  const unresolvedCallOutcomeUnknowns = unresolvedUnknownKeys.size;
   const inFlightAuthorityOperations = mcpBridgeCallsInFlight.size + observationWritesInFlight;
   const parentDrainIdle = mcpBridgeLedgerDrain === null && mcpBridgeLedgerPersistedRevision >= mcpBridgeLedgerRevision;
   const writerLanesIdle =
@@ -23832,6 +25521,8 @@ export function getSystemQuiescenceStatus(): SystemQuiescenceStatus {
 
   const quiescent = Boolean(
     admissionsPausedDurable &&
+    allAuthoritativeStoresHealthy &&
+    unresolvedCallOutcomeUnknowns === 0 &&
     bq.quiescent &&
     bq.activeSuspended === 0 &&
     bq.pendingDeliveries === 0 &&
@@ -23849,6 +25540,9 @@ export function getSystemQuiescenceStatus(): SystemQuiescenceStatus {
     quiescent,
     admissionsPaused,
     admissionsPausedDurable,
+    allAuthoritativeStoresHealthy,
+    unresolvedCallOutcomeUnknowns,
+    storeHealth,
     activeSuspended: bq.activeSuspended,
     pendingDeliveries: bq.pendingDeliveries,
     deliveryIntents: bq.deliveryIntents,
@@ -23868,6 +25562,8 @@ export function getSystemQuiescenceStatus(): SystemQuiescenceStatus {
 
 /** Complete read-only Operator Recovery snapshot for native Settings UI & IPC (`recovery:snapshot`). */
 export function getOperatorRecoverySnapshot(): OperatorRecoverySnapshot {
+  // Gate FP-A: Pending consumptions strictly reflect durably committed parent witnesses only
+  // (never provisional in-flight completions or ambiguous overlays).
   const pendingConsumptions: OperatorRecoveryConsumptionItem[] = [];
   for (const [key, rec] of mcpBridgeCallRecords) {
     if (!rec.deliveryWitness || rec.consumptionReconciliation?.status !== 'pending') continue;
@@ -23891,15 +25587,19 @@ export function getOperatorRecoverySnapshot(): OperatorRecoverySnapshot {
       phase: item.phase,
       updatedAt: item.updatedAt,
       unknownReason: item.reason,
+      ...(item.cancelAmbiguous ? { cancelAmbiguous: true } : {}),
       payloadSha256: item.payloadSha256,
       preservedReportCount: item.deliveredReportIds.length,
       canRetryWithDuplicateRisk: item.canRetryWithDuplicateRisk
     }));
+  const storeHealth = Object.values(getAllAuthoritativeStoreHealth());
   return {
     quiescence: getSystemQuiescenceStatus(),
     barriers,
     goalSends: listUnresolvedGoalSendIntents(),
-    pendingConsumptions
+    pendingConsumptions,
+    storeHealth,
+    watermarkCapacity: getWatermarkCapacityDiagnostics()
   };
 }
 
@@ -23907,7 +25607,14 @@ export async function setOperatorAdmissionsPausedNow(
   paused: boolean,
   reason?: string
 ): Promise<OperatorRecoverySnapshot> {
-  await ensureMcpBridgeLedger().catch(() => undefined);
+  // Gate FP-E1: Never swallow ledger restore/validation errors.
+  await ensureMcpBridgeLedger();
+  if (!paused) {
+    const storesCheck = checkRequiredAuthoritativeStoresHealthy();
+    if (!storesCheck.ok) {
+      throw new Error(storesCheck.reason ?? 'authoritative_store_unhealthy');
+    }
+  }
   await setAdmissionsPausedNow(paused, reason);
   if (paused && !isSwarmCriticalPersistIdle() && hasSwarmPersistSink()) {
     await persistCriticalSwarmNow().catch((err) =>
@@ -23919,7 +25626,19 @@ export async function setOperatorAdmissionsPausedNow(
 }
 
 export async function reconcileOperatorPendingConsumptionsNow(): Promise<{ reconciled: number; remaining: number }> {
-  await ensureMcpBridgeLedger().catch(() => undefined);
+  // Gate FP-E1: Never swallow ledger restore/validation errors or silently return zero on corrupt stores.
+  // Allow recovery reconciliation when a store is `persistence_ambiguous` so reconciliation can flush and heal it.
+  await ensureMcpBridgeLedger();
+  const hardCorrupt = (status: AuthoritativeStoreHealthStatus): boolean =>
+    status === 'unreadable' || status === 'malformed' || status === 'not_loaded';
+  if (
+    hardCorrupt(getParentLedgerStoreHealth().status) ||
+    hardCorrupt(getBarrierSidecarStoreHealth().status) ||
+    hardCorrupt(getSwarmAuthorityStoreHealth().status)
+  ) {
+    const storesCheck = checkRequiredAuthoritativeStoresHealthy();
+    throw new Error(storesCheck.reason ?? 'authoritative_store_unhealthy');
+  }
   const res = await reconcileAllPendingDeliveryWitnessesNow();
   changed();
   return { reconciled: res.reconciled, remaining: res.pending };

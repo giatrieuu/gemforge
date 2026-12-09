@@ -24,6 +24,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
+import type { AuthoritativeStoreHealth, AuthoritativeStoreHealthStatus } from '../shared/types.js';
 import { readDurable, writeDurableNow } from './durable.js';
 import {
   agentInfoForOwnedConversation,
@@ -38,6 +39,7 @@ import {
   reconcileOfferableAgentMessages,
   setPendingDeliveryWitnessReportIdsProvider,
   setPinnedWorkerGenerationsProvider,
+  setReportCustodyReadinessProvider,
   type BarrierEvaluationResult,
   type BarrierMode,
   type BarrierTargetGenerationRef,
@@ -84,6 +86,30 @@ export interface BarrierWorkerGenerationRef {
   assignmentSeq: number;
 }
 
+export type BarrierDeliveryMode = 'canonical' | 'archived';
+
+export interface BarrierPinnedPriorOutput {
+  key: string;
+  callId: string;
+  surface: string | null;
+  name: string | null;
+  status: number;
+  body: unknown;
+}
+
+export interface BarrierAuthorizedArchivedDelivery {
+  /** Exact server-rendered archive-pointer `cos-mcp-result` delivery text. */
+  deliveryText: string;
+  /** Canonical SHA-256 digest of `deliveryText`. */
+  payloadSha256: string;
+  /** Verified archived artifact identifier/path proven accessible by the server. */
+  archivedArtifactPath: string;
+  /** Exact report IDs proven preserved inside the archived representation. */
+  archivedReportIds: string[];
+  /** Exact pinned prior-batch keys proven preserved inside the archived representation. */
+  preservedPriorBatchKeys: string[];
+}
+
 export interface BarrierDeliveryReceipt {
   deliveryAttemptId: string;
   intentAt: number;
@@ -92,6 +118,12 @@ export interface BarrierDeliveryReceipt {
   priorRowAnchorId?: string | null;
   acceptedUserMessageId?: string | null;
   confirmedAt?: number | null;
+  /** Immutable assembled result revision bound when this delivery intent was armed (FP-B). */
+  resultRevision?: string | null;
+  /** Server-authorized delivery mode bound when this delivery intent was armed (FP-B). */
+  deliveryMode?: BarrierDeliveryMode;
+  /** Exact report IDs proven included in the authorized delivered representation (never consume omitted IDs). */
+  deliveredReportIds?: string[];
 }
 
 export interface BarrierAssembledResult {
@@ -99,8 +131,18 @@ export interface BarrierAssembledResult {
   wakeReason: string;
   content: Array<{ type: 'text'; text: string }>;
   structuredContent?: Record<string, unknown>;
-  /** Canonical SHA-256 digest of the assembled result text payload (R2.1 / FC-05). */
+  /** Immutable UUID minted once when this barrier result is assembled (Gate FP-B / B1). */
+  resultRevision?: string;
+  /** Exact server-rendered canonical `cos-mcp-result` envelope preserving pinned priorOutputs + barrier result. */
+  canonicalDeliveryText?: string;
+  /** Canonical SHA-256 digest of the server-authorized `canonicalDeliveryText` (or legacy text when absent). */
   canonicalPayloadSha256?: string;
+  /** Exact report IDs verified included inside `canonicalDeliveryText`. */
+  canonicalReportIds?: string[];
+  /** Optional server-authorized archived delivery envelope verified accessible & lossless by server. */
+  archivedDelivery?: BarrierAuthorizedArchivedDelivery;
+  /** Non-empty if any pinned prior-batch sibling output was missing or compacted at assembly time. */
+  missingPinnedPriorBatchKeys?: string[];
   /** Exact Prime inbox message IDs peeked into this result; consumed ONLY on `delivery_confirmed`. */
   peekedMessageIds: string[];
   assembledAt: number;
@@ -174,6 +216,8 @@ export interface DurableWaitBarrierRecord {
   prefixStructured?: Record<string, unknown>;
   resultPayload?: BarrierAssembledResult;
   deliveryReceipt?: BarrierDeliveryReceipt;
+  /** Exact report IDs authorized & delivered for `awaiting_consumption` suppression without over-suppressing unarchived reports (P3-1). */
+  deliveredReportIds?: string[];
   unknownReason?: string;
   /** True when a cancellation parent commit failed ambiguously; blocks delivery arm & retry (FC-01). */
   cancelAmbiguous?: boolean;
@@ -206,6 +250,13 @@ export interface BarrierRollbackQuiescenceStatus {
   inFlightAuthorityOperations: number;
 }
 
+export interface BarrierWitnessEntry {
+  key: string;
+  witness: BarrierDeliveryWitness;
+  reconciliation: BarrierConsumptionReconciliation;
+  source?: 'committed_pending' | 'pending_completion' | 'ambiguous_overlay';
+}
+
 export interface BarrierHostHooks {
   /** Returns count of active/admitted in-flight MCP bridge calls for a worker conversation. */
   inFlightBridgeCallsForConversation: (conversationId: string) => number;
@@ -224,12 +275,50 @@ export interface BarrierHostHooks {
     key: string,
     reconciliation: BarrierConsumptionReconciliation
   ) => Promise<boolean>;
-  /** Lists all Parent records whose `deliveryWitness` still has `consumptionReconciliation.status === 'pending'`. */
-  listPendingDeliveryWitnesses?: () => Array<{
-    key: string;
-    witness: BarrierDeliveryWitness;
-    reconciliation: BarrierConsumptionReconciliation;
-  }>;
+  /**
+   * Custody-suppression witness query (Gate FP-A / LC-01):
+   * Union of committed pending witnesses + pending parent completion overlays + ambiguous completion overlays.
+   * Used ONLY for offer suppression & unresolved/quiescence accounting — NEVER for report consumption!
+   */
+  listCustodyDeliveryWitnesses?: () => BarrierWitnessEntry[];
+  /**
+   * Consumption-authority witness query (Gate FP-A / LC-01):
+   * STRICTLY verified durably committed parent terminal witnesses (`mcpBridgeCallRecords` only,
+   * `consumptionReconciliation.status === 'pending'`). NEVER returns provisional or ambiguous overlays!
+   */
+  listCommittedPendingDeliveryWitnesses?: () => BarrierWitnessEntry[];
+  /**
+   * Legacy alias — strictly committed pending delivery witnesses ONLY so no caller can accidentally
+   * consume provisional or ambiguous overlays.
+   */
+  listPendingDeliveryWitnesses?: () => BarrierWitnessEntry[];
+  /** Resolves pinned prior-batch sibling outputs from parent ledger in exact order (Gate FP-B / B1). */
+  resolvePinnedPriorOutputs?: (pinnedPriorBatchKeys: readonly string[]) => {
+    ok: boolean;
+    missingKeys: string[];
+    outputs: BarrierPinnedPriorOutput[];
+  };
+  /** Optional server-side builder for an authorized archived delivery envelope (Gate FP-B / B1). */
+  buildAuthorizedArchivedDelivery?: (
+    barrier: DurableWaitBarrierRecord,
+    priorOutputs: readonly BarrierPinnedPriorOutput[],
+    barrierBodyText: string,
+    peekedReportIds: readonly string[]
+  ) => Promise<BarrierAuthorizedArchivedDelivery | null>;
+  /** Optional server-side verification that an authorized archived artifact is still valid & accessible (Gate FP-B / B1). */
+  verifyAuthorizedArchivedDelivery?: (
+    barrier: DurableWaitBarrierRecord,
+    archived: BarrierAuthorizedArchivedDelivery
+  ) => Promise<boolean>;
+  /**
+   * Fresh synchronous delivery-authority validation invoked immediately before `writeDurableNow`
+   * AND immediately after `writeDurableNow` returns inside `armBarrierDeliveryIntentNow` (Gate FP-B / B3).
+   */
+  isDeliveryAuthorityCurrent?: (barrier: DurableWaitBarrierRecord) => { ok: boolean; reason?: string };
+  /** Returns whether all required authoritative durable stores are currently healthy (Gate FP-E1/E2). */
+  isRequiredAuthoritativeStoresHealthy?: () => { ok: boolean; reason?: string };
+  /** Returns true ONLY when Parent ledger and Barrier sidecar custody stores are loaded & healthy (P2-2). */
+  isReportCustodyReady?: () => boolean;
   /** Returns true while rollback/drain mode pauses new barrier admissions. */
   isAdmissionsPaused?: () => boolean;
   /** Returns true when Parent ledger write/drain lane has no pending flights. */
@@ -255,6 +344,9 @@ export interface ArmBarrierDeliveryIntentInput {
   priorRowAnchorId?: string | null;
   observedPriorAssistantId?: string | null;
   expectedCanonicalPayloadSha256?: string | null;
+  resultRevision?: string | null;
+  requireResultRevision?: boolean;
+  deliveryMode?: BarrierDeliveryMode;
   requireStrictProof?: boolean;
   now?: number;
 }
@@ -264,6 +356,10 @@ export interface ConfirmBarrierDeliveryInput {
   conversationId: string;
   deliveryAttemptId: string;
   acceptedUserMessageId: string;
+  /** Explicit positive send proof (`sent === true` required to confirm & consume reports, Gate FP-B / B2). */
+  sent?: boolean;
+  clicked?: boolean;
+  resultRevision?: string | null;
   observedPayloadSha256?: string | null;
   observedPriorAssistantId?: string | null;
   observedPriorUserRowId?: string | null;
@@ -327,12 +423,250 @@ let hostHooks: BarrierHostHooks | null = null;
 let durableWaitBarriersEnabled = true;
 let barrierWriteChain: Promise<void> = Promise.resolve();
 let barrierWriteInFlightCount = 0;
+let barrierStoreStatus: AuthoritativeStoreHealthStatus = 'not_loaded';
+let barrierStoreReason: string | null = 'not_loaded';
+let barrierStoreUpdatedAt = Date.now();
+
+export class BarrierCrossFileConflictError extends Error {
+  readonly code = 'cross_file_barrier_conflict' as const;
+  constructor(message: string) {
+    super(message);
+    this.name = 'BarrierCrossFileConflictError';
+  }
+}
+
+function setBarrierStoreHealth(status: AuthoritativeStoreHealthStatus, reason: string | null): void {
+  barrierStoreStatus = status;
+  barrierStoreReason = reason;
+  barrierStoreUpdatedAt = Date.now();
+}
+
+export function isBarrierSidecarHealthy(): boolean {
+  return barrierStoreStatus === 'absent_empty' || barrierStoreStatus === 'loaded_valid';
+}
+
+export function getBarrierSidecarStoreHealth(): AuthoritativeStoreHealth {
+  return {
+    store: 'barrierSidecar',
+    status: barrierStoreStatus,
+    healthy: isBarrierSidecarHealthy(),
+    reason: barrierStoreReason,
+    updatedAt: barrierStoreUpdatedAt
+  };
+}
+
+export function setBarrierSidecarStoreHealthForTests(
+  status: AuthoritativeStoreHealthStatus,
+  reason: string | null = status === 'absent_empty' || status === 'loaded_valid' ? null : status
+): void {
+  setBarrierStoreHealth(status, reason);
+}
+
+export function markBarrierSidecarHealthFromCrossFileCheck(
+  status: AuthoritativeStoreHealthStatus,
+  reason: string | null
+): void {
+  setBarrierStoreHealth(status, reason);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const VALID_BARRIER_PHASES = new Set<string>([
+  'suspended',
+  'result_ready',
+  'delivery_intent',
+  'delivery_unknown',
+  'awaiting_consumption'
+]);
+const VALID_BARRIER_MODES = new Set<string>(['any', 'all_terminal', 'all_targets']);
+
+function validBarrierDocumentStrict(value: unknown): value is BarrierDocumentProvenance {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value['browserId'] === 'string' &&
+    value['browserId'].length > 0 &&
+    Number.isSafeInteger(value['tab']) &&
+    Number(value['tab']) >= 0 &&
+    typeof value['documentId'] === 'string' &&
+    value['documentId'].length > 0 &&
+    Number.isSafeInteger(value['navigationEpoch']) &&
+    Number(value['navigationEpoch']) >= 0
+  );
+}
+
+function validBarrierRecordStrict(value: unknown): value is DurableWaitBarrierRecord {
+  if (!isPlainObject(value)) return false;
+  if (
+    typeof value['key'] !== 'string' ||
+    value['key'].length === 0 ||
+    typeof value['barrierId'] !== 'string' ||
+    value['barrierId'].length === 0 ||
+    typeof value['callId'] !== 'string' ||
+    value['callId'].length === 0 ||
+    typeof value['agentCommandId'] !== 'string' ||
+    value['agentCommandId'].length === 0 ||
+    typeof value['primeRunId'] !== 'string' ||
+    value['primeRunId'].length === 0 ||
+    typeof value['sessionId'] !== 'string' ||
+    value['sessionId'].length === 0 ||
+    typeof value['conversationId'] !== 'string' ||
+    value['conversationId'].length === 0
+  ) {
+    return false;
+  }
+  if (typeof value['phase'] !== 'string' || !VALID_BARRIER_PHASES.has(value['phase'])) return false;
+  if (typeof value['mode'] !== 'string' || !VALID_BARRIER_MODES.has(value['mode'])) return false;
+  if (!validBarrierDocumentStrict(value['document'])) return false;
+  if (!isPlainObject(value['sourceAssistantTurn'])) return false;
+  if (!Array.isArray(value['targets']) || !value['targets'].every((t) => typeof t === 'string')) return false;
+  if (!Array.isArray(value['pinnedPriorBatchKeys']) || !value['pinnedPriorBatchKeys'].every((k) => typeof k === 'string')) {
+    return false;
+  }
+  if (
+    value['deliveredReportIds'] !== undefined &&
+    (!Array.isArray(value['deliveredReportIds']) || !value['deliveredReportIds'].every((id) => typeof id === 'string'))
+  ) {
+    return false;
+  }
+  if (
+    typeof value['createdAt'] !== 'number' ||
+    !Number.isFinite(value['createdAt']) ||
+    typeof value['deadlineAt'] !== 'number' ||
+    !Number.isFinite(value['deadlineAt']) ||
+    typeof value['updatedAt'] !== 'number' ||
+    !Number.isFinite(value['updatedAt'])
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function validBarrierSnapshotStrict(value: unknown): value is DurableWaitBarrierSnapshot {
+  if (!isPlainObject(value)) return false;
+  if (value['version'] !== MCP_BRIDGE_BARRIERS_SCHEMA_VERSION) return false;
+  if (typeof value['savedAt'] !== 'number' || !Number.isFinite(value['savedAt']) || value['savedAt'] < 0) {
+    return false;
+  }
+  if (!Array.isArray(value['barriers'])) return false;
+  return value['barriers'].every((entry) => validBarrierRecordStrict(entry));
+}
 
 /** Test fault-injection seam for Addendum 1 cross-file crash-boundary testing. */
 let writeFaultHookForTests: ((stage: string, snapshot: DurableWaitBarrierSnapshot) => Promise<void> | void) | null = null;
 
 export function canonicalBarrierPayloadSha256(text: string): string {
   return createHash('sha256').update(text.replace(/\r\n?/g, '\n').trim()).digest('hex');
+}
+
+function extractPriorOutputForEnvelope(prior: BarrierPinnedPriorOutput): {
+  callId: string;
+  surface: string | null;
+  name: string | null;
+  ok: boolean;
+  error?: string;
+  output: string;
+} {
+  if (prior.status === 200 && isPlainObject(prior.body)) {
+    const body = prior.body;
+    const envelope = isPlainObject(body['data']) ? (body['data'] as Record<string, unknown>) : body;
+    const result = isPlainObject(envelope['result']) ? (envelope['result'] as Record<string, unknown>) : envelope;
+    if (typeof result['ok'] === 'boolean' && Array.isArray(result['content'])) {
+      const parts: string[] = [];
+      if (typeof result['stdout'] === 'string') parts.push(result['stdout']);
+      if (typeof result['stderr'] === 'string') parts.push(result['stderr']);
+      if (typeof result['output'] === 'string') parts.push(result['output']);
+      if (parts.length === 0) {
+        const list = result['contextMode'] === true ? result['content'] : result['content'].slice(0, 100);
+        for (const item of list) {
+          if (isPlainObject(item) && item['type'] === 'text' && typeof item['text'] === 'string') {
+            parts.push(item['text']);
+          } else if (item && typeof item === 'object') {
+            parts.push(JSON.stringify(item));
+          }
+        }
+      }
+      if (parts.length === 0) {
+        if (typeof result['error'] === 'string') parts.push(result['error']);
+        else {
+          try {
+            parts.push(JSON.stringify(result['structuredContent'] ?? result));
+          } catch {
+            parts.push('[unserializable tool result]');
+          }
+        }
+      }
+      const succeeded = result['ok'] === true && result['isError'] !== true;
+      const error =
+        typeof result['error'] === 'string'
+          ? result['error']
+          : result['isError'] === true || result['ok'] === false
+            ? 'tool_error'
+            : undefined;
+      const joined = parts.join('\n');
+      return {
+        callId: prior.callId,
+        surface: prior.surface ?? null,
+        name: prior.name ?? null,
+        ok: succeeded,
+        ...(error ? { error } : {}),
+        output: result['contextMode'] === true ? joined : joined.slice(0, 512_000)
+      };
+    }
+  }
+  const errBody = isPlainObject(prior.body) ? prior.body : null;
+  const errCode = typeof errBody?.['error'] === 'string' ? errBody['error'] : `http_${prior.status}`;
+  const errMsg =
+    typeof errBody?.['message'] === 'string' && errBody['message']
+      ? errBody['message']
+      : `Tool call failed (${errCode}).`;
+  return {
+    callId: prior.callId,
+    surface: prior.surface ?? null,
+    name: prior.name ?? null,
+    ok: false,
+    error: errCode,
+    output: errMsg
+  };
+}
+
+/**
+ * Deterministic server-side canonical `cos-mcp-result` envelope renderer matching
+ * `extension/content.js::fullGeminiMcpResult` byte-for-byte.
+ */
+export function formatCanonicalBarrierDeliveryText(
+  priorOutputs: readonly BarrierPinnedPriorOutput[],
+  barrierCallId: string,
+  barrierBodyText: string,
+  barrierSurface: string | null = 'core',
+  barrierName: string | null = 'agents'
+): string {
+  const entries = [
+    ...priorOutputs.map((prior) => extractPriorOutputForEnvelope(prior)),
+    {
+      callId: barrierCallId,
+      surface: barrierSurface,
+      name: barrierName,
+      ok: true,
+      output: barrierBodyText
+    }
+  ];
+  const chunks: string[] = [];
+  for (const entry of entries) {
+    const prefix = `${chunks.length ? '\n\n' : ''}\`\`\`cos-mcp-result\n`;
+    const suffix = '\n```';
+    const payload = {
+      callId: entry.callId,
+      surface: entry.surface || null,
+      name: entry.name || null,
+      ok: entry.ok === true,
+      ...(entry.error ? { error: entry.error } : {}),
+      result: String(entry.output || '')
+    };
+    chunks.push(`${prefix}${JSON.stringify(payload)}${suffix}`);
+  }
+  return chunks.join('');
 }
 
 function documentsMatchExact(a: BarrierDocumentProvenance, b: BarrierDocumentProvenance): boolean {
@@ -344,12 +678,46 @@ function documentsMatchExact(a: BarrierDocumentProvenance, b: BarrierDocumentPro
   );
 }
 
+/**
+ * Custody-only witness query for offer suppression (Gate FP-A / LC-01):
+ * includes committed pending witnesses, pending/ambiguous parent completion overlays,
+ * AND `peekedMessageIds` / authorized delivered report IDs of active barriers in
+ * `'delivery_intent' | 'delivery_unknown' | 'awaiting_consumption'`.
+ */
 function collectPendingDeliveryWitnessReportIds(): ReadonlySet<string> {
   const ids = new Set<string>();
-  const pending = hostHooks?.listPendingDeliveryWitnesses?.() ?? [];
-  for (const entry of pending) {
+  const custody =
+    hostHooks?.listCustodyDeliveryWitnesses?.() ??
+    hostHooks?.listCommittedPendingDeliveryWitnesses?.() ??
+    hostHooks?.listPendingDeliveryWitnesses?.() ??
+    [];
+  for (const entry of custody) {
     if (entry.reconciliation?.status !== 'pending') continue;
     for (const id of entry.witness?.deliveredReportIds ?? []) {
+      if (typeof id === 'string' && id.length > 0) ids.add(id);
+    }
+  }
+  for (const barrier of activeBarriers.values()) {
+    if (
+      barrier.phase !== 'delivery_intent' &&
+      barrier.phase !== 'delivery_unknown' &&
+      barrier.phase !== 'awaiting_consumption'
+    ) {
+      continue;
+    }
+    const reportIds =
+      barrier.phase === 'awaiting_consumption'
+        ? (barrier.deliveredReportIds ??
+           barrier.deliveryReceipt?.deliveredReportIds ??
+           barrier.resultPayload?.canonicalReportIds ??
+           barrier.resultPayload?.peekedMessageIds ??
+           [])
+        : (barrier.deliveryReceipt?.deliveredReportIds ??
+           barrier.deliveredReportIds ??
+           barrier.resultPayload?.canonicalReportIds ??
+           barrier.resultPayload?.peekedMessageIds ??
+           []);
+    for (const id of reportIds) {
       if (typeof id === 'string' && id.length > 0) ids.add(id);
     }
   }
@@ -367,10 +735,23 @@ function collectPinnedWorkerGenerations(): ReadonlySet<string> {
   return pinned;
 }
 
-function ensureBarrierAgentProvidersRegistered(): void {
+export function ensureBarrierAgentProvidersRegistered(): void {
   setPendingDeliveryWitnessReportIdsProvider(collectPendingDeliveryWitnessReportIds);
   setPinnedWorkerGenerationsProvider(collectPinnedWorkerGenerations);
+  setReportCustodyReadinessProvider(() => hostHooks?.isReportCustodyReady?.() ?? isBarrierSidecarHealthy());
 }
+
+// Defer initial offer-suppression & worker-generation pin provider registration past synchronous
+// module evaluation so circular ESM imports with agents.ts cannot hit a TDZ before agents.ts finishes
+// initializing its module bindings. Boot recovery, setBarrierHostHooks, and barrier entry points also
+// call ensureBarrierAgentProvidersRegistered() synchronously before ordinary report offering runs.
+queueMicrotask(() => {
+  try {
+    ensureBarrierAgentProvidersRegistered();
+  } catch {
+    // Will be registered explicitly on boot/host-hook initialization.
+  }
+});
 
 export function setBarrierHostHooks(hooks: BarrierHostHooks | null): void {
   hostHooks = hooks;
@@ -476,6 +857,9 @@ function mutateBarrierTransaction<T>(
       return null;
     }
     if (plan.write) {
+      if (stage !== 'boot_reconcile' && (barrierStoreStatus === 'unreadable' || barrierStoreStatus === 'malformed')) {
+        throw new Error(`barrier_sidecar_store_unhealthy: refusing to overwrite ${barrierStoreStatus} sidecar`);
+      }
       const snapshot: DurableWaitBarrierSnapshot = {
         version: MCP_BRIDGE_BARRIERS_SCHEMA_VERSION,
         savedAt: now,
@@ -487,6 +871,10 @@ function mutateBarrierTransaction<T>(
         }
         await writeDurableNow(MCP_BRIDGE_BARRIERS_STATE, snapshot, { sync: true });
       } catch (writeErr) {
+        setBarrierStoreHealth(
+          'persistence_ambiguous',
+          `sidecar_write_ambiguous:${stage}`.slice(0, 160)
+        );
         if (plan.onWriteErrorTaint) {
           plan.onWriteErrorTaint(activeBarriers);
           rebuildPinnedPriorKeyRefCount();
@@ -514,6 +902,13 @@ function mutateBarrierTransaction<T>(
           }
         }
         throw writeErr;
+      }
+      if (
+        barrierStoreStatus === 'persistence_ambiguous' ||
+        barrierStoreStatus === 'absent_empty' ||
+        barrierStoreStatus === 'not_loaded'
+      ) {
+        setBarrierStoreHealth('loaded_valid', null);
       }
       activeBarriers.clear();
       for (const [entryKey, entryVal] of draftMap.entries()) {
@@ -635,7 +1030,12 @@ export function barrierRollbackQuiescenceStatus(): BarrierRollbackQuiescenceStat
     else if (barrier.phase === 'delivery_intent') deliveryIntents += 1;
     else if (barrier.phase === 'delivery_unknown') unknownOutcomes += 1;
   }
-  const pendingConsumptionReconciliations = (hostHooks?.listPendingDeliveryWitnesses?.() ?? []).filter(
+  const custodyWitnesses =
+    hostHooks?.listCustodyDeliveryWitnesses?.() ??
+    hostHooks?.listCommittedPendingDeliveryWitnesses?.() ??
+    hostHooks?.listPendingDeliveryWitnesses?.() ??
+    [];
+  const pendingConsumptionReconciliations = custodyWitnesses.filter(
     (entry) => entry.reconciliation?.status === 'pending'
   ).length;
   const barrierWriteLaneIdle = isBarrierWriteLaneIdle();
@@ -646,7 +1046,13 @@ export function barrierRollbackQuiescenceStatus(): BarrierRollbackQuiescenceStat
     pendingCompletionFlights: 0,
     inFlightAuthorityOperations: 0
   };
+  const storesHealthy =
+    isBarrierSidecarHealthy() &&
+    (hostHooks?.isRequiredAuthoritativeStoresHealthy
+      ? hostHooks.isRequiredAuthoritativeStoresHealthy().ok
+      : true);
   const quiescent =
+    storesHealthy &&
     activeBarriers.size === 0 &&
     pendingConsumptionReconciliations === 0 &&
     barrierWriteLaneIdle &&
@@ -773,7 +1179,21 @@ function formatBarrierResult(
   }
 
   const bodyText = lines.join('\n');
-  const canonicalPayloadSha256 = canonicalBarrierPayloadSha256(bodyText);
+  const pinnedResolution = hostHooks?.resolvePinnedPriorOutputs
+    ? hostHooks.resolvePinnedPriorOutputs(barrier.pinnedPriorBatchKeys ?? [])
+    : { ok: (barrier.pinnedPriorBatchKeys ?? []).length === 0, missingKeys: [...(barrier.pinnedPriorBatchKeys ?? [])], outputs: [] };
+  const canonicalDeliveryText = formatCanonicalBarrierDeliveryText(
+    pinnedResolution.outputs,
+    barrier.callId,
+    bodyText,
+    'core',
+    'agents'
+  );
+  const canonicalPayloadSha256 = canonicalBarrierPayloadSha256(canonicalDeliveryText);
+  const canonicalReportIds = peeked
+    .filter((msg) => bodyText.includes(msg.text) && canonicalDeliveryText.includes(JSON.stringify(msg.text).slice(1, -1)))
+    .map((msg) => msg.id);
+  const resultRevision = randomUUID();
 
   return {
     ok: true,
@@ -789,7 +1209,13 @@ function formatBarrierResult(
       workers: evaluation?.workers ?? [],
       reports: peeked.map(m => ({ id: m.id, from: m.from, urgent: m.urgent === true, text: m.text }))
     },
+    resultRevision,
+    canonicalDeliveryText,
     canonicalPayloadSha256,
+    canonicalReportIds,
+    ...(pinnedResolution.missingKeys.length > 0
+      ? { missingPinnedPriorBatchKeys: [...pinnedResolution.missingKeys] }
+      : {}),
     peekedMessageIds,
     assembledAt: Date.now()
   };
@@ -805,6 +1231,23 @@ async function transitionBarrierToResultReady(
     if (!barrier || barrier.phase !== 'suspended') return false;
     detachBarrierWatcher(key);
     const assembled = formatBarrierResult(barrier, evaluation, wakeReason);
+    if (
+      hostHooks?.buildAuthorizedArchivedDelivery &&
+      (!assembled.missingPinnedPriorBatchKeys || assembled.missingPinnedPriorBatchKeys.length === 0)
+    ) {
+      const pinnedRes = hostHooks.resolvePinnedPriorOutputs
+        ? hostHooks.resolvePinnedPriorOutputs(barrier.pinnedPriorBatchKeys ?? [])
+        : { ok: true, missingKeys: [], outputs: [] };
+      if (pinnedRes.ok) {
+        const bodyText = assembled.content[0]?.text ?? '';
+        const archived = await hostHooks
+          .buildAuthorizedArchivedDelivery(barrier, pinnedRes.outputs, bodyText, assembled.peekedMessageIds)
+          .catch(() => null);
+        if (archived) {
+          assembled.archivedDelivery = archived;
+        }
+      }
+    }
     let committed = false;
     try {
       const txResult = await mutateBarrierTransaction('result_ready', (draftMap, now) => {
@@ -973,6 +1416,13 @@ export async function persistSuspendedBarrier(
 ): Promise<{ ok: true; barrier: DurableWaitBarrierRecord } | { ok: false; error: string }> {
   ensureBarrierAgentProvidersRegistered();
   return withBarrierOpFence(input.key, async () => {
+    if (!isBarrierSidecarHealthy()) {
+      return { ok: false, error: 'authoritative_store_unhealthy' };
+    }
+    const storeHealth = hostHooks?.isRequiredAuthoritativeStoresHealthy?.();
+    if (storeHealth && !storeHealth.ok) {
+      return { ok: false, error: storeHealth.reason ?? 'authoritative_store_unhealthy' };
+    }
     if (hostHooks?.isAdmissionsPaused?.()) {
       return { ok: false, error: 'admissions_paused' };
     }
@@ -1043,6 +1493,13 @@ export async function persistSuspendedBarrier(
       >(
         'suspend',
         (draftMap) => {
+          if (!isBarrierSidecarHealthy()) {
+            return { write: false, result: { ok: false, error: 'authoritative_store_unhealthy' } };
+          }
+          const storeHealthTx = hostHooks?.isRequiredAuthoritativeStoresHealthy?.();
+          if (storeHealthTx && !storeHealthTx.ok) {
+            return { write: false, result: { ok: false, error: storeHealthTx.reason ?? 'authoritative_store_unhealthy' } };
+          }
           if (hostHooks?.isAdmissionsPaused?.()) {
             return { write: false, result: { ok: false, error: 'admissions_paused' } };
           }
@@ -1103,6 +1560,9 @@ export async function claimBarrierForDeliveryNow(input: {
     if (!barrier || barrier.barrierId !== input.barrierId || barrier.conversationId !== input.conversationId) {
       return { ok: false, reason: 'barrier_not_found' };
     }
+    if (!isBarrierSidecarHealthy()) {
+      return { ok: false, reason: 'authoritative_store_unhealthy', phase: barrier.phase };
+    }
     if (hostHooks && !hostHooks.hasAdmittedParentRecord(barrier.key)) {
       return { ok: false, reason: 'parent_ledger_not_admitted', phase: barrier.phase };
     }
@@ -1125,6 +1585,18 @@ export async function claimBarrierForDeliveryNow(input: {
     }
     if (input.document && !documentsMatchExact(input.document, barrier.document)) {
       return { ok: false, reason: 'document_provenance_mismatch', phase: barrier.phase };
+    }
+    const freshAuth = hostHooks?.isDeliveryAuthorityCurrent?.(barrier);
+    if (freshAuth && !freshAuth.ok) {
+      return { ok: false, reason: freshAuth.reason ?? 'delivery_authority_revoked', phase: barrier.phase };
+    }
+    if (
+      (barrier.resultPayload.missingPinnedPriorBatchKeys?.length ?? 0) > 0 ||
+      (barrier.pinnedPriorBatchKeys.length > 0 &&
+        hostHooks?.resolvePinnedPriorOutputs &&
+        !hostHooks.resolvePinnedPriorOutputs(barrier.pinnedPriorBatchKeys).ok)
+    ) {
+      return { ok: false, reason: 'pinned_prior_outputs_missing', phase: barrier.phase };
     }
     return { ok: true, barrier: structuredClone(barrier) };
   });
@@ -1210,6 +1682,9 @@ export async function armBarrierDeliveryIntentNow(
     if (!barrier || barrier.barrierId !== input.barrierId || barrier.conversationId !== input.conversationId) {
       return { authorized: false, reason: 'barrier_not_found' };
     }
+    if (!isBarrierSidecarHealthy()) {
+      return { authorized: false, reason: 'authoritative_store_unhealthy' };
+    }
     if (barrier.phase === 'awaiting_consumption') {
       return { authorized: false, reason: 'invalid_phase_awaiting_consumption' };
     }
@@ -1247,19 +1722,108 @@ export async function armBarrierDeliveryIntentNow(
         return { authorized: false, reason: 'source_assistant_turn_mismatch' };
       }
     }
-    if (
-      typeof input.expectedCanonicalPayloadSha256 === 'string' &&
-      input.expectedCanonicalPayloadSha256.trim().length > 0 &&
-      barrier.resultPayload.canonicalPayloadSha256 &&
-      input.expectedCanonicalPayloadSha256.trim().toLowerCase() !==
-        barrier.resultPayload.canonicalPayloadSha256.toLowerCase()
-    ) {
-      return { authorized: false, reason: 'canonical_payload_hash_mismatch' };
+
+    // Gate FP-B (B1): Immutable resultRevision & server-authorized canonical/archived envelope validation.
+    const assembled = barrier.resultPayload;
+    const expectedRevision = typeof assembled.resultRevision === 'string' && assembled.resultRevision.trim()
+      ? assembled.resultRevision.trim()
+      : null;
+    const suppliedRevision = typeof input.resultRevision === 'string' ? input.resultRevision.trim() : null;
+    if (expectedRevision) {
+      if (suppliedRevision !== null && suppliedRevision !== expectedRevision) {
+        return { authorized: false, reason: 'result_revision_mismatch' };
+      }
+      if (input.requireResultRevision === true && !suppliedRevision) {
+        return { authorized: false, reason: 'missing_result_revision' };
+      }
+    } else if (suppliedRevision !== null && suppliedRevision.length > 0) {
+      return { authorized: false, reason: 'result_revision_mismatch' };
+    }
+
+    const deliveryMode: BarrierDeliveryMode = input.deliveryMode ?? 'canonical';
+    if (deliveryMode !== 'canonical' && deliveryMode !== 'archived') {
+      return { authorized: false, reason: 'invalid_delivery_mode' };
     }
 
     const payloadSha256 = canonicalBarrierPayloadSha256(input.payloadText);
+    const peekedSet = new Set(assembled.peekedMessageIds ?? []);
+    let authorizedDeliveredReportIds: string[];
+
+    if (deliveryMode === 'archived') {
+      const archived = assembled.archivedDelivery;
+      if (!archived || typeof archived.payloadSha256 !== 'string' || !archived.payloadSha256) {
+        return { authorized: false, reason: 'unauthorized_archived_delivery' };
+      }
+      // Every pinned prior output MUST be preserved inside the archived representation.
+      const preservedSet = new Set(archived.preservedPriorBatchKeys ?? []);
+      if (barrier.pinnedPriorBatchKeys.some((k) => !preservedSet.has(k))) {
+        return { authorized: false, reason: 'pinned_prior_outputs_missing' };
+      }
+      if (hostHooks?.verifyAuthorizedArchivedDelivery) {
+        const verified = await hostHooks.verifyAuthorizedArchivedDelivery(barrier, archived).catch(() => false);
+        if (!verified) {
+          return { authorized: false, reason: 'unauthorized_archived_delivery' };
+        }
+      }
+      if (payloadSha256.toLowerCase() !== archived.payloadSha256.toLowerCase()) {
+        return { authorized: false, reason: 'canonical_payload_hash_mismatch' };
+      }
+      if (
+        typeof input.expectedCanonicalPayloadSha256 === 'string' &&
+        input.expectedCanonicalPayloadSha256.trim().length > 0 &&
+        input.expectedCanonicalPayloadSha256.trim().toLowerCase() !== archived.payloadSha256.toLowerCase()
+      ) {
+        return { authorized: false, reason: 'canonical_payload_hash_mismatch' };
+      }
+      // Never consume any report ID omitted from the authorized archived representation.
+      authorizedDeliveredReportIds = [
+        ...new Set((archived.archivedReportIds ?? []).filter((id) => typeof id === 'string' && peekedSet.has(id)))
+      ];
+    } else {
+      // Canonical inline delivery: verify pinned prior outputs intact & exact server canonical payload digest.
+      if (
+        (assembled.missingPinnedPriorBatchKeys?.length ?? 0) > 0 ||
+        (barrier.pinnedPriorBatchKeys.length > 0 &&
+          hostHooks?.resolvePinnedPriorOutputs &&
+          !hostHooks.resolvePinnedPriorOutputs(barrier.pinnedPriorBatchKeys).ok)
+      ) {
+        return { authorized: false, reason: 'pinned_prior_outputs_missing' };
+      }
+      const serverExpectedHash =
+        typeof assembled.canonicalPayloadSha256 === 'string' && assembled.canonicalPayloadSha256.trim().length > 0
+          ? assembled.canonicalPayloadSha256.trim().toLowerCase()
+          : null;
+      if (!serverExpectedHash) {
+        return { authorized: false, reason: 'canonical_payload_hash_missing' };
+      }
+      if (payloadSha256.toLowerCase() !== serverExpectedHash) {
+        return { authorized: false, reason: 'canonical_payload_hash_mismatch' };
+      }
+      if (
+        typeof input.expectedCanonicalPayloadSha256 === 'string' &&
+        input.expectedCanonicalPayloadSha256.trim().length > 0 &&
+        payloadSha256.toLowerCase() !== input.expectedCanonicalPayloadSha256.trim().toLowerCase()
+      ) {
+        return { authorized: false, reason: 'canonical_payload_hash_mismatch' };
+      }
+      const canonicalIds = assembled.canonicalReportIds ?? assembled.peekedMessageIds ?? [];
+      authorizedDeliveredReportIds = [
+        ...new Set(canonicalIds.filter((id) => typeof id === 'string' && peekedSet.has(id)))
+      ];
+    }
+
+    // Fast pre-check before queueing transaction.
+    const fastAuth = hostHooks?.isDeliveryAuthorityCurrent?.(barrier);
+    if (fastAuth && !fastAuth.ok) {
+      return { authorized: false, reason: fastAuth.reason ?? 'delivery_authority_revoked' };
+    }
+
+    let txRes:
+      | { authorized: true; barrier: DurableWaitBarrierRecord; payloadSha256: string }
+      | { authorized: false; reason: string }
+      | null = null;
     try {
-      const txRes = await mutateBarrierTransaction<
+      txRes = await mutateBarrierTransaction<
         | { authorized: true; barrier: DurableWaitBarrierRecord; payloadSha256: string }
         | { authorized: false; reason: string }
       >(
@@ -1275,6 +1839,17 @@ export async function armBarrierDeliveryIntentNow(
           if (target.phase !== 'result_ready' || !target.resultPayload) {
             return { write: false, result: { authorized: false, reason: `invalid_phase_${target.phase}` } };
           }
+          if ((target.resultPayload.resultRevision ?? null) !== expectedRevision) {
+            return { write: false, result: { authorized: false, reason: 'result_revision_mismatch' } };
+          }
+          // Gate FP-B (B3) Step 1: Synchronous fresh authority check IMMEDIATELY before `writeDurableNow`.
+          const preWriteAuth = hostHooks?.isDeliveryAuthorityCurrent?.(target);
+          if (preWriteAuth && !preWriteAuth.ok) {
+            return {
+              write: false,
+              result: { authorized: false, reason: preWriteAuth.reason ?? 'delivery_authority_revoked' }
+            };
+          }
           target.phase = 'delivery_intent';
           target.updatedAt = txNow;
           target.deliveryReceipt = {
@@ -1282,7 +1857,10 @@ export async function armBarrierDeliveryIntentNow(
             intentAt: txNow,
             payloadSha256,
             document: structuredClone(target.document),
-            priorRowAnchorId: priorRowAnchorId || null
+            priorRowAnchorId: priorRowAnchorId || null,
+            resultRevision: expectedRevision,
+            deliveryMode,
+            deliveredReportIds: authorizedDeliveredReportIds
           };
           return {
             write: true,
@@ -1291,31 +1869,88 @@ export async function armBarrierDeliveryIntentNow(
         },
         input.now
       );
-      return txRes ?? { authorized: false, reason: 'delivery_intent_not_durable' };
     } catch {
       hostHooks?.onBarrierChanged?.(barrier.conversationId);
       return { authorized: false, reason: 'delivery_intent_not_durable' };
     }
+    if (!txRes) {
+      return { authorized: false, reason: 'delivery_intent_not_durable' };
+    }
+    if (!txRes.authorized) {
+      return txRes;
+    }
+
+    // Gate FP-B (B3) Step 2: Synchronous post-write authority revalidation with ZERO intervening async gap!
+    const postWriteAuth = hostHooks?.isDeliveryAuthorityCurrent?.(txRes.barrier);
+    if (postWriteAuth && !postWriteAuth.ok) {
+      const revokeReason = postWriteAuth.reason ?? 'delivery_authority_revoked';
+      // Gate FP-B (B3) Step 3: NEVER call public `abortBarrierDeliveryPreClickNow` or `cancelBarrierForConversationNow`
+      // inside `withBarrierOpFence(initial.key)` (would recursively self-deadlock!). Call the internal unlocked helper.
+      const aborted = await abortBarrierDeliveryPreClickUnlocked(
+        initial.key,
+        input.barrierId,
+        input.deliveryAttemptId,
+        revokeReason,
+        { taintUnknownOnFailure: true }
+      );
+      if (!aborted) {
+        // Durable pre-click abort failed or ambiguous -> fail closed in `delivery_unknown` (NEVER `result_ready`!).
+        // Pass `allowFromUnknownTaint: true` so a barrier already tainted in memory by `onWriteErrorTaint`
+        // STILL durably persists `delivery_unknown` + `cancelAmbiguous: true` once disk writes recover (P0-1).
+        const marked = await markBarrierDeliveryUnknownUnlocked(
+          initial.key,
+          input.deliveryAttemptId,
+          `post_arm_authority_revoked:${revokeReason}`,
+          { allowFromUnknownTaint: true, cancelAmbiguous: true }
+        );
+        if (!marked) {
+          const live = activeBarriers.get(initial.key);
+          if (
+            live &&
+            (live.phase === 'delivery_intent' || live.phase === 'delivery_unknown') &&
+            (!live.deliveryReceipt || live.deliveryReceipt.deliveryAttemptId === input.deliveryAttemptId)
+          ) {
+            live.phase = 'delivery_unknown';
+            live.cancelAmbiguous = true;
+            live.unknownReason = `post_arm_authority_revoked:${revokeReason}`.slice(0, 160);
+            live.updatedAt = Date.now();
+          }
+        }
+        hostHooks?.onBarrierChanged?.(barrier.conversationId);
+      }
+      return { authorized: false, reason: revokeReason };
+    }
+    return txRes;
   });
 }
 
 async function markBarrierDeliveryUnknownUnlocked(
   key: string,
   deliveryAttemptId: string,
-  reason: string
+  reason: string,
+  options?: { allowFromUnknownTaint?: boolean; cancelAmbiguous?: boolean }
 ): Promise<boolean> {
   try {
     const res = await mutateBarrierTransaction<boolean>('delivery_unknown', (draftMap, txNow) => {
       const target = draftMap.get(key);
-      if (
-        !target ||
-        target.phase !== 'delivery_intent' ||
-        target.deliveryReceipt?.deliveryAttemptId !== deliveryAttemptId
-      ) {
+      const matchesPhase =
+        target !== undefined &&
+        (target.phase === 'delivery_intent' ||
+          (options?.allowFromUnknownTaint === true && target.phase === 'delivery_unknown'));
+      const matchesAttempt =
+        target !== undefined &&
+        (target.deliveryReceipt?.deliveryAttemptId === deliveryAttemptId ||
+          (options?.allowFromUnknownTaint === true &&
+            target.phase === 'delivery_unknown' &&
+            !target.deliveryReceipt));
+      if (!target || !matchesPhase || !matchesAttempt) {
         return { write: false, result: false };
       }
       target.phase = 'delivery_unknown';
       target.unknownReason = reason.slice(0, 160);
+      if (options?.cancelAmbiguous === true) {
+        target.cancelAmbiguous = true;
+      }
       target.updatedAt = txNow;
       const convId = target.conversationId;
       return {
@@ -1348,6 +1983,56 @@ export async function markBarrierDeliveryUnknownNow(
 }
 
 /**
+ * Internal non-recursive pre-click abort helper called inside an ALREADY-HELD `withBarrierOpFence(key)`.
+ * When `taintUnknownOnFailure` is true (e.g. post-write authority revocation), any failed/ambiguous abort
+ * taints the barrier fail-closed to `delivery_unknown` and NEVER restores `result_ready`.
+ */
+async function abortBarrierDeliveryPreClickUnlocked(
+  key: string,
+  barrierId: string,
+  deliveryAttemptId: string,
+  reason?: string,
+  options?: { taintUnknownOnFailure?: boolean }
+): Promise<boolean> {
+  try {
+    const res = await mutateBarrierTransaction<boolean>('delivery_intent_abort', (draftMap, txNow) => {
+      const target = draftMap.get(key);
+      if (
+        !target ||
+        target.barrierId !== barrierId ||
+        target.phase !== 'delivery_intent' ||
+        target.deliveryReceipt?.deliveryAttemptId !== deliveryAttemptId
+      ) {
+        return { write: false, result: false };
+      }
+      target.phase = 'result_ready';
+      delete target.deliveryReceipt;
+      target.updatedAt = txNow;
+      return {
+        write: true,
+        result: true,
+        ...(options?.taintUnknownOnFailure
+          ? {
+              onWriteErrorTaint: (liveMap: Map<string, DurableWaitBarrierRecord>) => {
+                const live = liveMap.get(key);
+                if (live && live.phase === 'delivery_intent' && live.deliveryReceipt?.deliveryAttemptId === deliveryAttemptId) {
+                  live.phase = 'delivery_unknown';
+                  live.cancelAmbiguous = true;
+                  live.unknownReason = `pre_click_abort_ambiguous:${reason ?? 'authority_revoked'}`.slice(0, 160);
+                  live.updatedAt = txNow;
+                }
+              }
+            }
+          : {})
+      };
+    });
+    return res === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Pre-click abort ONLY when extension proves `clicked === false` before DOM click occurred.
  */
 export async function abortBarrierDeliveryPreClickNow(
@@ -1356,28 +2041,9 @@ export async function abortBarrierDeliveryPreClickNow(
 ): Promise<boolean> {
   const initial = getBarrierById(barrierId);
   if (!initial) return false;
-  return withBarrierOpFence(initial.key, async () => {
-    try {
-      const res = await mutateBarrierTransaction<boolean>('delivery_intent_abort', (draftMap, txNow) => {
-        const target = draftMap.get(initial.key);
-        if (
-          !target ||
-          target.barrierId !== barrierId ||
-          target.phase !== 'delivery_intent' ||
-          target.deliveryReceipt?.deliveryAttemptId !== deliveryAttemptId
-        ) {
-          return { write: false, result: false };
-        }
-        target.phase = 'result_ready';
-        delete target.deliveryReceipt;
-        target.updatedAt = txNow;
-        return { write: true, result: true };
-      });
-      return res === true;
-    } catch {
-      return false;
-    }
-  });
+  return withBarrierOpFence(initial.key, () =>
+    abortBarrierDeliveryPreClickUnlocked(initial.key, barrierId, deliveryAttemptId)
+  );
 }
 
 /**
@@ -1536,8 +2202,14 @@ export async function reconcileAllPendingDeliveryWitnessesNow(): Promise<{
   results: Array<{ key: string; barrierId: string; outcome: WitnessReconciliationOutcome }>;
 }> {
   ensureBarrierAgentProvidersRegistered();
-  const pendingEntries = (hostHooks?.listPendingDeliveryWitnesses?.() ?? []).filter(
-    (entry) => entry.reconciliation?.status === 'pending'
+  // Gate FP-A / LC-01: Consumption reconciliation MUST ONLY read strictly verified durably committed
+  // parent terminal witnesses — NEVER provisional pending completions or ambiguous overlays!
+  const committedPending =
+    hostHooks?.listCommittedPendingDeliveryWitnesses?.() ??
+    hostHooks?.listPendingDeliveryWitnesses?.() ??
+    [];
+  const pendingEntries = committedPending.filter(
+    (entry) => entry.reconciliation?.status === 'pending' && (entry.source === undefined || entry.source === 'committed_pending')
   );
   const results: Array<{ key: string; barrierId: string; outcome: WitnessReconciliationOutcome }> = [];
   let reconciled = 0;
@@ -1598,8 +2270,21 @@ async function confirmBarrierDeliveryUnlocked(
     }
     return { ok: false, reason };
   };
+  // Gate FP-B (B2): Require explicit positive send proof (`sent === true`) before confirming & consuming reports!
+  if (input.sent !== true) {
+    if (input.clicked === true) {
+      return failToUnknownIfIntent('post_click_receipt_missing');
+    }
+    return { ok: false, reason: 'positive_send_proof_required' };
+  }
   if (input.ambiguousManualDuplicate === true) {
     return failToUnknownIfIntent('ambiguous_manual_duplicate');
+  }
+  if (input.resultRevision !== undefined && input.resultRevision !== null) {
+    const expectedRev = barrier.deliveryReceipt.resultRevision ?? barrier.resultPayload?.resultRevision ?? null;
+    if (!expectedRev || input.resultRevision.trim() !== expectedRev) {
+      return failToUnknownIfIntent('result_revision_mismatch');
+    }
   }
   const acceptedUserMessageId = input.acceptedUserMessageId.trim();
   const strictAckProof = input.requireStrictAckProof === true;
@@ -1662,8 +2347,14 @@ async function confirmBarrierDeliveryUnlocked(
 
   const now = input.now ?? Date.now();
   const payload = barrier.resultPayload;
+  // Gate FP-B (B1): Never consume any report ID omitted from the server-authorized delivered representation!
+  const authorizedReportSource =
+    barrier.deliveryReceipt.deliveredReportIds ??
+    payload?.canonicalReportIds ??
+    payload?.peekedMessageIds ??
+    [];
   const deliveredReportIds = [
-    ...new Set((payload?.peekedMessageIds ?? []).filter((id): id is string => typeof id === 'string' && id.length > 0))
+    ...new Set(authorizedReportSource.filter((id): id is string => typeof id === 'string' && id.length > 0))
   ];
   const deliveryWitness: BarrierDeliveryWitness = {
     parentKey: barrier.key,
@@ -1739,6 +2430,7 @@ async function confirmBarrierDeliveryUnlocked(
             const target = draftMap.get(barrier.key);
             if (!target) return { write: false, result: false };
             target.phase = 'awaiting_consumption';
+            target.deliveredReportIds = [...deliveredReportIds];
             delete target.deliveryReceipt;
             delete target.unknownReason;
             delete target.cancelAmbiguous;
@@ -1756,6 +2448,7 @@ async function confirmBarrierDeliveryUnlocked(
         const live = activeBarriers.get(barrier.key);
         if (live) {
           live.phase = 'awaiting_consumption';
+          live.deliveredReportIds = [...deliveredReportIds];
           delete live.deliveryReceipt;
           delete live.unknownReason;
           delete live.cancelAmbiguous;
@@ -1832,7 +2525,33 @@ async function cancelBarrierUnlocked(
   }
   const allowDismiss = options?.allowDismissUnknown === true || kind === 'compact_handoff';
   // Never silently discard `delivery_unknown` unless explicitly resolved by native IPC or internal Main compact_handoff!
+  // Gate FP-B (B4): If a non-dismiss cancellation (`stop`/`user_interjection`/`cancel_*`) hits an uncancelled
+  // `delivery_unknown`, mark `cancelAmbiguous = true` so stopped/superseded barriers NEVER offer retry!
   if (barrier.phase === 'delivery_unknown' && !allowDismiss) {
+    if (barrier.cancelAmbiguous !== true) {
+      await mutateBarrierTransaction('delivery_unknown', (draftMap, txNow) => {
+        const target = draftMap.get(barrier.key);
+        if (!target || target.phase !== 'delivery_unknown') return { write: false, result: false };
+        target.cancelAmbiguous = true;
+        if (!target.unknownReason) {
+          target.unknownReason = `cancelled_during_delivery_unknown:${kind}`.slice(0, 160);
+        }
+        target.updatedAt = txNow;
+        return {
+          write: true,
+          result: true,
+          onCommitted: () => {
+            hostHooks?.onBarrierChanged?.(conversationId);
+          }
+        };
+      }).catch(() => {
+        const live = activeBarriers.get(barrier.key);
+        if (live && live.phase === 'delivery_unknown') {
+          live.cancelAmbiguous = true;
+          live.updatedAt = Date.now();
+        }
+      });
+    }
     return {
       cancelled: false,
       barrierId: barrier.barrierId,
@@ -1841,11 +2560,26 @@ async function cancelBarrierUnlocked(
     };
   }
   // Never silently erase an active `delivery_intent` (Send click already authorized; may have crossed DOM boundary!).
-  // Transition it durably to `delivery_unknown` so anti-replay reconciliation stays intact unless explicitly dismissed.
+  // Gate FP-B (B4): Transition durably to `delivery_unknown` WITH `cancelAmbiguous = true` so stopped/cancelled/
+  // superseded barriers ALWAYS agree on `canRetryWithDuplicateRisk: false` across runtime, diagnostics, and UI!
   if (barrier.phase === 'delivery_intent' && !options?.allowDismissUnknown) {
     const attemptId = barrier.deliveryReceipt?.deliveryAttemptId;
     if (attemptId) {
-      await markBarrierDeliveryUnknownUnlocked(barrier.key, attemptId, `cancelled_during_delivery_intent:${kind}`);
+      const marked = await markBarrierDeliveryUnknownUnlocked(
+        barrier.key,
+        attemptId,
+        `cancelled_during_delivery_intent:${kind}`,
+        { cancelAmbiguous: true }
+      );
+      if (!marked) {
+        const live = activeBarriers.get(barrier.key);
+        if (live && live.phase === 'delivery_intent') {
+          live.phase = 'delivery_unknown';
+          live.cancelAmbiguous = true;
+          live.unknownReason = `cancelled_during_delivery_intent:${kind}`.slice(0, 160);
+          live.updatedAt = Date.now();
+        }
+      }
     }
     return {
       cancelled: false,
@@ -1915,6 +2649,61 @@ async function cancelBarrierUnlocked(
           attachBarrierWatcher(barrier.key, true);
         }
         return { cancelled: false, barrierId: barrier.barrierId, preservedReports };
+      }
+      // P1-3: Never delete the sidecar & release pins on cancel/dismiss while Parent consumption is still pending!
+      const pendingWitnessEntries = [
+        ...(hostHooks.listCustodyDeliveryWitnesses?.() ?? []),
+        ...(hostHooks.listCommittedPendingDeliveryWitnesses?.() ?? [])
+      ];
+      const pendingWitness = pendingWitnessEntries.find(
+        (entry) => entry.key === barrier.key && entry.reconciliation?.status === 'pending'
+      );
+      if (pendingWitness) {
+        const witnessDeliveredIds = [
+          ...new Set(
+            (
+              pendingWitness.witness?.deliveredReportIds ??
+              barrier.deliveredReportIds ??
+              barrier.deliveryReceipt?.deliveredReportIds ??
+              []
+            ).filter((id): id is string => typeof id === 'string' && id.length > 0)
+          )
+        ];
+        try {
+          await mutateBarrierTransaction('awaiting_consumption', (draftMap, txNow) => {
+            const target = draftMap.get(barrier.key);
+            if (!target) return { write: false, result: false };
+            target.phase = 'awaiting_consumption';
+            target.deliveredReportIds = [...witnessDeliveredIds];
+            delete target.deliveryReceipt;
+            delete target.unknownReason;
+            delete target.cancelAmbiguous;
+            target.updatedAt = txNow;
+            return { write: true, result: true };
+          });
+        } catch (err) {
+          logWarn(
+            `barrier: failed to persist awaiting_consumption during cancel/dismiss for ${barrier.barrierId}: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+          const live = activeBarriers.get(barrier.key);
+          if (live) {
+            live.phase = 'awaiting_consumption';
+            live.deliveredReportIds = [...witnessDeliveredIds];
+            delete live.deliveryReceipt;
+            delete live.unknownReason;
+            delete live.cancelAmbiguous;
+            live.updatedAt = Date.now();
+          }
+        }
+        hostHooks?.onBarrierChanged?.(conversationId);
+        return {
+          cancelled: false,
+          barrierId: barrier.barrierId,
+          preservedReports,
+          blockedByPhase: 'awaiting_consumption'
+        };
       }
     }
   }
@@ -2006,6 +2795,9 @@ export async function reconcileUnknownBarrierDeliveryNow(input: {
       conversationId: barrier.conversationId,
       deliveryAttemptId: barrier.deliveryReceipt.deliveryAttemptId,
       acceptedUserMessageId: input.observedMessageId,
+      sent: true,
+      clicked: true,
+      resultRevision: barrier.deliveryReceipt.resultRevision ?? barrier.resultPayload?.resultRevision ?? null,
       observedPayloadSha256: observedHash,
       observedPriorUserRowId: input.priorRowAnchorId,
       ambiguousManualDuplicate: input.ambiguousManualDuplicate,
@@ -2108,9 +2900,14 @@ export function listOperatorRecoveryBarriers(): OperatorRecoveryBarrierItem[] {
       canReconcileConsumption: false
     });
   }
-  const pendingWitnesses = hostHooks?.listPendingDeliveryWitnesses?.() ?? [];
+  // Gate FP-A / LC-01: Recovery panel consumption actions strictly expose committed pending witnesses ONLY.
+  const pendingWitnesses =
+    hostHooks?.listCommittedPendingDeliveryWitnesses?.() ??
+    hostHooks?.listPendingDeliveryWitnesses?.() ??
+    [];
   for (const entry of pendingWitnesses) {
     if (entry.reconciliation?.status !== 'pending') continue;
+    if (entry.source !== undefined && entry.source !== 'committed_pending') continue;
     const { key, witness, reconciliation } = entry;
     items.push({
       kind: 'pending_consumption_reconciliation',
@@ -2232,43 +3029,74 @@ export async function reconcileBarriersWithParentLedger(
       callId: string;
       conversationId?: string;
       slotId?: string | null;
+      barrierId?: string | null;
       state: 'admitted' | 'completed';
+      deliveryWitness?: { deliveredReportIds?: string[] } | null;
       consumptionReconciliation?: { status?: 'pending' | 'reconciled' } | null;
     }
   >,
-  options?: { deferWatchers?: boolean }
+  options?: { deferWatchers?: boolean; parentStoreAbsentEmpty?: boolean }
 ): Promise<Set<string>> {
   ensureBarrierAgentProvidersRegistered();
-  const saved = await readDurable<DurableWaitBarrierSnapshot>(MCP_BRIDGE_BARRIERS_STATE);
+  let rawSaved: unknown;
+  try {
+    rawSaved = await readDurable<unknown>(MCP_BRIDGE_BARRIERS_STATE, { strict: true });
+  } catch (err) {
+    // Gate FP-E1: Never clear in-memory barriers or overwrite unreadable/damaged sidecar on disk!
+    const damaged = (err as { damaged?: boolean } | null)?.damaged === true;
+    const status: AuthoritativeStoreHealthStatus = damaged ? 'malformed' : 'unreadable';
+    setBarrierStoreHealth(
+      status,
+      err instanceof Error && err.message ? err.message : `barrier_sidecar_${status}`
+    );
+    throw err;
+  }
+
+  if (rawSaved === null) {
+    // Cross-file consistency check: `absent_empty` sidecar with conflicting persisted parent barrier evidence -> `malformed`!
+    for (const parent of parentRecords.values()) {
+      if (parent.state === 'admitted' && typeof parent.barrierId === 'string' && parent.barrierId.trim().length > 0) {
+        setBarrierStoreHealth('malformed', 'cross_file_sidecar_missing_with_parent_barrier');
+        throw new BarrierCrossFileConflictError('cross_file_sidecar_missing_with_parent_barrier');
+      }
+    }
+    await mutateBarrierTransaction<Set<string>>('boot_reconcile', (draftMap) => {
+      draftMap.clear();
+      return {
+        write: false,
+        publish: true,
+        result: new Set<string>(),
+        onCommitted: detachAllBarrierWatchers
+      };
+    });
+    setBarrierStoreHealth('absent_empty', null);
+    return new Set<string>();
+  }
+
+  if (!validBarrierSnapshotStrict(rawSaved)) {
+    // Gate FP-E1: Never overwrite malformed sidecar on disk!
+    setBarrierStoreHealth('malformed', 'invalid_barrier_sidecar_schema');
+    throw new Error('Invalid MCP bridge barriers sidecar');
+  }
+
+  const saved: DurableWaitBarrierSnapshot = rawSaved;
+
+  // Cross-file consistency check: Parent ledger `absent_empty` while sidecar has active barriers -> `malformed`!
+  if (options?.parentStoreAbsentEmpty === true && saved.barriers.length > 0) {
+    setBarrierStoreHealth('malformed', 'cross_file_parent_missing_with_active_barriers');
+    throw new BarrierCrossFileConflictError('cross_file_parent_missing_with_active_barriers');
+  }
 
   const ownedAdmittedKeys =
     (await mutateBarrierTransaction<Set<string>>('boot_reconcile', (draftMap, now) => {
       draftMap.clear();
       const owned = new Set<string>();
-      if (!saved || saved.version !== MCP_BRIDGE_BARRIERS_SCHEMA_VERSION || !Array.isArray(saved.barriers)) {
-        return {
-          write: false,
-          publish: true,
-          result: owned,
-          onCommitted: detachAllBarrierWatchers
-        };
-      }
 
       let sidecarDirty = false;
       const seenConversations = new Set<string>();
       let activeWaitCount = 0;
 
       for (const raw of saved.barriers) {
-        if (
-          !raw ||
-          typeof raw.key !== 'string' ||
-          typeof raw.barrierId !== 'string' ||
-          typeof raw.callId !== 'string' ||
-          typeof raw.conversationId !== 'string'
-        ) {
-          sidecarDirty = true;
-          continue;
-        }
         const parent = parentRecords.get(raw.key);
         const slotMismatch =
           parent !== undefined &&
@@ -2293,13 +3121,31 @@ export async function reconcileBarriersWithParentLedger(
         // so `pinnedPriorBatchKeys` & `workerGenerations` stay protected across boot until Stage 2+3+4 finish!
         if (parent.state === 'completed' && parent.consumptionReconciliation?.status === 'pending') {
           const record: DurableWaitBarrierRecord = structuredClone(raw);
+          const witnessIds = Array.isArray(parent.deliveryWitness?.deliveredReportIds)
+            ? [
+                ...new Set(
+                  parent.deliveryWitness.deliveredReportIds.filter(
+                    (id): id is string => typeof id === 'string' && id.length > 0
+                  )
+                )
+              ]
+            : (record.deliveredReportIds ?? record.deliveryReceipt?.deliveredReportIds);
+          const deliveredIdsChanged =
+            witnessIds !== undefined &&
+            (record.deliveredReportIds === undefined ||
+              record.deliveredReportIds.length !== witnessIds.length ||
+              record.deliveredReportIds.some((id, idx) => id !== witnessIds[idx]));
           if (
             record.phase !== 'awaiting_consumption' ||
             record.deliveryReceipt !== undefined ||
             record.unknownReason !== undefined ||
-            record.cancelAmbiguous !== undefined
+            record.cancelAmbiguous !== undefined ||
+            deliveredIdsChanged
           ) {
             record.phase = 'awaiting_consumption';
+            if (witnessIds !== undefined) {
+              record.deliveredReportIds = [...witnessIds];
+            }
             delete record.deliveryReceipt;
             delete record.unknownReason;
             delete record.cancelAmbiguous;
@@ -2351,6 +3197,8 @@ export async function reconcileBarriersWithParentLedger(
       };
     })) ?? new Set<string>();
 
+  setBarrierStoreHealth('loaded_valid', null);
+
   // Re-attach watchers for all restored `suspended` barriers unless deferred until parent ledger repopulation.
   if (options?.deferWatchers !== true) {
     startRestoredBarrierWatchers();
@@ -2359,7 +3207,7 @@ export async function reconcileBarriersWithParentLedger(
   return ownedAdmittedKeys;
 }
 
-export function resetBarriersForTests(): void {
+export function resetBarriersForTests(options?: { notLoaded?: boolean }): void {
   detachAllBarrierWatchers();
   activeBarriers.clear();
   pinnedPriorKeyRefCount.clear();
@@ -2369,5 +3217,9 @@ export function resetBarriersForTests(): void {
   writeFaultHookForTests = null;
   barrierWriteChain = Promise.resolve();
   barrierWriteInFlightCount = 0;
+  setBarrierStoreHealth(
+    options?.notLoaded === true ? 'not_loaded' : 'absent_empty',
+    options?.notLoaded === true ? 'not_loaded' : null
+  );
   ensureBarrierAgentProvidersRegistered();
 }

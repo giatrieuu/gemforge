@@ -14,7 +14,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import type { AuthoritativeStoreHealth, AuthoritativeStoreHealthStatus } from '../shared/types.js';
 import type { AgentInfo, AgentMessage, AgentState, ReasoningEffort, SwarmState } from '../shared/session.js';
+import { readDurable } from './durable.js';
 import { normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
 import { GEMINI_ACCOUNT_TIERS, geminiWorkerModel, requiredGeminiAccount } from '../shared/gemini-account-routing.js';
 import { isGeminiModelAlias, normalizeGeminiSuccessorMap, resolveGeminiModel } from '../shared/gemini-models.js';
@@ -814,9 +816,105 @@ const closingCommitInFlight = new WeakSet<Agent>();
 let pendingDeliveryWitnessReportIdsProvider: (() => ReadonlySet<string>) | null = null;
 /** External provider of worker generations pinned by active wait barriers (`${runId}\0${workerId}\0${assignmentSeq}`). */
 let pinnedWorkerGenerationsProvider: (() => ReadonlySet<string>) | null = null;
+/** External provider of whether Parent/Sidecar report custody stores are loaded and healthy (P2-2). */
+let reportCustodyReadinessProvider: (() => boolean) | null = null;
 /** Tombstone presentation marker staged only for the immediate durable snapshot. */
 const stagedFailedRetirements = new Map<Agent, number>();
 let failedRetirementFlight: Promise<{ cleared: number }> | null = null;
+
+export const SWARM_AUTHORITY_STATE = 'swarm' as const;
+export const RETIRED_WORKERS_AUTHORITY_STATE = 'retired-workers' as const;
+
+let swarmAuthorityStoreStatus: AuthoritativeStoreHealthStatus = 'not_loaded';
+let swarmAuthorityStoreReason: string | null = 'not_loaded';
+let swarmAuthorityStoreUpdatedAt = Date.now();
+let swarmExplicitlyRestored = false;
+
+function setSwarmAuthorityStoreHealth(status: AuthoritativeStoreHealthStatus, reason: string | null): void {
+  swarmAuthorityStoreStatus = status;
+  swarmAuthorityStoreReason = reason;
+  swarmAuthorityStoreUpdatedAt = Date.now();
+}
+
+export function isSwarmAuthorityHealthy(): boolean {
+  return swarmAuthorityStoreStatus === 'absent_empty' || swarmAuthorityStoreStatus === 'loaded_valid';
+}
+
+export function getSwarmAuthorityStoreHealth(): AuthoritativeStoreHealth {
+  return {
+    store: 'swarmAuthority',
+    status: swarmAuthorityStoreStatus,
+    healthy: isSwarmAuthorityHealthy(),
+    reason: swarmAuthorityStoreReason,
+    updatedAt: swarmAuthorityStoreUpdatedAt
+  };
+}
+
+export function setSwarmAuthorityStoreHealthForTests(
+  status: AuthoritativeStoreHealthStatus,
+  reason: string | null = status === 'absent_empty' || status === 'loaded_valid' ? null : status
+): void {
+  setSwarmAuthorityStoreHealth(status, reason);
+  if (status === 'not_loaded') {
+    swarmExplicitlyRestored = false;
+  }
+}
+
+function isSwarmAuthorityWriteBlocked(): boolean {
+  return (
+    swarmAuthorityStoreStatus === 'not_loaded' ||
+    swarmAuthorityStoreStatus === 'unreadable' ||
+    swarmAuthorityStoreStatus === 'malformed'
+  );
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validRetiredWorkersSnapshotStrict(value: unknown): value is RetiredWorkersSnapshot {
+  if (!isPlainRecord(value)) return false;
+  if (value['version'] !== 1) return false;
+  if (typeof value['savedAt'] !== 'number' || !Number.isFinite(value['savedAt']) || value['savedAt'] < 0) return false;
+  if (!Array.isArray(value['workers'])) return false;
+  for (const item of value['workers']) {
+    if (!isPlainRecord(item)) return false;
+    if (typeof item['id'] !== 'string' || item['id'].length === 0) return false;
+    if (typeof item['conversationId'] !== 'string' || item['conversationId'].length === 0) return false;
+    if (typeof item['reason'] !== 'string') return false;
+    if (typeof item['retiredAt'] !== 'number' || !Number.isFinite(item['retiredAt']) || item['retiredAt'] < 0) return false;
+  }
+  return true;
+}
+
+function validSwarmSnapshotStrict(value: unknown): value is SwarmSnapshot {
+  if (!isPlainRecord(value)) return false;
+  const version = value['version'];
+  if (version !== 4 && version !== 5 && version !== 6 && version !== 7) return false;
+  if (typeof value['savedAt'] !== 'number' || !Number.isFinite(value['savedAt']) || value['savedAt'] < 0) return false;
+  if (!Array.isArray(value['agents'])) return false;
+  if (value['activeRuns'] !== undefined) {
+    if (!Array.isArray(value['activeRuns'])) return false;
+    for (const run of value['activeRuns']) {
+      if (!isPlainRecord(run) || typeof run['runId'] !== 'string' || run['runId'].length === 0 || !Array.isArray(run['agents'])) {
+        return false;
+      }
+    }
+  }
+  if (value['dormantRuns'] !== undefined) {
+    if (!Array.isArray(value['dormantRuns'])) return false;
+    for (const run of value['dormantRuns']) {
+      if (!isPlainRecord(run) || !Array.isArray(run['agents'])) return false;
+    }
+  }
+  if (value['managedRetiredConversations'] !== undefined) {
+    if (!Array.isArray(value['managedRetiredConversations'])) return false;
+    for (const conv of value['managedRetiredConversations']) {
+      if (typeof conv !== 'string') return false;
+    }
+  }
+  return true;
+}
 
 export function setPendingDeliveryWitnessReportIdsProvider(
   provider: (() => ReadonlySet<string>) | null
@@ -828,6 +926,16 @@ export function setPinnedWorkerGenerationsProvider(
   provider: (() => ReadonlySet<string>) | null
 ): void {
   pinnedWorkerGenerationsProvider = provider;
+}
+
+export function setReportCustodyReadinessProvider(
+  provider: (() => boolean) | null
+): void {
+  reportCustodyReadinessProvider = provider;
+}
+
+function isReportCustodyReady(): boolean {
+  return reportCustodyReadinessProvider ? reportCustodyReadinessProvider() === true : true;
 }
 
 // ------------------------------------------------------------------ listeners
@@ -849,7 +957,9 @@ function changed(durability: SwarmMutationDurability = 'critical', options?: { b
   markSwarmIndexDirty();
   if (options?.bumpWaitSeq !== false) swarmChangeSeq += 1;
   if (durability === 'critical') criticalMutationRevision += 1;
-  persist?.();
+  if (!isSwarmAuthorityWriteBlocked()) {
+    persist?.();
+  }
   for (const listener of listeners) listener();
 }
 
@@ -929,11 +1039,17 @@ function promoteLiveNonDurableReceipts(upgradedKeys: ReadonlySet<string>): numbe
  * silently treats the debounced callback as an fsync-equivalent barrier.
  */
 export async function persistCriticalSwarmNow(): Promise<boolean> {
+  if (isSwarmAuthorityWriteBlocked()) {
+    throw new Error(`swarm_authority_store_unhealthy: refusing to overwrite ${swarmAuthorityStoreStatus} swarm authority state`);
+  }
   if (!persistNow) return false;
   if (persistedCriticalRevision >= criticalMutationRevision) return true;
   if (!criticalPersistFlight) {
     criticalPersistFlight = (async () => {
       while (persistedCriticalRevision < criticalMutationRevision) {
+        if (isSwarmAuthorityWriteBlocked()) {
+          throw new Error(`swarm_authority_store_unhealthy: refusing to overwrite ${swarmAuthorityStoreStatus} swarm authority state`);
+        }
         const handler = persistNow;
         if (!handler) return false;
         const targetRevision = criticalMutationRevision;
@@ -944,12 +1060,26 @@ export async function persistCriticalSwarmNow(): Promise<boolean> {
         // succeeded. See snapshotSwarm() and stageMessages().
         const snapshot = snapshotSwarmIncludingUnpublished();
         const upgradedReceipts = upgradeNonDurableReceiptsInSnapshot(snapshot);
-        await handler(snapshot);
+        try {
+          await handler(snapshot);
+        } catch (err) {
+          setSwarmAuthorityStoreHealth(
+            'persistence_ambiguous',
+            err instanceof Error && err.message ? err.message : 'swarm_persist_failed'
+          );
+          throw err;
+        }
         const promotedReceipts = promoteLiveNonDurableReceipts(upgradedReceipts);
         // Presentation only (names and tasks for history): it follows the durable write and never
         // holds up the acceptance this barrier exists for.
         void archiveWorkerAssignments(snapshot);
         persistedCriticalRevision = Math.max(persistedCriticalRevision, targetRevision);
+        if (
+          swarmAuthorityStoreStatus === 'persistence_ambiguous' ||
+          swarmAuthorityStoreStatus === 'absent_empty'
+        ) {
+          setSwarmAuthorityStoreHealth('loaded_valid', null);
+        }
         if (promotedReceipts > 0) {
           // Notify barrier watchers / listeners after promoting receipts without re-entering critical write loop.
           changed('telemetry');
@@ -961,6 +1091,12 @@ export async function persistCriticalSwarmNow(): Promise<boolean> {
     });
   }
   return criticalPersistFlight;
+}
+
+function scheduleRetiredPersist(): void {
+  if (!isSwarmAuthorityWriteBlocked()) {
+    retiredPersist?.();
+  }
 }
 
 export function onRetiredWorkersPersist(handler: (() => void) | null): void {
@@ -984,9 +1120,26 @@ export function onRetiredWorkersPersistNow(
  * temporary refusal, while a missing fence is unintended authority.
  */
 export async function persistRetiredWorkersNow(): Promise<boolean> {
+  if (isSwarmAuthorityWriteBlocked()) {
+    throw new Error(`swarm_authority_store_unhealthy: refusing to overwrite ${swarmAuthorityStoreStatus} retired-workers state`);
+  }
   const handler = retiredPersistNow;
   if (!handler) return false;
-  await handler(snapshotRetiredWorkers());
+  try {
+    await handler(snapshotRetiredWorkers());
+  } catch (err) {
+    setSwarmAuthorityStoreHealth(
+      'persistence_ambiguous',
+      err instanceof Error && err.message ? err.message : 'retired_workers_persist_failed'
+    );
+    throw err;
+  }
+  if (
+    swarmAuthorityStoreStatus === 'persistence_ambiguous' ||
+    swarmAuthorityStoreStatus === 'absent_empty'
+  ) {
+    setSwarmAuthorityStoreHealth('loaded_valid', null);
+  }
   return true;
 }
 
@@ -3360,7 +3513,7 @@ function endRun(run: Run, reason: string): void {
     if (agent.info.role === 'worker' && agent.info.managedWorktree && agent.info.conversationId)
       retiredManagedWorkerConversations.add(agent.info.conversationId);
   }
-  retiredPersist?.();
+  scheduleRetiredPersist();
   const what = `${run.runId} (${[...run.agents.keys()].join(', ')})`;
   runs.delete(run.runId);
   markSwarmIndexDirty();
@@ -3454,7 +3607,7 @@ function pruneDormantRuns(now = Date.now()): boolean {
     logInfo(`multi-agent: dropped the parked worker history of ${dormant.primeConversationId ? `conversation ${dormant.primeConversationId}` : 'a prime chat that never got a conversation'}`);
   }
   markSwarmIndexDirty();
-  retiredPersist?.();
+  scheduleRetiredPersist();
   // These workers are retired for good too: the archive setting (#1460) must hear about them.
   announceRetired(expired);
   return true;
@@ -3478,7 +3631,7 @@ function pruneRetiredWorkers(): void {
     }
   }
   earliestRetiredWorkerAt = nextEarliest;
-  if (pruned) retiredPersist?.();
+  if (pruned) scheduleRetiredPersist();
 }
 
 export function retiredWorkerForConversation(conversationId: string | null | undefined): RetiredChat | null {
@@ -4728,6 +4881,7 @@ export function offerMessages(id: string, onFinish = false, runId?: string): Age
 }
 
 function collectOfferableMessages(agent: Agent, maxChars = MAX_INBOX_OFFER_CHARS): AgentMessage[] {
+  if (!isReportCustodyReady()) return [];
   // Once the browser owns a wake, its queued text has exactly one delivery path: the real user
   // message the content script is about to submit. Letting an MCP result carry the same inbox
   // while `waking` would duplicate that instruction before the browser ACK. And after the ACK,
@@ -4775,6 +4929,7 @@ function offerAgentMessages(agent: Agent, onFinish = false, maxChars = MAX_INBOX
  * By default only counts never-offered rows (`offeredAt === null`) so unacked repeats never spin waiters.
  */
 export function hasOfferableAgentMessages(input: Caller, includeAlreadyOffered = false): boolean {
+  if (!isReportCustodyReady()) return false;
   const caller = exactCaller(input);
   const owned = familiesForCaller(caller).filter(
     owner => ownsPrime(caller, owner) && !owner.transfer && (!caller.runId || answersTo(owner, caller.runId))
@@ -4811,6 +4966,7 @@ export function peekOfferableAgentMessages(
   input: Caller,
   includeAlreadyOffered = true
 ): Array<AgentMessage & { runId?: string }> {
+  if (!isReportCustodyReady()) return [];
   const caller = exactCaller(input);
   const filter = (messages: readonly AgentMessage[]) =>
     (includeAlreadyOffered ? messages : messages.filter((message) => message.offeredAt === null))
@@ -5801,7 +5957,7 @@ function strayLateWorker(family: Family | null, id: string, conversationId: stri
       reason: `its chat received its task after the app had given up on it, and ${why}`,
       retiredAt: Date.now()
     });
-    retiredPersist?.();
+    scheduleRetiredPersist();
   }
   const prime = family?.agents.get(PRIME_ID);
   if (prime) {
@@ -7464,6 +7620,37 @@ export function primeForOwnedConversation(conversationId: string): string | null
   return dormantAgentForConversation(conversationId)?.owner.primeConversationId ?? null;
 }
 
+/**
+ * Read-only list of active or revivable sleeping worker conversations across both active runs
+ * and dormant runs so watermark retirement headroom also protects sleeping revivable workers (P2-3).
+ */
+export function listRevivableWorkerConversations(): Array<{
+  conversationId: string;
+  provider: ChatProvider;
+  commandId: string | null;
+}> {
+  const out: Array<{ conversationId: string; provider: ChatProvider; commandId: string | null }> = [];
+  const seen = new Set<string>();
+  const collect = (agents: ReadonlyMap<string, Agent>): void => {
+    for (const agent of agents.values()) {
+      const info = agent.info;
+      if (info.role !== 'worker' || !info.conversationId) continue;
+      if (info.state === 'finished' || info.state === 'failed') continue;
+      if (info.state === 'sleeping' && info.revivable === false) continue;
+      if (seen.has(info.conversationId)) continue;
+      seen.add(info.conversationId);
+      out.push({
+        conversationId: info.conversationId,
+        provider: info.provider ?? 'chatgpt',
+        commandId: info.activeCommandId ?? info.lastRevivalCommandId ?? null
+      });
+    }
+  };
+  for (const run of runs.values()) collect(run.agents);
+  for (const dormant of dormantRuns.values()) collect(dormant.agents);
+  return out;
+}
+
 export interface WorkerPrimeOwner {
   /** True only when this exact conversation is durably/presently owned by a worker slot. */
   owned: boolean;
@@ -7702,7 +7889,7 @@ export function resetSwarm(): void {
   }
   dormantRuns.clear();
   markSwarmIndexDirty();
-  if (retiredDormant) retiredPersist?.();
+  if (retiredDormant) scheduleRetiredPersist();
   announceRetired(dormantChats);
   changed();
 }
@@ -7890,9 +8077,13 @@ export function snapshotRetiredWorkers(): RetiredWorkersSnapshot {
 }
 
 export function restoreRetiredWorkers(snapshot: RetiredWorkersSnapshot | null): void {
+  if (snapshot !== null && !validRetiredWorkersSnapshotStrict(snapshot)) {
+    setSwarmAuthorityStoreHealth('malformed', 'invalid_retired_workers_schema');
+    return;
+  }
   retiredWorkers.clear();
   earliestRetiredWorkerAt = Number.POSITIVE_INFINITY;
-  if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.workers)) return;
+  if (!snapshot) return;
   const cutoff = Date.now() - RETIRED_WORKER_TTL_MS;
   // Every still-live lease is authority state. The old `slice(-64)` matched the previous
   // lifetime worker-id ceiling, but histories are now intentionally unbounded; after explicit
@@ -7912,6 +8103,115 @@ export function restoreRetiredWorkers(snapshot: RetiredWorkersSnapshot | null): 
     }
     setRetiredWorker({ ...worker });
   }
+  if (swarmAuthorityStoreStatus === 'not_loaded' || swarmAuthorityStoreStatus === 'absent_empty') {
+    setSwarmAuthorityStoreHealth('loaded_valid', null);
+  }
+}
+
+/**
+ * Strictly reads and validates both `retired-workers` and `swarm` authority files from disk
+ * via `readDurable(..., { strict: true })`. Never clears existing in-memory authority state or
+ * overwrites disk when either file is unreadable or malformed.
+ */
+export async function restoreSwarmAuthorityNow(): Promise<AuthoritativeStoreHealth> {
+  let rawRetired: unknown = null;
+  let rawSwarm: unknown = null;
+  try {
+    rawRetired = await readDurable<unknown>(RETIRED_WORKERS_AUTHORITY_STATE, { strict: true });
+  } catch (err) {
+    const damaged = (err as { damaged?: boolean } | null)?.damaged === true;
+    setSwarmAuthorityStoreHealth(
+      damaged ? 'malformed' : 'unreadable',
+      err instanceof Error && err.message ? err.message : `retired_workers_${damaged ? 'malformed' : 'unreadable'}`
+    );
+    return getSwarmAuthorityStoreHealth();
+  }
+  if (rawRetired !== null && !validRetiredWorkersSnapshotStrict(rawRetired)) {
+    setSwarmAuthorityStoreHealth('malformed', 'invalid_retired_workers_schema');
+    return getSwarmAuthorityStoreHealth();
+  }
+  try {
+    rawSwarm = await readDurable<unknown>(SWARM_AUTHORITY_STATE, { strict: true });
+  } catch (err) {
+    const damaged = (err as { damaged?: boolean } | null)?.damaged === true;
+    setSwarmAuthorityStoreHealth(
+      damaged ? 'malformed' : 'unreadable',
+      err instanceof Error && err.message ? err.message : `swarm_${damaged ? 'malformed' : 'unreadable'}`
+    );
+    return getSwarmAuthorityStoreHealth();
+  }
+  if (rawSwarm !== null && !validSwarmSnapshotStrict(rawSwarm)) {
+    setSwarmAuthorityStoreHealth('malformed', 'invalid_swarm_schema');
+    return getSwarmAuthorityStoreHealth();
+  }
+  restoreRetiredWorkers(rawRetired);
+  restoreSwarm(rawSwarm);
+  swarmExplicitlyRestored = true;
+  setSwarmAuthorityStoreHealth(rawSwarm !== null || rawRetired !== null ? 'loaded_valid' : 'absent_empty', null);
+  return getSwarmAuthorityStoreHealth();
+}
+
+/**
+ * Verifies strict on-disk health of `retired-workers` and `swarm` without discarding already-restored
+ * live in-memory authority state when files are valid/absent. Loads from disk if still `not_loaded`
+ * and memory is empty.
+ */
+export async function verifySwarmAuthorityStoreHealthNow(): Promise<AuthoritativeStoreHealth> {
+  let rawRetired: unknown = null;
+  let rawSwarm: unknown = null;
+  try {
+    rawRetired = await readDurable<unknown>(RETIRED_WORKERS_AUTHORITY_STATE, { strict: true });
+  } catch (err) {
+    const damaged = (err as { damaged?: boolean } | null)?.damaged === true;
+    setSwarmAuthorityStoreHealth(
+      damaged ? 'malformed' : 'unreadable',
+      err instanceof Error && err.message ? err.message : `retired_workers_${damaged ? 'malformed' : 'unreadable'}`
+    );
+    return getSwarmAuthorityStoreHealth();
+  }
+  if (rawRetired !== null && !validRetiredWorkersSnapshotStrict(rawRetired)) {
+    setSwarmAuthorityStoreHealth('malformed', 'invalid_retired_workers_schema');
+    return getSwarmAuthorityStoreHealth();
+  }
+  try {
+    rawSwarm = await readDurable<unknown>(SWARM_AUTHORITY_STATE, { strict: true });
+  } catch (err) {
+    const damaged = (err as { damaged?: boolean } | null)?.damaged === true;
+    setSwarmAuthorityStoreHealth(
+      damaged ? 'malformed' : 'unreadable',
+      err instanceof Error && err.message ? err.message : `swarm_${damaged ? 'malformed' : 'unreadable'}`
+    );
+    return getSwarmAuthorityStoreHealth();
+  }
+  if (rawSwarm !== null && !validSwarmSnapshotStrict(rawSwarm)) {
+    setSwarmAuthorityStoreHealth('malformed', 'invalid_swarm_schema');
+    return getSwarmAuthorityStoreHealth();
+  }
+  const memoryEmpty =
+    runs.size === 0 &&
+    dormantRuns.size === 0 &&
+    retiredWorkers.size === 0 &&
+    retiredManagedWorkerConversations.size === 0;
+  if (!swarmExplicitlyRestored && memoryEmpty) {
+    if (rawRetired !== null) restoreRetiredWorkers(rawRetired);
+    if (rawSwarm !== null) restoreSwarm(rawSwarm);
+    swarmExplicitlyRestored = true;
+  }
+  if (
+    swarmAuthorityStoreStatus === 'not_loaded' ||
+    swarmAuthorityStoreStatus === 'unreadable' ||
+    swarmAuthorityStoreStatus === 'malformed'
+  ) {
+    const hasData =
+      rawSwarm !== null ||
+      rawRetired !== null ||
+      runs.size > 0 ||
+      dormantRuns.size > 0 ||
+      retiredWorkers.size > 0 ||
+      retiredManagedWorkerConversations.size > 0;
+    setSwarmAuthorityStoreHealth(hasData ? 'loaded_valid' : 'absent_empty', null);
+  }
+  return getSwarmAuthorityStoreHealth();
 }
 
 /**
@@ -8257,6 +8557,10 @@ function serializeAgents(agents: Map<string, Agent>, includeUnpublished: boolean
  * handover interrupted by a restart is abandoned, and the prime stays where it was.
  */
 export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
+  if (snapshot !== null && (!isPlainRecord(snapshot) || !Array.isArray(snapshot.agents))) {
+    setSwarmAuthorityStoreHealth('malformed', 'invalid_swarm_schema');
+    return;
+  }
   requestOwnerEpoch++;
   requestOwnerRecovery = null;
   requestOwnerRecoveryAgain = false;
@@ -8275,11 +8579,21 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
   criticalMutationRevision = 0;
   persistedCriticalRevision = 0;
   criticalPersistFlight = null;
-  if (!snapshot || !Array.isArray(snapshot.agents)) return;
-  if (snapshot.version !== 4 && snapshot.version !== 5 && snapshot.version !== 6 && snapshot.version !== 7) {
-    logInfo('multi-agent: discarded a run saved by an older build — spawn again to start a new one.');
+  swarmExplicitlyRestored = true;
+  if (!snapshot || !Array.isArray(snapshot.agents)) {
+    if (swarmAuthorityStoreStatus === 'not_loaded') {
+      setSwarmAuthorityStoreHealth('absent_empty', null);
+    }
     return;
   }
+  if (snapshot.version !== 4 && snapshot.version !== 5 && snapshot.version !== 6 && snapshot.version !== 7) {
+    logInfo('multi-agent: discarded a run saved by an older build — spawn again to start a new one.');
+    if (swarmAuthorityStoreStatus === 'not_loaded') {
+      setSwarmAuthorityStoreHealth('absent_empty', null);
+    }
+    return;
+  }
+  setSwarmAuthorityStoreHealth('loaded_valid', null);
   if (Array.isArray(snapshot.managedWorktreeCleanupOffers)) {
     const seen = new Set<string>();
     const ambiguous = new Set<string>();
@@ -8759,7 +9073,7 @@ export function onAgentsReset(hook: () => void): () => void {
 }
 
 /** Test seam: forgets everything without touching disk. */
-export function resetAgentsForTests(): void {
+export function resetAgentsForTests(options?: { notLoaded?: boolean }): void {
   for (const hook of agentResetHooks) hook();
   requestOwnerEpoch++;
   requestOwnerRecovery = null;
@@ -8780,6 +9094,7 @@ export function resetAgentsForTests(): void {
   stagedFailedRetirements.clear();
   pendingDeliveryWitnessReportIdsProvider = null;
   pinnedWorkerGenerationsProvider = null;
+  reportCustodyReadinessProvider = null;
   failedRetirementFlight = null;
   retiredWorkers.clear();
   earliestRetiredWorkerAt = Number.POSITIVE_INFINITY;
@@ -8799,4 +9114,9 @@ export function resetAgentsForTests(): void {
   retireListeners.clear();
   finishListeners.clear();
   workerClosureDrainHooks = null;
+  swarmExplicitlyRestored = false;
+  setSwarmAuthorityStoreHealth(
+    options?.notLoaded === true ? 'not_loaded' : 'absent_empty',
+    options?.notLoaded === true ? 'not_loaded' : null
+  );
 }

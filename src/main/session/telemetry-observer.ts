@@ -9,14 +9,27 @@
  * - Structurally impossible to store prompt text, file contents, file paths, cookies, credentials,
  *   bearer tokens, or secrets: only schema-validated numbers, booleans, closed finite enums, and
  *   one-way SHA-256 hashed identifiers are accepted or persisted.
+ * - Honest crash-loss semantics (FP-03): background persistence uses a normal 300ms debounce target
+ *   (`TELEMETRY_NORMAL_FLUSH_TARGET_MS`) with NO per-event fsync and NO guaranteed maximum crash-loss
+ *   bound under writer backlog, filesystem latency, or retry failure. Use `getTelemetryDurabilityStatus()`
+ *   to inspect unflushed/failure/eviction/restore gaps and `reconcileTelemetryFromDurableEvents()` for
+ *   idempotent reconciliation from existing durable session/recorder evidence.
  */
 
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { readDurable, writeDurableNow, writeDurableSnapshotSoon } from '../durable.js';
+import {
+  durableRetryCount,
+  hasPendingDurableWrite,
+  readDurable,
+  writeDurableNow,
+  writeDurableSnapshotSoon
+} from '../durable.js';
 
 export const TCASE_TELEMETRY_STATE = 'tcase-observation-telemetry' as const;
 export const TELEMETRY_SCHEMA_VERSION = 1 as const;
+/** Normal background debounce target (ms); NOT a hard crash-loss upper bound. */
+export const TELEMETRY_NORMAL_FLUSH_TARGET_MS = 300 as const;
 export const MAX_TELEMETRY_EVENTS = 2_000;
 export const MAX_TELEMETRY_BYTES = 512 * 1024;
 export const MAX_RETENTION_MS = 14 * 86_400_000;
@@ -30,6 +43,7 @@ const MAX_RESTORE_SLOT_SCAN = MAX_QUOTA_SLOTS * 4;
 const MAX_RESTORE_SEEN_KEY_SCAN = MAX_SEEN_INVOCATION_KEYS * 4;
 
 export const INVOCATION_LIFECYCLE_STATES = [
+  'queued',
   'dispatched',
   'accepted',
   'terminal',
@@ -38,6 +52,16 @@ export const INVOCATION_LIFECYCLE_STATES = [
   'unknown'
 ] as const;
 export type InvocationLifecycleState = (typeof INVOCATION_LIFECYCLE_STATES)[number];
+
+export const ORCHESTRATION_DECISION_KINDS = [
+  'goal_waiting_short_circuit',
+  'goal_offline_template',
+  'goal_pre_llm_stop',
+  'goal_pre_dispatch_rejected',
+  'reviewer_busy_or_paused',
+  'other'
+] as const;
+export type OrchestrationDecisionKind = (typeof ORCHESTRATION_DECISION_KINDS)[number];
 
 export const INVOCATION_LIFECYCLE_ORIGINS = [
   'app_dispatch',
@@ -201,6 +225,53 @@ export interface TelemetryQuotaSlotState {
   updatedAt: number;
 }
 
+export interface OrchestrationDecisionInput {
+  kind: OrchestrationDecisionKind;
+  observedAt?: number;
+  role?: TelemetryInvocationRole;
+  provider?: TelemetryProvider;
+  sessionId?: string;
+  conversationId?: string;
+  taskId?: string;
+  workerId?: string;
+  lineageCommandId?: string;
+  /** Safe closed reason code token (sanitized; never stores freeform prompts/paths/secrets). */
+  reasonCode?: string | null;
+}
+
+export interface TelemetryOrchestrationDecisionEvent {
+  kind: 'orchestration_decision';
+  decisionKind: OrchestrationDecisionKind;
+  observedAt: number;
+  role?: TelemetryInvocationRole;
+  provider?: TelemetryProvider;
+  sessionIdHash?: string;
+  conversationIdHash?: string;
+  taskIdHash?: string;
+  workerIdHash?: string;
+  lineageCommandIdHash?: string;
+  reasonCode?: string;
+}
+
+export interface TelemetryDurabilityStatus {
+  /** Normal background debounce target (300ms); NOT a hard crash-loss upper bound. */
+  normalFlushTargetMs: number;
+  /** Explicitly false: writer backlog, FS latency, or retry failures can widen crash loss beyond `normalFlushTargetMs`. */
+  normalFlushTargetIsHardCrashBound: false;
+  lastPersistedAt: number | null;
+  persistedRevision: number;
+  pendingUnflushedCount: number;
+  persistenceFailureCount: number;
+  incompleteObservation: boolean;
+  incompleteReasons: string[];
+  retentionLimits: {
+    maxEvents: number;
+    maxBytes: number;
+    maxRetentionMs: number;
+    maxSeenInvocationKeys: number;
+  };
+}
+
 export interface TelemetryInvocationEvent {
   kind: 'invocation';
   observedAt: number;
@@ -210,6 +281,7 @@ export interface TelemetryInvocationEvent {
   origin?: InvocationLifecycleOrigin;
   dedupKey?: string;
   attemptIdHash?: string;
+  canonicalTurnIdHash?: string;
   lineageCommandIdHash?: string;
   configuredModel?: string;
   configuredEffort?: TelemetryEffort;
@@ -236,6 +308,8 @@ export interface TelemetrySeenInvocationKey {
   s: InvocationLifecycleState;
   /** Latest observation timestamp (ms) for 14d TTL and budget eviction. */
   t: number;
+  /** Optional linked primary dedup key (canonicalTurnId alias -> app invocationAttemptId dedup key). */
+  p?: string;
 }
 
 export interface TelemetryDedupStatus {
@@ -249,6 +323,7 @@ export interface TelemetryDedupStatus {
 
 export interface TelemetryInvocationLifecycleSummary {
   totalUniqueInvocations: number;
+  queuedCount: number;
   byState: Record<InvocationLifecycleState, number>;
   byRole: Record<TelemetryInvocationRole, number>;
   byOrigin: Record<InvocationLifecycleOrigin, number>;
@@ -256,7 +331,9 @@ export interface TelemetryInvocationLifecycleSummary {
   byObservedModel: Record<string, number>;
   byConfiguredEffort: Record<string, number>;
   byObservedEffort: Record<string, number>;
+  decisionCounts: Record<OrchestrationDecisionKind, number>;
   dedup: TelemetryDedupStatus;
+  durability: TelemetryDurabilityStatus;
 }
 
 export interface TelemetryTaskYieldEvent {
@@ -342,8 +419,12 @@ export interface TelemetrySnapshot {
   dedupHorizonTruncated: boolean;
   oldestRetainedAt: number | null;
   retainedSeenKeysCount: number;
+  queuedCount: number;
   events: TelemetryEvent[];
+  orchestrationDecisions: TelemetryOrchestrationDecisionEvent[];
+  decisionCounts: Record<OrchestrationDecisionKind, number>;
   quotaSlots: TelemetryQuotaSlotState[];
+  durability: TelemetryDurabilityStatus;
 }
 
 export interface TelemetrySummary {
@@ -358,6 +439,8 @@ export interface TelemetrySummary {
   estimatedSerializedBytes: number;
   dedupHorizonTruncated: boolean;
   oldestRetainedAt: number | null;
+  queuedCount: number;
+  decisionCounts: Record<OrchestrationDecisionKind, number>;
   invocations: TelemetryInvocationCounters;
   localVolume: TelemetryLocalVolumeMetrics;
   lifecycle: TelemetryLifecycleMetrics;
@@ -372,8 +455,10 @@ interface PersistedTelemetryStore {
   automaticControlCoupled: false;
   events: TelemetryEvent[];
   quotaSlots: TelemetryQuotaSlotState[];
+  orchestrationDecisions?: TelemetryOrchestrationDecisionEvent[];
   seenInvocationKeys?: TelemetrySeenInvocationKey[];
   dedupHorizonTruncated?: boolean;
+  eventRingEvicted?: boolean;
 }
 
 interface InternalEventEntry {
@@ -381,21 +466,30 @@ interface InternalEventEntry {
   bytes: number;
 }
 
+interface InternalDecisionEntry {
+  event: TelemetryOrchestrationDecisionEvent;
+  bytes: number;
+}
+
 interface InternalSeenKeyEntry {
   state: InvocationLifecycleState;
   lastSeenAt: number;
+  primaryKey?: string;
   bytes: number;
 }
 
 const HASH_PATTERN = /^[a-f0-9]{24}$/;
 const DEDUP_KEY_PATTERN = /^[a-f0-9]{32}$/;
 const MODEL_TOKEN_PATTERN = /^[a-z0-9][a-z0-9._/-]{0,63}$/i;
+const REASON_CODE_PATTERN = /^[a-z0-9][a-z0-9._:-]{0,63}$/i;
 const INVOCATION_ROLE_SET = new Set<string>(TELEMETRY_INVOCATION_ROLES);
 const LIFECYCLE_STATE_SET = new Set<string>(INVOCATION_LIFECYCLE_STATES);
+const ORCHESTRATION_DECISION_KIND_SET = new Set<string>(ORCHESTRATION_DECISION_KINDS);
 const EFFORT_SET = new Set<string>(TELEMETRY_EFFORTS);
 const PROVIDER_SET = new Set<string>(TELEMETRY_PROVIDERS);
 const QUOTA_TIER_SET = new Set<string>(TELEMETRY_QUOTA_TIERS);
 const LIFECYCLE_RANK: Record<InvocationLifecycleState, number> = {
+  queued: 0,
   dispatched: 1,
   accepted: 2,
   unknown: 3,
@@ -416,6 +510,8 @@ const ENVELOPE_BASE_BYTES = Buffer.byteLength(
 );
 const SEEN_KEYS_FIELD_OVERHEAD_BYTES = Buffer.byteLength(',"seenInvocationKeys":[]', 'utf8');
 const TRUNCATED_FIELD_OVERHEAD_BYTES = Buffer.byteLength(',"dedupHorizonTruncated":true', 'utf8');
+const DECISIONS_FIELD_OVERHEAD_BYTES = Buffer.byteLength(',"orchestrationDecisions":[]', 'utf8');
+const RING_EVICTED_FIELD_OVERHEAD_BYTES = Buffer.byteLength(',"eventRingEvicted":true', 'utf8');
 
 const hashSchema = z.string().regex(HASH_PATTERN);
 const dedupKeySchema = z.string().regex(DEDUP_KEY_PATTERN);
@@ -423,9 +519,14 @@ const modelTokenSchema = z.string()
   .regex(MODEL_TOKEN_PATTERN)
   .refine(v => !v.includes('..') && !v.includes('//'))
   .transform(v => v.toLowerCase());
+const reasonCodeSchema = z.string()
+  .regex(REASON_CODE_PATTERN)
+  .refine(v => !v.includes('..') && !v.includes('//'))
+  .transform(v => v.toLowerCase());
 const effortSchema = z.enum(TELEMETRY_EFFORTS);
 const lifecycleStateSchema = z.enum(INVOCATION_LIFECYCLE_STATES);
 const lifecycleOriginSchema = z.enum(INVOCATION_LIFECYCLE_ORIGINS);
+const orchestrationDecisionKindSchema = z.enum(ORCHESTRATION_DECISION_KINDS);
 const positiveTimestampSchema = z.number().finite().positive().transform(v => Math.trunc(v));
 const nonNegSafeIntSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const nonNegLatencySchema = z.number().finite().nonnegative().transform(roundMillis);
@@ -437,7 +538,22 @@ const roleSchema = z.enum(TELEMETRY_INVOCATION_ROLES);
 const persistedSeenInvocationKeySchema = z.object({
   k: dedupKeySchema,
   s: lifecycleStateSchema,
-  t: positiveTimestampSchema
+  t: positiveTimestampSchema,
+  p: dedupKeySchema.optional()
+});
+
+const persistedOrchestrationDecisionSchema = z.object({
+  kind: z.literal('orchestration_decision'),
+  decisionKind: orchestrationDecisionKindSchema,
+  observedAt: positiveTimestampSchema,
+  role: roleSchema.optional(),
+  provider: providerSchema.optional(),
+  sessionIdHash: hashSchema.optional(),
+  conversationIdHash: hashSchema.optional(),
+  taskIdHash: hashSchema.optional(),
+  workerIdHash: hashSchema.optional(),
+  lineageCommandIdHash: hashSchema.optional(),
+  reasonCode: reasonCodeSchema.optional()
 });
 
 const persistedQuotaWindowSchema = z.object({
@@ -468,6 +584,7 @@ const persistedInvocationEventSchema = z.object({
   origin: lifecycleOriginSchema.optional(),
   dedupKey: dedupKeySchema.optional(),
   attemptIdHash: hashSchema.optional(),
+  canonicalTurnIdHash: hashSchema.optional(),
   lineageCommandIdHash: hashSchema.optional(),
   configuredModel: modelTokenSchema.optional(),
   configuredEffort: effortSchema.optional(),
@@ -537,10 +654,19 @@ const persistedEventSchema = z.discriminatedUnion('kind', [
 
 let eventEntries: InternalEventEntry[] = [];
 let totalEventBytes = 0;
+let orchestrationDecisionEntries: InternalDecisionEntry[] = [];
+let totalDecisionBytes = 0;
 const invocationEntryByDedupKey = new Map<string, InternalEventEntry>();
 const seenInvocationKeys = new Map<string, InternalSeenKeyEntry>();
 let totalSeenKeysBytes = 0;
 let dedupHorizonTruncated = false;
+let eventRingEvicted = false;
+let restoreCorruptionOrGapObserved = false;
+const restoreIncompleteDetails = new Set<string>();
+let currentRevision = 0;
+let persistedRevision = 0;
+let lastPersistedAt: number | null = null;
+let persistenceFailureCount = 0;
 const quotaSlotsByKey = new Map<string, TelemetryQuotaSlotState>();
 let cachedQuotaSlotsBytes = 0;
 let restored = false;
@@ -717,6 +843,57 @@ function parseOptionalEffort(
   return { ok: true, value: normalized as TelemetryEffort };
 }
 
+function parseOptionalReasonCode(
+  value: unknown
+): { ok: true; value: string | undefined } | { ok: false } {
+  if (value === undefined || value === null) return { ok: true, value: undefined };
+  if (typeof value !== 'string') return { ok: false };
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, value: undefined };
+  if (trimmed.includes('..') || trimmed.includes('//') || !REASON_CODE_PATTERN.test(trimmed)) {
+    return { ok: true, value: 'other' };
+  }
+  return { ok: true, value: trimmed.toLowerCase() };
+}
+
+function parseOptionalRole(
+  value: unknown
+): { ok: true; value: TelemetryInvocationRole | undefined } | { ok: false } {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (typeof value !== 'string' || !INVOCATION_ROLE_SET.has(value)) return { ok: false };
+  return { ok: true, value: value as TelemetryInvocationRole };
+}
+
+function emptyDecisionCounts(): Record<OrchestrationDecisionKind, number> {
+  return {
+    goal_waiting_short_circuit: 0,
+    goal_offline_template: 0,
+    goal_pre_llm_stop: 0,
+    goal_pre_dispatch_rejected: 0,
+    reviewer_busy_or_paused: 0,
+    other: 0
+  };
+}
+
+function cloneOrchestrationDecision(
+  event: TelemetryOrchestrationDecisionEvent
+): TelemetryOrchestrationDecisionEvent {
+  const out: TelemetryOrchestrationDecisionEvent = {
+    kind: 'orchestration_decision',
+    decisionKind: event.decisionKind,
+    observedAt: event.observedAt
+  };
+  if (event.role !== undefined) out.role = event.role;
+  if (event.provider !== undefined) out.provider = event.provider;
+  if (event.sessionIdHash !== undefined) out.sessionIdHash = event.sessionIdHash;
+  if (event.conversationIdHash !== undefined) out.conversationIdHash = event.conversationIdHash;
+  if (event.taskIdHash !== undefined) out.taskIdHash = event.taskIdHash;
+  if (event.workerIdHash !== undefined) out.workerIdHash = event.workerIdHash;
+  if (event.lineageCommandIdHash !== undefined) out.lineageCommandIdHash = event.lineageCommandIdHash;
+  if (event.reasonCode !== undefined) out.reasonCode = event.reasonCode;
+  return out;
+}
+
 function parseQuotaWindowInput(
   raw: unknown,
   fallbackObservedAt: number,
@@ -838,6 +1015,7 @@ function cloneEvent(event: TelemetryEvent): TelemetryEvent {
     if (event.origin !== undefined) out.origin = event.origin;
     if (event.dedupKey !== undefined) out.dedupKey = event.dedupKey;
     if (event.attemptIdHash !== undefined) out.attemptIdHash = event.attemptIdHash;
+    if (event.canonicalTurnIdHash !== undefined) out.canonicalTurnIdHash = event.canonicalTurnIdHash;
     if (event.lineageCommandIdHash !== undefined) out.lineageCommandIdHash = event.lineageCommandIdHash;
     if (event.configuredModel !== undefined) out.configuredModel = event.configuredModel;
     if (event.configuredEffort !== undefined) out.configuredEffort = event.configuredEffort;
@@ -913,39 +1091,91 @@ function recomputeQuotaSlotsBytes(): void {
   cachedQuotaSlotsBytes = bytes;
 }
 
-function measureSeenKeyBytes(k: string, s: InvocationLifecycleState, t: number): number {
-  return measureBytes({ k, s, t });
+function measureSeenKeyBytes(
+  k: string,
+  s: InvocationLifecycleState,
+  t: number,
+  p?: string
+): number {
+  return measureBytes(p ? { k, s, t, p } : { k, s, t });
 }
 
 function upsertSeenInvocationKey(
   dedupKey: string,
   state: InvocationLifecycleState,
-  observedAt: number
-): InternalSeenKeyEntry {
+  observedAt: number,
+  primaryKey?: string
+): { entry: InternalSeenKeyEntry; changed: boolean } {
+  const normalizedPrimary = primaryKey && primaryKey !== dedupKey ? primaryKey : undefined;
   const existing = seenInvocationKeys.get(dedupKey);
   if (existing) {
     const nextState = mergeLifecycleState(existing.state, state);
     const nextLastSeenAt = Math.max(existing.lastSeenAt, observedAt);
-    if (nextState !== existing.state || nextLastSeenAt !== existing.lastSeenAt) {
-      const nextBytes = measureSeenKeyBytes(dedupKey, nextState, nextLastSeenAt);
+    const nextPrimary = normalizedPrimary ?? existing.primaryKey;
+    const semanticChanged = nextState !== existing.state || nextPrimary !== existing.primaryKey;
+    if (semanticChanged || nextLastSeenAt !== existing.lastSeenAt) {
+      const nextBytes = measureSeenKeyBytes(dedupKey, nextState, nextLastSeenAt, nextPrimary);
       totalSeenKeysBytes = Math.max(0, totalSeenKeysBytes - (existing.bytes + 1) + (nextBytes + 1));
       existing.state = nextState;
       existing.lastSeenAt = nextLastSeenAt;
+      if (nextPrimary !== undefined) existing.primaryKey = nextPrimary;
+      else delete existing.primaryKey;
       existing.bytes = nextBytes;
     }
-    return existing;
+    return { entry: existing, changed: semanticChanged };
   }
-  const bytes = measureSeenKeyBytes(dedupKey, state, observedAt);
-  const created: InternalSeenKeyEntry = { state, lastSeenAt: observedAt, bytes };
+  const bytes = measureSeenKeyBytes(dedupKey, state, observedAt, normalizedPrimary);
+  const created: InternalSeenKeyEntry = {
+    state,
+    lastSeenAt: observedAt,
+    ...(normalizedPrimary !== undefined ? { primaryKey: normalizedPrimary } : {}),
+    bytes
+  };
   seenInvocationKeys.set(dedupKey, created);
   totalSeenKeysBytes += bytes + 1;
-  return created;
+  return { entry: created, changed: true };
+}
+
+function resolveLinkedPrimaryKeyForTurn(parts: {
+  provider: TelemetryProvider;
+  role: TelemetryInvocationRole;
+  conversationId: string;
+  canonicalTurnId: string;
+  exactTurnKey: string;
+}): { primaryKey: string; matchedTurnKey: string } | null {
+  const exactSeen = seenInvocationKeys.get(parts.exactTurnKey);
+  if (exactSeen?.primaryKey && exactSeen.primaryKey !== parts.exactTurnKey) {
+    return { primaryKey: exactSeen.primaryKey, matchedTurnKey: parts.exactTurnKey };
+  }
+  // Handle missing-provider asymmetry (e.g. one side supplied `'unknown'`, the other `'gemini'`).
+  const candidateProviders: TelemetryProvider[] =
+    parts.provider === 'unknown'
+      ? ['gemini', 'chatgpt', 'local']
+      : ['unknown'];
+  for (const candidateProvider of candidateProviders) {
+    const candidateKey = computeManualTurnDedupKey({
+      provider: candidateProvider,
+      role: parts.role,
+      conversationId: parts.conversationId,
+      canonicalTurnId: parts.canonicalTurnId
+    });
+    const seen = seenInvocationKeys.get(candidateKey);
+    if (seen?.primaryKey && seen.primaryKey !== candidateKey) {
+      return { primaryKey: seen.primaryKey, matchedTurnKey: candidateKey };
+    }
+  }
+  return null;
 }
 
 function orderedSeenInvocationKeys(): TelemetrySeenInvocationKey[] {
   return [...seenInvocationKeys.entries()]
     .sort((a, b) => a[1].lastSeenAt - b[1].lastSeenAt || a[0].localeCompare(b[0]))
-    .map(([k, entry]) => ({ k, s: entry.state, t: entry.lastSeenAt }));
+    .map(([k, entry]) => ({
+      k,
+      s: entry.state,
+      t: entry.lastSeenAt,
+      ...(entry.primaryKey ? { p: entry.primaryKey } : {})
+    }));
 }
 
 function evictOldestSeenKeys(count: number, markTruncated: boolean): number {
@@ -977,6 +1207,9 @@ function computeOldestRetainedAt(): number | null {
   if (eventEntries.length > 0) {
     oldest = Math.min(oldest, eventEntries[0]!.event.observedAt);
   }
+  if (orchestrationDecisionEntries.length > 0) {
+    oldest = Math.min(oldest, orchestrationDecisionEntries[0]!.event.observedAt);
+  }
   const seenOldest = oldestSeenKeyTimestamp();
   if (seenOldest < oldest) oldest = seenOldest;
   return Number.isFinite(oldest) ? oldest : null;
@@ -987,8 +1220,10 @@ function estimatedStoreBytes(): number {
     ENVELOPE_BASE_BYTES +
     totalEventBytes +
     cachedQuotaSlotsBytes +
+    (orchestrationDecisionEntries.length > 0 ? DECISIONS_FIELD_OVERHEAD_BYTES + totalDecisionBytes : 0) +
     (seenInvocationKeys.size > 0 ? SEEN_KEYS_FIELD_OVERHEAD_BYTES + totalSeenKeysBytes : 0) +
-    (dedupHorizonTruncated ? TRUNCATED_FIELD_OVERHEAD_BYTES : 0)
+    (dedupHorizonTruncated ? TRUNCATED_FIELD_OVERHEAD_BYTES : 0) +
+    (eventRingEvicted ? RING_EVICTED_FIELD_OVERHEAD_BYTES : 0)
   );
 }
 
@@ -1019,7 +1254,43 @@ function insertEventEntry(event: TelemetryEvent): InternalEventEntry {
   return entry;
 }
 
-function dropOldestEvents(count: number): void {
+function removeEventEntry(entry: InternalEventEntry): void {
+  const idx = eventEntries.indexOf(entry);
+  if (idx >= 0) {
+    eventEntries.splice(idx, 1);
+    totalEventBytes = Math.max(0, totalEventBytes - (entry.bytes + 1));
+  }
+  if (entry.event.kind === 'invocation' && entry.event.dedupKey) {
+    if (invocationEntryByDedupKey.get(entry.event.dedupKey) === entry) {
+      invocationEntryByDedupKey.delete(entry.event.dedupKey);
+    }
+  }
+}
+
+function insertDecisionEntry(event: TelemetryOrchestrationDecisionEvent): InternalDecisionEntry {
+  const clean = cloneOrchestrationDecision(event);
+  const entry: InternalDecisionEntry = { event: clean, bytes: measureBytes(clean) };
+  const last = orchestrationDecisionEntries[orchestrationDecisionEntries.length - 1];
+  if (!last || clean.observedAt >= last.event.observedAt) {
+    orchestrationDecisionEntries.push(entry);
+  } else {
+    let lo = 0;
+    let hi = orchestrationDecisionEntries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (orchestrationDecisionEntries[mid]!.event.observedAt <= clean.observedAt) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    orchestrationDecisionEntries.splice(lo, 0, entry);
+  }
+  totalDecisionBytes += entry.bytes + 1;
+  return entry;
+}
+
+function dropOldestEvents(count: number, markEvicted = false): void {
   if (count <= 0 || eventEntries.length === 0) return;
   const toDrop = Math.min(count, eventEntries.length);
   let removedBytes = 0;
@@ -1034,6 +1305,23 @@ function dropOldestEvents(count: number): void {
   }
   eventEntries.splice(0, toDrop);
   totalEventBytes = Math.max(0, totalEventBytes - removedBytes);
+  if (toDrop > 0 && markEvicted) {
+    eventRingEvicted = true;
+  }
+}
+
+function dropOldestDecisions(count: number, markEvicted = false): void {
+  if (count <= 0 || orchestrationDecisionEntries.length === 0) return;
+  const toDrop = Math.min(count, orchestrationDecisionEntries.length);
+  let removedBytes = 0;
+  for (let i = 0; i < toDrop; i++) {
+    removedBytes += orchestrationDecisionEntries[i]!.bytes + 1;
+  }
+  orchestrationDecisionEntries.splice(0, toDrop);
+  totalDecisionBytes = Math.max(0, totalDecisionBytes - removedBytes);
+  if (toDrop > 0 && markEvicted) {
+    eventRingEvicted = true;
+  }
 }
 
 function orderedQuotaSlots(): TelemetryQuotaSlotState[] {
@@ -1115,13 +1403,23 @@ function mergeQuotaSlotState(
 function pruneAndEnforceBounds(now: number): void {
   const cutoff = now - MAX_RETENTION_MS;
 
-  // 1. Prune expired events (> 14 days old), including expired sub-windows on quota events.
+  // 1. Prune expired events and orchestration decisions (> 14 days old), including expired sub-windows on quota events.
   let firstFresh = 0;
   while (firstFresh < eventEntries.length && eventEntries[firstFresh]!.event.observedAt < cutoff) {
     firstFresh++;
   }
   if (firstFresh > 0) {
-    dropOldestEvents(firstFresh);
+    dropOldestEvents(firstFresh, false);
+  }
+  let firstFreshDecision = 0;
+  while (
+    firstFreshDecision < orchestrationDecisionEntries.length &&
+    orchestrationDecisionEntries[firstFreshDecision]!.event.observedAt < cutoff
+  ) {
+    firstFreshDecision++;
+  }
+  if (firstFreshDecision > 0) {
+    dropOldestDecisions(firstFreshDecision, false);
   }
   for (let i = eventEntries.length - 1; i >= 0; i--) {
     const entry = eventEntries[i]!;
@@ -1207,26 +1505,51 @@ function pruneAndEnforceBounds(now: number): void {
     recomputeQuotaSlotsBytes();
   }
 
-  // 5. Enforce event count cap (tombstones remain retained until 14d TTL or byte cap).
-  if (eventEntries.length > MAX_TELEMETRY_EVENTS) {
-    dropOldestEvents(eventEntries.length - MAX_TELEMETRY_EVENTS);
+  // 5. Enforce combined event + orchestration-decision count cap (tombstones remain retained until 14d TTL or byte cap).
+  while (eventEntries.length + orchestrationDecisionEntries.length > MAX_TELEMETRY_EVENTS) {
+    const excess = eventEntries.length + orchestrationDecisionEntries.length - MAX_TELEMETRY_EVENTS;
+    if (orchestrationDecisionEntries.length === 0) {
+      dropOldestEvents(excess, true);
+      break;
+    }
+    if (eventEntries.length === 0) {
+      dropOldestDecisions(excess, true);
+      break;
+    }
+    const oldestEvTs = eventEntries[0]!.event.observedAt;
+    const oldestDecTs = orchestrationDecisionEntries[0]!.event.observedAt;
+    if (oldestDecTs <= oldestEvTs) {
+      dropOldestDecisions(1, true);
+    } else {
+      dropOldestEvents(1, true);
+    }
   }
 
-  // 6. Enforce single combined 512 KiB serialized byte cap across events + tombstones together.
+  // 6. Enforce single combined 512 KiB serialized byte cap across events + decisions + tombstones together.
   while (estimatedStoreBytes() > MAX_TELEMETRY_BYTES) {
     const overshoot = estimatedStoreBytes() - MAX_TELEMETRY_BYTES;
     const hasEvents = eventEntries.length > 0;
+    const hasDecisions = orchestrationDecisionEntries.length > 0;
     const hasSeenKeys = seenInvocationKeys.size > 0;
-    if (!hasEvents && !hasSeenKeys) break;
+    if (!hasEvents && !hasDecisions && !hasSeenKeys) break;
 
     const oldestEventTs = hasEvents ? eventEntries[0]!.event.observedAt : Infinity;
+    const oldestDecisionTs = hasDecisions ? orchestrationDecisionEntries[0]!.event.observedAt : Infinity;
     const oldestKeyTs = hasSeenKeys ? oldestSeenKeyTimestamp() : Infinity;
 
-    if (hasSeenKeys && (!hasEvents || oldestKeyTs <= oldestEventTs)) {
+    if (hasSeenKeys && oldestKeyTs <= oldestEventTs && oldestKeyTs <= oldestDecisionTs) {
       // Evict oldest tombstones (and mark dedup horizon truncated).
       const avgKeyBytes = Math.max(48, Math.floor(totalSeenKeysBytes / Math.max(1, seenInvocationKeys.size)));
       const dropKeys = Math.max(1, Math.min(seenInvocationKeys.size, Math.ceil(overshoot / avgKeyBytes)));
       evictOldestSeenKeys(dropKeys, true);
+    } else if (hasDecisions && oldestDecisionTs <= oldestEventTs) {
+      let dropCount = 0;
+      let freed = 0;
+      while (dropCount < orchestrationDecisionEntries.length && freed < overshoot) {
+        freed += orchestrationDecisionEntries[dropCount]!.bytes + 1;
+        dropCount++;
+      }
+      dropOldestDecisions(Math.max(1, dropCount), true);
     } else if (hasEvents) {
       let dropCount = 0;
       let freed = 0;
@@ -1234,7 +1557,7 @@ function pruneAndEnforceBounds(now: number): void {
         freed += eventEntries[dropCount]!.bytes + 1;
         dropCount++;
       }
-      dropOldestEvents(Math.max(1, dropCount));
+      dropOldestEvents(Math.max(1, dropCount), true);
     }
   }
 }
@@ -1244,6 +1567,10 @@ function buildPersistedPayload(now: number): { store: PersistedTelemetryStore; s
 
   for (;;) {
     const orderedKeys = seenInvocationKeys.size > 0 ? orderedSeenInvocationKeys() : undefined;
+    const decisions =
+      orchestrationDecisionEntries.length > 0
+        ? orchestrationDecisionEntries.map(entry => cloneOrchestrationDecision(entry.event))
+        : undefined;
     const store: PersistedTelemetryStore = {
       version: TELEMETRY_SCHEMA_VERSION,
       basis: 'observation_only',
@@ -1251,8 +1578,10 @@ function buildPersistedPayload(now: number): { store: PersistedTelemetryStore; s
       automaticControlCoupled: false,
       events: eventEntries.map(entry => cloneEvent(entry.event)),
       quotaSlots: orderedQuotaSlots(),
+      ...(decisions ? { orchestrationDecisions: decisions } : {}),
       ...(orderedKeys ? { seenInvocationKeys: orderedKeys } : {}),
-      ...(dedupHorizonTruncated ? { dedupHorizonTruncated: true } : {})
+      ...(dedupHorizonTruncated ? { dedupHorizonTruncated: true } : {}),
+      ...(eventRingEvicted ? { eventRingEvicted: true } : {})
     };
     const serialized = JSON.stringify(store);
     const bytes = Buffer.byteLength(serialized, 'utf8');
@@ -1262,14 +1591,27 @@ function buildPersistedPayload(now: number): { store: PersistedTelemetryStore; s
 
     const overshoot = bytes - MAX_TELEMETRY_BYTES;
     const hasEvents = eventEntries.length > 0;
+    const hasDecisions = orchestrationDecisionEntries.length > 0;
     const hasSeenKeys = seenInvocationKeys.size > 0;
     const oldestEventTs = hasEvents ? eventEntries[0]!.event.observedAt : Infinity;
+    const oldestDecisionTs = hasDecisions ? orchestrationDecisionEntries[0]!.event.observedAt : Infinity;
     const oldestKeyTs = hasSeenKeys ? oldestSeenKeyTimestamp() : Infinity;
 
-    if (hasSeenKeys && (!hasEvents || oldestKeyTs <= oldestEventTs)) {
+    if (hasSeenKeys && oldestKeyTs <= oldestEventTs && oldestKeyTs <= oldestDecisionTs) {
       const avgKeyBytes = Math.max(48, Math.floor(totalSeenKeysBytes / Math.max(1, seenInvocationKeys.size)));
       const dropKeys = Math.max(1, Math.min(seenInvocationKeys.size, Math.ceil(overshoot / avgKeyBytes)));
       evictOldestSeenKeys(dropKeys, true);
+      continue;
+    }
+
+    if (hasDecisions && oldestDecisionTs <= oldestEventTs) {
+      let dropCount = 0;
+      let freed = 0;
+      while (dropCount < orchestrationDecisionEntries.length && freed < overshoot) {
+        freed += orchestrationDecisionEntries[dropCount]!.bytes + 1;
+        dropCount++;
+      }
+      dropOldestDecisions(Math.max(1, dropCount), true);
       continue;
     }
 
@@ -1280,7 +1622,7 @@ function buildPersistedPayload(now: number): { store: PersistedTelemetryStore; s
         freed += eventEntries[dropCount]!.bytes + 1;
         dropCount++;
       }
-      dropOldestEvents(Math.max(1, dropCount));
+      dropOldestEvents(Math.max(1, dropCount), true);
       continue;
     }
 
@@ -1305,99 +1647,176 @@ function buildPersistedPayload(now: number): { store: PersistedTelemetryStore; s
 }
 
 function scheduleBackgroundPersist(): void {
-  writeDurableSnapshotSoon(TCASE_TELEMETRY_STATE, () => buildPersistedPayload(Date.now()).store);
+  let capturedRevision = currentRevision;
+  writeDurableSnapshotSoon(
+    TCASE_TELEMETRY_STATE,
+    () => {
+      capturedRevision = currentRevision;
+      return buildPersistedPayload(Date.now()).store;
+    },
+    TELEMETRY_NORMAL_FLUSH_TARGET_MS,
+    {
+      onPersisted: () => {
+        if (capturedRevision > persistedRevision) {
+          persistedRevision = capturedRevision;
+        }
+        lastPersistedAt = Date.now();
+      },
+      onFailure: () => {
+        persistenceFailureCount += 1;
+      }
+    }
+  );
 }
 
 function upsertInvocationEventInPlace(
   existingEntry: InternalEventEntry,
   incoming: TelemetryInvocationEvent
-): TelemetryInvocationEvent {
+): { event: TelemetryInvocationEvent; changed: boolean } {
   const target = existingEntry.event as TelemetryInvocationEvent;
-  const nextState = mergeLifecycleState(
-    target.lifecycleState ?? 'unknown',
-    incoming.lifecycleState ?? 'unknown'
-  );
-  target.lifecycleState = nextState;
+  let changed = false;
+
+  const prevState = target.lifecycleState ?? 'unknown';
+  const nextState = mergeLifecycleState(prevState, incoming.lifecycleState ?? 'unknown');
+  if (target.lifecycleState !== nextState) {
+    target.lifecycleState = nextState;
+    changed = true;
+  }
   target.updatedAt = Math.max(target.updatedAt ?? target.observedAt, incoming.updatedAt ?? incoming.observedAt);
-  if (!target.origin && incoming.origin) target.origin = incoming.origin;
-  if (!target.attemptIdHash && incoming.attemptIdHash) target.attemptIdHash = incoming.attemptIdHash;
-  if (!target.lineageCommandIdHash && incoming.lineageCommandIdHash) target.lineageCommandIdHash = incoming.lineageCommandIdHash;
+  if ((!target.origin || (target.origin === 'manual_turn' && incoming.origin === 'app_dispatch')) && incoming.origin) {
+    if (target.origin !== incoming.origin) {
+      target.origin = incoming.origin;
+      changed = true;
+    }
+  }
+  if (!target.attemptIdHash && incoming.attemptIdHash) {
+    target.attemptIdHash = incoming.attemptIdHash;
+    changed = true;
+  }
+  if (!target.canonicalTurnIdHash && incoming.canonicalTurnIdHash) {
+    target.canonicalTurnIdHash = incoming.canonicalTurnIdHash;
+    changed = true;
+  }
+  if (!target.lineageCommandIdHash && incoming.lineageCommandIdHash) {
+    target.lineageCommandIdHash = incoming.lineageCommandIdHash;
+    changed = true;
+  }
   if ((!target.provider || target.provider === 'unknown') && incoming.provider && incoming.provider !== 'unknown') {
     target.provider = incoming.provider;
+    changed = true;
   }
   if ((!target.tier || target.tier === 'unknown') && incoming.tier && incoming.tier !== 'unknown') {
     target.tier = incoming.tier;
+    changed = true;
   }
-  if (!target.slotIdHash && incoming.slotIdHash) target.slotIdHash = incoming.slotIdHash;
-  if (!target.sessionIdHash && incoming.sessionIdHash) target.sessionIdHash = incoming.sessionIdHash;
-  if (!target.taskIdHash && incoming.taskIdHash) target.taskIdHash = incoming.taskIdHash;
-  if (!target.workerIdHash && incoming.workerIdHash) target.workerIdHash = incoming.workerIdHash;
+  if (!target.slotIdHash && incoming.slotIdHash) {
+    target.slotIdHash = incoming.slotIdHash;
+    changed = true;
+  }
+  if (!target.sessionIdHash && incoming.sessionIdHash) {
+    target.sessionIdHash = incoming.sessionIdHash;
+    changed = true;
+  }
+  if (!target.taskIdHash && incoming.taskIdHash) {
+    target.taskIdHash = incoming.taskIdHash;
+    changed = true;
+  }
+  if (!target.workerIdHash && incoming.workerIdHash) {
+    target.workerIdHash = incoming.workerIdHash;
+    changed = true;
+  }
 
   // Keep configured vs observed model/effort strictly separate (never mislabel config as observed).
   if (incoming.configuredModel && incoming.configuredModel !== 'unknown' &&
       (!target.configuredModel || target.configuredModel === 'unknown')) {
     target.configuredModel = incoming.configuredModel;
+    changed = true;
   } else if (!target.configuredModel && incoming.configuredModel) {
     target.configuredModel = incoming.configuredModel;
+    changed = true;
   }
   if (incoming.configuredEffort && incoming.configuredEffort !== 'unknown' &&
       (!target.configuredEffort || target.configuredEffort === 'unknown')) {
     target.configuredEffort = incoming.configuredEffort;
+    changed = true;
   } else if (!target.configuredEffort && incoming.configuredEffort) {
     target.configuredEffort = incoming.configuredEffort;
+    changed = true;
   }
-  if (incoming.observedModel && incoming.observedModel !== 'unknown') {
+  if (incoming.observedModel && incoming.observedModel !== 'unknown' && target.observedModel !== incoming.observedModel) {
     target.observedModel = incoming.observedModel;
+    changed = true;
   } else if (!target.observedModel && incoming.observedModel) {
     target.observedModel = incoming.observedModel;
+    changed = true;
   }
-  if (incoming.observedEffort && incoming.observedEffort !== 'unknown') {
+  if (incoming.observedEffort && incoming.observedEffort !== 'unknown' && target.observedEffort !== incoming.observedEffort) {
     target.observedEffort = incoming.observedEffort;
+    changed = true;
   } else if (!target.observedEffort && incoming.observedEffort) {
     target.observedEffort = incoming.observedEffort;
+    changed = true;
   }
 
-  if (incoming.isRetry) target.isRetry = true;
-  if (incoming.isStatusPolling) target.isStatusPolling = true;
+  if (incoming.isRetry && !target.isRetry) {
+    target.isRetry = true;
+    changed = true;
+  }
+  if (incoming.isStatusPolling && !target.isStatusPolling) {
+    target.isStatusPolling = true;
+    changed = true;
+  }
   if (incoming.contextBytes !== undefined) {
-    target.contextBytes = Math.max(target.contextBytes ?? 0, incoming.contextBytes);
+    const nextVal = Math.max(target.contextBytes ?? 0, incoming.contextBytes);
+    if (target.contextBytes !== nextVal) {
+      target.contextBytes = nextVal;
+      changed = true;
+    }
   }
   if (incoming.estimatedInputTokens !== undefined) {
-    target.estimatedInputTokens = Math.max(target.estimatedInputTokens ?? 0, incoming.estimatedInputTokens);
+    const nextVal = Math.max(target.estimatedInputTokens ?? 0, incoming.estimatedInputTokens);
+    if (target.estimatedInputTokens !== nextVal) {
+      target.estimatedInputTokens = nextVal;
+      changed = true;
+    }
   }
   if (incoming.estimatedOutputTokens !== undefined) {
-    target.estimatedOutputTokens = Math.max(target.estimatedOutputTokens ?? 0, incoming.estimatedOutputTokens);
+    const nextVal = Math.max(target.estimatedOutputTokens ?? 0, incoming.estimatedOutputTokens);
+    if (target.estimatedOutputTokens !== nextVal) {
+      target.estimatedOutputTokens = nextVal;
+      changed = true;
+    }
   }
   if (incoming.toolRoundTrips !== undefined) {
-    target.toolRoundTrips = Math.max(target.toolRoundTrips ?? 0, incoming.toolRoundTrips);
+    const nextVal = Math.max(target.toolRoundTrips ?? 0, incoming.toolRoundTrips);
+    if (target.toolRoundTrips !== nextVal) {
+      target.toolRoundTrips = nextVal;
+      changed = true;
+    }
   }
 
   const nextBytes = measureBytes(target);
   totalEventBytes = Math.max(0, totalEventBytes - existingEntry.bytes + nextBytes);
   existingEntry.bytes = nextBytes;
-  return cloneEvent(target) as TelemetryInvocationEvent;
+  return { event: cloneEvent(target) as TelemetryInvocationEvent, changed };
 }
 
-/**
- * Records or monotonically upserts a per-invocation attempt lifecycle observation.
- * - App-dispatched attempts deduplicate on `sha256(provider | role | scopeId | invocationAttemptId)`.
- * - Manual observed turns deduplicate on `sha256(provider | role | conversationId | 'manual' | canonicalTurnId)`.
- * - `lineageCommandId` is tracked separately as a one-way hash and NEVER collapses distinct retry attempts.
- * - Configured model/effort are preserved strictly separately from observed model/effort (default `'unknown'`).
- */
-export function recordInvocationLifecycle(
+function recordInvocationLifecycleInternal(
   input: InvocationLifecycleInput,
-  now?: number
-): TelemetryInvocationEvent | null {
-  if (!isPlainRecord(input)) return null;
+  now?: number,
+  options?: { deferPersist?: boolean }
+): { event: TelemetryInvocationEvent | null; changed: boolean; duplicate: boolean } {
+  if (!isPlainRecord(input)) return { event: null, changed: false, duplicate: false };
   const referenceNow = normalizeNow(now);
 
   const rawRole = own(input, 'role');
-  if (typeof rawRole !== 'string' || !INVOCATION_ROLE_SET.has(rawRole)) return null;
+  if (typeof rawRole !== 'string' || !INVOCATION_ROLE_SET.has(rawRole)) {
+    return { event: null, changed: false, duplicate: false };
+  }
   const role = rawRole as TelemetryInvocationRole;
 
   const observedAt = parseTimestamp(own(input, 'observedAt'), referenceNow);
-  if (observedAt === null) return null;
+  if (observedAt === null) return { event: null, changed: false, duplicate: false };
 
   const state = parseOptionalLifecycleState(own(input, 'state'));
   const isRetry = parseOptionalBoolean(own(input, 'isRetry'));
@@ -1450,35 +1869,63 @@ export function recordInvocationLifecycle(
     !estimatedOutputTokens.ok ||
     !toolRoundTrips.ok
   ) {
-    return null;
+    return { event: null, changed: false, duplicate: false };
   }
 
   let dedupKey: string | undefined;
+  let turnAliasKey: string | undefined;
   let origin: InvocationLifecycleOrigin | undefined;
   let attemptIdHash: string | undefined;
+  const canonicalTurnIdHash = rawCanonicalTurnId.value
+    ? hashTelemetryId('turn', rawCanonicalTurnId.value)
+    : undefined;
   const lineageCommandIdHash = rawLineageCommandId.value
     ? hashTelemetryId('command', rawLineageCommandId.value)
     : undefined;
 
+  const effectiveProvider: TelemetryProvider = provider.value ?? 'unknown';
+  const convIdForTurn = rawConversationId.value ?? rawScopeId.value ?? rawSessionIdForScope.value ?? 'unknown';
+
   if (rawAttemptId.value) {
     const scopeId = rawScopeId.value ?? rawConversationId.value ?? rawSessionIdForScope.value ?? rawWorkerIdForScope.value ?? 'global';
     dedupKey = computeAppInvocationDedupKey({
-      provider: provider.value ?? 'unknown',
+      provider: effectiveProvider,
       role,
       scopeId,
       invocationAttemptId: rawAttemptId.value
     });
     origin = 'app_dispatch';
     attemptIdHash = hashTelemetryId('attempt', rawAttemptId.value);
+    if (rawCanonicalTurnId.value) {
+      turnAliasKey = computeManualTurnDedupKey({
+        provider: effectiveProvider,
+        role,
+        conversationId: convIdForTurn,
+        canonicalTurnId: rawCanonicalTurnId.value
+      });
+    }
   } else if (rawCanonicalTurnId.value) {
-    const convId = rawConversationId.value ?? rawScopeId.value ?? rawSessionIdForScope.value ?? 'unknown';
-    dedupKey = computeManualTurnDedupKey({
-      provider: provider.value ?? 'unknown',
+    const exactTurnKey = computeManualTurnDedupKey({
+      provider: effectiveProvider,
       role,
-      conversationId: convId,
+      conversationId: convIdForTurn,
       canonicalTurnId: rawCanonicalTurnId.value
     });
-    origin = 'manual_turn';
+    const linked = resolveLinkedPrimaryKeyForTurn({
+      provider: effectiveProvider,
+      role,
+      conversationId: convIdForTurn,
+      canonicalTurnId: rawCanonicalTurnId.value,
+      exactTurnKey
+    });
+    if (linked) {
+      dedupKey = linked.primaryKey;
+      turnAliasKey = linked.matchedTurnKey;
+      origin = 'app_dispatch';
+    } else {
+      dedupKey = exactTurnKey;
+      origin = 'manual_turn';
+    }
   }
 
   const isLifecycleTracked =
@@ -1505,6 +1952,7 @@ export function recordInvocationLifecycle(
   }
   if (dedupKey !== undefined) event.dedupKey = dedupKey;
   if (attemptIdHash !== undefined) event.attemptIdHash = attemptIdHash;
+  if (canonicalTurnIdHash !== undefined) event.canonicalTurnIdHash = canonicalTurnIdHash;
   if (lineageCommandIdHash !== undefined) event.lineageCommandIdHash = lineageCommandIdHash;
   if (isRetry.value !== undefined) event.isRetry = isRetry.value;
   if (isStatusPolling.value !== undefined) event.isStatusPolling = isStatusPolling.value;
@@ -1521,41 +1969,205 @@ export function recordInvocationLifecycle(
 
   if (observedAt < referenceNow - MAX_RETENTION_MS) {
     pruneAndEnforceBounds(referenceNow);
-    return null;
+    return { event: null, changed: false, duplicate: false };
   }
 
   if (dedupKey !== undefined) {
     const lifecycleState = event.lifecycleState ?? 'unknown';
-    const existingEntry = invocationEntryByDedupKey.get(dedupKey);
-    if (existingEntry) {
-      const updated = upsertInvocationEventInPlace(existingEntry, event);
-      upsertSeenInvocationKey(dedupKey, updated.lifecycleState ?? lifecycleState, observedAt);
-      pruneAndEnforceBounds(referenceNow);
-      scheduleBackgroundPersist();
-      return updated;
+    let coalescedOutOfOrderTurn = false;
+
+    // Out-of-order late binding: if a manual turn entry already existed under `turnAliasKey` before
+    // the app attempt linked them, coalesce it onto `dedupKey` so there is never a duplicate count.
+    if (turnAliasKey && turnAliasKey !== dedupKey) {
+      const priorTurnEntry = invocationEntryByDedupKey.get(turnAliasKey);
+      if (priorTurnEntry) {
+        const existingAppEntry = invocationEntryByDedupKey.get(dedupKey);
+        if (existingAppEntry && existingAppEntry !== priorTurnEntry) {
+          upsertInvocationEventInPlace(existingAppEntry, priorTurnEntry.event as TelemetryInvocationEvent);
+          removeEventEntry(priorTurnEntry);
+          coalescedOutOfOrderTurn = true;
+        } else if (!existingAppEntry) {
+          invocationEntryByDedupKey.delete(turnAliasKey);
+          const targetEv = priorTurnEntry.event as TelemetryInvocationEvent;
+          targetEv.dedupKey = dedupKey;
+          targetEv.origin = 'app_dispatch';
+          if (attemptIdHash && !targetEv.attemptIdHash) targetEv.attemptIdHash = attemptIdHash;
+          const nextBytes = measureBytes(targetEv);
+          totalEventBytes = Math.max(0, totalEventBytes - priorTurnEntry.bytes + nextBytes);
+          priorTurnEntry.bytes = nextBytes;
+          invocationEntryByDedupKey.set(dedupKey, priorTurnEntry);
+          coalescedOutOfOrderTurn = true;
+        }
+      }
     }
 
-    const existingTombstone = seenInvocationKeys.get(dedupKey);
+    const existingEntry = invocationEntryByDedupKey.get(dedupKey);
+    if (existingEntry) {
+      const { event: updated, changed: eventChanged } = upsertInvocationEventInPlace(existingEntry, event);
+      const mergedState = updated.lifecycleState ?? lifecycleState;
+      const seenPrimary = upsertSeenInvocationKey(dedupKey, mergedState, observedAt);
+      let aliasChanged = false;
+      if (turnAliasKey && turnAliasKey !== dedupKey) {
+        aliasChanged = upsertSeenInvocationKey(turnAliasKey, mergedState, observedAt, dedupKey).changed;
+      }
+      const changed = coalescedOutOfOrderTurn || eventChanged || seenPrimary.changed || aliasChanged;
+      pruneAndEnforceBounds(referenceNow);
+      if (changed) {
+        currentRevision += 1;
+        if (!options?.deferPersist) scheduleBackgroundPersist();
+      }
+      return { event: updated, changed, duplicate: !changed };
+    }
+
+    const existingTombstone = seenInvocationKeys.get(dedupKey) ?? (turnAliasKey ? seenInvocationKeys.get(turnAliasKey) : undefined);
     if (existingTombstone) {
       // Previously seen invocation whose event rolled out of the ring while its tombstone
       // is still retained: advance tombstone monotonically without creating a duplicate count.
-      const mergedTombstone = upsertSeenInvocationKey(dedupKey, lifecycleState, observedAt);
+      const mergedPrimary = upsertSeenInvocationKey(dedupKey, mergeLifecycleState(existingTombstone.state, lifecycleState), observedAt);
+      let aliasChanged = false;
+      if (turnAliasKey && turnAliasKey !== dedupKey) {
+        aliasChanged = upsertSeenInvocationKey(turnAliasKey, mergedPrimary.entry.state, observedAt, dedupKey).changed;
+      }
+      const changed = coalescedOutOfOrderTurn || mergedPrimary.changed || aliasChanged;
       pruneAndEnforceBounds(referenceNow);
-      scheduleBackgroundPersist();
-      return cloneEvent({ ...event, lifecycleState: mergedTombstone.state }) as TelemetryInvocationEvent;
+      if (changed) {
+        currentRevision += 1;
+        if (!options?.deferPersist) scheduleBackgroundPersist();
+      }
+      return {
+        event: cloneEvent({ ...event, lifecycleState: mergedPrimary.entry.state }) as TelemetryInvocationEvent,
+        changed,
+        duplicate: !changed
+      };
     }
 
     insertEventEntry(event);
     upsertSeenInvocationKey(dedupKey, lifecycleState, observedAt);
+    if (turnAliasKey && turnAliasKey !== dedupKey) {
+      upsertSeenInvocationKey(turnAliasKey, lifecycleState, observedAt, dedupKey);
+    }
     pruneAndEnforceBounds(referenceNow);
-    scheduleBackgroundPersist();
-    return cloneEvent(event) as TelemetryInvocationEvent;
+    currentRevision += 1;
+    if (!options?.deferPersist) scheduleBackgroundPersist();
+    return { event: cloneEvent(event) as TelemetryInvocationEvent, changed: true, duplicate: false };
   }
 
   insertEventEntry(event);
   pruneAndEnforceBounds(referenceNow);
+  currentRevision += 1;
+  if (!options?.deferPersist) scheduleBackgroundPersist();
+  return { event: cloneEvent(event) as TelemetryInvocationEvent, changed: true, duplicate: false };
+}
+
+/**
+ * Records or monotonically upserts a per-invocation attempt lifecycle observation.
+ * - App-dispatched attempts deduplicate on `sha256(provider | role | scopeId | invocationAttemptId)`.
+ * - Manual observed turns deduplicate on `sha256(provider | role | conversationId | 'manual' | canonicalTurnId)`.
+ * - When an app-dispatched attempt is bound to a `canonicalTurnId`, both keys join onto the same invocation record.
+ * - `state: 'queued'` tracks queued orchestration work without counting as provider acceptance or an actual invocation.
+ * - `lineageCommandId` is tracked separately as a one-way hash and NEVER collapses distinct retry attempts.
+ * - Configured model/effort are preserved strictly separately from observed model/effort (default `'unknown'`).
+ */
+export function recordInvocationLifecycle(
+  input: InvocationLifecycleInput,
+  now?: number
+): TelemetryInvocationEvent | null {
+  return recordInvocationLifecycleInternal(input, now).event;
+}
+
+/**
+ * Records a strictly passive non-AI orchestration decision completely separate from AI invocation counts.
+ * Orchestration decisions NEVER increment invocation counters, while sharing the combined retention budget.
+ */
+export function recordOrchestrationDecision(
+  input: OrchestrationDecisionInput,
+  now?: number
+): void {
+  if (!isPlainRecord(input)) return;
+  const referenceNow = normalizeNow(now);
+
+  const rawKind = own(input, 'kind');
+  if (typeof rawKind !== 'string' || !ORCHESTRATION_DECISION_KIND_SET.has(rawKind)) return;
+  const decisionKind = rawKind as OrchestrationDecisionKind;
+
+  const observedAt = parseTimestamp(own(input, 'observedAt'), referenceNow);
+  if (observedAt === null) return;
+
+  const role = parseOptionalRole(own(input, 'role'));
+  const provider = parseOptionalProvider(own(input, 'provider'));
+  const sessionIdHash = parseOptionalHashedId('session', own(input, 'sessionId'));
+  const conversationIdHash = parseOptionalHashedId('conversation', own(input, 'conversationId'));
+  const taskIdHash = parseOptionalHashedId('task', own(input, 'taskId'));
+  const workerIdHash = parseOptionalHashedId('worker', own(input, 'workerId'));
+  const lineageCommandIdHash = parseOptionalHashedId('command', own(input, 'lineageCommandId'));
+  const reasonCode = parseOptionalReasonCode(own(input, 'reasonCode'));
+
+  if (
+    !role.ok ||
+    !provider.ok ||
+    !sessionIdHash.ok ||
+    !conversationIdHash.ok ||
+    !taskIdHash.ok ||
+    !workerIdHash.ok ||
+    !lineageCommandIdHash.ok ||
+    !reasonCode.ok
+  ) {
+    return;
+  }
+
+  if (observedAt < referenceNow - MAX_RETENTION_MS) {
+    pruneAndEnforceBounds(referenceNow);
+    return;
+  }
+
+  const decision: TelemetryOrchestrationDecisionEvent = {
+    kind: 'orchestration_decision',
+    decisionKind,
+    observedAt
+  };
+  if (role.value !== undefined) decision.role = role.value;
+  if (provider.value !== undefined) decision.provider = provider.value;
+  if (sessionIdHash.value !== undefined) decision.sessionIdHash = sessionIdHash.value;
+  if (conversationIdHash.value !== undefined) decision.conversationIdHash = conversationIdHash.value;
+  if (taskIdHash.value !== undefined) decision.taskIdHash = taskIdHash.value;
+  if (workerIdHash.value !== undefined) decision.workerIdHash = workerIdHash.value;
+  if (lineageCommandIdHash.value !== undefined) decision.lineageCommandIdHash = lineageCommandIdHash.value;
+  if (reasonCode.value !== undefined) decision.reasonCode = reasonCode.value;
+
+  insertDecisionEntry(decision);
+  pruneAndEnforceBounds(referenceNow);
+  currentRevision += 1;
   scheduleBackgroundPersist();
-  return cloneEvent(event) as TelemetryInvocationEvent;
+}
+
+/**
+ * Idempotently reconciles invocation observations reconstructed from existing durable session/recorder
+ * evidence without adding a parallel journal or hot-path fsyncs.
+ */
+export function reconcileTelemetryFromDurableEvents(
+  events: ReadonlyArray<InvocationObservationInput>,
+  now?: number
+): { reconciled: number; skippedDuplicates: number } {
+  if (!Array.isArray(events) || events.length === 0) {
+    return { reconciled: 0, skippedDuplicates: 0 };
+  }
+  const referenceNow = normalizeNow(now);
+  let reconciled = 0;
+  let skippedDuplicates = 0;
+  let mutated = false;
+  for (const item of events) {
+    const outcome = recordInvocationLifecycleInternal(item, referenceNow, { deferPersist: true });
+    if (outcome.changed) {
+      reconciled += 1;
+      mutated = true;
+    } else if (outcome.duplicate) {
+      skippedDuplicates += 1;
+    }
+  }
+  if (mutated) {
+    scheduleBackgroundPersist();
+  }
+  return { reconciled, skippedDuplicates };
 }
 
 /**
@@ -1658,6 +2270,7 @@ export function recordTaskYieldObservation(
 
   insertEventEntry(event);
   pruneAndEnforceBounds(referenceNow);
+  currentRevision += 1;
   scheduleBackgroundPersist();
   return cloneEvent(event) as TelemetryTaskYieldEvent;
 }
@@ -1744,14 +2357,79 @@ export function recordPassiveQuotaObservation(
 
   insertEventEntry(event);
   pruneAndEnforceBounds(referenceNow);
+  currentRevision += 1;
   scheduleBackgroundPersist();
   return cloneEvent(event) as TelemetryQuotaEvent;
+}
+
+function summarizeDecisionCounts(
+  decisions: ReadonlyArray<TelemetryOrchestrationDecisionEvent>
+): Record<OrchestrationDecisionKind, number> {
+  const counts = emptyDecisionCounts();
+  for (const decision of decisions) {
+    counts[decision.decisionKind] += 1;
+  }
+  return counts;
+}
+
+function countQueuedInvocations(events: ReadonlyArray<TelemetryEvent>): number {
+  let queued = 0;
+  for (const event of events) {
+    if (event.kind === 'invocation' && event.lifecycleState === 'queued') {
+      queued += 1;
+    }
+  }
+  return queued;
+}
+
+/**
+ * Returns honest background persistence, unflushed backlog, failure, eviction, and restore-gap status.
+ * `normalFlushTargetMs` (300ms) is a normal debounce target and NOT a guaranteed maximum crash-loss bound.
+ */
+export function getTelemetryDurabilityStatus(): TelemetryDurabilityStatus {
+  const pendingMutations = Math.max(0, currentRevision - persistedRevision);
+  const durablePending = hasPendingDurableWrite(TCASE_TELEMETRY_STATE);
+  const retries = durableRetryCount(TCASE_TELEMETRY_STATE);
+  const pendingUnflushedCount = pendingMutations > 0 ? pendingMutations : (durablePending ? 1 : 0);
+
+  const incompleteReasons: string[] = [];
+  if (persistenceFailureCount > 0) incompleteReasons.push('persistence_failures');
+  if (pendingUnflushedCount > 0) incompleteReasons.push('unflushed_pending_writes');
+  if (retries > 0) incompleteReasons.push('durable_write_retrying');
+  if (dedupHorizonTruncated) incompleteReasons.push('dedup_horizon_truncated');
+  if (eventRingEvicted) incompleteReasons.push('event_ring_evicted');
+  if (restoreCorruptionOrGapObserved) {
+    for (const detail of restoreIncompleteDetails) {
+      incompleteReasons.push(detail);
+    }
+    if (restoreIncompleteDetails.size === 0) {
+      incompleteReasons.push('restore_corruption_or_gap');
+    }
+  }
+
+  return {
+    normalFlushTargetMs: TELEMETRY_NORMAL_FLUSH_TARGET_MS,
+    normalFlushTargetIsHardCrashBound: false,
+    lastPersistedAt,
+    persistedRevision,
+    pendingUnflushedCount,
+    persistenceFailureCount,
+    incompleteObservation: incompleteReasons.length > 0,
+    incompleteReasons,
+    retentionLimits: {
+      maxEvents: MAX_TELEMETRY_EVENTS,
+      maxBytes: MAX_TELEMETRY_BYTES,
+      maxRetentionMs: MAX_RETENTION_MS,
+      maxSeenInvocationKeys: MAX_SEEN_INVOCATION_KEYS
+    }
+  };
 }
 
 /** Returns a defensive, bounded, TTL-pruned snapshot of retained observation records. */
 export function telemetrySnapshot(now?: number): TelemetrySnapshot {
   const referenceNow = normalizeNow(now);
   const { store, bytes } = buildPersistedPayload(referenceNow);
+  const decisions = store.orchestrationDecisions ?? [];
   return {
     version: TELEMETRY_SCHEMA_VERSION,
     basis: 'observation_only',
@@ -1764,9 +2442,18 @@ export function telemetrySnapshot(now?: number): TelemetrySnapshot {
     dedupHorizonTruncated,
     oldestRetainedAt: computeOldestRetainedAt(),
     retainedSeenKeysCount: seenInvocationKeys.size,
+    queuedCount: countQueuedInvocations(store.events),
     events: store.events,
-    quotaSlots: store.quotaSlots
+    orchestrationDecisions: decisions,
+    decisionCounts: summarizeDecisionCounts(decisions),
+    quotaSlots: store.quotaSlots,
+    durability: getTelemetryDurabilityStatus()
   };
+}
+
+/** Returns the complete observation-only telemetry snapshot including durability and orchestration decisions. */
+export function getObservationTelemetrySnapshot(now?: number): TelemetrySnapshot {
+  return telemetrySnapshot(now);
 }
 
 /** Returns current dedup tombstone retention & truncation horizon status within the 512 KiB / 14d budget. */
@@ -1787,8 +2474,10 @@ export function getTelemetryDedupStatus(now?: number): TelemetryDedupStatus {
 export function getInvocationLifecycleSummary(now?: number): TelemetryInvocationLifecycleSummary {
   const referenceNow = normalizeNow(now);
   const { store, bytes } = buildPersistedPayload(referenceNow);
+  const decisions = store.orchestrationDecisions ?? [];
 
   const byState: Record<InvocationLifecycleState, number> = {
+    queued: 0,
     dispatched: 0,
     accepted: 0,
     terminal: 0,
@@ -1815,16 +2504,23 @@ export function getInvocationLifecycleSummary(now?: number): TelemetryInvocation
   const byObservedEffort: Record<string, number> = {};
 
   let totalUniqueInvocations = 0;
+  let queuedCount = 0;
   for (const event of store.events) {
     if (event.kind !== 'invocation') continue;
-    totalUniqueInvocations += 1;
     const state: InvocationLifecycleState = event.lifecycleState ?? 'unknown';
+    byState[state] += 1;
+    // Queued orchestration items are tracked in `queuedCount` / `byState.queued` without
+    // counting as provider acceptance or actual dispatched/accepted AI invocations.
+    if (state === 'queued') {
+      queuedCount += 1;
+      continue;
+    }
+    totalUniqueInvocations += 1;
     const origin: InvocationLifecycleOrigin = event.origin ?? 'legacy';
     const cfgModel = event.configuredModel ?? 'unknown';
     const obsModel = event.observedModel ?? 'unknown';
     const cfgEffort = event.configuredEffort ?? 'unknown';
     const obsEffort = event.observedEffort ?? 'unknown';
-    byState[state] += 1;
     byRole[event.role] += 1;
     byOrigin[origin] += 1;
     byConfiguredModel[cfgModel] = (byConfiguredModel[cfgModel] ?? 0) + 1;
@@ -1835,6 +2531,7 @@ export function getInvocationLifecycleSummary(now?: number): TelemetryInvocation
 
   return {
     totalUniqueInvocations,
+    queuedCount,
     byState,
     byRole,
     byOrigin,
@@ -1842,6 +2539,7 @@ export function getInvocationLifecycleSummary(now?: number): TelemetryInvocation
     byObservedModel,
     byConfiguredEffort,
     byObservedEffort,
+    decisionCounts: summarizeDecisionCounts(decisions),
     dedup: {
       retainedSeenKeysCount: seenInvocationKeys.size,
       dedupHorizonTruncated,
@@ -1849,7 +2547,8 @@ export function getInvocationLifecycleSummary(now?: number): TelemetryInvocation
       maxBytes: MAX_TELEMETRY_BYTES,
       maxRetentionMs: MAX_RETENTION_MS,
       estimatedSerializedBytes: bytes
-    }
+    },
+    durability: getTelemetryDurabilityStatus()
   };
 }
 
@@ -1875,6 +2574,7 @@ function computeP95(sorted: readonly number[]): number | null {
 export function telemetrySummary(now?: number): TelemetrySummary {
   const referenceNow = normalizeNow(now);
   const { store, bytes } = buildPersistedPayload(referenceNow);
+  const decisions = store.orchestrationDecisions ?? [];
 
   const invocations: TelemetryInvocationCounters = {
     primeInvocations: 0,
@@ -1900,12 +2600,17 @@ export function telemetrySummary(now?: number): TelemetrySummary {
     humanInterventions: 0
   };
 
+  let queuedCount = 0;
   let latencyCount = 0;
   let latencySumMs = 0;
   const allLatencies: number[] = [];
 
   for (const event of store.events) {
     if (event.kind === 'invocation') {
+      if (event.lifecycleState === 'queued') {
+        queuedCount += 1;
+        continue;
+      }
       switch (event.role) {
         case 'prime':
           invocations.primeInvocations += 1;
@@ -1973,6 +2678,8 @@ export function telemetrySummary(now?: number): TelemetrySummary {
     estimatedSerializedBytes: bytes,
     dedupHorizonTruncated,
     oldestRetainedAt: computeOldestRetainedAt(),
+    queuedCount,
+    decisionCounts: summarizeDecisionCounts(decisions),
     invocations,
     localVolume,
     lifecycle,
@@ -1992,6 +2699,7 @@ export function telemetrySummary(now?: number): TelemetrySummary {
 /**
  * Restores persisted observation-only telemetry from durable storage, validating every record
  * against strict numeric/enum/hashed-ID schemas and pruning expired or over-cap data.
+ * Never throws on corrupt/unreadable telemetry files; instead flags `incompleteObservation = true`.
  */
 export async function restoreTelemetryObserver(now?: number): Promise<TelemetrySnapshot> {
   const referenceNow = normalizeNow(now);
@@ -2005,8 +2713,19 @@ export async function restoreTelemetryObserver(now?: number): Promise<TelemetryS
 
   restoreFlight = (async () => {
     try {
-      const raw = await readDurable<unknown>(TCASE_TELEMETRY_STATE);
-      if (isPlainRecord(raw) && own(raw, 'version') === TELEMETRY_SCHEMA_VERSION) {
+      let raw: unknown = null;
+      try {
+        raw = await readDurable<unknown>(TCASE_TELEMETRY_STATE, { strict: true });
+      } catch {
+        restoreCorruptionOrGapObserved = true;
+        restoreIncompleteDetails.add('restore_corrupt_or_unreadable');
+        raw = null;
+      }
+
+      if (raw !== null && (!isPlainRecord(raw) || own(raw, 'version') !== TELEMETRY_SCHEMA_VERSION)) {
+        restoreCorruptionOrGapObserved = true;
+        restoreIncompleteDetails.add('restore_invalid_schema');
+      } else if (isPlainRecord(raw) && own(raw, 'version') === TELEMETRY_SCHEMA_VERSION) {
         const cutoff = referenceNow - MAX_RETENTION_MS;
 
         const rawEvents = own(raw, 'events');
@@ -2014,10 +2733,14 @@ export async function restoreTelemetryObserver(now?: number): Promise<TelemetryS
           // Cap disk ingestion to the last MAX_TELEMETRY_EVENTS valid entries BEFORE hydrating into memory.
           const stagedReversed: TelemetryEvent[] = [];
           let scanned = 0;
+          let invalidDropped = 0;
           for (let i = rawEvents.length - 1; i >= 0 && stagedReversed.length < MAX_TELEMETRY_EVENTS && scanned < MAX_RESTORE_EVENT_SCAN; i--) {
             scanned++;
             const parsed = persistedEventSchema.safeParse(rawEvents[i]);
-            if (!parsed.success) continue;
+            if (!parsed.success) {
+              invalidDropped += 1;
+              continue;
+            }
             const ev = parsed.data;
             if (ev.kind === 'quota') {
               const clampedFiveHour = ev.fiveHour
@@ -2063,6 +2786,14 @@ export async function restoreTelemetryObserver(now?: number): Promise<TelemetryS
               }
             }
           }
+          if (invalidDropped > 0) {
+            restoreCorruptionOrGapObserved = true;
+            restoreIncompleteDetails.add('restore_invalid_records_dropped');
+          }
+          if (scanned < rawEvents.length) {
+            restoreCorruptionOrGapObserved = true;
+            restoreIncompleteDetails.add('restore_scan_truncated');
+          }
           for (let i = stagedReversed.length - 1; i >= 0; i--) {
             const ev = stagedReversed[i]!;
             if (ev.kind === 'invocation' && ev.dedupKey) {
@@ -2078,12 +2809,48 @@ export async function restoreTelemetryObserver(now?: number): Promise<TelemetryS
               insertEventEntry(ev);
             }
           }
+        } else if (rawEvents !== undefined) {
+          restoreCorruptionOrGapObserved = true;
+          restoreIncompleteDetails.add('restore_invalid_events_field');
+        }
+
+        const rawDecisions = own(raw, 'orchestrationDecisions');
+        if (Array.isArray(rawDecisions)) {
+          const stagedDecisionsReversed: TelemetryOrchestrationDecisionEvent[] = [];
+          let scannedDecisions = 0;
+          let invalidDecisions = 0;
+          for (
+            let i = rawDecisions.length - 1;
+            i >= 0 && stagedDecisionsReversed.length < MAX_TELEMETRY_EVENTS && scannedDecisions < MAX_RESTORE_EVENT_SCAN;
+            i--
+          ) {
+            scannedDecisions++;
+            const parsed = persistedOrchestrationDecisionSchema.safeParse(rawDecisions[i]);
+            if (!parsed.success) {
+              invalidDecisions += 1;
+              continue;
+            }
+            const observedAt = clampObservedTimestamp(parsed.data.observedAt, referenceNow);
+            if (observedAt < cutoff) continue;
+            stagedDecisionsReversed.push({ ...parsed.data, observedAt });
+          }
+          if (invalidDecisions > 0) {
+            restoreCorruptionOrGapObserved = true;
+            restoreIncompleteDetails.add('restore_invalid_records_dropped');
+          }
+          for (let i = stagedDecisionsReversed.length - 1; i >= 0; i--) {
+            insertDecisionEntry(stagedDecisionsReversed[i]!);
+          }
+        } else if (rawDecisions !== undefined) {
+          restoreCorruptionOrGapObserved = true;
+          restoreIncompleteDetails.add('restore_invalid_decisions_field');
         }
 
         const rawSeenKeys = own(raw, 'seenInvocationKeys');
         if (Array.isArray(rawSeenKeys)) {
           let scannedKeys = 0;
           let restoredKeys = 0;
+          let invalidKeys = 0;
           for (
             let i = rawSeenKeys.length - 1;
             i >= 0 && restoredKeys < MAX_SEEN_INVOCATION_KEYS && scannedKeys < MAX_RESTORE_SEEN_KEY_SCAN;
@@ -2091,26 +2858,51 @@ export async function restoreTelemetryObserver(now?: number): Promise<TelemetryS
           ) {
             scannedKeys++;
             const parsed = persistedSeenInvocationKeySchema.safeParse(rawSeenKeys[i]);
-            if (!parsed.success) continue;
+            if (!parsed.success) {
+              invalidKeys += 1;
+              continue;
+            }
             const t = clampObservedTimestamp(parsed.data.t, referenceNow);
             if (t < cutoff) continue;
-            upsertSeenInvocationKey(parsed.data.k, parsed.data.s, t);
+            upsertSeenInvocationKey(parsed.data.k, parsed.data.s, t, parsed.data.p);
+            if (parsed.data.p && parsed.data.p !== parsed.data.k) {
+              const aliasEntry = invocationEntryByDedupKey.get(parsed.data.k);
+              const primaryEntry = invocationEntryByDedupKey.get(parsed.data.p);
+              if (aliasEntry && primaryEntry && aliasEntry !== primaryEntry) {
+                upsertInvocationEventInPlace(primaryEntry, aliasEntry.event as TelemetryInvocationEvent);
+                removeEventEntry(aliasEntry);
+              }
+            }
             restoredKeys++;
           }
+          if (invalidKeys > 0) {
+            restoreCorruptionOrGapObserved = true;
+            restoreIncompleteDetails.add('restore_invalid_records_dropped');
+          }
+        } else if (rawSeenKeys !== undefined) {
+          restoreCorruptionOrGapObserved = true;
+          restoreIncompleteDetails.add('restore_invalid_seen_keys_field');
         }
 
         if (own(raw, 'dedupHorizonTruncated') === true) {
           dedupHorizonTruncated = true;
+        }
+        if (own(raw, 'eventRingEvicted') === true) {
+          eventRingEvicted = true;
         }
 
         const rawSlots = own(raw, 'quotaSlots');
         if (Array.isArray(rawSlots)) {
           let validSlots = 0;
           let scannedSlots = 0;
+          let invalidSlots = 0;
           for (let i = 0; i < rawSlots.length && validSlots < MAX_RESTORE_SLOT_SCAN && scannedSlots < MAX_RESTORE_SLOT_SCAN * 2; i++) {
             scannedSlots++;
             const parsed = persistedQuotaSlotSchema.safeParse(rawSlots[i]);
-            if (!parsed.success) continue;
+            if (!parsed.success) {
+              invalidSlots += 1;
+              continue;
+            }
             const slot = parsed.data;
             const fiveHour = slot.fiveHour
               ? { ...slot.fiveHour, observedAt: clampObservedTimestamp(slot.fiveHour.observedAt, referenceNow) }
@@ -2129,6 +2921,10 @@ export async function restoreTelemetryObserver(now?: number): Promise<TelemetryS
             );
             if (merged) validSlots++;
           }
+          if (invalidSlots > 0) {
+            restoreCorruptionOrGapObserved = true;
+            restoreIncompleteDetails.add('restore_invalid_records_dropped');
+          }
         }
 
         pruneAndEnforceBounds(referenceNow);
@@ -2143,21 +2939,42 @@ export async function restoreTelemetryObserver(now?: number): Promise<TelemetryS
   return restoreFlight;
 }
 
-/** Immediately writes the bounded, schema-sanitized observation ring to durable storage. */
+/** Immediately writes the bounded, schema-sanitized observation ring to durable storage (no per-event fsync). */
 export async function flushTelemetryObserver(now?: number): Promise<void> {
   const referenceNow = normalizeNow(now);
+  const capturedRevision = currentRevision;
   const { serialized } = buildPersistedPayload(referenceNow);
-  await writeDurableNow(TCASE_TELEMETRY_STATE, serialized, { preSerialized: true });
+  await writeDurableNow(TCASE_TELEMETRY_STATE, serialized, {
+    preSerialized: true,
+    onPersisted: () => {
+      if (capturedRevision > persistedRevision) {
+        persistedRevision = capturedRevision;
+      }
+      lastPersistedAt = now !== undefined ? referenceNow : Date.now();
+    },
+    onFailure: () => {
+      persistenceFailureCount += 1;
+    }
+  });
 }
 
 /** Test seam: clears in-memory telemetry state without deleting durable files on disk. */
 export function resetTelemetryObserverForTests(): void {
   eventEntries = [];
   totalEventBytes = 0;
+  orchestrationDecisionEntries = [];
+  totalDecisionBytes = 0;
   invocationEntryByDedupKey.clear();
   seenInvocationKeys.clear();
   totalSeenKeysBytes = 0;
   dedupHorizonTruncated = false;
+  eventRingEvicted = false;
+  restoreCorruptionOrGapObserved = false;
+  restoreIncompleteDetails.clear();
+  currentRevision = 0;
+  persistedRevision = 0;
+  lastPersistedAt = null;
+  persistenceFailureCount = 0;
   quotaSlotsByKey.clear();
   cachedQuotaSlotsBytes = 0;
   restored = false;

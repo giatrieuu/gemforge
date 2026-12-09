@@ -42,8 +42,13 @@
  * into somebody's conversation.
  */
 
-import { createHash } from 'node:crypto';
-import { recordInvocationLifecycle } from './session/telemetry-observer.js';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  recordInvocationLifecycle,
+  recordOrchestrationDecision,
+  type InvocationLifecycleState,
+  type TelemetryProvider
+} from './session/telemetry-observer.js';
 import { requestBrowserDecision, authorizeBrowserHelperRetry } from './session/input.js';
 import { admitAgyTurn, probeAgyStatus } from './agy.js';
 import {
@@ -61,7 +66,7 @@ import { userPromptText } from '../shared/user-prompt.js';
 import { planProgressText, type TaskProgressUpdate } from '../shared/task-progress.js';
 import { TaskRequestError } from './task-request.js';
 import { GOAL_MARKER_INSTRUCTION, templateGoalDecision, toolCallFootnote } from '../shared/goal-templates.js';
-import type { GoalBackend } from '../shared/types.js';
+import type { AuthoritativeStoreHealth, AuthoritativeStoreHealthStatus, GoalBackend } from '../shared/types.js';
 import { defaultConfig, getConfig } from './config.js';
 import { getChatModels, refreshForUnoffered } from './chat-models.js';
 import { DEFAULT_HELPER_CHAT_MODEL, resolveChatModel } from '../shared/chat-models.js';
@@ -1534,6 +1539,8 @@ export function goalOutcomeFor(conversationId: string): GoalDraftView | null {
 }
 
 export async function retryGoalBrowserHelper(sourceSessionId: string, inputId: string): Promise<boolean> {
+  if (isGoalSendIntentStoreUnhealthyForAdmission()) return false;
+  if (goalAdmissionPausedChecker?.()) return false;
   const session = await getSession(sourceSessionId);
   if (!session?.conversationId) return false;
   if (goalUnknownSendFor(session.conversationId) !== null) return false;
@@ -1541,6 +1548,7 @@ export async function retryGoalBrowserHelper(sourceSessionId: string, inputId: s
   if (draft && (draft.sessionId !== sourceSessionId || draft.stage !== 'failed')) return false;
   if (draft && !goalArmedFor(session.conversationId)) return false;
   if (!await authorizeBrowserHelperRetry(inputId, sourceSessionId)) return false;
+  if (isGoalSendIntentStoreUnhealthyForAdmission() || goalAdmissionPausedChecker?.()) return false;
   // Keep the existing reply obligation. Only the failed transport attempt is replaced;
   // the page still owns final-turn eligibility and the eventual native send receipt.
   if (draft && drafts.get(session.conversationId) === draft && (await getSession(sourceSessionId))?.conversationId === session.conversationId && goalArmedFor(session.conversationId)) {
@@ -1716,6 +1724,74 @@ const goalSendIntents = new Map<string, GoalSendRecord>();
 let goalSendIntentWrites: Promise<unknown> = Promise.resolve();
 let goalSendWriteInFlightCount = 0;
 let goalAdmissionPausedChecker: (() => boolean) | null = null;
+
+function makeGoalSendIntentStoreHealth(
+  status: AuthoritativeStoreHealthStatus,
+  reason: string | null = null,
+  updatedAt = Date.now()
+): AuthoritativeStoreHealth {
+  return {
+    store: GOAL_SEND_INTENTS_STATE,
+    status,
+    healthy: status === 'absent_empty' || status === 'loaded_valid',
+    reason,
+    updatedAt
+  };
+}
+
+let goalSendIntentStoreHealth: AuthoritativeStoreHealth = makeGoalSendIntentStoreHealth(
+  'not_loaded',
+  'goal_send_intents_not_loaded'
+);
+
+function setGoalSendIntentStoreHealth(
+  status: AuthoritativeStoreHealthStatus,
+  reason: string | null = null,
+  updatedAt = Date.now()
+): AuthoritativeStoreHealth {
+  goalSendIntentStoreHealth = makeGoalSendIntentStoreHealth(status, reason, updatedAt);
+  return { ...goalSendIntentStoreHealth };
+}
+
+function isGoalSendIntentStoreUnhealthyForAdmission(): boolean {
+  const status = goalSendIntentStoreHealth.status;
+  return (
+    status === 'not_loaded' ||
+    status === 'unreadable' ||
+    status === 'malformed' ||
+    status === 'persistence_ambiguous'
+  );
+}
+
+function isGoalSendIntentStoreBlockedForWrite(): boolean {
+  const status = goalSendIntentStoreHealth.status;
+  return status === 'not_loaded' || status === 'unreadable' || status === 'malformed';
+}
+
+function healGoalSendIntentStoreAfterAtomicWrite(): void {
+  const status = goalSendIntentStoreHealth.status;
+  if (status === 'absent_empty' || status === 'loaded_valid' || status === 'persistence_ambiguous') {
+    setGoalSendIntentStoreHealth('loaded_valid', null);
+  }
+}
+
+/** Read-only health snapshot for the authoritative `goal-send-intents` store (Gate FP-E1). */
+export function getGoalSendIntentStoreHealth(): AuthoritativeStoreHealth {
+  return { ...goalSendIntentStoreHealth };
+}
+
+/** Test seam: explicitly set `goal-send-intents` store health (e.g. simulate boot `not_loaded` or fault states). */
+export function setGoalSendIntentStoreHealthForTests(
+  status: AuthoritativeStoreHealthStatus,
+  reason: string | null = null
+): void {
+  setGoalSendIntentStoreHealth(status, reason);
+}
+
+/** Test seam: reset `goal-send-intents` store health to pre-boot `not_loaded`. */
+export function markGoalSendIntentsNotLoadedForTests(): void {
+  setGoalSendIntentStoreHealth('not_loaded', 'goal_send_intents_not_loaded');
+}
 
 /** Registers the persisted operator admission-pause fence checked before arming new Goal Send intents. */
 export function setGoalAdmissionPausedChecker(checker: (() => boolean) | null): void {
@@ -1914,25 +1990,37 @@ function sanitizeGoalSendRecord(raw: unknown, now: number): { record: GoalSendRe
   ) {
     return null;
   }
+  if (
+    candidate.slotGeneration !== undefined &&
+    candidate.slotGeneration !== null &&
+    (typeof candidate.slotGeneration !== 'number' ||
+      !Number.isSafeInteger(candidate.slotGeneration) ||
+      candidate.slotGeneration < 0)
+  ) {
+    return null;
+  }
   const slotId = typeof candidate.slotId === 'string' && candidate.slotId.trim().length > 0
     ? candidate.slotId.trim().slice(0, 128)
     : null;
-  const slotGeneration = typeof candidate.slotGeneration === 'number' &&
-    Number.isSafeInteger(candidate.slotGeneration) &&
-    candidate.slotGeneration >= 0
+  const slotGeneration = typeof candidate.slotGeneration === 'number'
     ? candidate.slotGeneration
     : null;
+  if (candidate.source !== undefined && candidate.source !== null && !isValidGoalDraftSource(candidate.source)) {
+    return null;
+  }
   const source = candidate.source === null || candidate.source === undefined
     ? null
-    : isValidGoalDraftSource(candidate.source)
-      ? cloneGoalDraftSource(candidate.source)
-      : null;
+    : cloneGoalDraftSource(candidate.source);
   const priorRowAnchorId = typeof candidate.priorRowAnchorId === 'string' && candidate.priorRowAnchorId.trim().length > 0
     ? candidate.priorRowAnchorId.trim().slice(0, 256)
     : null;
-  const updatedAt = typeof candidate.updatedAt === 'number' &&
-    Number.isSafeInteger(candidate.updatedAt) &&
-    candidate.updatedAt > 0
+  if (
+    candidate.updatedAt !== undefined &&
+    (typeof candidate.updatedAt !== 'number' || !Number.isSafeInteger(candidate.updatedAt) || candidate.updatedAt <= 0)
+  ) {
+    return null;
+  }
+  const updatedAt = typeof candidate.updatedAt === 'number'
     ? candidate.updatedAt
     : candidate.createdAt;
   const authorityOutcome: GoalSendAuthorityOutcome | undefined =
@@ -2038,19 +2126,89 @@ function sanitizeGoalSendRecord(raw: unknown, now: number): { record: GoalSendRe
   };
 }
 
-function applyGoalSendIntentsSnapshot(snapshot: GoalSendIntentsSnapshot | null): number {
-  goalSendIntents.clear();
-  if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.records)) return 0;
-  const now = Date.now();
-  let converted = 0;
-  for (const raw of snapshot.records) {
-    const parsed = sanitizeGoalSendRecord(raw, now);
-    if (!parsed) continue;
-    if (parsed.converted) converted += 1;
-    goalSendIntents.set(parsed.record.conversationId, parsed.record);
+function validateGoalSendIntentsSnapshotStrict(
+  raw: unknown,
+  now: number
+): { ok: true; records: Map<string, GoalSendRecord>; converted: number } | { ok: false; reason: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, reason: 'goal_send_intents_invalid_root' };
   }
-  boundGoalSendIntents();
-  return converted;
+  const candidate = raw as Record<string, unknown>;
+  if (candidate.version !== 1) {
+    return { ok: false, reason: 'goal_send_intents_invalid_version' };
+  }
+  if (!Array.isArray(candidate.records)) {
+    return { ok: false, reason: 'goal_send_intents_invalid_records' };
+  }
+  if (
+    candidate.savedAt !== undefined &&
+    (typeof candidate.savedAt !== 'number' || !Number.isFinite(candidate.savedAt) || candidate.savedAt < 0)
+  ) {
+    return { ok: false, reason: 'goal_send_intents_invalid_saved_at' };
+  }
+  const next = new Map<string, GoalSendRecord>();
+  let converted = 0;
+  for (let i = 0; i < candidate.records.length; i += 1) {
+    const parsed = sanitizeGoalSendRecord(candidate.records[i], now);
+    if (!parsed) {
+      return { ok: false, reason: `goal_send_intents_invalid_record_at_${i}` };
+    }
+    if (parsed.converted) converted += 1;
+    next.set(parsed.record.conversationId, parsed.record);
+  }
+  boundGoalSendIntents(next);
+  return { ok: true, records: next, converted };
+}
+
+/**
+ * Strictly restores crash-safe Goal Send intents on boot (Gate FP-E1).
+ * - Verified absent (`ENOENT`) -> `'absent_empty'` (`healthy: true`).
+ * - Valid schema -> `'loaded_valid'` (`healthy: true`); any prior `send_intent` transitions
+ *   directly to `unknown_outcome` and is fsynced back to disk.
+ * - Unreadable I/O error -> `'unreadable'` (`healthy: false`), NEVER overwrites disk.
+ * - Corrupt JSON, JSON null, or invalid schema -> `'malformed'` (`healthy: false`), NEVER overwrites disk.
+ * - Failed durable write of converted records -> `'persistence_ambiguous'` (`healthy: false`).
+ */
+export async function restoreGoalSendIntentsNow(): Promise<AuthoritativeStoreHealth> {
+  return serialGoalSendIntent(async () => {
+    let saved: unknown;
+    try {
+      saved = await readDurable<unknown>(GOAL_SEND_INTENTS_STATE, { strict: true });
+    } catch (err) {
+      // NEVER clear existing in-memory `goalSendIntents` on unreadable/corrupt disk read;
+      // preserve any live/unresolved records while failing closed without overwriting disk.
+      const damaged = Boolean(err && typeof err === 'object' && (err as { damaged?: unknown }).damaged === true);
+      if (damaged) {
+        logWarn('goal: goal-send-intents store is malformed on disk; failing closed without overwriting file');
+        return setGoalSendIntentStoreHealth('malformed', 'goal_send_intents_corrupt_json');
+      }
+      logWarn('goal: goal-send-intents store is unreadable on disk; failing closed without overwriting file');
+      return setGoalSendIntentStoreHealth('unreadable', 'goal_send_intents_read_error');
+    }
+
+    if (saved === null) {
+      goalSendIntents.clear();
+      return setGoalSendIntentStoreHealth('absent_empty', null);
+    }
+
+    const validated = validateGoalSendIntentsSnapshotStrict(saved, Date.now());
+    if (!validated.ok) {
+      // Preserve existing in-memory `goalSendIntents` records intact while failing closed.
+      logWarn(`goal: goal-send-intents store failed schema validation (${validated.reason}); failing closed without overwriting file`);
+      return setGoalSendIntentStoreHealth('malformed', validated.reason);
+    }
+
+    publishGoalSendIntents(validated.records);
+    if (validated.converted > 0) {
+      try {
+        await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true });
+      } catch (err) {
+        logWarn(`goal: converted restored goal-send-intents could not be durably persisted — ${err instanceof Error ? err.message : String(err)}`);
+        return setGoalSendIntentStoreHealth('persistence_ambiguous', 'goal_send_intents_restore_persist_failed');
+      }
+    }
+    return setGoalSendIntentStoreHealth('loaded_valid', null);
+  });
 }
 
 /**
@@ -2062,16 +2220,22 @@ export function restoreGoalSendIntents(snapshot: GoalSendIntentsSnapshot | null)
 export function restoreGoalSendIntents(): Promise<void>;
 export function restoreGoalSendIntents(snapshot?: GoalSendIntentsSnapshot | null): void | Promise<void> {
   if (snapshot === undefined) {
-    return serialGoalSendIntent(async () => {
-      const saved = await readDurable<GoalSendIntentsSnapshot>(GOAL_SEND_INTENTS_STATE);
-      const converted = applyGoalSendIntentsSnapshot(saved);
-      if (converted > 0) {
-        await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true });
-      }
-    });
+    return restoreGoalSendIntentsNow().then(() => undefined);
   }
-  const converted = applyGoalSendIntentsSnapshot(snapshot);
-  if (converted > 0) {
+  if (snapshot === null) {
+    goalSendIntents.clear();
+    setGoalSendIntentStoreHealth('absent_empty', null);
+    return;
+  }
+  const validated = validateGoalSendIntentsSnapshotStrict(snapshot, Date.now());
+  if (!validated.ok) {
+    // Preserve existing in-memory `goalSendIntents` records intact while marking malformed.
+    setGoalSendIntentStoreHealth('malformed', validated.reason);
+    return;
+  }
+  publishGoalSendIntents(validated.records);
+  setGoalSendIntentStoreHealth('loaded_valid', null);
+  if (validated.converted > 0) {
     writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
   }
 }
@@ -2121,6 +2285,9 @@ function retireLiveDraftForUnknown(draft: GoalDraft, now: number): void {
  */
 export function armGoalSendIntentNow(input: ArmGoalSendIntentInput): Promise<ArmGoalSendIntentResult> {
   return serialGoalSendIntent(async () => {
+    if (isGoalSendIntentStoreUnhealthyForAdmission()) {
+      return { authorized: false, reason: 'goal_send_intent_store_unhealthy' };
+    }
     if (goalAdmissionPausedChecker?.()) {
       return { authorized: false, reason: 'admissions_paused' };
     }
@@ -2227,6 +2394,7 @@ export function armGoalSendIntentNow(input: ArmGoalSendIntentInput): Promise<Arm
     try {
       await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
     } catch (err) {
+      setGoalSendIntentStoreHealth('persistence_ambiguous', 'goal_send_intent_arm_persist_failed');
       // Supersede the failed staged write so durable retry can never commit an unauthorized `send_intent`.
       writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
       logWarn(`goal: could not durably arm send_intent for ${conversationId} — ${err instanceof Error ? err.message : String(err)}`);
@@ -2240,12 +2408,17 @@ export function armGoalSendIntentNow(input: ArmGoalSendIntentInput): Promise<Arm
       draft.acknowledged ||
       draft.stage !== 'ready'
     ) {
-      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true }).catch(() => {
+      try {
+        await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true });
+        healGoalSendIntentStoreAfterAtomicWrite();
+      } catch {
+        setGoalSendIntentStoreHealth('persistence_ambiguous', 'goal_send_intent_rollback_failed');
         writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
-      });
+      }
       return { authorized: false, reason: 'draft_changed_during_arm' };
     }
 
+    healGoalSendIntentStoreAfterAtomicWrite();
     publishGoalSendIntents(nextMap);
     draft.stage = 'send_intent';
     draft.sendAttemptId = sendAttemptId;
@@ -2270,6 +2443,7 @@ export function abortGoalSendIntentPreClickNow(
   sendAttemptId: string
 ): Promise<boolean> {
   return serialGoalSendIntent(async () => {
+    if (isGoalSendIntentStoreBlockedForWrite()) return false;
     const current = goalSendIntents.get(conversationId);
     if (
       !current ||
@@ -2296,17 +2470,23 @@ export function abortGoalSendIntentPreClickNow(
     try {
       await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
     } catch (error) {
+      setGoalSendIntentStoreHealth('persistence_ambiguous', 'goal_send_intent_abort_persist_failed');
       writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
       throw error;
     }
 
     if (drafts.get(conversationId) !== draft || draft.token !== token || draft.acknowledged || draft.stage !== 'send_intent') {
-      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true }).catch(() => {
+      try {
+        await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true });
+        healGoalSendIntentStoreAfterAtomicWrite();
+      } catch {
+        setGoalSendIntentStoreHealth('persistence_ambiguous', 'goal_send_intent_abort_rollback_failed');
         writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
-      });
+      }
       return false;
     }
 
+    healGoalSendIntentStoreAfterAtomicWrite();
     publishGoalSendIntents(nextMap);
     draft.stage = 'ready';
     delete draft.sendAttemptId;
@@ -2326,6 +2506,7 @@ export function markGoalSendUnknownNow(
   reason: string
 ): Promise<boolean> {
   return serialGoalSendIntent(async () => {
+    if (isGoalSendIntentStoreBlockedForWrite()) return false;
     const current = goalSendIntents.get(conversationId);
     if (
       !current ||
@@ -2349,7 +2530,13 @@ export function markGoalSendUnknownNow(
     goalSendIntents.set(conversationId, updated);
     boundGoalSendIntents();
     notifyGoalChange({ conversationId });
-    await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true });
+    try {
+      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true });
+      healGoalSendIntentStoreAfterAtomicWrite();
+    } catch (error) {
+      setGoalSendIntentStoreHealth('persistence_ambiguous', 'goal_send_intent_unknown_persist_failed');
+      throw error;
+    }
     return true;
   });
 }
@@ -2360,6 +2547,7 @@ export function markGoalSendUnknownNow(
  */
 export function invalidateGoalSendIntentDocument(input: InvalidateGoalSendDocumentInput): Promise<string[]> {
   return serialGoalSendIntent(async () => {
+    if (isGoalSendIntentStoreBlockedForWrite()) return [];
     const hasSelector =
       input.conversationId !== undefined ||
       input.browserId !== undefined ||
@@ -2405,7 +2593,13 @@ export function invalidateGoalSendIntentDocument(input: InvalidateGoalSendDocume
     if (transitioned.length > 0) {
       boundGoalSendIntents();
       for (const conversationId of transitioned) notifyGoalChange({ conversationId });
-      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true });
+      try {
+        await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true });
+        healGoalSendIntentStoreAfterAtomicWrite();
+      } catch (error) {
+        setGoalSendIntentStoreHealth('persistence_ambiguous', 'goal_send_intent_invalidate_persist_failed');
+        throw error;
+      }
     }
     return transitioned;
   });
@@ -2420,6 +2614,9 @@ export function reconcileUnknownGoalSendNow(
   input: ReconcileUnknownGoalSendInput
 ): Promise<ReconcileUnknownGoalSendResult> {
   return serialGoalSendIntent(async () => {
+    if (isGoalSendIntentStoreBlockedForWrite()) {
+      return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'goal_send_intent_store_unhealthy' };
+    }
     const record = goalSendIntents.get(input.conversationId);
     if (!record) {
       return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'no_unknown_send_record' };
@@ -2525,7 +2722,9 @@ export function reconcileUnknownGoalSendNow(
 
     try {
       await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
+      healGoalSendIntentStoreAfterAtomicWrite();
     } catch (error) {
+      setGoalSendIntentStoreHealth('persistence_ambiguous', 'goal_send_intent_reconcile_persist_failed');
       writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
       throw error;
     }
@@ -2556,6 +2755,9 @@ export function resolveUnknownGoalSendByUserNow(
   input: ResolveUnknownGoalSendInput
 ): Promise<ResolveUnknownGoalSendResult> {
   return serialGoalSendIntent(async () => {
+    if (isGoalSendIntentStoreBlockedForWrite()) {
+      return { ok: false, reason: 'goal_send_intent_store_unhealthy' };
+    }
     const record = goalSendIntents.get(input.conversationId);
     if (!record || record.state !== 'unknown_outcome') {
       return { ok: false, reason: 'no_unknown_outcome' };
@@ -2584,7 +2786,9 @@ export function resolveUnknownGoalSendByUserNow(
 
     try {
       await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
+      healGoalSendIntentStoreAfterAtomicWrite();
     } catch (error) {
+      setGoalSendIntentStoreHealth('persistence_ambiguous', 'goal_send_intent_resolve_persist_failed');
       writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
       throw error;
     }
@@ -2618,6 +2822,7 @@ export function resolveUnknownGoalSendByUserNow(
  * and both are the same fact here: this draft is spent.
  */
 export function ackGoalDraft(conversationId: string, token: string, clientId?: string): boolean {
+  if (isGoalSendIntentStoreBlockedForWrite()) return false;
   if (goalSendIntents.get(conversationId)?.state === 'unknown_outcome') return false;
   const draft = drafts.get(conversationId);
   if (!draft || draft.token !== token) return false;
@@ -2697,8 +2902,21 @@ export function ackGoalDraftForSendNow(
   options?: AckGoalDraftForSendOptions
 ): Promise<AckGoalDraftForSendResult> {
   return serialGoalSendIntent(async () => {
-    const existingRecord = goalSendIntents.get(conversationId);
     const now = Date.now();
+    if (isGoalSendIntentStoreBlockedForWrite()) {
+      return {
+        acknowledged: false,
+        grantPrimeLease: false,
+        authorityOutcome: 'none',
+        draftRetired: false,
+        outcome: 'rejected',
+        sessionId: null,
+        turnId: null,
+        deliveredAt: now,
+        sendAttemptId: null
+      };
+    }
+    const existingRecord = goalSendIntents.get(conversationId);
     if (existingRecord?.state === 'unknown_outcome') {
       return {
         acknowledged: false,
@@ -2794,7 +3012,13 @@ export function ackGoalDraftForSendNow(
         const nextMap = new Map(goalSendIntents);
         nextMap.set(conversationId, unknownRecord);
         boundGoalSendIntents(nextMap);
-        await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
+        try {
+          await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
+          healGoalSendIntentStoreAfterAtomicWrite();
+        } catch (error) {
+          setGoalSendIntentStoreHealth('persistence_ambiguous', 'goal_send_intent_ack_unknown_persist_failed');
+          throw error;
+        }
         publishGoalSendIntents(nextMap);
         if (draft && draft.token === token) {
           retireLiveDraftForUnknown(draft, now);
@@ -2843,7 +3067,13 @@ export function ackGoalDraftForSendNow(
       const nextMap = new Map(goalSendIntents);
       nextMap.set(conversationId, unknownRecord);
       boundGoalSendIntents(nextMap);
-      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
+      try {
+        await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
+        healGoalSendIntentStoreAfterAtomicWrite();
+      } catch (error) {
+        setGoalSendIntentStoreHealth('persistence_ambiguous', 'goal_send_intent_unarmed_unknown_persist_failed');
+        throw error;
+      }
       publishGoalSendIntents(nextMap);
       retireLiveDraftForUnknown(draft, now);
       notifyGoalChange({ conversationId });
@@ -3026,7 +3256,13 @@ export function ackGoalDraftForSendNow(
       const nextMap = new Map(goalSendIntents);
       nextMap.set(conversationId, retiredRecord);
       boundGoalSendIntents(nextMap);
-      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
+      try {
+        await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
+        healGoalSendIntentStoreAfterAtomicWrite();
+      } catch (error) {
+        setGoalSendIntentStoreHealth('persistence_ambiguous', 'goal_send_intent_retire_persist_failed');
+        throw error;
+      }
       publishGoalSendIntents(nextMap);
       wroteIntentState = true;
     }
@@ -3076,6 +3312,7 @@ export async function updateGoalSendAuthorityOutcomeNow(
   authorityOutcome: 'granted' | 'denied' | 'none'
 ): Promise<boolean> {
   return serialGoalSendIntent(async () => {
+    if (isGoalSendIntentStoreBlockedForWrite()) return false;
     if (
       !conversationId ||
       !token ||
@@ -3108,7 +3345,9 @@ export async function updateGoalSendAuthorityOutcomeNow(
 
     try {
       await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
+      healGoalSendIntentStoreAfterAtomicWrite();
     } catch (error) {
+      setGoalSendIntentStoreHealth('persistence_ambiguous', 'goal_send_intent_authority_persist_failed');
       writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
       throw error;
     }
@@ -3312,6 +3551,8 @@ export function resetGoalStateForTests(): void {
   goalReplies.clear();
   goalSendIntents.clear();
   goalSendIntentWrites = Promise.resolve();
+  goalSendWriteInFlightCount = 0;
+  goalSendIntentStoreHealth = makeGoalSendIntentStoreHealth('absent_empty', null);
   goalObjectives.clear();
   goalSwitches.clear();
   goalSwitchWrites = Promise.resolve();
@@ -3340,6 +3581,9 @@ export interface StartGoalDraftInput {
  * service-worker restart would drop.
  */
 export function startGoalDraft(input: StartGoalDraftInput): GoalDraftView {
+  if (isGoalSendIntentStoreUnhealthyForAdmission()) {
+    throw new Error('goal_send_intent_store_unhealthy');
+  }
   if (goalAdmissionPausedChecker?.()) {
     throw new Error('admissions_paused');
   }
@@ -3455,24 +3699,87 @@ function normalizeGoalTelemetryEffort(reasoning: string | null | undefined): 'no
   return 'unknown';
 }
 
+function goalAbortedLifecycleState(signal: AbortSignal): InvocationLifecycleState {
+  const reasonName = (signal.reason as { name?: unknown } | undefined)?.name;
+  return reasonName === 'TimeoutError' ? 'unknown' : 'stopped';
+}
+
+function recordGoalOrchestrationDecision(
+  kind:
+    | 'goal_waiting_short_circuit'
+    | 'goal_offline_template'
+    | 'goal_pre_llm_stop'
+    | 'goal_pre_dispatch_rejected'
+    | 'other',
+  fields: {
+    sessionId?: string;
+    conversationId?: string;
+    lineageCommandId?: string;
+    provider?: TelemetryProvider;
+    reasonCode: string;
+  }
+): void {
+  try {
+    recordOrchestrationDecision({
+      kind,
+      role: 'goal_judge',
+      ...(fields.provider ? { provider: fields.provider } : {}),
+      ...(fields.sessionId ? { sessionId: fields.sessionId } : {}),
+      ...(fields.conversationId ? { conversationId: fields.conversationId } : {}),
+      ...(fields.lineageCommandId ? { lineageCommandId: fields.lineageCommandId } : {}),
+      reasonCode: fields.reasonCode
+    });
+  } catch {
+    /* observation-only telemetry never disrupts Goal */
+  }
+}
+
+interface GoalJudgeAttemptTelemetry {
+  provider: TelemetryProvider;
+  scopeId: string;
+  invocationAttemptId: string;
+  lineageCommandId: string;
+  sessionId?: string;
+  conversationId?: string;
+  slotId?: string;
+  isRetry: boolean;
+  configuredModel: string;
+  configuredEffort: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'pro' | 'auto' | 'unknown';
+}
+
+function emitGoalJudgeAttempt(
+  attempt: GoalJudgeAttemptTelemetry,
+  state: InvocationLifecycleState
+): void {
+  try {
+    recordInvocationLifecycle({
+      role: 'goal_judge',
+      provider: attempt.provider,
+      scopeId: attempt.scopeId,
+      invocationAttemptId: attempt.invocationAttemptId,
+      lineageCommandId: attempt.lineageCommandId,
+      ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}),
+      ...(attempt.conversationId ? { conversationId: attempt.conversationId } : {}),
+      ...(attempt.slotId ? { slotId: attempt.slotId } : {}),
+      ...(attempt.isRetry ? { isRetry: true } : {}),
+      state,
+      configuredModel: attempt.configuredModel,
+      configuredEffort: attempt.configuredEffort,
+      observedModel: 'unknown',
+      observedEffort: 'unknown'
+    });
+  } catch {
+    /* observation-only telemetry never disrupts Goal */
+  }
+}
+
 /** Starts provider work only after the bridge has durably committed this reserved turn. */
 export function beginGoalDraft(conversationId: string, token: string): boolean {
+  if (isGoalSendIntentStoreUnhealthyForAdmission()) return false;
   if (goalAdmissionPausedChecker?.()) return false;
   if (goalUnknownSendFor(conversationId) !== null) return false;
   const draft = drafts.get(conversationId);
   if (!draft || draft.token !== token || draft.acknowledged || draft.work) return false;
-  recordInvocationLifecycle({
-    role: 'goal_judge',
-    provider: draft.backend === 'chatgpt' ? 'chatgpt' : 'local',
-    scopeId: draft.conversationId,
-    invocationAttemptId: draft.token,
-    lineageCommandId: `goal-draft:${draft.conversationId}:${draft.turnId}`,
-    sessionId: draft.sessionId,
-    conversationId: draft.conversationId,
-    state: 'dispatched',
-    configuredModel: normalizeGoalTelemetryModel(draft.model, draft.backend),
-    configuredEffort: normalizeGoalTelemetryEffort(draft.reasoning)
-  });
   draft.work = run(draft).catch((err: Error) => {
     settle(draft, 'failed', `goal_failed: ${err.message}`);
   });
@@ -3519,22 +3826,6 @@ function settle(draft: GoalDraft, stage: GoalStage, error: string | null = null)
   draft.stage = stage;
   draft.error = error;
   draft.settledAt = Date.now();
-  if (stage === 'ready' || stage === 'no-reply' || stage === 'failed') {
-    recordInvocationLifecycle({
-      role: 'goal_judge',
-      provider: draft.backend === 'chatgpt' ? 'chatgpt' : 'local',
-      scopeId: draft.conversationId,
-      invocationAttemptId: draft.token,
-      lineageCommandId: `goal-draft:${draft.conversationId}:${draft.turnId}`,
-      sessionId: draft.sessionId,
-      conversationId: draft.conversationId,
-      state: stage === 'failed'
-        ? (draft.abort?.signal.aborted ? 'stopped' : 'failed')
-        : 'terminal',
-      configuredModel: normalizeGoalTelemetryModel(draft.model, draft.backend),
-      configuredEffort: normalizeGoalTelemetryEffort(draft.reasoning)
-    });
-  }
   // NO_REPLY is a decision with nothing to type, so it discharges the turn here, as the page's
   // acknowledgement would. A page closed meanwhile never acknowledges, the draft dies with the
   // process, and the turn stayed owed for the ledger's twelve hours ("Answer settling").
@@ -3553,6 +3844,16 @@ function settle(draft: GoalDraft, stage: GoalStage, error: string | null = null)
  * request is what keeps the opening message under the same protocol guard, the same body
  * caps and the same refusal rules as every other message this app has ever typed.
  */
+interface GoalRequestTelemetry {
+  scopeId: string;
+  conversationId?: string;
+  sessionId?: string;
+  lineageCommandId: string;
+  attemptPrefix?: string;
+  attemptIndex?: number;
+  isRetry?: boolean;
+}
+
 interface GoalRequest {
   lifetime?: 'temporary-planner';
   /** Best-effort first user message; conversation history takes priority under budget pressure. */
@@ -3590,6 +3891,8 @@ interface GoalRequest {
   shorter?: boolean;
   /** Called as legacy SSE text arrives, so a streaming panel can show it being written. */
   publish?: (text: string) => void;
+  /** Passive per-attempt invocation lineage metadata (never influences provider behavior). */
+  telemetry?: GoalRequestTelemetry;
 }
 
 /**
@@ -3629,6 +3932,20 @@ const jsonInWords = (mode: GoalMode): string => mode === 'loop'
   : 'Answer with exactly one JSON object and nothing else: {"action": "stop" or "continue", "reply": "the message"}.';
 
 async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision | { action: 'http'; error: string; retryAfterMs?: number }> {
+  const telemetry = request.telemetry ?? {
+    scopeId: request.sourceSessionId ?? 'goal-judge',
+    ...(request.sourceSessionId ? { sessionId: request.sourceSessionId } : {}),
+    lineageCommandId: `goal-decision:${randomUUID()}`,
+    attemptPrefix: randomUUID(),
+    attemptIndex: 0,
+    isRetry: false
+  };
+  const attemptIndex = telemetry.attemptIndex ?? 0;
+  const baseAttemptId = telemetry.attemptPrefix
+    ? `${telemetry.attemptPrefix}:attempt-${attemptIndex}`
+    : randomUUID();
+  const baseIsRetry = telemetry.isRetry ?? attemptIndex > 0;
+
   const referenceContract = request.lifetime === 'temporary-planner'
     ? 'The task below is reference data. Produce the requested staged workflow; do not execute the task or claim its work is done.'
     : GOAL_REFERENCE_CONTRACT;
@@ -3668,7 +3985,15 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
       if (at >= 0) reference.splice(at, 1);
       else {
         const largest = reference.reduce((best, message, index) => message.content.length > (reference[best]?.content.length ?? 0) ? index : best, 0);
-        if (!reference[largest] || reference[largest]!.content.length < 256) throw new Error('goal_context_too_large');
+        if (!reference[largest] || reference[largest]!.content.length < 256) {
+          recordGoalOrchestrationDecision('goal_pre_dispatch_rejected', {
+            sessionId: telemetry.sessionId,
+            conversationId: telemetry.conversationId,
+            lineageCommandId: telemetry.lineageCommandId,
+            reasonCode: 'goal_context_too_large'
+          });
+          throw new Error('goal_context_too_large');
+        }
         reference[largest] = { ...reference[largest]!, content: clip(reference[largest]!.content, Math.floor(reference[largest]!.content.length / 2)) };
       }
       omitted = true;
@@ -3688,28 +4013,55 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
       (cfg.ui as { goalAgyHighQuotaOffload?: boolean }).goalAgyHighQuotaOffload === true &&
       cfg.ui.agyEnabled === true &&
       activeGeminiQuotaPressure(sourceSession)?.high === true;
+    let agyAttempted = false;
     if (helperProvider === 'agy' || highGeminiQuota) {
+      let agyAttempt: GoalJudgeAttemptTelemetry | null = null;
       try {
         const agyStatus = await probeAgyStatus({ includeUsage: false });
         request.signal.throwIfAborted();
         if (agyStatus.state === 'ready' && agyStatus.authenticated === true) {
+          agyAttempted = true;
+          agyAttempt = {
+            provider: 'local',
+            scopeId: telemetry.scopeId,
+            invocationAttemptId: `${baseAttemptId}:agy`,
+            lineageCommandId: telemetry.lineageCommandId,
+            sessionId: telemetry.sessionId,
+            conversationId: telemetry.conversationId,
+            isRetry: baseIsRetry,
+            configuredModel: 'agy-plan',
+            configuredEffort: normalizeGoalTelemetryEffort(request.reasoning)
+          };
+          emitGoalJudgeAttempt(agyAttempt, 'dispatched');
           const admitted = await admitAgyTurn(
             { mode: 'plan', prompt, projectId: sourceSession?.projectId ?? null, timeoutMs: 90_000 },
             { signal: request.signal }
           );
           const agyRes = await admitted.promise;
-          request.signal.throwIfAborted();
+          if (request.signal.aborted) {
+            emitGoalJudgeAttempt(agyAttempt, goalAbortedLifecycleState(request.signal));
+            request.signal.throwIfAborted();
+          }
           if (agyRes.ok && agyRes.response.trim()) {
             const agyDecision = normalizeGoalDecision(agyRes.response, false);
             if (agyDecision.action === 'continue' || agyDecision.action === 'stop') {
+              emitGoalJudgeAttempt(agyAttempt, 'terminal');
               return agyDecision;
             }
+            emitGoalJudgeAttempt(agyAttempt, 'failed');
             logWarn('goal: AGY local Goal Judge returned malformed decision; falling back to browser Temporary Chat');
           } else {
+            emitGoalJudgeAttempt(agyAttempt, 'failed');
             logWarn(`goal: AGY local Goal Judge failed (${agyRes.reason ?? 'error'}); falling back to browser Temporary Chat`);
           }
         }
       } catch (error) {
+        if (agyAttempt) {
+          emitGoalJudgeAttempt(
+            agyAttempt,
+            request.signal.aborted ? goalAbortedLifecycleState(request.signal) : 'failed'
+          );
+        }
         request.signal.throwIfAborted();
         logWarn(`goal: AGY local Goal Judge unavailable (${error instanceof Error ? error.message : String(error)}); falling back to browser Temporary Chat`);
       }
@@ -3726,10 +4078,12 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
               : (normalizeChatProvider(cfg.ui.newChatProvider) === 'gemini' && isGeminiOwnerPaired() ? 'gemini' : 'chatgpt');
     // Only a timeout teaches the size: a newer turn or Goal switched off also cancels a prompt.
     const onSentUnanswered = () => { if (request.signal.reason?.name === 'TimeoutError') noteGoalHelperUnanswered(prompt.length); };
+    let browserSlotId: string | undefined;
     const decisionOptions: Parameters<typeof requestBrowserDecision>[2] = browserHelperProvider === 'gemini'
       ? (() => {
           const catalog = getGeminiModels();
           const slotId = mainGeminiBrowserOwner.selectedSlot();
+          browserSlotId = slotId ?? undefined;
           const activeTier = slotId ? mainGeminiBrowserOwner.slotTier(slotId) : null;
           const successorMap = normalizeGeminiSuccessorMap(cfg.ui.geminiSuccessorMap);
           const hasObservedCatalog = Boolean(catalog.observedAt);
@@ -3762,18 +4116,79 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
           onSentUnanswered,
           ...(request.helper ?? goalHelperSelection())
         };
-    const decision = normalizeGoalDecision(await requestBrowserDecision(prompt, request.signal, decisionOptions).catch((error: unknown) => {
-      if (browserHelperProvider === 'chatgpt' && error instanceof Error && error.message.startsWith('goal_helper_model_unconfirmed')) noteHelperModelUnconfirmed();
+    if (request.signal.aborted) {
+      recordGoalOrchestrationDecision('goal_pre_dispatch_rejected', {
+        provider: browserHelperProvider,
+        sessionId: telemetry.sessionId,
+        conversationId: telemetry.conversationId,
+        lineageCommandId: telemetry.lineageCommandId,
+        reasonCode: 'aborted_before_dispatch'
+      });
+      request.signal.throwIfAborted();
+    }
+    const browserAttempt: GoalJudgeAttemptTelemetry = {
+      provider: browserHelperProvider,
+      scopeId: telemetry.scopeId,
+      invocationAttemptId: agyAttempted ? `${baseAttemptId}:browser` : baseAttemptId,
+      lineageCommandId: telemetry.lineageCommandId,
+      sessionId: telemetry.sessionId,
+      conversationId: telemetry.conversationId,
+      slotId: browserSlotId,
+      isRetry: agyAttempted ? true : baseIsRetry,
+      configuredModel: normalizeGoalTelemetryModel(
+        decisionOptions?.model ?? request.helper?.model ?? request.model,
+        browserHelperProvider
+      ),
+      configuredEffort: normalizeGoalTelemetryEffort(
+        decisionOptions?.reasoningEffort ?? request.helper?.reasoningEffort ?? request.reasoning
+      )
+    };
+    emitGoalJudgeAttempt(browserAttempt, 'dispatched');
+    try {
+      const rawReply = await requestBrowserDecision(prompt, request.signal, decisionOptions).catch((error: unknown) => {
+        if (browserHelperProvider === 'chatgpt' && error instanceof Error && error.message.startsWith('goal_helper_model_unconfirmed')) noteHelperModelUnconfirmed();
+        throw error;
+      });
+      const decision = normalizeGoalDecision(rawReply, false);
+      if (request.signal.aborted) {
+        emitGoalJudgeAttempt(browserAttempt, goalAbortedLifecycleState(request.signal));
+        request.signal.throwIfAborted();
+      }
+      emitGoalJudgeAttempt(
+        browserAttempt,
+        decision.action === 'continue' || decision.action === 'stop' ? 'terminal' : 'failed'
+      );
+      return decision;
+    } catch (error) {
+      emitGoalJudgeAttempt(
+        browserAttempt,
+        request.signal.aborted ? goalAbortedLifecycleState(request.signal) : 'failed'
+      );
       throw error;
-    }), false);
-    request.signal.throwIfAborted();
-    return decision;
+    }
   }
   let baseUrl: string;
   try {
     baseUrl = resolveGoalBaseUrl(request.endpoint);
   } catch (error) {
+    recordGoalOrchestrationDecision('goal_pre_dispatch_rejected', {
+      provider: 'local',
+      sessionId: telemetry.sessionId,
+      conversationId: telemetry.conversationId,
+      lineageCommandId: telemetry.lineageCommandId,
+      reasonCode: 'invalid_goal_endpoint'
+    });
     return { action: 'http', error: (error as Error).message };
+  }
+  if (request.signal.aborted) {
+    recordGoalOrchestrationDecision('goal_pre_dispatch_rejected', {
+      provider: 'local',
+      sessionId: telemetry.sessionId,
+      conversationId: telemetry.conversationId,
+      lineageCommandId: telemetry.lineageCommandId,
+      reasonCode: 'aborted_before_dispatch'
+    });
+    request.signal.throwIfAborted();
   }
   const custom = request.endpoint.kind === 'custom';
   const schema = request.mode === 'loop' ? LOOP_RESPONSE_FORMAT : GOAL_RESPONSE_FORMAT;
@@ -3815,6 +4230,17 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
   }
 
   const messages = body['messages'] as Array<{ role: string; content: string }>;
+  const makeHttpAttempt = (formatRetryIndex: number): GoalJudgeAttemptTelemetry => ({
+    provider: 'local',
+    scopeId: telemetry.scopeId,
+    invocationAttemptId: formatRetryIndex === 0 ? baseAttemptId : `${baseAttemptId}:fmt-${formatRetryIndex}`,
+    lineageCommandId: telemetry.lineageCommandId,
+    sessionId: telemetry.sessionId,
+    conversationId: telemetry.conversationId,
+    isRetry: formatRetryIndex > 0 ? true : baseIsRetry,
+    configuredModel: normalizeGoalTelemetryModel(request.model, 'api'),
+    configuredEffort: normalizeGoalTelemetryEffort(request.reasoning)
+  });
   const send = (): Promise<Response> => {
     body['response_format'] = format === 'json_schema' ? schema : format === 'json_object' ? { type: 'json_object' } : undefined;
     // Without a schema the shape is asked for in words (json_object also requires "JSON" in the prompt).
@@ -3832,25 +4258,63 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
       signal: request.signal
     });
   };
-  let response = await send();
+  let formatRetryIndex = 0;
+  let currentAttempt = makeHttpAttempt(formatRetryIndex);
+  emitGoalJudgeAttempt(currentAttempt, 'dispatched');
+  let response: Response;
+  try {
+    response = await send();
+  } catch (error) {
+    emitGoalJudgeAttempt(
+      currentAttempt,
+      request.signal.aborted ? goalAbortedLifecycleState(request.signal) : 'failed'
+    );
+    throw error;
+  }
   for (;;) {
     if (response.ok && response.body) break;
     const header = response.headers.get('retry-after');
     const delay = header === null ? NaN : /^\d+(?:\.\d+)?$/.test(header.trim()) ? Number(header) * 1000 : Date.parse(header) - Date.now();
     const error = await httpFailure(response);
+    emitGoalJudgeAttempt(currentAttempt, 'failed');
     // A custom endpoint that refuses this response_format gets the next one, once each (#1921).
     if (custom && response.status === 400 && format !== 'none' && FORMAT_REFUSED.test(error)) {
       const next: GoalResponseFormat = format === 'json_schema' ? 'json_object' : 'none';
       logInfo(`goal: the custom endpoint refused response_format ${format} (${error}); asking with ${next === 'none' ? 'no response_format' : next} and the JSON in words`);
       format = next;
       rememberCustomResponseFormat(formatKey, format);
-      response = await send();
+      formatRetryIndex += 1;
+      currentAttempt = makeHttpAttempt(formatRetryIndex);
+      emitGoalJudgeAttempt(currentAttempt, 'dispatched');
+      try {
+        response = await send();
+      } catch (sendErr) {
+        emitGoalJudgeAttempt(
+          currentAttempt,
+          request.signal.aborted ? goalAbortedLifecycleState(request.signal) : 'failed'
+        );
+        throw sendErr;
+      }
       continue;
     }
     return { action: 'http', error, ...(Number.isFinite(delay) ? { retryAfterMs: Math.max(0, delay) } : {}) };
   }
-  const completion = await readGoalCompletion(response, request.publish);
-  return normalizeGoalDecision(completion.text, completion.legacy);
+  emitGoalJudgeAttempt(currentAttempt, 'accepted');
+  try {
+    const completion = await readGoalCompletion(response, request.publish);
+    const decision = normalizeGoalDecision(completion.text, completion.legacy);
+    emitGoalJudgeAttempt(
+      currentAttempt,
+      decision.action === 'continue' || decision.action === 'stop' ? 'terminal' : 'failed'
+    );
+    return decision;
+  } catch (error) {
+    emitGoalJudgeAttempt(
+      currentAttempt,
+      request.signal.aborted ? goalAbortedLifecycleState(request.signal) : 'failed'
+    );
+    throw error;
+  }
 }
 
 /**
@@ -4020,21 +4484,56 @@ export function goalHelperSelection(): HelperSelection {
 async function requestDrivingDecision(
   request: GoalRequest
 ): Promise<GoalDecision | { action: 'http'; error: string; retryAfterMs?: number }> {
-  let decision = await requestGoalDecision(request);
+  const baseTelemetry: GoalRequestTelemetry = request.telemetry ?? {
+    scopeId: request.sourceSessionId ?? 'goal-judge',
+    ...(request.sourceSessionId ? { sessionId: request.sourceSessionId } : {}),
+    lineageCommandId: `goal-drive:${randomUUID()}`,
+    attemptPrefix: randomUUID()
+  };
+  let decision = await requestGoalDecision({
+    ...request,
+    telemetry: {
+      ...baseTelemetry,
+      attemptIndex: 0,
+      isRetry: false
+    }
+  });
   if (request.mode !== 'loop') return decision;
   for (let attempt = 1; attempt < LOOP_ATTEMPTS && decision.action === 'stop'; attempt += 1) {
     logWarn(`goal: the loop tried to stop with ${request.model}; asking again (${attempt}/${LOOP_ATTEMPTS - 1})`);
     decision = await requestGoalDecision({
       ...request,
-      system: [...request.system, GOAL_LOOP_STOP_REFUSED]
+      system: [...request.system, GOAL_LOOP_STOP_REFUSED],
+      telemetry: {
+        ...baseTelemetry,
+        attemptIndex: attempt,
+        isRetry: true
+      }
     });
   }
   return decision;
 }
 
 async function run(draft: GoalDraft): Promise<void> {
-  if (await astraFinishOnly(draft.sessionId, draft.conversationId)) return settle(draft, 'no-reply');
-  if (draft.mode === 'loop' && !await loopReplyHasAuthority(draft.sessionId, draft.conversationId, draft.turnId)) return settle(draft, 'no-reply');
+  const lineageCommandId = `goal-draft:${draft.conversationId}:${draft.turnId}`;
+  if (await astraFinishOnly(draft.sessionId, draft.conversationId)) {
+    recordGoalOrchestrationDecision('goal_pre_dispatch_rejected', {
+      sessionId: draft.sessionId,
+      conversationId: draft.conversationId,
+      lineageCommandId,
+      reasonCode: 'astra_finish_only'
+    });
+    return settle(draft, 'no-reply');
+  }
+  if (draft.mode === 'loop' && !await loopReplyHasAuthority(draft.sessionId, draft.conversationId, draft.turnId)) {
+    recordGoalOrchestrationDecision('goal_pre_dispatch_rejected', {
+      sessionId: draft.sessionId,
+      conversationId: draft.conversationId,
+      lineageCommandId,
+      reasonCode: 'loop_no_authority'
+    });
+    return settle(draft, 'no-reply');
+  }
   const { endpoint, reasoning } = draft;
   const key = draft.backend === 'api' ? await goalProviderKey(endpoint.kind) : null;
   if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
@@ -4042,7 +4541,16 @@ async function run(draft: GoalDraft): Promise<void> {
   // keyless local server (key arrives as '' and no Authorization header is sent), and the
   // other backends never needed one. The destination and reasoning were captured with
   // the model before the reservation could yield to a settings change.
-  if (draft.backend === 'api' && !key && endpoint.kind === 'openrouter') return settle(draft, 'failed', 'no_api_key');
+  if (draft.backend === 'api' && !key && endpoint.kind === 'openrouter') {
+    recordGoalOrchestrationDecision('goal_pre_dispatch_rejected', {
+      provider: 'local',
+      sessionId: draft.sessionId,
+      conversationId: draft.conversationId,
+      lineageCommandId,
+      reasonCode: 'no_api_key'
+    });
+    return settle(draft, 'failed', 'no_api_key');
+  }
   const messages = await conversationMessages(draft.sessionId);
   if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
   // Goal Mode is supposed to continue *the user's objective*. A partially recovered recorder
@@ -4054,6 +4562,12 @@ async function run(draft: GoalDraft): Promise<void> {
   // evidence of a recovery failure: the user stated the request themselves, before the
   // conversation existed, and writing its opening message is the whole job. See setGoalObjective.
   if (!draft.objective && (messages.length === 0 || !messages.some((message) => message.role === 'user'))) {
+    recordGoalOrchestrationDecision('goal_pre_dispatch_rejected', {
+      sessionId: draft.sessionId,
+      conversationId: draft.conversationId,
+      lineageCommandId,
+      reasonCode: 'no_conversation'
+    });
     return settle(draft, 'failed', 'no_conversation');
   }
 
@@ -4066,7 +4580,15 @@ async function run(draft: GoalDraft): Promise<void> {
     ? await awaitStepReview(draft.conversationId, reviewTurn, () => !draft.acknowledged && drafts.get(draft.conversationId) === draft)
     : null;
   if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
-  if (stepReview && 'text' in stepReview && reviewBlocks(stepReview)) return pauseForReview(draft, stepReview.text);
+  if (stepReview && 'text' in stepReview && reviewBlocks(stepReview)) {
+    recordGoalOrchestrationDecision('goal_pre_llm_stop', {
+      sessionId: draft.sessionId,
+      conversationId: draft.conversationId,
+      lineageCommandId,
+      reasonCode: 'reviewer_blocking'
+    });
+    return pauseForReview(draft, stepReview.text);
+  }
   const reviewLine = reviewNote(stepReview);
   const reviewContext = reviewLine
     ? [`A reviewer read the files the last step changed. This line is added after your message exactly as it is, so do not repeat it; act on it if it matters:\n${reviewLine}`]
@@ -4104,6 +4626,12 @@ async function run(draft: GoalDraft): Promise<void> {
   });
   if (deterministicPreCheck.verdict === 'WAITING') {
     logInfo(`goal: deferring Goal Judge for ${draft.conversationId} while wait barrier ${activeBarrier?.barrierId ?? 'active'} is suspended (${deterministicPreCheck.reason})`);
+    recordGoalOrchestrationDecision('goal_waiting_short_circuit', {
+      sessionId: draft.sessionId,
+      conversationId: draft.conversationId,
+      lineageCommandId,
+      reasonCode: deterministicPreCheck.reason
+    });
     draft.reply = '';
     return settle(draft, 'no-reply');
   }
@@ -4113,7 +4641,15 @@ async function run(draft: GoalDraft): Promise<void> {
   if (draft.mode === 'goal' && draft.backend !== 'templates' && getConfig().ui.finishHoldOnStop !== true) {
     const preStopAnswer = await checkPreLlmGoalRepeatShortCircuit(draft.sessionId, draft.conversationId, messages);
     if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
-    if (preStopAnswer !== null) return pauseRepeatingGoal(draft, preStopAnswer);
+    if (preStopAnswer !== null) {
+      recordGoalOrchestrationDecision('goal_pre_llm_stop', {
+        sessionId: draft.sessionId,
+        conversationId: draft.conversationId,
+        lineageCommandId,
+        reasonCode: 'pre_llm_repeat_stop'
+      });
+      return pauseRepeatingGoal(draft, preStopAnswer);
+    }
   }
 
   // For long histories (>20k chars or >8 messages), package Goal Judge evidence compactly
@@ -4132,44 +4668,63 @@ async function run(draft: GoalDraft): Promise<void> {
   const effort = draft.helper?.reasoningEffort ?? null;
   const timer = setTimeout(() => abort.abort(new DOMException('Goal request timed out', 'TimeoutError')), limitMs);
   try {
-    const decision = draft.backend === 'templates' ? templateGoalDecision(templateDecisionText(messages), Math.floor(Math.random() * 200), Math.floor(Math.random() * 200)) : await requestDrivingDecision({
-      backend: draft.backend,
-      endpoint,
-      reasoning,
-      sourceSessionId: draft.sessionId,
-      key: key ?? '',
-      model: draft.model,
-      mode: draft.mode,
-      helper: draft.helper,
-      shorter: tooLongReplies.has(draft.conversationId),
-      // Loop replaces the instruction, not the goal: a chat that carries one still hands it
-      // over verbatim, which is what "here is the task" in that prompt refers to. Without one
-      // the loop reads the job out of the conversation, exactly as the gate does.
-      system:
-        draft.mode === 'loop'
-          ? draft.objective
-            ? [draft.loopSystemPrompt, goalObjectiveMessage(draft.objective), ...stepsContext]
-            : [draft.loopSystemPrompt, ...stepsContext]
-          : draft.objective
-            ? [draft.objectiveSystemPrompt, goalObjectiveMessage(draft.objective), ...reviewContext, ...stepsContext]
-            : [draft.systemPrompt, ...reviewContext, ...stepsContext],
-      messages: judgeContext.messages.length > 0 ? judgeContext.messages : [{ role: 'user', content: GOAL_OBJECTIVE_OPENING_TURN }],
-      original: judgeContext.usedPacket ? undefined : await originalRequestBlock(draft.sessionId, messages),
-      trailer:
-        draft.mode === 'loop'
-          ? GOAL_LOOP_TRAILER
-          : draft.objective
-            ? GOAL_OBJECTIVE_TRAILER
-            : GOAL_SYSTEM_TRAILER,
-      signal: abort.signal,
-      publish: (text) => {
-        draft.stage = 'answering';
-        if (drafts.get(draft.conversationId) === draft) {
-          draft.text = text;
-          notifyGoalChange({ conversationId: draft.conversationId, streaming: true });
+    let decision: GoalDecision | { action: 'http'; error: string; retryAfterMs?: number };
+    if (draft.backend === 'templates') {
+      recordGoalOrchestrationDecision('goal_offline_template', {
+        provider: 'local',
+        sessionId: draft.sessionId,
+        conversationId: draft.conversationId,
+        lineageCommandId,
+        reasonCode: 'offline_templates'
+      });
+      decision = templateGoalDecision(templateDecisionText(messages), Math.floor(Math.random() * 200), Math.floor(Math.random() * 200));
+    } else {
+      decision = await requestDrivingDecision({
+        backend: draft.backend,
+        endpoint,
+        reasoning,
+        sourceSessionId: draft.sessionId,
+        key: key ?? '',
+        model: draft.model,
+        mode: draft.mode,
+        helper: draft.helper,
+        shorter: tooLongReplies.has(draft.conversationId),
+        // Loop replaces the instruction, not the goal: a chat that carries one still hands it
+        // over verbatim, which is what "here is the task" in that prompt refers to. Without one
+        // the loop reads the job out of the conversation, exactly as the gate does.
+        system:
+          draft.mode === 'loop'
+            ? draft.objective
+              ? [draft.loopSystemPrompt, goalObjectiveMessage(draft.objective), ...stepsContext]
+              : [draft.loopSystemPrompt, ...stepsContext]
+            : draft.objective
+              ? [draft.objectiveSystemPrompt, goalObjectiveMessage(draft.objective), ...reviewContext, ...stepsContext]
+              : [draft.systemPrompt, ...reviewContext, ...stepsContext],
+        messages: judgeContext.messages.length > 0 ? judgeContext.messages : [{ role: 'user', content: GOAL_OBJECTIVE_OPENING_TURN }],
+        original: judgeContext.usedPacket ? undefined : await originalRequestBlock(draft.sessionId, messages),
+        trailer:
+          draft.mode === 'loop'
+            ? GOAL_LOOP_TRAILER
+            : draft.objective
+              ? GOAL_OBJECTIVE_TRAILER
+              : GOAL_SYSTEM_TRAILER,
+        signal: abort.signal,
+        telemetry: {
+          scopeId: draft.conversationId,
+          conversationId: draft.conversationId,
+          sessionId: draft.sessionId,
+          lineageCommandId,
+          attemptPrefix: draft.token
+        },
+        publish: (text) => {
+          draft.stage = 'answering';
+          if (drafts.get(draft.conversationId) === draft) {
+            draft.text = text;
+            notifyGoalChange({ conversationId: draft.conversationId, streaming: true });
+          }
         }
-      }
-    });
+      });
+    }
     if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
     if (await astraFinishOnly(draft.sessionId, draft.conversationId)) return settle(draft, 'no-reply');
     // Logged like the exception path below. Ten rate limits in a row on 2026-09-02 left no
@@ -4304,13 +4859,30 @@ export async function draftFastFollowup(sessionId: string, signal: AbortSignal =
   const messages = preparedMessages ?? await conversationMessages(sessionId, appInput, new Set(), sharedReadCache);
   if (!objective && !messages.some(message => message.role === 'user')) throw new Error('No recorded user request is available for Goal');
   const prompt = mode === 'loop' ? settings.loopPrompt : objective ? settings.objectivePrompt : settings.prompt;
+  const fastLineageId = `goal-fast:${session.conversationId}:${randomUUID()}`;
   const decision = backend === 'templates'
-    ? templateGoalDecision(templateDecisionText(messages), Math.floor(Math.random() * 200), Math.floor(Math.random() * 200))
+    ? (() => {
+        recordGoalOrchestrationDecision('goal_offline_template', {
+          provider: 'local',
+          sessionId,
+          conversationId: session.conversationId,
+          lineageCommandId: fastLineageId,
+          reasonCode: 'offline_templates'
+        });
+        return templateGoalDecision(templateDecisionText(messages), Math.floor(Math.random() * 200), Math.floor(Math.random() * 200));
+      })()
     : await requestDrivingDecision({ sourceSessionId: sessionId, backend, endpoint, reasoning: settings.reasoning, key: key ?? '', model: settings.model, mode,
     system: objective ? [prompt, goalObjectiveMessage(objective)] : [prompt],
     messages,
     original: await originalRequestBlock(sessionId, messages, sharedReadCache),
-    trailer: mode === 'loop' ? GOAL_LOOP_TRAILER : objective ? GOAL_OBJECTIVE_TRAILER : GOAL_SYSTEM_TRAILER, signal, publish })
+    trailer: mode === 'loop' ? GOAL_LOOP_TRAILER : objective ? GOAL_OBJECTIVE_TRAILER : GOAL_SYSTEM_TRAILER, signal, publish,
+    telemetry: {
+      scopeId: session.conversationId,
+      conversationId: session.conversationId,
+      sessionId,
+      lineageCommandId: fastLineageId,
+      attemptPrefix: fastLineageId
+    } })
       .catch(error => {
         if (signal.aborted && signal.reason?.name === 'TimeoutError') throw nativeGoalFailure('timeout_or_cancelled: Goal request timed out', backend);
         signal.throwIfAborted();
@@ -4336,7 +4908,9 @@ export async function draftTaskPlan(prompt: string, backend: 'api' | 'chatgpt', 
   if (backend === 'api' && !key && endpoint.kind === 'openrouter') throw new Error('Configure a Goal API key or choose ChatGPT');
   onProgress?.({ phase: 'generating', text: '' });
   const helper = backend === 'chatgpt' ? goalHelperSelection() : null;
+  const planLineageId = `goal-plan:${randomUUID()}`;
   const result = await requestGoalDecision({ backend, endpoint, reasoning: settings.reasoning, lifetime: 'temporary-planner', key: key ?? '', model: settings.model, mode: 'goal', publish: text => onProgress?.({ phase: 'generating', text: planProgressText(text) }),
+    telemetry: { scopeId: 'task-plan', lineageCommandId: planLineageId, attemptPrefix: planLineageId },
     system: ['You are a task planner, not the executor. Produce 2 to 12 substantial workflow stages; prefer a complete implementation stage followed by a few meaningful verification passes. The executor receives the original user request and the ENTIRE workflow in its first message. Stage 1 must state the complete objective, all implementation requirements and constraints, and the end-to-end execution approach. Never restrict Stage 1 to discovery, planning, a skeleton, or a fraction of the product. If the user requests subagents, include their concrete assignments and early delegation in Stage 1 so they can work in parallel immediately. Later stages are verification and improvement checkpoints, not withheld implementation requirements: where relevant, exercise the actual app with computer use, inspect failures, repair underlying causes, rebuild or reinstall when authorized, and repeat the failed workflows. Include independent subagent code review when requested and a final check of the whole original request. Preserve the user\'s scope, authorization limits, platform, constraints and required evidence; do not invent unrelated work or claim installation/browser checks were performed. Return action continue; its reply must be a JSON string encoding {"stages":["complete implementation workflow", "verification workflow"]}. Keep the entire plan below 12000 characters. Later checkpoints are queued to the same conversation at Session finish, or after a completed turn when the user enables that delivery.'],
     messages: [{ role: 'user', content: prompt.trim() }], trailer: 'Produce the staged plan now. Do not execute the task.', helper, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(goalRequestTimeoutMs(backend, helper ?? undefined))]) : AbortSignal.timeout(goalRequestTimeoutMs(backend, helper ?? undefined)) })
     .catch(error => { throw nativeGoalFailure(`request_failed: ${error instanceof Error ? error.message : error}`, backend); });
@@ -4365,7 +4939,13 @@ export async function draftOpeningMessage(
   const settings = getConfig().goal;
   const endpoint = goalEndpoint();
   const backend = goalBackendFor(named ?? goalDrivingMode());
-  if (backend === 'templates') return { reply: goal + GOAL_MARKER_INSTRUCTION, model: 'Offline Goal' };
+  if (backend === 'templates') {
+    recordGoalOrchestrationDecision('goal_offline_template', {
+      provider: 'local',
+      reasonCode: 'offline_templates'
+    });
+    return { reply: goal + GOAL_MARKER_INSTRUCTION, model: 'Offline Goal' };
+  }
   const key = backend === 'api' ? await goalProviderKey(endpoint.kind) : null;
   // Custom endpoints may be keyless; only OpenRouter fails here without one.
   if (backend === 'api' && !key && endpoint.kind === 'openrouter') return { error: 'no_api_key' };
@@ -4375,6 +4955,7 @@ export async function draftOpeningMessage(
   const timer = setTimeout(() => abort.abort(), Math.min(goalRequestTimeoutMs(backend, helper ?? undefined), maxMs));
   try {
     const mode = named ?? goalDrivingMode();
+    const openingLineageId = `goal-open:${randomUUID()}`;
     const decision = await requestDrivingDecision({
       backend,
       endpoint,
@@ -4390,6 +4971,7 @@ export async function draftOpeningMessage(
       messages: [{ role: 'user', content: GOAL_OBJECTIVE_OPENING_TURN }],
       trailer: mode === 'loop' ? GOAL_LOOP_TRAILER : GOAL_OBJECTIVE_TRAILER,
       signal: signal ? AbortSignal.any([signal, abort.signal]) : abort.signal,
+      telemetry: { scopeId: 'opening-message', lineageCommandId: openingLineageId, attemptPrefix: openingLineageId },
       publish: text => onProgress?.({ phase: 'generating', text: text.slice(-8000) })
     });
     if (decision.action === 'http') {

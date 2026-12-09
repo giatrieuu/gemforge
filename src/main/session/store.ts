@@ -206,6 +206,8 @@ interface AttachmentCatalog {
   orderedIds: string[];
   current: Map<string, Set<string>>;
   historical: Map<string, Set<string>>;
+  /** Derived lookup from `summary.geminiConversationSlots` keys to session ids (rebuildable from meta.json). */
+  geminiSlotConversations: Map<string, Set<string>>;
   /** Worker session ids grouped by `origin.fromSessionId` for O(children) descendant traversal. */
   workerChildrenByParentSession: Map<string, Set<string>>;
   /** Active or non-worker/non-helper Gemini session ids with a bound conversation id. */
@@ -240,6 +242,8 @@ let attachmentEpoch = 0;
 let nextSessionAttachmentEpoch = 1;
 let sessionAttachmentEpochBase = 1;
 const sessionAttachmentEpochs = new Map<string, number>();
+/** Per-conversation serialization chain for `reserveDurableGeminiConversationSlot`. */
+const geminiSlotReservationLocks = new Map<string, Promise<void>>();
 
 function bumpSessionAttachmentFence(sessionId: string): void {
   sessionAttachmentEpochs.set(sessionId, ++nextSessionAttachmentEpoch);
@@ -277,6 +281,7 @@ export function initSessionStore(userDataDir: string): void {
   assetWrittenEpoch.clear();
   removedAssetEpoch.clear();
   missingCurrentConversations.clear();
+  geminiSlotReservationLocks.clear();
   verifiedPrimaryStat.clear();
   clearJournalOffsetIndex();
   attachmentCatalog = null;
@@ -699,8 +704,7 @@ function storedTextEqual(left: StoredText | undefined, right: StoredText | undef
   );
 }
 
-function emptySummary(id: string, title: string, conversationId: string | null): SessionSummary {
-  const now = Date.now();
+function emptySummary(id: string, title: string, conversationId: string | null, now = Date.now()): SessionSummary {
   return {
     id,
     title,
@@ -1139,8 +1143,12 @@ export async function createSession(options: {
   conversationId?: string | null;
   origin?: SessionOrigin | null;
   provider?: ChatProvider;
+  geminiSlotId?: string | null;
+  geminiConversationSlots?: Record<string, string>;
+  now?: number;
 }): Promise<SessionSummary> {
-  const id = options.reservedId ?? `${new Date().toISOString().slice(0, 10)}-${randomUUID().slice(0, 8)}`;
+  const createdAt = options.now ?? Date.now();
+  const id = options.reservedId ?? `${new Date(createdAt).toISOString().slice(0, 10)}-${randomUUID().slice(0, 8)}`;
   assertSessionId(id);
   if (options.reservedId) {
     const existing = await getSession(id);
@@ -1151,10 +1159,14 @@ export async function createSession(options: {
   }
   const provider = normalizeChatProvider(options.provider);
   const defaultTitle = provider === 'gemini' ? 'Gemini session' : provider === 'agy' ? 'AGY session' : 'ChatGPT session';
-  const summary = emptySummary(id, options.title?.trim() || defaultTitle, options.conversationId ?? null);
+  const summary = emptySummary(id, options.title?.trim() || defaultTitle, options.conversationId ?? null, createdAt);
   summary.provider = provider;
   summary.origin = options.origin ?? null;
   if (options.titleSource) summary.titleSource = options.titleSource;
+  if (options.geminiSlotId) summary.geminiSlotId = options.geminiSlotId;
+  if (options.geminiConversationSlots && Object.keys(options.geminiConversationSlots).length > 0) {
+    summary.geminiConversationSlots = { ...options.geminiConversationSlots };
+  }
   if (options.origin?.fromSessionId) {
     const source = await getSession(options.origin.fromSessionId);
     if (source?.projectId) summary.projectId = source.projectId;
@@ -1162,6 +1174,10 @@ export async function createSession(options: {
   // Invalidate before exposing the in-flight live entry. A cached miss must never hide a
   // session that this process has started creating, even while its first durable write awaits.
   if (summary.conversationId) missingCurrentConversations.delete(summary.conversationId);
+  let releaseInit!: () => void;
+  const initDone = new Promise<void>((resolve) => {
+    releaseInit = resolve;
+  });
   const entry: OpenSession = {
     summary,
     nextSeq: 1,
@@ -1172,7 +1188,7 @@ export async function createSession(options: {
     tail: [],
     tailFrom: 1,
     activityHydrated: true,
-    queue: Promise.resolve(),
+    queue: initDone,
     pendingWrites: 1,
     lastAccessedAt: Date.now(),
     hasLegacyInlineOnlyMessages: false,
@@ -1208,8 +1224,12 @@ export async function createSession(options: {
   } finally {
     entry.pendingWrites = Math.max(0, entry.pendingWrites - 1);
     entry.lastAccessedAt = Date.now();
+    releaseInit();
   }
-  return { ...summary };
+  return {
+    ...summary,
+    ...(summary.geminiConversationSlots ? { geminiConversationSlots: { ...summary.geminiConversationSlots } } : {})
+  };
 }
 
 // ----------------------------------------------------------------- append
@@ -5103,9 +5123,19 @@ function isGeminiRetainedSummary(summary: SessionSummary): boolean {
 }
 
 function indexSummary(catalog: AttachmentCatalog, summary: SessionSummary): void {
-  catalog.summaries.set(summary.id, { ...summary, chatIds: [...summary.chatIds], agents: [...summary.agents] });
+  catalog.summaries.set(summary.id, {
+    ...summary,
+    chatIds: [...summary.chatIds],
+    agents: [...summary.agents],
+    ...(summary.geminiConversationSlots ? { geminiConversationSlots: { ...summary.geminiConversationSlots } } : {})
+  });
   if (summary.conversationId) addAttachment(catalog.current, summary.conversationId, summary.id);
   for (const chatId of summary.chatIds) addAttachment(catalog.historical, chatId, summary.id);
+  if (summary.geminiConversationSlots) {
+    for (const convId of Object.keys(summary.geminiConversationSlots)) {
+      addAttachment(catalog.geminiSlotConversations, convId, summary.id);
+    }
+  }
   const parentId = workerParentOf(summary);
   if (parentId) addAttachment(catalog.workerChildrenByParentSession, parentId, summary.id);
   if (isGeminiRetainedSummary(summary)) catalog.geminiRetainedIds.add(summary.id);
@@ -5117,6 +5147,11 @@ function unindexSummary(catalog: AttachmentCatalog, summary: SessionSummary): vo
   if (orderedAt >= 0) catalog.orderedIds.splice(orderedAt, 1);
   if (summary.conversationId) removeAttachment(catalog.current, summary.conversationId, summary.id);
   for (const chatId of summary.chatIds) removeAttachment(catalog.historical, chatId, summary.id);
+  if (summary.geminiConversationSlots) {
+    for (const convId of Object.keys(summary.geminiConversationSlots)) {
+      removeAttachment(catalog.geminiSlotConversations, convId, summary.id);
+    }
+  }
   const parentId = workerParentOf(summary);
   if (parentId) removeAttachment(catalog.workerChildrenByParentSession, parentId, summary.id);
   catalog.geminiRetainedIds.delete(summary.id);
@@ -5145,9 +5180,30 @@ function publishCachedSummary(summary: SessionSummary, reorder: boolean): void {
     if (prevParent) removeAttachment(catalog.workerChildrenByParentSession, prevParent, summary.id);
     if (nextParent) addAttachment(catalog.workerChildrenByParentSession, nextParent, summary.id);
   }
+  const prevSlots = previous?.geminiConversationSlots;
+  const nextSlots = summary.geminiConversationSlots;
+  if (prevSlots !== nextSlots) {
+    if (prevSlots) {
+      for (const convId of Object.keys(prevSlots)) {
+        if (!nextSlots || !Object.prototype.hasOwnProperty.call(nextSlots, convId)) {
+          removeAttachment(catalog.geminiSlotConversations, convId, summary.id);
+        }
+      }
+    }
+    if (nextSlots) {
+      for (const convId of Object.keys(nextSlots)) {
+        addAttachment(catalog.geminiSlotConversations, convId, summary.id);
+      }
+    }
+  }
   if (isGeminiRetainedSummary(summary)) catalog.geminiRetainedIds.add(summary.id);
   else catalog.geminiRetainedIds.delete(summary.id);
-  const clone = { ...summary, chatIds: [...summary.chatIds], agents: [...summary.agents] };
+  const clone = {
+    ...summary,
+    chatIds: [...summary.chatIds],
+    agents: [...summary.agents],
+    ...(summary.geminiConversationSlots ? { geminiConversationSlots: { ...summary.geminiConversationSlots } } : {})
+  };
   catalog.summaries.set(summary.id, clone);
   if (!reorder) return;
   const orderedAt = catalog.orderedIds.indexOf(summary.id);
@@ -5193,6 +5249,7 @@ function newAttachmentCatalog(): AttachmentCatalog {
     orderedIds: [],
     current: new Map(),
     historical: new Map(),
+    geminiSlotConversations: new Map(),
     workerChildrenByParentSession: new Map(),
     geminiRetainedIds: new Set(),
     complete: true
@@ -5674,7 +5731,12 @@ export async function sessionDurableModifiedAt(id: string): Promise<number | nul
 export async function getSession(id: string): Promise<SessionSummary | null> {
   assertSessionId(id);
   const summary = await readAuthoritativeSummary(id);
-  return summary ? { ...summary } : null;
+  return summary
+    ? {
+        ...summary,
+        ...(summary.geminiConversationSlots ? { geminiConversationSlots: { ...summary.geminiConversationSlots } } : {})
+      }
+    : null;
 }
 
 /** Positive absence check for session-owned work; unreadable metadata is never proof of deletion. */
@@ -6377,6 +6439,194 @@ export async function setSessionGeminiSlot(
     entry.summary = staged;
     clearPendingMetaFlush(entry);
     publishCachedSummary(staged, false);
+  });
+}
+
+export type ReserveGeminiConversationSlotResult =
+  | { ok: true; sessionId: string; ownerSlotId: string; createdReservation: boolean }
+  | {
+      ok: false;
+      reason: 'slot_mismatch' | 'slot_revoked' | 'provider_mismatch' | 'ambiguous_sessions' | 'invalid_args';
+      ownerSlotId: string | null;
+    };
+
+async function withGeminiConversationReservationLock<T>(
+  conversationId: string,
+  operation: () => Promise<T>
+): Promise<T> {
+  const prior = geminiSlotReservationLocks.get(conversationId) ?? Promise.resolve();
+  const work = prior.then(operation);
+  const settled = work.then(() => undefined, () => undefined);
+  geminiSlotReservationLocks.set(conversationId, settled);
+  try {
+    return await work;
+  } finally {
+    if (geminiSlotReservationLocks.get(conversationId) === settled) {
+      geminiSlotReservationLocks.delete(conversationId);
+    }
+  }
+}
+
+/**
+ * Durable pre-mutation reservation of a Gemini conversation's single owning account slot.
+ *
+ * Uses `session.geminiConversationSlots` as the sole durable ownership source (never a
+ * parallel table). Serializes concurrent reservations for the same `conversationId`,
+ * validates `options.isSlotCurrent` right at the linearization point before any durable write,
+ * and atomically persists either an update to an existing Gemini session or a minimal
+ * reserved Gemini session so ownership survives restarts before the first transcript write.
+ */
+export async function reserveDurableGeminiConversationSlot(
+  conversationId: string,
+  slotId: string,
+  options?: {
+    sessionId?: string | null;
+    isSlotCurrent?: () => boolean;
+    allowCreateReservation?: boolean;
+    committedResumeDestination?: boolean;
+    now?: number;
+  }
+): Promise<ReserveGeminiConversationSlotResult> {
+  const trimmedConv = typeof conversationId === 'string' ? conversationId.trim() : '';
+  const trimmedSlot = typeof slotId === 'string' ? slotId.trim() : '';
+  if (!trimmedConv || trimmedConv.length > 256 || !trimmedSlot || trimmedSlot.length > 64) {
+    return { ok: false, reason: 'invalid_args', ownerSlotId: null };
+  }
+  const explicitSessionId = options?.sessionId ?? null;
+  if (explicitSessionId !== null && (typeof explicitSessionId !== 'string' || !/^[0-9a-z-]{8,64}$/i.test(explicitSessionId))) {
+    return { ok: false, reason: 'invalid_args', ownerSlotId: null };
+  }
+  if (options?.now !== undefined && (typeof options.now !== 'number' || !Number.isFinite(options.now))) {
+    return { ok: false, reason: 'invalid_args', ownerSlotId: null };
+  }
+
+  return withGeminiConversationReservationLock(trimmedConv, async (): Promise<ReserveGeminiConversationSlotResult> => {
+    const catalog = await ensureAttachmentCatalog();
+    let unreadable = !catalog.complete;
+    const candidateIds = new Set<string>();
+    for (const id of catalog.current.get(trimmedConv) ?? []) candidateIds.add(id);
+    for (const id of catalog.geminiSlotConversations.get(trimmedConv) ?? []) candidateIds.add(id);
+    for (const id of catalog.historical.get(trimmedConv) ?? []) candidateIds.add(id);
+    for (const [id, entry] of open) {
+      const summary = entry.summary;
+      if (
+        summary.conversationId === trimmedConv ||
+        Boolean(summary.geminiConversationSlots?.[trimmedConv]) ||
+        summary.chatIds.includes(trimmedConv)
+      ) {
+        candidateIds.add(id);
+      }
+    }
+
+    const resolved = (
+      await Promise.all(
+        [...candidateIds].map(async (id) => {
+          try {
+            return await getSession(id);
+          } catch {
+            unreadable = true;
+            return null;
+          }
+        })
+      )
+    ).filter((summary): summary is SessionSummary => summary !== null);
+
+    const currentOwners = resolved.filter((summary) => summary.conversationId === trimmedConv);
+    const slotOwners = resolved.filter((summary) => Boolean(summary.geminiConversationSlots?.[trimmedConv]));
+    const allOwners = resolved.filter(
+      (summary) =>
+        summary.conversationId === trimmedConv ||
+        Boolean(summary.geminiConversationSlots?.[trimmedConv]) ||
+        summary.chatIds.includes(trimmedConv)
+    );
+
+    let targetSession: SessionSummary | null = null;
+    if (explicitSessionId !== null) {
+      if (allOwners.some((summary) => summary.id !== explicitSessionId)) {
+        return { ok: false, reason: 'ambiguous_sessions', ownerSlotId: null };
+      }
+      const explicit = await getSession(explicitSessionId);
+      if (explicit) {
+        targetSession = explicit;
+      } else {
+        if (options?.allowCreateReservation === false) {
+          return { ok: false, reason: 'slot_mismatch', ownerSlotId: null };
+        }
+        return { ok: false, reason: 'invalid_args', ownerSlotId: null };
+      }
+    } else if (currentOwners.length > 1) {
+      return { ok: false, reason: 'ambiguous_sessions', ownerSlotId: null };
+    } else if (currentOwners.length === 1) {
+      if (slotOwners.some((summary) => summary.id !== currentOwners[0]!.id)) {
+        return { ok: false, reason: 'ambiguous_sessions', ownerSlotId: null };
+      }
+      targetSession = currentOwners[0]!;
+    } else if (allOwners.length > 1) {
+      return { ok: false, reason: 'ambiguous_sessions', ownerSlotId: null };
+    } else if (allOwners.length === 1) {
+      targetSession = allOwners[0]!;
+    } else if (unreadable) {
+      return { ok: false, reason: 'ambiguous_sessions', ownerSlotId: null };
+    }
+
+    if (targetSession !== null) {
+      if (normalizeChatProvider(targetSession.provider) !== 'gemini') {
+        return { ok: false, reason: 'provider_mismatch', ownerSlotId: null };
+      }
+      return withOpenSessionOperation(targetSession.id, 'gemini-slot-reserve', async (entry) => {
+        const current = entry.summary as SessionSummaryWithGeminiSlot;
+        if (normalizeChatProvider(current.provider) !== 'gemini') {
+          return { ok: false, reason: 'provider_mismatch', ownerSlotId: null };
+        }
+        const prevSlots = current.geminiConversationSlots ?? {};
+        const existingConvOwner = prevSlots[trimmedConv] ?? null;
+        const allowsCrossAccountResumeBind = Boolean(
+          options?.committedResumeDestination === true &&
+          !existingConvOwner &&
+          current.conversationId === trimmedConv
+        );
+        const existingOwner =
+          existingConvOwner ??
+          (!allowsCrossAccountResumeBind && current.conversationId === trimmedConv ? current.geminiSlotId ?? null : null);
+        if (existingOwner && existingOwner !== trimmedSlot) {
+          return { ok: false, reason: 'slot_mismatch', ownerSlotId: existingOwner };
+        }
+        if (options?.isSlotCurrent && !options.isSlotCurrent()) {
+          return { ok: false, reason: 'slot_revoked', ownerSlotId: existingOwner ?? null };
+        }
+        const shouldUpdateSessionSlot = !current.geminiSlotId || current.conversationId === trimmedConv;
+        const nextSessionSlot = shouldUpdateSessionSlot ? trimmedSlot : current.geminiSlotId;
+        if (existingConvOwner === trimmedSlot && current.geminiSlotId === nextSessionSlot) {
+          return { ok: true, sessionId: current.id, ownerSlotId: trimmedSlot, createdReservation: false };
+        }
+        const staged: SessionSummaryWithGeminiSlot = {
+          ...current,
+          geminiSlotId: nextSessionSlot,
+          geminiConversationSlots: { ...prevSlots, [trimmedConv]: trimmedSlot }
+        };
+        entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
+        entry.summary = staged;
+        clearPendingMetaFlush(entry);
+        publishCachedSummary(staged, false);
+        return { ok: true, sessionId: current.id, ownerSlotId: trimmedSlot, createdReservation: false };
+      });
+    }
+
+    if (options?.allowCreateReservation === false) {
+      return { ok: false, reason: 'slot_mismatch', ownerSlotId: null };
+    }
+    if (options?.isSlotCurrent && !options.isSlotCurrent()) {
+      return { ok: false, reason: 'slot_revoked', ownerSlotId: null };
+    }
+    const created = await createSession({
+      conversationId: trimmedConv,
+      provider: 'gemini',
+      titleSource: 'fallback',
+      geminiSlotId: trimmedSlot,
+      geminiConversationSlots: { [trimmedConv]: trimmedSlot },
+      ...(options?.now !== undefined ? { now: options.now } : {})
+    });
+    return { ok: true, sessionId: created.id, ownerSlotId: trimmedSlot, createdReservation: true };
   });
 }
 
@@ -7550,6 +7800,7 @@ export function resetSessionStoreForTests(): void {
   assetWrittenEpoch.clear();
   removedAssetEpoch.clear();
   missingCurrentConversations.clear();
+  geminiSlotReservationLocks.clear();
   verifiedPrimaryStat.clear();
   attachmentCatalog = null;
   attachmentCatalogLoading = null;
@@ -7571,6 +7822,7 @@ export function unsetSessionRootForTests(): void {
   assetWrittenEpoch.clear();
   removedAssetEpoch.clear();
   missingCurrentConversations.clear();
+  geminiSlotReservationLocks.clear();
   verifiedPrimaryStat.clear();
   attachmentCatalog = null;
   attachmentCatalogLoading = null;

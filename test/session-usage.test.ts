@@ -323,7 +323,7 @@ describe('passive usage limits and canonical token totals', () => {
     expect(await usage.usageOverview()).toMatchObject({ contextTokenCap: 256_000, tokens: 128_000 });
     expect(store.readEvents).toHaveBeenCalledTimes(1);
   });
-  it.each([4, 5, 6, 7, 8])('rebuilds old cache version %i and reuses the corrected cache after restart', async (version) => {
+  it.each([4, 5, 6, 7, 8, 9])('rebuilds old cache version %i and reuses the corrected cache after restart', async (version) => {
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     durable.readDurable.mockResolvedValue({ version, rows: [{ id: 'one', revision: `${timezone}:1:1:2000000`, days: [['2026-09-05', [{ model: 'gpt-6-pro', reasoningEffort: null, assumed: false, tokens: 1_000_000 }]]] }] });
     store.listUsageSessions.mockResolvedValue([{ id: 'one', updatedAt: 1, events: 1, estimatedTokens: 2_000_000 }]);
@@ -331,7 +331,7 @@ describe('passive usage limits and canonical token totals', () => {
     expect((await usage.usageOverview()).tokens).toBe(128_000);
     expect(store.readEvents).toHaveBeenCalledTimes(1);
     const persisted = durable.writeDurableSoon.mock.calls.at(-1)![1];
-    expect(persisted.version).toBe(9);
+    expect(persisted.version).toBe(10);
     vi.resetModules(); durable.readDurable.mockResolvedValue(persisted); store.readEvents.mockClear();
     usage = await import('../src/main/session/usage.js');
     expect((await usage.usageOverview()).tokens).toBe(128_000);
@@ -528,5 +528,571 @@ describe('usage by project', () => {
     const moved = await usage.usageOverview();
     expect(moved.projects.map(project => [project.projectId, project.tokens])).toEqual([['beta', 2.5], [null, 2], ['alpha', 0.5]]);
     expect(store.readEvents).toHaveBeenCalledTimes(5);
+  });
+});
+
+describe('AT-04: accurate local usage accounting', () => {
+  it('reads real per-event timestamps, input/output split, and multi-model history for toolCalls === 0 Gemini sessions instead of dumping summary into 5h', async () => {
+    const tenDaysAgo = now - 10 * 86_400_000;
+    const twoHoursAgo = now - 2 * 3_600_000;
+    store.listUsageSessions.mockResolvedValue([
+      {
+        id: 'gem-chat-1',
+        provider: 'gemini',
+        conversationId: 'conv-gem-1',
+        chatIds: ['conv-gem-1'],
+        updatedAt: now,
+        events: 4,
+        userMessages: 2,
+        toolCalls: 0,
+        estimatedTokens: 5_000,
+        selectedModel: { conversationId: 'conv-gem-1', model: 'hydrogen', reasoningEffort: 'low', observedAt: now }
+      }
+    ]);
+    store.readEvents.mockResolvedValue([
+      {
+        kind: 'user_message',
+        time: tenDaysAgo,
+        conversationId: 'conv-gem-1',
+        messageId: 'u-1',
+        model: 'neon',
+        reasoningEffort: 'high',
+        message: { text: 'a'.repeat(4_000) } // 1000 input tokens
+      },
+      {
+        kind: 'assistant_message',
+        time: tenDaysAgo + 5_000,
+        messageId: 'a-1',
+        resolvedModel: 'neon',
+        message: { text: 'b'.repeat(8_000) } // 2000 output tokens
+      },
+      {
+        kind: 'user_message',
+        time: twoHoursAgo,
+        conversationId: 'conv-gem-1',
+        messageId: 'u-2',
+        model: 'carbon',
+        reasoningEffort: 'high',
+        message: { text: 'c'.repeat(2_000) } // 500 input tokens
+      },
+      {
+        kind: 'assistant_message',
+        time: twoHoursAgo + 5_000,
+        messageId: 'a-2',
+        resolvedModel: 'carbon',
+        message: { text: 'd'.repeat(6_000) } // 1500 output tokens
+      }
+    ]);
+
+    const overview = await usage.usageOverview();
+    const intel = overview.intelligence!;
+    expect(store.readEvents).toHaveBeenCalledWith('gem-chat-1');
+    expect(intel.localEstimated.inputTokensEst).toBe(1_500);
+    expect(intel.localEstimated.outputTokensEst).toBe(3_500);
+    expect(intel.localEstimated.unbucketedTokensEst).toBe(0);
+    expect(intel.localEstimated.accountingStatus).toBe('bucketed');
+    expect(intel.accountingStatus).toBe('bucketed');
+
+    // Only the 2h-ago turn falls into 5h/24h/7d; the 10d-ago turn stays in 30d/all.
+    expect(intel.localEstimated.windows['5h']).toMatchObject({ requests: 1, localEstimatedTokens: 2_000 });
+    expect(intel.localEstimated.windows['24h']).toMatchObject({ requests: 1, localEstimatedTokens: 2_000 });
+    expect(intel.localEstimated.windows['7d']).toMatchObject({ requests: 1, localEstimatedTokens: 2_000 });
+    expect(intel.localEstimated.windows['30d']).toMatchObject({ requests: 2, localEstimatedTokens: 5_000 });
+    expect(intel.localEstimated.windows.all).toMatchObject({ requests: 2, localEstimatedTokens: 5_000 });
+
+    // Multi-model history preserved; mutable session.selectedModel ('hydrogen') is never used.
+    expect(intel.localEstimated.byProviderModel).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ provider: 'gemini', model: 'neon', reasoningEffort: 'high', requests: 1, localEstimatedTokens: 3_000 }),
+        expect.objectContaining({ provider: 'gemini', model: 'carbon', reasoningEffort: 'high', requests: 1, localEstimatedTokens: 2_000 })
+      ])
+    );
+    expect(intel.localEstimated.byProviderModel.some(m => m.model === 'hydrogen')).toBe(false);
+  });
+
+  it('does not inflate recent windows when metadata-only updates bump session.updatedAt without new AI requests', async () => {
+    const tenDaysAgo = now - 10 * 86_400_000;
+    const events = [
+      { kind: 'user_message', time: tenDaysAgo, messageId: 'u-old', model: 'neon', message: { text: 'x'.repeat(4_000) } },
+      { kind: 'assistant_message', time: tenDaysAgo + 2_000, messageId: 'a-old', resolvedModel: 'neon', message: { text: 'y'.repeat(4_000) } }
+    ];
+    store.readEvents.mockResolvedValue(events);
+    store.listUsageSessions.mockResolvedValue([
+      { id: 'old-meta', provider: 'gemini', updatedAt: tenDaysAgo + 2_000, events: 2, userMessages: 1, toolCalls: 0, estimatedTokens: 2_000 }
+    ]);
+    const before = await usage.usageOverview();
+    expect(before.intelligence!.localEstimated.windows['5h'].localEstimatedTokens).toBe(0);
+    expect(before.intelligence!.localEstimated.windows['30d'].localEstimatedTokens).toBe(2_000);
+
+    // Metadata-only edit (e.g. rename / project pin) bumps updatedAt to `now` with no new events.
+    store.listUsageSessions.mockResolvedValue([
+      { id: 'old-meta', provider: 'gemini', updatedAt: now, events: 2, userMessages: 1, toolCalls: 0, estimatedTokens: 2_000 }
+    ]);
+    const after = await usage.usageOverview();
+    expect(after.intelligence!.localEstimated.windows['5h']).toMatchObject({ requests: 0, localEstimatedTokens: 0 });
+    expect(after.intelligence!.localEstimated.windows['24h']).toMatchObject({ requests: 0, localEstimatedTokens: 0 });
+    expect(after.intelligence!.localEstimated.windows['7d']).toMatchObject({ requests: 0, localEstimatedTokens: 0 });
+    expect(after.intelligence!.localEstimated.windows['30d']).toMatchObject({ requests: 1, localEstimatedTokens: 2_000 });
+    expect(after.intelligence!.localEstimated.windows.all).toMatchObject({ requests: 1, localEstimatedTokens: 2_000 });
+  });
+
+  it('never attributes unattributed historical turns to mutable session.selectedModel', async () => {
+    const t1 = now - 3 * 86_400_000;
+    const t2 = now - 60_000;
+    store.listUsageSessions.mockResolvedValue([
+      {
+        id: 'mixed-model',
+        provider: 'gemini',
+        updatedAt: t2,
+        events: 4,
+        userMessages: 2,
+        toolCalls: 0,
+        estimatedTokens: 2_000,
+        selectedModel: { conversationId: 'c1', model: 'hydrogen', observedAt: t2 }
+      },
+      {
+        id: 'no-event-model',
+        provider: 'gemini',
+        updatedAt: t2,
+        events: 1,
+        userMessages: 1,
+        toolCalls: 0,
+        estimatedTokens: 500,
+        selectedModel: { conversationId: 'c2', model: 'hydrogen', observedAt: t2 }
+      }
+    ]);
+    store.readEvents.mockImplementation(async (id: string) => {
+      if (id === 'mixed-model') {
+        return [
+          { kind: 'user_message', time: t1, messageId: 'u-1', message: { text: 'a'.repeat(2_000) } },
+          { kind: 'assistant_message', time: t1 + 1_000, messageId: 'a-1', message: { text: 'b'.repeat(2_000) } },
+          { kind: 'user_message', time: t2, messageId: 'u-2', model: 'carbon', message: { text: 'c'.repeat(2_000) } },
+          { kind: 'assistant_message', time: t2 + 1_000, messageId: 'a-2', resolvedModel: 'carbon', message: { text: 'd'.repeat(2_000) } }
+        ];
+      }
+      return [{ kind: 'user_message', time: t2, messageId: 'u-3', message: { text: 'e'.repeat(2_000) } }];
+    });
+
+    const overview = await usage.usageOverview();
+    const intel = overview.intelligence!;
+    expect(intel.localEstimated.byProviderModel.some(m => m.model === 'hydrogen')).toBe(false);
+    expect(intel.localEstimated.byProviderModel.find(m => m.model === 'carbon')?.localEstimatedTokens).toBe(1_000);
+    expect(intel.localEstimated.byProviderModel.find(m => m.model === 'unknown')?.localEstimatedTokens).toBe(1_500);
+    expect(intel.unknown.sessionsWithoutModelCount).toBe(1);
+    expect(intel.localEstimated.topSessions.find(s => s.sessionId === 'no-event-model')?.model).toBeNull();
+  });
+
+  it('reports summary-only unreadable sessions honestly as unbucketed with empty buckets, zero fabricated inputTokensEst, and zero leak into 5h', async () => {
+    store.listUsageSessions.mockResolvedValue([
+      {
+        id: 'legacy-summary-only',
+        provider: 'gemini',
+        updatedAt: now,
+        events: 20,
+        userMessages: 10,
+        toolCalls: 0,
+        estimatedTokens: 45_000,
+        selectedModel: { conversationId: 'c-legacy', model: 'carbon', observedAt: now }
+      }
+    ]);
+    store.readEvents.mockResolvedValue([]);
+
+    const overview = await usage.usageOverview();
+    const intel = overview.intelligence!;
+    expect(intel.localEstimated.inputTokensEst).toBe(0);
+    expect(intel.localEstimated.outputTokensEst).toBe(0);
+    expect(intel.localEstimated.unbucketedTokensEst).toBe(45_000);
+    expect(intel.localEstimated.accountingStatus).toBe('unbucketed');
+    expect(intel.unbucketedTokensEst).toBe(45_000);
+    expect(intel.accountingStatus).toBe('unbucketed');
+    expect(intel.unknown.unbucketedSessionsCount).toBe(1);
+    expect(intel.unknown.sessionsWithoutModelCount).toBe(1);
+
+    // Zero leakage into recent time windows despite session.updatedAt === now!
+    for (const key of ['5h', '24h', '7d', '30d'] as const) {
+      expect(intel.localEstimated.windows[key]).toMatchObject({ requests: 0, localEstimatedTokens: 0 });
+    }
+    expect(intel.localEstimated.windows.all).toMatchObject({ requests: 10, localEstimatedTokens: 45_000 });
+    expect(intel.localEstimated.byProviderModel.some(m => m.model === 'carbon')).toBe(false);
+    expect(intel.localEstimated.byProviderModel).toEqual([
+      expect.objectContaining({ provider: 'gemini', model: 'unknown', localEstimatedTokens: 45_000 })
+    ]);
+  });
+
+  it('reports partial_unbucketed when mixing bucketed event sessions with summary-only legacy sessions and keeps provider quota strictly separate', async () => {
+    usage.observeGeminiUsage(
+      { tier: 'pro', observedAt: now - 1_000, windows: [{ kind: 'five_hour', usedPercent: 35, resetAt: now + 3_600_000 }] },
+      { slotId: 'slot-pro111111111', accountLabel: 'Pro A', tier: 'pro' }
+    );
+    store.listUsageSessions.mockResolvedValue([
+      { id: 'bucketed-1', provider: 'gemini', updatedAt: now, events: 2, userMessages: 1, toolCalls: 0, estimatedTokens: 1_000 },
+      { id: 'legacy-1', provider: 'gemini', updatedAt: now, events: 10, userMessages: 5, toolCalls: 0, estimatedTokens: 20_000 }
+    ]);
+    store.readEvents.mockImplementation(async (id: string) =>
+      id === 'bucketed-1'
+        ? [
+            { kind: 'user_message', time: now - 60_000, messageId: 'u-b1', model: 'neon', message: { text: 'a'.repeat(1_200) } },
+            { kind: 'assistant_message', time: now - 59_000, messageId: 'a-b1', resolvedModel: 'neon', message: { text: 'b'.repeat(2_800) } }
+          ]
+        : []
+    );
+
+    const overview = await usage.usageOverview();
+    const intel = overview.intelligence!;
+    expect(intel.localEstimated.inputTokensEst).toBe(300);
+    expect(intel.localEstimated.outputTokensEst).toBe(700);
+    expect(intel.localEstimated.unbucketedTokensEst).toBe(20_000);
+    expect(intel.localEstimated.accountingStatus).toBe('partial_unbucketed');
+    expect(intel.localEstimated.windows['5h']).toMatchObject({ requests: 1, localEstimatedTokens: 1_000 });
+    expect(intel.localEstimated.windows.all).toMatchObject({ requests: 6, localEstimatedTokens: 21_000 });
+    expect(intel.providerReported).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ source: 'provider_reported', provider: 'gemini', slotId: 'slot-pro111111111', usedPercent: 35 })
+      ])
+    );
+  });
+
+  it('rebuilds stale v9 cache that had summary-fabricated updatedAt buckets into clean v10 event buckets', async () => {
+    const tenDaysAgo = now - 10 * 86_400_000;
+    const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    durable.readDurable.mockResolvedValue({
+      version: 9,
+      rows: [
+        {
+          id: 'gem-v9-stale',
+          revision: `256000:${timezone}:gemini:hydrogen:${now}:2:4000`,
+          days: [],
+          messages: [],
+          intel: {
+            inputTokensEst: 4_000,
+            outputTokensEst: 0,
+            contextPeakTokens: 4_000,
+            contextReplayTokensEst: 4_000,
+            aiRequests: 2,
+            toolCalls: 0,
+            toolFailures: 0,
+            hasObservedModel: true,
+            turns: { completed: 1, failed: 0, stopped: 0, stalled: 0, abandoned: 0 },
+            models: [{ model: 'hydrogen', reasoningEffort: null, requests: 2, toolCalls: 0, failedTurns: 0, localEstimatedTokens: 4_000, replayTokensEst: 4_000 }],
+            buckets: [[now, 2, 0, 0, 4_000, 4_000, 1, 0]],
+            waste: {
+              repeatedReadsCount: 0, repeatedReadsChars: 0, redundantStatusPolls: 0, failedRetryLoops: 0,
+              abandonedOrNoProgressTurns: 0, oversizedCount: 0, oversizedTokens: 0,
+              oversizedExec: 0, oversizedRead: 0, oversizedAgents: 0, oversizedOther: 0
+            }
+          }
+        }
+      ]
+    });
+    store.listUsageSessions.mockResolvedValue([
+      {
+        id: 'gem-v9-stale',
+        provider: 'gemini',
+        updatedAt: now,
+        events: 2,
+        userMessages: 1,
+        toolCalls: 0,
+        estimatedTokens: 4_000,
+        selectedModel: { conversationId: 'c1', model: 'hydrogen', observedAt: now }
+      }
+    ]);
+    store.readEvents.mockResolvedValue([
+      { kind: 'user_message', time: tenDaysAgo, messageId: 'u-1', model: 'neon', message: { text: 'a'.repeat(4_000) } },
+      { kind: 'assistant_message', time: tenDaysAgo + 1_000, messageId: 'a-1', resolvedModel: 'neon', message: { text: 'b'.repeat(12_000) } }
+    ]);
+
+    const overview = await usage.usageOverview();
+    const intel = overview.intelligence!;
+    expect(store.readEvents).toHaveBeenCalledWith('gem-v9-stale');
+    expect(intel.localEstimated.windows['5h']).toMatchObject({ requests: 0, localEstimatedTokens: 0 });
+    expect(intel.localEstimated.windows['30d']).toMatchObject({ requests: 1, localEstimatedTokens: 4_000 });
+    expect(intel.localEstimated.inputTokensEst).toBe(1_000);
+    expect(intel.localEstimated.outputTokensEst).toBe(3_000);
+    expect(intel.localEstimated.byProviderModel.some(m => m.model === 'hydrogen')).toBe(false);
+    expect(durable.writeDurableSoon.mock.calls.at(-1)![1].version).toBe(10);
+  });
+
+  it('tracks missing-timestamp events as unbucketedTokensEst with partial_unbucketed status instead of leaking into 5h', async () => {
+    store.listUsageSessions.mockResolvedValue([
+      { id: 'partial-ts', provider: 'gemini', updatedAt: now, events: 2, userMessages: 1, toolCalls: 0, estimatedTokens: 2_000 }
+    ]);
+    store.readEvents.mockResolvedValue([
+      { kind: 'user_message', time: now - 60_000, messageId: 'u-ok', model: 'neon', message: { text: 'a'.repeat(2_000) } }, // 500 tok, valid ts
+      { kind: 'assistant_message', time: 0, messageId: 'a-nots', resolvedModel: 'neon', message: { text: 'b'.repeat(6_000) } } // 1500 tok, invalid ts
+    ]);
+
+    const overview = await usage.usageOverview();
+    const intel = overview.intelligence!;
+    expect(intel.localEstimated.inputTokensEst).toBe(500);
+    expect(intel.localEstimated.outputTokensEst).toBe(1_500);
+    expect(intel.localEstimated.unbucketedTokensEst).toBe(1_500);
+    expect(intel.localEstimated.accountingStatus).toBe('partial_unbucketed');
+    expect(intel.localEstimated.windows['5h']).toMatchObject({ requests: 1, localEstimatedTokens: 500 });
+    expect(intel.localEstimated.windows.all).toMatchObject({ requests: 1, localEstimatedTokens: 2_000 });
+  });
+});
+
+describe('AT-05: unified authoritative Gemini quota resolver, tier precedence & refresh outcomes', () => {
+  it('enforces enrolled tier precedence over DOM-parsed tier and exposes tierMismatch additively', async () => {
+    const { mainGeminiBrowserOwner } = await import('../src/main/gemini-main-browser-owner.js');
+    vi.spyOn(mainGeminiBrowserOwner, 'slotTier').mockImplementation((id: string) =>
+      id === 'slot-proalpha0001' ? 'pro' : null
+    );
+    vi.spyOn(mainGeminiBrowserOwner, 'listSlots').mockReturnValue([
+      { id: 'slot-proalpha0001', label: 'Pro Alpha', tier: 'pro', profile: 'p1', active: true, valid: true, slotGeneration: 1 }
+    ]);
+    vi.spyOn(mainGeminiBrowserOwner, 'selectedSlot').mockReturnValue('slot-proalpha0001');
+
+    // DOM claims 'ultra', but authenticated enrolled tier is 'pro' -> enrolled tier wins & tierMismatch === true!
+    const projected = usage.observeGeminiUsage(
+      {
+        tier: 'ultra',
+        observedAt: now - 1_000,
+        windows: [{ kind: 'five_hour', usedPercent: 42, resetAt: now + 3_600_000, resetLabel: 'in 1h' }]
+      },
+      { slotId: 'slot-proalpha0001', accountLabel: 'Pro Alpha', tier: 'pro' }
+    );
+    expect(projected[0]).toMatchObject({ tier: 'pro', usedPercent: 42 });
+    expect(projected[0]!.model).toContain('PRO');
+
+    const providerObs = usage.reportedProviderLimits(now).find(p => p.slotId === 'slot-proalpha0001');
+    expect(providerObs).toMatchObject({
+      tier: 'pro',
+      enrolledTier: 'pro',
+      observedProviderTier: 'ultra',
+      tierMismatch: true,
+      freshness: 'fresh',
+      usedPercent: 42
+    });
+
+    const resolved = usage.resolveAuthoritativeGeminiQuota({ conversationId: 'c1', geminiSlotId: 'slot-proalpha0001' }, now);
+    expect(resolved).toMatchObject({
+      slotId: 'slot-proalpha0001',
+      ownershipStatus: 'bound',
+      enrolledTier: 'pro',
+      observedProviderTier: 'ultra',
+      tierMismatch: true,
+      freshness: 'fresh',
+      maxUsedPercent: 42,
+      high: false,
+      critical: false
+    });
+
+    // Subsequent matching observation clears tierMismatch.
+    usage.observeGeminiUsage(
+      {
+        tier: 'pro',
+        observedAt: now,
+        windows: [{ kind: 'five_hour', usedPercent: 43, resetAt: now + 3_600_000 }]
+      },
+      { slotId: 'slot-proalpha0001', accountLabel: 'Pro Alpha', tier: 'pro' }
+    );
+    expect(usage.resolveAuthoritativeGeminiQuota({ conversationId: 'c1', geminiSlotId: 'slot-proalpha0001' }, now)).toMatchObject({
+      enrolledTier: 'pro',
+      observedProviderTier: 'pro',
+      tierMismatch: false,
+      maxUsedPercent: 43
+    });
+  });
+
+  it('resolves ownership strictly (bound, single_slot_fallback, unbound_ambiguous, unknown) and blocks legacy unscoped fallback when slots exist', async () => {
+    const { mainGeminiBrowserOwner } = await import('../src/main/gemini-main-browser-owner.js');
+    let enrolledSlots: Array<{ id: string; label: string; tier: 'pro' | 'ultra' | 'education'; profile: string; active: boolean; valid: boolean; slotGeneration: number }> = [
+      { id: 'slot-proalpha0001', label: 'Alpha', tier: 'pro', profile: 'p1', active: true, valid: true, slotGeneration: 1 }
+    ];
+    let selected: string | null = 'slot-proalpha0001';
+    vi.spyOn(mainGeminiBrowserOwner, 'listSlots').mockImplementation(() => enrolledSlots);
+    vi.spyOn(mainGeminiBrowserOwner, 'selectedSlot').mockImplementation(() => selected);
+    vi.spyOn(mainGeminiBrowserOwner, 'slotTier').mockImplementation((id: string) => enrolledSlots.find(s => s.id === id)?.tier ?? null);
+
+    // Seed a legacy unscoped (slotId === null) reading at 99% critical!
+    usage.observeGeminiUsage(
+      { tier: 'pro', observedAt: now - 1_000, windows: [{ kind: 'five_hour', usedPercent: 99, resetAt: now + 3_600_000 }] },
+      { slotId: null }
+    );
+
+    // Rule 3: NEVER apply legacy unscoped reading when boundSlotId !== null OR validSlots.length >= 1!
+    expect(usage.resolveAuthoritativeGeminiQuota({ conversationId: 'c1', geminiSlotId: 'slot-proalpha0001' }, now)).toMatchObject({
+      slotId: 'slot-proalpha0001',
+      ownershipStatus: 'bound',
+      freshness: 'unknown',
+      maxUsedPercent: null,
+      high: false,
+      critical: false
+    });
+    expect(usage.resolveAuthoritativeGeminiQuota(null, now)).toMatchObject({
+      slotId: 'slot-proalpha0001',
+      ownershipStatus: 'single_slot_fallback',
+      freshness: 'unknown',
+      maxUsedPercent: null,
+      high: false,
+      critical: false
+    });
+
+    // Seed real fresh reading for sole slot -> single_slot_fallback grants high/critical cleanly.
+    usage.observeGeminiUsage(
+      { tier: 'pro', observedAt: now - 500, windows: [{ kind: 'five_hour', usedPercent: 85, resetAt: now + 3_600_000 }] },
+      { slotId: 'slot-proalpha0001', tier: 'pro' }
+    );
+    expect(usage.resolveAuthoritativeGeminiQuota(null, now)).toMatchObject({
+      slotId: 'slot-proalpha0001',
+      ownershipStatus: 'single_slot_fallback',
+      freshness: 'fresh',
+      maxUsedPercent: 85,
+      high: true,
+      critical: false
+    });
+
+    // Adding a second valid slot makes an unbound session 'unbound_ambiguous' (fail-closed: high/critical false)!
+    enrolledSlots = [
+      { id: 'slot-proalpha0001', label: 'Alpha', tier: 'pro', profile: 'p1', active: true, valid: true, slotGeneration: 1 },
+      { id: 'slot-probeta00002', label: 'Beta', tier: 'ultra', profile: 'p2', active: true, valid: true, slotGeneration: 1 }
+    ];
+    usage.observeGeminiUsage(
+      { tier: 'ultra', observedAt: now - 500, windows: [{ kind: 'weekly', usedPercent: 95, resetAt: now + 86_400_000 }] },
+      { slotId: 'slot-probeta00002', tier: 'ultra' }
+    );
+    expect(usage.resolveAuthoritativeGeminiQuota(null, now)).toMatchObject({
+      slotId: null,
+      ownershipStatus: 'unbound_ambiguous',
+      freshness: 'unknown',
+      maxUsedPercent: null,
+      high: false,
+      critical: false
+    });
+
+    // Explicit per-conversation binding resolves Beta even when geminiSlotId still names Alpha!
+    expect(
+      usage.resolveAuthoritativeGeminiQuota(
+        {
+          conversationId: 'conv-beta',
+          geminiSlotId: 'slot-proalpha0001',
+          geminiConversationSlots: { 'conv-beta': 'slot-probeta00002' }
+        },
+        now
+      )
+    ).toMatchObject({
+      slotId: 'slot-probeta00002',
+      ownershipStatus: 'bound',
+      enrolledTier: 'ultra',
+      freshness: 'fresh',
+      maxUsedPercent: 95,
+      high: true,
+      critical: true
+    });
+
+    // When validSlots === 0 and session is unbound, returns unknown with high/critical false (never adopts legacy null reading).
+    enrolledSlots = [];
+    selected = null;
+    expect(usage.resolveAuthoritativeGeminiQuota(null, now)).toMatchObject({
+      slotId: null,
+      ownershipStatus: 'unknown',
+      freshness: 'unknown',
+      maxUsedPercent: null,
+      high: false,
+      critical: false
+    });
+  });
+
+  it('never marks stale or expired windows as high or critical, even when a sibling window is fresh', async () => {
+    const { mainGeminiBrowserOwner } = await import('../src/main/gemini-main-browser-owner.js');
+    vi.spyOn(mainGeminiBrowserOwner, 'slotTier').mockReturnValue('pro');
+
+    // Fresh 5h at 30%, STALE weekly at 96% -> maxUsedPercent uses ONLY fresh windows (30%), NOT 96%!
+    usage.observeGeminiUsage(
+      { tier: 'pro', observedAt: now - 1_000, windows: [{ kind: 'five_hour', usedPercent: 30, resetAt: now + 3_600_000 }] },
+      { slotId: 'slot-proalpha0001', tier: 'pro' }
+    );
+    usage.observeGeminiUsage(
+      {
+        tier: 'pro',
+        observedAt: now - usage.GEMINI_USAGE_STALE_MS - 60_000,
+        windows: [{ kind: 'weekly', usedPercent: 96, resetAt: now + 86_400_000 }]
+      },
+      { slotId: 'slot-proalpha0001', tier: 'pro' }
+    );
+    const mixed = usage.resolveAuthoritativeGeminiQuota({ conversationId: 'c1', geminiSlotId: 'slot-proalpha0001' }, now);
+    expect(mixed).toMatchObject({
+      freshness: 'fresh',
+      maxUsedPercent: 30,
+      high: false,
+      critical: false
+    });
+    expect(mixed.fiveHourWindow).toMatchObject({ freshness: 'fresh', usedPercent: 30, remainingPercent: 70 });
+    expect(mixed.weeklyWindow).toMatchObject({ freshness: 'stale', usedPercent: 96 });
+
+    // Advance time so 5h expires (resetAt <= now) -> expired_window, high: false, critical: false.
+    const afterReset = now + 3_600_001;
+    const expired = usage.resolveAuthoritativeGeminiQuota({ conversationId: 'c1', geminiSlotId: 'slot-proalpha0001' }, afterReset);
+    expect(expired.fiveHourWindow).toMatchObject({ freshness: 'expired_window', usedPercent: null, remainingPercent: null });
+    expect(expired.maxUsedPercent).toBeNull();
+    expect(expired.high).toBe(false);
+    expect(expired.critical).toBe(false);
+  });
+
+  it('tracks requested refresh failure (timedOut / staleOrUnapplied) separately from passive /usage observations and never conflates it with quota exhaustion', async () => {
+    const { mainGeminiBrowserOwner } = await import('../src/main/gemini-main-browser-owner.js');
+    vi.spyOn(mainGeminiBrowserOwner, 'slotTier').mockReturnValue('pro');
+    const slotId = 'slot-proalpha0001';
+
+    // 1. Requested refresh receives an expired/unapplied correlated response, then times out!
+    const refreshPromise = usage.requestGeminiUsageRefresh({ slotId, timeoutMs: 25 });
+    const req = usage.pendingGeminiUsageRequest(slotId)!;
+    expect(req).toBeTruthy();
+
+    // Correlated nonce with expired window -> staleOrUnapplied: true, request stays pending.
+    usage.observeGeminiUsage(
+      { tier: 'pro', observedAt: now + 5, windows: [{ kind: 'five_hour', usedPercent: 10, resetAt: now - 1_000 }] },
+      { slotId, tier: 'pro', nonce: req.nonce }
+    );
+    expect(usage.lastGeminiRefreshOutcome(slotId)).toMatchObject({
+      requestedAt: now,
+      ok: false,
+      timedOut: false,
+      staleOrUnapplied: true
+    });
+
+    // Let timer expire (real timeout is 25ms)
+    await expect(refreshPromise).resolves.toBe(false);
+    expect(usage.lastGeminiRefreshOutcome(slotId)).toMatchObject({
+      requestedAt: now,
+      ok: false,
+      timedOut: true,
+      staleOrUnapplied: true
+    });
+
+    // Timeout / failure MUST NOT be conflated with quota exhaustion!
+    const afterTimeout = usage.resolveAuthoritativeGeminiQuota({ conversationId: 'c1', geminiSlotId: slotId }, now);
+    expect(afterTimeout.high).toBe(false);
+    expect(afterTimeout.critical).toBe(false);
+    expect(afterTimeout.lastRefresh).toMatchObject({ ok: false, timedOut: true, staleOrUnapplied: true });
+
+    // 2. Unsolicited passive /usage observation (no nonce) updates windows WITHOUT erasing the failed refresh record!
+    usage.observeGeminiUsage(
+      { tier: 'pro', observedAt: now + 10, windows: [{ kind: 'five_hour', usedPercent: 55, resetAt: now + 3_600_000 }] },
+      { slotId, tier: 'pro' }
+    );
+    expect(usage.lastGeminiRefreshOutcome(slotId)).toMatchObject({ ok: false, timedOut: true, staleOrUnapplied: true });
+    expect(usage.resolveAuthoritativeGeminiQuota({ conversationId: 'c1', geminiSlotId: slotId }, now + 10)).toMatchObject({
+      freshness: 'fresh',
+      maxUsedPercent: 55,
+      high: false,
+      critical: false,
+      lastRefresh: expect.objectContaining({ ok: false, timedOut: true, staleOrUnapplied: true })
+    });
+
+    // 3. Subsequent successful correlated refresh clears timedOut & staleOrUnapplied.
+    const okRefresh = usage.requestGeminiUsageRefresh({ slotId, timeoutMs: 2_000 });
+    const req2 = usage.pendingGeminiUsageRequest(slotId)!;
+    usage.observeGeminiUsage(
+      { tier: 'pro', observedAt: now + 20, windows: [{ kind: 'five_hour', usedPercent: 60, resetAt: now + 3_600_000 }] },
+      { slotId, tier: 'pro', nonce: req2.nonce }
+    );
+    await expect(okRefresh).resolves.toBe(true);
+    expect(usage.lastGeminiRefreshOutcome(slotId)).toMatchObject({
+      ok: true,
+      timedOut: false,
+      staleOrUnapplied: false
+    });
   });
 });

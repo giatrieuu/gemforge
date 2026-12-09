@@ -1651,21 +1651,26 @@ describe('Suite D: Real bridge.ts MCP bridge ledger faults, transient recovery (
 
     const conv = '2222333344445555';
     const slotId = 'slot-azd222222222';
-    const boot = await bootPairedPrime({ baseDir, conv, slotId });
 
-    // 1. Inject a single transient EBUSY on mcp-bridge-calls.json read -> must fail closed with 503.
+    // 1. Hold transient EBUSY lock across startBridge()'s eager ensureMcpBridgeLedger() AND the first
+    //    /mcp-bridge/call -> startup stays alive and first call fails closed with 503.
     const origReadFile = fs.readFile.bind(fs);
-    let ebusyThrown = false;
+    let ebusyCount = 0;
     const readSpy = vi.spyOn(fs, 'readFile').mockImplementation((async (filePath: any, options?: any) => {
-      if (!ebusyThrown && path.resolve(String(filePath)) === path.resolve(ledgerPath)) {
-        ebusyThrown = true;
+      if (path.resolve(String(filePath)) === path.resolve(ledgerPath)) {
+        ebusyCount += 1;
         throw errnoError('EBUSY', 'EBUSY: resource busy or locked');
       }
       return origReadFile(filePath, options);
     }) as typeof fs.readFile);
 
+    let boot!: Awaited<ReturnType<typeof bootPairedPrime>>;
     let lockedRes: { status: number; body: any; text: string };
     try {
+      boot = await bootPairedPrime({ baseDir, conv, slotId });
+      const countAfterBoot = ebusyCount;
+      expect(countAfterBoot).toBeGreaterThanOrEqual(1);
+
       lockedRes = await httpJson(
         `${boot.base}/mcp-bridge/call`,
         'POST',
@@ -1681,11 +1686,11 @@ describe('Suite D: Real bridge.ts MCP bridge ledger faults, transient recovery (
         },
         boot.gHeaders
       );
+      expect(ebusyCount).toBeGreaterThan(countAfterBoot);
     } finally {
       readSpy.mockRestore();
     }
 
-    expect(ebusyThrown).toBe(true);
     expect(lockedRes!.status).toBe(503);
     expect(lockedRes!.body).toMatchObject({ error: 'idempotency_state_unavailable', executed: false });
     expect(callToolSpy).toHaveBeenCalledTimes(0);

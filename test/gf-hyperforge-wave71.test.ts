@@ -509,7 +509,7 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
       headers
     );
     expect(ackSending.status).toBe(200);
-    expect(ackSending.body).toEqual({ acknowledged: true });
+    expect(ackSending.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(ackSending.body.geminiPrime).toBeUndefined();
 
     // (b) `no-reply` fails to mint geminiPrime
@@ -532,7 +532,7 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
       headers
     );
     expect(ackNoReply.status).toBe(200);
-    expect(ackNoReply.body).toEqual({ acknowledged: true });
+    expect(ackNoReply.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(ackNoReply.body.geminiPrime).toBeUndefined();
 
     // (c) Failed Send (`sent: false` then replayed `sent: true`) fails to mint geminiPrime
@@ -554,7 +554,7 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
       headers
     );
     expect(ackFailedFirst.status).toBe(200);
-    expect(ackFailedFirst.body).toEqual({ acknowledged: true });
+    expect(ackFailedFirst.body).toMatchObject({ acknowledged: true, draftRetired: true });
     expect(ackFailedFirst.body.geminiPrime).toBeUndefined();
     const ackFailedReplay = await httpJson(
       `${base}/goal/ack`,
@@ -570,7 +570,7 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
       headers
     );
     expect(ackFailedReplay.status).toBe(200);
-    expect(ackFailedReplay.body).toEqual({ acknowledged: true });
+    expect(ackFailedReplay.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(ackFailedReplay.body.geminiPrime).toBeUndefined();
 
     // (d) Mismatched `clientId !== String(source.tab)` fails to mint geminiPrime
@@ -593,7 +593,8 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
       headers
     );
     expect(ackWrongClient.status).toBe(200);
-    expect(ackWrongClient.body).toEqual({ acknowledged: false });
+    expect(ackWrongClient.body).toMatchObject({ acknowledged: false, draftRetired: false, authorityOutcome: 'denied' });
+    expect(ackWrongClient.body.geminiPrime).toBeUndefined();
     const ackTabMismatch = await httpJson(
       `${base}/goal/ack`,
       'POST',
@@ -608,7 +609,7 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
       headers
     );
     expect(ackTabMismatch.status).toBe(200);
-    expect(ackTabMismatch.body).toEqual({ acknowledged: true });
+    expect(ackTabMismatch.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(ackTabMismatch.body.geminiPrime).toBeUndefined();
 
     // (e) Invalid/stale documentId & navigationEpoch fail at both `/goal/ack` and `background.js` `goal_ack`
@@ -631,7 +632,7 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
       headers
     );
     expect(ackEmptyDoc.status).toBe(200);
-    expect(ackEmptyDoc.body).toEqual({ acknowledged: true });
+    expect(ackEmptyDoc.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(ackEmptyDoc.body.geminiPrime).toBeUndefined();
 
     const convNegEpoch = '1111000011110006';
@@ -653,7 +654,7 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
       headers
     );
     expect(ackNegEpoch.status).toBe(200);
-    expect(ackNegEpoch.body).toEqual({ acknowledged: true });
+    expect(ackNegEpoch.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(ackNegEpoch.body.geminiPrime).toBeUndefined();
 
     // Verify background.js `goal_ack` rejects stale documentId / navigationEpoch before hitting `/goal/ack`
@@ -710,7 +711,7 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
       headers
     );
     expect(ackEnded.status).toBe(200);
-    expect(ackEnded.body).toEqual({ acknowledged: true });
+    expect(ackEnded.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(ackEnded.body.geminiPrime).toBeUndefined();
 
     // (g) Missing session (draft sessionId does not own convMissing) fails to mint geminiPrime
@@ -756,7 +757,7 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
       headers
     );
     expect(ackMissing.status).toBe(200);
-    expect(ackMissing.body).toEqual({ acknowledged: true });
+    expect(ackMissing.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(ackMissing.body.geminiPrime).toBeUndefined();
 
     // (h) `'task'` mode fails to mint geminiPrime
@@ -792,7 +793,7 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
       headers
     );
     expect(ackTask.status).toBe(200);
-    expect(ackTask.body).toEqual({ acknowledged: true });
+    expect(ackTask.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(ackTask.body.geminiPrime).toBeUndefined();
   });
 
@@ -861,7 +862,7 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
       headers
     );
     expect(ackReplay.status).toBe(200);
-    expect(ackReplay.body).toEqual({ acknowledged: true });
+    expect(ackReplay.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(ackReplay.body.geminiPrime).toBeUndefined();
     expect(ackReplay.body.commandId).toBeUndefined();
 
@@ -1003,7 +1004,11 @@ describe('Wave 7.1 P1-01: Goal ACK Authority Replay & Gemini Prime Lease Precede
       headers
     );
     expect(lateGoalAck.status).toBe(200);
-    expect(lateGoalAck.body).toEqual({ acknowledged: true });
+    expect(lateGoalAck.body).toMatchObject({
+      acknowledged: true,
+      draftRetired: true,
+      authorityOutcome: 'denied'
+    });
     expect(lateGoalAck.body.geminiPrime).toBeUndefined();
 
     // Newer input lease remains authoritative; older Goal lease is NOT active
@@ -1062,6 +1067,40 @@ describe('Wave 7.1 P1-02: Gemini Silence Recovery Attribution', () => {
       evidence: emptyEvidence()
     });
     expect((await getSession(sessChain.id))?.toolCalls).toBe(1);
+
+    // Phase 0.3 / AT-03: mint a real current-generation Gemini Prime lease via /input/claim + /input/ack
+    // before recording the active cos-mcp-result continuation turn (historical MCP calls alone never grant recovery).
+    const chainInputId = randomUUID();
+    const chainSource = { tab: 90, documentId: 'doc-w71-chain', navigationEpoch: 0 };
+    const chainOwner = `${chainSource.tab}:${chainSource.documentId}:0`;
+    await enqueueInput({
+      id: chainInputId,
+      sessionId: sessChain.id,
+      provider: 'gemini',
+      text: 'Prime prompt for MCP chain',
+      mode: 'auto',
+      dueAt: t0 - 3_000,
+      model: null,
+      reasoningEffort: null
+    });
+    expect((await httpJson(
+      `${base}/input/claim`,
+      'POST',
+      { id: chainInputId, owner: chainOwner, conversationId: convChain, requiresAuthorization: true, provider: 'gemini', source: chainSource },
+      headers
+    )).status).toBe(200);
+    expect((await httpJson(
+      `${base}/input/claim`,
+      'POST',
+      { id: chainInputId, owner: chainOwner, conversationId: convChain, authorize: true },
+      headers
+    )).body).toEqual({ ok: true });
+    expect((await httpJson(
+      `${base}/input/ack`,
+      'POST',
+      { id: chainInputId, owner: chainOwner, conversationId: convChain, messageId: 'u-chain-lease-0', provider: 'gemini', source: { ...chainSource, navigationEpoch: 1 } },
+      headers
+    )).body).toMatchObject({ ok: true, geminiPrime: true });
 
     const contRes = await httpJson(
       `${base}/events`,
@@ -1347,6 +1386,38 @@ describe('Wave 7.1 P1-03: Multi-Slot Cross-Account Repair Isolation', () => {
       sessionId: sessSilence.id,
       evidence: emptyEvidence()
     });
+    // Phase 0.3 / AT-03: mint a real current-generation Gemini Prime lease for slot-pro-1 before recording active continuation
+    const silenceInputId = randomUUID();
+    const silenceSource = { tab: 94, documentId: 'doc-s1-silence', navigationEpoch: 0 };
+    const silenceOwner = `${silenceSource.tab}:${silenceSource.documentId}:0`;
+    await enqueueInput({
+      id: silenceInputId,
+      sessionId: sessSilence.id,
+      provider: 'gemini',
+      text: 'Slot1 Prime prompt',
+      mode: 'auto',
+      dueAt: t0 - 1_500,
+      model: null,
+      reasoningEffort: null
+    });
+    expect((await httpJson(
+      `${base}/input/claim`,
+      'POST',
+      { id: silenceInputId, owner: silenceOwner, conversationId: convSilence, requiresAuthorization: true, provider: 'gemini', source: silenceSource },
+      headers1
+    )).status).toBe(200);
+    expect((await httpJson(
+      `${base}/input/claim`,
+      'POST',
+      { id: silenceInputId, owner: silenceOwner, conversationId: convSilence, authorize: true },
+      headers1
+    )).body).toEqual({ ok: true });
+    expect((await httpJson(
+      `${base}/input/ack`,
+      'POST',
+      { id: silenceInputId, owner: silenceOwner, conversationId: convSilence, messageId: 'u-s1-lease-0', provider: 'gemini', source: { ...silenceSource, navigationEpoch: 1 } },
+      headers1
+    )).body).toMatchObject({ ok: true, geminiPrime: true });
     expect((await httpJson(
       `${base}/events`,
       'POST',
@@ -2508,6 +2579,8 @@ describe('Wave 7.1 P1/P2-06 & P2-08: Quota Correctness, Privacy Fence, Gemini To
       kind: 'user_message',
       turnId: 't-u1',
       messageId: 'u-u1',
+      model: 'neon',
+      reasoningEffort: 'high',
       message: { text: 'Analyze this large file '.repeat(30), chars: 720, truncated: false }
     });
     await recordToolCall({

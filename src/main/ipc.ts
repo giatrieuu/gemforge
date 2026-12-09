@@ -101,7 +101,8 @@ import { UI_LANGUAGES } from '../shared/ui-language.js';
 import { CHATGPT_PROJECT_ID, PROJECT_COLORS } from '../shared/projects.js';
 import { chatgptProjectChoices } from './chatgpt-project-catalog.js';
 import { bridgePortSelection } from './bridge-ports.js';
-import { clearAllGoalSwitches, draftTaskPlan, listGoalModels, MODEL_PAGE_SIZE, retireGoalDrafts, goalBackendFor, goalSwitchFor, setGoalSwitchNow, setGoalReplyActiveNow, setGoalObjectiveNow } from './goal.js';
+import { clearAllGoalSwitches, draftTaskPlan, listGoalModels, MODEL_PAGE_SIZE, resolveUnknownGoalSendByUserNow, retireGoalDrafts, goalBackendFor, goalSwitchFor, setGoalSwitchNow, setGoalReplyActiveNow, setGoalObjectiveNow } from './goal.js';
+import { barrierRollbackQuiescenceStatus, resolveUnknownBarrierByUserNow } from './mcp-bridge-barriers.js';
 import { forgetExposedSurface } from './mcp/server.js';
 import { abortRunningToolWaits, runningToolActivity } from './mcp/call-context.js';
 import { onBackgroundExecChange, runningExecProcesses, stopExecProcess } from './codex/ownership.js';
@@ -1106,15 +1107,39 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       fresh: z.boolean().optional(),
       slotId: z.string().regex(GEMINI_SLOT_PATTERN).nullable().optional()
     }).optional().parse(payload);
-    if (options?.fresh === true && (mainGeminiBrowserOwner.listSlots().some(slot => slot.valid) || process.env.COS_GEMINI_STAGING === '1')) {
+    const targetSlotId = options?.slotId ?? mainGeminiBrowserOwner.selectedSlot();
+    const hasValidGeminiSlot = mainGeminiBrowserOwner.listSlots().some(slot => slot.valid) || process.env.COS_GEMINI_STAGING === '1';
+    let refreshAttempted = false;
+    let refreshed = true;
+    if (options?.fresh === true && hasValidGeminiSlot) {
+      refreshAttempted = true;
       await startBridge().catch(() => false);
-      await requestGeminiUsageRefresh({
-        slotId: options.slotId ?? mainGeminiBrowserOwner.selectedSlot(),
+      refreshed = await requestGeminiUsageRefresh({
+        slotId: targetSlotId,
         timeoutMs: 5000,
         wake: () => wakeBrowserWork()
       });
     }
-    return usageOverview();
+    const overview = await usageOverview();
+    if (options?.fresh === true) {
+      return {
+        ...overview,
+        refresh: refreshAttempted
+          ? {
+              requested: true,
+              ok: refreshed,
+              timedOut: !refreshed,
+              slotId: targetSlotId ?? null
+            }
+          : {
+              requested: true,
+              ok: false,
+              timedOut: false,
+              slotId: null
+            }
+      };
+    }
+    return overview;
   });
   handle('usage:limits', async (payload) => {
     const options = z.object({
@@ -1122,9 +1147,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       slotId: z.string().regex(GEMINI_SLOT_PATTERN).nullable().optional()
     }).strict().optional().parse(payload);
     const targetSlotId = options?.slotId ?? mainGeminiBrowserOwner.selectedSlot();
-    if (options?.fresh === true && (mainGeminiBrowserOwner.listSlots().some(slot => slot.valid) || process.env.COS_GEMINI_STAGING === '1')) {
+    const hasValidGeminiSlot = mainGeminiBrowserOwner.listSlots().some(slot => slot.valid) || process.env.COS_GEMINI_STAGING === '1';
+    let refreshAttempted = false;
+    let refreshed = true;
+    if (options?.fresh === true && hasValidGeminiSlot) {
+      refreshAttempted = true;
       await startBridge().catch(() => false);
-      await requestGeminiUsageRefresh({
+      refreshed = await requestGeminiUsageRefresh({
         slotId: targetSlotId,
         timeoutMs: 5000,
         wake: () => wakeBrowserWork()
@@ -1135,7 +1164,31 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       currentUsageLimits(now),
       currentProviderLimits(now)
     ]);
-    return { limits, providerLimits };
+    const refresh = options?.fresh === true
+      ? (refreshAttempted
+          ? {
+              requested: true,
+              ok: refreshed,
+              timedOut: !refreshed,
+              slotId: targetSlotId ?? null
+            }
+          : {
+              requested: true,
+              ok: false,
+              timedOut: false,
+              slotId: null
+            })
+      : {
+          requested: false,
+          ok: true,
+          timedOut: false,
+          slotId: targetSlotId ?? null
+        };
+    return {
+      limits,
+      providerLimits,
+      refresh
+    };
   });
   handle('usage:providers', (payload) => readProviderUsage({ fresh: z.object({ fresh: z.boolean() }).parse(payload).fresh }));
   // The page sends only its divisor, so the file's tokens match the page; main reads the numbers.
@@ -2138,6 +2191,26 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     }).parse(payload ?? {});
     return listGoalModels(offset, MODEL_PAGE_SIZE, query);
   });
+
+  handle('goal:resolveUnknown', async (payload) => {
+    const input = z.object({
+      conversationId: z.string().trim().min(1).max(256).refine(v => !/[\r\n\0]/.test(v), 'Invalid conversation id'),
+      action: z.enum(['retry', 'dismiss']),
+      userConfirmedDuplicateRisk: z.boolean().optional()
+    }).strict().parse(payload);
+    return resolveUnknownGoalSendByUserNow(input);
+  });
+
+  handle('barrier:resolveUnknown', async (payload) => {
+    const input = z.object({
+      barrierId: z.string().trim().min(1).max(128).refine(v => !/[\r\n\0]/.test(v), 'Invalid barrier id'),
+      action: z.enum(['retry', 'dismiss']),
+      userConfirmedDuplicateRisk: z.boolean().optional()
+    }).strict().parse(payload);
+    return resolveUnknownBarrierByUserNow(input);
+  });
+
+  handle('barrier:quiescenceStatus', async () => barrierRollbackQuiescenceStatus());
 
   handle('binary:pick', async () => {
     const window = getWindow();

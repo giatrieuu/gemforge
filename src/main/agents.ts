@@ -28,11 +28,41 @@ import { workerBrief, workerOwnTask } from '../shared/worker-brief.js';
 import { getChatModels, refreshForUnoffered } from './chat-models.js';
 import { resolveChatModel, type ChatModelOption } from '../shared/chat-models.js';
 import { logInfo, logWarn } from './logger.js';
-import { abortRunningToolWaits } from './mcp/call-context.js';
+import { abortRunningToolWaits, onRunningToolChange, runningToolProgress } from './mcp/call-context.js';
+import { onApprovalWaitChange } from './approval-wait.js';
 import { inheritWorkspace, releasePrimeWorkspace, bindAgentWorkspace } from './workspace.js';
 import { requestCorrelation } from './session/correlation.js';
 import { getSession, findSessionByConversation, recordWorkerAssignment } from './session/store.js';
 import { continuationForSession, continuationForSourceConversation, resumeDestinationReserved } from './session/continuation.js';
+
+export type WorkerGenerationState = 'open' | 'closing' | 'closed' | 'parked_by_silence';
+export type WorkerTerminalClassification =
+  | 'verified_terminal'
+  | 'parked_by_silence'
+  | 'reopened_unfinished_generation'
+  | 'new_assignment';
+
+declare module '../shared/session.js' {
+  interface AgentInfo {
+    /** Monotonic worker assignment generation (1 on spawn, incremented on explicit revival). */
+    assignmentSeq?: number;
+    /** Explicit generation admission fence state (Addendum 3). */
+    generationState?: WorkerGenerationState;
+    /** Durable distinction between verified terminal closure, silence parking, reopening, and new assignment. */
+    terminalClassification?: WorkerTerminalClassification | null;
+    /** Durable finish receipt identifier matching the committed finish report. */
+    finishReceiptId?: string | null;
+    /** Committed Prime queue report id for this worker generation's finish. */
+    finishReportId?: string | null;
+    /** Set when Fence-Then-Drain explicitly fenced/closed this generation; cleared only on new assignment. */
+    generationFenced?: boolean;
+  }
+
+  interface AgentMessage {
+    /** Marks an urgent pre-terminal finding that must preempt wait barriers immediately. */
+    urgent?: boolean;
+  }
+}
 
 export const PRIME_ID = 'prime';
 
@@ -303,9 +333,22 @@ function canStageFinish(agent: Agent): boolean {
   );
 }
 
+const MAX_DELIVERED_MESSAGE_IDS = 512;
+
 interface Agent {
   info: AgentInfo;
   queue: AgentMessage[];
+  deliveredMessageIds: Set<string>;
+}
+
+function recordDeliveredMessageId(agent: Agent, messageId: string): void {
+  if (!messageId || agent.deliveredMessageIds.has(messageId)) return;
+  agent.deliveredMessageIds.add(messageId);
+  while (agent.deliveredMessageIds.size > MAX_DELIVERED_MESSAGE_IDS) {
+    const oldest = agent.deliveredMessageIds.values().next().value;
+    if (oldest === undefined) break;
+    agent.deliveredMessageIds.delete(oldest);
+  }
 }
 
 /**
@@ -1321,12 +1364,317 @@ function reactivateDormantRun(dormant: DormantRun, recoverLeasedRevival = false)
  * Nothing else reactivates here: a prime's ordinary calls, a finished or failed worker, or
  * a family whose prime is mid-handover leave the slot alone, and a lookup never reactivates.
  */
+const VALID_GENERATION_STATES = new Set<WorkerGenerationState>(['open', 'closing', 'closed', 'parked_by_silence']);
+const VALID_TERMINAL_CLASSIFICATIONS = new Set<WorkerTerminalClassification>([
+  'verified_terminal',
+  'parked_by_silence',
+  'reopened_unfinished_generation',
+  'new_assignment'
+]);
+
+function workerAssignmentSeq(info: AgentInfo): number {
+  return typeof info.assignmentSeq === 'number' && Number.isInteger(info.assignmentSeq) && info.assignmentSeq >= 1
+    ? info.assignmentSeq
+    : 1;
+}
+
+function effectiveWorkerGenerationState(info: AgentInfo): WorkerGenerationState {
+  if (info.generationState && VALID_GENERATION_STATES.has(info.generationState)) return info.generationState;
+  if (info.silenceParked === true && info.state === 'sleeping') return 'parked_by_silence';
+  if (isOver(info.state)) return 'closed';
+  if (info.state === 'sleeping' && info.result !== null && !info.silenceParked) return 'closed';
+  return 'open';
+}
+
+function findWorkerByConversation(
+  conversationId: string | null | undefined
+): { agent: Agent; prime: Agent | null; active: boolean } | null {
+  if (!conversationId) return null;
+  const active = boundAgent(conversationId);
+  if (active && active.info.role === 'worker') {
+    return { agent: active, prime: primeForOwnedAgent(active), active: true };
+  }
+  const dormant = dormantAgentForConversation(conversationId);
+  if (dormant && dormant.agent.info.role === 'worker') {
+    return { agent: dormant.agent, prime: dormant.owner.agents.get(PRIME_ID) ?? null, active: false };
+  }
+  return null;
+}
+
+/**
+ * Addendum 3 (Fence-Then-Drain): synchronously marks a worker's exact `(conversationId, assignmentSeq)`
+ * as `generationState = 'closing'` at a deterministic linearization point BEFORE draining in-flight calls.
+ */
+export function fenceWorkerGenerationAdmission(
+  conversationId: string,
+  assignmentSeq?: number
+): { fenced: boolean; assignmentSeq: number; agentId: string } | null {
+  const found = findWorkerByConversation(conversationId);
+  if (!found) return null;
+  const { agent } = found;
+  const currentSeq = workerAssignmentSeq(agent.info);
+  if (assignmentSeq !== undefined && assignmentSeq !== currentSeq) {
+    return { fenced: false, assignmentSeq: currentSeq, agentId: agent.info.id };
+  }
+  agent.info.assignmentSeq = currentSeq;
+  agent.info.generationFenced = true;
+  if (agent.info.generationState !== 'closed') {
+    agent.info.generationState = 'closing';
+  }
+  return { fenced: true, assignmentSeq: currentSeq, agentId: agent.info.id };
+}
+
+/**
+ * Restores a pre-finish admission fence only if an uncommitted finish barrier rolled back before acceptance.
+ */
+export function rollbackUncommittedWorkerGenerationFence(
+  conversationId: string,
+  assignmentSeq: number,
+  previousState: WorkerGenerationState,
+  previousFenced: boolean
+): boolean {
+  const found = findWorkerByConversation(conversationId);
+  if (!found) return false;
+  const { agent } = found;
+  if (workerAssignmentSeq(agent.info) !== assignmentSeq) return false;
+  if (agent.info.generationState !== 'closing') return false;
+  agent.info.generationState = previousState;
+  agent.info.generationFenced = previousFenced ? true : undefined;
+  return true;
+}
+
+/**
+ * Returns `false` immediately once `generationState === 'closing' || generationState === 'closed'`
+ * for the worker's exact `(conversationId, assignmentSeq)` so late tool calls are rejected with
+ * `worker_generation_closed`.
+ */
+export function isWorkerGenerationAdmitting(conversationId: string, assignmentSeq?: number): boolean {
+  const found = findWorkerByConversation(conversationId);
+  if (!found) return true;
+  const { agent } = found;
+  const currentSeq = workerAssignmentSeq(agent.info);
+  if (assignmentSeq !== undefined && assignmentSeq !== currentSeq) return false;
+  if (activeFinishStages.has(agent)) return false;
+  const genState = effectiveWorkerGenerationState(agent.info);
+  if (genState === 'closing' || genState === 'closed') return false;
+  if (isOver(agent.info.state)) return false;
+  return true;
+}
+
+export interface WorkerGenerationClosureInput {
+  conversationId: string;
+  assignmentSeq: number;
+  inFlightAdmittedCount: number;
+  unknownOutcomeCount: number;
+  finishReceiptId: string;
+  reportId: string;
+}
+
+export interface WorkerGenerationClosureResult {
+  verifiedTerminal: boolean;
+  reason: string;
+}
+
+export interface WorkerClosureDrainHooks {
+  inFlightBridgeCallsForConversation(conv: string, excludeRequestId?: string): number;
+  unknownOutcomeCountForConversation(conv: string): number;
+}
+
+export interface WorkerFinishClosureOptions {
+  inFlightToolCount?: number;
+  unknownOutcomeCount?: number;
+  deferClosure?: boolean;
+}
+
+let workerClosureDrainHooks: WorkerClosureDrainHooks | null = null;
+let closingDrainToolListenerInstalled = false;
+let retryingClosingGenerations = false;
+let retryClosingGenerationsPending = false;
+
+export function setWorkerClosureDrainHooks(hooks: WorkerClosureDrainHooks | null): void {
+  workerClosureDrainHooks = hooks;
+  if (hooks) ensureClosingDrainToolListener();
+}
+
+export function getWorkerInFlightBridgeCallsCount(conversationId: string, excludeRequestId?: string): number {
+  if (!conversationId || !workerClosureDrainHooks) return 0;
+  const raw = workerClosureDrainHooks.inFlightBridgeCallsForConversation(conversationId, excludeRequestId);
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+}
+
+export function getWorkerUnknownOutcomeCount(conversationId: string): number {
+  if (!conversationId || !workerClosureDrainHooks) return 0;
+  const raw = workerClosureDrainHooks.unknownOutcomeCountForConversation(conversationId);
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+}
+
+function ensureClosingDrainToolListener(): void {
+  if (closingDrainToolListenerInstalled) return;
+  closingDrainToolListenerInstalled = true;
+  onRunningToolChange((conversationId) => {
+    retryClosingWorkerGenerations(conversationId);
+  });
+}
+
+/**
+ * Retries finalizing any worker generations currently held in `generationState === 'closing'`
+ * once all admitted in-flight tools/bridge calls have drained and zero unknown outcomes remain.
+ * Persists closed transitions durably and notifies `onSwarmChange` so suspended barriers wake immediately.
+ */
+export function retryClosingWorkerGenerations(conversationId?: string): void {
+  if (retryingClosingGenerations) {
+    retryClosingGenerationsPending = true;
+    return;
+  }
+  retryingClosingGenerations = true;
+  let closedAny = false;
+  try {
+    const attemptAgent = (agent: Agent): void => {
+      if (agent.info.role !== 'worker' || unpublishedAgents.has(agent) || activeFinishStages.has(agent)) return;
+      if (effectiveWorkerGenerationState(agent.info) !== 'closing') return;
+      const convId = agent.info.conversationId;
+      const finishReceiptId = agent.info.finishReceiptId;
+      const finishReportId = agent.info.finishReportId;
+      if (!convId || !finishReceiptId || !finishReportId) return;
+      const inFlight =
+        (runningToolProgress(convId)?.count ?? 0) + getWorkerInFlightBridgeCallsCount(convId);
+      const unknown = getWorkerUnknownOutcomeCount(convId);
+      if (inFlight > 0 || unknown > 0) return;
+      const closure = completeWorkerGenerationClosure({
+        conversationId: convId,
+        assignmentSeq: workerAssignmentSeq(agent.info),
+        inFlightAdmittedCount: inFlight,
+        unknownOutcomeCount: unknown,
+        finishReceiptId,
+        reportId: finishReportId
+      });
+      if (closure.verifiedTerminal) {
+        closedAny = true;
+      }
+    };
+
+    if (conversationId) {
+      const found = findWorkerByConversation(conversationId);
+      if (found) attemptAgent(found.agent);
+    } else {
+      for (const owner of allFamilies()) {
+        for (const agent of owner.agents.values()) {
+          attemptAgent(agent);
+        }
+      }
+    }
+  } finally {
+    retryingClosingGenerations = false;
+    if (retryClosingGenerationsPending) {
+      retryClosingGenerationsPending = false;
+      queueMicrotask(() => retryClosingWorkerGenerations());
+    }
+  }
+  if (closedAny) {
+    void persistAgentAuthorityNow()
+      .then((ok) => (ok ? true : persistCriticalSwarmNow()))
+      .catch((err) => {
+        logWarn(
+          `multi-agent: failed to persist drained worker generation closure: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      });
+  }
+}
+
+ensureClosingDrainToolListener();
+
+/**
+ * Addendum 3 (Fence-Then-Drain): finalizes a fenced worker generation ONLY after every admitted
+ * in-flight call has drained (`inFlightAdmittedCount === 0`), zero unknown outcomes exist
+ * (`unknownOutcomeCount === 0`), and the committed durable finish receipt & Prime report match.
+ */
+export function completeWorkerGenerationClosure(
+  input: WorkerGenerationClosureInput
+): WorkerGenerationClosureResult {
+  const found = findWorkerByConversation(input.conversationId);
+  if (!found) return { verifiedTerminal: false, reason: 'worker_not_found' };
+  const { agent, prime } = found;
+  const currentSeq = workerAssignmentSeq(agent.info);
+  if (!Number.isInteger(input.assignmentSeq) || input.assignmentSeq !== currentSeq) {
+    return { verifiedTerminal: false, reason: 'assignment_seq_mismatch' };
+  }
+  const genState = effectiveWorkerGenerationState(agent.info);
+  if (genState !== 'closing' && genState !== 'closed') {
+    return { verifiedTerminal: false, reason: 'generation_not_fenced' };
+  }
+  agent.info.generationFenced = true;
+  if (!Number.isFinite(input.inFlightAdmittedCount) || input.inFlightAdmittedCount > 0) {
+    agent.info.generationState = 'closing';
+    if (agent.info.terminalClassification === 'verified_terminal') {
+      agent.info.terminalClassification = null;
+    }
+    ensureClosingDrainToolListener();
+    changed('critical', { bumpWaitSeq: false });
+    return { verifiedTerminal: false, reason: 'in_flight_tools_draining' };
+  }
+  if (!Number.isFinite(input.unknownOutcomeCount) || input.unknownOutcomeCount > 0) {
+    agent.info.generationState = 'closing';
+    if (agent.info.terminalClassification === 'verified_terminal') {
+      agent.info.terminalClassification = null;
+    }
+    changed('critical', { bumpWaitSeq: false });
+    return { verifiedTerminal: false, reason: 'unknown_tool_outcome_preserved' };
+  }
+  if (activeFinishStages.has(agent)) {
+    agent.info.generationState = 'closing';
+    return { verifiedTerminal: false, reason: 'finish_not_committed' };
+  }
+  const receiptId = typeof input.finishReceiptId === 'string' ? input.finishReceiptId.trim() : '';
+  const reportId = typeof input.reportId === 'string' ? input.reportId.trim() : '';
+  if (!receiptId || !reportId || agent.info.finishReceiptId !== receiptId || agent.info.finishReportId !== reportId) {
+    agent.info.generationState = 'closing';
+    if (agent.info.terminalClassification === 'verified_terminal') {
+      agent.info.terminalClassification = null;
+    }
+    return { verifiedTerminal: false, reason: 'finish_receipt_mismatch' };
+  }
+  const reportInQueue = prime?.queue.some(
+    (message) => message.id === reportId && message.from === agent.info.id && !unpublishedMessages.has(message)
+  ) ?? false;
+  const reportPreviouslyDelivered = Boolean(reportId && prime?.deliveredMessageIds.has(reportId));
+  if (!reportInQueue && !reportPreviouslyDelivered) {
+    agent.info.generationState = 'closing';
+    if (agent.info.terminalClassification === 'verified_terminal') {
+      agent.info.terminalClassification = null;
+    }
+    return { verifiedTerminal: false, reason: 'finish_report_missing' };
+  }
+  agent.info.generationState = 'closed';
+  agent.info.terminalClassification = 'verified_terminal';
+  agent.info.generationFenced = true;
+  changed('critical');
+  return { verifiedTerminal: true, reason: 'verified_terminal' };
+}
+
 export function reactivateDormantRunForConversation(conversationId: string | null | undefined): boolean {
   if (runForConversation(conversationId) || !conversationId) return false;
   const found = dormantAgentForConversation(conversationId);
   if (!found || found.agent.info.role !== 'worker') return false;
   if (found.agent.info.state !== 'sleeping' || !found.agent.info.revivable || nativeRevivalUncertain(found.agent)) return false;
-  return reactivateDormantRun(found.owner) !== null;
+  // Addendum 3: a fenced/closed generation with a committed finish receipt must never be silently
+  // reopened without an explicit new assignment (`agents action=message` increments assignmentSeq).
+  const genState = effectiveWorkerGenerationState(found.agent.info);
+  if (found.agent.info.generationFenced === true && (genState === 'closing' || genState === 'closed')) {
+    return false;
+  }
+  const wasParkedBySilence =
+    found.agent.info.silenceParked === true ||
+    genState === 'parked_by_silence' ||
+    found.agent.info.terminalClassification === 'parked_by_silence';
+  const reactivated = reactivateDormantRun(found.owner);
+  if (!reactivated) return false;
+  if (wasParkedBySilence) {
+    found.agent.info.generationState = 'open';
+    found.agent.info.terminalClassification = 'reopened_unfinished_generation';
+  }
+  return true;
 }
 
 /** Turn identity retained after a ceiling-crossed worker is parked by ambiguous silence. */
@@ -1410,7 +1758,8 @@ export function recoverSilentCeilingWorker(
     agent.info.state !== 'sleeping' ||
     agent.info.revivable ||
     !agent.info.silenceParked ||
-    agent.info.silenceRecoveryTurnId !== turnId
+    agent.info.silenceRecoveryTurnId !== turnId ||
+    (agent.info.generationFenced === true && effectiveWorkerGenerationState(agent.info) === 'closed' && Boolean(agent.info.finishReceiptId))
   ) {
     return null;
   }
@@ -1421,6 +1770,8 @@ export function recoverSilentCeilingWorker(
   agent.info.silenceParked = false;
   agent.info.silenceRecoveryTurnId = null;
   agent.info.silenceRecoveryRequestOriginMax = null;
+  agent.info.generationState = 'open';
+  agent.info.terminalClassification = 'reopened_unfinished_generation';
   agent.info.lastSeenAt = Date.now();
   const report = announce
     ? newMessage(
@@ -1555,45 +1906,399 @@ export function statusForCaller(caller: Caller): CallerSwarmStatus {
 const isBusyWorkerState = (state: AgentState | undefined): boolean =>
   state === 'active' || state === 'invited' || state === 'waking';
 
-function callerFamilyWorkerStates(input: Caller): Map<string, AgentState> {
+function callerFamilyWorkers(input: Caller): Agent[] {
   const caller = exactCaller(input);
-  const states = new Map<string, AgentState>();
-  if (!getConfig().multiAgent.enabled || !hasCallerIdentity(caller)) return states;
+  if (!getConfig().multiAgent.enabled || !hasCallerIdentity(caller)) return [];
   const run = runForCaller(caller);
   if (run) {
-    for (const agent of run.agents.values()) {
-      if (agent.info.role !== 'worker' || unpublishedAgents.has(agent)) continue;
-      states.set(agent.info.id, agent.info.state);
-    }
-    return states;
+    return [...run.agents.values()].filter(
+      (agent) => agent.info.role === 'worker' && !unpublishedAgents.has(agent)
+    );
   }
   const dormant = dormantRunForCaller(caller);
   if (dormant) {
-    for (const agent of dormant.agents.values()) {
-      if (agent.info.role !== 'worker' || unpublishedAgents.has(agent)) continue;
-      states.set(agent.info.id, agent.info.state);
-    }
+    return [...dormant.agents.values()].filter(
+      (agent) => agent.info.role === 'worker' && !unpublishedAgents.has(agent)
+    );
+  }
+  return [];
+}
+
+function callerFamilyWorkerStates(input: Caller): Map<string, AgentState> {
+  const states = new Map<string, AgentState>();
+  for (const agent of callerFamilyWorkers(input)) {
+    states.set(agent.info.id, agent.info.state);
   }
   return states;
 }
 
+export type BarrierMode = 'any' | 'all_targets' | 'all_terminal';
+
+export interface BarrierEvaluationOptions {
+  mode: BarrierMode;
+  targets?: readonly string[];
+  urgentPreempt?: boolean;
+}
+
+export type BarrierReadyReason =
+  | 'waiting'
+  | 'urgent_action_required'
+  | 'any_ready'
+  | 'all_targets_settled'
+  | 'all_terminal_settled'
+  | 'no_targets';
+
+export interface BarrierWorkerStatus {
+  id: string;
+  conversationId: string | null;
+  state: AgentState;
+  assignmentSeq: number;
+  generationState: WorkerGenerationState;
+  terminalClassification: WorkerTerminalClassification | null;
+  settled: boolean;
+  verifiedTerminal: boolean;
+  parkedBySilence: boolean;
+  approvalWaiting: boolean;
+  inFlightTools: number;
+  hasUrgentMessage: boolean;
+  hasOfferableMessage: boolean;
+}
+
+export interface BarrierEvaluationResult {
+  ready: boolean;
+  reason: BarrierReadyReason;
+  mode: BarrierMode;
+  targetIds: string[];
+  urgentWorkers: string[];
+  settledWorkers: string[];
+  verifiedTerminalWorkers: string[];
+  parkedBySilenceWorkers: string[];
+  pendingWorkers: string[];
+  missingTargets: string[];
+  offerableMessageIds: string[];
+  urgentMessageIds: string[];
+  workers: BarrierWorkerStatus[];
+}
+
+/**
+ * Pure synchronous barrier evaluator for `any` / `all_targets` / `all_terminal` wait barriers.
+ * Never mutates queues or consumes messages, never treats quiet time alone as completion,
+ * distinguishes `verified_terminal` from `parked_by_silence`, enforces zero in-flight admitted
+ * tools, and immediately preempts on urgent findings, failed workers, or approval waits.
+ */
+export function evaluateCallerBarrierStatus(
+  caller: Caller,
+  options: BarrierEvaluationOptions,
+  checkApprovalWaiting?: (convId: string) => boolean,
+  checkInFlightTools?: (convId: string) => number
+): BarrierEvaluationResult {
+  const exact = exactCaller(caller);
+  const mode = options.mode;
+  const urgentPreempt = options.urgentPreempt !== false;
+  const familyWorkers = callerFamilyWorkers(exact);
+  const byId = new Map(familyWorkers.map((agent) => [agent.info.id, agent]));
+  const requestedTargets = options.targets && options.targets.length > 0
+    ? [...new Set(options.targets.map((id) => id.trim()).filter(Boolean))]
+    : null;
+
+  const targetWorkers: Agent[] = [];
+  const missingTargets: string[] = [];
+  if (requestedTargets) {
+    for (const id of requestedTargets) {
+      const matched = byId.get(id);
+      if (matched) targetWorkers.push(matched);
+      else missingTargets.push(id);
+    }
+  } else {
+    targetWorkers.push(...familyWorkers);
+  }
+  const targetIds = targetWorkers.map((agent) => agent.info.id);
+  const targetIdSet = new Set(targetIds);
+
+  const peeked = peekOfferableAgentMessages(exact);
+  const relevantMessages = requestedTargets
+    ? peeked.filter((message) => targetIdSet.has(message.from))
+    : peeked;
+  const offerableMessageIds = relevantMessages.map((message) => message.id);
+  const urgentMessages = relevantMessages.filter((message) => message.urgent === true);
+  const urgentMessageIds = urgentMessages.map((message) => message.id);
+
+  const workers: BarrierWorkerStatus[] = [];
+  const urgentWorkers: string[] = [];
+  const settledWorkers: string[] = [];
+  const verifiedTerminalWorkers: string[] = [];
+  const parkedBySilenceWorkers: string[] = [];
+  const pendingWorkers: string[] = [];
+
+  for (const agent of targetWorkers) {
+    const info = agent.info;
+    const convId = info.conversationId;
+    const rawInFlight = convId && checkInFlightTools ? checkInFlightTools(convId) : 0;
+    const inFlightTools = Number.isFinite(rawInFlight) && rawInFlight > 0 ? Math.floor(rawInFlight) : 0;
+    const approvalWaiting = Boolean(convId && checkApprovalWaiting?.(convId));
+    const finishInProgress = activeFinishStages.has(agent);
+    const generationState = effectiveWorkerGenerationState(info);
+    const terminalClassification =
+      info.terminalClassification ?? (info.silenceParked === true ? 'parked_by_silence' : null);
+    const parkedBySilence =
+      info.state === 'sleeping' &&
+      (info.silenceParked === true ||
+        generationState === 'parked_by_silence' ||
+        terminalClassification === 'parked_by_silence');
+    const verifiedTerminal =
+      !finishInProgress &&
+      inFlightTools === 0 &&
+      generationState !== 'closing' &&
+      (info.state === 'finished' ||
+        info.state === 'failed' ||
+        (info.state === 'sleeping' &&
+          !parkedBySilence &&
+          (terminalClassification === 'verified_terminal' ||
+            generationState === 'closed' ||
+            Boolean(info.finishReceiptId))));
+    const settled =
+      !finishInProgress &&
+      !approvalWaiting &&
+      inFlightTools === 0 &&
+      generationState !== 'closing' &&
+      (verifiedTerminal || parkedBySilence);
+    const hasUrgentMessage = urgentMessages.some((message) => message.from === info.id);
+    const hasOfferableMessage = relevantMessages.some((message) => message.from === info.id);
+
+    workers.push({
+      id: info.id,
+      conversationId: convId,
+      state: info.state,
+      assignmentSeq: workerAssignmentSeq(info),
+      generationState,
+      terminalClassification,
+      settled,
+      verifiedTerminal,
+      parkedBySilence,
+      approvalWaiting,
+      inFlightTools,
+      hasUrgentMessage,
+      hasOfferableMessage
+    });
+
+    if (approvalWaiting || info.state === 'failed' || hasUrgentMessage) {
+      urgentWorkers.push(info.id);
+    }
+    if (settled) {
+      settledWorkers.push(info.id);
+      if (parkedBySilence) parkedBySilenceWorkers.push(info.id);
+      else if (verifiedTerminal) verifiedTerminalWorkers.push(info.id);
+    } else {
+      pendingWorkers.push(info.id);
+    }
+  }
+
+  let ready = false;
+  let reason: BarrierReadyReason = 'waiting';
+  if (urgentPreempt && (urgentWorkers.length > 0 || urgentMessageIds.length > 0)) {
+    ready = true;
+    reason = 'urgent_action_required';
+  } else if (targetWorkers.length === 0) {
+    ready = true;
+    reason = 'no_targets';
+  } else if (mode === 'any') {
+    if (offerableMessageIds.length > 0 || settledWorkers.length > 0) {
+      ready = true;
+      reason = 'any_ready';
+    }
+  } else if (pendingWorkers.length === 0) {
+    ready = true;
+    reason = mode === 'all_targets' ? 'all_targets_settled' : 'all_terminal_settled';
+  }
+
+  return {
+    ready,
+    reason,
+    mode,
+    targetIds,
+    urgentWorkers,
+    settledWorkers,
+    verifiedTerminalWorkers,
+    parkedBySilenceWorkers,
+    pendingWorkers,
+    missingTargets,
+    offerableMessageIds,
+    urgentMessageIds,
+    workers
+  };
+}
+
+export interface CallerWorkerWaitOptions extends BarrierEvaluationOptions {
+  /** Optional debounce applied ONLY after `evaluateCallerBarrierStatus` is already ready (never delays urgent preemption). */
+  coalesceMs?: number;
+  checkApprovalWaiting?: (convId: string) => boolean;
+  checkInFlightTools?: (convId: string) => number;
+}
+
 export interface CallerWorkerWaitResult {
   waitedMs: number;
-  reason: 'pending' | 'state_change' | 'idle' | 'timeout' | 'aborted';
+  reason: 'pending' | 'state_change' | 'idle' | 'timeout' | 'aborted' | 'barrier_ready' | 'urgent_action_required';
+  barrier?: BarrierEvaluationResult;
 }
 
 /**
  * Event-driven wait for a caller's worker family (subscribes to `onSwarmChange` + `onSwarmEnd`,
- * zero polling intervals). Resolves immediately when the caller has an uncollected report/message,
- * any busy worker (`active`/`invited`/`waking`) transitions out of busy state, no busy workers
- * remain in the caller's family, or `maxMs` / `signal` fires.
+ * zero polling intervals). Without `options`, preserves legacy 2/3-arg behavior: resolves when
+ * an uncollected report arrives, any busy worker transitions out of busy state, no busy workers
+ * remain, or `maxMs` / `signal` fires. With `options`, evaluates the structured barrier via
+ * {@link evaluateCallerBarrierStatus} with optional post-ready coalescing and immediate urgent preemption.
  */
 export function waitForCallerWorkerEvent(
   caller: Caller,
   maxMs: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: CallerWorkerWaitOptions
 ): Promise<CallerWorkerWaitResult> {
   const exact = exactCaller(caller);
+  if (options) {
+    const boundedMs = Number.isFinite(maxMs) ? Math.max(0, Math.min(1_800_000, Math.floor(maxMs))) : 0;
+    const coalesceMs = Number.isFinite(options.coalesceMs)
+      ? Math.max(0, Math.min(10_000, Math.floor(options.coalesceMs!)))
+      : 0;
+    const evaluate = () =>
+      evaluateCallerBarrierStatus(exact, options, options.checkApprovalWaiting, options.checkInFlightTools);
+    if (signal?.aborted) {
+      return Promise.resolve({ waitedMs: 0, reason: 'aborted', barrier: evaluate() });
+    }
+    const initial = evaluate();
+    if (
+      initial.ready &&
+      (initial.reason === 'urgent_action_required' ||
+        initial.pendingWorkers.length === 0 ||
+        coalesceMs <= 0 ||
+        boundedMs <= 0)
+    ) {
+      return Promise.resolve({
+        waitedMs: 0,
+        reason: initial.reason === 'urgent_action_required' ? 'urgent_action_required' : 'barrier_ready',
+        barrier: initial
+      });
+    }
+    if (!initial.ready && boundedMs <= 0) {
+      return Promise.resolve({ waitedMs: 0, reason: 'timeout', barrier: initial });
+    }
+
+    const startedAt = Date.now();
+    const deadline = startedAt + boundedMs;
+    return new Promise<CallerWorkerWaitResult>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
+      let offChange: (() => void) | null = null;
+      let offEnd: (() => void) | null = null;
+      let offRunning: (() => void) | null = null;
+      let offApproval: (() => void) | null = null;
+
+      const clearCoalesce = (): void => {
+        if (coalesceTimer !== null) {
+          clearTimeout(coalesceTimer);
+          coalesceTimer = null;
+        }
+      };
+
+      const finish = (
+        reason: CallerWorkerWaitResult['reason'],
+        barrier: BarrierEvaluationResult
+      ): void => {
+        if (settled) return;
+        settled = true;
+        clearCoalesce();
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (offChange) {
+          offChange();
+          offChange = null;
+        }
+        if (offEnd) {
+          offEnd();
+          offEnd = null;
+        }
+        if (offRunning) {
+          offRunning();
+          offRunning = null;
+        }
+        if (offApproval) {
+          offApproval();
+          offApproval = null;
+        }
+        signal?.removeEventListener('abort', onAbort);
+        resolve({ waitedMs: Math.max(0, Date.now() - startedAt), reason, barrier });
+      };
+
+      const onAbort = (): void => {
+        finish('aborted', evaluate());
+      };
+
+      const check = (): void => {
+        if (settled) return;
+        if (signal?.aborted) {
+          finish('aborted', evaluate());
+          return;
+        }
+        const current = evaluate();
+        if (!current.ready) {
+          clearCoalesce();
+          return;
+        }
+        if (current.reason === 'urgent_action_required') {
+          finish('urgent_action_required', current);
+          return;
+        }
+        if (current.pendingWorkers.length === 0 || coalesceMs <= 0) {
+          finish('barrier_ready', current);
+          return;
+        }
+        if (coalesceTimer === null) {
+          const remaining = Math.max(0, deadline - Date.now());
+          const delay = Math.min(coalesceMs, remaining);
+          if (delay <= 0) {
+            finish('barrier_ready', current);
+            return;
+          }
+          coalesceTimer = setTimeout(() => {
+            coalesceTimer = null;
+            if (settled) return;
+            const latest = evaluate();
+            if (!latest.ready) return;
+            finish(latest.reason === 'urgent_action_required' ? 'urgent_action_required' : 'barrier_ready', latest);
+          }, delay);
+          coalesceTimer.unref?.();
+        }
+      };
+
+      offChange = onSwarmChange(check);
+      offEnd = onSwarmEnd(() => check());
+      offRunning = onRunningToolChange(() => check());
+      offApproval = onApprovalWaitChange(() => check());
+      if (signal) {
+        if (signal.aborted) {
+          finish('aborted', evaluate());
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      check();
+      if (!settled) {
+        timer = setTimeout(() => {
+          const latest = evaluate();
+          if (latest.ready) {
+            finish(latest.reason === 'urgent_action_required' ? 'urgent_action_required' : 'barrier_ready', latest);
+          } else {
+            finish('timeout', latest);
+          }
+        }, boundedMs);
+        timer.unref?.();
+      }
+    });
+  }
+
   const boundedMs = Number.isFinite(maxMs) ? Math.max(0, Math.min(120_000, Math.floor(maxMs))) : 0;
   if (signal?.aborted) return Promise.resolve({ waitedMs: 0, reason: 'aborted' });
   if (hasOfferableAgentMessages(exact)) return Promise.resolve({ waitedMs: 0, reason: 'pending' });
@@ -1810,10 +2515,16 @@ function makeWorker(id: string, label: string, task: string, model: string | nul
       silenceParked: false,
       silenceRecoveryTurnId: null,
       silenceRecoveryRequestOriginMax: null,
+      assignmentSeq: 1,
+      generationState: 'open',
+      terminalClassification: null,
+      finishReceiptId: null,
+      finishReportId: null,
       sleptAt: null,
       contextTokens: 0
     },
-    queue: []
+    queue: [],
+    deliveredMessageIds: new Set()
   };
 }
 
@@ -1845,7 +2556,8 @@ function makePrime(conversationId: string | null, provider: ChatProvider = 'chat
       sleptAt: null,
       contextTokens: 0
     },
-    queue: []
+    queue: [],
+    deliveredMessageIds: new Set()
   };
 }
 
@@ -2934,13 +3646,14 @@ function enqueue(to: Agent, message: AgentMessage): void {
   recount(to);
 }
 
-function newMessage(from: string, to: string, text: string): AgentMessage {
+function newMessage(from: string, to: string, text: string, urgent = false): AgentMessage {
   return {
     id: randomUUID().slice(0, 8),
     from,
     to,
     time: Date.now(),
     text,
+    ...(urgent ? { urgent: true } : {}),
     offeredAt: null,
     offers: 0,
     offeredOnFinish: false,
@@ -2955,8 +3668,8 @@ function newMessage(from: string, to: string, text: string): AgentMessage {
  * There is deliberately no "from" parameter. The sender is derived from the caller's
  * binding, so the star topology cannot be sidestepped by writing someone else's id.
  */
-export function sendMessage(caller: Caller, toId: string, text: string): AgentMessage {
-  return sendMessages(caller, [{ to: toId, text }])[0] as AgentMessage;
+export function sendMessage(caller: Caller, toId: string, text: string, options?: { urgent?: boolean }): AgentMessage {
+  return sendMessages(caller, [{ to: toId, text, ...(options?.urgent === true ? { urgent: true } : {}) }])[0] as AgentMessage;
 }
 
 export interface StagedAgentMessages {
@@ -3001,7 +3714,8 @@ export interface StagedPrimeMessage {
 export function stagePrimeMessage(
   input: Caller,
   targetRunId: string,
-  text: string
+  text: string,
+  options?: { urgent?: boolean }
 ): StagedPrimeMessage {
   requireEnabled();
   const caller = exactCaller(input);
@@ -3048,7 +3762,7 @@ export function stagePrimeMessage(
   const sourceRunId = familyReplyAddress(source);
   const canonicalTargetRunId = familyKey(target);
   const message: AgentMessage = {
-    ...newMessage(PRIME_ID, PRIME_ID, trimmed),
+    ...newMessage(PRIME_ID, PRIME_ID, trimmed, options?.urgent === true),
     fromRunId: sourceRunId
   };
   unpublishedMessages.add(message);
@@ -3108,7 +3822,7 @@ export function stagePrimeMessage(
  */
 export function stageMessages(
   caller: Caller,
-  items: ReadonlyArray<{ to: string; text: string; label?: string }>,
+  items: ReadonlyArray<{ to: string; text: string; label?: string; urgent?: boolean }>,
   /** `review`: the app's next-step brief to its Goal step reviewer (#1832), which may be long. */
   options: { review?: boolean } = {}
 ): StagedAgentMessages {
@@ -3142,7 +3856,7 @@ export function stageMessages(
 
 function stageMessagesActive(
   caller: Caller,
-  items: ReadonlyArray<{ to: string; text: string; label?: string }>,
+  items: ReadonlyArray<{ to: string; text: string; label?: string; urgent?: boolean }>,
   resumedDormant: boolean,
   review = false
 ): StagedAgentMessages {
@@ -3296,7 +4010,7 @@ function stageMessagesActive(
     const already = perRecipient.get(to.info.id) ?? 0;
     assertRoom(to, already + 1);
     perRecipient.set(to.info.id, already + 1);
-    planned.push({ to, message: newMessage(from.info.id, to.info.id, trimmed) });
+    planned.push({ to, message: newMessage(from.info.id, to.info.id, trimmed, item.urgent === true) });
   }
 
   for (const { to, message } of planned) {
@@ -3359,7 +4073,7 @@ function stageMessagesActive(
 /** Immediate broker API used by internal/unit callers that do not expose a durable-acceptance result. */
 export function sendMessages(
   caller: Caller,
-  items: ReadonlyArray<{ to: string; text: string; label?: string }>
+  items: ReadonlyArray<{ to: string; text: string; label?: string; urgent?: boolean }>
 ): AgentMessage[] {
   const staged = stageMessages(caller, items);
   staged.commit();
@@ -3448,6 +4162,99 @@ export function hasOfferableAgentMessages(input: Caller, includeAlreadyOffered =
   const dormant = dormantAgentForConversation(caller.conversationId);
   if (!dormant || dormant.agent.info.role === 'worker') return false;
   return matches(collectOfferableMessages(dormant.agent));
+}
+
+/**
+ * Pure non-consuming read of offerable pending reports/messages for the caller (Prime or worker).
+ * Unlike {@link offerMessagesForCaller}, never mutates `offeredAt`, `offers`, or `ackedAt`,
+ * so durable wait barriers can inspect/stage reports and acknowledge them ONLY on `delivery_confirmed`.
+ */
+export function peekOfferableAgentMessages(
+  input: Caller,
+  includeAlreadyOffered = true
+): Array<AgentMessage & { runId?: string }> {
+  const caller = exactCaller(input);
+  const filter = (messages: readonly AgentMessage[]) =>
+    (includeAlreadyOffered ? messages : messages.filter((message) => message.offeredAt === null))
+      .map((message) => ({ ...message }));
+  const owned = familiesForCaller(caller).filter(
+    (owner) => ownsPrime(caller, owner) && !owner.transfer && (!caller.runId || answersTo(owner, caller.runId))
+  );
+  if (owned.length) {
+    let budget = MAX_INBOX_OFFER_CHARS;
+    const out: Array<AgentMessage & { runId?: string }> = [];
+    for (const owner of owned) {
+      const waiting = collectOfferableMessages(owner.agents.get(PRIME_ID)!, budget);
+      for (const message of waiting) budget -= message.text.length;
+      const picked = filter(waiting);
+      for (const message of picked) {
+        out.push(owned.length > 1 || caller.localOwnerId ? { ...message, runId: familyKey(owner) } : message);
+      }
+    }
+    return out;
+  }
+  if (familiesForCaller(caller).some((owner) => ownsPrime(caller, owner) && owner.transfer &&
+      (!caller.runId || answersTo(owner, caller.runId)))) return [];
+  if (caller.runId && !selectedFamily(caller)) return [];
+  if (!caller.conversationId) return [];
+  if (allFamilies().some((owner) => owner.primeConversationId === caller.conversationId)) return [];
+  const active = boundAgent(caller.conversationId);
+  if (active) return filter(collectOfferableMessages(active));
+  const dormant = dormantAgentForConversation(caller.conversationId);
+  if (!dormant || dormant.agent.info.role === 'worker') return [];
+  return filter(collectOfferableMessages(dormant.agent));
+}
+
+/**
+ * Marks ONLY the exact specified pending message IDs consumed for `caller`, independent of whether
+ * they were previously marked offered. Called by `bridge.ts` ONLY on `delivery_confirmed`.
+ */
+export function ackOfferableAgentMessages(input: Caller, messageIds: readonly string[]): number {
+  const ids = new Set(messageIds.filter((id): id is string => typeof id === 'string' && id.length > 0));
+  if (ids.size === 0) return 0;
+  const caller = exactCaller(input);
+  const ackInAgent = (agent: Agent): number => {
+    const matched = agent.queue.filter(
+      (message) =>
+        message.ackedAt === null &&
+        ids.has(message.id) &&
+        !hasNativeCustody(message) &&
+        !message.expiredRevival &&
+        !unpublishedMessages.has(message)
+    );
+    if (matched.length === 0) return 0;
+    const now = Date.now();
+    for (const message of matched) {
+      message.ackedAt = now;
+      recordDeliveredMessageId(agent, message.id);
+    }
+    agent.info.delivered += matched.length;
+    recount(agent);
+    return matched.length;
+  };
+
+  let acked = 0;
+  const owned = familiesForCaller(caller).filter(
+    (owner) => ownsPrime(caller, owner) && !owner.transfer && (!caller.runId || answersTo(owner, caller.runId))
+  );
+  if (owned.length) {
+    for (const owner of owned) acked += ackInAgent(owner.agents.get(PRIME_ID)!);
+  } else if (
+    !familiesForCaller(caller).some((owner) => ownsPrime(caller, owner) && owner.transfer &&
+      (!caller.runId || answersTo(owner, caller.runId))) &&
+    !(caller.runId && !selectedFamily(caller)) &&
+    caller.conversationId &&
+    !allFamilies().some((owner) => owner.primeConversationId === caller.conversationId)
+  ) {
+    const active = boundAgent(caller.conversationId);
+    if (active) acked += ackInAgent(active);
+    else {
+      const dormant = dormantAgentForConversation(caller.conversationId);
+      if (dormant && dormant.agent.info.role !== 'worker') acked += ackInAgent(dormant.agent);
+    }
+  }
+  if (acked > 0) changed('critical');
+  return acked;
 }
 
 /** Caller-scoped inbox offer that remains safe when another owner has an active worker-1. */
@@ -3540,7 +4347,10 @@ function acknowledgeAgentOffers(
   );
   if (offered.length === 0) return [];
   const now = Date.now();
-  for (const message of offered) message.ackedAt = now;
+  for (const message of offered) {
+    message.ackedAt = now;
+    recordDeliveredMessageId(agent, message.id);
+  }
   agent.info.delivered += offered.length;
   recount(agent);
   changed('telemetry');
@@ -3688,7 +4498,11 @@ function finishTarget(caller: Caller): Agent {
   throw new AgentError(`${dormant.info.id} is dormant but has not finished, so finish cannot be retried from this state.`);
 }
 
-function planFinish(agent: Agent, result: string): { info: AgentInfo; report: AgentMessage } {
+function planFinish(
+  agent: Agent,
+  result: string,
+  closureOptions?: WorkerFinishClosureOptions
+): { info: AgentInfo; report: AgentMessage } {
   const run = runForAgent(agent);
   // What the prime told this worker and cannot be shown to have reached it. Taken before
   // terminalisation and said out loud, because this app cannot prove a tool result arrived —
@@ -3711,6 +4525,26 @@ function planFinish(agent: Agent, result: string): { info: AgentInfo; report: Ag
   // has grown past the point where reopening it would achieve anything.
   const terminal = ceilingCrossed(agent.info);
   const now = Date.now();
+  const finishReceiptId = `finish_${randomUUID().slice(0, 12)}`;
+  const convId = agent.info.conversationId;
+  const inFlightCount =
+    closureOptions?.inFlightToolCount !== undefined
+      ? closureOptions.inFlightToolCount
+      : convId
+        ? (runningToolProgress(convId)?.count ?? 0) + getWorkerInFlightBridgeCallsCount(convId)
+        : 0;
+  const unknownCount =
+    closureOptions?.unknownOutcomeCount !== undefined
+      ? closureOptions.unknownOutcomeCount
+      : convId
+        ? getWorkerUnknownOutcomeCount(convId)
+        : 0;
+  const deferClosure =
+    closureOptions?.deferClosure === true ||
+    !Number.isFinite(inFlightCount) ||
+    inFlightCount > 0 ||
+    !Number.isFinite(unknownCount) ||
+    unknownCount > 0;
   const info: AgentInfo = {
     ...agent.info,
     state: terminal ? 'finished' : 'sleeping',
@@ -3721,7 +4555,13 @@ function planFinish(agent: Agent, result: string): { info: AgentInfo; report: Ag
     revivable: !terminal,
     silenceParked: false,
     silenceRecoveryTurnId: null,
-    silenceRecoveryRequestOriginMax: null
+    silenceRecoveryRequestOriginMax: null,
+    assignmentSeq: workerAssignmentSeq(agent.info),
+    generationState: deferClosure ? 'closing' : 'closed',
+    terminalClassification: deferClosure ? null : 'verified_terminal',
+    finishReceiptId,
+    finishReportId: null,
+    ...(deferClosure || agent.info.generationFenced === true ? { generationFenced: true } : {})
   };
   // A message never offered to the worker is not lost: it stays in this inbox and reaches the
   // worker next, either on this finish result or through the revival that wakes it for exactly
@@ -3777,6 +4617,7 @@ function planFinish(agent: Agent, result: string): { info: AgentInfo; report: Ag
     PRIME_ID,
     `[${agent.info.id} ${terminal ? 'finished' : 'reported'}] ${info.result}${caveat}${capacity}`
   );
+  info.finishReportId = report.id;
   return { info, report };
 }
 
@@ -3823,6 +4664,16 @@ function publishFinish(agent: Agent, info: AgentInfo, report: AgentMessage, dura
   agent.info.silenceParked = false;
   agent.info.silenceRecoveryTurnId = null;
   agent.info.silenceRecoveryRequestOriginMax = null;
+  agent.info.assignmentSeq = workerAssignmentSeq(info);
+  const deferClosure = info.generationState === 'closing';
+  agent.info.generationState = deferClosure ? 'closing' : 'closed';
+  agent.info.terminalClassification = deferClosure ? null : (info.terminalClassification ?? 'verified_terminal');
+  agent.info.finishReceiptId = info.finishReceiptId ?? `finish_${randomUUID().slice(0, 12)}`;
+  agent.info.finishReportId = info.finishReportId ?? report.id;
+  if (deferClosure || info.generationFenced === true || agent.info.generationFenced === true) {
+    agent.info.generationFenced = true;
+  }
+  if (deferClosure) ensureClosingDrainToolListener();
   // The conversation is kept either way, and for two reasons now: a retried finish from that
   // same chat is recognised as the retry it is, and — while the worker is only sleeping — that
   // id is the whole of what a later revival needs to reopen the chat and type into it.
@@ -3844,7 +4695,12 @@ function runProjectionStillOwned(owner: Run): boolean {
   return [...dormantRuns.values()].some((history) => history.agents === owner.agents);
 }
 
-function stageFinish(agent: Agent, result: string, acknowledgedMessageIds: readonly string[] = []): StagedFinish {
+function stageFinish(
+  agent: Agent,
+  result: string,
+  acknowledgedMessageIds: readonly string[] = [],
+  closureOptions?: WorkerFinishClosureOptions
+): StagedFinish {
   const run = runForAgent(agent);
   if (!canStageFinish(agent)) {
     logInfo(`multi-agent: ${agent.info.id} called finish again after it had already stopped (${agent.info.state})`);
@@ -3862,7 +4718,7 @@ function stageFinish(agent: Agent, result: string, acknowledgedMessageIds: reado
     );
   }
   if (!run) throw new AgentError('No sub-agent run is active.');
-  const planned = planFinish(agent, result);
+  const planned = planFinish(agent, result, closureOptions);
   const stage: FinishStageState = {
     run,
     agent,
@@ -3890,6 +4746,7 @@ function stageFinish(agent: Agent, result: string, acknowledgedMessageIds: reado
         for (const message of agent.queue) {
           if (message.ackedAt !== null || !acked.has(message.id)) continue;
           message.ackedAt = now;
+          recordDeliveredMessageId(agent, message.id);
           delivered += 1;
         }
         agent.info.delivered += delivered;
@@ -3920,8 +4777,12 @@ function stageFinish(agent: Agent, result: string, acknowledgedMessageIds: reado
 }
 
 /** Plans an explicit worker finish behind its durable acceptance barrier. */
-export function stageFinishAgent(caller: Caller, result: string): StagedFinish {
-  return stageFinish(finishTarget(caller), result);
+export function stageFinishAgent(
+  caller: Caller,
+  result: string,
+  closureOptions?: WorkerFinishClosureOptions
+): StagedFinish {
+  return stageFinish(finishTarget(caller), result, [], closureOptions);
 }
 
 /**
@@ -3932,13 +4793,17 @@ export function stageFinishAgent(caller: Caller, result: string): StagedFinish {
  * second call literally rewrote `finishedAt` and queued a *second* final report, so the
  * prime was told the same thing twice with no way to tell that from two genuine reports.
  */
-export function finishAgent(caller: Caller, result: string): FinishResult {
+export function finishAgent(
+  caller: Caller,
+  result: string,
+  closureOptions?: WorkerFinishClosureOptions
+): FinishResult {
   const agent = finishTarget(caller);
   if (!canStop(agent.info.state)) {
     logInfo(`multi-agent: ${agent.info.id} called finish again after it had already stopped (${agent.info.state})`);
     return { info: { ...agent.info }, report: null, repeat: true };
   }
-  const planned = planFinish(agent, result);
+  const planned = planFinish(agent, result, closureOptions);
   publishFinish(agent, planned.info, planned.report, 'critical');
   return { info: { ...agent.info }, report: { ...planned.report }, repeat: false };
 }
@@ -3953,16 +4818,24 @@ export function finishAgent(caller: Caller, result: string): FinishResult {
  * browser's settled assistant answer releases the slot, while an explicit finish remains the
  * same idempotent path when the model does call it first.
  */
-export function finishWorkerConversation(conversationId: string, result: string): FinishResult | null {
+export function finishWorkerConversation(
+  conversationId: string,
+  result: string,
+  closureOptions?: WorkerFinishClosureOptions
+): FinishResult | null {
   const run = runForConversation(conversationId);
   if (!run || !conversationId) return null;
   const agent = agentForConversationId(conversationId);
   if (!agent || agent.info.role !== 'worker' || !canStop(agent.info.state)) return null;
-  return finishAgent({ conversationId }, result);
+  return finishAgent({ conversationId }, result, closureOptions);
 }
 
 /** Browser-owned counterpart to stageFinishAgent(), resolved from the worker's bound chat. */
-export function stageWorkerConversationFinish(conversationId: string, result: string): StagedFinish | null {
+export function stageWorkerConversationFinish(
+  conversationId: string,
+  result: string,
+  closureOptions?: WorkerFinishClosureOptions
+): StagedFinish | null {
   const run = runForConversation(conversationId);
   if (!run || !conversationId) return null;
   const agent = agentForConversationId(conversationId);
@@ -3976,7 +4849,7 @@ export function stageWorkerConversationFinish(conversationId: string, result: st
     .filter((message) => message.ackedAt === null && message.offeredAt !== null && !message.offeredOnFinish &&
       !message.expiredRevival)
     .map((message) => message.id);
-  return stageFinish(agent, result, acknowledged);
+  return stageFinish(agent, result, acknowledged, closureOptions);
 }
 
 /**
@@ -4011,6 +4884,8 @@ export function failAgent(
   agent.info.silenceParked = false;
   agent.info.silenceRecoveryTurnId = null;
   agent.info.silenceRecoveryRequestOriginMax = null;
+  agent.info.generationState = 'closed';
+  agent.info.terminalClassification = null;
   // A revivable failure keeps whatever the prime said to it. If the worker comes back, those
   // messages are still the instructions it never acknowledged; throwing them away here and
   // then reviving the worker would silently drop them.
@@ -4421,7 +5296,18 @@ export function workerRevivalNativeSendIntent(
 
 type WorkerAssignment = Pick<
   AgentInfo,
-  'label' | 'task' | 'result' | 'silenceParked' | 'silenceRecoveryTurnId' | 'silenceRecoveryRequestOriginMax'
+  | 'label'
+  | 'task'
+  | 'result'
+  | 'silenceParked'
+  | 'silenceRecoveryTurnId'
+  | 'silenceRecoveryRequestOriginMax'
+  | 'assignmentSeq'
+  | 'generationState'
+  | 'terminalClassification'
+  | 'finishReceiptId'
+  | 'finishReportId'
+  | 'generationFenced'
 >;
 
 /**
@@ -4436,13 +5322,19 @@ function beginRevival(agent: Agent, label?: string): WorkerAssignment {
   if (nativeRevivalUncertain(agent)) {
     throw new AgentError(`NATIVE_SEND_UNCERTAIN: ${agent.info.id} cannot be woken while a native Send is unreconciled.`);
   }
-  const previous = {
+  const previous: WorkerAssignment = {
     label: agent.info.label,
     task: agent.info.task,
     result: agent.info.result,
     silenceParked: agent.info.silenceParked,
     silenceRecoveryTurnId: agent.info.silenceRecoveryTurnId,
-    silenceRecoveryRequestOriginMax: agent.info.silenceRecoveryRequestOriginMax
+    silenceRecoveryRequestOriginMax: agent.info.silenceRecoveryRequestOriginMax,
+    assignmentSeq: workerAssignmentSeq(agent.info),
+    generationState: agent.info.generationState,
+    terminalClassification: agent.info.terminalClassification,
+    finishReceiptId: agent.info.finishReceiptId,
+    finishReportId: agent.info.finishReportId,
+    generationFenced: agent.info.generationFenced
   };
   // The prime explicitly names new work; an omitted label preserves the existing name.
   // An old report must not masquerade as the result of the waking assignment. Keep that
@@ -4467,6 +5359,12 @@ function beginRevival(agent: Agent, label?: string): WorkerAssignment {
   agent.info.silenceParked = false;
   agent.info.silenceRecoveryTurnId = null;
   agent.info.silenceRecoveryRequestOriginMax = null;
+  agent.info.assignmentSeq = workerAssignmentSeq(agent.info) + 1;
+  agent.info.generationState = 'open';
+  agent.info.terminalClassification = 'new_assignment';
+  agent.info.finishReceiptId = null;
+  agent.info.finishReportId = null;
+  agent.info.generationFenced = undefined;
   agent.info.lastRevivalCommandId = null;
   logInfo(`multi-agent: ${agent.info.id} is being woken in conversation ${agent.info.conversationId}`);
   return previous;
@@ -4699,6 +5597,8 @@ function finishStoppedWorkerAtCeiling(agent: Agent, reason: string, sleptAt = Da
   agent.info.silenceParked = false;
   agent.info.silenceRecoveryTurnId = null;
   agent.info.silenceRecoveryRequestOriginMax = null;
+  agent.info.generationState = 'closed';
+  agent.info.terminalClassification = 'verified_terminal';
   recount(agent);
 
   const missed =
@@ -4715,6 +5615,8 @@ function finishStoppedWorkerAtCeiling(agent: Agent, reason: string, sleptAt = Da
     `[${agent.info.id} finished for good] ${reason} Its chat has reached the context limit, so it cannot be woken again.` +
       `${missed} Its worker slot is free; spawn a new worker for any remaining work.`
   );
+  agent.info.finishReceiptId ??= `finish_${randomUUID().slice(0, 12)}`;
+  agent.info.finishReportId ??= report.id;
   const prime = primeForOwnedAgent(agent);
   if (!prime) throw new AgentError(`Cannot find the prime that owns ${agent.info.id}.`);
   prime.queue.push(report);
@@ -5191,11 +6093,25 @@ export function noteAgentAlive(
   const provedDeliveredWake =
     agent.info.state === 'waking' &&
     (agent.info.revivable || hasDeliveredRevival);
+  // Addendum 3: a fenced/closed generation cannot be silently reopened without a new assignment.
+  const currentGenState = effectiveWorkerGenerationState(agent.info);
+  if (
+    agent.info.state === 'sleeping' &&
+    agent.info.generationFenced === true &&
+    (currentGenState === 'closing' || currentGenState === 'closed')
+  ) {
+    return { agentId: agent.info.id, revived: false, report: null };
+  }
   if (!ended || (!provedDeliveredWake && agent.info.state !== 'detached' && !agent.info.revivable)) {
     agent.info.lastSeenAt = workAt;
     return { agentId: agent.info.id, revived: false, report: null };
   }
   const was = agent.info.state;
+  const wasParkedBySilence =
+    was === 'sleeping' &&
+    (agent.info.silenceParked === true ||
+      currentGenState === 'parked_by_silence' ||
+      agent.info.terminalClassification === 'parked_by_silence');
   agent.info.state = 'active';
   agent.info.detachedAt = null;
   agent.info.finishedAt = null;
@@ -5204,6 +6120,10 @@ export function noteAgentAlive(
   agent.info.silenceParked = false;
   agent.info.silenceRecoveryTurnId = null;
   agent.info.silenceRecoveryRequestOriginMax = null;
+  agent.info.generationState = 'open';
+  if (wasParkedBySilence) {
+    agent.info.terminalClassification = 'reopened_unfinished_generation';
+  }
   agent.info.lastSeenAt = workAt;
   agent.info.result = null;
   if (!agent.info.activatedAt) agent.info.activatedAt = now;
@@ -5337,6 +6257,11 @@ export function sleepSilentWorkers(
       agent.info.silenceParked = true;
       agent.info.silenceRecoveryTurnId = recoveryTurnId;
       agent.info.silenceRecoveryRequestOriginMax = recoveryRequestOriginMax;
+      agent.info.generationState = 'parked_by_silence';
+      agent.info.terminalClassification = 'parked_by_silence';
+      agent.info.finishReceiptId = null;
+      agent.info.finishReportId = null;
+      agent.info.generationFenced = undefined;
       recount(agent);
       const report = newMessage(
         agent.info.id,
@@ -5368,9 +6293,19 @@ export function sleepSilentWorkers(
         agent.info.silenceParked = true;
         agent.info.silenceRecoveryTurnId = recoveryTurnId;
         agent.info.silenceRecoveryRequestOriginMax = recoveryRequestOriginMax;
+        agent.info.generationState = 'parked_by_silence';
+        agent.info.terminalClassification = 'parked_by_silence';
+        agent.info.finishReceiptId = null;
+        agent.info.finishReportId = null;
+        agent.info.generationFenced = undefined;
         outcome.info.silenceParked = true;
         outcome.info.silenceRecoveryTurnId = recoveryTurnId;
         outcome.info.silenceRecoveryRequestOriginMax = recoveryRequestOriginMax;
+        outcome.info.generationState = 'parked_by_silence';
+        outcome.info.terminalClassification = 'parked_by_silence';
+        outcome.info.finishReceiptId = null;
+        outcome.info.finishReportId = null;
+        outcome.info.generationFenced = undefined;
         changed('critical');
       }
       out.push(outcome);
@@ -6115,6 +7050,7 @@ export function restoreRetiredWorkers(snapshot: RetiredWorkersSnapshot | null): 
 interface SerializedAgent {
   info: AgentInfo;
   queue: AgentMessage[];
+  deliveredMessageIds?: string[];
 }
 
 interface DormantRunSnapshot {
@@ -6365,7 +7301,13 @@ function serializeAgents(agents: Map<string, Agent>, includeUnpublished: boolean
               revivable: finish.info.revivable,
               silenceParked: finish.info.silenceParked,
               silenceRecoveryTurnId: finish.info.silenceRecoveryTurnId,
-              silenceRecoveryRequestOriginMax: finish.info.silenceRecoveryRequestOriginMax
+              silenceRecoveryRequestOriginMax: finish.info.silenceRecoveryRequestOriginMax,
+              assignmentSeq: finish.info.assignmentSeq,
+              generationState: finish.info.generationState,
+              terminalClassification: finish.info.terminalClassification,
+              finishReceiptId: finish.info.finishReceiptId,
+              finishReportId: finish.info.finishReportId,
+              generationFenced: finish.info.generationFenced
             }
           : { ...agent.info };
       if (includeUnpublished && stagedFailedRetirements.has(agent)) {
@@ -6396,7 +7338,11 @@ function serializeAgents(agents: Map<string, Agent>, includeUnpublished: boolean
       if (includeUnpublished && agent.info.id === PRIME_ID) {
         queue.push(...stagedFinishes.map((stage) => ({ ...stage.report })));
       }
-      return { info, queue };
+      return {
+        info,
+        queue,
+        ...(agent.deliveredMessageIds.size > 0 ? { deliveredMessageIds: [...agent.deliveredMessageIds] } : {})
+      };
     });
 }
 
@@ -6712,6 +7658,33 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
             ? entry.info.silenceRecoveryRequestOriginMax
             : null,
         silenceParked: entry.info.silenceParked === true,
+        ...(entry.info.role === 'worker' ? {
+          assignmentSeq:
+            typeof entry.info.assignmentSeq === 'number' &&
+            Number.isInteger(entry.info.assignmentSeq) &&
+            entry.info.assignmentSeq >= 1
+              ? entry.info.assignmentSeq
+              : 1,
+          generationState:
+            entry.info.generationState && VALID_GENERATION_STATES.has(entry.info.generationState)
+              ? entry.info.generationState
+              : effectiveWorkerGenerationState(entry.info),
+          terminalClassification:
+            entry.info.terminalClassification && VALID_TERMINAL_CLASSIFICATIONS.has(entry.info.terminalClassification)
+              ? entry.info.terminalClassification
+              : entry.info.silenceParked === true
+                ? 'parked_by_silence'
+                : null,
+          finishReceiptId:
+            typeof entry.info.finishReceiptId === 'string' && entry.info.finishReceiptId.length > 0
+              ? entry.info.finishReceiptId
+              : null,
+          finishReportId:
+            typeof entry.info.finishReportId === 'string' && entry.info.finishReportId.length > 0
+              ? entry.info.finishReportId
+              : null,
+          ...(entry.info.generationFenced === true ? { generationFenced: true } : {})
+        } : {}),
         clearedFailedAt:
           entry.info.role === 'worker' && entry.info.state === 'failed' &&
           entry.info.revivable === false && typeof entry.info.clearedFailedAt === 'number' &&
@@ -6720,6 +7693,7 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
       },
       queue: (Array.isArray(entry.queue) ? entry.queue : []).map((message) => ({
         ...message,
+        ...(message.urgent === true ? { urgent: true as const } : {}),
         expiredRevival: message.expiredRevival === true ? true as const : undefined,
         nativeSendQuarantine:
           message.nativeSendQuarantine?.kind === 'legacy-ambiguous-native-delivery' &&
@@ -6755,7 +7729,23 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
             : null,
         offeredOnFinish: message.offeredOnFinish ?? false,
         offeredViaRevival: message.offeredViaRevival === true
-      }))
+      })),
+      deliveredMessageIds: (() => {
+        const ids = new Set<string>();
+        if (Array.isArray(entry.deliveredMessageIds)) {
+          for (const id of entry.deliveredMessageIds) {
+            if (typeof id === 'string' && id.length > 0 && id.length <= 128) {
+              ids.add(id);
+              while (ids.size > MAX_DELIVERED_MESSAGE_IDS) {
+                const oldest = ids.values().next().value;
+                if (oldest === undefined) break;
+                ids.delete(oldest);
+              }
+            }
+          }
+        }
+        return ids;
+      })()
     };
     if (agent.info.role === 'worker') {
       if (agent.info.state === 'waking' && nativeRevivalUncertain(agent)) {
@@ -6848,4 +7838,5 @@ export function resetAgentsForTests(): void {
   endListeners.clear();
   retireListeners.clear();
   finishListeners.clear();
+  workerClosureDrainHooks = null;
 }

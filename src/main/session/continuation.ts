@@ -1374,6 +1374,16 @@ export async function savedSummaryUsable(sessionId: string, handoffId: string): 
   return (await usableSummary(sessionId, handoffId)) !== null;
 }
 
+/** Destination Gemini account slot carried by the prior continuation that produced this saved summary, if any. */
+export async function savedSummaryTargetSlotId(sessionId: string, handoffId: string): Promise<string | null> {
+  const usable = await usableSummary(sessionId, handoffId);
+  if (!usable) return null;
+  const continuationId = usable.saved.provenance?.continuationId;
+  if (!continuationId) return null;
+  const prior = [...byToken.values()].find((entry) => handoffContinuationId(entry.token) === continuationId);
+  return normalizeTargetSlotId(prior?.targetSlotId) ?? null;
+}
+
 export async function reopenWithHandoffNow(
   sessionId: string,
   handoffId: string,
@@ -1390,8 +1400,9 @@ export async function reopenWithHandoffNow(
   const prior = saved.provenance?.continuationId
     ? [...byToken.values()].find((entry) => handoffContinuationId(entry.token) === saved.provenance?.continuationId)
     : undefined;
+  const targetSlotId = options.targetSlotId !== undefined ? options.targetSlotId : (prior?.targetSlotId ?? null);
   const opened = await openContinuationNow(sessionId, session.conversationId, false, prior?.project ?? null, {
-    ...(options.targetSlotId ? { targetSlotId: options.targetSlotId } : {})
+    ...(targetSlotId ? { targetSlotId } : {})
   });
   const entry = byToken.get(opened.token);
   if (!entry || opened.state !== 'awaiting-summary') return null;

@@ -1638,12 +1638,36 @@
    * deferral instead of a delivery ACK, preserving the owed continuation after a lost reply.
    */
   const GOAL_SPENT_STORAGE = 'clf-goal-spent-v1';
-  const goalSpent = new Set();
+  const goalSpent = new Map();
+  function sanitizeGoalSpentMeta(meta) {
+    if (!meta || typeof meta !== 'object') return null;
+    const clean = {};
+    if (typeof meta.sendAttemptId === 'string' && meta.sendAttemptId.trim()) {
+      clean.sendAttemptId = meta.sendAttemptId.trim().slice(0, 128);
+    }
+    if (meta.sent === true) clean.sent = true;
+    else if (meta.sent === false) clean.sent = false;
+    if (meta.clicked === true) clean.clicked = true;
+    else if (meta.clicked === false) clean.clicked = false;
+    if (typeof meta.reason === 'string' && meta.reason.trim()) {
+      clean.reason = meta.reason.trim().slice(0, 160);
+    }
+    if (meta.provider === 'gemini') clean.provider = 'gemini';
+    if (typeof meta.messageId === 'string' && meta.messageId.trim()) {
+      clean.messageId = meta.messageId.trim().slice(0, 256);
+    }
+    if (Number.isFinite(meta.sentAt) && meta.sentAt > 0) clean.sentAt = meta.sentAt;
+    return Object.keys(clean).length ? clean : null;
+  }
   try {
     const restored = JSON.parse(sessionStorage.getItem(GOAL_SPENT_STORAGE) || '[]');
     if (Array.isArray(restored)) {
       for (const item of restored.slice(-64)) {
-        if (typeof item === 'string' && item.length > 0 && item.length <= 500) goalSpent.add(item);
+        if (typeof item === 'string' && item.length > 0 && item.length <= 500) {
+          goalSpent.set(item, true);
+        } else if (item && typeof item === 'object' && typeof item.key === 'string' && item.key.length > 0 && item.key.length <= 500) {
+          goalSpent.set(item.key, sanitizeGoalSpentMeta(item) || true);
+        }
       }
     }
   } catch {
@@ -1655,16 +1679,22 @@
   }
 
   function goalWasSpent(conversation, token) {
-    return goalSpent.has(goalSpentKey(conversation, token));
+    const key = goalSpentKey(conversation, token);
+    return goalSpent.has(key) ? goalSpent.get(key) : false;
   }
 
-  function rememberGoalSpent(conversation, token) {
+  function rememberGoalSpent(conversation, token, meta = null) {
     const key = goalSpentKey(conversation, token);
+    const cleanMeta = sanitizeGoalSpentMeta(meta);
     goalSpent.delete(key);
-    goalSpent.add(key);
-    while (goalSpent.size > 64) goalSpent.delete(goalSpent.values().next().value);
+    goalSpent.set(key, cleanMeta || true);
+    while (goalSpent.size > 64) goalSpent.delete(goalSpent.keys().next().value);
     try {
-      sessionStorage.setItem(GOAL_SPENT_STORAGE, JSON.stringify([...goalSpent]));
+      const serialized = [];
+      for (const [entryKey, entryMeta] of goalSpent.entries()) {
+        serialized.push(entryMeta && typeof entryMeta === 'object' ? { key: entryKey, ...entryMeta } : entryKey);
+      }
+      sessionStorage.setItem(GOAL_SPENT_STORAGE, JSON.stringify(serialized));
     } catch {
       // The in-memory receipt still closes the ordinary lost-ACK window for this document.
     }
@@ -7014,9 +7044,29 @@
     let refreshedMissingPrimeTool = false;
     const capped = blocks.slice(0, GEMINI_MCP_MAX_CALLS);
     const isListedTool = call => tools.some(tool => tool.surface === call.surface && tool.name === call.name);
+    const isExplicitSuspendingWaitCall = call => {
+      if (!call || call.error || call.surface !== 'core' || call.name !== 'agents') return false;
+      const a = call.arguments && typeof call.arguments === 'object' ? call.arguments : null;
+      if (!a) return false;
+      if (a.action === 'wait') return true;
+      if ((a.action === 'spawn' || a.action === 'message') &&
+          (a.wait_mode === 'any' || a.wait_mode === 'all_terminal' || a.wait_mode === 'all_targets')) return true;
+      return false;
+    };
     const isParallelPureRead = call => !call.error && call.surface === 'core' &&
       GEMINI_MCP_PURE_READ_CORE_TOOLS.has(call.name) && isListedTool(call);
-    const dispatchRequest = (call, callId, suppressInbox = false) => ask({
+    const sourceAssistantTurn = {
+      messageId: owner?.messageId ?? null,
+      turnId: found.candidate?.turnId || CLF_DOM.turnIdOf?.(found.candidate?.node) || null,
+      blocksSignature: typeof found.signature === 'string' ? found.signature.slice(0, 256) : null
+    };
+    // Phase 1.6 / III.5: Pre-validate mixed batch BEFORE running block [0].
+    // An explicit suspending wait MUST be the final block in the turn (reject before mutation; never silently downgrade).
+    const parsedBatchPreview = capped.map(b => parseGeminiMcpCall(b));
+    const misplacedWaitIdx = parsedBatchPreview.findIndex(
+      (parsedCall, idx) => idx < parsedBatchPreview.length - 1 && isExplicitSuspendingWaitCall(parsedCall)
+    );
+    const dispatchRequest = (call, callId, suppressInbox = false, priorCallIds = null) => ask({
       type: 'mcp_bridge_call',
       surface: call.surface,
       name: call.name,
@@ -7024,7 +7074,9 @@
       conversationId: ownerConversation,
       callId,
       agentCommandId: commandId,
-      ...(suppressInbox ? { suppressInbox: true } : {})
+      ...(suppressInbox ? { suppressInbox: true } : {}),
+      ...(Array.isArray(priorCallIds) && priorCallIds.length > 0 ? { priorBatchCallIds: priorCallIds } : {}),
+      ...(isExplicitSuspendingWaitCall(call) ? { sourceAssistantTurn } : {})
     }, ready);
     const appendSkippedRemainingBlocks = fromIndex => {
       for (let k = fromIndex; k < capped.length; k++) {
@@ -7043,97 +7095,139 @@
         });
       }
     };
-    for (let i = 0; i < capped.length; ) {
-      if (!ready()) return true;
-      const block = capped[i];
-      const call = parseGeminiMcpCall(block);
-      const callId = call.callId ?? callIdFor(block.index);
-      if (seenCalls.has(callId)) return true;
-      if (primeScope && isParallelPureRead(call)) {
-        const batch = [{ call, callId }];
-        const batchIds = new Set([callId]);
-        for (let j = i + 1; j < capped.length && batch.length < GEMINI_MCP_PARALLEL_READ_LIMIT; j++) {
-          const nextBlock = capped[j];
-          const nextCall = parseGeminiMcpCall(nextBlock);
-          const nextCallId = nextCall.callId ?? callIdFor(nextBlock.index);
-          if (seenCalls.has(nextCallId) || batchIds.has(nextCallId) || !isParallelPureRead(nextCall)) break;
-          batchIds.add(nextCallId);
-          batch.push({ call: nextCall, callId: nextCallId });
-        }
-        if (batch.length >= 2) {
-          for (const item of batch) seenCalls.add(item.callId);
-          const replies = await Promise.all(batch.map((item, idx) => dispatchRequest(item.call, item.callId, idx > 0)));
-          if (!ready()) return true;
-          const settled = batch.map((item, idx) => {
-            const result = geminiMcpReplyText(replies[idx]);
-            return result
-              ? { item, ok: true, entry: { callId: item.callId, surface: item.call.surface, name: item.call.name, ...result } }
-              : { item, ok: false, failure: formatGeminiMcpFailure(item.callId, item.call, replies[idx]) };
-          });
-          if (!outputs.length && !settled.some(row => row.ok || row.failure.confirmedComplete || row.failure.confirmedNotExecuted)) {
-            const first = settled[0];
-            emit({ kind: 'chat_error', text: `Gemini local tool call (${first.item.call.surface}.${first.item.call.name}) has an unknown outcome: ${first.failure.detail}. Check GemForge before retrying.` });
-            return true;
+    if (misplacedWaitIdx >= 0) {
+      for (let k = 0; k < capped.length; k++) {
+        const block = capped[k];
+        const call = parsedBatchPreview[k];
+        const cid = call.callId ?? callIdFor(block.index);
+        outputs.push({
+          callId: cid,
+          surface: call.surface || null,
+          name: call.name || null,
+          ok: false,
+          error: 'explicit_wait_must_be_final_block',
+          output: 'Batch rejected before execution: an explicit suspending wait (agents wait / wait_mode) must be the final cos-mcp block in the turn. No tools were executed.'
+        });
+      }
+    } else {
+      let hadLocalValidationError = false;
+      const serverCompletedCallIds = [];
+      for (let i = 0; i < capped.length; ) {
+        if (!ready()) return true;
+        const block = capped[i];
+        const call = parseGeminiMcpCall(block);
+        const callId = call.callId ?? callIdFor(block.index);
+        if (seenCalls.has(callId)) return true;
+        if (primeScope && isParallelPureRead(call)) {
+          const batch = [{ call, callId }];
+          const batchIds = new Set([callId]);
+          for (let j = i + 1; j < capped.length && batch.length < GEMINI_MCP_PARALLEL_READ_LIMIT; j++) {
+            const nextBlock = capped[j];
+            const nextCall = parseGeminiMcpCall(nextBlock);
+            const nextCallId = nextCall.callId ?? callIdFor(nextBlock.index);
+            if (seenCalls.has(nextCallId) || batchIds.has(nextCallId) || !isParallelPureRead(nextCall)) break;
+            batchIds.add(nextCallId);
+            batch.push({ call: nextCall, callId: nextCallId });
           }
-          const hadCompletedPriorOrBatch = outputs.length > 0 || settled.some(row => row.ok);
-          let batchFailed = false;
-          for (const row of settled) {
-            if (row.ok) {
-              outputs.push(row.entry);
-            } else {
-              batchFailed = true;
-              outputs.push(row.failure.entry);
-              emit({ kind: 'chat_error', text: `Gemini local tool call (${row.item.call.surface}.${row.item.call.name}): ${row.failure.outcome}${hadCompletedPriorOrBatch ? ' Preserving prior completed results.' : ''}` });
+          if (batch.length >= 2) {
+            for (const item of batch) seenCalls.add(item.callId);
+            const replies = await Promise.all(batch.map((item, idx) => dispatchRequest(item.call, item.callId, idx > 0)));
+            if (!ready()) return true;
+            const settled = batch.map((item, idx) => {
+              const result = geminiMcpReplyText(replies[idx]);
+              return result
+                ? { item, ok: true, entry: { callId: item.callId, surface: item.call.surface, name: item.call.name, ...result } }
+                : { item, ok: false, failure: formatGeminiMcpFailure(item.callId, item.call, replies[idx]) };
+            });
+            if (!outputs.length && !settled.some(row => row.ok || row.failure.confirmedComplete || row.failure.confirmedNotExecuted)) {
+              const first = settled[0];
+              emit({ kind: 'chat_error', text: `Gemini local tool call (${first.item.call.surface}.${first.item.call.name}) has an unknown outcome: ${first.failure.detail}. Check GemForge before retrying.` });
+              return true;
             }
+            const hadCompletedPriorOrBatch = outputs.length > 0 || settled.some(row => row.ok);
+            let batchFailed = false;
+            for (const row of settled) {
+              if (row.ok) {
+                outputs.push(row.entry);
+                serverCompletedCallIds.push(row.entry.callId);
+              } else {
+                batchFailed = true;
+                outputs.push(row.failure.entry);
+                emit({ kind: 'chat_error', text: `Gemini local tool call (${row.item.call.surface}.${row.item.call.name}): ${row.failure.outcome}${hadCompletedPriorOrBatch ? ' Preserving prior completed results.' : ''}` });
+              }
+            }
+            i += batch.length;
+            if (batchFailed) {
+              appendSkippedRemainingBlocks(i);
+              break;
+            }
+            continue;
           }
-          i += batch.length;
-          if (batchFailed) {
-            appendSkippedRemainingBlocks(i);
-            break;
-          }
+        }
+        i += 1;
+        seenCalls.add(callId);
+        if (call.error) {
+          hadLocalValidationError = true;
+          outputs.push({ callId, ok: false, error: call.error,
+            output: call.error.startsWith('Invalid JSON in cos-mcp block:') ? call.error : `The request was not executed: ${call.error}.` });
           continue;
         }
-      }
-      i += 1;
-      seenCalls.add(callId);
-      if (call.error) {
-        outputs.push({ callId, ok: false, error: call.error,
-          output: call.error.startsWith('Invalid JSON in cos-mcp block:') ? call.error : `The request was not executed: ${call.error}.` });
-        continue;
-      }
-      if (!isListedTool(call) && primeScope && !refreshedMissingPrimeTool) {
-        // Context Mode can turn ON after this document's first Prime catalog
-        // was cached. Refresh once when an actual requested Prime tool is
-        // missing. MAIN still checks live permissions and document authority.
-        refreshedMissingPrimeTool = true;
-        const fresh = await loadGeminiMcpTools(ready, primeScope, true);
+        if (!isListedTool(call) && primeScope && !refreshedMissingPrimeTool) {
+          // Context Mode can turn ON after this document's first Prime catalog
+          // was cached. Refresh once when an actual requested Prime tool is
+          // missing. MAIN still checks live permissions and document authority.
+          refreshedMissingPrimeTool = true;
+          const fresh = await loadGeminiMcpTools(ready, primeScope, true);
+          if (!ready()) return true;
+          if (fresh) tools = fresh;
+        }
+        if (!isListedTool(call)) {
+          hadLocalValidationError = true;
+          outputs.push({ callId, surface: call.surface, name: call.name, ok: false,
+            error: 'tool_not_listed', output: 'The requested tool is not in the current enabled tool catalog.' });
+          continue;
+        }
+        const explicitWait = isExplicitSuspendingWaitCall(call);
+        if (explicitWait && hadLocalValidationError) {
+          outputs.push({
+            callId,
+            surface: call.surface,
+            name: call.name,
+            ok: false,
+            error: 'not_executed_after_prior_failure',
+            output: 'Not executed because an earlier tool call in this turn failed local validation.'
+          });
+          appendSkippedRemainingBlocks(i);
+          break;
+        }
+        const priorCompletedCallIds = explicitWait ? [...serverCompletedCallIds] : null;
+        const reply = await dispatchRequest(call, callId, false, priorCompletedCallIds);
         if (!ready()) return true;
-        if (fresh) tools = fresh;
-      }
-      if (!isListedTool(call)) {
-        outputs.push({ callId, surface: call.surface, name: call.name, ok: false,
-          error: 'tool_not_listed', output: 'The requested tool is not in the current enabled tool catalog.' });
-        continue;
-      }
-      const reply = await dispatchRequest(call, callId);
-      if (!ready()) return true;
-      const result = geminiMcpReplyText(reply);
-      if (!result) {
-        const failure = formatGeminiMcpFailure(callId, call, reply);
-        // Preserve earlier completed results from this batch when a later
-        // response is unavailable. Never classify the later call as success
-        // or replay it from this native document.
-        const hadPrior = outputs.length > 0;
-        if (!hadPrior && !failure.confirmedComplete && !failure.confirmedNotExecuted) {
-          emit({ kind: 'chat_error', text: `Gemini local tool call (${call.surface}.${call.name}) has an unknown outcome: ${failure.detail}. Check GemForge before retrying.` });
+        // HTTP 202 SuspendedTurnBarrier: Main durably owns the wait and pinned prior outputs.
+        // Return cleanly WITHOUT typing raw JSON into Gemini; delivery wakes asynchronously via /activity.
+        if (reply?.status === 202 && reply?.data?.suspended === true && typeof reply.data.barrierId === 'string') {
+          reportGeminiMcpDiag('barrier-suspended', `barrierId=${reply.data.barrierId} prior=${priorCompletedCallIds?.length ?? 0}`, ownerConversation);
           return true;
         }
-        outputs.push(failure.entry);
-        emit({ kind: 'chat_error', text: `Gemini local tool call (${call.surface}.${call.name}): ${failure.outcome}${hadPrior ? ' Preserving prior completed results.' : ''}` });
-        appendSkippedRemainingBlocks(i);
-        break;
+        const result = geminiMcpReplyText(reply);
+        if (!result) {
+          const failure = formatGeminiMcpFailure(callId, call, reply);
+          // Preserve earlier completed results from this batch when a later
+          // response is unavailable. Never classify the later call as success
+          // or replay it from this native document.
+          const hadPrior = outputs.length > 0;
+          if (!hadPrior && !failure.confirmedComplete && !failure.confirmedNotExecuted) {
+            emit({ kind: 'chat_error', text: `Gemini local tool call (${call.surface}.${call.name}) has an unknown outcome: ${failure.detail}. Check GemForge before retrying.` });
+            return true;
+          }
+          outputs.push(failure.entry);
+          emit({ kind: 'chat_error', text: `Gemini local tool call (${call.surface}.${call.name}): ${failure.outcome}${hadPrior ? ' Preserving prior completed results.' : ''}` });
+          appendSkippedRemainingBlocks(i);
+          break;
+        }
+        outputs.push({ callId, surface: call.surface, name: call.name, ...result });
+        serverCompletedCallIds.push(callId);
       }
-      outputs.push({ callId, surface: call.surface, name: call.name, ...result });
     }
     if (blocks.length > GEMINI_MCP_MAX_CALLS) {
       outputs.push({ callId: callIdFor('limit'), ok: false,
@@ -10270,6 +10364,7 @@
     const current = () => alive && conversationId === forId && epoch === forEpoch;
     const approvalCard = currentApprovalCard();
     const sentResult = approvalResult;
+    let activityData = null;
     try {
       const reply = await ask({
         type: 'activity',
@@ -10301,6 +10396,7 @@
       }
       if (!current()) return;
       const data = reply.data;
+      activityData = data;
       refreshGeminiRequestedModelFromReply(forId, reply);
       if (resumeIdentityPending && isGeminiProvider() && data.geminiTranscriptAnchors) {
         pendingGeminiTranscriptAnchors = { conversationId: forId, epoch: forEpoch, anchors: data.geminiTranscriptAnchors,
@@ -10621,11 +10717,381 @@
     // same endpoint while it works, so firing it with `pulling` still set would deadlock
     // the run against the poll that started it.
     if (current() && CLF_DOM.conversationId() === forId) await maybeResumePendingCompaction(forId, forEpoch);
+    if (current() && CLF_DOM.conversationId() === forId && activityData?.pendingMcpBarrier) {
+      await maybeDeliverPendingMcpBarrier(activityData);
+    }
     if (current() && CLF_DOM.conversationId() === forId) maybeRecoverResumeGoalTurn();
     if (current() && CLF_DOM.conversationId() === forId) maybeRecoverDurableGoalTurn();
     // Same reason, same place: this types into the composer and can wait on the page, and it
     // needs the draft this pull just delivered.
     if (current() && CLF_DOM.conversationId() === forId) await maybeSendGoalReply();
+  }
+
+  const deliveringBarrierIds = new Set();
+
+  /**
+   * Single-flight consumer for Main's durable `pendingMcpBarrier` (`phase === 'result_ready'`).
+   *
+   * Claims the assembled barrier result + pinned prior batch outputs from Main, arms a durable
+   * `delivery_intent` BEFORE touching the Gemini composer, delivers the exact `cos-mcp-result`
+   * reply via `CLF_DOM.send`, and reports pre-click abort (`clicked: false`), confirmed receipt
+   * (`clicked: true, sent: true, acceptedUserMessageId`), or post-click `delivery_unknown`
+   * (`clicked: true, sent: false, reason`) with zero auto-replay.
+   */
+  async function maybeDeliverPendingMcpBarrier(data) {
+    if (!isGeminiProvider()) return false;
+    const barrier = data?.pendingMcpBarrier;
+    if (!barrier || typeof barrier !== 'object' || barrier.phase !== 'result_ready') return false;
+    const barrierId = typeof barrier.barrierId === 'string' ? barrier.barrierId.trim() : '';
+    const target = conversationId;
+    const forEpoch = epoch;
+    if (!barrierId || !target || CLF_DOM.conversationId() !== target) return false;
+    if (typeof barrier.conversationId === 'string' && barrier.conversationId && barrier.conversationId !== target) return false;
+    if (deliveringBarrierIds.has(barrierId)) return false;
+
+    const onDocument = () => alive && isGeminiProvider() && epoch === forEpoch &&
+      conversationId === target && CLF_DOM.conversationId() === target;
+    const pageReady = () => onDocument() &&
+      !desktopInputBusy && !modelCatalogBusy && !pluginRefreshBusy && !desktopDecision &&
+      !commandAttempt && !stopRequestedAt && !goalBusy && !nativeBusy && !(job && job.busy) &&
+      CLF_DOM.geminiChatMode?.() !== 'task' &&
+      !CLF_DOM.generating() && pendingTools === 0 &&
+      CLF_DOM.composerVisible() && CLF_DOM.composerWritable() &&
+      !CLF_DOM.hasComposerAttachments();
+
+    if (!pageReady() || CLF_DOM.composerAuthoredText().trim()) return false;
+
+    deliveringBarrierIds.add(barrierId);
+    let deliveryIntentArmed = false;
+    let deliveryAttemptId = '';
+    let sendAttempted = false;
+    let ackSent = false;
+    let draft = null;
+    const abortPreClick = async () => {
+      if (!deliveryIntentArmed || sendAttempted || ackSent) return;
+      ackSent = true;
+      await ask({
+        type: 'mcp_barrier_delivery_abort',
+        barrierId,
+        deliveryAttemptId,
+        clicked: false
+      }).catch(() => undefined);
+    };
+    try {
+      const claimReply = await ask({
+        type: 'mcp_barrier_claim',
+        barrierId,
+        conversationId: target
+      });
+      if (!claimReply?.ok || claimReply.data?.ok !== true || !claimReply.data?.result) {
+        reportGeminiMcpDiag('barrier-claim-refused', `barrierId=${barrierId} err=${claimReply?.data?.error || claimReply?.error || 'claim_failed'}`, target);
+        return false;
+      }
+      if (!pageReady() || CLF_DOM.composerAuthoredText().trim()) return false;
+
+      const claim = claimReply.data;
+      const outputs = [];
+      const priorList = Array.isArray(claim.priorOutputs) ? claim.priorOutputs : [];
+      for (const prior of priorList) {
+        if (!prior || typeof prior.callId !== 'string' || !prior.callId) continue;
+        const parsed = geminiMcpReplyText({
+          ok: prior.status === 200,
+          status: prior.status,
+          data: prior.body
+        });
+        if (parsed) {
+          outputs.push({
+            callId: prior.callId,
+            surface: typeof prior.surface === 'string' ? prior.surface : null,
+            name: typeof prior.name === 'string' ? prior.name : null,
+            ...parsed
+          });
+        } else {
+          outputs.push(
+            formatGeminiMcpFailure(
+              prior.callId,
+              {
+                surface: typeof prior.surface === 'string' ? prior.surface : null,
+                name: typeof prior.name === 'string' ? prior.name : null
+              },
+              { ok: false, status: prior.status, data: prior.body }
+            ).entry
+          );
+        }
+      }
+      const barrierCallId = typeof claim.callId === 'string' && claim.callId
+        ? claim.callId
+        : (typeof barrier.callId === 'string' && barrier.callId ? barrier.callId : barrierId);
+      const barrierParsed = geminiMcpReplyText({
+        ok: true,
+        status: 200,
+        data: claim.result
+      });
+      if (!barrierParsed) {
+        reportGeminiMcpDiag('barrier-format-invalid', `barrierId=${barrierId}`, target);
+        return false;
+      }
+      outputs.push({
+        callId: barrierCallId,
+        surface: typeof claim.surface === 'string' ? claim.surface : 'core',
+        name: typeof claim.name === 'string' ? claim.name : 'agents',
+        ...barrierParsed
+      });
+
+      const fullResponse = fullGeminiMcpResult(outputs);
+      const preserveContextResults = outputs.some(result => result.contextMode === true);
+      const allArchived = outputs.length > 0 && outputs.every(r => Boolean(r?.overflowDocument?.attachmentId));
+      const anyArchived = outputs.some(r => Boolean(r?.overflowDocument?.attachmentId));
+      let payloadText = fullResponse;
+      if (preserveContextResults && (
+        (allArchived && fullResponse.length > 6_144) ||
+        (anyArchived && fullResponse.length > GEMINI_MCP_INLINE_SOFT_LIMIT)
+      )) {
+        const archived = await archivedGeminiMcpResult(outputs);
+        if (archived && archived.length < fullResponse.length) payloadText = archived;
+      }
+      if (payloadText.length > GEMINI_MCP_RESULT_LIMIT) {
+        if (preserveContextResults) {
+          const archived = await archivedGeminiMcpResult(outputs);
+          if (archived) {
+            payloadText = archived;
+          } else {
+            reportGeminiMcpDiag('barrier-context-delivery-blocked', `barrierId=${barrierId} chars=${payloadText.length}`, target);
+            emit({ kind: 'chat_error', text: 'Completed barrier tool results could not be delivered in full. Do not rerun the tools; inspect the recorded results in GemForge.' });
+            return false;
+          }
+        } else {
+          payloadText = boundedGeminiMcpResult(outputs, GEMINI_MCP_FALLBACK_INLINE_LIMIT);
+        }
+      }
+      if (!payloadText || payloadText.length > GEMINI_MCP_RESULT_LIMIT) return false;
+
+      await maybeReassertGeminiModelBeforeSend(
+        target,
+        claim.sourceAssistantTurn?.turnId || null,
+        () => pageReady() && !CLF_DOM.composerAuthoredText().trim()
+      );
+      if (!pageReady() || CLF_DOM.composerAuthoredText().trim()) return false;
+
+      const geminiChatMode = typeof CLF_DOM.geminiChatMode === 'function' ? CLF_DOM.geminiChatMode() : 'chat';
+      if (geminiChatMode === 'task') return false;
+
+      const preSendMessages = CLF_DOM.messages();
+      const priorUserRow = preSendMessages.filter(row => row.role === 'user' && row.node?.isConnected).at(-1) ?? null;
+      const priorAssistantRow = preSendMessages.filter(row => row.role === 'assistant' && row.node?.isConnected).at(-1) ?? null;
+      const priorRowAnchorId = priorUserRow?.id ?? null;
+      const priorAssistantId = priorAssistantRow?.id ?? (claim.sourceAssistantTurn?.messageId || null);
+      const priorAssistantText = priorAssistantRow ? sendText(priorAssistantRow.text) : '';
+
+      deliveryAttemptId = typeof crypto?.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `barrier-${RUN_ID}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+      const intentReply = await ask({
+        type: 'mcp_barrier_delivery_intent',
+        barrierId,
+        conversationId: target,
+        deliveryAttemptId,
+        payloadText,
+        ...(priorRowAnchorId ? { priorRowAnchorId } : {}),
+        geminiChatMode
+      });
+      if (!intentReply?.ok || intentReply.data?.authorized !== true) {
+        reportGeminiMcpDiag('barrier-intent-refused', `barrierId=${barrierId} err=${intentReply?.data?.error || intentReply?.error || 'unauthorized'}`, target);
+        return false;
+      }
+      deliveryIntentArmed = true;
+
+      if (!pageReady() || CLF_DOM.composerAuthoredText().trim()) {
+        await abortPreClick();
+        return false;
+      }
+      if (!CLF_DOM.insertPrompt(payloadText, true)) {
+        await abortPreClick();
+        return false;
+      }
+      draft = CLF_DOM.captureComposerDraft(payloadText, onDocument);
+
+      let acceptedResultUser = null;
+      let sendRefusal = null;
+      const preClickCurrent = () => pageReady() && draft.current();
+      const sent = await CLF_DOM.send({
+        acceptanceTimeoutMs: 15_000,
+        stillCurrent: () => sendAttempted ? onDocument() : preClickCurrent(),
+        explain: why => { sendRefusal = why; },
+        beforeSend: async current => {
+          if (current() !== true || !preClickCurrent()) return false;
+          sendAttempted = true;
+          return true;
+        },
+        onSendClick: () => { sendAttempted = true; },
+        matchesUser: (user, expected) => sendText(user?.text) === sendText(expected),
+        acceptUserReceipt: (user, conversation) => {
+          if (!sendAttempted || !onDocument() ||
+              conversation !== target || !user?.id || !user.node?.isConnected ||
+              (priorRowAnchorId && user.id === priorRowAnchorId) ||
+              sendText(user.text) !== sendText(payloadText) ||
+              (acceptedResultUser && (acceptedResultUser.id !== user.id || acceptedResultUser.node !== user.node))) return false;
+          acceptedResultUser = {
+            id: user.id,
+            turnId: user.turnId || null,
+            node: user.node,
+            at: Date.now(),
+            conversationId: target,
+            priorAssistantId,
+            priorAssistantText,
+            attachmentNames: null,
+            text: sendText(payloadText)
+          };
+          return true;
+        }
+      });
+
+      if (!sendAttempted) {
+        if (draft.current()) await draft.clear().catch(() => undefined);
+        await abortPreClick();
+        reportGeminiMcpDiag('barrier-delivery-aborted', `barrierId=${barrierId} why=${sendRefusal || 'pre_click'}`, target);
+        return false;
+      }
+
+      if (!onDocument()) {
+        ackSent = true;
+        await ask({
+          type: 'mcp_barrier_delivery_ack',
+          barrierId,
+          conversationId: target,
+          deliveryAttemptId,
+          clicked: true,
+          sent: false,
+          reason: 'post_click_document_changed'
+        }).catch(() => undefined);
+        reportGeminiMcpDiag('barrier-delivery-unknown', `barrierId=${barrierId} why=post_click_document_changed`, target);
+        return false;
+      }
+
+      if (!sent || !acceptedResultUser?.id) {
+        if (draft.current()) await draft.clear().catch(() => undefined);
+        const reason = sendRefusal ? `post_click_${sendRefusal}`.slice(0, 120) : 'post_click_receipt_missing';
+        ackSent = true;
+        await ask({
+          type: 'mcp_barrier_delivery_ack',
+          barrierId,
+          conversationId: target,
+          deliveryAttemptId,
+          clicked: true,
+          sent: false,
+          reason
+        }).catch(() => undefined);
+        reportGeminiMcpDiag('barrier-delivery-unknown', `barrierId=${barrierId} why=${reason}`, target);
+        return false;
+      }
+
+      ackSent = true;
+      const ackReply = await ask({
+        type: 'mcp_barrier_delivery_ack',
+        barrierId,
+        conversationId: target,
+        deliveryAttemptId,
+        clicked: true,
+        sent: true,
+        acceptedUserMessageId: acceptedResultUser.id
+      }).catch(() => undefined);
+
+      emit({
+        kind: 'user_message',
+        messageId: acceptedResultUser.id,
+        text: payloadText,
+        authoredNow: true,
+        mcpResult: true
+      });
+      acceptedResultUser.emittedMcpResult = true;
+
+      const commandId = typeof claim.agentCommandId === 'string' && claim.agentCommandId
+        ? claim.agentCommandId
+        : (typeof barrier.agentCommandId === 'string' && barrier.agentCommandId ? barrier.agentCommandId : agentCommandId);
+      if (commandId && onDocument() && ackReply?.ok === true) {
+        if (!agent) {
+          clearGeminiPrimeArmTimer();
+          geminiMcpRole = 'prime';
+          agentCommandId = commandId;
+        }
+        const userCount = CLF_DOM.messages().filter(row => row.role === 'user').length;
+        const prevResultTurn = geminiNativeMcpTurn?.conversationId === target &&
+          geminiNativeMcpTurn.commandId === commandId &&
+          Number.isFinite(geminiNativeMcpTurn.resultTurn)
+          ? geminiNativeMcpTurn.resultTurn
+          : 0;
+        const nextResultTurn = Math.max(prevResultTurn + 1, userCount);
+        const ownerForArm = priorAssistantId
+          ? { conversationId: target, epoch: forEpoch, messageId: priorAssistantId }
+          : null;
+        let armed = ownerForArm
+          ? armGeminiMcpAfterAcceptedResultSend(ownerForArm, commandId, acceptedResultUser, payloadText, nextResultTurn)
+          : false;
+        if (!armed && armGeminiNativeMcpTurn(target, commandId, acceptedResultUser.id, nextResultTurn, null)) {
+          geminiNativeMcpTurn.resultReceipt = {
+            at: acceptedResultUser.at,
+            text: payloadText,
+            turnId: acceptedResultUser.turnId || null,
+            emittedMcpResult: true,
+            priorAssistantId: priorAssistantId || null,
+            priorAssistantText,
+            attachmentNames: null,
+            reproofs: 0
+          };
+          armed = true;
+        }
+        if (armed) {
+          reportGeminiMcpDiag('barrier-armed', `barrierId=${barrierId} turn=${nextResultTurn} rows=${CLF_DOM.messages().length}`, target);
+        } else {
+          const primeReceipt = {
+            at: acceptedResultUser.at,
+            text: sendText(payloadText),
+            priorAssistantId: priorAssistantId || null,
+            priorAssistantText,
+            attachmentReceipt: null,
+            reproofs: 0
+          };
+          const probe = {
+            epoch: forEpoch,
+            conversationId: target,
+            commandId,
+            userMessageId: acceptedResultUser.id,
+            primeReceipt
+          };
+          if (reproveGeminiPrimeUserRemount(probe, CLF_DOM.messages()) &&
+              armGeminiNativeMcpTurn(target, commandId, probe.userMessageId, nextResultTurn, null)) {
+            geminiNativeMcpTurn.primeReceipt = primeReceipt;
+            reportGeminiMcpDiag('barrier-armed', `barrierId=${barrierId} arm=reproved turn=${nextResultTurn}`, target);
+          } else {
+            reportGeminiMcpDiag('barrier-arm-fail', `barrierId=${barrierId} arm=${geminiMcpArmState} rows=${CLF_DOM.messages().length}`, target);
+          }
+        }
+      }
+      reportGeminiMcpDiag('barrier-delivered', `barrierId=${barrierId} chars=${payloadText.length} ack=${ackReply?.ok ? 1 : 0}`, target);
+      return true;
+    } catch {
+      if (deliveryIntentArmed && !ackSent) {
+        if (!sendAttempted) {
+          await abortPreClick();
+        } else {
+          ackSent = true;
+          await ask({
+            type: 'mcp_barrier_delivery_ack',
+            barrierId,
+            conversationId: target,
+            deliveryAttemptId,
+            clicked: true,
+            sent: false,
+            reason: 'post_click_exception'
+          }).catch(() => undefined);
+        }
+      }
+      return false;
+    } finally {
+      draft?.dispose?.();
+      deliveringBarrierIds.delete(barrierId);
+    }
   }
 
   // ------------------------------------------------------- composer control
@@ -14254,7 +14720,7 @@
   function maybeRecoverDurableGoalTurn() {
     const pending = goalConfig && goalConfig.pending;
     if (!pending || !pending.replyId || !pending.turnId || !conversationId) return;
-    if (!goalUsable() || goalConfig?.queuePending || goalBusy || (pending.listenUntil ?? 0) > Date.now()) return;
+    if (!goalUsable() || goalConfig?.queuePending || goalConfig?.unknownOutcome || goalBusy || (pending.listenUntil ?? 0) > Date.now()) return;
     if (CLF_DOM.generating()) {
       goalBusy = true;
       const target = conversationId, forEpoch = epoch, revision = turnProgressRevision;
@@ -14475,12 +14941,23 @@
       // The phase is kept rather than collapsed into `failed`: it names the step that
       // stopped, so the bar draws the run where it ended instead of back at the beginning.
       setGoalPhase('requesting', replyError(reply) || t('content_app_did_not_answer_lower', 'the app did not answer'));
+      // Non-retryable 409 outcomes (including unknown post-click send outcome or in-flight send intent)
+      // must stop immediately instead of spinning the 15s GOAL_RETRY_MS loop.
+      if (
+        (reply?.status === 409 && failure.retryable === false) ||
+        failure.error === 'goal_send_unknown_outcome' ||
+        failure.error === 'goal_send_intent_in_flight'
+      ) {
+        return;
+      }
       // A refused request is not a new pickup episode. Releasing its claim here lets
       // every activity repaint retry immediately, bypassing the existing backoff and
       // even hammering the bridge's own rate limit. Retain custody through the wait;
       // settled refusals wait for a deliberate new ticket/settings change instead.
-      const retryable = failure.retryable === true || (!reply || reply.status === 0) ||
-        reply.status === 429 || (reply.status >= 500 && failure.retryable !== false);
+      const retryable = failure.retryable !== false && (
+        failure.retryable === true || (!reply || reply.status === 0) ||
+        reply.status === 429 || reply.status >= 500
+      );
       if (retryable) {
         goalRetryWaitMs = goalRetryWait();
         setGoalPhase('retrying', replyError(reply) || t('content_app_did_not_answer_lower', 'the app did not answer'));
@@ -14531,11 +15008,32 @@
     const workRevision = turnProgressRevision;
     const onDocument = () => alive && epoch === forEpoch && conversationId === target && CLF_DOM.conversationId() === target;
     if (goalBusy) return;
-    if (goalWasSpent(conversationId, draft.token)) {
+    const spent = goalWasSpent(conversationId, draft.token);
+    if (spent) {
       // The message already crossed the browser's irreversible boundary. A lost ACK may make
       // the app re-offer it, including after a content-script reload; only retry the receipt.
+      const spentMeta = spent && typeof spent === 'object' ? spent : null;
       goalDraft = null;
-      await ask({ type: 'goal_ack', conversationId, token: draft.token }).catch(() => undefined);
+      await ask({
+        type: 'goal_ack',
+        conversationId,
+        token: draft.token,
+        ...(typeof spentMeta?.sendAttemptId === 'string' && spentMeta.sendAttemptId ? { sendAttemptId: spentMeta.sendAttemptId } : {}),
+        ...(spentMeta?.sent === true
+          ? {
+              sent: true,
+              ...(spentMeta.provider === 'gemini' ? { provider: 'gemini' } : {}),
+              ...(typeof spentMeta.messageId === 'string' && spentMeta.messageId ? { messageId: spentMeta.messageId } : {}),
+              ...(Number.isFinite(spentMeta.sentAt) && spentMeta.sentAt > 0 ? { sentAt: spentMeta.sentAt } : {})
+            }
+          : spentMeta?.clicked === true
+            ? {
+                clicked: true,
+                sent: false,
+                ...(typeof spentMeta.reason === 'string' && spentMeta.reason ? { reason: spentMeta.reason } : {})
+              }
+            : { clicked: true, sent: false, reason: 'spent_ack_retry_unverified' })
+      }).catch(() => undefined);
       return;
     }
     if (goalWasSpent(conversationId, `busy:${draft.token}`)) return deferGoalDraftForWork(draft);
@@ -14543,6 +15041,7 @@
     // Chats working at once (#1694): the app says this ready message waits for a slot or ChatGPT's
     // pause. Keep it, untyped, and try again on a later pull.
     if (goalConfig?.slotWait) return;
+    if (goalConfig?.unknownOutcome) return;
     if (!goalUsable()) {
       // Settings are live. Turning Goal Mode off (or removing its key) while OpenRouter is
       // drafting must revoke permission to type the result, even if that result becomes ready
@@ -14665,6 +15164,7 @@
       const sendAttemptId = typeof crypto?.randomUUID === 'function'
         ? crypto.randomUUID()
         : `goal-${RUN_ID}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      let sendIntentArmed = false;
       const sent = await sendSubmittedText(current, true, async sendCurrent => {
         // Off or a replacement task retires this exact token in the app. Re-read it
         // when native Send is ready, including after a delayed React update.
@@ -14678,8 +15178,31 @@
         const ready = allowed?.draft;
         if (!allowed || !ready || ready.token !== draft.token || ready.stage !== 'ready' || ready.reply !== draft.reply ||
             !(allowed.enabled === true || (allowed.own !== true && allowed.objective)) || allowed.hasKey !== true ||
-            allowed.blocked || allowed.queuePending || allowed.slotWait || authorization.data.job?.busy || authorization.data.pendingTools > 0 ||
+            allowed.blocked || allowed.queuePending || allowed.slotWait || allowed.unknownOutcome ||
+            authorization.data.job?.busy || authorization.data.pendingTools > 0 ||
             goalSourceGenerating() || CLF_DOM.generating() || nativeBusy || job?.busy) return false;
+        if (allowed.sendIntentRequired === true) {
+          const intentReply = await ask({
+            type: 'goal_send_intent',
+            conversationId: target,
+            token: draft.token,
+            sendAttemptId,
+            priorRowAnchorId: priorAssistantId || previousGoalUserId || null
+          });
+          if (!intentReply?.ok || intentReply.data?.authorized !== true) return false;
+          sendIntentArmed = true;
+          if (!sendCurrent() || !current()) {
+            await ask({
+              type: 'goal_send_intent_abort',
+              conversationId: target,
+              token: draft.token,
+              sendAttemptId,
+              clicked: false
+            }).catch(() => undefined);
+            sendIntentArmed = false;
+            return false;
+          }
+        }
         // The page inserted this reply, and ChatGPT stores inserted text Markdown-escaped: a raw
         // comparison never matched a reply with `code` or *emphasis*, and its turn never opened.
         rememberUserSend(true);
@@ -14691,24 +15214,74 @@
         goalPrimeReceiptAt = Date.now();
         return true;
       } : null, gemini ? matchesSubmittedBootstrap : matchesSubmittedUser);
-      if (!onDocument() || !sendAttempted) return;
+      if (!sendAttempted) {
+        if (sendIntentArmed) {
+          await ask({
+            type: 'goal_send_intent_abort',
+            conversationId: target,
+            token: draft.token,
+            sendAttemptId,
+            clicked: false
+          }).catch(() => undefined);
+        }
+        return;
+      }
+      if (!onDocument()) {
+        // Post-click SPA navigation or document teardown: NEVER abort send_intent as clicked:false!
+        // Report unconfirmed post-click outcome so Main transitions durably to unknown_outcome.
+        if (goalDraft?.token === draft.token) goalDraft = null;
+        rememberGoalSpent(target, draft.token, {
+          sendAttemptId,
+          clicked: true,
+          sent: false,
+          reason: 'post_click_document_changed'
+        });
+        await ask({
+          type: 'goal_ack',
+          conversationId: target,
+          token: draft.token,
+          sendAttemptId,
+          clicked: true,
+          sent: false,
+          reason: 'post_click_document_changed'
+        }).catch(() => undefined);
+        return;
+      }
       const ownsDraft = goalDraft?.token === draft.token;
       if (ownsDraft) goalDraft = null;
       const geminiSendVerified = gemini && typeof sentGoalUser?.id === 'string' && sentGoalUser.id.length > 0;
       if (!sent || (gemini && !geminiSendVerified)) {
-        if (sent) rememberGoalSpent(target, draft.token);
-        await ask({ type: 'goal_ack', conversationId: target, token: draft.token }).catch(() => undefined);
+        const failReason = sent ? 'gemini_receipt_unverified' : 'post_click_send_unconfirmed';
+        if (sent || sendIntentArmed) {
+          rememberGoalSpent(target, draft.token, {
+            ...(sendIntentArmed ? { sendAttemptId } : {}),
+            clicked: true,
+            sent: false,
+            reason: failReason
+          });
+        }
+        await ask({
+          type: 'goal_ack',
+          conversationId: target,
+          token: draft.token,
+          ...(sendIntentArmed ? { sendAttemptId, clicked: true, sent: false, reason: failReason } : {})
+        }).catch(() => undefined);
         if (ownsDraft) setGoalPhase('sending', t('content_goal_send_failed', 'ChatGPT would not send the message'));
         return;
       }
       // Sending is the irreversible step. Record it before the fallible ACK hop so a lost
       // receipt can never turn the same ready draft into a second user message.
-      rememberGoalSpent(target, draft.token);
       const sentAt = goalPrimeReceiptAt || Date.now();
+      rememberGoalSpent(target, draft.token, {
+        ...(sendIntentArmed || geminiSendVerified ? { sendAttemptId } : {}),
+        sent: true,
+        ...(geminiSendVerified ? { provider: 'gemini', messageId: sentGoalUser.id, sentAt } : {})
+      });
       const ackReply = await ask({
         type: 'goal_ack',
         conversationId: target,
         token: draft.token,
+        ...(sendIntentArmed ? { sent: true, sendAttemptId } : {}),
         ...(geminiSendVerified
           ? {
               reply: draft.reply,
@@ -19684,6 +20257,7 @@
       maybeReassertGeminiModelBeforeSendForTest: maybeReassertGeminiModelBeforeSend,
       geminiModelReassertStateForTest: () => ({ ...geminiModelReassertState }),
       formatGeminiMcpFailureForTest: formatGeminiMcpFailure,
+      maybeDeliverPendingMcpBarrierForTest: maybeDeliverPendingMcpBarrier,
       setActivityWakeForTest: (on) => {
         testActivityWake = on === true;
       }

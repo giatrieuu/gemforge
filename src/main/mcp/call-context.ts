@@ -136,6 +136,91 @@ export interface CallContext {
    * still running and reports it on its own tick, which is usually after the answer.
    */
   bindOnAttribution?: string;
+  /** Additive capability flag: caller extension supports HTTP 202 durable wait barriers. */
+  durableWaitBarrierCapable?: boolean;
+  /** Starting fast-path wait threshold (default 5000ms) before transitioning to HTTP 202 suspend. */
+  durableWaitFastPathMs?: number;
+  /** Set by `agents` tool when an explicit wait barrier exceeded fast-path and should suspend via HTTP 202. */
+  durableBarrierDirective?: DurableWaitBarrierDirective | null;
+  /** Proactive error slices attached to an exec_command result; ReadLedger updates ONLY after delivery_confirmed. */
+  proactiveErrorSlices?: ProactiveErrorSliceDelivery[];
+}
+
+export type DurableWaitBarrierMode = 'any' | 'all_targets' | 'all_terminal';
+
+export interface DurableWaitBarrierDirective {
+  action: 'wait' | 'spawn' | 'message';
+  runId: string;
+  mode: DurableWaitBarrierMode;
+  targets: string[];
+  timeoutMs: number;
+  coalesceMs: number;
+  urgentPreempt: boolean;
+  /** Summary text of the already-committed spawn/message prefix before waiting. */
+  prefixText?: string;
+  prefixStructured?: Record<string, unknown>;
+}
+
+export interface ProactiveErrorSliceDelivery {
+  virtualPath: string;
+  startLine: number;
+  endLine: number;
+  sha256: string;
+  compileTimeRevisionVerified: boolean;
+}
+
+const requestBarrierCapabilities = new Map<string, { durableWaitBarrierCapable: boolean; durableWaitFastPathMs: number }>();
+const requestBarrierDirectives = new Map<string, DurableWaitBarrierDirective>();
+const requestProactiveSlices = new Map<string, ProactiveErrorSliceDelivery[]>();
+
+export function registerRequestBarrierCapabilities(
+  requestId: string,
+  options: { durableWaitBarrierCapable: boolean; durableWaitFastPathMs?: number }
+): void {
+  requestBarrierCapabilities.set(requestId, {
+    durableWaitBarrierCapable: options.durableWaitBarrierCapable,
+    durableWaitFastPathMs: options.durableWaitFastPathMs ?? 5_000
+  });
+}
+
+export function consumeRequestBarrierCapabilities(
+  requestId: string | null | undefined
+): { durableWaitBarrierCapable: boolean; durableWaitFastPathMs: number } | null {
+  if (!requestId) return null;
+  const entry = requestBarrierCapabilities.get(requestId) ?? null;
+  if (entry) requestBarrierCapabilities.delete(requestId);
+  return entry;
+}
+
+export function recordRequestBarrierDirective(requestId: string | null | undefined, directive: DurableWaitBarrierDirective | null | undefined): void {
+  if (!requestId || !directive) return;
+  requestBarrierDirectives.set(requestId, directive);
+}
+
+export function takeRequestBarrierDirective(requestId: string | null | undefined): DurableWaitBarrierDirective | null {
+  if (!requestId) return null;
+  const entry = requestBarrierDirectives.get(requestId) ?? null;
+  if (entry) requestBarrierDirectives.delete(requestId);
+  return entry;
+}
+
+export function recordRequestProactiveSlices(requestId: string | null | undefined, slices: ProactiveErrorSliceDelivery[] | undefined): void {
+  if (!requestId || !slices || slices.length === 0) return;
+  requestProactiveSlices.set(requestId, slices);
+}
+
+export function takeRequestProactiveSlices(requestId: string | null | undefined): ProactiveErrorSliceDelivery[] {
+  if (!requestId) return [];
+  const entry = requestProactiveSlices.get(requestId) ?? [];
+  if (entry.length > 0) requestProactiveSlices.delete(requestId);
+  return entry;
+}
+
+export function clearRequestBarrierSideChannels(requestId: string | null | undefined): void {
+  if (!requestId) return;
+  requestBarrierCapabilities.delete(requestId);
+  requestBarrierDirectives.delete(requestId);
+  requestProactiveSlices.delete(requestId);
 }
 
 const storage = new AsyncLocalStorage<CallContext>();

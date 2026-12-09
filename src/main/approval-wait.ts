@@ -65,6 +65,19 @@ interface Wait {
 }
 
 const waits = new Map<string, Wait>();
+/** Listeners notified whenever a chat enters, exits, or updates an approval-card wait. */
+const approvalWaitListeners = new Set<(conversationId: string) => void>();
+
+export function onApprovalWaitChange(listener: (conversationId: string) => void): () => void {
+  approvalWaitListeners.add(listener);
+  return () => { approvalWaitListeners.delete(listener); };
+}
+
+function notifyApprovalWaitChange(conversationId: string): void {
+  for (const listener of [...approvalWaitListeners]) {
+    try { listener(conversationId); } catch { /* Listener errors must never block approval tracking. */ }
+  }
+}
 /** The episode a page last reported answered, kept for `APPROVAL_GONE_MS` in case the card was only redrawn. */
 const answered = new Map<string, { wait: Wait; at: number; anchor: { seq: number; time: number } | null }>();
 /** Completed approval-card wait intervals per chat so turn rotation counts only active model work. */
@@ -160,6 +173,7 @@ export async function noteApprovalCard(
     recordCompletedWait(conversationId, wait.since, endedAt);
     deps.log(`bridge: ${conversationId} no longer shows ChatGPT's tool approval card`);
     try { deps.changed?.(); } catch { /* The list is reread on the next push. */ }
+    notifyApprovalWaitChange(conversationId);
     // Only an answer seen on the page itself rewrites the row; a page that stopped reporting
     // says nothing about the card.
     const anchor = waiting ? null : await wait.row;
@@ -188,6 +202,7 @@ export async function noteApprovalCard(
     waits.set(conversationId, wait);
     deps.log(`bridge: ${conversationId} shows the same tool approval card again; it was redrawn, not answered`);
     try { deps.changed?.(); } catch { /* The list is reread on the next push. */ }
+    notifyApprovalWaitChange(conversationId);
     if (before.anchor && wait.sessionId) await deps.record(wait.sessionId, wait.progressId, APPROVAL_WAITING_TEXT, before.anchor).catch(() => null);
   }
   if (!wait) {
@@ -195,6 +210,7 @@ export async function noteApprovalCard(
     waits.set(conversationId, wait);
     deps.log(`bridge: ${conversationId} waits for the user to answer ChatGPT's tool approval card`);
     try { deps.changed?.(); } catch { /* The list is reread on the next push. */ }
+    notifyApprovalWaitChange(conversationId);
   }
   wait.seenAt = now;
   if (deps.changed) {
@@ -210,6 +226,7 @@ export async function noteApprovalCard(
         const left = current.seenAt + APPROVAL_FRESH_MS - Date.now();
         if (left > 0) { arm(left); return; }
         try { deps.changed?.(); } catch { /* as above */ }
+        notifyApprovalWaitChange(conversationId);
       }, delay);
       current.stale.unref?.();
     };
@@ -277,6 +294,7 @@ export function settleApprovalAnswer(conversationId: string, token: string, outc
   const answer = waits.get(conversationId)?.answer;
   if (!answer || answer.token !== token || answer.outcome !== null) return false;
   answer.outcome = outcome;
+  notifyApprovalWaitChange(conversationId);
   return true;
 }
 

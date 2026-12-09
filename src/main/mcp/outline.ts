@@ -5,10 +5,15 @@
  */
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import type { TreeCursor } from '@lezer/common';
+import { performance } from 'node:perf_hooks';
+import type { PartialParse, Tree } from '@lezer/common';
 
 const requireLezer = createRequire(import.meta.url);
-type LezerParser = { parse(text: string): { cursor(): TreeCursor }; configure?(config: Record<string, unknown>): LezerParser };
+type LezerParser = {
+  parse(text: string): Tree;
+  startParse?(text: string): PartialParse;
+  configure?(config: Record<string, unknown>): LezerParser;
+};
 const parserCache = new Map<string, LezerParser>();
 function lazyParser(pkg: string, dialect?: string): LezerParser {
   const key = dialect ? `${pkg}:${dialect}` : pkg;
@@ -23,10 +28,16 @@ function lazyParser(pkg: string, dialect?: string): LezerParser {
 
 const MAX_SIGNATURE_CHARS = 160;
 const SHORT_FILE_LINES = 40;
-const MAX_OUTLINE_SYMBOLS = 240;
+const MAX_STRUCTURAL_OUTLINE_ROWS = 240;
+const MAX_OUTLINE_SYMBOLS = 2_000;
+const MAX_AST_DEPTH = 64;
+const DEFAULT_PARSE_BUDGET_MS = 12;
+const STRUCTURAL_OUTLINE_BUDGET_MS = 50;
+const PARSE_ADVANCE_CHECK_INTERVAL = 200;
+const MAX_TARGET_LINES = 32;
 
 interface LangSpec {
-  parse(text: string): { cursor(): TreeCursor };
+  getParser(): LezerParser;
   topNodes: ReadonlySet<string>;
   containerBodies: ReadonlyMap<string, ReadonlySet<string>>;
   isMarkdown?: boolean;
@@ -36,7 +47,7 @@ const JS_MEMBERS = new Set([
   'MethodDeclaration', 'PropertyDeclaration', 'PropertySignature', 'MethodSignature',
   'CallSignature', 'ConstructSignature', 'IndexSignature', 'StaticBlock'
 ]);
-const JS_SPEC: Omit<LangSpec, 'parse'> = {
+const JS_SPEC: Omit<LangSpec, 'getParser'> = {
   topNodes: new Set([
     'ExportDeclaration', 'FunctionDeclaration', 'ClassDeclaration', 'InterfaceDeclaration',
     'TypeAliasDeclaration', 'EnumDeclaration', 'NamespaceDeclaration', 'ModuleDeclaration',
@@ -51,7 +62,7 @@ const JS_SPEC: Omit<LangSpec, 'parse'> = {
 };
 
 const PY_SPEC: LangSpec = {
-  parse: text => lazyParser('@lezer/python').parse(text),
+  getParser: () => lazyParser('@lezer/python'),
   topNodes: new Set(['FunctionDefinition', 'ClassDefinition', 'DecoratedStatement']),
   containerBodies: new Map([
     ['Body', new Set(['FunctionDefinition', 'ClassDefinition', 'DecoratedStatement'])]
@@ -59,7 +70,7 @@ const PY_SPEC: LangSpec = {
 };
 
 const RUST_SPEC: LangSpec = {
-  parse: text => lazyParser('@lezer/rust').parse(text),
+  getParser: () => lazyParser('@lezer/rust'),
   topNodes: new Set([
     'FunctionItem', 'StructItem', 'EnumItem', 'TraitItem', 'ImplItem',
     'TypeItem', 'ModItem', 'ConstItem', 'StaticItem', 'MacroDefinition'
@@ -70,13 +81,16 @@ const RUST_SPEC: LangSpec = {
 };
 
 const GO_SPEC: LangSpec = {
-  parse: text => lazyParser('@lezer/go').parse(text),
-  topNodes: new Set(['FunctionDeclaration', 'MethodDeclaration', 'TypeDeclaration', 'ConstDeclaration', 'VarDeclaration']),
+  getParser: () => lazyParser('@lezer/go'),
+  topNodes: new Set([
+    'FunctionDecl', 'MethodDecl', 'TypeDecl', 'ConstDecl', 'VarDecl',
+    'FunctionDeclaration', 'MethodDeclaration', 'TypeDeclaration', 'ConstDeclaration', 'VarDeclaration'
+  ]),
   containerBodies: new Map()
 };
 
 const CPP_SPEC: LangSpec = {
-  parse: text => lazyParser('@lezer/cpp').parse(text),
+  getParser: () => lazyParser('@lezer/cpp'),
   topNodes: new Set([
     'FunctionDefinition', 'ClassSpecifier', 'StructSpecifier', 'EnumSpecifier',
     'NamespaceDefinition', 'TemplateDeclaration', 'TypeDefinition', 'AliasDeclaration'
@@ -87,7 +101,7 @@ const CPP_SPEC: LangSpec = {
 };
 
 const JAVA_SPEC: LangSpec = {
-  parse: text => lazyParser('@lezer/java').parse(text),
+  getParser: () => lazyParser('@lezer/java'),
   topNodes: new Set([
     'ClassDeclaration', 'InterfaceDeclaration', 'EnumDeclaration',
     'RecordDeclaration', 'AnnotationTypeDeclaration'
@@ -100,7 +114,7 @@ const JAVA_SPEC: LangSpec = {
 };
 
 const MD_SPEC: LangSpec = {
-  parse: text => lazyParser('@lezer/markdown').parse(text),
+  getParser: () => lazyParser('@lezer/markdown'),
   topNodes: new Set([
     'ATXHeading1', 'ATXHeading2', 'ATXHeading3', 'ATXHeading4', 'ATXHeading5', 'ATXHeading6',
     'SetextHeading1', 'SetextHeading2'
@@ -116,12 +130,12 @@ function specForPath(virtualPath: string): LangSpec | null {
     case '.tsx':
     case '.mts':
     case '.cts':
-      return { parse: text => lazyParser('@lezer/javascript', 'ts jsx').parse(text), ...JS_SPEC };
+      return { getParser: () => lazyParser('@lezer/javascript', 'ts jsx'), ...JS_SPEC };
     case '.js':
     case '.jsx':
     case '.mjs':
     case '.cjs':
-      return { parse: text => lazyParser('@lezer/javascript', 'jsx').parse(text), ...JS_SPEC };
+      return { getParser: () => lazyParser('@lezer/javascript', 'jsx'), ...JS_SPEC };
     case '.py':
     case '.pyi':
       return PY_SPEC;
@@ -219,7 +233,7 @@ function fallbackOutline(text: string): string[] {
   const lines = text.split(/\r?\n/);
   const rows: string[] = [];
   const headerRe = /^(?:#{1,6}\s+\S|"(?:[^"\\]|\\.)+"\s*:|(?:export\s+|pub\s+|public\s+|private\s+|protected\s+|async\s+|def\s+|func\s+|fn\s+|function\s+|class\s+|struct\s+|interface\s+|type\s+|enum\s+|module\s+|namespace\s+))/;
-  for (let i = 0; i < lines.length && rows.length < MAX_OUTLINE_SYMBOLS; i++) {
+  for (let i = 0; i < lines.length && rows.length < MAX_STRUCTURAL_OUTLINE_ROWS; i++) {
     const line = lines[i]!;
     if (!line || line.length > 300) continue;
     const trimmed = line.trim();
@@ -246,6 +260,33 @@ function appendCapped(rows: readonly string[], header: string, maxChars: number)
     emitted++;
   }
   return out.join('\n');
+}
+
+function parseWithBudget(
+  spec: LangSpec,
+  text: string,
+  budgetMs: number,
+  started = performance.now()
+): { tree: Tree | null; timedOut: boolean } {
+  if (budgetMs <= 0) return { tree: null, timedOut: true };
+  try {
+    const parser = spec.getParser();
+    if (typeof parser.startParse !== 'function') {
+      return { tree: parser.parse(text), timedOut: false };
+    }
+    const parse = parser.startParse(text);
+    let steps = 0;
+    for (;;) {
+      const tree = parse.advance();
+      if (tree !== null) return { tree, timedOut: false };
+      steps++;
+      if (steps % PARSE_ADVANCE_CHECK_INTERVAL === 0 && performance.now() - started >= budgetMs) {
+        return { tree: null, timedOut: true };
+      }
+    }
+  } catch {
+    return { tree: null, timedOut: false };
+  }
 }
 
 /**
@@ -275,57 +316,61 @@ export function extractStructuralOutline(
   const rows: string[] = [];
 
   if (spec) {
-    const tree = spec.parse(text);
-    const cursor = tree.cursor();
-    const visitMembers = (bodyFrom: number, bodyTo: number, allowed: ReadonlySet<string>): void => {
-      if (!cursor.firstChild()) return;
-      do {
-        if (rows.length >= MAX_OUTLINE_SYMBOLS) break;
-        if (cursor.from < bodyFrom || cursor.to > bodyTo) continue;
-        if (!allowed.has(cursor.name)) continue;
-        const startLine = lineOf(starts, cursor.from);
-        const endLine = lineOf(starts, Math.max(cursor.from, cursor.to - 1));
-        const sig = compactSignature(text.slice(cursor.from, cursor.to), false);
-        if (!sig) continue;
-        const span = startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`;
-        rows.push(`  ${span}: ${sig}`);
-      } while (cursor.nextSibling());
-      cursor.parent();
-    };
+    const { tree } = parseWithBudget(spec, text, STRUCTURAL_OUTLINE_BUDGET_MS);
+    if (tree) {
+      const cursor = tree.cursor();
+      const visitMembers = (bodyFrom: number, bodyTo: number, allowed: ReadonlySet<string>): void => {
+        if (!cursor.firstChild()) return;
+        do {
+          if (rows.length >= MAX_STRUCTURAL_OUTLINE_ROWS) break;
+          if (cursor.from < bodyFrom || cursor.to > bodyTo) continue;
+          if (!allowed.has(cursor.name)) continue;
+          const startLine = lineOf(starts, cursor.from);
+          const endLine = lineOf(starts, Math.max(cursor.from, cursor.to - 1));
+          const sig = compactSignature(text.slice(cursor.from, cursor.to), false);
+          if (!sig) continue;
+          const span = startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`;
+          rows.push(`  ${span}: ${sig}`);
+        } while (cursor.nextSibling());
+        cursor.parent();
+      };
 
-    const inspectContainer = (): void => {
-      if (spec.containerBodies.size === 0 || !cursor.firstChild()) return;
-      do {
-        const memberSet = spec.containerBodies.get(cursor.name);
-        if (memberSet) {
-          visitMembers(cursor.from, cursor.to, memberSet);
-        } else if (cursor.name === 'ClassDeclaration' || cursor.name === 'InterfaceDeclaration' ||
-            cursor.name === 'ClassDefinition' || cursor.name === 'FunctionDeclaration' ||
-            cursor.name === 'ClassSpecifier' || cursor.name === 'StructSpecifier') {
-          inspectContainer();
-        }
-      } while (cursor.nextSibling());
-      cursor.parent();
-    };
+      const inspectContainer = (depth = 0): void => {
+        if (depth >= MAX_AST_DEPTH || rows.length >= MAX_STRUCTURAL_OUTLINE_ROWS) return;
+        if (spec.containerBodies.size === 0 || !cursor.firstChild()) return;
+        do {
+          if (rows.length >= MAX_STRUCTURAL_OUTLINE_ROWS) break;
+          const memberSet = spec.containerBodies.get(cursor.name);
+          if (memberSet) {
+            visitMembers(cursor.from, cursor.to, memberSet);
+          } else if (cursor.name === 'ClassDeclaration' || cursor.name === 'InterfaceDeclaration' ||
+              cursor.name === 'ClassDefinition' || cursor.name === 'FunctionDeclaration' ||
+              cursor.name === 'ClassSpecifier' || cursor.name === 'StructSpecifier') {
+            inspectContainer(depth + 1);
+          }
+        } while (cursor.nextSibling());
+        cursor.parent();
+      };
 
-    if (cursor.firstChild()) {
-      do {
-        if (rows.length >= MAX_OUTLINE_SYMBOLS) break;
-        if (!spec.topNodes.has(cursor.name)) continue;
-        const startLine = lineOf(starts, cursor.from);
-        const endLine = lineOf(starts, Math.max(cursor.from, cursor.to - 1));
-        const raw = text.slice(cursor.from, cursor.to);
-        const sig = compactSignature(raw, spec.isMarkdown === true);
-        if (!sig) continue;
-        // Skip noisy unexported trivial single-line const/let assignments in JS/TS/Go if non-function.
-        if (!spec.isMarkdown && (cursor.name === 'VariableDeclaration' || cursor.name === 'LexicalDeclaration') &&
-            endLine === startLine && !sig.includes('=>') && !sig.includes('function')) {
-          continue;
-        }
-        const span = startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`;
-        rows.push(`${span}: ${sig}`);
-        if (!spec.isMarkdown) inspectContainer();
-      } while (cursor.nextSibling());
+      if (cursor.firstChild()) {
+        do {
+          if (rows.length >= MAX_STRUCTURAL_OUTLINE_ROWS) break;
+          if (!spec.topNodes.has(cursor.name)) continue;
+          const startLine = lineOf(starts, cursor.from);
+          const endLine = lineOf(starts, Math.max(cursor.from, cursor.to - 1));
+          const raw = text.slice(cursor.from, cursor.to);
+          const sig = compactSignature(raw, spec.isMarkdown === true);
+          if (!sig) continue;
+          // Skip noisy unexported trivial single-line const/let assignments in JS/TS/Go if non-function.
+          if (!spec.isMarkdown && (cursor.name === 'VariableDeclaration' || cursor.name === 'LexicalDeclaration') &&
+              endLine === startLine && !sig.includes('=>') && !sig.includes('function')) {
+            continue;
+          }
+          const span = startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`;
+          rows.push(`${span}: ${sig}`);
+          if (!spec.isMarkdown) inspectContainer(1);
+        } while (cursor.nextSibling());
+      }
     }
   }
 
@@ -336,4 +381,316 @@ export function extractStructuralOutline(
   }
   const header = `[outline: ${totalLines} lines, ${totalBytes} bytes, ${finalRows.length} symbol(s) — pass paths:["${virtualPath}:start-end"] for implementation]`;
   return appendCapped(finalRows, header, budget);
+}
+
+export interface EnclosingSymbolSlice {
+  startLine: number;
+  endLine: number;
+  signatureLine: number | null;
+  symbolKind: string | null;
+  truncatedLargeBody: boolean;
+  lines: Array<{ startLine: number; endLine: number }>;
+  timedOut?: boolean;
+}
+
+interface SymbolSpan {
+  startLine: number;
+  endLine: number;
+  signatureLine: number;
+  symbolKind: string;
+}
+
+const WRAPPER_NODES = new Set(['ExportDeclaration', 'DecoratedStatement', 'TemplateDeclaration']);
+const CONTAINER_DECL_NODES = new Set([
+  'ClassDeclaration', 'InterfaceDeclaration', 'EnumDeclaration', 'NamespaceDeclaration', 'ModuleDeclaration',
+  'ClassDefinition', 'ImplItem', 'TraitItem', 'ModItem', 'StructItem', 'EnumItem',
+  'ClassSpecifier', 'StructSpecifier', 'NamespaceDefinition', 'RecordDeclaration'
+]);
+const SINGLE_LINE_FIELD_NODES = new Set([
+  'PropertyDeclaration', 'PropertySignature', 'FieldDeclaration', 'PropertyName', 'ConstantDeclaration', 'Declaration'
+]);
+
+function mergeLineRanges(
+  ranges: ReadonlyArray<{ startLine: number; endLine: number }>
+): Array<{ startLine: number; endLine: number }> {
+  if (ranges.length === 0) return [];
+  const sorted = [...ranges].sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
+  const merged: Array<{ startLine: number; endLine: number }> = [{ ...sorted[0]! }];
+  for (let i = 1; i < sorted.length; i++) {
+    const next = sorted[i]!;
+    const current = merged[merged.length - 1]!;
+    if (next.startLine <= current.endLine + 1) {
+      if (next.endLine > current.endLine) current.endLine = next.endLine;
+    } else {
+      merged.push({ ...next });
+    }
+  }
+  return merged;
+}
+
+function collectSymbolSpans(
+  text: string,
+  starts: readonly number[],
+  spec: LangSpec,
+  budgetMs: number
+): { timedOut: boolean; spans: SymbolSpan[] } {
+  const spans: SymbolSpan[] = [];
+  if (spec.isMarkdown) return { timedOut: false, spans };
+
+  const started = performance.now();
+  const parsed = parseWithBudget(spec, text, budgetMs, started);
+  if (parsed.timedOut || !parsed.tree) {
+    return { timedOut: parsed.timedOut, spans: [] };
+  }
+
+  const cursor = parsed.tree.cursor();
+  let visited = 0;
+  let walkTimedOut = false;
+
+  const checkWalkBudget = (): boolean => {
+    if (walkTimedOut) return true;
+    visited++;
+    if (visited % PARSE_ADVANCE_CHECK_INTERVAL === 0 && performance.now() - started >= budgetMs) {
+      walkTimedOut = true;
+      return true;
+    }
+    return false;
+  };
+
+  const canAddSpan = (): boolean => !walkTimedOut && spans.length < MAX_OUTLINE_SYMBOLS;
+
+  const spanOfCurrent = (): { startLine: number; endLine: number } => ({
+    startLine: lineOf(starts, cursor.from),
+    endLine: lineOf(starts, Math.max(cursor.from, cursor.to - 1))
+  });
+
+  const inspectMembers = (bodyFrom: number, bodyTo: number, allowed: ReadonlySet<string>, depth: number): void => {
+    if (depth >= MAX_AST_DEPTH || !canAddSpan() || !cursor.firstChild()) return;
+    do {
+      if (checkWalkBudget() || !canAddSpan()) break;
+      if (cursor.from < bodyFrom || cursor.to > bodyTo) continue;
+      if (!allowed.has(cursor.name)) continue;
+      const outer = spanOfCurrent();
+      if (WRAPPER_NODES.has(cursor.name)) {
+        visitWrappedNode(outer.startLine, outer.endLine, allowed, depth + 1);
+        continue;
+      }
+      if (SINGLE_LINE_FIELD_NODES.has(cursor.name) && outer.startLine === outer.endLine) {
+        continue;
+      }
+      spans.push({
+        startLine: outer.startLine,
+        endLine: outer.endLine,
+        signatureLine: outer.startLine,
+        symbolKind: cursor.name
+      });
+      if (CONTAINER_DECL_NODES.has(cursor.name)) {
+        inspectContainer(depth + 1);
+      }
+    } while (cursor.nextSibling());
+    cursor.parent();
+  };
+
+  const inspectContainer = (depth: number): void => {
+    if (depth >= MAX_AST_DEPTH || !canAddSpan() || spec.containerBodies.size === 0 || !cursor.firstChild()) return;
+    do {
+      if (checkWalkBudget() || !canAddSpan()) break;
+      const memberSet = spec.containerBodies.get(cursor.name);
+      if (memberSet) {
+        inspectMembers(cursor.from, cursor.to, memberSet, depth + 1);
+      } else if (CONTAINER_DECL_NODES.has(cursor.name)) {
+        inspectContainer(depth + 1);
+      }
+    } while (cursor.nextSibling());
+    cursor.parent();
+  };
+
+  const visitWrappedNode = (
+    outerStartLine: number,
+    outerEndLine: number,
+    allowedInner: ReadonlySet<string>,
+    depth: number
+  ): void => {
+    if (depth >= MAX_AST_DEPTH || !canAddSpan()) return;
+    let matchedInner = false;
+    if (cursor.firstChild()) {
+      do {
+        if (checkWalkBudget() || !canAddSpan()) break;
+        if (!allowedInner.has(cursor.name)) continue;
+        matchedInner = true;
+        const inner = spanOfCurrent();
+        spans.push({
+          startLine: outerStartLine,
+          endLine: Math.max(outerEndLine, inner.endLine),
+          signatureLine: inner.startLine,
+          symbolKind: cursor.name
+        });
+        if (CONTAINER_DECL_NODES.has(cursor.name)) {
+          inspectContainer(depth + 1);
+        }
+      } while (cursor.nextSibling());
+      cursor.parent();
+    }
+    if (!matchedInner && canAddSpan()) {
+      spans.push({
+        startLine: outerStartLine,
+        endLine: outerEndLine,
+        signatureLine: outerStartLine,
+        symbolKind: cursor.name
+      });
+    }
+  };
+
+  if (cursor.firstChild()) {
+    do {
+      if (checkWalkBudget() || !canAddSpan()) break;
+      if (!spec.topNodes.has(cursor.name)) continue;
+      const outer = spanOfCurrent();
+      if (WRAPPER_NODES.has(cursor.name)) {
+        visitWrappedNode(outer.startLine, outer.endLine, spec.topNodes, 1);
+        continue;
+      }
+      spans.push({
+        startLine: outer.startLine,
+        endLine: outer.endLine,
+        signatureLine: outer.startLine,
+        symbolKind: cursor.name
+      });
+      if (CONTAINER_DECL_NODES.has(cursor.name)) {
+        inspectContainer(1);
+      }
+    } while (cursor.nextSibling());
+  }
+
+  if (walkTimedOut) {
+    return { timedOut: true, spans: [] };
+  }
+  return { timedOut: false, spans };
+}
+
+/**
+ * Extracts tightest enclosing structural symbol line ranges for one or more 1-based target lines.
+ * - Blocks <= `maxWholeBlockLines` (default 80) return the full enclosing declaration.
+ * - Blocks > `maxWholeBlockLines` return signature + head lines (`startLine..startLine+5`)
+ *   plus merged `±fallbackWindowRadius` (default 18) windows around each target line.
+ * - Unsupported extensions, timed-out parses, or top-level lines outside declarations return merged `±fallbackWindowRadius` windows.
+ */
+export function extractEnclosingSymbolRanges(
+  virtualPath: string,
+  text: string,
+  targetLines: readonly number[],
+  options?: { maxWholeBlockLines?: number; fallbackWindowRadius?: number; budgetMs?: number }
+): EnclosingSymbolSlice | null {
+  if (!text || targetLines.length === 0) return null;
+  const starts = buildLineStarts(text);
+  const totalLines = text.charCodeAt(text.length - 1) === 10 ? starts.length - 1 : starts.length;
+  if (totalLines <= 0) return null;
+
+  const uniqueTargets = new Set<number>();
+  for (const n of targetLines) {
+    if (typeof n === 'number' && Number.isFinite(n) && Math.floor(n) >= 1) {
+      uniqueTargets.add(Math.min(totalLines, Math.floor(n)));
+      if (uniqueTargets.size >= MAX_TARGET_LINES) break;
+    }
+  }
+  const normalizedTargets = [...uniqueTargets].sort((a, b) => a - b);
+  if (normalizedTargets.length === 0) return null;
+
+  const maxWholeBlockLines = Math.max(1, Math.floor(options?.maxWholeBlockLines ?? 80));
+  const fallbackWindowRadius = Math.max(0, Math.floor(options?.fallbackWindowRadius ?? 18));
+  const budgetMs = options?.budgetMs !== undefined && Number.isFinite(options.budgetMs)
+    ? Math.max(0, options.budgetMs)
+    : DEFAULT_PARSE_BUDGET_MS;
+
+  const spec = specForPath(virtualPath);
+  const collected = spec ? collectSymbolSpans(text, starts, spec, budgetMs) : { timedOut: false, spans: [] as SymbolSpan[] };
+  const spans = collected.spans;
+  if (spans.length > 1) {
+    let alreadySorted = true;
+    for (let i = 1; i < spans.length; i++) {
+      if (spans[i]!.startLine < spans[i - 1]!.startLine) {
+        alreadySorted = false;
+        break;
+      }
+    }
+    if (!alreadySorted) {
+      spans.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
+    }
+  }
+
+  const rawRanges: Array<{ startLine: number; endLine: number }> = [];
+  let primarySymbol: SymbolSpan | null = null;
+  let truncatedLargeBody = false;
+
+  // Sweep-line over startLine-sorted spans and sorted targetLines (O(S + T * nestingDepth)).
+  let spanIdx = 0;
+  let activeSpans: SymbolSpan[] = [];
+
+  for (const targetLine of normalizedTargets) {
+    while (spanIdx < spans.length && spans[spanIdx]!.startLine <= targetLine) {
+      const candidate = spans[spanIdx]!;
+      spanIdx++;
+      if (candidate.endLine >= targetLine) {
+        activeSpans.push(candidate);
+      }
+    }
+    if (activeSpans.length > 0) {
+      let writeIdx = 0;
+      for (let i = 0; i < activeSpans.length; i++) {
+        const s = activeSpans[i]!;
+        if (s.endLine >= targetLine) {
+          activeSpans[writeIdx++] = s;
+        }
+      }
+      activeSpans.length = writeIdx;
+    }
+
+    let best: SymbolSpan | null = null;
+    for (const span of activeSpans) {
+      if (!best) {
+        best = span;
+        continue;
+      }
+      const spanLen = span.endLine - span.startLine;
+      const bestLen = best.endLine - best.startLine;
+      if (spanLen < bestLen || (spanLen === bestLen && span.startLine > best.startLine)) {
+        best = span;
+      }
+    }
+
+    if (best) {
+      if (!primarySymbol) primarySymbol = best;
+      const blockLines = best.endLine - best.startLine + 1;
+      if (blockLines <= maxWholeBlockLines) {
+        rawRanges.push({ startLine: best.startLine, endLine: best.endLine });
+      } else {
+        truncatedLargeBody = true;
+        rawRanges.push({
+          startLine: best.startLine,
+          endLine: Math.min(best.endLine, best.startLine + 5)
+        });
+        rawRanges.push({
+          startLine: Math.max(best.startLine, targetLine - fallbackWindowRadius),
+          endLine: Math.min(best.endLine, targetLine + fallbackWindowRadius)
+        });
+      }
+    } else {
+      rawRanges.push({
+        startLine: Math.max(1, targetLine - fallbackWindowRadius),
+        endLine: Math.min(totalLines, targetLine + fallbackWindowRadius)
+      });
+    }
+  }
+
+  const lines = mergeLineRanges(rawRanges);
+  if (lines.length === 0) return null;
+  return {
+    startLine: lines[0]!.startLine,
+    endLine: lines[lines.length - 1]!.endLine,
+    signatureLine: primarySymbol ? primarySymbol.signatureLine : null,
+    symbolKind: primarySymbol ? primarySymbol.symbolKind : null,
+    truncatedLargeBody,
+    lines,
+    ...(collected.timedOut ? { timedOut: true } : {})
+  };
 }

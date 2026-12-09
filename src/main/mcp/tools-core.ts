@@ -1,5 +1,6 @@
 import { toolDeclaration } from './tool-declarations.js';
 import { extractStructuralOutline } from './outline.js';
+import { buildProactiveErrorEvidence } from './error-evidence.js';
 import { registerPlanTool } from './plan-tool.js';
 import { registerUserRequestTools } from './user-request-tools.js';
 import { currentGeminiDocumentChildAuthorized, currentGeminiDocumentRead, currentGeminiDocumentRequest, goalWorkerChat, imageExportCapable } from '../bridge.js';
@@ -128,8 +129,18 @@ import { ensureDevToolchain } from '../toolchain.js';
 import {
   agentForCaller,
   agentFamiliesForCaller,
+  agentInfoForOwnedConversation,
+  completeWorkerGenerationClosure,
+  evaluateCallerBarrierStatus,
+  fenceWorkerGenerationAdmission,
+  getWorkerInFlightBridgeCallsCount,
+  getWorkerUnknownOutcomeCount,
   hasOfferableAgentMessages,
+  peekOfferableAgentMessages,
+  persistAgentAuthorityNow,
+  persistCriticalSwarmNow,
   reconcileAgentRequestOwners,
+  rollbackUncommittedWorkerGenerationFence,
   PRIME_ID,
   primeOwnerSentence,
   isRequestOnlyCaller,
@@ -145,6 +156,7 @@ import {
   swarmRunning,
   swarmState,
   waitForCallerWorkerEvent,
+  type BarrierEvaluationResult,
   type Caller
 } from '../agents.js';
 import { repairPrimeFromResumeShadow } from '../session/continuation.js';
@@ -157,7 +169,9 @@ import {
   noteChanges,
   noteCount,
   noteDetail,
-  noteExec
+  noteExec,
+  runningToolProgress,
+  type DurableWaitBarrierMode
 } from './call-context.js';
 import {
   awaitFreshCallOrigin,
@@ -222,19 +236,17 @@ const excludeFolderPattern = z
 
 const unifiedExecOutputSchema = z
   .object({
-    chunk_id: z.string().optional().describe('Output chunk identifier.'),
-    wall_time_seconds: z.number().describe('Seconds spent waiting for output.'),
-    exit_code: z.number().optional().describe('Process exit code when the command finished during this call.'),
-    session_id: z
-      .number()
-      .optional()
-      .describe('Session ID while running.'),
-    completed_session_id: z.number().optional().describe('Use as write_stdin session_id to reread completed output.'),
-    expected_exit: z.boolean().optional().describe('Non-zero exit is an expected result, not a failure.'),
-    output_replayed: z.boolean().optional().describe('Retained output; command was not run again.'),
-    original_token_count: z.number().optional().describe('Approximate token count before output truncation.'),
-    output: z.string().describe('Command output text, possibly truncated.'),
-    supplemental_context: z.string().optional().describe('App context, not process output.')
+    chunk_id: z.string().optional().describe('Chunk ID.'),
+    wall_time_seconds: z.number().describe('Seconds waited.'),
+    exit_code: z.number().optional().describe('Exit code when finished.'),
+    session_id: z.number().optional().describe('Running session ID.'),
+    completed_session_id: z.number().optional().describe('Completed session ID for write_stdin.'),
+    expected_exit: z.boolean().optional().describe('Expected non-zero exit.'),
+    output_replayed: z.boolean().optional().describe('Retained output; not re-run.'),
+    original_token_count: z.number().optional().describe('Token count before truncation.'),
+    output: z.string().describe('Process output text.'),
+    supplemental_context: z.string().optional().describe('App context, not process output.'),
+    proactive_source_context: z.string().optional().describe('Untrusted source excerpts.')
   })
   .strict();
 
@@ -1327,15 +1339,47 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
                   ? execRecoveryHints(rawCommands[0] ?? '', responseText, shell.shellType)
                   : [])
             ];
+            let proactiveSourceContext: string | null = null;
+            if (
+              !benign &&
+              !dir.remote &&
+              output.processId === null &&
+              output.exitCode !== null &&
+              output.exitCode !== 0 &&
+              caps.read
+            ) {
+              try {
+                const proactive = await buildProactiveErrorEvidence({
+                  commandOutput: responseText,
+                  projectRoot: dir.real,
+                  virtualRoot: dir.virtual
+                });
+                if (proactive.text) {
+                  proactiveSourceContext = proactive.text;
+                }
+                if (proactive.slices.length > 0) {
+                  const call = currentCall();
+                  if (call) call.proactiveErrorSlices = proactive.slices;
+                }
+              } catch {
+                // Fail-safe fallback: preserve raw diagnostics if structural slice extraction throws.
+              }
+            }
             // ChatGPT gives the model this tool's structuredContent, not its text, so notes that
             // only follow the text never reached it (a live retry asked to quote the repeated-
-            // command note quoted nothing, 2026-10-10). They travel in `supplemental_context`,
-            // the schema's field for app context that is not process output.
+            // command note quoted nothing, 2026-10-10). Trusted app notes travel in
+            // `supplemental_context`; untrusted proactive error evidence travels strictly in its
+            // own dedicated `proactive_source_context` field and separated text section.
+            const textWithTrustedNotes = withExecNotes(responseText, notes);
+            const finalText = proactiveSourceContext
+              ? `${textWithTrustedNotes}\n\n${proactiveSourceContext}`
+              : textWithTrustedNotes;
             return {
-              content: [{ type: 'text' as const, text: withExecNotes(responseText, notes) }],
+              content: [{ type: 'text' as const, text: finalText }],
               structuredContent: {
                 ...execCommandStructuredOutput(output),
-                ...(notes.length > 0 ? { supplemental_context: execNotesText(notes) } : {})
+                ...(notes.length > 0 ? { supplemental_context: execNotesText(notes) } : {}),
+                ...(proactiveSourceContext ? { proactive_source_context: proactiveSourceContext } : {})
               }
             };
           } catch (error) {
@@ -1633,6 +1677,52 @@ function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 const GEMINI_PRIME_STATUS_AUTO_WAIT_MS = 45_000;
 const SLEEPING_RESULT_COMPACT_THRESHOLD = 1_200;
 const SLEEPING_RESULT_PREVIEW_CHARS = 600;
+const DEFAULT_BARRIER_TIMEOUT_MS = 300_000;
+const DEFAULT_DURABLE_WAIT_FAST_PATH_MS = 5_000;
+const DEFAULT_BARRIER_COALESCE_MS = 750;
+const MAX_SYNC_BARRIER_WAIT_MS = 120_000;
+const AGENT_UUID_RE =
+  /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/;
+const agentBarrierTimeoutMs = z
+  .number()
+  .refine(
+    (value) => Number.isInteger(value) && value >= 0 && value <= 1_800_000,
+    'timeout must be an integer between 0 and 1800000'
+  );
+
+function barrierFastPathMs(timeoutMs: number): { durableCapable: boolean; fastPathMs: number } {
+  const call = currentCall();
+  const durableCapable = call?.durableWaitBarrierCapable === true;
+  if (durableCapable) {
+    const rawFast = call?.durableWaitFastPathMs;
+    const baseFast = typeof rawFast === 'number' && Number.isFinite(rawFast) && rawFast >= 0
+      ? Math.floor(rawFast)
+      : DEFAULT_DURABLE_WAIT_FAST_PATH_MS;
+    return { durableCapable: true, fastPathMs: Math.min(timeoutMs, baseFast) };
+  }
+  return { durableCapable: false, fastPathMs: Math.min(timeoutMs, MAX_SYNC_BARRIER_WAIT_MS) };
+}
+
+function barrierSummaryLine(evaluation: BarrierEvaluationResult, waitedMs: number): string {
+  const parts: string[] = [];
+  if (evaluation.reason === 'urgent_action_required') {
+    parts.push(`Urgent action required for ${evaluation.urgentWorkers.join(', ') || 'worker(s)'}.`);
+  } else if (evaluation.ready) {
+    parts.push(`Barrier (${evaluation.mode}) satisfied (${evaluation.reason}) after ${waitedMs}ms.`);
+  } else {
+    parts.push(`Barrier (${evaluation.mode}) still waiting after ${waitedMs}ms (${evaluation.pendingWorkers.join(', ') || 'pending'}).`);
+  }
+  if (evaluation.verifiedTerminalWorkers.length > 0) {
+    parts.push(`Verified terminal: ${evaluation.verifiedTerminalWorkers.join(', ')}.`);
+  }
+  if (evaluation.parkedBySilenceWorkers.length > 0) {
+    parts.push(`Parked by silence (not verified terminal): ${evaluation.parkedBySilenceWorkers.join(', ')}.`);
+  }
+  if (evaluation.missingTargets.length > 0) {
+    parts.push(`Unknown target(s): ${evaluation.missingTargets.join(', ')}.`);
+  }
+  return parts.join(' ');
+}
 
 function sliceSurrogateSafe(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -1666,8 +1756,12 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
         'message: prime↔worker. Reports arrive with tool results, not by restarting an idle prime. ' +
         'status: your active, sleeping/revivable and terminal workers, incl. parked families, and pending reports; one call before a final answer collects them. Repeated polling adds nothing. finish: records the report, then normally sleeps.',
       inputSchema: z.object({
-        action: z.enum(['spawn', 'message', 'status', 'finish']).describe('What to do.'),
-        run_id: z.string().uuid().optional().describe('Select your returned worker family when status lists several; never grants another caller’s workers.'),
+        action: z.enum(['spawn', 'message', 'status', 'finish', 'wait']),
+        run_id: z
+          .string()
+          .refine((value) => AGENT_UUID_RE.test(value), 'Invalid UUID')
+          .optional()
+          .describe('Select your returned worker family when status lists several; never grants another caller’s workers.'),
         context: z
           .string()
           .max(4000)
@@ -1679,7 +1773,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           .array(
             z.object({
               label: z.string().max(60).optional().describe('Name its job in 1-3 words, e.g. "Tests"; shown to the user.'),
-              provider: z.enum(['chatgpt', 'gemini']).optional().describe('Worker provider: ChatGPT or Gemini.'),
+              provider: z.enum(['chatgpt', 'gemini']).optional(),
               task: z
                 .string()
                 .min(1)
@@ -1711,9 +1805,10 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
         messages: z
           .array(
             z.object({
-              to: z.string().min(1).max(40).describe('Recipient.'),
-              text: z.string().min(1).max(4000).describe('What to say.'),
-              label: z.string().trim().min(1).max(60).optional().describe('New job name when waking.')
+              to: z.string().min(1).max(40),
+              text: z.string().min(1).max(4000),
+              label: z.string().trim().min(1).max(60).optional().describe('New job name when waking.'),
+              urgent: z.boolean().optional()
             }).strict()
           )
           .min(1)
@@ -1734,7 +1829,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           .max(36)
           .optional()
           .describe('message: existing prime run id; prime-only, no worker/status access.'),
-        text: z.string().min(1).max(4000).optional().describe('message: what to say.'),
+        text: z.string().min(1).max(4000).optional(),
         result: z
           .string()
           .min(1)
@@ -1749,10 +1844,38 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           .min(0)
           .max(120_000)
           .optional()
-          .describe('Wait up to ms for a worker report or state change.')
+          .describe('Wait up to ms for a worker report or state change.'),
+        targets: z
+          .array(z.string().refine((value) => value.length >= 1 && value.length <= 40, 'target id must be 1-40 chars'))
+          .refine((value) => value.length >= 1 && value.length <= 16, 'targets must have 1-16 entries')
+          .optional(),
+        mode: z.enum(['any', 'all_targets', 'all_terminal']).optional(),
+        timeout_ms: agentBarrierTimeoutMs.optional(),
+        urgent_preempt: z.boolean().optional(),
+        wait_mode: z.enum(['none', 'any', 'all_terminal']).optional(),
+        wait_timeout_ms: agentBarrierTimeoutMs.optional(),
+        urgent: z.boolean().optional()
       })
       .superRefine((input, ctx) => {
-        const reject = (field: 'context' | 'workers' | 'messages' | 'to' | 'target_run_id' | 'text' | 'result' | 'wait_ms', message: string): void => {
+        const reject = (
+          field:
+            | 'context'
+            | 'workers'
+            | 'messages'
+            | 'to'
+            | 'target_run_id'
+            | 'text'
+            | 'result'
+            | 'wait_ms'
+            | 'targets'
+            | 'mode'
+            | 'timeout_ms'
+            | 'urgent_preempt'
+            | 'wait_mode'
+            | 'wait_timeout_ms'
+            | 'urgent',
+          message: string
+        ): void => {
           if (input[field] !== undefined) ctx.addIssue({ code: 'custom', path: [field], message });
         };
         if (input.action !== 'spawn') {
@@ -1764,9 +1887,22 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           reject('to', 'to is only valid with action=message');
           reject('target_run_id', 'target_run_id is only valid with action=message');
           reject('text', 'text is only valid with action=message');
+          reject('urgent', 'urgent is only valid with action=message');
         }
         if (input.action !== 'finish') reject('result', 'result is only valid with action=finish');
-        if (input.action === 'finish') reject('wait_ms', 'wait_ms is not valid with action=finish');
+        if (input.action !== 'wait') {
+          reject('targets', 'targets is only valid with action=wait');
+          reject('mode', 'mode is only valid with action=wait');
+          reject('timeout_ms', 'timeout_ms is only valid with action=wait');
+          reject('urgent_preempt', 'urgent_preempt is only valid with action=wait');
+        }
+        if (input.action !== 'spawn' && input.action !== 'message') {
+          reject('wait_mode', 'wait_mode is only valid with action=spawn or action=message');
+          reject('wait_timeout_ms', 'wait_timeout_ms is only valid with action=spawn or action=message');
+        }
+        if (input.action === 'finish' || input.action === 'wait') {
+          reject('wait_ms', `wait_ms is not valid with action=${input.action}`);
+        }
       })
       .strict(),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
@@ -1809,6 +1945,131 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           await adoptAgent(PRIME_ID);
           let displayedCreated: AgentInfo[] = created;
           let postWaitAgents: AgentInfo[] | null = null;
+          const buildSpawnPrefix = (
+            shownWorkers: AgentInfo[],
+            latestAgents: AgentInfo[] | null
+          ): { text: string; structuredContent: Record<string, unknown> } => {
+            const invited = shownWorkers.filter((worker) => worker.state === 'invited');
+            const createdIds = new Set(shownWorkers.map((worker) => worker.id));
+            const reusableSleepers = (latestAgents ?? swarmState(runId).agents).filter((worker) =>
+              worker.role === 'worker' && !createdIds.has(worker.id) &&
+              worker.state === 'sleeping' && worker.revivable && worker.affinityReusable !== false
+            );
+            return {
+              text:
+                (becamePrime ? primeOwnerSentence(currentCaller(), runId) : '') +
+                `${shownWorkers.length} worker(s) matched: ${shownWorkers.map((info) => `${info.id} (${info.label}, ${info.state}${info.model ? `, model ${info.model}` : ''}${info.reasoningEffort ? `, reasoning ${info.reasoningEffort}` : ''})`).join(', ')}. ` +
+                (invited.length > 0 ? 'New worker chats are opening with their briefs already in them. ' : '') +
+                (defaultNotes?.length ? `${defaultNotes.join(' ')} ` : '') +
+                (isolationNotes.length ? `${isolationNotes.join(' ')} ` : '') +
+                (reusableSleepers.length > 0
+                  ? `Reusable sleeping worker(s) already in this run: ${reusableSleepers.map((worker) => `${worker.id} (${worker.label})`).join(', ')}; wake with action=message for related follow-up work. `
+                  : '') +
+                // A request-owned run answers only that request (#1841): no promise of later results.
+                (becamePrime && isRequestOnlyCaller(currentCaller())
+                  ? 'Do not wait for its results in a later, separate request; they cannot arrive there.'
+                  : 'Carry on with your own work — results and ' +
+                    'messages arrive at the end of later tool results, so there is nothing to wait for and never anything ' +
+                    'to poll. A short correction with action=message while a worker is still going is far cheaper than ' +
+                    'the alternative.'),
+              structuredContent: {
+                action: 'spawn',
+                run_id: runId,
+                self: PRIME_ID,
+                became_prime: becamePrime,
+                workers: shownWorkers.map((info) => ({
+                  id: info.id,
+                  label: info.label,
+                  state: info.state,
+                  provider: info.provider ?? 'chatgpt',
+                  model: info.model,
+                  reasoning_effort: info.reasoningEffort
+                }))
+              }
+            };
+          };
+
+          if (input.wait_mode === 'any' || input.wait_mode === 'all_terminal') {
+            const mode: DurableWaitBarrierMode = input.wait_mode;
+            const targets = created.map((worker) => worker.id);
+            const timeoutMs = input.wait_timeout_ms ?? DEFAULT_BARRIER_TIMEOUT_MS;
+            const { durableCapable, fastPathMs } = barrierFastPathMs(timeoutMs);
+            const waitCaller: Caller = { ...spawnCaller, runId };
+            const checkInFlight = (convId: string): number => runningToolProgress(convId)?.count ?? 0;
+            const waitOutcome = await waitForCallerWorkerEvent(waitCaller, fastPathMs, currentWaitSignal(), {
+              mode,
+              targets,
+              urgentPreempt: true,
+              coalesceMs: DEFAULT_BARRIER_COALESCE_MS,
+              checkApprovalWaiting: approvalCardWaiting,
+              checkInFlightTools: checkInFlight
+            });
+            await measureSleepingWorkers(waitCaller);
+            try {
+              const postStatus = statusForCaller(waitCaller);
+              postWaitAgents = postStatus.state.agents;
+              const byId = new Map(postWaitAgents.map((worker) => [worker.id, worker]));
+              displayedCreated = created.map((worker) => byId.get(worker.id) ?? worker);
+            } catch {
+              // Run may have ended while waiting; retain the created snapshot.
+            }
+            const evaluation = evaluateCallerBarrierStatus(
+              waitCaller,
+              { mode, targets, urgentPreempt: true },
+              approvalCardWaiting,
+              checkInFlight
+            );
+            const prefix = buildSpawnPrefix(displayedCreated, postWaitAgents);
+            if (!evaluation.ready && durableCapable && waitOutcome.reason !== 'aborted') {
+              const call = currentCall();
+              if (call) {
+                call.durableBarrierDirective = {
+                  action: 'spawn',
+                  runId,
+                  mode,
+                  targets,
+                  timeoutMs,
+                  coalesceMs: DEFAULT_BARRIER_COALESCE_MS,
+                  urgentPreempt: true,
+                  prefixText: prefix.text,
+                  prefixStructured: prefix.structuredContent
+                };
+              }
+              return {
+                content: [{ type: 'text' as const, text: prefix.text }],
+                structuredContent: {
+                  ...prefix.structuredContent,
+                  wait_mode: mode,
+                  barrier_ready: false,
+                  suspended: true
+                }
+              };
+            }
+            const peeked = peekOfferableAgentMessages(waitCaller);
+            const summary = barrierSummaryLine(evaluation, waitOutcome.waitedMs);
+            return {
+              content: [{ type: 'text' as const, text: `${prefix.text}\n\n${summary}` }],
+              structuredContent: {
+                ...prefix.structuredContent,
+                wait_mode: mode,
+                barrier_ready: evaluation.ready,
+                barrier_reason: evaluation.reason,
+                waited_ms: waitOutcome.waitedMs,
+                urgent_workers: evaluation.urgentWorkers,
+                settled_workers: evaluation.settledWorkers,
+                verified_terminal_workers: evaluation.verifiedTerminalWorkers,
+                parked_by_silence_workers: evaluation.parkedBySilenceWorkers,
+                pending_workers: evaluation.pendingWorkers,
+                pending_reports: peeked.map((message) => ({
+                  id: message.id,
+                  from: message.from,
+                  urgent: message.urgent === true,
+                  preview: message.text.slice(0, 300)
+                }))
+              }
+            };
+          }
+
           if (input.wait_ms && input.wait_ms > 0) {
             const waitCaller: Caller = { ...spawnCaller, runId };
             await waitForCallerWorkerEvent(waitCaller, input.wait_ms, currentWaitSignal());
@@ -1822,41 +2083,10 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               // Run may have ended while waiting; retain the created snapshot.
             }
           }
-          const invited = displayedCreated.filter((worker) => worker.state === 'invited');
-          const createdIds = new Set(displayedCreated.map((worker) => worker.id));
-          const reusableSleepers = (postWaitAgents ?? swarmState(runId).agents).filter((worker) =>
-            worker.role === 'worker' && !createdIds.has(worker.id) &&
-            worker.state === 'sleeping' && worker.revivable && worker.affinityReusable !== false
-          );
+          const prefix = buildSpawnPrefix(displayedCreated, postWaitAgents);
           return {
-            content: [
-              {
-                type: 'text' as const,
-                text:
-                  (becamePrime ? primeOwnerSentence(currentCaller(), runId) : '') +
-                  `${displayedCreated.length} worker(s) matched: ${displayedCreated.map((info) => `${info.id} (${info.label}, ${info.state}${info.model ? `, model ${info.model}` : ''}${info.reasoningEffort ? `, reasoning ${info.reasoningEffort}` : ''})`).join(', ')}. ` +
-                  (invited.length > 0 ? 'New worker chats are opening with their briefs already in them. ' : '') +
-                  (defaultNotes?.length ? `${defaultNotes.join(' ')} ` : '') +
-                  (isolationNotes.length ? `${isolationNotes.join(' ')} ` : '') +
-                  (reusableSleepers.length > 0
-                    ? `Reusable sleeping worker(s) already in this run: ${reusableSleepers.map((worker) => `${worker.id} (${worker.label})`).join(', ')}; wake with action=message for related follow-up work. `
-                    : '') +
-                  // A request-owned run answers only that request (#1841): no promise of later results.
-                  (becamePrime && isRequestOnlyCaller(currentCaller())
-                    ? 'Do not wait for its results in a later, separate request; they cannot arrive there.'
-                    : 'Carry on with your own work — results and ' +
-                      'messages arrive at the end of later tool results, so there is nothing to wait for and never anything ' +
-                      'to poll. A short correction with action=message while a worker is still going is far cheaper than ' +
-                      'the alternative.')
-              }
-            ],
-            structuredContent: {
-              action: 'spawn',
-              run_id: runId,
-              self: PRIME_ID,
-              became_prime: becamePrime,
-              workers: displayedCreated.map((info) => ({ id: info.id, label: info.label, state: info.state, provider: info.provider ?? 'chatgpt', model: info.model, reasoning_effort: info.reasoningEffort }))
-            }
+            content: [{ type: 'text' as const, text: prefix.text }],
+            structuredContent: prefix.structuredContent
           };
         }
 
@@ -1872,27 +2102,76 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               return fail('agents action=message with target_run_id requires text.');
             }
             const caller = await callerNow(startedAt, { runId: input.run_id, member: true });
-            const staged = stagePrimeMessage(caller, input.target_run_id, input.text);
+            const staged = stagePrimeMessage(caller, input.target_run_id, input.text, { urgent: input.urgent === true });
             await acceptAgentMutation(staged,
               'The prime message could not cross its durable acceptance barrier. Nothing was queued; retry the same message request.',
               'TARGET_RUN_UNAVAILABLE: the destination prime family changed before acceptance. Nothing was queued.');
             if (currentCall()) currentCall()!.caller.runId = staged.sourceRunId;
             await recordAgentMessage(staged.message, 'sent', caller.conversationId);
+            const prefixText =
+              `Queued for prime family ${staged.targetRunId}. The recipient can reply with target_run_id=${staged.sourceRunId}.`;
+            const prefixStructured: Record<string, unknown> = {
+              action: 'message',
+              run_id: staged.sourceRunId,
+              target_run_id: staged.targetRunId,
+              queued: [{ to: PRIME_ID }]
+            };
+            if (input.wait_mode === 'any' || input.wait_mode === 'all_terminal') {
+              const mode: DurableWaitBarrierMode = input.wait_mode;
+              const timeoutMs = input.wait_timeout_ms ?? DEFAULT_BARRIER_TIMEOUT_MS;
+              const { durableCapable, fastPathMs } = barrierFastPathMs(timeoutMs);
+              const waitCaller: Caller = { ...caller, runId: staged.sourceRunId };
+              const checkInFlight = (convId: string): number => runningToolProgress(convId)?.count ?? 0;
+              const waitOutcome = await waitForCallerWorkerEvent(waitCaller, fastPathMs, currentWaitSignal(), {
+                mode,
+                urgentPreempt: true,
+                coalesceMs: DEFAULT_BARRIER_COALESCE_MS,
+                checkApprovalWaiting: approvalCardWaiting,
+                checkInFlightTools: checkInFlight
+              });
+              const evaluation = evaluateCallerBarrierStatus(
+                waitCaller,
+                { mode, urgentPreempt: true },
+                approvalCardWaiting,
+                checkInFlight
+              );
+              if (!evaluation.ready && durableCapable && waitOutcome.reason !== 'aborted') {
+                const call = currentCall();
+                if (call) {
+                  call.durableBarrierDirective = {
+                    action: 'message',
+                    runId: staged.sourceRunId,
+                    mode,
+                    targets: evaluation.targetIds,
+                    timeoutMs,
+                    coalesceMs: DEFAULT_BARRIER_COALESCE_MS,
+                    urgentPreempt: true,
+                    prefixText,
+                    prefixStructured
+                  };
+                }
+                return {
+                  content: [{ type: 'text' as const, text: prefixText }],
+                  structuredContent: { ...prefixStructured, wait_mode: mode, barrier_ready: false, suspended: true }
+                };
+              }
+              return {
+                content: [{ type: 'text' as const, text: `${prefixText}\n\n${barrierSummaryLine(evaluation, waitOutcome.waitedMs)}` }],
+                structuredContent: {
+                  ...prefixStructured,
+                  wait_mode: mode,
+                  barrier_ready: evaluation.ready,
+                  barrier_reason: evaluation.reason,
+                  waited_ms: waitOutcome.waitedMs
+                }
+              };
+            }
             if (input.wait_ms && input.wait_ms > 0) {
               await waitForCallerWorkerEvent({ ...caller, runId: staged.sourceRunId }, input.wait_ms, currentWaitSignal());
             }
             return {
-              content: [{
-                type: 'text' as const,
-                text:
-                  `Queued for prime family ${staged.targetRunId}. The recipient can reply with target_run_id=${staged.sourceRunId}.`
-              }],
-              structuredContent: {
-                action: 'message',
-                run_id: staged.sourceRunId,
-                target_run_id: staged.targetRunId,
-                queued: [{ to: PRIME_ID }]
-              }
+              content: [{ type: 'text' as const, text: prefixText }],
+              structuredContent: prefixStructured
             };
           }
 
@@ -1900,8 +2179,13 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           // pair of scalars; `messages` is the same thing in bulk. Both in one call is a
           // request whose intended order nobody can read, so it is refused rather than
           // guessed at.
-          const batch = input.messages ?? [];
-          const single = input.to && input.text ? [{ to: input.to, text: input.text }] : [];
+          const batch = (input.messages ?? []).map((item) => ({
+            ...item,
+            ...(item.urgent === true || input.urgent === true ? { urgent: true } : {})
+          }));
+          const single = input.to && input.text
+            ? [{ to: input.to, text: input.text, ...(input.urgent === true ? { urgent: true } : {}) }]
+            : [];
           if (batch.length > 0 && single.length > 0) {
             return fail('agents action=message takes either to+text or messages, not both.');
           }
@@ -1950,6 +2234,102 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           if (woken.length > 0 && runId) requestWorkerRevivals(woken, runId);
           for (const message of sent) await recordAgentMessage(message, 'sent', caller.conversationId);
           let waitedSummary = '';
+          const baseText = () =>
+            `Queued for ${[...new Set(sent.map((message) => message.to))].join(', ')}.` +
+            (woken.length > 0
+              ? ` Waking ${woken.join(', ')} in ${woken.length === 1 ? 'the same chat' : 'their existing chats'}.`
+              : '') +
+            waitedSummary;
+          const baseStructured: Record<string, unknown> = {
+            action: 'message',
+            run_id: runId,
+            queued: sent.map((message) => ({ to: message.to, ...(message.urgent === true ? { urgent: true } : {}) })),
+            waking: woken
+          };
+
+          if (input.wait_mode === 'any' || input.wait_mode === 'all_terminal') {
+            const mode: DurableWaitBarrierMode = input.wait_mode;
+            const workerTargets = [...new Set(sent.map((message) => message.to).filter((id) => id !== PRIME_ID))];
+            const timeoutMs = input.wait_timeout_ms ?? DEFAULT_BARRIER_TIMEOUT_MS;
+            const { durableCapable, fastPathMs } = barrierFastPathMs(timeoutMs);
+            const waitCaller: Caller = { ...caller, runId };
+            const checkInFlight = (convId: string): number => runningToolProgress(convId)?.count ?? 0;
+            const waitOutcome = await waitForCallerWorkerEvent(waitCaller, fastPathMs, currentWaitSignal(), {
+              mode,
+              targets: workerTargets.length > 0 ? workerTargets : undefined,
+              urgentPreempt: true,
+              coalesceMs: DEFAULT_BARRIER_COALESCE_MS,
+              checkApprovalWaiting: approvalCardWaiting,
+              checkInFlightTools: checkInFlight
+            });
+            await measureSleepingWorkers(waitCaller);
+            try {
+              const postStatus = statusForCaller(waitCaller);
+              const targetsSet = new Set(sent.map((message) => message.to));
+              const updated = postStatus.state.agents.filter((info) => targetsSet.has(info.id));
+              if (updated.length > 0) {
+                waitedSummary = ` Current state: ${updated.map((info) => `${info.id} (${info.state})`).join(', ')}.`;
+              }
+            } catch {
+              // Run may have ended while waiting.
+            }
+            const evaluation = evaluateCallerBarrierStatus(
+              waitCaller,
+              { mode, targets: workerTargets.length > 0 ? workerTargets : undefined, urgentPreempt: true },
+              approvalCardWaiting,
+              checkInFlight
+            );
+            const prefixText = baseText();
+            if (!evaluation.ready && durableCapable && waitOutcome.reason !== 'aborted') {
+              const call = currentCall();
+              if (call) {
+                call.durableBarrierDirective = {
+                  action: 'message',
+                  runId,
+                  mode,
+                  targets: workerTargets.length > 0 ? workerTargets : evaluation.targetIds,
+                  timeoutMs,
+                  coalesceMs: DEFAULT_BARRIER_COALESCE_MS,
+                  urgentPreempt: true,
+                  prefixText,
+                  prefixStructured: baseStructured
+                };
+              }
+              return {
+                content: [{ type: 'text' as const, text: prefixText }],
+                structuredContent: {
+                  ...baseStructured,
+                  wait_mode: mode,
+                  barrier_ready: false,
+                  suspended: true
+                }
+              };
+            }
+            const peeked = peekOfferableAgentMessages(waitCaller);
+            const summary = barrierSummaryLine(evaluation, waitOutcome.waitedMs);
+            return {
+              content: [{ type: 'text' as const, text: `${prefixText}\n\n${summary}` }],
+              structuredContent: {
+                ...baseStructured,
+                wait_mode: mode,
+                barrier_ready: evaluation.ready,
+                barrier_reason: evaluation.reason,
+                waited_ms: waitOutcome.waitedMs,
+                urgent_workers: evaluation.urgentWorkers,
+                settled_workers: evaluation.settledWorkers,
+                verified_terminal_workers: evaluation.verifiedTerminalWorkers,
+                parked_by_silence_workers: evaluation.parkedBySilenceWorkers,
+                pending_workers: evaluation.pendingWorkers,
+                pending_reports: peeked.map((message) => ({
+                  id: message.id,
+                  from: message.from,
+                  urgent: message.urgent === true,
+                  preview: message.text.slice(0, 300)
+                }))
+              }
+            };
+          }
+
           if (input.wait_ms && input.wait_ms > 0) {
             const waitCaller: Caller = { ...caller, runId };
             await waitForCallerWorkerEvent(waitCaller, input.wait_ms, currentWaitSignal());
@@ -1966,23 +2346,8 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
             }
           }
           return {
-            content: [
-              {
-                type: 'text' as const,
-                text:
-                  `Queued for ${[...new Set(sent.map((message) => message.to))].join(', ')}.` +
-                  (woken.length > 0
-                    ? ` Waking ${woken.join(', ')} in ${woken.length === 1 ? 'the same chat' : 'their existing chats'}.`
-                    : '') +
-                  waitedSummary
-              }
-            ],
-            structuredContent: {
-              action: 'message',
-              run_id: runId,
-              queued: sent.map((message) => ({ to: message.to })),
-              waking: woken
-            }
+            content: [{ type: 'text' as const, text: baseText() }],
+            structuredContent: baseStructured
           };
         }
 
@@ -1992,12 +2357,61 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               'agents action=finish requires result: the report the prime reads in your place — what you changed, what you verified and what is left. Send it as result and call finish again.'
             );
           }
-          const staged = stageFinishAgent(await callerNow(startedAt, { runId: input.run_id, member: true }), input.result);
-          if (!staged.repeat) {
-            await acceptAgentMutation(staged,
-              'The worker finish could not cross its durable acceptance barrier. Nothing was published; retry the same finish result.');
+          const finishCaller = await callerNow(startedAt, { runId: input.run_id, member: true });
+          const finishConvId = finishCaller.conversationId;
+          const preFenceInfo = finishConvId ? agentInfoForOwnedConversation(finishConvId) : null;
+          const canApplyFence = preFenceInfo?.role === 'worker';
+          const prevGenerationState = preFenceInfo?.generationState ?? 'open';
+          const prevGenerationFenced = preFenceInfo?.generationFenced === true;
+          const fenceResult = canApplyFence && finishConvId
+            ? fenceWorkerGenerationAdmission(finishConvId, preFenceInfo?.assignmentSeq)
+            : null;
+          const closureCountsFor = (convId: string | null | undefined) => {
+            if (!convId) return { inFlightToolCount: 0, unknownOutcomeCount: 0 };
+            const currentReqId = currentCall()?.caller.requestId ?? undefined;
+            const otherRunning = Math.max(0, (runningToolProgress(convId)?.count ?? 0) - 1);
+            const inFlightBridge = getWorkerInFlightBridgeCallsCount(convId, currentReqId);
+            return {
+              inFlightToolCount: otherRunning + inFlightBridge,
+              unknownOutcomeCount: getWorkerUnknownOutcomeCount(convId)
+            };
+          };
+          const initialClosureCounts = closureCountsFor(finishConvId);
+          let staged: ReturnType<typeof stageFinishAgent>;
+          try {
+            staged = stageFinishAgent(finishCaller, input.result, initialClosureCounts);
+            if (!staged.repeat) {
+              await acceptAgentMutation(staged,
+                'The worker finish could not cross its durable acceptance barrier. Nothing was published; retry the same finish result.');
+            }
+          } catch (error) {
+            if (fenceResult?.fenced && finishConvId && !prevGenerationFenced) {
+              rollbackUncommittedWorkerGenerationFence(
+                finishConvId,
+                fenceResult.assignmentSeq,
+                prevGenerationState,
+                prevGenerationFenced
+              );
+            }
+            throw error;
           }
           const { info, report, repeat } = staged;
+          if (!repeat && info.conversationId && info.finishReceiptId && report) {
+            const finalClosureCounts = closureCountsFor(info.conversationId);
+            const closure = completeWorkerGenerationClosure({
+              conversationId: info.conversationId,
+              assignmentSeq: info.assignmentSeq ?? 1,
+              inFlightAdmittedCount: finalClosureCounts.inFlightToolCount,
+              unknownOutcomeCount: finalClosureCounts.unknownOutcomeCount,
+              finishReceiptId: info.finishReceiptId,
+              reportId: report.id
+            });
+            if (closure.verifiedTerminal && info.generationState === 'closing') {
+              await persistAgentAuthorityNow()
+                .then((ok) => (ok ? true : persistCriticalSwarmNow()))
+                .catch(() => false);
+            }
+          }
           if (!repeat && info.state === 'sleeping') await captureWorkerGitPorcelainSnapshot(info);
           if (report) await recordAgentMessage(report, 'sent', info.conversationId);
           // A retry is answered as a retry. Repeating "marked finished" would read as a
@@ -2019,6 +2433,142 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               }
             ],
             structuredContent: { action: 'finish', self: info.id, state: info.state, repeat }
+          };
+        }
+
+        if (input.action === 'wait') {
+          const caller = await callerNow(startedAt, { runId: input.run_id });
+          await measureSleepingWorkers(caller);
+          let status = statusForCaller(caller);
+          const families = agentFamiliesForCaller(caller);
+          if (!status.self && !families.length && isRequestOnlyCaller(caller)) throw new NoChatError();
+          if (!status.self) {
+            return {
+              content: [{
+                type: 'text' as const,
+                text: families.length
+                  ? 'Select one of your worker families with run_id.'
+                  : 'No workers or retained worker history belong to this caller.'
+              }],
+              structuredContent: {
+                action: 'wait',
+                run_id: null,
+                self: null,
+                ready: true,
+                reason: 'no_targets',
+                agents: [],
+                ...(families.length > 1 ? { available_runs: families } : {})
+              }
+            };
+          }
+          const mode: DurableWaitBarrierMode =
+            input.mode ?? (input.targets && input.targets.length > 0 ? 'all_targets' : 'all_terminal');
+          const requestedTargets = input.targets && input.targets.length > 0
+            ? [...new Set(input.targets.map((id) => id.trim()).filter(Boolean))]
+            : status.state.agents.filter((info) => info.role === 'worker').map((info) => info.id);
+          const timeoutMs = input.timeout_ms ?? DEFAULT_BARRIER_TIMEOUT_MS;
+          const urgentPreempt = input.urgent_preempt !== false;
+          const { durableCapable, fastPathMs } = barrierFastPathMs(timeoutMs);
+          const waitCaller: Caller = { ...caller, ...(status.runId ? { runId: status.runId } : {}) };
+          const checkInFlight = (convId: string): number => runningToolProgress(convId)?.count ?? 0;
+          const waitOutcome = await waitForCallerWorkerEvent(waitCaller, fastPathMs, currentSignal(), {
+            mode,
+            targets: requestedTargets.length > 0 ? requestedTargets : undefined,
+            urgentPreempt,
+            coalesceMs: DEFAULT_BARRIER_COALESCE_MS,
+            checkApprovalWaiting: approvalCardWaiting,
+            checkInFlightTools: checkInFlight
+          });
+          await measureSleepingWorkers(waitCaller);
+          try {
+            status = statusForCaller(waitCaller);
+          } catch {
+            // Run may have ended while waiting; keep last observed snapshot.
+          }
+          const evaluation = evaluateCallerBarrierStatus(
+            waitCaller,
+            { mode, targets: requestedTargets.length > 0 ? requestedTargets : undefined, urgentPreempt },
+            approvalCardWaiting,
+            checkInFlight
+          );
+          if (!evaluation.ready && durableCapable && waitOutcome.reason !== 'aborted') {
+            const call = currentCall();
+            if (call) {
+              call.durableBarrierDirective = {
+                action: 'wait',
+                runId: status.runId ?? '',
+                mode,
+                targets: requestedTargets,
+                timeoutMs,
+                coalesceMs: DEFAULT_BARRIER_COALESCE_MS,
+                urgentPreempt
+              };
+            }
+            return {
+              content: [{
+                type: 'text' as const,
+                text: `Waiting on worker barrier (${mode}) for ${requestedTargets.join(', ') || 'workers'}.`
+              }],
+              structuredContent: {
+                action: 'wait',
+                run_id: status.runId,
+                self: status.self?.id ?? null,
+                mode,
+                targets: requestedTargets,
+                ready: false,
+                suspended: true
+              }
+            };
+          }
+          const peeked = peekOfferableAgentMessages(waitCaller);
+          const summary = barrierSummaryLine(evaluation, waitOutcome.waitedMs);
+          const workerLines = status.state.agents
+            .filter((info) => info.role === 'worker')
+            .map((info) =>
+              `${info.id}  ${info.state}` +
+              (info.terminalClassification ? ` [${info.terminalClassification}]` : '') +
+              (info.conversationId && approvalCardWaiting(info.conversationId) ? ' [approval waiting]' : '') +
+              (info.result ? `: ${info.result.slice(0, 300)}` : '')
+            )
+            .join('\n');
+          return {
+            content: [{
+              type: 'text' as const,
+              text: workerLines ? `${summary}\n${workerLines}` : summary
+            }],
+            structuredContent: {
+              action: 'wait',
+              run_id: status.runId,
+              self: status.self?.id ?? null,
+              mode,
+              targets: requestedTargets,
+              ready: evaluation.ready,
+              reason: evaluation.reason,
+              waited_ms: waitOutcome.waitedMs,
+              urgent_workers: evaluation.urgentWorkers,
+              settled_workers: evaluation.settledWorkers,
+              verified_terminal_workers: evaluation.verifiedTerminalWorkers,
+              parked_by_silence_workers: evaluation.parkedBySilenceWorkers,
+              pending_workers: evaluation.pendingWorkers,
+              missing_targets: evaluation.missingTargets,
+              pending_reports: peeked.map((message) => ({
+                id: message.id,
+                from: message.from,
+                urgent: message.urgent === true,
+                preview: message.text.slice(0, 300)
+              })),
+              agents: status.state.agents.map((info) => ({
+                id: info.id,
+                role: info.role,
+                label: info.label,
+                state: info.state,
+                assignment_seq: info.assignmentSeq ?? null,
+                generation_state: info.generationState ?? null,
+                terminal_classification: info.terminalClassification ?? null,
+                needs_user_approval: info.role !== 'prime' && Boolean(info.conversationId) && approvalCardWaiting(info.conversationId!),
+                result: info.result ?? null
+              }))
+            }
           };
         }
 

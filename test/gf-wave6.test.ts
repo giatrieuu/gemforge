@@ -1652,7 +1652,12 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
       }
     });
     expect(unreadyAck.status).toBe(200);
-    expect(unreadyAck.body).toEqual({ acknowledged: true });
+    expect(unreadyAck.body).toMatchObject({
+      acknowledged: true,
+      draftRetired: true,
+      authorityOutcome: 'denied'
+    });
+    expect(unreadyAck.body.geminiPrime).toBeUndefined();
 
     // Record a completed Gemini turn ending with [[COS_GOAL:CONTINUE]] so offline templates settle a real `ready` draft
     const evRes = await bridgeRequest('POST', '/events', {
@@ -1738,6 +1743,8 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
     expect(ackRes.status).toBe(200);
     expect(ackRes.body).toEqual({
       acknowledged: true,
+      draftRetired: true,
+      authorityOutcome: 'granted',
       geminiPrime: true,
       commandId: expectedCommandId
     });
@@ -1759,7 +1766,12 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
       }
     });
     expect(replayAck.status).toBe(200);
-    expect(replayAck.body).toEqual({ acknowledged: true });
+    expect(replayAck.body).toMatchObject({
+      acknowledged: true,
+      draftRetired: true,
+      authorityOutcome: 'denied'
+    });
+    expect(replayAck.body.geminiPrime).toBeUndefined();
 
     // 3. Minted goal:<32-hex> lease authorizes /mcp-bridge/call on that exact document!
     const mcpRes = await bridgeRequest('POST', '/mcp-bridge/call', {

@@ -21,9 +21,10 @@ import { netTurnChanges, netTurnFileDiff, turnFileEdits, type ReviewReader } fro
 import { REVIEW_MAX_MS, clearAgent, occupiesSlot, onSwarmChange, persistAgentAuthorityNow, requestWorkerBootstraps, requestWorkerRevivals, reviewerFor, stageMessages, type Caller } from './agents.js';
 import { getChatModels } from './chat-models.js';
 import { getConfig } from './config.js';
-import { mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
 import { goalDrivingMode, goalObjectiveFor } from './goal.js';
-import { GEMINI_USAGE_STALE_MS, reportedGeminiUsageLimits } from './session/usage.js';
+import { GEMINI_QUOTA_CRITICAL_PERCENT, resolveAuthoritativeGeminiQuota } from './session/usage.js';
+
+export { GEMINI_QUOTA_CRITICAL_PERCENT };
 
 /** How often the next step's draft looks again for a review still in progress. */
 const DRAFT_POLL_MS = 1_000;
@@ -31,63 +32,25 @@ const DRAFT_POLL_MS = 1_000;
 const SLOT_RETRY_MS = 15_000;
 /** The reviewer's answer in the next step's message, at most. */
 const NOTE_CHARS = 4_000;
-/** Active Gemini 5h or weekly usage threshold at which optional AI step reviews are skipped. */
-export const GEMINI_QUOTA_CRITICAL_PERCENT = 90;
-const GEMINI_FIVE_HOUR_WINDOW_SECONDS = 18_000;
-const GEMINI_WEEKLY_WINDOW_SECONDS = 604_800;
 
-/** Paths touching security, authority, storage, or runtime surfaces that warrant mandatory review unless quota is critical. */
+/** Paths touching security, authority, storage, or runtime surfaces that warrant mandatory review even when quota is critical. */
 const HIGH_RISK_REVIEW_PATH_RE =
-  /(?:^|[\\/])(?:auth|security|secret|secrets|sandbox|proof|permission|authority|admission|durable|store|storage|session|bridge|kernel|mcp|runtime|isolation|redaction|shield|owner|continuation|handoff|config|preload|csp|ipc)(?:[\\/._-]|$)/i;
+  /(?:^|[\\/])(?:auth|security|secret|secrets|sandbox|proof|permission|authority|admission|durable|store|storage|session|bridge|kernel|mcp|runtime|isolation|redaction|shield|owner|continuation|handoff|config|preload|csp|ipc|goal|agents|background|content|workspace|policy|approval|package\.json|manifest\.json)(?:[\\/._-]|$)/i;
 
 export function hasHighRiskReviewChanges(files: readonly ReviewFile[]): boolean {
   return files.some(file => HIGH_RISK_REVIEW_PATH_RE.test(file.path));
 }
 
 /**
- * Checks whether the active Gemini slot has reached >= 90% usage on EITHER the 5-hour
- * (18,000s) OR weekly (604,800s) fresh, non-expired quota window.
+ * Checks whether the active Gemini slot has verified fresh >= 90% usage on EITHER the 5-hour
+ * (18,000s) OR weekly (604,800s) non-expired quota window via the single authoritative resolver.
+ * Unknown, stale, expired, or unbound-ambiguous quota always returns false.
  */
 export function isActiveGeminiQuotaCritical(
   session?: Pick<SessionSummary, 'conversationId' | 'geminiSlotId' | 'geminiConversationSlots'> | null,
   now = Date.now()
 ): boolean {
-  const convId = session?.conversationId ?? '';
-  const boundSlotId =
-    (convId ? session?.geminiConversationSlots?.[convId] : undefined) ??
-    session?.geminiSlotId ??
-    null;
-  const targetSlotId = boundSlotId ?? mainGeminiBrowserOwner.selectedSlot();
-
-  const freshWindows = reportedGeminiUsageLimits(now).filter(
-    entry =>
-      entry.scope === 'gemini' &&
-      (entry.windowSeconds === GEMINI_FIVE_HOUR_WINDOW_SECONDS || entry.windowSeconds === GEMINI_WEEKLY_WINDOW_SECONDS) &&
-      typeof entry.usedPercent === 'number' &&
-      Number.isFinite(entry.usedPercent) &&
-      typeof entry.observedAt === 'number' &&
-      Number.isFinite(entry.observedAt) &&
-      now - entry.observedAt <= GEMINI_USAGE_STALE_MS &&
-      (entry.resetAt === null || entry.resetAt > now)
-  );
-  if (freshWindows.length === 0) return false;
-
-  if (targetSlotId) {
-    const exact = freshWindows.filter(entry => entry.slotId === targetSlotId);
-    if (exact.length > 0) {
-      return exact.some(entry => entry.usedPercent! >= GEMINI_QUOTA_CRITICAL_PERCENT);
-    }
-    // Legacy unscoped readings (slotId === null) apply only when no other slot owns fresh windows.
-    if (freshWindows.every(entry => entry.slotId === null)) {
-      return freshWindows.some(entry => entry.usedPercent! >= GEMINI_QUOTA_CRITICAL_PERCENT);
-    }
-    return false;
-  }
-
-  // No explicit slot bound or selected: only treat as active when all fresh readings belong to one slot.
-  const distinctSlots = new Set(freshWindows.map(entry => entry.slotId ?? ''));
-  if (distinctSlots.size !== 1) return false;
-  return freshWindows.some(entry => entry.usedPercent! >= GEMINI_QUOTA_CRITICAL_PERCENT);
+  return resolveAuthoritativeGeminiQuota(session, now).critical;
 }
 
 /**
@@ -238,13 +201,17 @@ export async function startStepReview(input: { conversationId: string; sessionId
     }
     if (skipForGeminiQuota) {
       const highRisk = hasHighRiskReviewChanges(facts.files);
-      logInfo(
-        highRisk
-          ? `goal review: skipped reviewer for step ${turnId} in ${conversationId} (touches security/authority/storage/runtime files) because active Gemini quota is critical (>= ${GEMINI_QUOTA_CRITICAL_PERCENT}%); manual review recommended`
-          : `goal review: skipped optional reviewer for step ${turnId} in ${conversationId}: active Gemini quota is critical (>= ${GEMINI_QUOTA_CRITICAL_PERCENT}%)`
-      );
-      if (reviews.get(conversationId) === row) reviews.delete(conversationId);
-      return 'quota-critical';
+      if (highRisk) {
+        logInfo(
+          `goal review: preserving mandatory reviewer for step ${turnId} in ${conversationId} (touches security/authority/storage/runtime files) despite critical active Gemini quota (>= ${GEMINI_QUOTA_CRITICAL_PERCENT}%)`
+        );
+      } else {
+        logInfo(
+          `goal review: skipped optional reviewer for step ${turnId} in ${conversationId}: active Gemini quota is critical (>= ${GEMINI_QUOTA_CRITICAL_PERCENT}%)`
+        );
+        if (reviews.get(conversationId) === row) reviews.delete(conversationId);
+        return 'quota-critical';
+      }
     }
     const brief = reviewBrief({ objective: resolvedDeps.objective(conversationId) || facts.firstRequest, step: facts.step, files: facts.files, more: facts.more });
     const model = reviewerModel(settings.reviewerModel, facts.chatModel, resolvedDeps.offered());

@@ -15,7 +15,7 @@ export const GEMINI_SLOT_PATTERN = /^(?:pro|ultra|education|slot-[a-z0-9]{12,32}
 export type GeminiSlotId = string;
 export interface GeminiSlotInfo {
   id: string; label: string; tier: GeminiAccountTier; profile: string;
-  active: boolean; valid: boolean;
+  active: boolean; valid: boolean; slotGeneration: number;
 }
 
 interface Grant {
@@ -28,7 +28,10 @@ interface Grant {
   bridgePort: number;
   secretDigest: Buffer;
   createdAt: number;
+  slotGeneration: number;
 }
+
+type PendingGrant = Omit<Grant, 'secretDigest' | 'slotGeneration'>;
 
 export interface MainGeminiBrowserEvidence {
   browserId: string | null;
@@ -40,13 +43,15 @@ export interface MainGeminiBrowserEvidence {
 
 type BrowserIdentity = Omit<MainGeminiBrowserEvidence, 'proof'>;
 
-function matchesBrowser(grant: Omit<Grant, 'secretDigest'>, evidence: BrowserIdentity): boolean {
+function matchesBrowser(grant: Pick<Grant, 'browserId' | 'extensionOrigin' | 'bridgePort'>, evidence: BrowserIdentity): boolean {
   return evidence.host === 'browser' && evidence.browserId === grant.browserId &&
     evidence.extensionOrigin === grant.extensionOrigin && evidence.bridgePort === grant.bridgePort;
 }
 
 export class GeminiMainBrowserOwner {
   private grants = new Map<GeminiSlotId, Grant>();
+  /** Monotonic per-slot generation high-water mark retained across revoke/unpair and restarts. */
+  private slotGenerations = new Map<GeminiSlotId, number>();
   private activeSlots: Partial<Record<GeminiAccountTier, GeminiSlotId>> = {};
   private displayedSlot: GeminiSlotId | null = null;
   private pending: {
@@ -60,11 +65,19 @@ export class GeminiMainBrowserOwner {
   } | null = null;
   private profileChallenges = new Map<GeminiSlotId, {
     value: string;
-    grant: Omit<Grant, 'secretDigest'>;
+    grant: PendingGrant;
     previous: Grant | undefined;
     renewal: boolean;
     expiresAt: number;
   }>();
+
+  private nextSlotGeneration(slotId: GeminiSlotId): number {
+    const currentGrantGen = this.grants.get(slotId)?.slotGeneration ?? 0;
+    const highWater = Math.max(this.slotGenerations.get(slotId) ?? 0, currentGrantGen);
+    const next = highWater + 1;
+    this.slotGenerations.set(slotId, next);
+    return next;
+  }
 
   /** A tier resolves only to its explicitly selected account; never choose another slot silently. */
   private activeGrant(tier: GeminiAccountTier): Grant | undefined {
@@ -101,8 +114,57 @@ export class GeminiMainBrowserOwner {
     return [...this.grants.values()].map(grant => ({
       id: grant.slotId, label: grant.label, tier: grant.tier,
       profile: grant.profile.path, active: this.activeSlots[grant.tier] === grant.slotId,
-      valid: this.validSlot(grant.slotId, now)
+      valid: this.validSlot(grant.slotId, now),
+      slotGeneration: grant.slotGeneration
     }));
+  }
+
+  /** Monotonic per-slot generation high-water marks (retained across revoke/unpair for secrets.bin persistence). */
+  slotGenerationsSnapshot(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [slotId, gen] of this.slotGenerations) {
+      if (GEMINI_SLOT_PATTERN.test(slotId) && Number.isSafeInteger(gen) && gen >= 1) {
+        out[slotId] = gen;
+      }
+    }
+    for (const [slotId, grant] of this.grants) {
+      if (GEMINI_SLOT_PATTERN.test(slotId) && Number.isSafeInteger(grant.slotGeneration) && grant.slotGeneration >= 1) {
+        out[slotId] = Math.max(out[slotId] ?? 0, grant.slotGeneration);
+      }
+    }
+    return out;
+  }
+
+  /** Restores persisted per-slot generation high-water marks monotonically (never lowers existing values). */
+  restoreSlotGenerations(map: Record<string, number> | null | undefined): void {
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return;
+    for (const [slotId, rawGen] of Object.entries(map)) {
+      if (!GEMINI_SLOT_PATTERN.test(slotId)) continue;
+      if (typeof rawGen !== 'number' || !Number.isSafeInteger(rawGen) || rawGen < 1) continue;
+      const existing = Math.max(
+        this.slotGenerations.get(slotId) ?? 0,
+        this.grants.get(slotId)?.slotGeneration ?? 0
+      );
+      this.slotGenerations.set(slotId, Math.max(existing, rawGen));
+    }
+  }
+
+  /** Current monotonic generation of a valid enrolled slot, or null if absent/invalid. */
+  slotGeneration(slotId: GeminiSlotId, now = Date.now()): number | null {
+    const grant = this.grants.get(slotId);
+    if (!grant || !this.validSlot(slotId, now)) return null;
+    return grant.slotGeneration;
+  }
+
+  /**
+   * True ONLY when `slotId` currently holds a valid enrolled grant with exact `generation`.
+   * Fails closed if unpaired, re-enrolled with a higher generation, or profile marker is invalid.
+   */
+  isSlotGenerationCurrent(slotId: string, generation: number, now = Date.now()): boolean {
+    if (!slotId || !Number.isSafeInteger(generation) || generation < 1) return false;
+    const grant = this.grants.get(slotId);
+    if (!grant || grant.slotGeneration !== generation) return false;
+    return this.validSlot(slotId, now);
   }
 
   selectedSlots(): { pro: string | null; ultra: string | null; education: string | null } {
@@ -263,9 +325,19 @@ export class GeminiMainBrowserOwner {
     return proof ? { tier: pending.tier, slotId: pending.slotId, proof } : null;
   }
 
-  private newProfileChallenge(grant: Omit<Grant, 'secretDigest'>, renewal: boolean, now: number): string {
+  private newProfileChallenge(grant: PendingGrant, renewal: boolean, now: number): string {
+    const cleanGrant: PendingGrant = {
+      profile: grant.profile,
+      slotId: grant.slotId,
+      tier: grant.tier,
+      label: grant.label,
+      browserId: grant.browserId,
+      extensionOrigin: grant.extensionOrigin,
+      bridgePort: grant.bridgePort,
+      createdAt: grant.createdAt
+    };
     const value = randomBytes(32).toString('hex');
-    this.profileChallenges.set(grant.slotId, { value, grant, previous: this.grants.get(grant.slotId), renewal,
+    this.profileChallenges.set(grant.slotId, { value, grant: cleanGrant, previous: this.grants.get(grant.slotId), renewal,
       expiresAt: now + PROFILE_CHALLENGE_MS });
     return value;
   }
@@ -348,8 +420,9 @@ export class GeminiMainBrowserOwner {
         (other.browserId === request.grant.browserId && other.extensionOrigin === request.grant.extensionOrigin)))) return null;
     this.profileChallenges.delete(request.grant.slotId);
     const proof = randomBytes(32).toString('hex');
+    const slotGeneration = this.nextSlotGeneration(request.grant.slotId);
     this.grants.set(request.grant.slotId, { ...request.grant, profile,
-      secretDigest: createHash('sha256').update(proof, 'utf8').digest() });
+      secretDigest: createHash('sha256').update(proof, 'utf8').digest(), slotGeneration });
     if (request.grant.slotId === request.grant.tier && !this.activeSlots[request.grant.tier])
       this.activeSlots[request.grant.tier] = request.grant.tier;
     if (request.grant.slotId === request.grant.tier && !this.displayedSlot)
@@ -393,13 +466,15 @@ export class GeminiMainBrowserOwner {
       (grant.profile.path.toLowerCase() === profile.path.toLowerCase() ||
         (grant.browserId === input.browserId && grant.extensionOrigin === input.extensionOrigin)))) return null;
     const proof = randomBytes(32).toString('hex');
+    const slotGeneration = this.nextSlotGeneration(slotId);
     this.grants.set(slotId, {
       profile, slotId, tier, label,
       browserId: input.browserId,
       extensionOrigin: input.extensionOrigin,
       bridgePort: input.bridgePort,
       secretDigest: createHash('sha256').update(proof, 'utf8').digest(),
-      createdAt: now
+      createdAt: now,
+      slotGeneration
     });
     // Preserve the legacy single-account behavior; a new named slot must be selected explicitly.
     if (slotId === tier && !this.activeSlots[tier]) this.activeSlots[tier] = tier;
@@ -420,9 +495,11 @@ export class GeminiMainBrowserOwner {
    * for its tier. Model discovery and a cross-account resume address a specific slot; work that
    * follows the selected account keeps using `authenticatedTier`.
    */
-  authenticatedSlot(evidence: MainGeminiBrowserEvidence, now = Date.now()): { slotId: GeminiSlotId; tier: GeminiAccountTier } | null {
+  authenticatedSlot(evidence: MainGeminiBrowserEvidence, now = Date.now()): { slotId: GeminiSlotId; tier: GeminiAccountTier; slotGeneration: number } | null {
     for (const grant of this.grants.values())
-      if (this.verifySlot(evidence, grant.slotId, now)) return { slotId: grant.slotId, tier: grant.tier };
+      if (this.verifySlot(evidence, grant.slotId, now)) {
+        return { slotId: grant.slotId, tier: grant.tier, slotGeneration: grant.slotGeneration };
+      }
     return null;
   }
 
@@ -449,7 +526,8 @@ export class GeminiMainBrowserOwner {
       profileDigest: grant.profile.markerDigest.toString('hex'),
       browserId: grant.browserId, extensionOrigin: grant.extensionOrigin,
       bridgePort: grant.bridgePort, proofDigest: grant.secretDigest.toString('hex'),
-      createdAt: grant.createdAt
+      createdAt: grant.createdAt,
+      slotGeneration: grant.slotGeneration
     });
   }
 
@@ -460,6 +538,7 @@ export class GeminiMainBrowserOwner {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
       const row = parsed as Record<string, unknown>;
       const tier = row.tier;
+      const hasGeneration = row.slotGeneration !== undefined;
       if (!isGeminiAccountTier(tier) || !GEMINI_SLOT_PATTERN.test(slotId) ||
           (isGeminiAccountTier(slotId) && slotId !== tier) ||
           !(row.version === 1 && slotId === tier || row.version === 2 && row.slotId === slotId && slotId !== tier &&
@@ -471,7 +550,8 @@ export class GeminiMainBrowserOwner {
           typeof row.proofDigest !== 'string' || !PROOF.test(row.proofDigest) ||
           !Number.isInteger(row.bridgePort) || (row.bridgePort as number) < 1024 ||
           (row.bridgePort as number) > 65535 || !Number.isSafeInteger(row.createdAt) ||
-          (row.createdAt as number) > now)
+          (row.createdAt as number) > now ||
+          (hasGeneration && (!Number.isSafeInteger(row.slotGeneration) || (row.slotGeneration as number) < 1)))
         return false;
       const profile = verifiedGeminiProfile(row.profilePath, tier);
       if (!profile || !timingSafeEqual(profile.markerDigest, Buffer.from(row.profileDigest, 'hex')))
@@ -479,12 +559,21 @@ export class GeminiMainBrowserOwner {
       if ([...this.grants.values()].some(grant => grant.slotId !== slotId &&
         (grant.profile.path.toLowerCase() === profile.path.toLowerCase() ||
           (grant.browserId === row.browserId && grant.extensionOrigin === row.extensionOrigin)))) return false;
+      const parsedGeneration = hasGeneration ? (row.slotGeneration as number) : 1;
+      const priorHighWater = this.slotGenerations.get(slotId);
+      const slotGeneration = priorHighWater === undefined
+        ? parsedGeneration
+        : (!this.grants.has(slotId) && parsedGeneration >= priorHighWater)
+          ? parsedGeneration
+          : Math.max(parsedGeneration, priorHighWater + 1);
+      this.slotGenerations.set(slotId, slotGeneration);
       this.grants.set(slotId, {
         profile, slotId, tier, label: row.version === 1 ? tier : (row.label as string).trim(),
         browserId: row.browserId, extensionOrigin: row.extensionOrigin,
         bridgePort: row.bridgePort as number,
         secretDigest: Buffer.from(row.proofDigest, 'hex'),
-        createdAt: row.createdAt as number
+        createdAt: row.createdAt as number,
+        slotGeneration
       });
       if (slotId === tier && !this.activeSlots[tier]) this.activeSlots[tier] = tier;
       if (slotId === tier && !this.displayedSlot) this.displayedSlot = tier;
@@ -511,6 +600,7 @@ export class GeminiMainBrowserOwner {
 
   revoke(slotId?: GeminiSlotId): void {
     if (!slotId) {
+      for (const id of this.grants.keys()) this.nextSlotGeneration(id);
       this.pending = null;
       this.profileChallenges.clear();
       this.grants.clear();
@@ -521,6 +611,7 @@ export class GeminiMainBrowserOwner {
     if (this.pending?.slotId === slotId) this.pending = null;
     this.profileChallenges.delete(slotId);
     const tier = this.grants.get(slotId)?.tier;
+    if (this.grants.has(slotId) || this.slotGenerations.has(slotId)) this.nextSlotGeneration(slotId);
     this.grants.delete(slotId);
     if (tier && this.activeSlots[tier] === slotId) delete this.activeSlots[tier];
     if (this.displayedSlot === slotId) this.displayedSlot = null;

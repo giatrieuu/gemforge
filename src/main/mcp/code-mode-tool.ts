@@ -1,12 +1,181 @@
+import { randomUUID } from 'node:crypto';
 import { currentCall, type CallContext } from './call-context.js';
 import { getConfig } from '../config.js';
+import { durableRevision, readDurable, writeDurableNow } from '../durable.js';
 import { guard, failIdentity, type SurfaceRegistrar, type ToolResult } from './kernel.js';
 import { inboundIsLocalBridge } from './inbound.js';
 import { getGeminiPrimeExecGuard, type GeminiPrimeExecGuard } from './gemini-prime-exec-guard.js';
-import { codeModeSchema, runCodeMode, CODE_MODE_LIMITS, type CodeModeTool, type CodeModeOptions } from './code-mode-runtime.js';
+import {
+  codeModeSchema,
+  runCodeMode,
+  CODE_MODE_LIMITS,
+  type CodeModeTool,
+  type CodeModeOptions,
+  type CodeModeStepJournal,
+  type CodeModeStepRecord,
+  type CodeModeStepStatus
+} from './code-mode-runtime.js';
 import { toolDeclaration } from './tool-declarations.js';
 import { SURFACES, surfaceDefinition, type SurfaceId } from './surfaces.js';
 import { connectorsSharingTunnel } from '../../shared/tunnel-ids.js';
+
+export const CODE_MODE_STEP_JOURNAL_STATE = 'code-mode-step-journal' as const;
+export const MAX_CODE_MODE_STEP_JOURNAL_ENTRIES = 200;
+
+export interface DurableCodeModeStepEntry extends CodeModeStepRecord {
+  runId: string;
+  surface?: SurfaceId;
+  requestId?: string | null;
+  sessionId?: string | null;
+  conversationId?: string | null;
+}
+
+interface DurableCodeModeStepJournalStore {
+  version: 1;
+  entries: DurableCodeModeStepEntry[];
+}
+
+const VALID_STEP_STATUSES = new Set<CodeModeStepStatus>([
+  'admitted',
+  'completed',
+  'failed',
+  'cancelled',
+  'unknown_outcome'
+]);
+
+let durableJournalChain: Promise<void> = Promise.resolve();
+let cachedJournalRevision = -1;
+let cachedJournalEntries: DurableCodeModeStepEntry[] | null = null;
+
+function sanitizeJournalEntries(raw: unknown): DurableCodeModeStepEntry[] {
+  if (!raw || typeof raw !== 'object') return [];
+  const rec = raw as { version?: unknown; entries?: unknown };
+  if (rec.version !== 1 || !Array.isArray(rec.entries)) return [];
+  const out: DurableCodeModeStepEntry[] = [];
+  for (const item of rec.entries) {
+    if (!item || typeof item !== 'object') continue;
+    const entry = item as Partial<DurableCodeModeStepEntry>;
+    if (
+      typeof entry.runId !== 'string' ||
+      !entry.runId ||
+      typeof entry.seq !== 'number' ||
+      !Number.isSafeInteger(entry.seq) ||
+      entry.seq < 1 ||
+      typeof entry.tool !== 'string' ||
+      !entry.tool ||
+      typeof entry.argsHash !== 'string' ||
+      typeof entry.status !== 'string' ||
+      !VALID_STEP_STATUSES.has(entry.status as CodeModeStepStatus) ||
+      typeof entry.startedAt !== 'number' ||
+      !Number.isFinite(entry.startedAt)
+    ) {
+      continue;
+    }
+    out.push({
+      runId: entry.runId,
+      seq: entry.seq,
+      tool: entry.tool,
+      argsHash: entry.argsHash,
+      status: entry.status as CodeModeStepStatus,
+      startedAt: entry.startedAt,
+      ...(typeof entry.endedAt === 'number' && Number.isFinite(entry.endedAt) ? { endedAt: entry.endedAt } : {}),
+      ...(typeof entry.error === 'string' ? { error: entry.error } : {}),
+      ...(entry.surface ? { surface: entry.surface } : {}),
+      ...(entry.requestId !== undefined ? { requestId: entry.requestId } : {}),
+      ...(entry.sessionId !== undefined ? { sessionId: entry.sessionId } : {}),
+      ...(entry.conversationId !== undefined ? { conversationId: entry.conversationId } : {})
+    });
+  }
+  return out.length > MAX_CODE_MODE_STEP_JOURNAL_ENTRIES
+    ? out.slice(out.length - MAX_CODE_MODE_STEP_JOURNAL_ENTRIES)
+    : out;
+}
+
+function enqueueDurableJournalOp<T>(op: () => Promise<T>): Promise<T> {
+  const next = durableJournalChain.then(op, op);
+  durableJournalChain = next.then(() => undefined, () => undefined);
+  return next;
+}
+
+async function loadJournalEntriesLocked(): Promise<DurableCodeModeStepEntry[]> {
+  const rev = durableRevision(CODE_MODE_STEP_JOURNAL_STATE);
+  if (cachedJournalEntries !== null && cachedJournalRevision === rev) {
+    return cachedJournalEntries;
+  }
+  const raw = await readDurable<unknown>(CODE_MODE_STEP_JOURNAL_STATE);
+  const entries = sanitizeJournalEntries(raw);
+  cachedJournalEntries = entries;
+  cachedJournalRevision = rev;
+  return entries;
+}
+
+async function upsertDurableStepEntry(entry: DurableCodeModeStepEntry): Promise<void> {
+  await enqueueDurableJournalOp(async () => {
+    const existing = await loadJournalEntriesLocked();
+    const next = [...existing];
+    const idx = next.findIndex(item => item.runId === entry.runId && item.seq === entry.seq);
+    if (idx >= 0) {
+      next[idx] = entry;
+    } else {
+      next.push(entry);
+    }
+    const trimmed = next.length > MAX_CODE_MODE_STEP_JOURNAL_ENTRIES
+      ? next.slice(next.length - MAX_CODE_MODE_STEP_JOURNAL_ENTRIES)
+      : next;
+    const payload: DurableCodeModeStepJournalStore = { version: 1, entries: trimmed };
+    await writeDurableNow(CODE_MODE_STEP_JOURNAL_STATE, payload);
+    cachedJournalEntries = trimmed;
+    cachedJournalRevision = durableRevision(CODE_MODE_STEP_JOURNAL_STATE);
+  });
+}
+
+/** Reads the bounded persisted `code-mode-step-journal` entries from durable storage. */
+export async function readDurableCodeModeStepJournal(): Promise<DurableCodeModeStepEntry[]> {
+  return enqueueDurableJournalOp(async () => {
+    const raw = await readDurable<unknown>(CODE_MODE_STEP_JOURNAL_STATE);
+    const entries = sanitizeJournalEntries(raw);
+    cachedJournalEntries = entries;
+    cachedJournalRevision = durableRevision(CODE_MODE_STEP_JOURNAL_STATE);
+    return entries.map(entry => ({ ...entry }));
+  });
+}
+
+/** Creates a crash-surviving, 200-entry bounded `CodeModeStepJournal` backed by `durable.ts`. */
+export function createDurableCodeModeStepJournal(meta: {
+  runId?: string;
+  surface?: SurfaceId;
+  requestId?: string | null;
+  sessionId?: string | null;
+  conversationId?: string | null;
+} = {}): CodeModeStepJournal {
+  const runId = meta.runId ?? randomUUID();
+  const localSteps: CodeModeStepRecord[] = [];
+  const toEntry = (step: CodeModeStepRecord): DurableCodeModeStepEntry => ({
+    ...step,
+    runId,
+    ...(meta.surface ? { surface: meta.surface } : {}),
+    ...(meta.requestId !== undefined ? { requestId: meta.requestId } : {}),
+    ...(meta.sessionId !== undefined ? { sessionId: meta.sessionId } : {}),
+    ...(meta.conversationId !== undefined ? { conversationId: meta.conversationId } : {})
+  });
+  return {
+    recordStepStart: async (step) => {
+      const snap = { ...step };
+      const idx = localSteps.findIndex(item => item.seq === snap.seq);
+      if (idx >= 0) localSteps[idx] = snap;
+      else localSteps.push(snap);
+      await upsertDurableStepEntry(toEntry(snap));
+    },
+    recordStepEnd: async (step) => {
+      const snap = { ...step };
+      const idx = localSteps.findIndex(item => item.seq === snap.seq);
+      if (idx >= 0) localSteps[idx] = snap;
+      else localSteps.push(snap);
+      await upsertDurableStepEntry(toEntry(snap));
+    },
+    getSteps: () => localSteps.map(step => ({ ...step }))
+  };
+}
 
 export type ExtraLocalBridgeCodeModeTool = {
   description: CodeModeTool;
@@ -103,9 +272,22 @@ export function codeModeHandler(
     const signal = policy?.signal && options.signal
       ? AbortSignal.any([policy.signal, options.signal])
       : (policy?.signal ?? options.signal);
-    const runtimeOptions: CodeModeOptions = policy
-      ? { windowsDesktop: options.windowsDesktop, surface: options.surface, allowedTools: policy.allowedTools, signal }
-      : { windowsDesktop: options.windowsDesktop, surface: options.surface, signal };
+    const stepJournal = options.stepJournal ?? createDurableCodeModeStepJournal({
+      runId: randomUUID(),
+      surface: options.surface,
+      requestId: parent.caller.requestId ?? null,
+      sessionId: parent.caller.sessionId ?? null,
+      conversationId: parent.caller.conversationId ?? null
+    });
+    const runtimeOptions: CodeModeOptions = {
+      windowsDesktop: options.windowsDesktop,
+      surface: options.surface,
+      ...(policy ? { allowedTools: policy.allowedTools } : {}),
+      signal,
+      stepJournal,
+      ...(options.onStepStart ? { onStepStart: options.onStepStart } : {}),
+      ...(options.onStepEnd ? { onStepEnd: options.onStepEnd } : {})
+    };
     const guardedInvoke = policy
       ? async (name: string, args: unknown): Promise<ToolResult> => {
           const reason = await policy.validateChild(name, args);

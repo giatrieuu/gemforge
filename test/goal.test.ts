@@ -3517,3 +3517,763 @@ describe('how long a Goal or Loop draft may take', () => {
     } finally { await saveConfig(config); }
   });
 });
+
+describe('AT-02: crash-safe Goal Send Intent & 6-state unknown outcome machine', () => {
+  async function readyDraftFor(
+    conversationId: string,
+    options: {
+      turnId?: string;
+      clientId?: string;
+      reply?: string;
+      source?: import('../src/main/goal.js').GoalDraftSource;
+      withPendingReply?: boolean;
+    } = {}
+  ) {
+    const turnId = options.turnId ?? 'turn-at02-1';
+    const clientId = options.clientId ?? '41';
+    const reply = options.reply ?? 'Continue checking the next phase carefully.';
+    const session = await createSession({ title: 'AT-02 goal send', conversationId });
+    await appendEvent(session.id, {
+      time: 1_000,
+      source: 'extension',
+      kind: 'user_message',
+      message: { text: 'Implement phase 0.2 safely', chars: 26, truncated: false }
+    });
+    await appendEvent(session.id, {
+      time: 1_100,
+      source: 'extension',
+      kind: 'assistant_message',
+      turnId,
+      messageId: `msg-${turnId}`,
+      final: true,
+      message: { text: 'Step 1 finished, proceeding.', chars: 28, truncated: false }
+    });
+    if (options.withPendingReply) {
+      await goal.acceptGoalReplyNow({
+        conversationId,
+        sessionId: session.id,
+        replyId: `msg-${turnId}`,
+        turnId,
+        eventSeq: 2,
+        blocked: false
+      });
+    }
+    globalThis.fetch = vi.fn(async () => decision('continue', reply));
+    goal.startGoalDraft({
+      conversationId,
+      sessionId: session.id,
+      turnId,
+      clientId,
+      ...(options.source ? { source: options.source } : {})
+    });
+    const view = await settled(conversationId);
+    expect(view.stage).toBe('ready');
+    expect(view.reply.length).toBeGreaterThan(0);
+    return { session, draft: view, turnId, clientId };
+  }
+
+  it('refuses authorization with zero state mutation when ready -> send_intent fsync fails', async () => {
+    const conversationId = 'at02-fsync-failure-01';
+    const source = {
+      tab: 41,
+      documentId: 'doc-fsync-41',
+      navigationEpoch: 1,
+      browserId: 'browser-fsync-1',
+      slotId: 'slot-a'
+    };
+    const { draft, turnId, clientId } = await readyDraftFor(conversationId, { clientId: '41', source });
+    const durable = await import('../src/main/durable.js');
+    const realWrite = durable.writeDurableNow;
+    const writeSpy = vi.spyOn(durable, 'writeDurableNow').mockImplementation(async (name, value, opts) => {
+      if (name === goal.GOAL_SEND_INTENTS_STATE) {
+        expect(opts?.sync).toBe(true);
+        throw Object.assign(new Error('ENOSPC: fsync failed'), { code: 'ENOSPC' });
+      }
+      return realWrite(name, value, opts);
+    });
+
+    try {
+      const denied = await goal.armGoalSendIntentNow({
+        conversationId,
+        token: draft.token,
+        clientId,
+        sendAttemptId: 'attempt-fsync-fail',
+        source,
+        slotId: 'slot-a',
+        slotGeneration: 2,
+        priorRowAnchorId: 'row-prev-1'
+      });
+      expect(denied).toEqual({ authorized: false, reason: 'send_intent_not_durable' });
+
+      // Zero state mutation: draft remains ready, no send_intent or unknown_outcome recorded.
+      expect(goal.goalViewFor(conversationId, clientId)?.stage).toBe('ready');
+      expect(goal.goalViewFor(conversationId, clientId)?.reply).toBe(draft.reply);
+      expect(goal.goalDraftOwner(conversationId)).toMatchObject({
+        token: draft.token,
+        stage: 'ready',
+        acknowledged: false
+      });
+      expect(goal.goalSendRecordFor(conversationId)).toBeNull();
+      expect(goal.goalUnknownSendFor(conversationId)).toBeNull();
+    } finally {
+      writeSpy.mockRestore();
+    }
+
+    // Once durable storage recovers, arming succeeds and hides the ready reply from duplicate senders.
+    const armed = await goal.armGoalSendIntentNow({
+      conversationId,
+      token: draft.token,
+      clientId,
+      sendAttemptId: 'attempt-fsync-ok',
+      source,
+      slotId: 'slot-a',
+      slotGeneration: 2,
+      priorRowAnchorId: 'row-prev-1'
+    });
+    expect(armed).toEqual({
+      authorized: true,
+      sendAttemptId: 'attempt-fsync-ok',
+      normalizedPromptHash: goal.hashGoalSendPrompt(draft.reply),
+      turnId,
+      sessionId: expect.any(String)
+    });
+    expect(goal.goalDraftOwner(conversationId)?.stage).toBe('send_intent');
+    expect(goal.goalDraftBusy(conversationId)).toBe(true);
+    expect(goal.goalViewFor(conversationId, clientId)).toMatchObject({ stage: 'send_intent', reply: '' });
+
+    // A second arm attempt while already armed is refused.
+    expect(await goal.armGoalSendIntentNow({
+      conversationId,
+      token: draft.token,
+      clientId,
+      sendAttemptId: 'attempt-fsync-dup',
+      source,
+      slotId: 'slot-a',
+      slotGeneration: 2,
+      priorRowAnchorId: 'row-prev-1'
+    })).toEqual({ authorized: false, reason: 'send_intent_already_armed' });
+
+    const persisted = await durable.readDurable<import('../src/main/goal.js').GoalSendIntentsSnapshot>(
+      goal.GOAL_SEND_INTENTS_STATE
+    );
+    expect(persisted?.records).toContainEqual(
+      expect.objectContaining({
+        conversationId,
+        state: 'send_intent',
+        token: draft.token,
+        sendAttemptId: 'attempt-fsync-ok',
+        slotId: 'slot-a',
+        slotGeneration: 2,
+        priorRowAnchorId: 'row-prev-1'
+      })
+    );
+  });
+
+  it('reverts send_intent -> ready durably ONLY on pre-click abort with exact token & sendAttemptId', async () => {
+    const conversationId = 'at02-preclick-abort-01';
+    const { draft, clientId } = await readyDraftFor(conversationId, { clientId: '42' });
+    const armed = await goal.armGoalSendIntentNow({
+      conversationId,
+      token: draft.token,
+      clientId,
+      sendAttemptId: 'att-abort-1',
+      priorRowAnchorId: 'row-a1'
+    });
+    expect(armed.authorized).toBe(true);
+
+    // Mismatched token or sendAttemptId is rejected.
+    expect(await goal.abortGoalSendIntentPreClickNow(conversationId, 'wrong-token', 'att-abort-1')).toBe(false);
+    expect(await goal.abortGoalSendIntentPreClickNow(conversationId, draft.token, 'wrong-attempt')).toBe(false);
+    expect(goal.goalSendRecordFor(conversationId)?.state).toBe('send_intent');
+
+    // Exact match reverts cleanly to ready both in memory and on disk.
+    expect(await goal.abortGoalSendIntentPreClickNow(conversationId, draft.token, 'att-abort-1')).toBe(true);
+    expect(goal.goalSendRecordFor(conversationId)?.state).toBe('ready');
+    expect(goal.goalViewFor(conversationId, clientId)).toMatchObject({ stage: 'ready', reply: draft.reply });
+
+    const durable = await import('../src/main/durable.js');
+    const persisted = await durable.readDurable<import('../src/main/goal.js').GoalSendIntentsSnapshot>(
+      goal.GOAL_SEND_INTENTS_STATE
+    );
+    expect(persisted?.records.find(r => r.conversationId === conversationId)?.state).toBe('ready');
+
+    // Re-arming after pre-click abort succeeds with a fresh attempt id.
+    const rearmed = await goal.armGoalSendIntentNow({
+      conversationId,
+      token: draft.token,
+      clientId,
+      sendAttemptId: 'att-abort-2',
+      priorRowAnchorId: 'row-a1'
+    });
+    expect(rearmed.authorized).toBe(true);
+
+    // Once unknown_outcome is entered, pre-click abort can NEVER revert it back to ready.
+    expect(await goal.markGoalSendUnknownNow(conversationId, draft.token, 'att-abort-2', 'post_click_crash')).toBe(true);
+    expect(await goal.abortGoalSendIntentPreClickNow(conversationId, draft.token, 'att-abort-2')).toBe(false);
+    expect(goal.goalSendRecordFor(conversationId)?.state).toBe('unknown_outcome');
+  });
+
+  it('converts persisted send_intent to unknown_outcome on crash/restart, blocks auto-drafts, and NEVER auto-resends after >15s or >60s', async () => {
+    const conversationId = 'at02-crash-restore-01';
+    const source = {
+      tab: 43,
+      documentId: 'doc-crash-43',
+      navigationEpoch: 3,
+      browserId: 'browser-crash-1',
+      slotId: 'slot-ultra'
+    };
+    const { session, draft, turnId, clientId } = await readyDraftFor(conversationId, {
+      clientId: '43',
+      source,
+      withPendingReply: true
+    });
+    const armed = await goal.armGoalSendIntentNow({
+      conversationId,
+      token: draft.token,
+      clientId,
+      sendAttemptId: 'att-crash-1',
+      source,
+      slotId: 'slot-ultra',
+      slotGeneration: 5,
+      priorRowAnchorId: 'row-before-crash'
+    });
+    expect(armed.authorized).toBe(true);
+
+    // Simulate abrupt process crash & fresh restart reading durable state from disk.
+    const savedReplies = goal.snapshotGoalReplies();
+    goal.resetGoalStateForTests();
+    goal.restoreGoalReplies(savedReplies);
+    await goal.restoreGoalSendIntents();
+
+    // Boot recovery MUST transition send_intent -> unknown_outcome, NEVER ready.
+    const record = goal.goalSendRecordFor(conversationId);
+    expect(record).toMatchObject({
+      state: 'unknown_outcome',
+      token: draft.token,
+      sendAttemptId: 'att-crash-1',
+      slotId: 'slot-ultra',
+      slotGeneration: 5,
+      priorRowAnchorId: 'row-before-crash',
+      unknownReason: 'process_restarted_with_inflight_send_intent'
+    });
+    const unknown = goal.goalUnknownSendFor(conversationId);
+    expect(unknown).toMatchObject({
+      conversationId,
+      token: draft.token,
+      sendAttemptId: 'att-crash-1',
+      requiresUserConfirmationToRetry: true
+    });
+
+    // goalViewFor MUST NOT emit ready; exposes unknownOutcome cleanly regardless of clientId.
+    const viewAfterRestart = goal.goalViewFor(conversationId, '999');
+    expect(viewAfterRestart).toMatchObject({
+      stage: 'unknown_outcome',
+      reply: '',
+      retryable: false,
+      unknownOutcome: unknown
+    });
+    expect(goal.goalDraftNeedsIntervention(conversationId)).toBe(true);
+    expect(goal.goalPendingReplyFor(conversationId)).toBeNull();
+    expect(goal.pendingGoalReplies().some(row => row.conversationId === conversationId)).toBe(false);
+    expect(await goal.setGoalReplyActiveNow(conversationId, true)).toBe(false);
+
+    // Automatic new draft attempts MUST be refused while unknown_outcome is unresolved.
+    expect(() =>
+      goal.startGoalDraft({ conversationId, sessionId: session.id, turnId, clientId: '999' })
+    ).toThrow('goal_send_unknown_outcome');
+    expect(() =>
+      goal.startGoalDraft({ conversationId, sessionId: session.id, turnId: 'turn-brand-new', clientId: '999' })
+    ).toThrow('goal_send_unknown_outcome');
+    expect(goal.ackGoalDraft(conversationId, draft.token)).toBe(false);
+
+    // Advance time well past 15s, 60s, 15 minutes, and 24 hours: NEVER auto-resends or reverts to ready.
+    vi.useFakeTimers({ now: Date.now() });
+    try {
+      for (const deltaMs of [16_000, 65_000, 15 * 60_000, 24 * 60 * 60_000]) {
+        await vi.advanceTimersByTimeAsync(deltaMs);
+        expect(goal.goalSendRecordFor(conversationId)?.state).toBe('unknown_outcome');
+        expect(goal.goalViewFor(conversationId)?.stage).toBe('unknown_outcome');
+        expect(goal.goalViewFor(conversationId)?.reply).toBe('');
+        expect(goal.goalUnknownSendFor(conversationId)).not.toBeNull();
+        expect(() =>
+          goal.startGoalDraft({ conversationId, sessionId: session.id, turnId: 'turn-after-timeout' })
+        ).toThrow('goal_send_unknown_outcome');
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('transitions send_intent -> unknown_outcome on unconfirmed post-click ACK and document/epoch loss', async () => {
+    // (a) Unconfirmed post-click outcome (clicked: true, sent: false)
+    const convClick = 'at02-unconfirmed-click-01';
+    const { session: sessionClick, draft: draftClick, clientId: clientClick } = await readyDraftFor(convClick, { clientId: '44' });
+    await goal.armGoalSendIntentNow({
+      conversationId: convClick,
+      token: draftClick.token,
+      clientId: clientClick,
+      sendAttemptId: 'att-click-1',
+      priorRowAnchorId: 'row-click-1'
+    });
+
+    // Mismatched sendAttemptId is rejected without mutating the armed send_intent.
+    const wrongAttempt = await goal.ackGoalDraftForSendNow(convClick, draftClick.token, clientClick, undefined, {
+      clicked: true,
+      sent: true,
+      sendAttemptId: 'att-WRONG'
+    });
+    expect(wrongAttempt).toMatchObject({ acknowledged: false, outcome: 'rejected', draftRetired: false });
+    expect(goal.goalSendRecordFor(convClick)?.state).toBe('send_intent');
+
+    // Post-click unconfirmed transitions to unknown_outcome and retires live ready draft.
+    const unconfirmed = await goal.ackGoalDraftForSendNow(convClick, draftClick.token, clientClick, undefined, {
+      clicked: true,
+      sent: false,
+      sendAttemptId: 'att-click-1',
+      reason: 'send_receipt_timeout'
+    });
+    expect(unconfirmed).toMatchObject({
+      acknowledged: false,
+      grantPrimeLease: false,
+      draftRetired: false,
+      outcome: 'unknown_outcome',
+      sendAttemptId: 'att-click-1'
+    });
+    expect(goal.goalUnknownSendFor(convClick)?.reason).toBe('send_receipt_timeout');
+    expect(goal.goalViewFor(convClick, clientClick)).toMatchObject({ stage: 'unknown_outcome', reply: '' });
+    expect(() => goal.startGoalDraft({ conversationId: convClick, sessionId: sessionClick.id, turnId: 'turn-next' }))
+      .toThrow('goal_send_unknown_outcome');
+
+    // (b) Document / epoch loss invalidation during active send_intent
+    const convDoc = 'at02-doc-invalidated-01';
+    const docSource = {
+      tab: 45,
+      documentId: 'doc-live-45',
+      navigationEpoch: 4,
+      browserId: 'browser-doc-1',
+      slotId: 'slot-a'
+    };
+    const { draft: draftDoc, clientId: clientDoc } = await readyDraftFor(convDoc, {
+      clientId: '45',
+      source: docSource
+    });
+    await goal.armGoalSendIntentNow({
+      conversationId: convDoc,
+      token: draftDoc.token,
+      clientId: clientDoc,
+      sendAttemptId: 'att-doc-1',
+      source: docSource,
+      slotId: 'slot-a',
+      priorRowAnchorId: 'row-doc-1'
+    });
+    const invalidated = await goal.invalidateGoalSendIntentDocument({
+      browserId: 'browser-doc-1',
+      tab: 45,
+      documentId: 'doc-live-45',
+      navigationEpoch: 4,
+      reason: 'tab_reloaded_mid_send'
+    });
+    expect(invalidated).toEqual([convDoc]);
+    expect(goal.goalSendRecordFor(convDoc)?.state).toBe('unknown_outcome');
+    expect(goal.goalUnknownSendFor(convDoc)?.reason).toBe('tab_reloaded_mid_send');
+    expect(goal.goalViewFor(convDoc, clientDoc)?.stage).toBe('unknown_outcome');
+  });
+
+  it('permanently retires draft (draft_retired) on verified Send even when authorityOutcome is denied, and supports granted and none', async () => {
+    // (a) Gemini verified Send with authority DENIED (e.g. slotId mismatch / missing valid proof) STILL retires draft!
+    const convDenied = 'at02-retired-denied-01';
+    const sourceDenied = {
+      tab: 51,
+      documentId: 'doc-denied-51',
+      navigationEpoch: 1,
+      browserId: 'browser-51',
+      slotId: 'slot-a'
+    };
+    const { draft: draftDenied, turnId: turnDenied, clientId: clientDenied } = await readyDraftFor(convDenied, {
+      clientId: '51',
+      source: sourceDenied,
+      withPendingReply: true
+    });
+    await goal.armGoalSendIntentNow({
+      conversationId: convDenied,
+      token: draftDenied.token,
+      clientId: clientDenied,
+      sendAttemptId: 'att-denied-1',
+      source: sourceDenied,
+      slotId: 'slot-a',
+      priorRowAnchorId: 'row-d1'
+    });
+    const ackDenied = await goal.ackGoalDraftForSendNow(
+      convDenied,
+      draftDenied.token,
+      clientDenied,
+      {
+        tab: 51,
+        documentId: 'doc-denied-51',
+        navigationEpoch: 1,
+        browserId: 'browser-51',
+        slotId: 'slot-WRONG',
+        messageId: 'u-sent-denied-1',
+        sentAt: Date.now(),
+        sourceTurnId: turnDenied,
+        sendAttemptId: 'att-denied-1'
+      },
+      { clicked: true, sent: true, sendAttemptId: 'att-denied-1', provider: 'gemini' }
+    );
+    expect(ackDenied).toMatchObject({
+      acknowledged: true,
+      grantPrimeLease: false,
+      authorityOutcome: 'denied',
+      draftRetired: true,
+      outcome: 'draft_retired',
+      sendAttemptId: 'att-denied-1'
+    });
+    expect(goal.goalSendRecordFor(convDenied)).toMatchObject({
+      state: 'draft_retired',
+      authorityOutcome: 'denied',
+      retirementReason: 'send_confirmed',
+      observedMessageId: 'u-sent-denied-1'
+    });
+    // Permanently retired: NEVER re-emitted as ready, and cannot be re-armed.
+    expect(goal.goalViewFor(convDenied, clientDenied)).toBeNull();
+    expect(goal.goalPendingReplyFor(convDenied)).toBeNull();
+    expect(await goal.armGoalSendIntentNow({
+      conversationId: convDenied,
+      token: draftDenied.token,
+      clientId: clientDenied,
+      sendAttemptId: 'att-denied-retry',
+      source: sourceDenied
+    })).toEqual({ authorized: false, reason: 'draft_already_retired' });
+
+    // (b) Gemini verified Send with full matching proof -> authority GRANTED + draft_retired
+    const convGranted = 'at02-retired-granted-01';
+    const sourceGranted = {
+      tab: 52,
+      documentId: 'doc-granted-52',
+      navigationEpoch: 2,
+      browserId: 'browser-52',
+      slotId: 'slot-b'
+    };
+    const { draft: draftGranted, turnId: turnGranted, clientId: clientGranted } = await readyDraftFor(convGranted, {
+      clientId: '52',
+      source: sourceGranted
+    });
+    await goal.armGoalSendIntentNow({
+      conversationId: convGranted,
+      token: draftGranted.token,
+      clientId: clientGranted,
+      sendAttemptId: 'att-granted-1',
+      source: sourceGranted,
+      slotId: 'slot-b',
+      priorRowAnchorId: 'row-g1'
+    });
+    const proofGranted = {
+      tab: 52,
+      documentId: 'doc-granted-52',
+      navigationEpoch: 2,
+      browserId: 'browser-52',
+      slotId: 'slot-b',
+      messageId: 'u-sent-granted-1',
+      sentAt: Date.now(),
+      sourceTurnId: turnGranted,
+      sendAttemptId: 'att-granted-1'
+    };
+    const ackGranted = await goal.ackGoalDraftForSendNow(
+      convGranted,
+      draftGranted.token,
+      clientGranted,
+      proofGranted,
+      { clicked: true, sent: true, sendAttemptId: 'att-granted-1', provider: 'gemini' }
+    );
+    expect(ackGranted).toMatchObject({
+      acknowledged: true,
+      grantPrimeLease: true,
+      authorityOutcome: 'granted',
+      draftRetired: true,
+      outcome: 'draft_retired',
+      sendAttemptId: 'att-granted-1'
+    });
+    expect(goal.goalViewFor(convGranted, clientGranted)).toBeNull();
+    // Replayed ACK cannot double-mint a Prime lease.
+    const ackReplay = await goal.ackGoalDraftForSendNow(
+      convGranted,
+      draftGranted.token,
+      clientGranted,
+      proofGranted,
+      { clicked: true, sent: true, sendAttemptId: 'att-granted-1', provider: 'gemini' }
+    );
+    expect(ackReplay.grantPrimeLease).toBe(false);
+    expect(ackReplay.draftRetired).toBe(true);
+
+    // (c) Non-Gemini (ChatGPT) verified Send -> authorityOutcome 'none' + draft_retired
+    const convChatGpt = 'at02-retired-chatgpt-01';
+    const { draft: draftCg, clientId: clientCg } = await readyDraftFor(convChatGpt, { clientId: '53' });
+    await goal.armGoalSendIntentNow({
+      conversationId: convChatGpt,
+      token: draftCg.token,
+      clientId: clientCg,
+      sendAttemptId: 'att-cg-1',
+      priorRowAnchorId: 'row-cg1'
+    });
+    const ackCg = await goal.ackGoalDraftForSendNow(convChatGpt, draftCg.token, clientCg, undefined, {
+      clicked: true,
+      sent: true,
+      sendAttemptId: 'att-cg-1',
+      provider: 'chatgpt'
+    });
+    expect(ackCg).toMatchObject({
+      acknowledged: true,
+      grantPrimeLease: false,
+      authorityOutcome: 'none',
+      draftRetired: true,
+      outcome: 'draft_retired',
+      sendAttemptId: 'att-cg-1'
+    });
+    expect(goal.goalViewFor(convChatGpt, clientCg)).toBeNull();
+  });
+
+  it('reconciles unknown_outcome ONLY on exact multi-factor match and rejects ambiguous manual duplicates or mismatches', async () => {
+    const conversationId = 'at02-reconcile-strict-01';
+    const createdAt = 1_700_000_100_000;
+    const armedSource = {
+      tab: 61,
+      documentId: 'doc-rec-old',
+      navigationEpoch: 1,
+      browserId: 'browser-rec-1',
+      slotId: 'slot-pro-1'
+    };
+    const reloadedSource = {
+      tab: 61,
+      documentId: 'doc-rec-new',
+      navigationEpoch: 2,
+      browserId: 'browser-rec-1',
+      slotId: 'slot-pro-1'
+    };
+    const { session, draft, clientId } = await readyDraftFor(conversationId, {
+      clientId: '61',
+      source: armedSource,
+      reply: 'Run verification step 3\nand summarize the diffs.',
+      withPendingReply: true
+    });
+    await goal.armGoalSendIntentNow({
+      conversationId,
+      token: draft.token,
+      clientId,
+      sendAttemptId: 'att-rec-1',
+      source: armedSource,
+      slotId: 'slot-pro-1',
+      slotGeneration: 9,
+      priorRowAnchorId: 'row-anchor-77',
+      now: createdAt
+    });
+
+    // Crash and restore into unknown_outcome.
+    const savedReplies = goal.snapshotGoalReplies();
+    goal.resetGoalStateForTests();
+    goal.restoreGoalReplies(savedReplies);
+    await goal.restoreGoalSendIntents();
+    expect(goal.goalUnknownSendFor(conversationId)).not.toBeNull();
+
+    const validInput: import('../src/main/goal.js').ReconcileUnknownGoalSendInput = {
+      conversationId,
+      slotId: 'slot-pro-1',
+      slotGeneration: 9,
+      source: reloadedSource,
+      priorRowAnchorId: 'row-anchor-77',
+      observedMessageId: 'u-reconciled-78',
+      // DOM whitespace/CRLF normalization still matches normalizedPromptHash.
+      observedText: `  ${draft.reply.replace(/\n/g, '\r\n  ')}  `,
+      observedAt: createdAt - 4_000,
+      ambiguousManualDuplicate: false,
+      generationTurnId: 'gen-after-send'
+    };
+
+    // Every single negative check MUST fail closed and keep unknown_outcome!
+    const rejections: Array<[string, Partial<import('../src/main/goal.js').ReconcileUnknownGoalSendInput>, string]> = [
+      ['ambiguous manual duplicate', { ambiguousManualDuplicate: true }, 'ambiguous_manual_duplicate'],
+      ['mismatched text hash', { observedText: 'Different user text' }, 'prompt_hash_mismatch'],
+      ['mismatched priorRowAnchorId', { priorRowAnchorId: 'row-anchor-WRONG' }, 'prior_row_anchor_mismatch'],
+      ['null priorRowAnchorId', { priorRowAnchorId: null }, 'prior_row_anchor_mismatch'],
+      ['mismatched slotId', { slotId: 'slot-pro-2', source: { ...reloadedSource, slotId: 'slot-pro-2' } }, 'slot_mismatch'],
+      ['mismatched slotGeneration', { slotGeneration: 10 }, 'slot_generation_mismatch'],
+      ['missing slotGeneration', { slotGeneration: null }, 'slot_generation_mismatch'],
+      ['mismatched browserId provenance', { source: { ...reloadedSource, browserId: 'browser-OTHER' } }, 'provenance_mismatch'],
+      ['missing source provenance', { source: null }, 'provenance_mismatch'],
+      ['observedAt too old (>5s before createdAt)', { observedAt: createdAt - 5_001 }, 'observed_at_out_of_window'],
+      ['blank observedMessageId', { observedMessageId: '   ' }, 'invalid_observed_message_id']
+    ];
+    for (const [label, patch, expectedReason] of rejections) {
+      const res = await goal.reconcileUnknownGoalSendNow({ ...validInput, ...patch });
+      expect(res, label).toEqual({
+        reconciled: false,
+        state: 'unknown_outcome',
+        grantPrimeLease: false,
+        reason: expectedReason
+      });
+      expect(goal.goalUnknownSendFor(conversationId), label).not.toBeNull();
+    }
+
+    // Exact multi-factor match transitions unknown_outcome -> send_confirmed -> draft_retired.
+    const matched = await goal.reconcileUnknownGoalSendNow(validInput);
+    expect(matched).toEqual({
+      reconciled: true,
+      state: 'draft_retired',
+      grantPrimeLease: true,
+      reason: 'reconciled'
+    });
+    expect(goal.goalUnknownSendFor(conversationId)).toBeNull();
+    expect(goal.goalViewFor(conversationId)).toBeNull();
+    expect(goal.goalPendingReplyFor(conversationId)).toBeNull();
+    expect(goal.goalSendRecordFor(conversationId)).toMatchObject({
+      state: 'draft_retired',
+      authorityOutcome: 'granted',
+      retirementReason: 'reconciled',
+      observedMessageId: 'u-reconciled-78',
+      confirmedAt: createdAt - 4_000
+    });
+
+    // Replaying reconciliation cannot double-grant a lease.
+    expect(await goal.reconcileUnknownGoalSendNow(validInput)).toEqual({
+      reconciled: false,
+      state: 'draft_retired',
+      grantPrimeLease: false,
+      reason: 'already_retired'
+    });
+
+    // Future turns are unblocked after reconciliation.
+    const nextDraft = goal.startGoalDraft({
+      conversationId,
+      sessionId: session.id,
+      turnId: 'turn-after-reconcile',
+      clientId: '61',
+      deferStart: true
+    });
+    expect(nextDraft.stage).toBe('sending');
+
+    // A record armed without priorRowAnchorId (null) can NEVER auto-reconcile.
+    const convNoAnchor = 'at02-reconcile-no-anchor';
+    const { draft: noAnchorDraft, clientId: noAnchorClient } = await readyDraftFor(convNoAnchor, { clientId: '62' });
+    await goal.armGoalSendIntentNow({
+      conversationId: convNoAnchor,
+      token: noAnchorDraft.token,
+      clientId: noAnchorClient,
+      sendAttemptId: 'att-no-anchor',
+      priorRowAnchorId: null,
+      now: createdAt
+    });
+    await goal.markGoalSendUnknownNow(convNoAnchor, noAnchorDraft.token, 'att-no-anchor', 'lost_receipt');
+    expect(await goal.reconcileUnknownGoalSendNow({
+      conversationId: convNoAnchor,
+      priorRowAnchorId: 'row-anything',
+      observedMessageId: 'u-99',
+      observedText: noAnchorDraft.reply,
+      observedAt: createdAt + 1_000,
+      ambiguousManualDuplicate: false
+    })).toEqual({
+      reconciled: false,
+      state: 'unknown_outcome',
+      grantPrimeLease: false,
+      reason: 'prior_row_anchor_mismatch'
+    });
+  });
+
+  it('requires explicit userConfirmedDuplicateRisk for retry and supports dismiss cleanly', async () => {
+    // (a) Explicit user retry path
+    const convRetry = 'at02-user-retry-01';
+    const { session: sessionRetry, draft: oldDraft, turnId, clientId } = await readyDraftFor(convRetry, {
+      clientId: '71',
+      withPendingReply: true
+    });
+    await goal.armGoalSendIntentNow({
+      conversationId: convRetry,
+      token: oldDraft.token,
+      clientId,
+      sendAttemptId: 'att-retry-old',
+      priorRowAnchorId: 'row-r1'
+    });
+    await goal.markGoalSendUnknownNow(convRetry, oldDraft.token, 'att-retry-old', 'ambiguous_click');
+
+    // Rejects retry when userConfirmedDuplicateRisk is omitted or false.
+    expect(await goal.resolveUnknownGoalSendByUserNow({
+      conversationId: convRetry,
+      action: 'retry'
+    })).toEqual({ ok: false, reason: 'duplicate_risk_confirmation_required' });
+    expect(await goal.resolveUnknownGoalSendByUserNow({
+      conversationId: convRetry,
+      action: 'retry',
+      userConfirmedDuplicateRisk: false
+    })).toEqual({ ok: false, reason: 'duplicate_risk_confirmation_required' });
+    expect(goal.goalUnknownSendFor(convRetry)).not.toBeNull();
+    expect(() => goal.startGoalDraft({ conversationId: convRetry, sessionId: sessionRetry.id, turnId, clientId }))
+      .toThrow('goal_send_unknown_outcome');
+
+    // Succeeds with userConfirmedDuplicateRisk: true, retiring the old record & token.
+    expect(await goal.resolveUnknownGoalSendByUserNow({
+      conversationId: convRetry,
+      action: 'retry',
+      userConfirmedDuplicateRisk: true
+    })).toEqual({ ok: true });
+    expect(goal.goalUnknownSendFor(convRetry)).toBeNull();
+    expect(goal.goalSendRecordFor(convRetry)).toMatchObject({
+      state: 'draft_retired',
+      token: oldDraft.token,
+      retirementReason: 'user_retried_with_warning'
+    });
+
+    // A brand-new draft with a fresh token is generated for the same turn; old token/attempt cannot be reused.
+    globalThis.fetch = vi.fn(async () => decision('continue', 'Retry step with explicit confirmation.'));
+    goal.startGoalDraft({ conversationId: convRetry, sessionId: sessionRetry.id, turnId, clientId });
+    const freshDraft = await settled(convRetry);
+    expect(freshDraft.stage).toBe('ready');
+    expect(freshDraft.token).not.toBe(oldDraft.token);
+
+    expect(await goal.armGoalSendIntentNow({
+      conversationId: convRetry,
+      token: oldDraft.token,
+      clientId,
+      sendAttemptId: 'att-retry-new-1'
+    })).toEqual({ authorized: false, reason: 'draft_already_retired' });
+    expect(await goal.armGoalSendIntentNow({
+      conversationId: convRetry,
+      token: freshDraft.token,
+      clientId,
+      sendAttemptId: 'att-retry-old'
+    })).toEqual({ authorized: false, reason: 'send_attempt_id_reused' });
+
+    const freshArmed = await goal.armGoalSendIntentNow({
+      conversationId: convRetry,
+      token: freshDraft.token,
+      clientId,
+      sendAttemptId: 'att-retry-new-2',
+      priorRowAnchorId: 'row-r2'
+    });
+    expect(freshArmed.authorized).toBe(true);
+
+    // (b) Explicit user dismiss path
+    const convDismiss = 'at02-user-dismiss-01';
+    const { draft: dismissDraft, clientId: dismissClient } = await readyDraftFor(convDismiss, {
+      clientId: '72',
+      withPendingReply: true
+    });
+    await goal.armGoalSendIntentNow({
+      conversationId: convDismiss,
+      token: dismissDraft.token,
+      clientId: dismissClient,
+      sendAttemptId: 'att-dismiss-1',
+      priorRowAnchorId: 'row-d1'
+    });
+    await goal.markGoalSendUnknownNow(convDismiss, dismissDraft.token, 'att-dismiss-1', 'manual_check_needed');
+
+    expect(await goal.resolveUnknownGoalSendByUserNow({
+      conversationId: convDismiss,
+      action: 'dismiss'
+    })).toEqual({ ok: true });
+    expect(goal.goalUnknownSendFor(convDismiss)).toBeNull();
+    expect(goal.goalViewFor(convDismiss, dismissClient)).toBeNull();
+    expect(goal.goalPendingReplyFor(convDismiss)).toBeNull();
+    expect(goal.goalSendRecordFor(convDismiss)).toMatchObject({
+      state: 'draft_retired',
+      retirementReason: 'user_dismissed'
+    });
+  });
+});

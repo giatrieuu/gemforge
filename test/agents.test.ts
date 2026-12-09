@@ -35,14 +35,20 @@ const {
   PRIME_ID,
   acknowledgeOffers,
   acknowledgeOffersForConversation,
+  ackOfferableAgentMessages,
   bindConversation,
   closableWorkerConversations,
   clearAgent,
   clearFailedWorkers,
   claimWorkerRevival,
+  completeWorkerGenerationClosure,
   markWorkerRevivalNativeSendIntent,
   currentRunId,
   dormantWorkerNotice,
+  evaluateCallerBarrierStatus,
+  fenceWorkerGenerationAdmission,
+  isWorkerGenerationAdmitting,
+  peekOfferableAgentMessages,
   reactivateDormantRunForConversation,
   recoverSilentCeilingWorker,
   silentCeilingRecoveryAuthority,
@@ -53,6 +59,7 @@ const {
   identify,
   offerMessages,
   offerMessagesForConversation,
+  waitForCallerWorkerEvent,
   onSpawnRequest,
   onSwarmEnd,
   onWorkerChatsRetired,
@@ -4313,8 +4320,10 @@ describe('through the MCP endpoint', () => {
     const schema = (reply.result.tools as Array<{ name: string; inputSchema: any }>).find(
       (tool) => tool.name === 'agents'
     )!.inputSchema;
-    expect(schema.properties.action.enum.slice().sort()).toEqual(['finish', 'message', 'spawn', 'status']);
+    expect(schema.properties.action.enum.slice().sort()).toEqual(['finish', 'message', 'spawn', 'status', 'wait']);
     expect(schema.properties.target_run_id).toBeDefined();
+    expect(schema.properties.wait_mode).toBeDefined();
+    expect(schema.properties.targets).toBeDefined();
     // Revive is gone from the wire as well as from the broker: no field survives for it.
     expect(Object.keys(schema.properties)).not.toContain('agent');
   });
@@ -6585,5 +6594,572 @@ describe('compaction-safe worker reports to a transferring prime', () => {
     const staged = stageMessages(worker.caller, [{ to: 'prime', text: 'report after cancel' }]);
     staged.commit();
     expect(offerMessagesForConversation(PRIME_CHAT)?.messages.map(m => m.text)).toEqual(['report after cancel']);
+  });
+});
+
+describe('Phase 1.1 / 1.3 / 1.5 — Atomic Generation Closure, Barrier Evaluation, and Spawn-With-Terminal-Coalesce', () => {
+  it('fences worker generation admission synchronously before drain and rejects late tool calls at the fence', () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1', 'c-worker-fence-1');
+    expect(swarmState().agents.find((a) => a.id === 'worker-1')).toMatchObject({
+      assignmentSeq: 1,
+      generationState: 'open',
+      terminalClassification: null
+    });
+    expect(isWorkerGenerationAdmitting(worker.caller.conversationId!, 1)).toBe(true);
+    expect(isWorkerGenerationAdmitting(worker.caller.conversationId!, 2)).toBe(false);
+
+    // Mismatched assignmentSeq refuses to fence.
+    expect(fenceWorkerGenerationAdmission(worker.caller.conversationId!, 99)).toEqual({
+      fenced: false,
+      assignmentSeq: 1,
+      agentId: 'worker-1'
+    });
+    expect(isWorkerGenerationAdmitting(worker.caller.conversationId!, 1)).toBe(true);
+
+    // Exact linearization point: fence synchronously BEFORE draining in-flight calls.
+    expect(fenceWorkerGenerationAdmission(worker.caller.conversationId!, 1)).toEqual({
+      fenced: true,
+      assignmentSeq: 1,
+      agentId: 'worker-1'
+    });
+    expect(swarmState().agents.find((a) => a.id === 'worker-1')?.generationState).toBe('closing');
+    expect(isWorkerGenerationAdmitting(worker.caller.conversationId!, 1)).toBe(false);
+    expect(isWorkerGenerationAdmitting(worker.caller.conversationId!)).toBe(false);
+  });
+
+  it('refuses verified_terminal while in-flight tools drain or unknown outcomes exist, and accepts only when drained and receipt-consistent', () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1', 'c-worker-closure-1');
+    const convId = worker.caller.conversationId!;
+
+    // Fence admission synchronously first, then commit durable finish.
+    expect(fenceWorkerGenerationAdmission(convId, 1)?.fenced).toBe(true);
+    const staged = stageFinishAgent(worker.caller, 'Completed patch and verified tests');
+    staged.commit();
+    const receiptId = staged.info.finishReceiptId!;
+    const reportId = staged.report!.id;
+    expect(receiptId).toBeTruthy();
+    expect(reportId).toBeTruthy();
+
+    // Still draining: must stay 'closing' and NEVER claim verified_terminal.
+    const draining = completeWorkerGenerationClosure({
+      conversationId: convId,
+      assignmentSeq: 1,
+      inFlightAdmittedCount: 2,
+      unknownOutcomeCount: 0,
+      finishReceiptId: receiptId,
+      reportId
+    });
+    expect(draining).toEqual({ verifiedTerminal: false, reason: 'in_flight_tools_draining' });
+    expect(swarmState().agents.find((a) => a.id === 'worker-1')).toMatchObject({
+      generationState: 'closing',
+      terminalClassification: null
+    });
+
+    // Unknown outcome: must preserve unknown_outcome and NEVER declare verified_terminal.
+    const unknown = completeWorkerGenerationClosure({
+      conversationId: convId,
+      assignmentSeq: 1,
+      inFlightAdmittedCount: 0,
+      unknownOutcomeCount: 1,
+      finishReceiptId: receiptId,
+      reportId
+    });
+    expect(unknown).toEqual({ verifiedTerminal: false, reason: 'unknown_tool_outcome_preserved' });
+    expect(swarmState().agents.find((a) => a.id === 'worker-1')).toMatchObject({
+      generationState: 'closing',
+      terminalClassification: null
+    });
+
+    // Mismatched receipt / report id must be rejected.
+    expect(completeWorkerGenerationClosure({
+      conversationId: convId,
+      assignmentSeq: 1,
+      inFlightAdmittedCount: 0,
+      unknownOutcomeCount: 0,
+      finishReceiptId: 'wrong-receipt',
+      reportId
+    })).toEqual({ verifiedTerminal: false, reason: 'finish_receipt_mismatch' });
+
+    // Drained + zero unknown + matching receipt & report -> verified_terminal!
+    const closed = completeWorkerGenerationClosure({
+      conversationId: convId,
+      assignmentSeq: 1,
+      inFlightAdmittedCount: 0,
+      unknownOutcomeCount: 0,
+      finishReceiptId: receiptId,
+      reportId
+    });
+    expect(closed).toEqual({ verifiedTerminal: true, reason: 'verified_terminal' });
+    expect(swarmState().agents.find((a) => a.id === 'worker-1')).toMatchObject({
+      generationState: 'closed',
+      terminalClassification: 'verified_terminal',
+      finishReceiptId: receiptId,
+      finishReportId: reportId,
+      generationFenced: true
+    });
+
+    // A fenced closed generation with a committed finish receipt MUST NEVER be silently reopened!
+    expect(noteAgentAlive(convId, 'call')?.revived).toBe(false);
+    expect(releaseQuiescentRun()).toBe(true);
+    expect(reactivateDormantRunForConversation(convId)).toBe(false);
+    expect(isWorkerGenerationAdmitting(convId, 1)).toBe(false);
+  });
+
+  it('distinguishes verified_terminal, parked_by_silence, reopened_unfinished_generation, and new_assignment with monotonic assignmentSeq persisted across snapshots', () => {
+    startSwarm(2);
+    const w1 = startWorker('worker-1', 'c-worker-class-1');
+    const w2 = startWorker('worker-2', 'c-worker-class-2');
+    const now = Date.now();
+
+    // 1. Silence parking -> parked_by_silence (NEVER verified_terminal, no finish receipt).
+    const parked = sleepSilentWorkers(now + WORKER_SILENCE_MS + 1_000, undefined, () => false, () => 'turn-silent-1', () => 42);
+    expect(parked).toHaveLength(2);
+    expect(swarmState().agents.find((a) => a.id === 'worker-1')).toMatchObject({
+      assignmentSeq: 1,
+      state: 'sleeping',
+      silenceParked: true,
+      generationState: 'parked_by_silence',
+      terminalClassification: 'parked_by_silence',
+      finishReceiptId: null,
+      finishReportId: null
+    });
+
+    // 2. Reopening an unfinished silence-parked generation via reactivateDormantRunForConversation keeps assignmentSeq=1.
+    expect(releaseQuiescentRun()).toBe(true);
+    expect(reactivateDormantRunForConversation(w1.caller.conversationId!)).toBe(true);
+    expect(swarmState().agents.find((a) => a.id === 'worker-1')).toMatchObject({
+      assignmentSeq: 1,
+      generationState: 'open',
+      terminalClassification: 'reopened_unfinished_generation'
+    });
+    expect(noteAgentAlive(w1.caller.conversationId!, 'call')?.revived).toBe(true);
+
+    // 3. Ceiling-crossed silence parking -> provenance-matched recoverSilentCeilingWorker marks reopened_unfinished_generation.
+    expect(noteAgentAlive(w2.caller.conversationId!, 'call')?.revived).toBe(true);
+    fillContext(w2.caller.conversationId!);
+    const ceilingParked = sleepSilentWorkers(Date.now() + WORKER_SILENCE_MS + 5_000, undefined, (id) => id !== w2.caller.conversationId, () => 'turn-ceil-1', () => 77);
+    expect(ceilingParked.map((entry) => entry.info.id)).toEqual(['worker-2']);
+    expect(swarmState().agents.find((a) => a.id === 'worker-2')).toMatchObject({
+      assignmentSeq: 1,
+      generationState: 'parked_by_silence',
+      terminalClassification: 'parked_by_silence',
+      finishReceiptId: null
+    });
+    expect(recoverSilentCeilingWorker(w2.caller.conversationId!, 'turn-ceil-1')?.revived).toBe(true);
+    expect(swarmState().agents.find((a) => a.id === 'worker-2')).toMatchObject({
+      assignmentSeq: 1,
+      generationState: 'open',
+      terminalClassification: 'reopened_unfinished_generation'
+    });
+
+    // 4. Verified terminal closure on w1 -> explicit agents action=message bumps assignmentSeq to 2 (new_assignment).
+    fenceWorkerGenerationAdmission(w1.caller.conversationId!, 1);
+    const fin = stageFinishAgent(w1.caller, 'Assignment 1 complete');
+    fin.commit();
+    expect(completeWorkerGenerationClosure({
+      conversationId: w1.caller.conversationId!,
+      assignmentSeq: 1,
+      inFlightAdmittedCount: 0,
+      unknownOutcomeCount: 0,
+      finishReceiptId: fin.info.finishReceiptId!,
+      reportId: fin.report!.id
+    })).toEqual({ verifiedTerminal: true, reason: 'verified_terminal' });
+
+    // Staged message rollback must preserve assignmentSeq=1 and closed fence.
+    const rolled = stageMessages(prime, [{ to: 'worker-1', text: 'aborted assignment' }]);
+    expect(swarmState().agents.find((a) => a.id === 'worker-1')?.assignmentSeq).toBe(2);
+    rolled.rollback();
+    expect(swarmState().agents.find((a) => a.id === 'worker-1')).toMatchObject({
+      assignmentSeq: 1,
+      generationState: 'closed',
+      terminalClassification: 'verified_terminal',
+      generationFenced: true
+    });
+
+    // Committed explicit assignment wakes worker-1 with assignmentSeq=2 and new_assignment.
+    const nextAssignment = stageMessages(prime, [{ to: 'worker-1', text: 'Assignment 2 task' }]);
+    nextAssignment.commit();
+    expect(swarmState().agents.find((a) => a.id === 'worker-1')).toMatchObject({
+      assignmentSeq: 2,
+      state: 'waking',
+      generationState: 'open',
+      terminalClassification: 'new_assignment',
+      finishReceiptId: null,
+      finishReportId: null
+    });
+    expect(isWorkerGenerationAdmitting(w1.caller.conversationId!, 1)).toBe(false);
+    expect(isWorkerGenerationAdmitting(w1.caller.conversationId!, 2)).toBe(true);
+
+    // 5. Snapshot round-trip persists assignmentSeq=2 and legacy snapshot defaults missing assignmentSeq to 1.
+    const snap = structuredClone(snapshotSwarm()!);
+    resetAgentsForTests();
+    restoreSwarm(snap);
+    expect(swarmState().agents.find((a) => a.id === 'worker-1')).toMatchObject({
+      assignmentSeq: 2,
+      generationState: 'open',
+      terminalClassification: 'new_assignment'
+    });
+
+    const legacySnap = structuredClone(snap);
+    for (const run of legacySnap.activeRuns ?? []) {
+      for (const entry of run.agents) {
+        delete entry.info.assignmentSeq;
+        delete entry.info.generationState;
+        delete entry.info.terminalClassification;
+      }
+    }
+    resetAgentsForTests();
+    restoreSwarm(legacySnap);
+    expect(swarmState().agents.find((a) => a.id === 'worker-1')?.assignmentSeq).toBe(1);
+  });
+
+  it('peeks offerable reports without consuming them and acknowledges only exact IDs via ackOfferableAgentMessages', () => {
+    startSwarm(2);
+    const w1 = startWorker('worker-1', 'c-worker-peek-1');
+    const w2 = startWorker('worker-2', 'c-worker-peek-2');
+    const r1 = sendMessage(w1.caller, PRIME_ID, 'Report from worker 1');
+    const r2 = sendMessage(w2.caller, PRIME_ID, 'Urgent finding from worker 2', { urgent: true });
+
+    const peekA = peekOfferableAgentMessages(prime);
+    const peekB = peekOfferableAgentMessages(prime);
+    expect(peekA.map((m) => m.id)).toEqual([r1.id, r2.id]);
+    expect(peekB.map((m) => m.id)).toEqual([r1.id, r2.id]);
+    expect(peekA[0]).toMatchObject({ offeredAt: null, offers: 0, ackedAt: null });
+    expect(peekA[1]).toMatchObject({ urgent: true, offeredAt: null, offers: 0, ackedAt: null });
+    expect(pendingCount(PRIME_ID)).toBe(2);
+
+    // Acknowledge ONLY r1 (even though offeredAt === null because it was peeked, not offered!).
+    expect(ackOfferableAgentMessages(prime, [r1.id])).toBe(1);
+    expect(ackOfferableAgentMessages(prime, [r1.id])).toBe(0); // idempotent
+    expect(pendingCount(PRIME_ID)).toBe(1);
+
+    const afterFirstAck = peekOfferableAgentMessages(prime);
+    expect(afterFirstAck.map((m) => m.id)).toEqual([r2.id]);
+    expect(ackOfferableAgentMessages(prime, [r2.id])).toBe(1);
+    expect(peekOfferableAgentMessages(prime)).toEqual([]);
+    expect(pendingCount(PRIME_ID)).toBe(0);
+  });
+
+  it('evaluates barriers across any, all_targets, all_terminal, in-flight tools, silence parking, urgent messages, and approval waits', async () => {
+    await setEnabled(true, 3);
+    startSwarm(3);
+    const w1 = startWorker('worker-1', 'c-worker-bar-1');
+    const w2 = startWorker('worker-2', 'c-worker-bar-2');
+    const w3 = startWorker('worker-3', 'c-worker-bar-3');
+
+    // Active workers with quiet time alone are NEVER treated as completed.
+    expect(evaluateCallerBarrierStatus(prime, { mode: 'all_terminal' })).toMatchObject({
+      ready: false,
+      reason: 'waiting',
+      pendingWorkers: ['worker-1', 'worker-2', 'worker-3']
+    });
+    expect(evaluateCallerBarrierStatus(prime, { mode: 'any' })).toMatchObject({
+      ready: false,
+      reason: 'waiting'
+    });
+
+    // Approval card waiting immediately preempts with urgent_action_required.
+    expect(
+      evaluateCallerBarrierStatus(
+        prime,
+        { mode: 'all_terminal', urgentPreempt: true },
+        (convId) => convId === w2.caller.conversationId
+      )
+    ).toMatchObject({
+      ready: true,
+      reason: 'urgent_action_required',
+      urgentWorkers: ['worker-2']
+    });
+
+    // Worker-1 finishes cleanly, but while checkInFlightTools > 0 it is NOT settled.
+    finishAgent(w1.caller, 'worker-1 verified');
+    expect(
+      evaluateCallerBarrierStatus(
+        prime,
+        { mode: 'all_targets', targets: ['worker-1'] },
+        undefined,
+        (convId) => (convId === w1.caller.conversationId ? 1 : 0)
+      )
+    ).toMatchObject({
+      ready: false,
+      reason: 'waiting',
+      pendingWorkers: ['worker-1']
+    });
+
+    // Once checkInFlightTools === 0, all_targets:['worker-1'] and any are ready; all_terminal still waits.
+    expect(
+      evaluateCallerBarrierStatus(prime, { mode: 'all_targets', targets: ['worker-1'] }, undefined, () => 0)
+    ).toMatchObject({
+      ready: true,
+      reason: 'all_targets_settled',
+      verifiedTerminalWorkers: ['worker-1'],
+      parkedBySilenceWorkers: []
+    });
+    expect(evaluateCallerBarrierStatus(prime, { mode: 'any' })).toMatchObject({
+      ready: true,
+      reason: 'any_ready'
+    });
+    expect(evaluateCallerBarrierStatus(prime, { mode: 'all_terminal' })).toMatchObject({
+      ready: false,
+      reason: 'waiting',
+      pendingWorkers: ['worker-2', 'worker-3']
+    });
+
+    // Urgent message from active worker-3 immediately preempts all_terminal barrier.
+    const urgentMsg = sendMessage(w3.caller, PRIME_ID, 'Need schema clarification urgently', { urgent: true });
+    expect(evaluateCallerBarrierStatus(prime, { mode: 'all_terminal', urgentPreempt: true })).toMatchObject({
+      ready: true,
+      reason: 'urgent_action_required',
+      urgentWorkers: ['worker-3'],
+      urgentMessageIds: [urgentMsg.id]
+    });
+    expect(ackOfferableAgentMessages(prime, [urgentMsg.id])).toBe(1);
+
+    // Silence-park worker-2 and finish worker-3 -> all_terminal ready with distinct verified_terminal vs parked_by_silence!
+    const silenceAt = Date.now() + WORKER_SILENCE_MS + 2_000;
+    sleepSilentWorkers(silenceAt, undefined, (convId) => convId !== w2.caller.conversationId);
+    finishAgent(w3.caller, 'worker-3 verified');
+    expect(evaluateCallerBarrierStatus(prime, { mode: 'all_terminal' })).toMatchObject({
+      ready: true,
+      reason: 'all_terminal_settled',
+      verifiedTerminalWorkers: ['worker-1', 'worker-3'],
+      parkedBySilenceWorkers: ['worker-2'],
+      pendingWorkers: []
+    });
+  });
+
+  it('supports barrier options on waitForCallerWorkerEvent with post-ready coalescing and zero-delay urgent preemption', async () => {
+    startSwarm(2);
+    const w1 = startWorker('worker-1', 'c-worker-wait-1');
+    const w2 = startWorker('worker-2', 'c-worker-wait-2');
+
+    const allTerminalPromise = waitForCallerWorkerEvent(prime, 5_000, undefined, {
+      mode: 'all_terminal',
+      coalesceMs: 40
+    });
+    setTimeout(() => finishAgent(w1.caller, 'first done'), 15);
+    setTimeout(() => finishAgent(w2.caller, 'second done'), 35);
+    const result = await allTerminalPromise;
+    expect(result.reason).toBe('barrier_ready');
+    expect(result.barrier?.verifiedTerminalWorkers).toEqual(['worker-1', 'worker-2']);
+
+    // Wake worker-1 and verify urgent message preempts immediately without waiting for 5s coalesceMs!
+    stageMessages(prime, [{ to: 'worker-1', text: 'do round 2' }]).commit();
+    noteAgentAlive(w1.caller.conversationId!, 'call');
+    const urgentWaitPromise = waitForCallerWorkerEvent(prime, 5_000, undefined, {
+      mode: 'all_terminal',
+      coalesceMs: 4_000,
+      urgentPreempt: true
+    });
+    setTimeout(() => {
+      sendMessage(w1.caller, PRIME_ID, 'blocker hit immediately', { urgent: true });
+    }, 20);
+    const urgentResult = await urgentWaitPromise;
+    expect(urgentResult.reason).toBe('urgent_action_required');
+    expect(urgentResult.waitedMs).toBeLessThan(1_000);
+    expect(urgentResult.barrier?.urgentWorkers).toEqual(['worker-1']);
+  });
+
+  it('populates durableBarrierDirective on wait, spawn(wait_mode), and message(wait_mode) when durableWaitBarrierCapable is true, and executes Fence-Then-Drain on MCP finish', async () => {
+    const { createRegistrar } = await import('../src/main/mcp/kernel.js');
+    const { registerCoreTools } = await import('../src/main/mcp/tools-core.js');
+    const { emptyEvidence, runInCallContext } = await import('../src/main/mcp/call-context.js');
+    const baseReg = createRegistrar(
+      null,
+      {
+        roots: [],
+        caps: { ...DEFAULT_CAPABILITIES },
+        readOnly: true,
+        sessionTools: false,
+        agentTools: true
+      },
+      'core'
+    );
+    let agentsSchema: { safeParseAsync: (v: unknown) => Promise<{ success: boolean; data?: any; error?: any }> } | null = null;
+    let agentsHandler: ((args: any) => Promise<any>) | null = null;
+    registerCoreTools({
+      ...baseReg,
+      register(name, config, handler) {
+        if (name === 'agents') {
+          agentsSchema = config.inputSchema;
+          agentsHandler = handler as (args: any) => Promise<any>;
+        }
+        baseReg.register(name, config, handler);
+      }
+    });
+    expect(agentsSchema).not.toBeNull();
+    expect(agentsHandler).not.toBeNull();
+
+    const invokeAgents = async (
+      ctx: import('../src/main/mcp/call-context.js').CallContext,
+      args: Record<string, unknown>
+    ) => {
+      const parsed = await agentsSchema!.safeParseAsync(args);
+      expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+      return runInCallContext(ctx, () => agentsHandler!(parsed.data));
+    };
+
+    const makeCtx = (
+      conversationId: string,
+      opts: { durableWaitBarrierCapable?: boolean; durableWaitFastPathMs?: number } = {}
+    ): import('../src/main/mcp/call-context.js').CallContext => ({
+      startedAt: Date.now(),
+      transportKey: null,
+      agent: null,
+      caller: { transportKey: null, requestId: null, conversationId },
+      outcome: null,
+      evidence: emptyEvidence(),
+      ...opts
+    });
+
+    // 1. Spawn-With-Terminal-Coalesce exceeding fast-path populates durableBarrierDirective for HTTP 202.
+    const spawnCtx = makeCtx('c-prime-p15', { durableWaitBarrierCapable: true, durableWaitFastPathMs: 25 });
+    const spawnReply = await invokeAgents(spawnCtx, {
+      action: 'spawn',
+      workers: [{ label: 'Builder', task: 'Implement feature' }],
+      wait_mode: 'all_terminal',
+      wait_timeout_ms: 120_000
+    });
+    expect(spawnReply?.isError).toBeFalsy();
+    expect(spawnCtx.durableBarrierDirective).toMatchObject({
+      action: 'spawn',
+      mode: 'all_terminal',
+      targets: ['worker-1'],
+      timeoutMs: 120_000,
+      coalesceMs: 750,
+      urgentPreempt: true
+    });
+    expect(typeof spawnCtx.durableBarrierDirective?.prefixText).toBe('string');
+    expect(spawnCtx.durableBarrierDirective?.prefixStructured).toMatchObject({ action: 'spawn' });
+
+    const runId = spawnCtx.durableBarrierDirective!.runId;
+    expect(bindConversation('worker-1', 'c-worker-p15-1', runId)).toBe(true);
+
+    // 2. Explicit action=wait exceeding fast-path populates durableBarrierDirective.
+    const waitCtx = makeCtx('c-prime-p15', { durableWaitBarrierCapable: true, durableWaitFastPathMs: 25 });
+    const waitReply = await invokeAgents(waitCtx, {
+      action: 'wait',
+      targets: ['worker-1'],
+      mode: 'all_targets',
+      timeout_ms: 60_000,
+      urgent_preempt: true
+    });
+    expect(waitReply?.isError).toBeFalsy();
+    expect(waitCtx.durableBarrierDirective).toMatchObject({
+      action: 'wait',
+      runId,
+      mode: 'all_targets',
+      targets: ['worker-1'],
+      timeoutMs: 60_000,
+      coalesceMs: 750,
+      urgentPreempt: true
+    });
+
+    // 3. Urgent message from worker via action=message sets urgent=true and preempts action=wait!
+    const urgentMsgCtx = makeCtx('c-worker-p15-1');
+    const urgentMsgReply = await invokeAgents(urgentMsgCtx, {
+      action: 'message',
+      to: 'prime',
+      text: 'Schema conflict needs decision',
+      urgent: true
+    });
+    expect(urgentMsgReply?.isError).toBeFalsy();
+    const urgentPeek = peekOfferableAgentMessages({ conversationId: 'c-prime-p15' });
+    expect(urgentPeek).toHaveLength(1);
+    expect(urgentPeek[0]).toMatchObject({ from: 'worker-1', urgent: true });
+
+    const preemptWaitCtx = makeCtx('c-prime-p15', { durableWaitBarrierCapable: true, durableWaitFastPathMs: 5_000 });
+    const preemptWaitReply = await invokeAgents(preemptWaitCtx, {
+      action: 'wait',
+      targets: ['worker-1'],
+      mode: 'all_targets',
+      urgent_preempt: true
+    });
+    expect(preemptWaitCtx.durableBarrierDirective).toBeUndefined();
+    expect(preemptWaitReply?.structuredContent).toMatchObject({
+      action: 'wait',
+      ready: true,
+      reason: 'urgent_action_required',
+      urgent_workers: ['worker-1']
+    });
+    expect(ackOfferableAgentMessages({ conversationId: 'c-prime-p15' }, [urgentPeek[0]!.id])).toBe(1);
+
+    // 4. Production agents action=finish runs full Fence-Then-Drain and fences closed generation.
+    const finishCtx = makeCtx('c-worker-p15-1');
+    const finishReply = await invokeAgents(finishCtx, {
+      action: 'finish',
+      result: 'Feature implemented and tested'
+    });
+    expect(finishReply?.isError).toBeFalsy();
+    const afterFinish = swarmStateForCaller({ conversationId: 'c-prime-p15' }).agents.find((a) => a.id === 'worker-1')!;
+    expect(afterFinish).toMatchObject({
+      assignmentSeq: 1,
+      generationState: 'closed',
+      terminalClassification: 'verified_terminal',
+      generationFenced: true
+    });
+    expect(afterFinish.finishReceiptId).toBeTruthy();
+    expect(afterFinish.finishReportId).toBeTruthy();
+    expect(isWorkerGenerationAdmitting('c-worker-p15-1', 1)).toBe(false);
+    expect(noteAgentAlive('c-worker-p15-1', 'call')?.revived).toBe(false);
+    expect(releaseQuiescentRun({}, runId)).toBe(true);
+    expect(reactivateDormantRunForConversation('c-worker-p15-1')).toBe(false);
+
+    // 5. action=wait fast-path resolves immediately (HTTP 200, no durableBarrierDirective) once worker is verified_terminal!
+    const readyWaitCtx = makeCtx('c-prime-p15', { durableWaitBarrierCapable: true, durableWaitFastPathMs: 5_000 });
+    const readyWaitReply = await invokeAgents(readyWaitCtx, {
+      action: 'wait',
+      targets: ['worker-1'],
+      mode: 'all_targets'
+    });
+    expect(readyWaitCtx.durableBarrierDirective).toBeUndefined();
+    expect(readyWaitReply?.structuredContent).toMatchObject({
+      action: 'wait',
+      ready: true,
+      reason: 'all_targets_settled',
+      verified_terminal_workers: ['worker-1']
+    });
+
+    // 6. Explicit action=message with wait_mode wakes worker-1 (assignmentSeq -> 2), suspends via durableBarrierDirective.
+    const msgCtx = makeCtx('c-prime-p15', { durableWaitBarrierCapable: true, durableWaitFastPathMs: 25 });
+    const msgReply = await invokeAgents(msgCtx, {
+      action: 'message',
+      to: 'worker-1',
+      text: 'Follow-up verification',
+      wait_mode: 'all_terminal',
+      wait_timeout_ms: 90_000
+    });
+    expect(msgReply?.isError).toBeFalsy();
+    expect(msgCtx.durableBarrierDirective).toMatchObject({
+      action: 'message',
+      mode: 'all_terminal',
+      targets: ['worker-1'],
+      timeoutMs: 90_000
+    });
+    expect(swarmStateForCaller({ conversationId: 'c-prime-p15' }).agents.find((a) => a.id === 'worker-1')).toMatchObject({
+      assignmentSeq: 2,
+      generationState: 'open',
+      terminalClassification: 'new_assignment'
+    });
+    expect(isWorkerGenerationAdmitting('c-worker-p15-1', 1)).toBe(false);
+    expect(isWorkerGenerationAdmitting('c-worker-p15-1', 2)).toBe(true);
+
+    // 7. Legacy caller (durableWaitBarrierCapable !== true) falls back cleanly to bounded synchronous wait without setting directive.
+    const legacyWaitCtx = makeCtx('c-prime-p15');
+    const legacyWaitReply = await invokeAgents(legacyWaitCtx, {
+      action: 'wait',
+      targets: ['worker-1'],
+      mode: 'all_targets',
+      timeout_ms: 25
+    });
+    expect(legacyWaitReply?.isError).toBeFalsy();
+    expect(legacyWaitCtx.durableBarrierDirective).toBeUndefined();
+    expect(legacyWaitReply?.structuredContent).toMatchObject({
+      action: 'wait',
+      ready: false,
+      reason: 'waiting'
+    });
   });
 });

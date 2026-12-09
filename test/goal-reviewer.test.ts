@@ -1,8 +1,10 @@
-import { beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 vi.mock('../src/main/logger.js', () => ({ logInfo: (line: string) => logs.push(line), logWarn: (line: string) => logs.push(line) }));
 const logs: string[] = [];
 import { REVIEW_MAX_MS } from '../src/main/agents.js';
-import { awaitStepReview, cancelStepReview, reviewAnswer, resetStepReviewsForTests, reviewForDraft, reviewNote, reviewWaitUntil, startStepReview, stepFacts, type StepReviewDeps } from '../src/main/goal-reviewer.js';
+import { awaitStepReview, cancelStepReview, isActiveGeminiQuotaCritical, reviewAnswer, resetStepReviewsForTests, reviewForDraft, reviewNote, reviewWaitUntil, startStepReview, stepFacts, type StepReviewDeps } from '../src/main/goal-reviewer.js';
+import { mainGeminiBrowserOwner } from '../src/main/gemini-main-browser-owner.js';
+import { GEMINI_USAGE_STALE_MS, observeGeminiUsage, resetGeminiUsageForTests } from '../src/main/session/usage.js';
 import type { AgentInfo, SessionEvent, ToolCallRecord } from '../src/shared/session.js';
 
 /**
@@ -42,7 +44,8 @@ function deps(over: Partial<StepReviewDeps> = {}): StepReviewDeps {
 }
 const step = { conversationId: 'c-goal', sessionId: 'session-goal-1', turnId: 't-1' };
 
-beforeEach(() => { clock = 1_000_000; reviewer = null; calls.length = 0; logs.length = 0; spawnError = null; stepFiles = facts.files; resetStepReviewsForTests(); });
+beforeEach(() => { clock = 1_000_000; reviewer = null; calls.length = 0; logs.length = 0; spawnError = null; stepFiles = facts.files; resetStepReviewsForTests(); resetGeminiUsageForTests(); });
+afterEach(() => { vi.restoreAllMocks(); resetGeminiUsageForTests(); });
 
 it('spawns a reviewer on the chat\'s model for a Goal step that edited files, once per step', async () => {
   expect(await startStepReview(step, deps())).toBe('asked');
@@ -244,5 +247,92 @@ it('takes the review from the RESULT section of a worker report, and the whole a
   const review = reviewForDraft('c-goal', 't-1', d);
   expect(review).toEqual({ text: 'No problems found.' });
   expect(reviewNote(review)).toBe('');
+});
+
+it('isActiveGeminiQuotaCritical uses the unified authoritative resolver and returns false for unknown, stale, unbound-ambiguous, or legacy unscoped readings', () => {
+  const now = Date.now();
+  let slots: Array<{ id: string; label: string; tier: 'pro' | 'ultra' | 'education'; profile: string; active: boolean; valid: boolean; slotGeneration: number }> = [
+    { id: 'slot-proalpha0001', label: 'Alpha', tier: 'pro', profile: 'p1', active: true, valid: true, slotGeneration: 1 }
+  ];
+  vi.spyOn(mainGeminiBrowserOwner, 'listSlots').mockImplementation(() => slots);
+  vi.spyOn(mainGeminiBrowserOwner, 'selectedSlot').mockReturnValue('slot-proalpha0001');
+  vi.spyOn(mainGeminiBrowserOwner, 'slotTier').mockImplementation((id: string) => slots.find(s => s.id === id)?.tier ?? null);
+
+  // Unknown -> false
+  expect(isActiveGeminiQuotaCritical({ conversationId: 'c1', geminiSlotId: 'slot-proalpha0001' }, now)).toBe(false);
+
+  // Legacy unscoped 99% reading -> false (never applies when slots exist or bound)
+  observeGeminiUsage(
+    { tier: 'pro', observedAt: now - 1_000, windows: [{ kind: 'five_hour', usedPercent: 99, resetAt: now + 3_600_000 }] },
+    { slotId: null }
+  );
+  expect(isActiveGeminiQuotaCritical({ conversationId: 'c1', geminiSlotId: 'slot-proalpha0001' }, now)).toBe(false);
+  expect(isActiveGeminiQuotaCritical(null, now)).toBe(false);
+
+  // Stale 95% reading -> false
+  observeGeminiUsage(
+    { tier: 'pro', observedAt: now - GEMINI_USAGE_STALE_MS - 10_000, windows: [{ kind: 'five_hour', usedPercent: 95, resetAt: now + 3_600_000 }] },
+    { slotId: 'slot-proalpha0001', tier: 'pro' }
+  );
+  expect(isActiveGeminiQuotaCritical({ conversationId: 'c1', geminiSlotId: 'slot-proalpha0001' }, now)).toBe(false);
+
+  // Fresh 92% reading on bound / sole slot -> true
+  observeGeminiUsage(
+    { tier: 'pro', observedAt: now - 1_000, windows: [{ kind: 'weekly', usedPercent: 92, resetAt: now + 86_400_000 }] },
+    { slotId: 'slot-proalpha0001', tier: 'pro' }
+  );
+  expect(isActiveGeminiQuotaCritical({ conversationId: 'c1', geminiSlotId: 'slot-proalpha0001' }, now)).toBe(true);
+  expect(isActiveGeminiQuotaCritical(null, now)).toBe(true);
+
+  // Multi-slot unbound ambiguity -> false (bound still true)
+  slots = [
+    { id: 'slot-proalpha0001', label: 'Alpha', tier: 'pro', profile: 'p1', active: true, valid: true, slotGeneration: 1 },
+    { id: 'slot-probeta00002', label: 'Beta', tier: 'ultra', profile: 'p2', active: true, valid: true, slotGeneration: 1 }
+  ];
+  expect(isActiveGeminiQuotaCritical(null, now)).toBe(false);
+  expect(isActiveGeminiQuotaCritical({ conversationId: 'c1', geminiSlotId: 'slot-proalpha0001' }, now)).toBe(true);
+});
+
+it('skips optional review at critical quota for ordinary files, but preserves mandatory review for security/authority/storage/runtime files and never skips on unknown quota', async () => {
+  // Ordinary file + critical quota -> skipped ('quota-critical')
+  stepFiles = [{ path: 'src/ui/widget.ts', state: 'edited', added: 2, removed: 1, approximate: false, edits: 1, diff: '+x' }];
+  expect(
+    await startStepReview(
+      step,
+      deps({
+        provider: () => 'gemini',
+        geminiQuotaCritical: () => true
+      })
+    )
+  ).toBe('quota-critical');
+  expect(calls).toEqual([]);
+
+  // High-risk file + critical quota -> preserved mandatory review ('asked')!
+  stepFiles = [{ path: 'src/main/bridge.ts', state: 'edited', added: 2, removed: 1, approximate: false, edits: 1, diff: '+x' }];
+  expect(
+    await startStepReview(
+      { ...step, turnId: 't-high-risk' },
+      deps({
+        provider: () => 'gemini',
+        geminiQuotaCritical: () => true
+      })
+    )
+  ).toBe('asked');
+  expect(calls).toHaveLength(1);
+  expect(logs.some(line => line.includes('preserving mandatory reviewer'))).toBe(true);
+
+  // Unknown quota -> isActiveGeminiQuotaCritical returns false -> optional review runs normally!
+  reviewer = null;
+  stepFiles = [{ path: 'src/ui/widget.ts', state: 'edited', added: 2, removed: 1, approximate: false, edits: 1, diff: '+x' }];
+  expect(
+    await startStepReview(
+      { ...step, turnId: 't-unknown-quota' },
+      deps({
+        provider: () => 'gemini',
+        geminiQuotaCritical: () => isActiveGeminiQuotaCritical({ conversationId: 'c-goal', geminiSlotId: 'slot-proalpha0001' })
+      })
+    )
+  ).toBe('asked');
+  expect(calls).toHaveLength(2);
 });
 

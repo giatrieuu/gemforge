@@ -64,7 +64,8 @@ import { initUvRuntime } from './plugins/uv-runtime.js';
 import { initPetLibrary } from './pet-library.js';
 import { refreshPetOverlayAppearance, shutdownPetOverlay, startPetOverlay } from './pet-overlay.js';
 import { shownTheme, watchSystemTheme } from './theme.js';
-import { usageOverview } from './session/usage.js';
+import { ensureGeminiUsageLoaded, usageOverview } from './session/usage.js';
+import { restoreTelemetryObserver } from './session/telemetry-observer.js';
 import {
   flushRecorder,
   notifyChanged as notifySessionsChanged,
@@ -118,6 +119,7 @@ import {
   restoreGoalObjectives,
   restoreGoalOutcomes,
   restoreGoalReplies,
+  restoreGoalSendIntents,
   restoreGoalSwitches,
   type GoalObjectivesSnapshot,
   type GoalOutcomesSnapshot,
@@ -540,11 +542,16 @@ void app.whenReady().then(async () => {
     // Unknown/invalid snapshots and unavailable keychain reads cannot authorize a browser.
     const records: Record<string, string> = await readSecretsFor(key => key.startsWith('geminiOwner:'))
       .catch(() => ({} as Record<string, string>));
+    if (records['geminiOwner:generations']) {
+      try {
+        mainGeminiBrowserOwner.restoreSlotGenerations(JSON.parse(records['geminiOwner:generations']) as Record<string, number>);
+      } catch { /* ignore malformed generation map; snapshots enforce floor */ }
+    }
     for (const tier of ['pro', 'ultra', 'education'] as const)
       mainGeminiBrowserOwner.restoreProtectedSnapshot(tier, records[`geminiOwner:${tier}`] ?? null);
     for (const [key, value] of Object.entries(records)) {
       const slotId = key.slice('geminiOwner:'.length);
-      if (slotId !== 'pro' && slotId !== 'ultra' && slotId !== 'education' && slotId !== 'active')
+      if (slotId !== 'pro' && slotId !== 'ultra' && slotId !== 'education' && slotId !== 'active' && slotId !== 'generations')
         mainGeminiBrowserOwner.restoreProtectedSnapshot(slotId, value);
     }
     mainGeminiBrowserOwner.restoreActiveSlots(records['geminiOwner:active'] ?? null);
@@ -817,6 +824,9 @@ void app.whenReady().then(async () => {
   // Request ownership, blocked/trusted chat policies, and learned tunnel route holds are independent
   // durable ledgers that must all finish before the bridge or any tunnel starts; load them in parallel.
   await Promise.all([
+    restoreGoalSendIntents(),
+    restoreTelemetryObserver(),
+    ensureGeminiUsageLoaded().catch(() => undefined),
     restoreRequestCorrelations(),
     restoreBlockedChats(),
     restoreTrustedChats(),

@@ -660,7 +660,7 @@ describe('P1-01: Exact Goal Send Authority (End-to-End)', () => {
       headers
     );
     expect(bareAck.status).toBe(200);
-    expect(bareAck.body).toEqual({ acknowledged: true });
+    expect(bareAck.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(bareAck.body.geminiPrime).toBeUndefined();
     expect(bareAck.body.commandId).toBeUndefined();
     expect((await getSession(bareSeed.session.id))?.geminiSlotId).toBeUndefined();
@@ -694,7 +694,7 @@ describe('P1-01: Exact Goal Send Authority (End-to-End)', () => {
         headers
       );
       expect(res.status).toBe(200);
-      expect(res.body).toEqual({ acknowledged: true });
+      expect(res.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
       expect(res.body.geminiPrime).toBeUndefined();
       expect((await getSession(seed.session.id))?.geminiSlotId).toBeUndefined();
     }
@@ -717,7 +717,7 @@ describe('P1-01: Exact Goal Send Authority (End-to-End)', () => {
       headers
     );
     expect(boundBareAck.status).toBe(200);
-    expect(boundBareAck.body).toEqual({ acknowledged: true });
+    expect(boundBareAck.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(boundBareAck.body.geminiPrime).toBeUndefined();
     expect((await getSession(boundSeed.session.id))?.geminiSlotId).toBe(slotA.slotId);
     expect((await getSession(boundSeed.session.id))?.geminiConversationSlots?.[convBound]).toBe(slotA.slotId);
@@ -910,7 +910,7 @@ describe('P1-01: Exact Goal Send Authority (End-to-End)', () => {
       headersA
     );
     expect(ackDocMismatch.status).toBe(200);
-    expect(ackDocMismatch.body).toEqual({ acknowledged: true });
+    expect(ackDocMismatch.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(ackDocMismatch.body.geminiPrime).toBeUndefined();
 
     // (b) navigationEpoch changed
@@ -938,7 +938,7 @@ describe('P1-01: Exact Goal Send Authority (End-to-End)', () => {
       headersA
     );
     expect(ackEpochMismatch.status).toBe(200);
-    expect(ackEpochMismatch.body).toEqual({ acknowledged: true });
+    expect(ackEpochMismatch.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(ackEpochMismatch.body.geminiPrime).toBeUndefined();
 
     // (c) wrong browserId (even on an unbound session whose draft.source pins slotA.browserId)
@@ -994,7 +994,7 @@ describe('P1-01: Exact Goal Send Authority (End-to-End)', () => {
       headersA
     );
     expect(ackWrongTurn.status).toBe(200);
-    expect(ackWrongTurn.body).toEqual({ acknowledged: true });
+    expect(ackWrongTurn.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(ackWrongTurn.body.geminiPrime).toBeUndefined();
   });
 
@@ -1098,7 +1098,7 @@ describe('P1-01: Exact Goal Send Authority (End-to-End)', () => {
       headersA
     );
     expect(lateGoalAck.status).toBe(200);
-    expect(lateGoalAck.body).toEqual({ acknowledged: true });
+    expect(lateGoalAck.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
     expect(lateGoalAck.body.geminiPrime).toBeUndefined();
     expect((await httpJson(
       `${base}/mcp-bridge/tools`,
@@ -1802,10 +1802,9 @@ describe('P1-02: Fail-Closed Recovery Attribution', () => {
       headersA
     )).status).toBe(200);
 
-    // 6. Positive case B: cos-mcp-result continuation with questionId (readUserMessageForTurn sees mcpResult: true) -> DOES recover!
+    // 6. Positive case B: leased Prime cos-mcp-result continuation with questionId (readUserMessageForTurn sees mcpResult: true) -> DOES recover!
     const convPosMcp = 'a102000000000007';
-    const sessPosMcp = await createSession({ conversationId: convPosMcp, provider: 'gemini', title: 'Pos MCP Cont' });
-    await setSessionGeminiSlot(sessPosMcp.id, convPosMcp, slotA.slotId);
+    const sessPosMcp = await mintPrime(convPosMcp, 107, 'doc-pos-107');
     await setGoalSwitchNow(convPosMcp, 'loop', true, true);
     await recordToolCall({
       tool: 'read',
@@ -3677,10 +3676,10 @@ describe('P2-05 + Section III-A: Quota Refresh Integrity & Truthful Usage Intell
     expect(intel.unknown.slotsWithoutRecentProviderUsage).toContain(slotB.slotId);
     expect(intel.unknown.slotsWithoutRecentProviderUsage).not.toContain(slotA.slotId);
 
-    // Persisted cache: CACHE_VERSION === 9 AND ZERO private text / paths / secrets!
+    // Persisted cache: CACHE_VERSION === 10 AND ZERO private text / paths / secrets!
     const persistedCache = await readDurable<{ version: number; rows: unknown[] }>('usage-cache');
     expect(persistedCache).toBeTruthy();
-    expect(persistedCache!.version).toBe(9);
+    expect(persistedCache!.version).toBe(10);
     const cacheText = JSON.stringify(persistedCache);
     expect(cacheText).not.toContain(CANARY_SECRET);
     expect(cacheText).not.toContain(CANARY_PROMPT);

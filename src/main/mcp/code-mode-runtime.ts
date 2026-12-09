@@ -1,10 +1,12 @@
 import { AsyncResource } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { createRequire } from 'node:module';
 import { z } from 'zod';
 import { CODE_MODE_WORKER_SOURCE } from './code-mode-worker.js';
 import type { ToolContent, ToolResult } from './kernel.js';
 import { validateImageBytes, MAX_VIEW_IMAGE_BYTES } from '../codex/view-image.js';
+import { logWarn } from '../logger.js';
 
 export const CODE_MODE_LIMITS = Object.freeze({
   codeChars: 64_000, cpuMs: 2_000, wallMs: 60_000, memoryBytes: 32 * 1024 * 1024,
@@ -15,11 +17,33 @@ export const CODE_MODE_LIMITS = Object.freeze({
 export const codeModeSchema = z.object({ code: z.string().min(1).max(CODE_MODE_LIMITS.codeChars)
   .describe('Raw JavaScript source with top-level await. Emit results with text(...) or image(...).') }).strict();
 export type CodeModeTool = { name: string; description: string };
+
+export type CodeModeStepStatus = 'admitted' | 'completed' | 'failed' | 'cancelled' | 'unknown_outcome';
+
+export interface CodeModeStepRecord {
+  seq: number;
+  tool: string;
+  argsHash: string;
+  status: CodeModeStepStatus;
+  startedAt: number;
+  endedAt?: number;
+  error?: string;
+}
+
+export interface CodeModeStepJournal {
+  recordStepStart(step: CodeModeStepRecord): Promise<void> | void;
+  recordStepEnd(step: CodeModeStepRecord): Promise<void> | void;
+  getSteps?(): readonly CodeModeStepRecord[];
+}
+
 export type CodeModeOptions = {
   windowsDesktop?: boolean;
   surface?: import('./surfaces.js').SurfaceId;
   allowedTools?: ReadonlySet<string> | readonly string[];
   signal?: AbortSignal;
+  onStepStart?: (step: CodeModeStepRecord) => Promise<void> | void;
+  onStepEnd?: (step: CodeModeStepRecord) => Promise<void> | void;
+  stepJournal?: CodeModeStepJournal;
 };
 const requireRuntime = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);
 const IDLE_TTL_MS = 60_000;
@@ -115,6 +139,108 @@ async function emittedImage(value: unknown): Promise<ToolContent> {
   return { type: 'image', data: bytes.toString('base64'), mimeType: actual };
 }
 
+const UNKNOWN_OUTCOME_RE =
+  /\b(?:unknown_outcome|call_outcome_unknown|delivery_outcome_unknown|delivery_unknown|CODE_MODE_UNKNOWN_OUTCOME|ledger_ambiguous|transport_ambiguous|ambiguous_outcome|ECONNRESET|ECONNABORTED|EPIPE|ETIMEDOUT|socket hang up)\b/i;
+const UNKNOWN_OUTCOME_VALUES = new Set([
+  'unknown_outcome',
+  'call_outcome_unknown',
+  'delivery_outcome_unknown',
+  'delivery_unknown'
+]);
+
+function canonicalizeArgs(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  if (Array.isArray(value)) return value.map(item => canonicalizeArgs(item, seen));
+  const record = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(record).sort()) {
+    sorted[key] = canonicalizeArgs(record[key], seen);
+  }
+  return sorted;
+}
+
+function hashStepArgs(args: unknown): string {
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(canonicalizeArgs(args ?? null)) ?? 'null';
+  } catch {
+    serialized = String(args);
+  }
+  return createHash('sha256').update(serialized, 'utf8').digest('hex');
+}
+
+function isSuspendingWaitCall(name: string, args: unknown): boolean {
+  if (name !== 'agents') return false;
+  if (!args || typeof args !== 'object') return false;
+  const record = args as Record<string, unknown>;
+  if (record.action === 'wait') return true;
+  if (record.wait_mode === 'any' || record.wait_mode === 'all_terminal' || record.wait_mode === 'all_targets') {
+    return true;
+  }
+  if (typeof record.wait_ms === 'number' && record.wait_ms > 0) {
+    return true;
+  }
+  return false;
+}
+
+function extractRawResultText(result: ToolResult): string {
+  return (result.content ?? [])
+    .filter((part): part is Extract<ToolContent, { type: 'text' }> => part.type === 'text')
+    .map(part => part.text)
+    .join('\n')
+    .trim();
+}
+
+function extractResultErrorText(result: ToolResult): string {
+  const joined = extractRawResultText(result);
+  return joined.length > 240 ? `${joined.slice(0, 237)}...` : joined;
+}
+
+function isUnknownOutcomeResult(result: ToolResult): boolean {
+  const sc = result.structuredContent;
+  if (sc && typeof sc === 'object') {
+    const rec = sc as Record<string, unknown>;
+    if (
+      rec.unknownOutcome === true ||
+      (typeof rec.outcome === 'string' && UNKNOWN_OUTCOME_VALUES.has(rec.outcome.toLowerCase())) ||
+      (typeof rec.status === 'string' && UNKNOWN_OUTCOME_VALUES.has(rec.status.toLowerCase())) ||
+      (typeof rec.code === 'string' && (rec.code === 'UNKNOWN_OUTCOME' || UNKNOWN_OUTCOME_RE.test(rec.code)))
+    ) {
+      return true;
+    }
+  }
+  if (result.isError) {
+    // Check FULL untruncated text so late unknown-outcome tokens are never hidden past 240 chars.
+    const rawText = extractRawResultText(result);
+    if (UNKNOWN_OUTCOME_RE.test(rawText)) return true;
+  }
+  return false;
+}
+
+function isUnknownOutcomeError(err: unknown): boolean {
+  if (err && typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    if (
+      rec.unknownOutcome === true ||
+      (typeof rec.outcome === 'string' && UNKNOWN_OUTCOME_VALUES.has(rec.outcome.toLowerCase())) ||
+      (typeof rec.status === 'string' && UNKNOWN_OUTCOME_VALUES.has(rec.status.toLowerCase())) ||
+      (typeof rec.code === 'string' && (rec.code === 'UNKNOWN_OUTCOME' || UNKNOWN_OUTCOME_RE.test(rec.code)))
+    ) {
+      return true;
+    }
+  }
+  const message = err instanceof Error ? err.message : String(err ?? '');
+  return UNKNOWN_OUTCOME_RE.test(message);
+}
+
+function isAbortError(err: unknown): boolean {
+  if (err instanceof Error && (err.name === 'AbortError' || /\babort(?:ed)?\b/i.test(err.message))) return true;
+  if (err && typeof err === 'object' && (err as { code?: unknown }).code === 'ABORT_ERR') return true;
+  return false;
+}
+
 /** A fresh QuickJSRuntime + QuickJSContext per call inside a bounded 1-slot warm Worker pool.
  * Any error, limit, unsettled child call, or unclean dispose terminates the Worker immediately.
  * Accepted child operations retain their dispatcher lifetime after interpreter termination;
@@ -135,6 +261,12 @@ export async function runCodeMode(
   const jobId = nextJobId++;
   const pending = new Set<Promise<void>>();
   const emissions: Array<{ kind: 'text' | 'image'; json: string }> = [];
+  const steps: CodeModeStepRecord[] = [];
+  const dispatchedSeqs = new Set<number>();
+  const settledSteps = new Set<number>();
+  const stepStartPromises = new Map<number, Promise<void>>();
+  const pendingStepEnds = new Set<Promise<void>>();
+  let journalError: string | null = null;
   let worker: Worker | undefined, ended = false, calls = 0, resultBytes = 0, emittedBytes = 0;
   let textBytes = 0, images = 0, textTruncated = false;
   let cleanDispose = false, workerExited = false, mustTerminate = false, finalStatus: string | null = 'RUNTIME_ERROR';
@@ -145,6 +277,50 @@ export async function runCodeMode(
   const effectiveTools = allowedTools ? tools.filter(tool => allowedTools.has(tool.name)) : tools;
   const allowed = new Set(effectiveTools.map(tool => tool.name));
   const invokeBound = AsyncResource.bind(invoke);
+
+  const noteJournalFailure = (phase: 'start' | 'end', step: CodeModeStepRecord, err: unknown): void => {
+    const msg = err instanceof Error ? err.message : String(err ?? 'journal_write_failed');
+    if (!journalError) journalError = `${phase}:${step.seq}:${msg}`;
+    logWarn(`code-mode: step journal ${phase} failed for seq=${step.seq} (${step.tool}): ${msg}`);
+  };
+
+  const recordStepStart = (step: CodeModeStepRecord): Promise<void> => {
+    const snapshot: CodeModeStepRecord = { ...step };
+    const work = (async () => {
+      try {
+        if (options.stepJournal) await options.stepJournal.recordStepStart(snapshot);
+        if (options.onStepStart) await options.onStepStart(snapshot);
+      } catch (err) {
+        noteJournalFailure('start', snapshot, err);
+        throw err;
+      }
+    })();
+    stepStartPromises.set(step.seq, work);
+    return work;
+  };
+
+  const recordStepEnd = (step: CodeModeStepRecord): Promise<void> => {
+    if (settledSteps.has(step.seq)) return Promise.resolve();
+    settledSteps.add(step.seq);
+    const snapshot: CodeModeStepRecord = { ...step };
+    const startPromise = stepStartPromises.get(step.seq);
+    const work = (async () => {
+      if (startPromise) {
+        await startPromise.catch(() => undefined);
+      }
+      try {
+        if (options.stepJournal) await options.stepJournal.recordStepEnd(snapshot);
+        if (options.onStepEnd) await options.onStepEnd(snapshot);
+      } catch (err) {
+        noteJournalFailure('end', snapshot, err);
+        throw err;
+      }
+    })();
+    pendingStepEnds.add(work);
+    void work.finally(() => pendingStepEnds.delete(work));
+    return work;
+  };
+
   try {
     const status = await new Promise<string | null>(resolve => {
       const finish = (reason: string | null, disposedCleanly = false) => {
@@ -208,18 +384,101 @@ export async function runCodeMode(
         let request: { name: string; args?: unknown };
         try { request = JSON.parse(message.json); } catch { finish('BRIDGE_ERROR', false); return; }
         if (!allowed.has(request.name)) { finish('UNKNOWN_TOOL', false); return; }
+        // Invariant 1.6.2: Never hold a QuickJS VM open for explicit suspending waits.
+        if (isSuspendingWaitCall(request.name, request.args)) { finish('SUSPEND_UNSUPPORTED', false); return; }
         // Admission is synchronous. No late worker message may start another action after finish.
-        calls++;
-        const work = Promise.resolve().then(() => invokeBound(request.name, request.args)).then(result => {
+        const seq = ++calls;
+        const step: CodeModeStepRecord = {
+          seq,
+          tool: request.name,
+          argsHash: hashStepArgs(request.args),
+          status: 'admitted',
+          startedAt: Date.now()
+        };
+        steps.push(step);
+        const work = (async () => {
+          try {
+            await recordStepStart(step);
+          } catch (err) {
+            step.status = 'failed';
+            step.endedAt = Date.now();
+            step.error = err instanceof Error ? err.message : String(err);
+            await recordStepEnd(step).catch(() => {});
+            finish('JOURNAL_ERROR', false);
+            return;
+          }
+          if (ended || options.signal?.aborted) {
+            if (!settledSteps.has(step.seq)) {
+              step.status = 'cancelled';
+              step.endedAt = Date.now();
+              step.error = finalStatus ? `CODE_MODE_${finalStatus}` : 'CODE_MODE_ABORTED';
+              await recordStepEnd(step).catch(() => {});
+            }
+            return;
+          }
+          dispatchedSeqs.add(step.seq);
+          let result: ToolResult;
+          try {
+            result = await invokeBound(request.name, request.args);
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err ?? 'tool_error');
+            const unknown = isUnknownOutcomeError(err);
+            const aborted = !unknown && (isAbortError(err) || options.signal?.aborted || finalStatus === 'ABORTED');
+            if (!settledSteps.has(step.seq)) {
+              // Tool was already dispatched: aborting cannot prove side effects were rolled back.
+              step.status = (unknown || aborted) ? 'unknown_outcome' : 'failed';
+              step.endedAt = Date.now();
+              step.error = errMsg;
+              await recordStepEnd(step).catch(() => undefined);
+            }
+            finish(unknown ? 'UNKNOWN_OUTCOME' : aborted ? 'ABORTED' : 'TOOL_ERROR', false);
+            return;
+          }
           if (ended) return;
-          const json = JSON.stringify(result);
-          const bytes = Buffer.byteLength(json);
-          if (bytes > limits.resultBytes || (resultBytes += bytes) > limits.totalResultBytes) { finish('RESULT_LIMIT', false); return; }
-          worker!.postMessage({ type: 'result', jobId, id, json });
-        }, () => { if (!ended) worker!.postMessage({ type: 'result', jobId, id, json: JSON.stringify(errorResult('TOOL_ERROR')) }); })
-          .catch(() => finish('RESULT_INVALID', false));
+          if (isUnknownOutcomeResult(result)) {
+            step.status = 'unknown_outcome';
+            step.endedAt = Date.now();
+            step.error = extractResultErrorText(result) || 'unknown_outcome';
+            await recordStepEnd(step).catch(() => {});
+            finish('UNKNOWN_OUTCOME', false);
+            return;
+          }
+          let json: string;
+          try {
+            json = JSON.stringify(result);
+          } catch {
+            step.status = 'unknown_outcome';
+            step.endedAt = Date.now();
+            step.error = 'RESULT_INVALID';
+            await recordStepEnd(step).catch(() => {});
+            finish('RESULT_INVALID', false);
+            return;
+          }
+          step.status = result.isError ? 'failed' : 'completed';
+          step.endedAt = Date.now();
+          if (result.isError) {
+            step.error = extractResultErrorText(result) || 'tool_error';
+          }
+          try {
+            await recordStepEnd(step);
+          } catch {
+            finish('JOURNAL_ERROR', false);
+            return;
+          }
+          if (ended) return;
+          const resultByteLen = Buffer.byteLength(json);
+          if (resultByteLen > limits.resultBytes || (resultBytes += resultByteLen) > limits.totalResultBytes) {
+            finish('RESULT_LIMIT', false);
+            return;
+          }
+          try {
+            worker!.postMessage({ type: 'result', jobId, id, json });
+          } catch {
+            finish('RESULT_INVALID', false);
+          }
+        })();
         pending.add(work);
-        void work.then(() => pending.delete(work));
+        void work.finally(() => pending.delete(work));
       };
       worker.on('error', onError);
       worker.on('exit', onExit);
@@ -235,6 +494,45 @@ export async function runCodeMode(
         finish('RUNTIME_ERROR', false);
       }
     });
+
+    // Finalize any steps still admitted when execution halted (timeout, abort, or unawaited call).
+    const finalizedAt = Date.now();
+    for (const step of steps) {
+      if (step.status !== 'admitted') continue;
+      const wasDispatched = dispatchedSeqs.has(step.seq);
+      if (!wasDispatched) {
+        step.status = 'cancelled';
+        step.error = status ? `CODE_MODE_${status}` : 'CODE_MODE_ABORTED';
+      } else {
+        // NEVER mark an already-dispatched host tool as 'cancelled' even on ABORTED.
+        step.status = 'unknown_outcome';
+        step.error = status ? `CODE_MODE_${status}` : 'CODE_MODE_UNAWAITED_CALLS';
+      }
+      step.endedAt = finalizedAt;
+      void recordStepEnd(step).catch(() => undefined);
+    }
+    if (pendingStepEnds.size > 0) {
+      await Promise.allSettled([...pendingStepEnds]);
+    }
+
+    const shouldIncludeSteps = Boolean(
+      options.stepJournal ||
+      options.onStepStart ||
+      options.onStepEnd ||
+      status ||
+      pending.size > 0 ||
+      journalError ||
+      steps.some(step => step.status !== 'completed')
+    );
+    const stepsStructured = shouldIncludeSteps
+      ? {
+          structuredContent: {
+            steps: steps.map(step => ({ ...step })),
+            ...(journalError ? { journalError } : {})
+          }
+        }
+      : {};
+
     const content: ToolContent[] = [];
     for (const emission of emissions) {
       try {
@@ -244,7 +542,11 @@ export async function runCodeMode(
         else throw new Error('OUTPUT_INVALID');
       } catch {
         mustTerminate = true;
-        return { content: [...errorResult('OUTPUT_INVALID: image or text could not be validated.').content, ...content], isError: true };
+        return {
+          content: [...errorResult('OUTPUT_INVALID: image or text could not be validated.').content, ...content],
+          isError: true,
+          ...stepsStructured
+        };
       }
     }
     // Status must survive head-only logs and bounded history previews, even after a full emission.
@@ -259,11 +561,26 @@ export async function runCodeMode(
           ? ` ${textTruncated ? 'Explicit text was truncated. ' : ''}Limits: ${limits.textBytes} UTF-8 text bytes, ${limits.images} images, ${limits.outputItems} output items. Filter results or read smaller ranges; use direct tools for large reads.`
           : status === 'SCRIPT_ERROR'
             ? ' Check the JavaScript and available tool names; catch an expected error and explicitly text(...) only the details you need.'
-            : '';
+            : status === 'SUSPEND_UNSUPPORTED'
+              ? ' Suspending waits (agents action=wait, wait_ms>0, or wait_mode=any/all_terminal/all_targets) are not allowed inside exec; invoke agents directly outside exec.'
+              : status === 'UNKNOWN_OUTCOME'
+                ? ' A nested tool call ended with unknown_outcome; dependent steps were halted without replaying completed steps or rolling back side effects. Inspect structuredContent.steps before retrying.'
+                : status === 'TOOL_ERROR'
+                  ? ' A nested tool call threw unrecoverably; dependent steps were halted without rolling back side effects. Inspect structuredContent.steps before retrying.'
+                  : status === 'JOURNAL_ERROR'
+                    ? ' Durable step journal persistence failed; inspect local state and structuredContent.steps before retrying.'
+                    : '';
       diagnostics.push(...errorResult(`${status}: execution stopped. ${effects}${hint} Unemitted values remain private.`).content);
     }
+    if (journalError && status !== 'JOURNAL_ERROR') {
+      diagnostics.push(...errorResult(`JOURNAL_ERROR: durable step journal failed (${journalError}). Inspect structuredContent.steps before retrying.`).content);
+    }
     if (pending.size) diagnostics.push(...errorResult('UNAWAITED_CALLS: dispatched tool calls are still running and remain recorded. Side effects were not cancelled.').content);
-    return { content: [...diagnostics, ...content], ...(status || pending.size ? { isError: true } : {}) };
+    return {
+      content: [...diagnostics, ...content],
+      ...(status || pending.size || journalError ? { isError: true } : {}),
+      ...stepsStructured
+    };
   } finally {
     ended = true;
     while (cleanups.length) cleanups.pop()?.();

@@ -7330,6 +7330,9 @@ const HANDLERS = {
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
     const body = JSON.stringify({ surface, name, arguments: args, conversationId, provider: 'gemini',
       agentCommandId, callId, ...(message.suppressInbox === true ? { suppressInbox: true } : {}),
+      capabilities: { durableWaitBarrier: 1 },
+      ...(Array.isArray(message.priorBatchCallIds) && message.priorBatchCallIds.length > 0 ? { priorBatchCallIds: message.priorBatchCallIds } : {}),
+      ...(message.sourceAssistantTurn && typeof message.sourceAssistantTurn === 'object' ? { sourceAssistantTurn: message.sourceAssistantTurn } : {}),
       source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch } });
     const result = await call('/mcp-bridge/call', {
       method: 'POST', body, timeoutMs: GEMINI_MCP_REQUEST_TIMEOUT_MS
@@ -7350,6 +7353,91 @@ const HANDLERS = {
   },
   gemini_context_delivery_check(message, _sender, source) {
     return checkGeminiContextDelivery(message, source);
+  },
+  async mcp_barrier_claim(message, _sender, source) {
+    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+    const result = await call('/mcp-bridge/barrier/claim', {
+      method: 'POST',
+      body: JSON.stringify({
+        barrierId: String(message.barrierId || ''),
+        conversationId: String(message.conversationId || ''),
+        source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch }
+      })
+    });
+    return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
+  },
+  async mcp_barrier_delivery_intent(message, _sender, source) {
+    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+    const result = await call('/mcp-bridge/barrier/delivery-intent', {
+      method: 'POST',
+      body: JSON.stringify({
+        barrierId: String(message.barrierId || ''),
+        conversationId: String(message.conversationId || ''),
+        deliveryAttemptId: String(message.deliveryAttemptId || ''),
+        payloadText: String(message.payloadText || ''),
+        ...(typeof message.priorRowAnchorId === 'string' && message.priorRowAnchorId ? { priorRowAnchorId: message.priorRowAnchorId } : {}),
+        ...(message.geminiChatMode === 'task' || message.geminiChatMode === 'chat' ? { geminiChatMode: message.geminiChatMode } : {}),
+        source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch }
+      })
+    });
+    return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
+  },
+  async mcp_barrier_delivery_abort(message, _sender, source) {
+    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+    if (message.clicked !== false) return { ok: false, error: 'pre_click_proof_required' };
+    const result = await call('/mcp-bridge/barrier/delivery-abort', {
+      method: 'POST',
+      body: JSON.stringify({
+        barrierId: String(message.barrierId || ''),
+        deliveryAttemptId: String(message.deliveryAttemptId || ''),
+        clicked: false
+      })
+    });
+    return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
+  },
+  async mcp_barrier_delivery_ack(message, _sender, source) {
+    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+    const result = await call('/mcp-bridge/barrier/delivery-ack', {
+      method: 'POST',
+      body: JSON.stringify({
+        barrierId: String(message.barrierId || ''),
+        conversationId: String(message.conversationId || ''),
+        deliveryAttemptId: String(message.deliveryAttemptId || ''),
+        ...(message.sent === true
+          ? { clicked: true, sent: true, acceptedUserMessageId: String(message.acceptedUserMessageId || '') }
+          : { clicked: message.clicked === true, sent: false, reason: String(message.reason || 'post_click_receipt_missing') })
+      })
+    });
+    return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
+  },
+  async mcp_barrier_cancel(message, _sender, source) {
+    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+    const result = await call('/mcp-bridge/barrier/cancel', {
+      method: 'POST',
+      body: JSON.stringify({
+        conversationId: String(message.conversationId || ''),
+        kind: String(message.kind || 'cancel_wait'),
+        reason: String(message.reason || 'cancelled')
+      })
+    });
+    return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
+  },
+  async mcp_barrier_reconcile_unknown(message, _sender, source) {
+    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+    const result = await call('/mcp-bridge/barrier/reconcile-unknown', {
+      method: 'POST',
+      body: JSON.stringify({
+        barrierId: String(message.barrierId || ''),
+        conversationId: String(message.conversationId || ''),
+        source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch },
+        ...(typeof message.priorRowAnchorId === 'string' && message.priorRowAnchorId ? { priorRowAnchorId: message.priorRowAnchorId } : {}),
+        observedMessageId: String(message.observedMessageId || ''),
+        observedText: String(message.observedText || ''),
+        ...(Number.isFinite(message.observedAt) && message.observedAt > 0 ? { observedAt: message.observedAt } : {}),
+        ...(message.ambiguousManualDuplicate === true ? { ambiguousManualDuplicate: true } : {})
+      })
+    });
+    return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
   },
   async settle_wake(message, _sender, source) {
     if (!ownsDocument(source)) return { ok: false };
@@ -8028,11 +8116,69 @@ const HANDLERS = {
     }
     return ownsDocument(source) ? { ok: true, focused: true } : { ok: false, error: 'stale_document' };
   },
+  /** Durable SEND_INTENT barrier before native Goal Send click. */
+  async goal_send_intent(message, sender, source) {
+    await load();
+    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+    const gemini = isGeminiUrl(sender?.tab?.url);
+    const conversationId = typeof cleanConversationId === 'function'
+      ? cleanConversationId(message.conversationId)
+      : (typeof message.conversationId === 'string' && message.conversationId ? message.conversationId : null);
+    if (!conversationId) return { ok: false, status: 400, error: 'bad_conversation_id' };
+    if (gemini) {
+      const registeredConversation = typeof tabConversations === 'object' && tabConversations !== null
+        ? (typeof cleanConversationId === 'function'
+          ? cleanConversationId(tabConversations[String(source.tab)])
+          : tabConversations[String(source.tab)])
+        : null;
+      if (registeredConversation !== conversationId) {
+        return { ok: false, error: 'stale_conversation' };
+      }
+    }
+    const geminiSource = gemini && Number.isSafeInteger(source.navigationEpoch) && source.documentId
+      ? { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch } : undefined;
+    const result = await call('/goal/intent', {
+      method: 'POST',
+      ...(gemini ? { headers: geminiProofHeaders() } : {}),
+      body: JSON.stringify({
+        conversationId,
+        token: String(message.token || ''),
+        sendAttemptId: String(message.sendAttemptId || ''),
+        ...(typeof message.priorRowAnchorId === 'string' && message.priorRowAnchorId ? { priorRowAnchorId: message.priorRowAnchorId } : {}),
+        ...(gemini ? { provider: 'gemini' } : {}),
+        ...(geminiSource ? { source: geminiSource } : {}),
+        clientId: String(source.tab)
+      })
+    });
+    return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
+  },
+  /** Pre-click abort of a durable SEND_INTENT (allowed ONLY when clicked === false). */
+  async goal_send_intent_abort(message, sender, source) {
+    await load();
+    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+    const gemini = isGeminiUrl(sender?.tab?.url);
+    const conversationId = typeof cleanConversationId === 'function'
+      ? cleanConversationId(message.conversationId)
+      : (typeof message.conversationId === 'string' && message.conversationId ? message.conversationId : null);
+    if (!conversationId || message.clicked !== false) return { ok: false, status: 400, error: 'pre_click_proof_required' };
+    const result = await call('/goal/intent/abort', {
+      method: 'POST',
+      ...(gemini ? { headers: geminiProofHeaders() } : {}),
+      body: JSON.stringify({
+        conversationId,
+        token: String(message.token || ''),
+        sendAttemptId: String(message.sendAttemptId || ''),
+        clicked: false
+      })
+    });
+    return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
+  },
   /** Typed, or given up on. Either way that draft is spent. */
   async goal_ack(message, sender, source) {
     await load();
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
     const geminiSent = message.sent === true && isGeminiUrl(sender?.tab?.url);
+    const geminiUrl = isGeminiUrl(sender?.tab?.url);
     const conversationId = typeof cleanConversationId === 'function'
       ? cleanConversationId(message.conversationId)
       : (typeof message.conversationId === 'string' && message.conversationId ? message.conversationId : null);
@@ -8060,10 +8206,15 @@ const HANDLERS = {
       ...(typeof message.sendAttemptId === 'string' && message.sendAttemptId ? { sendAttemptId: message.sendAttemptId } : {}),
       ...(Number.isFinite(message.sentAt) && message.sentAt > 0 ? { sentAt: message.sentAt } : {}),
       ...(geminiSource ? { source: geminiSource } : {})
-    } : {};
+    } : {
+      ...(message.clicked === true ? { clicked: true } : message.clicked === false ? { clicked: false } : {}),
+      ...(message.sent === true ? { sent: true } : message.sent === false ? { sent: false } : {}),
+      ...(typeof message.sendAttemptId === 'string' && message.sendAttemptId ? { sendAttemptId: message.sendAttemptId } : {}),
+      ...(typeof message.reason === 'string' && message.reason ? { reason: message.reason } : {})
+    };
     const result = await call('/goal/ack', {
       method: 'POST',
-      ...(geminiSent ? { headers: geminiProofHeaders() } : {}),
+      ...(geminiSent || geminiUrl ? { headers: geminiProofHeaders() } : {}),
       body: JSON.stringify({
         conversationId: conversationId ?? message.conversationId,
         token: String(message.token || ''),
@@ -8548,7 +8699,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     'compact',
     'goal_draft',
     'focus_tab',
+    'goal_send_intent',
+    'goal_send_intent_abort',
     'goal_ack',
+    'mcp_barrier_claim',
+    'mcp_barrier_delivery_intent',
+    'mcp_barrier_delivery_abort',
+    'mcp_barrier_delivery_ack',
+    'mcp_barrier_cancel',
+    'mcp_barrier_reconcile_unknown',
     'goal_objective',
     'goal_open',
     'settings_set',

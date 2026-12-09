@@ -287,7 +287,7 @@ describe('Phase 2B / 4B / 5 Gemini cross-module wiring & cross-account local-his
         proof: proBackupProof,
         bridgePort: bridgePort()!
       })
-    ).toEqual({ slotId: proBackupSlot, tier: 'pro' });
+    ).toEqual({ slotId: proBackupSlot, tier: 'pro', slotGeneration: 1 });
     expect(
       mainGeminiBrowserOwner.authenticatedSlot({
         browserId: ultraBrowser,
@@ -296,7 +296,7 @@ describe('Phase 2B / 4B / 5 Gemini cross-module wiring & cross-account local-his
         proof: ultraProof,
         bridgePort: bridgePort()!
       })
-    ).toEqual({ slotId: 'ultra', tier: 'ultra' });
+    ).toEqual({ slotId: 'ultra', tier: 'ultra', slotGeneration: 1 });
 
     // Slot-targeted discovery request is offered only to that slot's authenticated browser, while geminiDomRules are always included.
     const requested = requestGeminiModels(true, proBackupSlot);

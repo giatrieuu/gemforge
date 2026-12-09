@@ -42,9 +42,14 @@
  * into somebody's conversation.
  */
 
+import { createHash } from 'node:crypto';
 import { requestBrowserDecision, authorizeBrowserHelperRetry } from './session/input.js';
 import { admitAgyTurn, probeAgyStatus } from './agy.js';
-import { GEMINI_USAGE_STALE_MS, reportedGeminiUsageLimits } from './session/usage.js';
+import {
+  GEMINI_QUOTA_CRITICAL_PERCENT,
+  GEMINI_QUOTA_HIGH_PERCENT,
+  resolveAuthoritativeGeminiQuota
+} from './session/usage.js';
 import { normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
 import { GEMINI_ACCOUNT_TIERS } from '../shared/gemini-account-routing.js';
 import { normalizeGeminiSuccessorMap, resolveGeminiModel } from '../shared/gemini-models.js';
@@ -60,7 +65,7 @@ import { defaultConfig, getConfig } from './config.js';
 import { getChatModels, refreshForUnoffered } from './chat-models.js';
 import { DEFAULT_HELPER_CHAT_MODEL, resolveChatModel } from '../shared/chat-models.js';
 import type { ReasoningEffort, SessionSummary } from '../shared/session.js';
-import { writeDurableNow, writeDurableSnapshotSoon, writeDurableSoon } from './durable.js';
+import { readDurable, writeDurableNow, writeDurableSnapshotSoon, writeDurableSoon } from './durable.js';
 import { goalHelperPromptLimit, noteGoalHelperUnanswered, resetGoalHelperSizeForTests } from './goal-helper-size.js';
 export { GOAL_HELPER_SIZE_STATE, restoreGoalHelperSize } from './goal-helper-size.js';
 import { logInfo, logWarn } from './logger.js';
@@ -77,6 +82,7 @@ import {
   type GoalJudgeWorkerSummary
 } from './session/local-intelligence.js';
 import { activeRunIds, occupiesSlot, primeConversation, swarmState } from './agents.js';
+import { getBarrierForConversation } from './mcp-bridge-barriers.js';
 import { modelFacingText } from '../shared/content-reference.js';
 import { supportsFinishAutomation } from '../shared/finish.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_MAX_ATTEMPTS, isRotationMessage } from '../shared/recovery.js';
@@ -350,6 +356,10 @@ export type GoalStage =
   | 'answering'
   /** There is a message to type. */
   | 'ready'
+  /** Durable pre-click send intent armed; click authorized, awaiting send confirmation. */
+  | 'send_intent'
+  /** Post-click or crash/navigation send outcome is unknown; requires reconciliation or explicit user resolution. */
+  | 'unknown_outcome'
   /** The model said the goal is met. Nothing is typed, and the loop ends here. */
   | 'no-reply'
   | 'failed';
@@ -380,6 +390,8 @@ export interface GoalDraftView {
    * *allowed* stays with the page, which is where every reason Goal may not act already lives.
    */
   retryable: boolean;
+  /** Present when this conversation has an unresolved unknown send outcome blocking auto-draft/send. */
+  unknownOutcome?: GoalUnknownSendView;
 }
 
 /** Optional full Gemini browser/document/slot identity captured at Goal draft start. */
@@ -451,6 +463,8 @@ interface GoalDraft extends Omit<GoalDraftView, 'retryable'> {
   acknowledged: boolean;
   /** Latched synchronously on the first eligible send ACK so concurrent/replayed ACKs never double-mint a Gemini Prime lease. */
   primeLeaseConsumed?: boolean;
+  /** Active durable pre-click send attempt identifier while in `send_intent`. */
+  sendAttemptId?: string;
   work: Promise<void> | null;
   abort: AbortController | null;
 }
@@ -633,11 +647,12 @@ export function goalDraftBusy(conversationId: string): boolean {
   // settling the stage when the draft was retired mid-request, and reporting that as busy
   // kept the owed-goal inspection from ever nudging the chat again.
   if (!draft || draft.acknowledged) return false;
-  return draft.stage === 'sending' || draft.stage === 'answering';
+  return draft.stage === 'sending' || draft.stage === 'answering' || draft.stage === 'send_intent';
 }
 
-/** Reloading the source cannot repair a settled settings/transport refusal. */
+/** Reloading the source cannot repair a settled settings/transport refusal or an unknown send outcome. */
 export function goalDraftNeedsIntervention(conversationId: string): boolean {
+  if (goalUnknownSendFor(conversationId) !== null) return true;
   const draft = drafts.get(conversationId);
   return draft?.stage === 'failed' && draft.turnId === goalReplies.get(conversationId)?.turnId &&
     !retryableGoalFailure(draft.error ?? '');
@@ -646,6 +661,7 @@ export function goalDraftNeedsIntervention(conversationId: string): boolean {
 export function goalPendingReplyFor(
   conversationId: string
 ): Pick<GoalReplyObligation, 'replyId' | 'turnId' | 'eventSeq' | 'acceptedAt' | 'silenceSourceTurnId' | 'silencePro' | 'listenUntil' | 'explicitActivation' | 'pickupAttempts' | 'pickupNextAt' | 'pickupStoppedAt'> | null {
+  if (goalUnknownSendFor(conversationId) !== null) return null;
   const reply = goalReplies.get(conversationId);
   // Expiry is read here as well as pruned on write, because the ledger is only pruned when
   // something writes to it. A chat reopened after the window must not be offered work the
@@ -677,6 +693,7 @@ export function pendingGoalReplies(
   const owed: Array<{ conversationId: string; sessionId: string; replyId: string; acceptedAt: number; pickupAttempts: number; pickupNextAt?: number; pickupStoppedAt?: number }> = [];
   for (const reply of goalReplies.values()) {
     if (reply.state !== 'pending' || now - reply.acceptedAt >= GOAL_REPLY_TTL_MS) continue;
+    if (goalUnknownSendFor(reply.conversationId) !== null) continue;
     owed.push({
       conversationId: reply.conversationId,
       sessionId: reply.sessionId,
@@ -1443,6 +1460,7 @@ function settledFailure(draft: GoalDraft): boolean {
 }
 
 function expireDraftPayload(draft: GoalDraft): void {
+  if (draft.stage === 'send_intent' || draft.stage === 'unknown_outcome') return;
   if (draft.settledAt === 0 || Date.now() - draft.settledAt <= DRAFT_TTL_MS) return;
   // Its reason stays on screen; there is no payload to expire.
   if (settledFailure(draft)) { draft.acknowledged = true; return; }
@@ -1463,6 +1481,28 @@ function expireDraftPayload(draft: GoalDraft): void {
 
 /** What the page should be told about this chat right now, or null when there is nothing. */
 export function goalViewFor(conversationId: string, clientId?: string): GoalDraftView | null {
+  const unknown = goalUnknownSendFor(conversationId);
+  if (unknown) {
+    const existing = drafts.get(conversationId);
+    const mode = existing?.mode ?? goalDrivingMode(conversationId);
+    const backend = existing?.backend ?? goalBackendFor(mode);
+    const model = existing?.model ?? goalProgressFor(mode).model;
+    return {
+      token: unknown.token,
+      conversationId: unknown.conversationId,
+      turnId: unknown.turnId,
+      stage: 'unknown_outcome',
+      backend,
+      model,
+      text: '',
+      reply: '',
+      error: 'goal_browser_send_unconfirmed',
+      message: goalErrorMessage('goal_browser_send_unconfirmed'),
+      messageKey: goalErrorKey('goal_browser_send_unconfirmed'),
+      retryable: false,
+      unknownOutcome: unknown
+    };
+  }
   const draft = drafts.get(conversationId);
   if (!draft) return null;
   expireDraftPayload(draft);
@@ -1492,6 +1532,7 @@ export function goalOutcomeFor(conversationId: string): GoalDraftView | null {
 export async function retryGoalBrowserHelper(sourceSessionId: string, inputId: string): Promise<boolean> {
   const session = await getSession(sourceSessionId);
   if (!session?.conversationId) return false;
+  if (goalUnknownSendFor(session.conversationId) !== null) return false;
   const draft = drafts.get(session.conversationId);
   if (draft && (draft.sessionId !== sourceSessionId || draft.stage !== 'failed')) return false;
   if (draft && !goalArmedFor(session.conversationId)) return false;
@@ -1511,6 +1552,986 @@ export async function retryGoalBrowserHelper(sourceSessionId: string, inputId: s
   return true;
 }
 
+/** Durable crash-safe Goal Send intent & unknown-outcome state file. */
+export const GOAL_SEND_INTENTS_STATE = 'goal-send-intents';
+
+export type GoalSendState =
+  | 'ready'
+  | 'send_intent'
+  | 'send_confirmed'
+  | 'draft_retired'
+  | 'unknown_outcome';
+
+export type GoalSendAuthorityOutcome = 'granted' | 'denied' | 'none';
+
+export type GoalSendRetirementReason =
+  | 'send_confirmed'
+  | 'reconciled'
+  | 'user_dismissed'
+  | 'user_retried_with_warning'
+  | 'ack_without_send';
+
+export interface GoalSendRecord {
+  state: GoalSendState;
+  token: string;
+  conversationId: string;
+  sessionId: string;
+  turnId: string;
+  sendAttemptId: string;
+  slotId: string | null;
+  slotGeneration: number | null;
+  source: GoalDraftSource | null;
+  priorRowAnchorId: string | null;
+  normalizedPromptHash: string;
+  reply: string;
+  createdAt: number;
+  updatedAt: number;
+  authorityOutcome?: GoalSendAuthorityOutcome;
+  unknownReason?: string | null;
+  retirementReason?: GoalSendRetirementReason | null;
+  observedMessageId?: string | null;
+  confirmedAt?: number | null;
+}
+
+export interface GoalSendIntentsSnapshot {
+  version: 1;
+  savedAt: number;
+  records: GoalSendRecord[];
+}
+
+export interface GoalUnknownSendView {
+  conversationId: string;
+  sessionId: string;
+  turnId: string;
+  token: string;
+  sendAttemptId: string;
+  slotId: string | null;
+  slotGeneration: number | null;
+  source: GoalDraftSource | null;
+  priorRowAnchorId: string | null;
+  normalizedPromptHash: string;
+  replyPreview: string;
+  createdAt: number;
+  updatedAt: number;
+  reason: string;
+  requiresUserConfirmationToRetry: true;
+}
+
+export interface ArmGoalSendIntentInput {
+  conversationId: string;
+  token: string;
+  clientId?: string;
+  sendAttemptId: string;
+  source?: GoalDraftSource | null;
+  slotId?: string | null;
+  slotGeneration?: number | null;
+  priorRowAnchorId?: string | null;
+  now?: number;
+}
+
+export type ArmGoalSendIntentResult =
+  | {
+      authorized: true;
+      sendAttemptId: string;
+      normalizedPromptHash: string;
+      turnId: string;
+      sessionId: string;
+    }
+  | {
+      authorized: false;
+      reason: string;
+    };
+
+export interface AckGoalDraftForSendOptions {
+  clicked?: boolean;
+  sent?: boolean;
+  sendAttemptId?: string;
+  provider?: ChatProvider | string;
+  reason?: string;
+}
+
+export interface AckGoalDraftForSendResult {
+  acknowledged: boolean;
+  grantPrimeLease: boolean;
+  authorityOutcome: GoalSendAuthorityOutcome;
+  draftRetired: boolean;
+  outcome: 'draft_retired' | 'unknown_outcome' | 'rejected';
+  sessionId: string | null;
+  turnId: string | null;
+  deliveredAt: number;
+  sendAttemptId: string | null;
+}
+
+export interface InvalidateGoalSendDocumentInput {
+  conversationId?: string;
+  browserId?: string;
+  tab?: number;
+  documentId?: string;
+  navigationEpoch?: number;
+  /** When set with `conversationId`, invalidates an active `send_intent` whose bound source differs from `activeSource`. */
+  activeSource?: GoalDraftSource | null;
+  reason?: string;
+}
+
+export interface ReconcileUnknownGoalSendInput {
+  conversationId: string;
+  slotId?: string | null;
+  slotGeneration?: number | null;
+  source?: GoalDraftSource | null;
+  priorRowAnchorId: string | null;
+  observedMessageId: string;
+  observedText: string;
+  observedAt: number;
+  ambiguousManualDuplicate: boolean;
+  generationTurnId?: string | null;
+}
+
+export interface ReconcileUnknownGoalSendResult {
+  reconciled: boolean;
+  state: 'draft_retired' | 'unknown_outcome';
+  grantPrimeLease: boolean;
+  reason: string;
+}
+
+export interface ResolveUnknownGoalSendInput {
+  conversationId: string;
+  action: 'retry' | 'dismiss';
+  userConfirmedDuplicateRisk?: boolean;
+}
+
+export interface ResolveUnknownGoalSendResult {
+  ok: boolean;
+  reason?: string;
+}
+
+const MAX_GOAL_SEND_INTENTS = 400;
+const RECONCILE_CLOCK_SKEW_MS = 5_000;
+const goalSendIntents = new Map<string, GoalSendRecord>();
+let goalSendIntentWrites: Promise<unknown> = Promise.resolve();
+
+function serialGoalSendIntent<T>(work: () => Promise<T>): Promise<T> {
+  const result = goalSendIntentWrites.then(work, work);
+  goalSendIntentWrites = result.catch(() => undefined);
+  return result;
+}
+
+/** Deterministic prompt normalization shared by pre-click hashing and post-crash DOM reconciliation. */
+export function normalizeGoalSendPrompt(text: string): string {
+  return text
+    .normalize('NFKC')
+    .replace(/[\u0000\u200B-\u200D\u2060\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function hashGoalSendPrompt(text: string): string {
+  return createHash('sha256').update(normalizeGoalSendPrompt(text), 'utf8').digest('hex');
+}
+
+function cloneGoalDraftSource(source: GoalDraftSource | null | undefined): GoalDraftSource | null {
+  if (!source) return null;
+  return {
+    tab: source.tab,
+    documentId: source.documentId,
+    navigationEpoch: source.navigationEpoch,
+    browserId: source.browserId,
+    ...(source.slotId !== undefined ? { slotId: source.slotId } : {})
+  };
+}
+
+function cloneGoalSendRecord(record: GoalSendRecord): GoalSendRecord {
+  return {
+    ...record,
+    source: cloneGoalDraftSource(record.source)
+  };
+}
+
+function isValidGoalDraftSource(source: unknown): source is GoalDraftSource {
+  if (!source || typeof source !== 'object') return false;
+  const candidate = source as Partial<GoalDraftSource>;
+  return (
+    typeof candidate.tab === 'number' &&
+    Number.isSafeInteger(candidate.tab) &&
+    candidate.tab >= 0 &&
+    typeof candidate.documentId === 'string' &&
+    candidate.documentId.length > 0 &&
+    candidate.documentId.length <= 64 &&
+    typeof candidate.navigationEpoch === 'number' &&
+    Number.isSafeInteger(candidate.navigationEpoch) &&
+    candidate.navigationEpoch >= 0 &&
+    typeof candidate.browserId === 'string' &&
+    candidate.browserId.length > 0 &&
+    candidate.browserId.length <= 128 &&
+    (candidate.slotId === undefined || candidate.slotId === null || (typeof candidate.slotId === 'string' && candidate.slotId.length <= 128))
+  );
+}
+
+function boundGoalSendIntents(records: Map<string, GoalSendRecord> = goalSendIntents): void {
+  if (records.size <= MAX_GOAL_SEND_INTENTS) return;
+  // Never evict an active `send_intent` or unresolved `unknown_outcome` record.
+  const evictable = [...records.entries()]
+    .filter(([, row]) => row.state !== 'send_intent' && row.state !== 'unknown_outcome')
+    .sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+  for (const [conversationId] of evictable.slice(0, records.size - MAX_GOAL_SEND_INTENTS)) {
+    records.delete(conversationId);
+  }
+}
+
+function snapshotGoalSendIntentsFrom(records: ReadonlyMap<string, GoalSendRecord>): GoalSendIntentsSnapshot {
+  return {
+    version: 1,
+    savedAt: Date.now(),
+    records: [...records.values()].map(cloneGoalSendRecord)
+  };
+}
+
+function publishGoalSendIntents(next: ReadonlyMap<string, GoalSendRecord>): void {
+  goalSendIntents.clear();
+  for (const [conversationId, record] of next) {
+    goalSendIntents.set(conversationId, cloneGoalSendRecord(record));
+  }
+}
+
+export function snapshotGoalSendIntents(): GoalSendIntentsSnapshot {
+  boundGoalSendIntents();
+  return snapshotGoalSendIntentsFrom(goalSendIntents);
+}
+
+function sanitizeGoalSendRecord(raw: unknown, now: number): { record: GoalSendRecord; converted: boolean } | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Partial<GoalSendRecord>;
+  if (
+    typeof candidate.conversationId !== 'string' ||
+    candidate.conversationId.trim().length === 0 ||
+    candidate.conversationId.length > 256 ||
+    /[\r\n\0]/.test(candidate.conversationId) ||
+    typeof candidate.token !== 'string' ||
+    candidate.token.length === 0 ||
+    candidate.token.length > 200 ||
+    typeof candidate.sessionId !== 'string' ||
+    candidate.sessionId.length === 0 ||
+    candidate.sessionId.length > 200 ||
+    typeof candidate.turnId !== 'string' ||
+    candidate.turnId.length === 0 ||
+    candidate.turnId.length > 200 ||
+    typeof candidate.sendAttemptId !== 'string' ||
+    candidate.sendAttemptId.trim().length === 0 ||
+    candidate.sendAttemptId.length > 128 ||
+    typeof candidate.normalizedPromptHash !== 'string' ||
+    !/^[a-f0-9]{64}$/i.test(candidate.normalizedPromptHash) ||
+    typeof candidate.reply !== 'string' ||
+    typeof candidate.createdAt !== 'number' ||
+    !Number.isSafeInteger(candidate.createdAt) ||
+    candidate.createdAt <= 0
+  ) {
+    return null;
+  }
+  const rawState = candidate.state;
+  if (
+    rawState !== 'ready' &&
+    rawState !== 'send_intent' &&
+    rawState !== 'send_confirmed' &&
+    rawState !== 'draft_retired' &&
+    rawState !== 'unknown_outcome'
+  ) {
+    return null;
+  }
+  const slotId = typeof candidate.slotId === 'string' && candidate.slotId.trim().length > 0
+    ? candidate.slotId.trim().slice(0, 128)
+    : null;
+  const slotGeneration = typeof candidate.slotGeneration === 'number' &&
+    Number.isSafeInteger(candidate.slotGeneration) &&
+    candidate.slotGeneration >= 0
+    ? candidate.slotGeneration
+    : null;
+  const source = candidate.source === null || candidate.source === undefined
+    ? null
+    : isValidGoalDraftSource(candidate.source)
+      ? cloneGoalDraftSource(candidate.source)
+      : null;
+  const priorRowAnchorId = typeof candidate.priorRowAnchorId === 'string' && candidate.priorRowAnchorId.trim().length > 0
+    ? candidate.priorRowAnchorId.trim().slice(0, 256)
+    : null;
+  const updatedAt = typeof candidate.updatedAt === 'number' &&
+    Number.isSafeInteger(candidate.updatedAt) &&
+    candidate.updatedAt > 0
+    ? candidate.updatedAt
+    : candidate.createdAt;
+  const authorityOutcome: GoalSendAuthorityOutcome | undefined =
+    candidate.authorityOutcome === 'granted' ||
+    candidate.authorityOutcome === 'denied' ||
+    candidate.authorityOutcome === 'none'
+      ? candidate.authorityOutcome
+      : undefined;
+  const retirementReason: GoalSendRetirementReason | null =
+    candidate.retirementReason === 'send_confirmed' ||
+    candidate.retirementReason === 'reconciled' ||
+    candidate.retirementReason === 'user_dismissed' ||
+    candidate.retirementReason === 'user_retried_with_warning' ||
+    candidate.retirementReason === 'ack_without_send'
+      ? candidate.retirementReason
+      : null;
+  const observedMessageId = typeof candidate.observedMessageId === 'string' && candidate.observedMessageId.trim().length > 0
+    ? candidate.observedMessageId.trim().slice(0, 256)
+    : null;
+  const confirmedAt = typeof candidate.confirmedAt === 'number' &&
+    Number.isSafeInteger(candidate.confirmedAt) &&
+    candidate.confirmedAt > 0
+    ? candidate.confirmedAt
+    : null;
+  const unknownReason = typeof candidate.unknownReason === 'string' && candidate.unknownReason.trim().length > 0
+    ? candidate.unknownReason.trim().slice(0, 200)
+    : null;
+
+  // Boot recovery invariant: ANY persisted `send_intent` from a prior process MUST enter
+  // `unknown_outcome` immediately — it NEVER reverts to `ready` and NEVER auto-replays.
+  if (rawState === 'send_intent') {
+    return {
+      converted: true,
+      record: {
+        state: 'unknown_outcome',
+        token: candidate.token,
+        conversationId: candidate.conversationId,
+        sessionId: candidate.sessionId,
+        turnId: candidate.turnId,
+        sendAttemptId: candidate.sendAttemptId.trim(),
+        slotId,
+        slotGeneration,
+        source,
+        priorRowAnchorId,
+        normalizedPromptHash: candidate.normalizedPromptHash.toLowerCase(),
+        reply: candidate.reply,
+        createdAt: candidate.createdAt,
+        updatedAt: Math.max(now, updatedAt),
+        unknownReason: 'process_restarted_with_inflight_send_intent',
+        observedMessageId,
+        confirmedAt
+      }
+    };
+  }
+  if (rawState === 'send_confirmed') {
+    return {
+      converted: true,
+      record: {
+        state: 'draft_retired',
+        token: candidate.token,
+        conversationId: candidate.conversationId,
+        sessionId: candidate.sessionId,
+        turnId: candidate.turnId,
+        sendAttemptId: candidate.sendAttemptId.trim(),
+        slotId,
+        slotGeneration,
+        source,
+        priorRowAnchorId,
+        normalizedPromptHash: candidate.normalizedPromptHash.toLowerCase(),
+        reply: candidate.reply,
+        createdAt: candidate.createdAt,
+        updatedAt: Math.max(now, updatedAt),
+        authorityOutcome: authorityOutcome ?? 'none',
+        retirementReason: retirementReason ?? 'send_confirmed',
+        observedMessageId,
+        confirmedAt
+      }
+    };
+  }
+  return {
+    converted: false,
+    record: {
+      state: rawState,
+      token: candidate.token,
+      conversationId: candidate.conversationId,
+      sessionId: candidate.sessionId,
+      turnId: candidate.turnId,
+      sendAttemptId: candidate.sendAttemptId.trim(),
+      slotId,
+      slotGeneration,
+      source,
+      priorRowAnchorId,
+      normalizedPromptHash: candidate.normalizedPromptHash.toLowerCase(),
+      reply: candidate.reply,
+      createdAt: candidate.createdAt,
+      updatedAt,
+      ...(authorityOutcome !== undefined ? { authorityOutcome } : {}),
+      ...(unknownReason !== null ? { unknownReason } : {}),
+      ...(retirementReason !== null ? { retirementReason } : {}),
+      ...(observedMessageId !== null ? { observedMessageId } : {}),
+      ...(confirmedAt !== null ? { confirmedAt } : {})
+    }
+  };
+}
+
+function applyGoalSendIntentsSnapshot(snapshot: GoalSendIntentsSnapshot | null): number {
+  goalSendIntents.clear();
+  if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.records)) return 0;
+  const now = Date.now();
+  let converted = 0;
+  for (const raw of snapshot.records) {
+    const parsed = sanitizeGoalSendRecord(raw, now);
+    if (!parsed) continue;
+    if (parsed.converted) converted += 1;
+    goalSendIntents.set(parsed.record.conversationId, parsed.record);
+  }
+  boundGoalSendIntents();
+  return converted;
+}
+
+/**
+ * Restores crash-safe Goal Send intents on boot.
+ * Any persisted `send_intent` from a prior process transitions directly to `unknown_outcome`
+ * (never reverts to `ready`, never auto-replays).
+ */
+export function restoreGoalSendIntents(snapshot: GoalSendIntentsSnapshot | null): void;
+export function restoreGoalSendIntents(): Promise<void>;
+export function restoreGoalSendIntents(snapshot?: GoalSendIntentsSnapshot | null): void | Promise<void> {
+  if (snapshot === undefined) {
+    return serialGoalSendIntent(async () => {
+      const saved = await readDurable<GoalSendIntentsSnapshot>(GOAL_SEND_INTENTS_STATE);
+      const converted = applyGoalSendIntentsSnapshot(saved);
+      if (converted > 0) {
+        await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true });
+      }
+    });
+  }
+  const converted = applyGoalSendIntentsSnapshot(snapshot);
+  if (converted > 0) {
+    writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
+  }
+}
+
+/** Read-only defensive copy of a conversation's durable Goal Send state record, if any. */
+export function goalSendRecordFor(conversationId: string): GoalSendRecord | null {
+  const record = goalSendIntents.get(conversationId);
+  return record ? cloneGoalSendRecord(record) : null;
+}
+
+/** Read-only view of an unresolved `unknown_outcome` for a conversation, or null if none. */
+export function goalUnknownSendFor(conversationId: string): GoalUnknownSendView | null {
+  const record = goalSendIntents.get(conversationId);
+  if (!record || record.state !== 'unknown_outcome') return null;
+  return {
+    conversationId: record.conversationId,
+    sessionId: record.sessionId,
+    turnId: record.turnId,
+    token: record.token,
+    sendAttemptId: record.sendAttemptId,
+    slotId: record.slotId,
+    slotGeneration: record.slotGeneration,
+    source: cloneGoalDraftSource(record.source),
+    priorRowAnchorId: record.priorRowAnchorId,
+    normalizedPromptHash: record.normalizedPromptHash,
+    replyPreview: record.reply.slice(0, 240),
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    reason: record.unknownReason ?? 'send_outcome_unknown',
+    requiresUserConfirmationToRetry: true
+  };
+}
+
+function retireLiveDraftForUnknown(draft: GoalDraft, now: number): void {
+  draft.acknowledged = true;
+  draft.stage = 'unknown_outcome';
+  draft.abort?.abort();
+  if (draft.settledAt === 0) draft.settledAt = now;
+  draft.text = '';
+  draft.reply = '';
+  draft.error = 'goal_browser_send_unconfirmed';
+}
+
+/**
+ * Durably arms pre-click `send_intent` (fsynced to disk BEFORE click authorization is returned).
+ * If persistence fails, zero in-memory state is mutated and authorization is refused.
+ */
+export function armGoalSendIntentNow(input: ArmGoalSendIntentInput): Promise<ArmGoalSendIntentResult> {
+  return serialGoalSendIntent(async () => {
+    const conversationId = typeof input.conversationId === 'string' ? input.conversationId : '';
+    const token = typeof input.token === 'string' ? input.token : '';
+    const sendAttemptId = typeof input.sendAttemptId === 'string' ? input.sendAttemptId.trim().slice(0, 128) : '';
+    if (!conversationId || !token) return { authorized: false, reason: 'invalid_draft_identity' };
+    if (!sendAttemptId) return { authorized: false, reason: 'invalid_send_attempt_id' };
+
+    const existingIntent = goalSendIntents.get(conversationId);
+    if (existingIntent?.state === 'unknown_outcome') {
+      return { authorized: false, reason: 'unknown_outcome_unresolved' };
+    }
+    if (existingIntent?.state === 'send_intent') {
+      return { authorized: false, reason: 'send_intent_already_armed' };
+    }
+    if (existingIntent?.state === 'draft_retired' && existingIntent.token === token) {
+      return { authorized: false, reason: 'draft_already_retired' };
+    }
+    if (existingIntent?.state === 'draft_retired' && existingIntent.sendAttemptId === sendAttemptId) {
+      return { authorized: false, reason: 'send_attempt_id_reused' };
+    }
+
+    const draft = drafts.get(conversationId);
+    if (!draft) return { authorized: false, reason: 'draft_not_found' };
+    expireDraftPayload(draft);
+    if (draft.token !== token) return { authorized: false, reason: 'token_mismatch' };
+    if (draft.acknowledged) return { authorized: false, reason: 'draft_already_acknowledged' };
+    if (draft.stage !== 'ready') {
+      return { authorized: false, reason: draft.stage === 'send_intent' ? 'send_intent_already_armed' : 'draft_not_ready' };
+    }
+    if (!draft.reply.trim()) return { authorized: false, reason: 'empty_reply' };
+
+    if (input.clientId !== undefined) {
+      if (draft.clientId !== input.clientId) return { authorized: false, reason: 'client_mismatch' };
+    } else if (draft.clientId !== '') {
+      return { authorized: false, reason: 'client_mismatch' };
+    }
+
+    if (input.source !== undefined && input.source !== null && !isValidGoalDraftSource(input.source)) {
+      return { authorized: false, reason: 'invalid_source' };
+    }
+    if (draft.source) {
+      if (!input.source) return { authorized: false, reason: 'source_mismatch' };
+      const effectiveInputSlotId = input.source.slotId ?? input.slotId ?? null;
+      const matchesBoundSource =
+        input.source.browserId === draft.source.browserId &&
+        input.source.tab === draft.source.tab &&
+        input.source.documentId === draft.source.documentId &&
+        input.source.navigationEpoch === draft.source.navigationEpoch &&
+        (!draft.source.slotId || effectiveInputSlotId === draft.source.slotId);
+      if (!matchesBoundSource) return { authorized: false, reason: 'source_mismatch' };
+      if (draft.source.slotId && input.slotId !== undefined && input.slotId !== draft.source.slotId) {
+        return { authorized: false, reason: 'slot_mismatch' };
+      }
+    }
+
+    const slotId = input.slotId !== undefined
+      ? (typeof input.slotId === 'string' && input.slotId.trim().length > 0 ? input.slotId.trim().slice(0, 128) : null)
+      : (input.source?.slotId ?? draft.source?.slotId ?? null);
+    const slotGeneration = typeof input.slotGeneration === 'number' &&
+      Number.isSafeInteger(input.slotGeneration) &&
+      input.slotGeneration >= 0
+      ? input.slotGeneration
+      : null;
+    const boundSource: GoalDraftSource | null = input.source
+      ? {
+          tab: input.source.tab,
+          documentId: input.source.documentId,
+          navigationEpoch: input.source.navigationEpoch,
+          browserId: input.source.browserId,
+          slotId: input.source.slotId ?? slotId ?? null
+        }
+      : cloneGoalDraftSource(draft.source);
+    const priorRowAnchorId = typeof input.priorRowAnchorId === 'string' && input.priorRowAnchorId.trim().length > 0
+      ? input.priorRowAnchorId.trim().slice(0, 256)
+      : null;
+    const normalizedPromptHash = hashGoalSendPrompt(draft.reply);
+    const createdAt = typeof input.now === 'number' && Number.isFinite(input.now) && input.now > 0
+      ? Math.floor(input.now)
+      : Date.now();
+
+    const record: GoalSendRecord = {
+      state: 'send_intent',
+      token: draft.token,
+      conversationId: draft.conversationId,
+      sessionId: draft.sessionId,
+      turnId: draft.turnId,
+      sendAttemptId,
+      slotId,
+      slotGeneration,
+      source: boundSource,
+      priorRowAnchorId,
+      normalizedPromptHash,
+      reply: draft.reply,
+      createdAt,
+      updatedAt: createdAt
+    };
+
+    const nextMap = new Map(goalSendIntents);
+    nextMap.set(conversationId, record);
+    boundGoalSendIntents(nextMap);
+
+    try {
+      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
+    } catch (err) {
+      // Supersede the failed staged write so durable retry can never commit an unauthorized `send_intent`.
+      writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
+      logWarn(`goal: could not durably arm send_intent for ${conversationId} — ${err instanceof Error ? err.message : String(err)}`);
+      return { authorized: false, reason: 'send_intent_not_durable' };
+    }
+
+    // Re-check live draft after the async fsync boundary before authorizing click.
+    if (
+      drafts.get(conversationId) !== draft ||
+      draft.token !== token ||
+      draft.acknowledged ||
+      draft.stage !== 'ready'
+    ) {
+      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true }).catch(() => {
+        writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
+      });
+      return { authorized: false, reason: 'draft_changed_during_arm' };
+    }
+
+    publishGoalSendIntents(nextMap);
+    draft.stage = 'send_intent';
+    draft.sendAttemptId = sendAttemptId;
+    notifyGoalChange({ conversationId });
+    return {
+      authorized: true,
+      sendAttemptId,
+      normalizedPromptHash,
+      turnId: draft.turnId,
+      sessionId: draft.sessionId
+    };
+  });
+}
+
+/**
+ * Reverts an armed `send_intent` back to `ready` ONLY when the extension proves native DOM Send
+ * was never invoked (`clicked === false`). Refuses any mismatched token/attempt or non-`send_intent` state.
+ */
+export function abortGoalSendIntentPreClickNow(
+  conversationId: string,
+  token: string,
+  sendAttemptId: string
+): Promise<boolean> {
+  return serialGoalSendIntent(async () => {
+    const current = goalSendIntents.get(conversationId);
+    if (
+      !current ||
+      current.state !== 'send_intent' ||
+      current.token !== token ||
+      current.sendAttemptId !== sendAttemptId
+    ) {
+      return false;
+    }
+    const draft = drafts.get(conversationId);
+    if (!draft || draft.token !== token || draft.acknowledged || draft.stage !== 'send_intent') {
+      return false;
+    }
+
+    const reverted: GoalSendRecord = {
+      ...cloneGoalSendRecord(current),
+      state: 'ready',
+      updatedAt: Date.now()
+    };
+    const nextMap = new Map(goalSendIntents);
+    nextMap.set(conversationId, reverted);
+    boundGoalSendIntents(nextMap);
+
+    try {
+      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
+    } catch (error) {
+      writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
+      throw error;
+    }
+
+    if (drafts.get(conversationId) !== draft || draft.token !== token || draft.acknowledged || draft.stage !== 'send_intent') {
+      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true }).catch(() => {
+        writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
+      });
+      return false;
+    }
+
+    publishGoalSendIntents(nextMap);
+    draft.stage = 'ready';
+    delete draft.sendAttemptId;
+    notifyGoalChange({ conversationId });
+    return true;
+  });
+}
+
+/**
+ * Transitions an armed `send_intent` to durable `unknown_outcome` (fsynced) and retires the live draft
+ * so it can never be re-emitted as `ready` or auto-replayed.
+ */
+export function markGoalSendUnknownNow(
+  conversationId: string,
+  token: string,
+  sendAttemptId: string,
+  reason: string
+): Promise<boolean> {
+  return serialGoalSendIntent(async () => {
+    const current = goalSendIntents.get(conversationId);
+    if (
+      !current ||
+      current.state !== 'send_intent' ||
+      current.token !== token ||
+      current.sendAttemptId !== sendAttemptId
+    ) {
+      return false;
+    }
+    const now = Date.now();
+    const draft = drafts.get(conversationId);
+    if (draft && draft.token === token) {
+      retireLiveDraftForUnknown(draft, now);
+    }
+    const updated: GoalSendRecord = {
+      ...cloneGoalSendRecord(current),
+      state: 'unknown_outcome',
+      unknownReason: reason.trim().slice(0, 200) || 'send_outcome_unknown',
+      updatedAt: now
+    };
+    goalSendIntents.set(conversationId, updated);
+    boundGoalSendIntents();
+    notifyGoalChange({ conversationId });
+    await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true });
+    return true;
+  });
+}
+
+/**
+ * Transitions active `send_intent` record(s) whose owning document/epoch was lost or navigated away
+ * into durable `unknown_outcome` (fsynced) and retires their live drafts.
+ */
+export function invalidateGoalSendIntentDocument(input: InvalidateGoalSendDocumentInput): Promise<string[]> {
+  return serialGoalSendIntent(async () => {
+    const hasSelector =
+      input.conversationId !== undefined ||
+      input.browserId !== undefined ||
+      input.tab !== undefined ||
+      input.documentId !== undefined ||
+      input.navigationEpoch !== undefined;
+    if (!hasSelector) return [];
+
+    const now = Date.now();
+    const reason = input.reason?.trim().slice(0, 200) || 'document_invalidated';
+    const transitioned: string[] = [];
+
+    for (const [conversationId, record] of goalSendIntents) {
+      if (record.state !== 'send_intent') continue;
+      if (input.conversationId !== undefined && conversationId !== input.conversationId) continue;
+
+      let matched = false;
+      if (input.activeSource !== undefined) {
+        if (!record.source) continue;
+        matched = input.activeSource === null || !sameGoalDraftSource(record.source, input.activeSource);
+      } else {
+        if (input.browserId !== undefined && record.source?.browserId !== input.browserId) continue;
+        if (input.tab !== undefined && record.source?.tab !== input.tab) continue;
+        if (input.documentId !== undefined && record.source?.documentId !== input.documentId) continue;
+        if (input.navigationEpoch !== undefined && record.source?.navigationEpoch !== input.navigationEpoch) continue;
+        matched = true;
+      }
+      if (!matched) continue;
+
+      const draft = drafts.get(conversationId);
+      if (draft && draft.token === record.token) {
+        retireLiveDraftForUnknown(draft, now);
+      }
+      goalSendIntents.set(conversationId, {
+        ...cloneGoalSendRecord(record),
+        state: 'unknown_outcome',
+        unknownReason: reason,
+        updatedAt: now
+      });
+      transitioned.push(conversationId);
+    }
+
+    if (transitioned.length > 0) {
+      boundGoalSendIntents();
+      for (const conversationId of transitioned) notifyGoalChange({ conversationId });
+      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true });
+    }
+    return transitioned;
+  });
+}
+
+/**
+ * Reconciles an unresolved `unknown_outcome` into `send_confirmed -> draft_retired` ONLY when every
+ * multi-factor identity, anchor, hash, provenance, timestamp, and non-ambiguity check succeeds.
+ * On any mismatch or `ambiguousManualDuplicate === true`, state stays `unknown_outcome`.
+ */
+export function reconcileUnknownGoalSendNow(
+  input: ReconcileUnknownGoalSendInput
+): Promise<ReconcileUnknownGoalSendResult> {
+  return serialGoalSendIntent(async () => {
+    const record = goalSendIntents.get(input.conversationId);
+    if (!record) {
+      return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'no_unknown_send_record' };
+    }
+    if (record.state === 'draft_retired') {
+      return { reconciled: false, state: 'draft_retired', grantPrimeLease: false, reason: 'already_retired' };
+    }
+    if (record.state !== 'unknown_outcome' || record.conversationId !== input.conversationId) {
+      return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'not_unknown_outcome' };
+    }
+    if (input.ambiguousManualDuplicate !== false) {
+      return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'ambiguous_manual_duplicate' };
+    }
+    const observedMessageId = typeof input.observedMessageId === 'string' ? input.observedMessageId.trim() : '';
+    if (!observedMessageId || observedMessageId.length > 256) {
+      return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'invalid_observed_message_id' };
+    }
+    if (typeof input.observedText !== 'string' || !input.observedText.trim()) {
+      return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'prompt_hash_mismatch' };
+    }
+    if (hashGoalSendPrompt(input.observedText) !== record.normalizedPromptHash) {
+      return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'prompt_hash_mismatch' };
+    }
+    const priorRowAnchorId = typeof input.priorRowAnchorId === 'string' && input.priorRowAnchorId.trim().length > 0
+      ? input.priorRowAnchorId.trim()
+      : null;
+    if (record.priorRowAnchorId === null || priorRowAnchorId === null || priorRowAnchorId !== record.priorRowAnchorId) {
+      return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'prior_row_anchor_mismatch' };
+    }
+
+    const inputSlotId = input.slotId !== undefined
+      ? (typeof input.slotId === 'string' && input.slotId.trim().length > 0 ? input.slotId.trim() : null)
+      : (input.source?.slotId ?? null);
+    if (record.slotId !== null) {
+      if (inputSlotId !== record.slotId) {
+        return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'slot_mismatch' };
+      }
+      if (input.source?.slotId !== undefined && input.source.slotId !== null && input.source.slotId !== record.slotId) {
+        return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'slot_mismatch' };
+      }
+    } else if (
+      inputSlotId !== null &&
+      input.source?.slotId !== undefined &&
+      input.source.slotId !== null &&
+      inputSlotId !== input.source.slotId
+    ) {
+      return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'slot_mismatch' };
+    }
+    if (record.slotGeneration !== null && input.slotGeneration !== record.slotGeneration) {
+      return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'slot_generation_mismatch' };
+    }
+
+    if (record.source !== null) {
+      if (!input.source || !isValidGoalDraftSource(input.source)) {
+        return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'provenance_mismatch' };
+      }
+      if (input.source.browserId !== record.source.browserId) {
+        return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'provenance_mismatch' };
+      }
+      if (record.source.slotId && (input.source.slotId ?? inputSlotId ?? null) !== record.source.slotId) {
+        return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'provenance_mismatch' };
+      }
+    } else if (input.source !== undefined && input.source !== null && !isValidGoalDraftSource(input.source)) {
+      return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'provenance_mismatch' };
+    }
+
+    if (
+      typeof input.observedAt !== 'number' ||
+      !Number.isFinite(input.observedAt) ||
+      input.observedAt <= 0 ||
+      input.observedAt < record.createdAt - RECONCILE_CLOCK_SKEW_MS
+    ) {
+      return { reconciled: false, state: 'unknown_outcome', grantPrimeLease: false, reason: 'observed_at_out_of_window' };
+    }
+
+    const isGemini = Boolean(record.slotId || record.source || inputSlotId || input.source);
+    const liveDraft = drafts.get(input.conversationId);
+    const leaseAlreadyConsumed = Boolean(liveDraft && liveDraft.token === record.token && liveDraft.primeLeaseConsumed);
+    const grantPrimeLease = Boolean(
+      isGemini &&
+      !leaseAlreadyConsumed &&
+      input.source &&
+      isValidGoalDraftSource(input.source) &&
+      (!record.source || input.source.browserId === record.source.browserId) &&
+      (!record.slotId || inputSlotId === record.slotId)
+    );
+    const authorityOutcome: GoalSendAuthorityOutcome = grantPrimeLease ? 'granted' : isGemini ? 'denied' : 'none';
+
+    const now = Date.now();
+    const retiredRecord: GoalSendRecord = {
+      ...cloneGoalSendRecord(record),
+      state: 'draft_retired',
+      authorityOutcome,
+      retirementReason: 'reconciled',
+      observedMessageId,
+      confirmedAt: Math.floor(input.observedAt),
+      unknownReason: null,
+      updatedAt: now
+    };
+    const nextMap = new Map(goalSendIntents);
+    nextMap.set(input.conversationId, retiredRecord);
+    boundGoalSendIntents(nextMap);
+
+    try {
+      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
+    } catch (error) {
+      writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
+      throw error;
+    }
+
+    publishGoalSendIntents(nextMap);
+    if (liveDraft && liveDraft.token === record.token) {
+      liveDraft.acknowledged = true;
+      liveDraft.primeLeaseConsumed = liveDraft.primeLeaseConsumed || grantPrimeLease;
+      liveDraft.text = '';
+      liveDraft.reply = '';
+      liveDraft.error = null;
+      if (liveDraft.settledAt === 0) liveDraft.settledAt = now;
+    }
+    handleGoalReply(input.conversationId, record.turnId);
+    await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies()).catch(() => persistGoalRepliesSoon());
+    notifyGoalChange({ conversationId: input.conversationId });
+    return { reconciled: true, state: 'draft_retired', grantPrimeLease, reason: 'reconciled' };
+  });
+}
+
+/**
+ * Explicit user resolution for an unresolved `unknown_outcome`.
+ * - `'dismiss'`: retires the unknown record (`user_dismissed`) and unblocks the conversation.
+ * - `'retry'`: REQUIRES `userConfirmedDuplicateRisk === true`; retires the old record
+ *   (`user_retried_with_warning`) so a brand-new draft with a fresh token and sendAttemptId can start.
+ */
+export function resolveUnknownGoalSendByUserNow(
+  input: ResolveUnknownGoalSendInput
+): Promise<ResolveUnknownGoalSendResult> {
+  return serialGoalSendIntent(async () => {
+    const record = goalSendIntents.get(input.conversationId);
+    if (!record || record.state !== 'unknown_outcome') {
+      return { ok: false, reason: 'no_unknown_outcome' };
+    }
+    if (input.action !== 'retry' && input.action !== 'dismiss') {
+      return { ok: false, reason: 'invalid_action' };
+    }
+    if (input.action === 'retry' && input.userConfirmedDuplicateRisk !== true) {
+      return { ok: false, reason: 'duplicate_risk_confirmation_required' };
+    }
+
+    const now = Date.now();
+    const retirementReason: GoalSendRetirementReason =
+      input.action === 'retry' ? 'user_retried_with_warning' : 'user_dismissed';
+    const retiredRecord: GoalSendRecord = {
+      ...cloneGoalSendRecord(record),
+      state: 'draft_retired',
+      authorityOutcome: 'none',
+      retirementReason,
+      unknownReason: null,
+      updatedAt: now
+    };
+    const nextMap = new Map(goalSendIntents);
+    nextMap.set(input.conversationId, retiredRecord);
+    boundGoalSendIntents(nextMap);
+
+    try {
+      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
+    } catch (error) {
+      writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
+      throw error;
+    }
+
+    publishGoalSendIntents(nextMap);
+    const liveDraft = drafts.get(input.conversationId);
+    if (input.action === 'retry') {
+      if (liveDraft && liveDraft.token === record.token) {
+        drafts.delete(input.conversationId);
+      }
+    } else {
+      if (liveDraft && liveDraft.token === record.token) {
+        liveDraft.acknowledged = true;
+        liveDraft.text = '';
+        liveDraft.reply = '';
+        liveDraft.error = null;
+        if (liveDraft.settledAt === 0) liveDraft.settledAt = now;
+      }
+      handleGoalReply(input.conversationId, record.turnId);
+      await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies()).catch(() => persistGoalRepliesSoon());
+    }
+    notifyGoalChange({ conversationId: input.conversationId });
+    return { ok: true };
+  });
+}
+
 /**
  * Marks this draft as delivered, so nothing can type it again.
  *
@@ -1518,6 +2539,7 @@ export async function retryGoalBrowserHelper(sourceSessionId: string, inputId: s
  * and both are the same fact here: this draft is spent.
  */
 export function ackGoalDraft(conversationId: string, token: string, clientId?: string): boolean {
+  if (goalSendIntents.get(conversationId)?.state === 'unknown_outcome') return false;
   const draft = drafts.get(conversationId);
   if (!draft || draft.token !== token) return false;
   if (clientId !== undefined && draft.clientId !== clientId) return false;
@@ -1534,7 +2556,10 @@ export function ackGoalDraft(conversationId: string, token: string, clientId?: s
   // stream, a rejected key, an exhausted balance, an abort — and a failure to answer may not
   // be recorded as an answer. Retiring the row on `auth_rejected` meant the user fixing their
   // key found the turn it was owed for silently gone.
-  if (draft.stage === 'ready' || draft.stage === 'no-reply') handleGoalReply(conversationId, draft.turnId);
+  if (draft.stage === 'ready' || draft.stage === 'send_intent' || draft.stage === 'no-reply') {
+    if (draft.stage === 'ready' || draft.stage === 'send_intent') draft.reply = '';
+    handleGoalReply(conversationId, draft.turnId);
+  }
   notifyGoalChange();
   return true;
 }
@@ -1559,6 +2584,7 @@ export function goalDraftOwner(conversationId: string): {
   stage: GoalStage;
   acknowledged: boolean;
   source?: GoalDraftSource;
+  sendAttemptId?: string;
 } | null {
   const draft = drafts.get(conversationId);
   if (!draft) return null;
@@ -1569,87 +2595,362 @@ export function goalDraftOwner(conversationId: string): {
     clientId: draft.clientId,
     stage: draft.stage,
     acknowledged: draft.acknowledged,
-    ...(draft.source ? { source: { ...draft.source } } : {})
+    ...(draft.source ? { source: { ...draft.source } } : {}),
+    ...(draft.sendAttemptId ? { sendAttemptId: draft.sendAttemptId } : {})
   };
 }
 
 /**
- * Single-use Gemini Prime lease authority for `/goal/ack`.
+ * Single-use Gemini Prime lease authority & crash-safe Send retirement for `/goal/ack`.
  *
  * Ordinary `ackGoalDraft` / `ackGoalDraftNow` remain idempotent so retryable browser receipts
- * still settle cleanly. Only the first non-expired, genuinely ready draft acknowledged by the
- * owning tab with exact bound document/slot proof AND a verified native Send receipt
- * (`messageId`, valid `sentAt`, matching `sourceTurnId` when supplied) may mint a Gemini Prime
- * lease; `primeLeaseConsumed` is latched synchronously before any await so concurrent or
- * replayed ACKs can never double-mint.
+ * still settle cleanly. When a pre-click `send_intent` was armed, `sendAttemptId` MUST match.
+ * Verified Send ALWAYS permanently retires the draft (`draft_retired`), even when prime lease
+ * authority is denied (`authorityOutcome: 'denied'`). Unconfirmed post-click outcomes
+ * (`clicked === true && sent !== true`, or lost receipt after `send_intent`) transition durably
+ * into `unknown_outcome` without ever re-emitting a `ready` draft.
  */
-export async function ackGoalDraftForSendNow(
+export function ackGoalDraftForSendNow(
   conversationId: string,
   token: string,
   clientId: string,
-  sentProof?: GoalSendProof
-): Promise<{ acknowledged: boolean; grantPrimeLease: boolean; sessionId: string | null; turnId: string | null; deliveredAt: number }> {
-  const draft = drafts.get(conversationId);
-  if (draft) expireDraftPayload(draft);
-  const now = Date.now();
-  const sourceMatchesDraft = !draft?.source || Boolean(
-    sentProof &&
-    sentProof.browserId === draft.source.browserId &&
-    sentProof.tab === draft.source.tab &&
-    sentProof.documentId === draft.source.documentId &&
-    sentProof.navigationEpoch === draft.source.navigationEpoch &&
-    (!draft.source.slotId || sentProof.slotId === draft.source.slotId)
-  );
-  const sentAtValid = Boolean(
-    draft &&
-    sentProof &&
-    typeof sentProof.sentAt === 'number' &&
-    Number.isFinite(sentProof.sentAt) &&
-    sentProof.sentAt > 0 &&
-    sentProof.sentAt >= draft.startedAt - 60_000 &&
-    sentProof.sentAt <= now + 60_000
-  );
-  const grantPrimeLease = Boolean(
-    draft &&
-    draft.token === token &&
-    !draft.acknowledged &&
-    !draft.primeLeaseConsumed &&
-    draft.stage === 'ready' &&
-    draft.reply.trim().length > 0 &&
-    clientId.length > 0 &&
-    draft.clientId === clientId &&
-    sentProof !== undefined &&
-    clientId === String(sentProof.tab) &&
-    Number.isSafeInteger(sentProof.tab) &&
-    sentProof.tab >= 0 &&
-    typeof sentProof.browserId === 'string' &&
-    sentProof.browserId.length > 0 &&
-    typeof sentProof.documentId === 'string' &&
-    sentProof.documentId.length > 0 &&
-    sentProof.documentId.length <= 64 &&
-    Number.isSafeInteger(sentProof.navigationEpoch) &&
-    sentProof.navigationEpoch >= 0 &&
-    typeof sentProof.messageId === 'string' &&
-    sentProof.messageId.trim().length > 0 &&
-    sentProof.messageId.length <= 256 &&
-    (sentProof.sourceTurnId === undefined || sentProof.sourceTurnId === draft.turnId) &&
-    sourceMatchesDraft &&
-    sentAtValid
-  );
-  if (grantPrimeLease && draft) draft.primeLeaseConsumed = true;
-  const acknowledged = ackGoalDraft(conversationId, token, clientId);
-  if (acknowledged) await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());
-  const minDeliveredAt = draft ? Math.min(draft.startedAt, now) : now;
-  const deliveredAt = grantPrimeLease && sentProof
-    ? Math.min(now, Math.max(minDeliveredAt, Math.floor(sentProof.sentAt)))
-    : (draft?.settledAt || now);
-  return {
-    acknowledged,
-    grantPrimeLease: acknowledged && grantPrimeLease,
-    sessionId: draft?.sessionId ?? null,
-    turnId: draft?.turnId ?? null,
-    deliveredAt
-  };
+  sentProof?: GoalSendProof,
+  options?: AckGoalDraftForSendOptions
+): Promise<AckGoalDraftForSendResult> {
+  return serialGoalSendIntent(async () => {
+    const existingRecord = goalSendIntents.get(conversationId);
+    const now = Date.now();
+    if (existingRecord?.state === 'unknown_outcome') {
+      return {
+        acknowledged: false,
+        grantPrimeLease: false,
+        authorityOutcome: 'none',
+        draftRetired: false,
+        outcome: 'unknown_outcome',
+        sessionId: existingRecord.sessionId,
+        turnId: existingRecord.turnId,
+        deliveredAt: existingRecord.updatedAt,
+        sendAttemptId: existingRecord.sendAttemptId
+      };
+    }
+
+    const draft = drafts.get(conversationId);
+    if (draft && draft.stage !== 'send_intent') expireDraftPayload(draft);
+
+    const suppliedAttemptId = (options?.sendAttemptId ?? sentProof?.sendAttemptId ?? '').trim();
+    const armedIntent = existingRecord?.state === 'send_intent' ? existingRecord : null;
+
+    if (armedIntent) {
+      const clientMatches = !draft || draft.clientId === clientId;
+      if (
+        armedIntent.token !== token ||
+        !suppliedAttemptId ||
+        suppliedAttemptId !== armedIntent.sendAttemptId ||
+        !clientMatches
+      ) {
+        return {
+          acknowledged: false,
+          grantPrimeLease: false,
+          authorityOutcome: 'none',
+          draftRetired: false,
+          outcome: 'rejected',
+          sessionId: armedIntent.sessionId,
+          turnId: armedIntent.turnId,
+          deliveredAt: now,
+          sendAttemptId: armedIntent.sendAttemptId
+        };
+      }
+
+      const hasVerifiedSendReceipt = Boolean(
+        options?.sent === true ||
+        (sentProof &&
+          typeof sentProof.messageId === 'string' &&
+          sentProof.messageId.trim().length > 0 &&
+          typeof sentProof.sentAt === 'number' &&
+          Number.isFinite(sentProof.sentAt) &&
+          sentProof.sentAt > 0)
+      );
+      const unconfirmedPostClick =
+        (options?.clicked === true && options?.sent !== true) ||
+        options?.sent === false ||
+        !hasVerifiedSendReceipt;
+
+      if (unconfirmedPostClick) {
+        if (draft && draft.token === token) {
+          retireLiveDraftForUnknown(draft, now);
+        }
+        goalSendIntents.set(conversationId, {
+          ...cloneGoalSendRecord(armedIntent),
+          state: 'unknown_outcome',
+          unknownReason: options?.reason?.trim().slice(0, 200) || 'post_click_send_unconfirmed',
+          updatedAt: now
+        });
+        boundGoalSendIntents();
+        notifyGoalChange({ conversationId });
+        await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true });
+        return {
+          acknowledged: false,
+          grantPrimeLease: false,
+          authorityOutcome: 'none',
+          draftRetired: false,
+          outcome: 'unknown_outcome',
+          sessionId: armedIntent.sessionId,
+          turnId: armedIntent.turnId,
+          deliveredAt: now,
+          sendAttemptId: armedIntent.sendAttemptId
+        };
+      }
+    } else if (
+      options?.clicked === true &&
+      options?.sent !== true &&
+      draft &&
+      draft.token === token &&
+      !draft.acknowledged &&
+      draft.clientId === clientId &&
+      (draft.stage === 'ready' || draft.stage === 'send_intent')
+    ) {
+      const replyBeforeRetire = draft.reply;
+      const attemptId = suppliedAttemptId || draft.sendAttemptId || `unarmed-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      retireLiveDraftForUnknown(draft, now);
+      goalSendIntents.set(conversationId, {
+        state: 'unknown_outcome',
+        token: draft.token,
+        conversationId: draft.conversationId,
+        sessionId: draft.sessionId,
+        turnId: draft.turnId,
+        sendAttemptId: attemptId,
+        slotId: draft.source?.slotId ?? null,
+        slotGeneration: null,
+        source: cloneGoalDraftSource(draft.source),
+        priorRowAnchorId: null,
+        normalizedPromptHash: hashGoalSendPrompt(replyBeforeRetire),
+        reply: replyBeforeRetire,
+        createdAt: draft.startedAt,
+        updatedAt: now,
+        unknownReason: options.reason?.trim().slice(0, 200) || 'post_click_send_unconfirmed'
+      });
+      boundGoalSendIntents();
+      notifyGoalChange({ conversationId });
+      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true });
+      return {
+        acknowledged: false,
+        grantPrimeLease: false,
+        authorityOutcome: 'none',
+        draftRetired: false,
+        outcome: 'unknown_outcome',
+        sessionId: draft.sessionId,
+        turnId: draft.turnId,
+        deliveredAt: now,
+        sendAttemptId: attemptId
+      };
+    }
+
+    const boundSource = draft?.source ?? armedIntent?.source ?? null;
+    const sourceMatchesDraft = !boundSource || Boolean(
+      sentProof &&
+      sentProof.browserId === boundSource.browserId &&
+      sentProof.tab === boundSource.tab &&
+      sentProof.documentId === boundSource.documentId &&
+      sentProof.navigationEpoch === boundSource.navigationEpoch &&
+      (!boundSource.slotId || sentProof.slotId === boundSource.slotId)
+    );
+    const armedSlotMatches = !armedIntent?.slotId || Boolean(sentProof && sentProof.slotId === armedIntent.slotId);
+    const sentAtValid = Boolean(
+      draft &&
+      sentProof &&
+      typeof sentProof.sentAt === 'number' &&
+      Number.isFinite(sentProof.sentAt) &&
+      sentProof.sentAt > 0 &&
+      sentProof.sentAt >= draft.startedAt - 60_000 &&
+      sentProof.sentAt <= now + 60_000
+    );
+    const sendAttemptMatchesProof = !armedIntent || (
+      sentProof?.sendAttemptId === undefined || sentProof.sendAttemptId === armedIntent.sendAttemptId
+    );
+    const draftStageSendable = Boolean(draft && (draft.stage === 'ready' || draft.stage === 'send_intent'));
+    const grantPrimeLease = Boolean(
+      draft &&
+      draft.token === token &&
+      !draft.acknowledged &&
+      !draft.primeLeaseConsumed &&
+      draftStageSendable &&
+      draft.reply.trim().length > 0 &&
+      clientId.length > 0 &&
+      draft.clientId === clientId &&
+      sentProof !== undefined &&
+      clientId === String(sentProof.tab) &&
+      Number.isSafeInteger(sentProof.tab) &&
+      sentProof.tab >= 0 &&
+      typeof sentProof.browserId === 'string' &&
+      sentProof.browserId.length > 0 &&
+      typeof sentProof.documentId === 'string' &&
+      sentProof.documentId.length > 0 &&
+      sentProof.documentId.length <= 64 &&
+      Number.isSafeInteger(sentProof.navigationEpoch) &&
+      sentProof.navigationEpoch >= 0 &&
+      typeof sentProof.messageId === 'string' &&
+      sentProof.messageId.trim().length > 0 &&
+      sentProof.messageId.length <= 256 &&
+      (sentProof.sourceTurnId === undefined || sentProof.sourceTurnId === draft.turnId) &&
+      sourceMatchesDraft &&
+      armedSlotMatches &&
+      sendAttemptMatchesProof &&
+      sentAtValid
+    );
+
+    const isGemini = Boolean(
+      options?.provider === 'gemini' ||
+      sentProof !== undefined ||
+      draft?.source ||
+      armedIntent?.source ||
+      armedIntent?.slotId
+    );
+    const wasSendable = Boolean(draft && draft.token === token && !draft.acknowledged && draftStageSendable);
+    const replyBeforeAck = draft?.reply ?? armedIntent?.reply ?? '';
+    const sourceBeforeAck = cloneGoalDraftSource(draft?.source ?? armedIntent?.source ?? null);
+
+    if (grantPrimeLease && draft) draft.primeLeaseConsumed = true;
+    const acknowledged = draft ? ackGoalDraft(conversationId, token, clientId) : Boolean(armedIntent);
+    if (!draft && armedIntent) {
+      handleGoalReply(conversationId, armedIntent.turnId);
+      notifyGoalChange({ conversationId });
+    }
+
+    const minDeliveredAt = draft ? Math.min(draft.startedAt, now) : (armedIntent?.createdAt ?? now);
+    const deliveredAt = grantPrimeLease && sentProof
+      ? Math.min(now, Math.max(minDeliveredAt, Math.floor(sentProof.sentAt)))
+      : (sentProof && typeof sentProof.sentAt === 'number' && Number.isFinite(sentProof.sentAt) && sentProof.sentAt > 0
+        ? Math.min(now, Math.max(minDeliveredAt, Math.floor(sentProof.sentAt)))
+        : (draft?.settledAt || now));
+
+    const effectiveGranted = acknowledged && grantPrimeLease;
+    const authorityOutcome: GoalSendAuthorityOutcome = !acknowledged
+      ? 'none'
+      : effectiveGranted
+        ? 'granted'
+        : isGemini && (armedIntent !== null || wasSendable || Boolean(sentProof) || options?.sent === true)
+          ? 'denied'
+          : 'none';
+
+    const effectiveAttemptId = armedIntent?.sendAttemptId ?? (suppliedAttemptId || draft?.sendAttemptId || null);
+    let wroteIntentState = false;
+
+    if (acknowledged && (armedIntent || wasSendable)) {
+      const sendConfirmed = Boolean(sentProof || options?.sent === true);
+      const retiredRecord: GoalSendRecord = armedIntent
+        ? {
+            ...cloneGoalSendRecord(armedIntent),
+            state: 'draft_retired',
+            authorityOutcome,
+            retirementReason: sendConfirmed ? 'send_confirmed' : 'ack_without_send',
+            observedMessageId: sentProof?.messageId?.trim() || armedIntent.observedMessageId || null,
+            confirmedAt: sendConfirmed ? deliveredAt : (armedIntent.confirmedAt ?? null),
+            unknownReason: null,
+            updatedAt: now
+          }
+        : {
+            state: 'draft_retired',
+            token,
+            conversationId,
+            sessionId: draft!.sessionId,
+            turnId: draft!.turnId,
+            sendAttemptId: effectiveAttemptId || `ack-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+            slotId: sentProof?.slotId ?? sourceBeforeAck?.slotId ?? null,
+            slotGeneration: null,
+            source: sourceBeforeAck,
+            priorRowAnchorId: null,
+            normalizedPromptHash: hashGoalSendPrompt(replyBeforeAck),
+            reply: replyBeforeAck,
+            createdAt: draft!.startedAt,
+            updatedAt: now,
+            authorityOutcome,
+            retirementReason: sendConfirmed ? 'send_confirmed' : 'ack_without_send',
+            observedMessageId: sentProof?.messageId?.trim() || null,
+            confirmedAt: sendConfirmed ? deliveredAt : null
+          };
+      goalSendIntents.set(conversationId, retiredRecord);
+      boundGoalSendIntents();
+      wroteIntentState = true;
+      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents(), { sync: true });
+    }
+
+    if (acknowledged) {
+      await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());
+    }
+
+    const replayAuthorityOutcome = !wroteIntentState &&
+      acknowledged &&
+      existingRecord?.state === 'draft_retired' &&
+      existingRecord.token === token
+      ? (existingRecord.authorityOutcome ?? authorityOutcome)
+      : authorityOutcome;
+
+    return {
+      acknowledged,
+      grantPrimeLease: effectiveGranted,
+      authorityOutcome: replayAuthorityOutcome,
+      draftRetired: acknowledged && Boolean(armedIntent || wasSendable || draft?.acknowledged),
+      outcome: acknowledged ? 'draft_retired' : 'rejected',
+      sessionId: draft?.sessionId ?? armedIntent?.sessionId ?? null,
+      turnId: draft?.turnId ?? armedIntent?.turnId ?? null,
+      deliveredAt,
+      sendAttemptId: effectiveAttemptId ?? (existingRecord?.token === token ? existingRecord.sendAttemptId : null)
+    };
+  });
+}
+
+/**
+ * Durably reconciles `authorityOutcome` on an already-retired `draft_retired` Goal Send record
+ * when bridge post-checks deny Prime lease minting after `ackGoalDraftForSendNow` retired the draft.
+ */
+export async function updateGoalSendAuthorityOutcomeNow(
+  conversationId: string,
+  token: string,
+  sendAttemptId: string | null,
+  authorityOutcome: 'granted' | 'denied' | 'none'
+): Promise<boolean> {
+  return serialGoalSendIntent(async () => {
+    if (
+      !conversationId ||
+      !token ||
+      (authorityOutcome !== 'granted' && authorityOutcome !== 'denied' && authorityOutcome !== 'none')
+    ) {
+      return false;
+    }
+    const current = goalSendIntents.get(conversationId);
+    if (!current || current.state !== 'draft_retired' || current.token !== token) {
+      return false;
+    }
+    const normalizedAttemptId = typeof sendAttemptId === 'string' && sendAttemptId.trim().length > 0
+      ? sendAttemptId.trim()
+      : null;
+    if (normalizedAttemptId !== null && current.sendAttemptId !== normalizedAttemptId) {
+      return false;
+    }
+    if (current.authorityOutcome === authorityOutcome) {
+      return true;
+    }
+
+    const updatedRecord: GoalSendRecord = {
+      ...cloneGoalSendRecord(current),
+      authorityOutcome,
+      updatedAt: Math.max(Date.now(), current.updatedAt)
+    };
+    const nextMap = new Map(goalSendIntents);
+    nextMap.set(conversationId, updatedRecord);
+    boundGoalSendIntents(nextMap);
+
+    try {
+      await writeDurableNow(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntentsFrom(nextMap), { sync: true });
+    } catch (error) {
+      writeDurableSoon(GOAL_SEND_INTENTS_STATE, snapshotGoalSendIntents());
+      throw error;
+    }
+
+    publishGoalSendIntents(nextMap);
+    notifyGoalChange({ conversationId });
+    return true;
+  });
 }
 
 /**
@@ -1714,6 +3015,7 @@ export function retireGoalDraftsFor(conversationId: string): boolean {
  * composer. A later page simply drafts it again from the same durable reply identity.
  */
 export async function setGoalReplyActiveNow(conversationId: string, active: boolean, current: (silenceSourceTurnId?: string) => boolean = () => true): Promise<boolean> {
+  if (active && goalUnknownSendFor(conversationId) !== null) return false;
   const activationReply = goalReplies.get(conversationId);
   const silenceSource = (activationReply?.listenUntil ?? 0) <= Date.now() ? activationReply?.silenceSourceTurnId : undefined;
   const stillCurrent = () => (!silenceSource || goalReplies.get(conversationId) === activationReply) && current(silenceSource);
@@ -1842,6 +3144,8 @@ export function resetGoalStateForTests(): void {
   pendingGoalSwitches.clear();
   drafts.clear();
   goalReplies.clear();
+  goalSendIntents.clear();
+  goalSendIntentWrites = Promise.resolve();
   goalObjectives.clear();
   goalSwitches.clear();
   goalSwitchWrites = Promise.resolve();
@@ -1870,9 +3174,23 @@ export interface StartGoalDraftInput {
  * service-worker restart would drop.
  */
 export function startGoalDraft(input: StartGoalDraftInput): GoalDraftView {
+  if (goalUnknownSendFor(input.conversationId) !== null) {
+    throw new Error('goal_send_unknown_outcome');
+  }
   const existing = drafts.get(input.conversationId);
   const clientId = input.clientId ?? '';
   if (existing) expireDraftPayload(existing);
+  const activeSendIntent = goalSendIntents.get(input.conversationId);
+  if (activeSendIntent?.state === 'send_intent') {
+    if (existing && existing.turnId === input.turnId && existing.token === activeSendIntent.token) {
+      if (existing.clientId !== clientId) throw new Error('goal_owned_elsewhere');
+      if (existing.source && (!input.source || !sameGoalDraftSource(existing.source, input.source))) {
+        throw new Error('goal_owned_elsewhere');
+      }
+      return view(existing);
+    }
+    throw new Error('goal_send_intent_in_flight');
+  }
   // A Goal reply is an irreversible browser-side write. Conversation identity alone is not
   // enough because two tabs can show the same ChatGPT chat and both poll /activity. Keep one
   // tab as the writer until that draft is spent/expired; a second observer must not abort it,
@@ -1907,8 +3225,13 @@ export function startGoalDraft(input: StartGoalDraftInput): GoalDraftView {
   const settings = getConfig().goal;
   const backend = goalBackendFor(goalDrivingMode(input.conversationId));
   const helper = backend === 'chatgpt' ? goalHelperSelection() : null;
+  const priorRetiredToken = goalSendIntents.get(input.conversationId)?.token ?? '';
+  let token = `goal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  while (token === priorRetiredToken) {
+    token = `goal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
   const draft: GoalDraft = {
-    token: `goal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+    token,
     conversationId: input.conversationId,
     sessionId: input.sessionId,
     backend,
@@ -1943,6 +3266,7 @@ export function startGoalDraft(input: StartGoalDraftInput): GoalDraftView {
 
 /** Starts provider work only after the bridge has durably committed this reserved turn. */
 export function beginGoalDraft(conversationId: string, token: string): boolean {
+  if (goalUnknownSendFor(conversationId) !== null) return false;
   const draft = drafts.get(conversationId);
   if (!draft || draft.token !== token || draft.acknowledged || draft.work) return false;
   draft.work = run(draft).catch((err: Error) => {
@@ -2371,10 +3695,7 @@ function isGeminiOwnerPaired(): boolean {
     mainGeminiBrowserOwner.listSlots().some(slot => slot.valid);
 }
 
-export const GEMINI_QUOTA_HIGH_PERCENT = 80;
-export const GEMINI_QUOTA_CRITICAL_PERCENT = 90;
-const GEMINI_FIVE_HOUR_WINDOW_SECONDS = 18_000;
-const GEMINI_WEEKLY_WINDOW_SECONDS = 604_800;
+export { GEMINI_QUOTA_HIGH_PERCENT, GEMINI_QUOTA_CRITICAL_PERCENT };
 
 export interface GeminiQuotaPressure {
   slotId: string;
@@ -2387,57 +3708,32 @@ export interface GeminiQuotaPressure {
 
 /**
  * Inspects BOTH fresh, non-expired Gemini 5-hour (18,000s) and weekly (604,800s)
- * quota windows for the session's bound (or sole selected) Gemini slot.
+ * quota windows via the single authoritative quota resolver in `session/usage.ts`.
  */
 export function activeGeminiQuotaPressure(
   sourceSession?: Pick<SessionSummary, 'conversationId' | 'geminiSlotId' | 'geminiConversationSlots'> | null,
   now = Date.now()
 ): GeminiQuotaPressure | null {
-  const convId = sourceSession?.conversationId ?? '';
-  const boundSlotId =
-    (convId ? sourceSession?.geminiConversationSlots?.[convId] : undefined) ??
-    sourceSession?.geminiSlotId ??
-    null;
-  let targetSlotId: string | null = boundSlotId;
-  if (!targetSlotId) {
-    const validSlots = mainGeminiBrowserOwner.listSlots(now).filter(slot => slot.valid);
-    const selectedSlotId = mainGeminiBrowserOwner.selectedSlot();
-    if (selectedSlotId && validSlots.length <= 1 && (validSlots.length === 0 || validSlots[0]!.id === selectedSlotId)) {
-      targetSlotId = selectedSlotId;
-    }
-  }
-  if (!targetSlotId) return null;
-  const freshWindows = reportedGeminiUsageLimits(now).filter(
-    entry =>
-      entry.scope === 'gemini' &&
-      (entry.windowSeconds === GEMINI_FIVE_HOUR_WINDOW_SECONDS || entry.windowSeconds === GEMINI_WEEKLY_WINDOW_SECONDS) &&
-      typeof entry.usedPercent === 'number' &&
-      Number.isFinite(entry.usedPercent) &&
-      typeof entry.observedAt === 'number' &&
-      Number.isFinite(entry.observedAt) &&
-      now - entry.observedAt <= GEMINI_USAGE_STALE_MS &&
-      (entry.resetAt === null || entry.resetAt > now)
-  );
-  if (freshWindows.length === 0) return null;
-  if (!boundSlotId && freshWindows.some(entry => entry.slotId !== null && entry.slotId !== targetSlotId)) {
+  const authoritative = resolveAuthoritativeGeminiQuota(sourceSession, now);
+  if (
+    !authoritative.slotId ||
+    (authoritative.ownershipStatus !== 'bound' && authoritative.ownershipStatus !== 'single_slot_fallback') ||
+    authoritative.freshness !== 'fresh' ||
+    authoritative.maxUsedPercent === null
+  ) {
     return null;
   }
-  const matched = freshWindows.filter(entry => entry.slotId === targetSlotId);
-  if (matched.length === 0) return null;
-  const fiveHourUsedPercent =
-    matched.find(entry => entry.windowSeconds === GEMINI_FIVE_HOUR_WINDOW_SECONDS)?.usedPercent ?? null;
-  const weeklyUsedPercent =
-    matched.find(entry => entry.windowSeconds === GEMINI_WEEKLY_WINDOW_SECONDS)?.usedPercent ?? null;
-  const values = [fiveHourUsedPercent, weeklyUsedPercent].filter((value): value is number => value !== null);
-  if (values.length === 0) return null;
-  const maxUsedPercent = Math.max(...values);
   return {
-    slotId: targetSlotId,
-    fiveHourUsedPercent,
-    weeklyUsedPercent,
-    maxUsedPercent,
-    high: maxUsedPercent >= GEMINI_QUOTA_HIGH_PERCENT,
-    critical: maxUsedPercent >= GEMINI_QUOTA_CRITICAL_PERCENT
+    slotId: authoritative.slotId,
+    fiveHourUsedPercent: authoritative.fiveHourWindow.freshness === 'fresh'
+      ? authoritative.fiveHourWindow.usedPercent
+      : null,
+    weeklyUsedPercent: authoritative.weeklyWindow.freshness === 'fresh'
+      ? authoritative.weeklyWindow.usedPercent
+      : null,
+    maxUsedPercent: authoritative.maxUsedPercent,
+    high: authoritative.high,
+    critical: authoritative.critical
   };
 }
 
@@ -2561,6 +3857,36 @@ async function run(draft: GoalDraft): Promise<void> {
   const { goalUserRequestsContext } = await import('./goal-user-requests.js');
   const stepsContext = await goalUserRequestsContext(draft.sessionId);
   if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
+
+  // Deterministic Goal Pre-Check (Phase 1.8): defer cleanly BEFORE spending a Goal Judge turn
+  // when Prime is durably suspended inside an explicit wait barrier for required workers.
+  // Always fail closed (`requiresSemanticAcceptance: true`) — never auto-declare VERIFIED_COMPLETE.
+  const activeBarrier = getBarrierForConversation(draft.conversationId);
+  const { activeWorkers: preCheckActiveWorkers, activeWorkerIds } = activeWorkerSummariesForConversation(draft.conversationId);
+  const lastAssistantMessage = messages.findLast((message) => message.role === 'assistant');
+  const latestAssistantText = lastAssistantMessage
+    ? (answerBeforeNote.get(lastAssistantMessage) ?? lastAssistantMessage.content).trim()
+    : '';
+  const deterministicPreCheck = classifyDeterministicGoalShortCircuit({
+    planSteps: [],
+    activeWorkers: preCheckActiveWorkers,
+    openUserRequests: 0,
+    lastVerificationExitCode: null,
+    consecutiveNoToolFollowups: 0,
+    latestAssistantText,
+    previousAssistantText: null,
+    hasUnresolvedRequiredDependency: activeBarrier?.phase === 'suspended',
+    activeWorkerIds,
+    ...(activeBarrier?.phase === 'suspended' && activeBarrier.targets.length > 0
+      ? { requiredWorkerIds: activeBarrier.targets }
+      : {}),
+    requiresSemanticAcceptance: true
+  });
+  if (deterministicPreCheck.verdict === 'WAITING') {
+    logInfo(`goal: deferring Goal Judge for ${draft.conversationId} while wait barrier ${activeBarrier?.barrierId ?? 'active'} is suspended (${deterministicPreCheck.reason})`);
+    draft.reply = '';
+    return settle(draft, 'no-reply');
+  }
 
   // Pre-LLM repeat short-circuit: when Goal mode receives repeated no-tool answers with no
   // active workers or open user requests, pause cleanly BEFORE spending a Goal Judge LLM turn.
@@ -3190,16 +4516,21 @@ export interface GoalJudgeContextResult {
 
 function activeWorkerSummariesForConversation(conversationId: string): {
   activeWorkers: number;
+  activeWorkerIds: string[];
   workers: GoalJudgeWorkerSummary[];
 } {
   let activeWorkers = 0;
+  const activeWorkerIds: string[] = [];
   const workers: GoalJudgeWorkerSummary[] = [];
-  if (!conversationId) return { activeWorkers, workers };
+  if (!conversationId) return { activeWorkers, activeWorkerIds, workers };
   for (const runId of activeRunIds()) {
     if (primeConversation(runId) !== conversationId) continue;
     for (const agent of swarmState(runId).agents) {
       if (agent.role !== 'worker') continue;
-      if (occupiesSlot(agent.state)) activeWorkers++;
+      if (occupiesSlot(agent.state)) {
+        activeWorkers++;
+        activeWorkerIds.push(agent.id);
+      }
       workers.push({
         id: agent.id,
         ...(agent.label ? { label: agent.label } : {}),
@@ -3210,7 +4541,7 @@ function activeWorkerSummariesForConversation(conversationId: string): {
       });
     }
   }
-  return { activeWorkers, workers };
+  return { activeWorkers, activeWorkerIds, workers };
 }
 
 function goalReplySimilarity(a: string, b: string): number {

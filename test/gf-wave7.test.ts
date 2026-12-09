@@ -1050,6 +1050,40 @@ describe('Wave 7 Domain 4: Gemini ... Reconnecting silence recovery', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(t0);
 
+    // Phase 0.3 / AT-03: mint a real current-generation Gemini Prime lease via /input/claim + /input/ack
+    // before recording the active cos-mcp-result continuation turn (historical MCP calls alone never grant recovery).
+    const toolsLeaseInputId = randomUUID();
+    const toolsLeaseSource = { tab: 70, documentId: 'doc-w7-tools-prime', navigationEpoch: 0 };
+    const toolsLeaseOwner = `${toolsLeaseSource.tab}:${toolsLeaseSource.documentId}:0`;
+    await enqueueInput({
+      id: toolsLeaseInputId,
+      sessionId: sessionWithTools.id,
+      provider: 'gemini',
+      text: 'Prime prompt for tools continuation',
+      mode: 'auto',
+      dueAt: t0 - 2_000,
+      model: null,
+      reasoningEffort: null
+    });
+    expect((await httpJson(
+      `${base}/input/claim`,
+      'POST',
+      { id: toolsLeaseInputId, owner: toolsLeaseOwner, conversationId: convWithTools, requiresAuthorization: true, provider: 'gemini', source: toolsLeaseSource },
+      headers
+    )).status).toBe(200);
+    expect((await httpJson(
+      `${base}/input/claim`,
+      'POST',
+      { id: toolsLeaseInputId, owner: toolsLeaseOwner, conversationId: convWithTools, authorize: true },
+      headers
+    )).body).toEqual({ ok: true });
+    expect((await httpJson(
+      `${base}/input/ack`,
+      'POST',
+      { id: toolsLeaseInputId, owner: toolsLeaseOwner, conversationId: convWithTools, messageId: 'u-tools-lease-0', provider: 'gemini', source: { ...toolsLeaseSource, navigationEpoch: 1 } },
+      headers
+    )).body).toMatchObject({ ok: true, geminiPrime: true });
+
     const ev1 = await httpJson(
       `${base}/events`,
       'POST',

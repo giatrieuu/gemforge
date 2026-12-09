@@ -1425,6 +1425,8 @@ export function buildGoalJudgeEvidencePacket(input: GoalJudgeEvidenceInput): Goa
 // 4. Deterministic Pre-LLM Goal Short-Circuit Classifier
 // ---------------------------------------------------------------------------
 
+export type DeterministicGoalVerdict = 'WAITING' | 'NOT_READY' | 'CALL_JUDGE' | 'VERIFIED_COMPLETE';
+
 export interface DeterministicGoalShortCircuitInput {
   planSteps: ReadonlyArray<{ step: string; status: string }>;
   activeWorkers: number;
@@ -1433,11 +1435,40 @@ export interface DeterministicGoalShortCircuitInput {
   consecutiveNoToolFollowups: number;
   latestAssistantText: string;
   previousAssistantText: string | null;
+  /** True only when an explicit wait barrier or required critical-path worker is still unresolved. */
+  hasUnresolvedRequiredDependency?: boolean;
+  /** Optional active worker IDs matched against `requiredWorkerIds`. */
+  activeWorkerIds?: readonly string[];
+  /** Optional required critical-path worker IDs; unrelated active workers never trigger WAITING. */
+  requiredWorkerIds?: readonly string[];
+  /** True only when a configured mandatory verification check has not passed on the current mutated workspace revision. */
+  mandatoryVerificationPending?: boolean;
+  /** True when a non-zero exit code came from an expected negative test (never treated as NOT_READY). */
+  expectedNegativeTest?: boolean;
+  /** True when a non-zero exit code was explicitly marked benign (never treated as NOT_READY). */
+  benignExit?: boolean;
+  /** Must be explicitly set to false to allow VERIFIED_COMPLETE; true or undefined fails closed to CALL_JUDGE. */
+  requiresSemanticAcceptance?: boolean;
 }
 
 export interface DeterministicGoalShortCircuitResult {
+  verdict: DeterministicGoalVerdict;
   action: 'none' | 'stop_repeated_no_progress' | 'verify_complete_hint';
   reason: string;
+}
+
+function hasExplicitRequiredDependency(input: DeterministicGoalShortCircuitInput): boolean {
+  if (input.hasUnresolvedRequiredDependency === true) return true;
+  if (input.hasUnresolvedRequiredDependency === false) return false;
+  if (input.requiredWorkerIds !== undefined) {
+    if (input.requiredWorkerIds.length === 0) return false;
+    if (input.activeWorkerIds !== undefined) {
+      const activeSet = new Set(input.activeWorkerIds);
+      return input.requiredWorkerIds.some(id => activeSet.has(id));
+    }
+    return input.activeWorkers > 0;
+  }
+  return false;
 }
 
 function normalizeForSimilarity(text: string): string {
@@ -1466,20 +1497,65 @@ function tokenJaccardSimilarity(a: string, b: string): number {
 }
 
 const UNFINISHED_ASSISTANT_RE =
-  /\b(?:still failing|not yet|todo|blocked|unable to|failed to|remaining work|next i will|let me now|still need to|pending)\b/i;
+  /(?<![\p{L}\p{N}_])(?:still failing|not yet verified|not yet|todo|blocked|unable to|failed to|remaining work|next i will|let me now|still need to|pending|partially implemented|could not finish|left for follow-?up|chưa xong|còn thiếu|tiếp tục sau|tạm dừng|chưa hoàn thành)(?![\p{L}\p{N}_])/iu;
 
 export function classifyDeterministicGoalShortCircuit(
   input: DeterministicGoalShortCircuitInput
 ): DeterministicGoalShortCircuitResult {
+  // 1. WAITING: strictly only for an unresolved required critical-path dependency / explicit wait barrier.
+  if (hasExplicitRequiredDependency(input)) {
+    return {
+      verdict: 'WAITING',
+      action: 'none',
+      reason: 'unresolved_required_dependency'
+    };
+  }
+
+  // 2. Expected negative tests and benign non-zero exits NEVER trigger NOT_READY; defer to Goal Judge.
+  const hasNonZeroVerificationExit =
+    input.lastVerificationExitCode !== null && input.lastVerificationExitCode !== 0;
+  if (
+    (input.expectedNegativeTest === true || input.benignExit === true) &&
+    (hasNonZeroVerificationExit || input.mandatoryVerificationPending === true)
+  ) {
+    return {
+      verdict: 'CALL_JUDGE',
+      action: 'none',
+      reason: input.expectedNegativeTest === true
+        ? 'expected_negative_test_exit'
+        : 'benign_non_zero_exit'
+    };
+  }
+
+  // 3. NOT_READY: strictly only when a configured mandatory verification check is still pending on the current revision.
+  if (input.mandatoryVerificationPending === true) {
+    return {
+      verdict: 'NOT_READY',
+      action: 'none',
+      reason: 'mandatory_verification_pending'
+    };
+  }
+
+  // 4. Unrelated or unspecified active workers defer to the Goal Judge (NOT WAITING),
+  //    while preserving `action: 'none'` so repeat-stall never stops a run with active workers.
   if (input.activeWorkers > 0) {
-    return { action: 'none', reason: 'active_workers_running' };
+    return {
+      verdict: 'CALL_JUDGE',
+      action: 'none',
+      reason: 'active_workers_running'
+    };
   }
   if (input.openUserRequests > 0) {
-    return { action: 'none', reason: 'open_user_requests_pending' };
+    return {
+      verdict: 'CALL_JUDGE',
+      action: 'none',
+      reason: 'open_user_requests_pending'
+    };
   }
 
   if (input.consecutiveNoToolFollowups >= 3) {
     return {
+      verdict: 'CALL_JUDGE',
       action: 'stop_repeated_no_progress',
       reason: `consecutive_no_tool_followups_${input.consecutiveNoToolFollowups}`
     };
@@ -1489,26 +1565,46 @@ export function classifyDeterministicGoalShortCircuit(
     const similarity = tokenJaccardSimilarity(input.latestAssistantText, input.previousAssistantText);
     if (similarity >= 0.8) {
       return {
+        verdict: 'CALL_JUDGE',
         action: 'stop_repeated_no_progress',
         reason: `repeated_no_tool_reply_similarity_${similarity.toFixed(2)}`
       };
     }
   }
 
+  const hasCompletedStep = input.planSteps.some(
+    step => step.status === 'completed' || step.status === 'done'
+  );
   if (
     input.planSteps.length > 0 &&
+    hasCompletedStep &&
     input.planSteps.every(step => step.status === 'completed' || step.status === 'done' || step.status === 'skipped') &&
     input.lastVerificationExitCode === 0 &&
+    input.expectedNegativeTest !== true &&
+    input.benignExit !== true &&
     input.latestAssistantText.trim().length > 0 &&
     !UNFINISHED_ASSISTANT_RE.test(input.latestAssistantText)
   ) {
+    // Fail closed: require explicit `requiresSemanticAcceptance === false` before auto-declaring VERIFIED_COMPLETE.
+    if (input.requiresSemanticAcceptance !== false) {
+      return {
+        verdict: 'CALL_JUDGE',
+        action: 'none',
+        reason: 'requires_semantic_acceptance'
+      };
+    }
     return {
+      verdict: 'VERIFIED_COMPLETE',
       action: 'verify_complete_hint',
       reason: 'all_plan_steps_completed_and_verification_passed'
     };
   }
 
-  return { action: 'none', reason: 'requires_goal_judge' };
+  return {
+    verdict: 'CALL_JUDGE',
+    action: 'none',
+    reason: 'requires_goal_judge'
+  };
 }
 
 // ---------------------------------------------------------------------------

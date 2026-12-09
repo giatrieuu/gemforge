@@ -2880,8 +2880,11 @@ describe('Wave 5.6 — Infrastructure & Tool-Friction Breakthroughs', () => {
     await expect(press('NotAValidKeyName')).rejects.toThrow(/BROWSER_KEY_INVALID/);
   });
 
-  it('usage.ts usageOverview performs 0 disk/event reads on toolCalls===0 Gemini and AGY sessions', async () => {
+  it('usage.ts usageOverview skips disk reads for 0-event sessions and hits dayCache on subsequent calls for Gemini and AGY sessions', async () => {
     dir = await initTempRuntime('gf-w5-usage-');
+    const gemZeroEvents = await createSession({ conversationId: '0000aaaa1111bbbb', provider: 'gemini', title: 'Gemini Truly Empty' });
+    const agyZeroEvents = await createSession({ conversationId: 'agy:00000000-1111-4222-8333-444444444444', provider: 'agy', title: 'AGY Truly Empty' });
+
     const gemEmpty = await createSession({ conversationId: '1111aaaa2222bbbb', provider: 'gemini', title: 'Gemini No Tools' });
     await upsertMessageEvent(gemEmpty.id, {
       time: Date.now() - 5000,
@@ -2933,21 +2936,38 @@ describe('Wave 5.6 — Infrastructure & Tool-Friction Breakthroughs', () => {
 
     const openSpy = vi.spyOn(fs, 'open');
     const readFileSpy = vi.spyOn(fs, 'readFile');
-    const overview = await usageOverview();
+    const overview1 = await usageOverview();
 
-    const touchedPaths = [
+    const touchedFirst = [
       ...openSpy.mock.calls.map(([p]) => String(p)),
       ...readFileSpy.mock.calls.map(([p]) => String(p))
     ];
-    const readGemEvents = touchedPaths.filter(p => p.includes(gemEmpty.id) && (p.endsWith('events.jsonl') || p.includes(`${path.sep}messages${path.sep}`)));
-    const readAgyEvents = touchedPaths.filter(p => p.includes(agyEmpty.id) && (p.endsWith('events.jsonl') || p.includes(`${path.sep}messages${path.sep}`)));
-    const readGptEvents = touchedPaths.filter(p => p.includes(gptWithTool.id) && p.endsWith('events.jsonl'));
+    // (a) Truly empty 0-event Gemini/AGY sessions perform 0 disk/event reads even on cold scan.
+    const readGemZero = touchedFirst.filter(p => p.includes(gemZeroEvents.id) && (p.endsWith('events.jsonl') || p.includes(`${path.sep}messages${path.sep}`)));
+    const readAgyZero = touchedFirst.filter(p => p.includes(agyZeroEvents.id) && (p.endsWith('events.jsonl') || p.includes(`${path.sep}messages${path.sep}`)));
+    const readGptEvents = touchedFirst.filter(p => p.includes(gptWithTool.id) && p.endsWith('events.jsonl'));
 
-    expect(readGemEvents).toEqual([]);
-    expect(readAgyEvents).toEqual([]);
+    expect(readGemZero).toEqual([]);
+    expect(readAgyZero).toEqual([]);
     expect(readGptEvents.length).toBeGreaterThanOrEqual(1);
-    expect(overview.sessions).toBe(3);
-    expect(overview.tokens).toBeGreaterThan(0);
+    expect(overview1.sessions).toBe(5);
+    expect(overview1.tokens).toBeGreaterThan(0);
+
+    // (b) After the 1st usageOverview() populates dayCache (accurately bucketing gemEmpty/agyEmpty events),
+    //     a 2nd usageOverview() performs 0 events.jsonl / messages reads!
+    openSpy.mockClear();
+    readFileSpy.mockClear();
+    const overview2 = await usageOverview();
+    const touchedSecond = [
+      ...openSpy.mock.calls.map(([p]) => String(p)),
+      ...readFileSpy.mock.calls.map(([p]) => String(p))
+    ];
+    const secondEventReads = touchedSecond.filter(
+      p => p.endsWith('events.jsonl') || p.includes(`${path.sep}messages${path.sep}`)
+    );
+    expect(secondEventReads).toEqual([]);
+    expect(overview2.sessions).toBe(5);
+    expect(overview2.tokens).toBe(overview1.tokens);
   });
 
   it('input.ts strips deliveryText & toolImages from settled terminal rows outside OWN_UNSENT_MS while keeping recent residue inside 24h', async () => {

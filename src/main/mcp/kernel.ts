@@ -90,16 +90,20 @@ import {
   stageQueuedWorkerRevivals,
   swarmRunning,
   isReviewerConversation,
+  isWorkerGenerationAdmitting,
   agentInfoForOwnedConversation
 } from '../agents.js';
 import type { SurfaceId } from './surfaces.js';
 import { noteServedRequest } from '../connector-identity.js';
 import {
   checkCallAbortForConversation,
+  consumeRequestBarrierCapabilities,
   currentCall,
   emptyEvidence,
   noteOutcome,
   holdWhileSettling,
+  recordRequestBarrierDirective,
+  recordRequestProactiveSlices,
   runInCallContext,
   noteCallReleased,
   runningToolProgress,
@@ -1146,7 +1150,21 @@ async function dispatchTracked(
   if (admissionRefusal === STRICT_CHAT_REFUSAL) await recordUntrustedRefusalNotice(context);
   let handlerRan = false;
   markTiming('identity');
+  const barrierCaps = consumeRequestBarrierCapabilities(requestId);
+  if (barrierCaps) {
+    context.durableWaitBarrierCapable = barrierCaps.durableWaitBarrierCapable;
+    context.durableWaitFastPathMs = barrierCaps.durableWaitFastPathMs;
+  }
+  const workerGenerationClosed =
+    !isFinish &&
+    context.agent !== null &&
+    context.agent !== 'prime' &&
+    context.caller.conversationId !== null &&
+    !isWorkerGenerationAdmitting(context.caller.conversationId);
   const invokeHandler = (): Promise<ToolResult> => {
+    if (workerGenerationClosed) {
+      return Promise.resolve(fail('WORKER_GENERATION_CLOSED: this worker generation has already closed. Wait for a new assignment before calling tools.'));
+    }
     if (context.signal?.aborted || context.interruptController?.signal.aborted) {
       return Promise.resolve(fail('REQUEST_ABORTED: the request was cancelled before execution.'));
     }
@@ -1206,6 +1224,14 @@ async function dispatchTracked(
         : invokeHandler()
   );
   markTiming('handler');
+  if (requestId) {
+    if (context.durableBarrierDirective) {
+      recordRequestBarrierDirective(requestId, context.durableBarrierDirective);
+    }
+    if (context.proactiveErrorSlices && context.proactiveErrorSlices.length > 0) {
+      recordRequestProactiveSlices(requestId, context.proactiveErrorSlices);
+    }
+  }
   if (identityRefusals.has(result)) rememberIdentityRefusal(requestId, name);
   // Identity, once, from this call's own evidence — see callerConversation. `agents` has
   // already established its own inside the call and adopted it, and re-reading here would

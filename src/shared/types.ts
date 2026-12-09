@@ -1169,3 +1169,65 @@ export interface SettingsBackupChoice {
   /** Saved keys the backup carries, locked with its passphrase. */
   keyCount: number;
 }
+
+/** Accounting provenance for local estimated token totals (strictly separate from provider quota). */
+export type UsageAccountingStatus = 'bucketed' | 'partial_unbucketed' | 'unbucketed';
+
+/** Outcome of an explicit IPC Gemini `/usage` refresh request (never conflated with quota exhaustion). */
+export interface GeminiUsageRefreshStatus {
+  requested: boolean;
+  ok: boolean;
+  timedOut: boolean;
+  slotId: string | null;
+}
+
+/** Per-slot requested Gemini `/usage` refresh outcome recorded by main usage accounting. */
+export interface GeminiUsageRefreshOutcome {
+  requestedAt: number;
+  completedAt: number;
+  ok: boolean;
+  timedOut: boolean;
+  staleOrUnapplied: boolean;
+}
+
+declare module './usage.js' {
+  export interface ProviderLimitObservation {
+    /** Enrolled slot tier from authenticated secrets.bin (takes precedence over DOM-parsed tier). */
+    enrolledTier?: 'pro' | 'ultra' | 'education' | null;
+    /** Raw tier string observed from the provider DOM/payload before enrolled-tier precedence. */
+    observedProviderTier?: 'pro' | 'ultra' | 'education' | null;
+    /** True when both enrolledTier and observedProviderTier are present and disagree. */
+    tierMismatch?: boolean;
+  }
+
+  export interface UsageTopSession {
+    /** Tokens in this session that could not be placed into a timestamped time-window bucket. */
+    unbucketedTokensEst?: number;
+    /** Whether this session's local token history is timestamp-bucketed or unbucketed summary-only. */
+    accountingStatus?: UsageAccountingStatus;
+  }
+
+  export interface UsageLocalEstimated {
+    /** Lifetime tokens from summary-only or timestamp-less records kept out of recent time windows. */
+    unbucketedTokensEst?: number;
+    /** Overall bucket accounting status across local sessions. */
+    accountingStatus?: UsageAccountingStatus;
+  }
+
+  export interface UsageUnknownMetrics {
+    /** Sessions whose lifetime tokens could not be attributed to timestamped event buckets. */
+    unbucketedSessionsCount?: number;
+  }
+
+  export interface UsageIntelligence {
+    /** Lifetime tokens from summary-only or timestamp-less records kept out of recent time windows. */
+    unbucketedTokensEst?: number;
+    /** Overall bucket accounting status across local sessions. */
+    accountingStatus?: UsageAccountingStatus;
+  }
+
+  export interface UsageOverview {
+    /** Present on `usage:get` when called with `{ fresh: true }`. */
+    refresh?: GeminiUsageRefreshStatus;
+  }
+}

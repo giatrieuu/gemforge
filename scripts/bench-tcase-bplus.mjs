@@ -718,7 +718,7 @@ function sliceContentSection(source, startMarker, endMarker) {
 function createRealContentJsDispatchHarness(contentSource, askImpl) {
   const helpersSrc = sliceContentSection(
     contentSource,
-    '  function stableGeminiMcpHash(value) {',
+    "  const GEMINI_BOUND_CALL_ID_PREFIX = 'gmc1:';",
     '  function boundedGeminiMcpResult('
   );
   const replyHelpersSrc = sliceContentSection(
@@ -780,6 +780,9 @@ function createRealContentJsDispatchHarness(contentSource, askImpl) {
     Boolean,
     Promise,
     TextEncoder,
+    Uint8Array,
+    btoa: globalThis.btoa,
+    crypto: globalThis.crypto,
     GEMINI_MCP_MAX_CALLS: 16,
     GEMINI_MCP_PARALLEL_READ_LIMIT: 4,
     GEMINI_MCP_RESULT_LIMIT: 24_000,

@@ -143,6 +143,22 @@ function normalizeReconcileFeedback(data: OperatorConsumptionReconciliationRespo
   };
 }
 
+function isValidRecoverySnapshot(value: unknown): value is OperatorRecoverySnapshot {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const s = value as Record<string, unknown>;
+  const q = s['quiescence'];
+  if (!q || typeof q !== 'object' || Array.isArray(q)) return false;
+  const qRec = q as Record<string, unknown>;
+  return (
+    typeof qRec['quiescent'] === 'boolean' &&
+    typeof qRec['admissionsPaused'] === 'boolean' &&
+    typeof qRec['admissionsPausedDurable'] === 'boolean' &&
+    Array.isArray(s['barriers']) &&
+    Array.isArray(s['goalSends']) &&
+    Array.isArray(s['pendingConsumptions'])
+  );
+}
+
 export function mountOperatorRecoveryPanel(
   host: HTMLElement,
   client: OperatorRecoveryClient
@@ -151,6 +167,7 @@ export function mountOperatorRecoveryPanel(
   let lastError: string | null = null;
   let lastSnapshot: OperatorRecoverySnapshot | null = null;
   let snapshotStale = false;
+  let staleReason: 'refresh_failed' | 'mutation_pending' | 'mutation_outcome_unknown' | null = null;
   let lastReconcileFeedback: ReconcileFeedbackState | null = null;
 
   const setBusy = (next: boolean): void => {
@@ -168,12 +185,12 @@ export function mountOperatorRecoveryPanel(
       void runAction(async () => {
         lastReconcileFeedback = null;
         const res = await client.reconcilePendingConsumption();
-        if (!res.ok) throw new Error(res.error || 'Consumption reconciliation failed');
+        if (!res || !res.ok) throw new Error(res?.error || 'Consumption reconciliation failed');
         if (res.data) {
           lastReconcileFeedback = normalizeReconcileFeedback(res.data);
         }
         await refreshUnlocked();
-      });
+      }, { mutating: true });
     });
     return reconcileBtn;
   };
@@ -234,7 +251,7 @@ export function mountOperatorRecoveryPanel(
     host.replaceChildren();
     host.dataset.recoveryStale = snapshotStale ? 'true' : 'false';
 
-    if (snapshotStale) {
+    if (snapshotStale && (staleReason !== 'mutation_pending' || !lastSnapshot)) {
       const statusBar = el('div', 'setting');
       statusBar.dataset.recoveryKind = 'status';
       statusBar.dataset.recoveryStale = 'true';
@@ -242,7 +259,12 @@ export function mountOperatorRecoveryPanel(
 
       const statusText = el('span', 'setting-text');
       const title = el('b');
-      title.textContent = 'Rollback Quiescence: STALE / UNAVAILABLE (refresh failed)';
+      title.textContent =
+        staleReason === 'mutation_pending'
+          ? 'Rollback Quiescence: STALE / UNAVAILABLE (mutation pending — verifying current state)'
+          : staleReason === 'mutation_outcome_unknown'
+            ? 'Rollback Quiescence: STALE / UNAVAILABLE (mutation outcome unknown — refresh required)'
+            : 'Rollback Quiescence: STALE / UNAVAILABLE (refresh failed)';
       const summary = el('em');
       summary.textContent = lastSnapshot
         ? `Last cached snapshot (stale — refresh required before relying on quiescence) · ${formatQuiescenceMetricsSummary(lastSnapshot)}`
@@ -277,6 +299,7 @@ export function mountOperatorRecoveryPanel(
     if (!lastSnapshot) return;
 
     const snapshot = lastSnapshot;
+    const mutationPendingStale = snapshotStale && staleReason === 'mutation_pending';
     const q = snapshot.quiescence;
     const stores = extractStoreHealth(snapshot);
     const unhealthyStores = stores.filter((s) => !isAuthoritativeStoreHealthy(s));
@@ -297,30 +320,36 @@ export function mountOperatorRecoveryPanel(
       snapshot.goalSends.length > 0 ||
       snapshot.pendingConsumptions.length > 0;
     const verifiedCurrentQuiescent =
-      q.quiescent === true && q.admissionsPausedDurable === true && !hasExplicitBlocker;
+      !mutationPendingStale && q.quiescent === true && q.admissionsPausedDurable === true && !hasExplicitBlocker;
 
     const statusBar = el('div', 'setting');
     statusBar.dataset.recoveryKind = 'status';
-    statusBar.dataset.recoveryStale = 'false';
-    statusBar.dataset.quiescenceState = verifiedCurrentQuiescent
-      ? 'quiescent'
-      : !q.admissionsPausedDurable
-        ? 'active'
-        : hasExplicitBlocker
-          ? 'blocked'
-          : 'draining';
+    statusBar.dataset.recoveryStale = mutationPendingStale ? 'true' : 'false';
+    statusBar.dataset.quiescenceState = mutationPendingStale
+      ? 'stale'
+      : verifiedCurrentQuiescent
+        ? 'quiescent'
+        : !q.admissionsPausedDurable
+          ? 'active'
+          : hasExplicitBlocker
+            ? 'blocked'
+            : 'draining';
 
     const statusText = el('span', 'setting-text');
     const title = el('b');
-    title.textContent = verifiedCurrentQuiescent
-      ? 'Rollback Quiescence: QUIESCENT (verified current · admissions paused durably)'
-      : q.admissionsPausedDurable
-        ? hasExplicitBlocker
-          ? 'Rollback Quiescence: DRAINING / BLOCKED (unresolved blockers remain)'
-          : 'Rollback Quiescence: DRAINING / UNRESOLVED ITEMS REMAIN'
-        : 'Rollback Quiescence: NOT QUIESCENT (admissions active)';
+    title.textContent = mutationPendingStale
+      ? 'Rollback Quiescence: STALE / UNAVAILABLE (mutation pending — verifying current state)'
+      : verifiedCurrentQuiescent
+        ? 'Rollback Quiescence: QUIESCENT (verified current · admissions paused durably)'
+        : q.admissionsPausedDurable
+          ? hasExplicitBlocker
+            ? 'Rollback Quiescence: DRAINING / BLOCKED (unresolved blockers remain)'
+            : 'Rollback Quiescence: DRAINING / UNRESOLVED ITEMS REMAIN'
+          : 'Rollback Quiescence: NOT QUIESCENT (admissions active)';
     const summary = el('em');
-    summary.textContent = formatQuiescenceMetricsSummary(snapshot);
+    summary.textContent = mutationPendingStale
+      ? `Mutation in flight — cached snapshot invalidated until fresh refresh completes · ${formatQuiescenceMetricsSummary(snapshot)}`
+      : formatQuiescenceMetricsSummary(snapshot);
     statusText.append(title, summary);
 
     const actionsWrap = el('div', 'step-actions');
@@ -333,14 +362,15 @@ export function mountOperatorRecoveryPanel(
       void runAction(async () => {
         lastReconcileFeedback = null;
         const res = await client.setAdmissionsPaused(!q.admissionsPaused, 'operator_recovery_panel');
-        if (!res.ok) throw new Error(res.error || 'Failed to update admission fence');
-        if (res.data) {
+        if (!res || !res.ok) throw new Error(res?.error || 'Failed to update admission fence');
+        if (isValidRecoverySnapshot(res.data)) {
           lastSnapshot = res.data;
           snapshotStale = false;
+          staleReason = null;
         } else {
           await refreshUnlocked();
         }
-      });
+      }, { mutating: true });
     });
 
     const refreshBtn = el('button', 'btn') as HTMLButtonElement;
@@ -524,11 +554,11 @@ export function mountOperatorRecoveryPanel(
                 action: 'retry',
                 userConfirmedDuplicateRisk: true
               });
-              if (!res.ok || !res.data?.ok) {
-                throw new Error(res.data?.reason || res.error || 'Barrier retry failed');
+              if (!res || !res.ok || !res.data?.ok) {
+                throw new Error(res?.data?.reason || res?.error || 'Barrier retry failed');
               }
               await refreshUnlocked();
-            });
+            }, { mutating: true });
           });
           controls.append(confirmLabel, retryBtn);
         } else {
@@ -550,11 +580,11 @@ export function mountOperatorRecoveryPanel(
               barrierId: item.barrierId,
               action: 'dismiss'
             });
-            if (!res.ok || !res.data?.ok) {
-              throw new Error(res.data?.reason || res.error || 'Barrier dismiss failed');
+            if (!res || !res.ok || !res.data?.ok) {
+              throw new Error(res?.data?.reason || res?.error || 'Barrier dismiss failed');
             }
             await refreshUnlocked();
-          });
+          }, { mutating: true });
         });
 
         controls.append(dismissBtn);
@@ -603,11 +633,11 @@ export function mountOperatorRecoveryPanel(
               action: 'retry',
               userConfirmedDuplicateRisk: true
             });
-            if (!res.ok || !res.data?.ok) {
-              throw new Error(res.data?.reason || res.error || 'Goal retry failed');
+            if (!res || !res.ok || !res.data?.ok) {
+              throw new Error(res?.data?.reason || res?.error || 'Goal retry failed');
             }
             await refreshUnlocked();
-          });
+          }, { mutating: true });
         });
 
         const dismissBtn = el('button', 'btn') as HTMLButtonElement;
@@ -622,11 +652,11 @@ export function mountOperatorRecoveryPanel(
               conversationId: item.conversationId,
               action: 'dismiss'
             });
-            if (!res.ok || !res.data?.ok) {
-              throw new Error(res.data?.reason || res.error || 'Goal dismiss failed');
+            if (!res || !res.ok || !res.data?.ok) {
+              throw new Error(res?.data?.reason || res?.error || 'Goal dismiss failed');
             }
             await refreshUnlocked();
-          });
+          }, { mutating: true });
         });
 
         controls.append(confirmLabel, retryBtn, dismissBtn);
@@ -658,6 +688,7 @@ export function mountOperatorRecoveryPanel(
   const render = (snapshot: OperatorRecoverySnapshot): void => {
     lastSnapshot = snapshot;
     snapshotStale = false;
+    staleReason = null;
     lastError = null;
     lastReconcileFeedback = null;
     renderView();
@@ -669,24 +700,40 @@ export function mountOperatorRecoveryPanel(
       res = await client.getRecoverySnapshot();
     } catch (err) {
       snapshotStale = true;
+      staleReason = 'refresh_failed';
       throw err;
     }
-    if (!res || !res.ok || !res.data) {
+    if (!res || !res.ok || !isValidRecoverySnapshot(res.data)) {
       snapshotStale = true;
+      staleReason = 'refresh_failed';
       throw new Error(res?.error || 'Could not load recovery status');
     }
     lastSnapshot = res.data;
     snapshotStale = false;
+    staleReason = null;
   };
 
-  const runAction = async (fn: () => Promise<void>): Promise<void> => {
+  const runAction = async (fn: () => Promise<void>, options?: { mutating?: boolean }): Promise<void> => {
     if (busy) return;
+    const isMutating = options?.mutating === true;
     setBusy(true);
     lastError = null;
+    // PR-06: Invalidate previously verified QUIESCENT status BEFORE starting any mutating IPC,
+    // and never restore verified quiescence until a fresh authoritative snapshot succeeds.
+    if (isMutating) {
+      snapshotStale = true;
+      staleReason = 'mutation_pending';
+    }
     if (lastSnapshot || snapshotStale) renderView();
     try {
       await fn();
     } catch (err) {
+      if (isMutating) {
+        snapshotStale = true;
+        if (staleReason === 'mutation_pending') {
+          staleReason = 'mutation_outcome_unknown';
+        }
+      }
       lastError = err instanceof Error ? err.message : String(err);
     } finally {
       setBusy(false);

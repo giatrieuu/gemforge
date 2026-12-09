@@ -7112,18 +7112,25 @@
     const misplacedWaitIdx = parsedBatchPreview.findIndex(
       (parsedCall, idx) => idx < parsedBatchPreview.length - 1 && isExplicitSuspendingWaitCall(parsedCall)
     );
-    const dispatchRequest = (call, callId, suppressInbox = false, priorCallIds = null) => ask({
-      type: 'mcp_bridge_call',
-      surface: call.surface,
-      name: call.name,
-      arguments: call.arguments,
-      conversationId: ownerConversation,
-      callId,
-      agentCommandId: commandId,
-      ...(suppressInbox ? { suppressInbox: true } : {}),
-      ...(Array.isArray(priorCallIds) && priorCallIds.length > 0 ? { priorBatchCallIds: priorCallIds } : {}),
-      ...(isExplicitSuspendingWaitCall(call) ? { sourceAssistantTurn } : {})
-    }, ready);
+    const dispatchRequest = (call, callId, suppressInbox = false, priorCallIds = null) => {
+      const explicitCallId = typeof call?.callId === 'string' && call.callId.length > 0 &&
+        !call.callId.startsWith(GEMINI_BOUND_CALL_ID_PREFIX) && call.callId !== callId
+        ? call.callId
+        : null;
+      return ask({
+        type: 'mcp_bridge_call',
+        surface: call.surface,
+        name: call.name,
+        arguments: call.arguments,
+        conversationId: ownerConversation,
+        callId,
+        ...(explicitCallId ? { explicitCallId } : {}),
+        agentCommandId: commandId,
+        ...(suppressInbox ? { suppressInbox: true } : {}),
+        ...(Array.isArray(priorCallIds) && priorCallIds.length > 0 ? { priorBatchCallIds: priorCallIds } : {}),
+        ...(isExplicitSuspendingWaitCall(call) ? { sourceAssistantTurn } : {})
+      }, ready);
+    };
     const appendSkippedRemainingBlocks = fromIndex => {
       for (let k = fromIndex; k < capped.length; k++) {
         const nextCall = parsedBatchPreview[k];
@@ -11125,71 +11132,108 @@
         return failPostSendUnknown(reason);
       }
 
-      // FA-05 (2)-(5): Strict freshly observed post-Send DOM receipt evidence (zero fallback when priorRowAnchorId is missing!).
-      if (acceptedResultUser.node?.isConnected !== true) {
-        return failPostSendUnknown('accepted_row_disconnected');
-      }
-      const postSendConnected = CLF_DOM.messages().filter(row => row && row.node?.isConnected === true);
-      if (!priorRowAnchorId) {
-        return failPostSendUnknown('prior_anchor_missing_post_send');
-      }
-      const anchorIdx = postSendConnected.findIndex(
-        row => row.id === priorRowAnchorId && row.node?.isConnected === true
-      );
-      if (anchorIdx < 0) {
-        return failPostSendUnknown('prior_anchor_missing_post_send');
-      }
-      const observedPriorAnchorRow = postSendConnected[anchorIdx];
-      if (!observedPriorAnchorRow || observedPriorAnchorRow.node?.isConnected !== true || observedPriorAnchorRow.id !== priorRowAnchorId) {
-        return failPostSendUnknown('prior_anchor_missing_post_send');
-      }
-      if (acceptedResultUser.id === observedPriorAnchorRow.id) {
-        return failPostSendUnknown('accepted_message_matches_prior_anchor');
-      }
-      const rowsAfterAnchor = postSendConnected.slice(anchorIdx + 1);
+      // FA-05 / PR-04: Strict freshly observed post-Send DOM receipt evidence (zero fallback when priorRowAnchorId is missing),
+      // validated BOTH before and after asynchronous hashing so async DOM drift never produces a false positive ACK.
       const expectedNormalizedPayload = sendText(payloadText);
-      const matchingNewUserRows = rowsAfterAnchor.filter(
-        row => row.role === 'user' && row.node?.isConnected === true && sendText(row.text) === expectedNormalizedPayload
-      );
-      if (matchingNewUserRows.length === 0) {
-        return failPostSendUnknown('no_matching_connected_user_row');
-      }
-      if (matchingNewUserRows.length > 1) {
-        return failPostSendUnknown('ambiguous_manual_duplicate');
-      }
-      const verifiedNewUserRow = matchingNewUserRows[0];
-      if (
-        !verifiedNewUserRow?.id ||
-        verifiedNewUserRow.node?.isConnected !== true ||
-        verifiedNewUserRow.id !== acceptedResultUser.id
-      ) {
-        return failPostSendUnknown('accepted_row_mismatch');
-      }
-      const verifiedUserIdx = postSendConnected.indexOf(verifiedNewUserRow);
-      if (verifiedUserIdx <= anchorIdx) {
-        return failPostSendUnknown('accepted_row_mismatch');
-      }
-      let observedPrecedingAssistantRow = null;
-      for (let idx = verifiedUserIdx - 1; idx >= 0; idx--) {
-        const candidate = postSendConnected[idx];
-        if (candidate?.role === 'assistant' && candidate.node?.isConnected === true) {
-          observedPrecedingAssistantRow = candidate;
-          break;
+      const verifyPostSendDomReceipt = () => {
+        if (!onDocument()) {
+          return { ok: false, reason: 'document_navigated_during_send' };
         }
-      }
-      if (priorAssistantId && (!observedPrecedingAssistantRow || observedPrecedingAssistantRow.id !== priorAssistantId)) {
-        return failPostSendUnknown('source_assistant_anchor_mismatch');
-      }
-      if (expectedSourceAssistantId && (!observedPrecedingAssistantRow || observedPrecedingAssistantRow.id !== expectedSourceAssistantId)) {
-        return failPostSendUnknown('source_assistant_anchor_mismatch');
+        if (acceptedResultUser.node?.isConnected !== true) {
+          return { ok: false, reason: 'accepted_row_disconnected' };
+        }
+        if (!priorRowAnchorId) {
+          return { ok: false, reason: 'prior_anchor_missing_post_send' };
+        }
+        const postSendConnected = CLF_DOM.messages().filter(row => row && row.node?.isConnected === true);
+        const anchorIdx = postSendConnected.findIndex(
+          row => row.id === priorRowAnchorId && row.node?.isConnected === true
+        );
+        if (anchorIdx < 0) {
+          return { ok: false, reason: 'prior_anchor_missing_post_send' };
+        }
+        const observedPriorAnchorRow = postSendConnected[anchorIdx];
+        if (!observedPriorAnchorRow || observedPriorAnchorRow.node?.isConnected !== true || observedPriorAnchorRow.id !== priorRowAnchorId) {
+          return { ok: false, reason: 'prior_anchor_missing_post_send' };
+        }
+        if (acceptedResultUser.id === observedPriorAnchorRow.id) {
+          return { ok: false, reason: 'accepted_message_matches_prior_anchor' };
+        }
+        const rowsAfterAnchor = postSendConnected.slice(anchorIdx + 1);
+        const matchingNewUserRows = rowsAfterAnchor.filter(
+          row => row.role === 'user' && row.node?.isConnected === true && sendText(row.text) === expectedNormalizedPayload
+        );
+        if (matchingNewUserRows.length === 0) {
+          return { ok: false, reason: 'no_matching_connected_user_row' };
+        }
+        if (matchingNewUserRows.length > 1) {
+          return { ok: false, reason: 'ambiguous_manual_duplicate' };
+        }
+        const verifiedNewUserRow = matchingNewUserRows[0];
+        if (
+          !verifiedNewUserRow?.id ||
+          verifiedNewUserRow.node?.isConnected !== true ||
+          verifiedNewUserRow.id !== acceptedResultUser.id
+        ) {
+          return { ok: false, reason: 'accepted_row_mismatch' };
+        }
+        const verifiedUserIdx = postSendConnected.indexOf(verifiedNewUserRow);
+        if (verifiedUserIdx <= anchorIdx) {
+          return { ok: false, reason: 'accepted_row_mismatch' };
+        }
+        let observedPrecedingAssistantRow = null;
+        for (let idx = verifiedUserIdx - 1; idx >= 0; idx--) {
+          const candidate = postSendConnected[idx];
+          if (candidate?.role === 'assistant' && candidate.node?.isConnected === true) {
+            observedPrecedingAssistantRow = candidate;
+            break;
+          }
+        }
+        if (priorAssistantId && (!observedPrecedingAssistantRow || observedPrecedingAssistantRow.id !== priorAssistantId)) {
+          return { ok: false, reason: 'source_assistant_anchor_mismatch' };
+        }
+        if (expectedSourceAssistantId && (!observedPrecedingAssistantRow || observedPrecedingAssistantRow.id !== expectedSourceAssistantId)) {
+          return { ok: false, reason: 'source_assistant_anchor_mismatch' };
+        }
+        return {
+          ok: true,
+          verifiedNewUserRow,
+          observedPriorAnchorRow,
+          observedPrecedingAssistantRow
+        };
+      };
+
+      const preHashCheck = verifyPostSendDomReceipt();
+      if (!preHashCheck.ok) {
+        return failPostSendUnknown(preHashCheck.reason);
       }
 
-      const observedPriorUserRowId = observedPriorAnchorRow.id;
-      const observedPriorAssistantId = observedPrecedingAssistantRow?.id ?? null;
-      const observedPayloadSha256 = await sha256Normalized(verifiedNewUserRow.text);
-      if (!onDocument() || verifiedNewUserRow.node?.isConnected !== true) {
-        return failPostSendUnknown('document_navigated_during_send');
+      const observedPayloadSha256 = await sha256Normalized(preHashCheck.verifiedNewUserRow.text);
+      const postHashCheck = verifyPostSendDomReceipt();
+      if (!postHashCheck.ok) {
+        return failPostSendUnknown(postHashCheck.reason);
       }
+      if (
+        postHashCheck.verifiedNewUserRow.id !== preHashCheck.verifiedNewUserRow.id ||
+        postHashCheck.observedPriorAnchorRow.id !== preHashCheck.observedPriorAnchorRow.id ||
+        (postHashCheck.observedPrecedingAssistantRow?.id ?? null) !== (preHashCheck.observedPrecedingAssistantRow?.id ?? null)
+      ) {
+        return failPostSendUnknown('dom_anchors_changed_during_post_send_verification');
+      }
+      if (!observedPayloadSha256 || !/^[a-f0-9]{64}$/i.test(observedPayloadSha256)) {
+        return failPostSendUnknown('missing_payload_hash');
+      }
+      if (
+        typeof claim?.payloadSha256 === 'string' &&
+        claim.payloadSha256.trim() &&
+        observedPayloadSha256.toLowerCase() !== claim.payloadSha256.trim().toLowerCase()
+      ) {
+        return failPostSendUnknown('payload_hash_mismatch');
+      }
+
+      const verifiedNewUserRow = postHashCheck.verifiedNewUserRow;
+      const observedPriorUserRowId = postHashCheck.observedPriorAnchorRow.id;
+      const observedPriorAssistantId = postHashCheck.observedPrecedingAssistantRow?.id ?? null;
 
       ackSent = true;
       const ackReply = await ask({

@@ -1816,6 +1816,45 @@ function serialGoalSendIntent<T>(work: () => Promise<T>): Promise<T> {
   return result;
 }
 
+/** Read-only snapshot of all retained durable Goal Send intents for restart invocation correlation (PR-05). */
+export function listGoalSendIntentsForTelemetryRecovery(): Array<{
+  conversationId: string;
+  sessionId: string;
+  state: GoalSendState;
+  sendAttemptId: string;
+  slotId: string | null;
+  acceptedUserMessageId: string | null;
+  normalizedPromptHash: string;
+  sourceTurnId: string | null;
+  updatedAt: number;
+}> {
+  const out: Array<{
+    conversationId: string;
+    sessionId: string;
+    state: GoalSendState;
+    sendAttemptId: string;
+    slotId: string | null;
+    acceptedUserMessageId: string | null;
+    normalizedPromptHash: string;
+    sourceTurnId: string | null;
+    updatedAt: number;
+  }> = [];
+  for (const rec of goalSendIntents.values()) {
+    out.push({
+      conversationId: rec.conversationId,
+      sessionId: rec.sessionId,
+      state: rec.state,
+      sendAttemptId: rec.sendAttemptId,
+      slotId: rec.slotId ?? null,
+      acceptedUserMessageId: rec.observedMessageId ?? null,
+      normalizedPromptHash: rec.normalizedPromptHash,
+      sourceTurnId: rec.turnId ?? null,
+      updatedAt: rec.updatedAt
+    });
+  }
+  return out;
+}
+
 /** Snapshot of all unresolved `send_intent` and `unknown_outcome` records for Operator Recovery & quiescence. */
 export function listUnresolvedGoalSendIntents(): Array<{
   conversationId: string;

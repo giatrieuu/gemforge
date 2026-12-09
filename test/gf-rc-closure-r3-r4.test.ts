@@ -2042,19 +2042,43 @@ describe('R4.1 — Bounded Durable Replay Retention & Authority Retirement Water
         })
       );
     }
-    for (let i = 0; i < 100; i++) {
-      records.push(
-        makeMutatingLedgerRecord({
-          conversationId: convPendingConsume,
-          sessionId: 'sess-consume',
-          callId: `call-cons-${i}`,
-          agentCommandId: 'cmd-cons-1',
-          authorityGenerationSeq: 1,
-          pendingConsumption: true
-        })
-      );
+    const pendingSidecars: any[] = [];
+    for (let i = 0; i < 25; i++) {
+      const rec = makeMutatingLedgerRecord({
+        conversationId: convPendingConsume,
+        sessionId: 'sess-consume',
+        callId: `call-cons-${i}`,
+        agentCommandId: 'cmd-cons-1',
+        authorityGenerationSeq: 1,
+        pendingConsumption: true
+      });
+      records.push(rec);
+      const w = rec.deliveryWitness as any;
+      pendingSidecars.push({
+        key: rec.key,
+        barrierId: w.barrierId,
+        callId: rec.callId,
+        sessionId: rec.sessionId,
+        conversationId: rec.conversationId,
+        primeRunId: w.primeRunId,
+        agentCommandId: w.agentCommandId,
+        slotId: rec.slotId,
+        slotGeneration: w.slotGeneration,
+        document: w.document,
+        sourceAssistantTurn: w.sourceAssistantTurn,
+        mode: 'all_terminal',
+        targets: ['w1'],
+        urgentPreempt: true,
+        workerGenerations: { w1: 1 },
+        pinnedPriorBatchKeys: [],
+        phase: 'awaiting_consumption',
+        deliveredReportIds: [...w.deliveredReportIds],
+        deadlineAt: Date.now() + 60_000,
+        createdAt: Date.now() - 10_000,
+        updatedAt: Date.now() - 5_000
+      });
     }
-    for (let i = 0; i < 9_800; i++) {
+    for (let i = 0; i < 9_875; i++) {
       records.push(
         makeMutatingLedgerRecord({
           conversationId: convInactive,
@@ -2067,6 +2091,7 @@ describe('R4.1 — Bounded Durable Replay Retention & Authority Retirement Water
     }
     expect(records).toHaveLength(10_000);
     await writeDurableNow('mcp-bridge-calls', { version: 1, calls: records }, { sync: true });
+    await writeDurableNow('mcp-bridge-barriers', { version: 1, savedAt: Date.now(), barriers: pendingSidecars }, { sync: true });
 
     const bridge = await startPairedBridgeWithMcp(dir, realWs);
     endpoint = bridge.endpoint;
@@ -3052,6 +3077,39 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
       }
     };
     await writeDurableNow('mcp-bridge-calls', { version: 1, calls: [pendingWitnessRecord] }, { sync: true });
+    await writeDurableNow(
+      'mcp-bridge-barriers',
+      {
+        version: 1,
+        savedAt: Date.now(),
+        barriers: [
+          {
+            key: consumeKey,
+            barrierId: 'bar-pending-consume-1',
+            callId: 'call-pending-consume-1',
+            sessionId: consumeSession.id,
+            conversationId: convConsume,
+            primeRunId: consumeSpawn.runId,
+            agentCommandId: 'cmd-consume-1',
+            slotId: SLOT_A,
+            slotGeneration: bridge.slot.slotGeneration,
+            document: { browserId: bridge.slot.browserId, tab: 1, documentId: 'doc-c', navigationEpoch: 1 },
+            sourceAssistantTurn: { messageId: 'a-1', turnId: 't-1', blocksSignature: 'sig-1' },
+            mode: 'all_terminal',
+            targets: ['w1'],
+            urgentPreempt: true,
+            workerGenerations: { w1: 1 },
+            pinnedPriorBatchKeys: [],
+            phase: 'awaiting_consumption',
+            deliveredReportIds: [reportId],
+            deadlineAt: Date.now() + 60_000,
+            createdAt: Date.now() - 10_000,
+            updatedAt: Date.now() - 5_000
+          }
+        ]
+      },
+      { sync: true }
+    );
 
     // Temporarily reject Swarm persist so boot reconciliation keeps the witness `pending` on disk/memory!
     onSwarmPersistNow(async () => {
@@ -3062,7 +3120,8 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
     await setOperatorAdmissionsPausedNow(true, 'quiescence_check');
 
     const qWithPendingConsume = getSystemQuiescenceStatus();
-    expect(activeBarrierCount()).toBe(0);
+    expect(qWithPendingConsume.activeSuspended).toBe(0);
+    expect(qWithPendingConsume.pendingDeliveries).toBe(0);
     expect(qWithPendingConsume.pendingConsumptionReconciliations).toBe(1);
     expect(qWithPendingConsume.quiescent).toBe(false);
 

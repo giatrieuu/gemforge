@@ -2299,6 +2299,115 @@ export function recordOrchestrationDecision(
 }
 
 /**
+ * Read-only query against already-loaded telemetry state (`seenInvocationKeys` / `eventEntries`)
+ * for restart correlation (PR-05). Never mutates state, writes disk, or reveals plaintext identifiers.
+ */
+export function lookupRetainedInvocationState(input: {
+  provider: TelemetryProvider;
+  role: TelemetryInvocationRole;
+  scopeId?: string;
+  conversationId?: string;
+  invocationAttemptId?: string;
+  canonicalTurnId?: string;
+}): { seen: boolean; state: InvocationLifecycleState | null; isTerminal: boolean } {
+  const scope = input.scopeId?.trim() || input.conversationId?.trim() || '';
+  const attempt = input.invocationAttemptId?.trim() || '';
+  const turn = input.canonicalTurnId?.trim() || '';
+  const candidates: string[] = [];
+  if (attempt && scope) {
+    candidates.push(
+      computeAppInvocationDedupKey({
+        provider: input.provider,
+        role: input.role,
+        scopeId: scope,
+        invocationAttemptId: attempt
+      })
+    );
+  }
+  if (turn && input.conversationId?.trim()) {
+    candidates.push(
+      computeManualTurnDedupKey({
+        provider: input.provider,
+        role: input.role,
+        conversationId: input.conversationId.trim(),
+        canonicalTurnId: turn
+      })
+    );
+  }
+  for (const key of candidates) {
+    const seen = seenInvocationKeys.get(key);
+    if (seen) {
+      const primary = seen.primaryKey ? seenInvocationKeys.get(seen.primaryKey) ?? seen : seen;
+      const state = primary.state;
+      return {
+        seen: true,
+        state,
+        isTerminal: state === 'terminal' || state === 'failed' || state === 'stopped'
+      };
+    }
+    const entry = invocationEntryByDedupKey.get(key);
+    if (entry && entry.event.kind === 'invocation') {
+      const state = entry.event.lifecycleState ?? null;
+      return {
+        seen: true,
+        state,
+        isTerminal: state === 'terminal' || state === 'failed' || state === 'stopped'
+      };
+    }
+  }
+  return { seen: false, state: null, isTerminal: false };
+}
+
+/**
+ * Read-only lookup of the highest retained attempt index for a given `(provider, role, scopeId, lineageCommandId)`
+ * so genuine retries after clean restart never collapse back onto `:attempt-1` (PR-05).
+ */
+export function maxRetainedAttemptIndexForLineage(input: {
+  provider: TelemetryProvider;
+  role: TelemetryInvocationRole;
+  scopeId: string;
+  lineageCommandId: string;
+  maxScan?: number;
+}): number {
+  const scope = input.scopeId.trim();
+  const lineage = input.lineageCommandId.trim();
+  if (!scope || !lineage) return 0;
+  let maxIndex = 0;
+  const lineageHash = parseOptionalHashedId('command', lineage);
+  if (lineageHash.ok && lineageHash.value) {
+    const distinctAttempts = new Set<string>();
+    for (const entry of eventEntries) {
+      if (entry.event.kind !== 'invocation') continue;
+      if (entry.event.lineageCommandIdHash === lineageHash.value && entry.event.attemptIdHash) {
+        distinctAttempts.add(entry.event.attemptIdHash);
+      }
+    }
+    maxIndex = Math.max(maxIndex, distinctAttempts.size);
+  }
+  const limit = Math.max(1, Math.min(64, input.maxScan ?? 32));
+  const providersToCheck: TelemetryProvider[] =
+    input.provider === 'unknown' ? ['gemini', 'chatgpt', 'local', 'unknown'] : [input.provider, 'unknown'];
+  for (let idx = 1; idx <= limit; idx += 1) {
+    const attemptId = `${lineage}:attempt-${idx}`;
+    let found = false;
+    for (const prov of providersToCheck) {
+      const key = computeAppInvocationDedupKey({
+        provider: prov,
+        role: input.role,
+        scopeId: scope,
+        invocationAttemptId: attemptId
+      });
+      if (seenInvocationKeys.has(key) || invocationEntryByDedupKey.has(key)) {
+        found = true;
+        break;
+      }
+    }
+    if (found) maxIndex = Math.max(maxIndex, idx);
+  }
+  return maxIndex;
+}
+
+/**
  * Idempotently reconciles invocation observations reconstructed from existing durable session/recorder
  * evidence without adding a parallel journal or hot-path fsyncs. Preserves `incompleteObservation: true`
  * whenever restart/corruption/eviction gaps mean completeness cannot be established.

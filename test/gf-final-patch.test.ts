@@ -4456,11 +4456,10 @@ describe('Gate FP-E1/E2 (LC-05 / FP-05): Fail-Closed Authoritative Store Health 
     expect(ackPend.status).toBe(200);
     expect(ackPend.body.reconciliationPending).toBe(true);
 
-    // Remove sidecar file (0 active barriers) and temporarily move `swarm.json` aside so `swarmAuthority`
-    // loads cleanly as `absent_empty` (`healthy: true`) while `pendingConsumptionReconciliations === 1`
-    // stays unresolved and is isolated as the SOLE blocker of `quiescent === false`!
+    // Keep the consistent `awaiting_consumption` sidecar intact (PR-03 forbids missing pending-consumption sidecars)
+    // and temporarily move `swarm.json` aside so `swarmAuthority` loads cleanly as `absent_empty` (`healthy: true`)
+    // while `pendingConsumptionReconciliations === 1` stays unresolved with 0 active suspended/ready/intent/unknown barriers!
     const savedSwarm = await readDurable<any>('swarm');
-    await fs.unlink(stateFilePath(rt.dir, MCP_BRIDGE_BARRIERS_STATE)).catch(() => undefined);
     await fs.unlink(stateFilePath(rt.dir, 'swarm')).catch(() => undefined);
     const boot1 = await restartBridgeKeepingDisk(rt.workspaceDir, boot0.slot, endpoint, async () => {
       resetAgentsForTests();
@@ -4469,10 +4468,13 @@ describe('Gate FP-E1/E2 (LC-05 / FP-05): Fail-Closed Authoritative Store Health 
     endpoint = boot1.endpoint;
     await setOperatorAdmissionsPausedNow(true, 'fpe10_pending_check');
 
-    expect(activeBarrierCount()).toBe(0);
     const qPending = getSystemQuiescenceStatus();
     expect(qPending.admissionsPausedDurable).toBe(true);
     expect(qPending.allAuthoritativeStoresHealthy).toBe(true);
+    expect(qPending.activeSuspended).toBe(0);
+    expect(qPending.pendingDeliveries).toBe(0);
+    expect(qPending.deliveryIntents).toBe(0);
+    expect(qPending.unknownBarrierOutcomes).toBe(0);
     expect(qPending.pendingConsumptionReconciliations).toBe(1);
     expect(qPending.quiescent).toBe(false);
 

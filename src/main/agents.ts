@@ -1206,6 +1206,7 @@ export function validateSwarmSnapshotSemanticStrict(
     }
     if (
       run['startedAt'] !== undefined &&
+      run['startedAt'] !== null &&
       (typeof run['startedAt'] !== 'number' || !Number.isFinite(run['startedAt']) || run['startedAt'] < 0)
     ) {
       return { ok: false, reason: `invalid_${kind}_run_started_at` };

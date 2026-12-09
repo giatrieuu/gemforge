@@ -6733,7 +6733,7 @@ async function checkGeminiContextDelivery(message, source) {
       !GEMINI_COMMAND_ID.test(agentCommandId) || !Array.isArray(contextCallIds) ||
       contextCallIds.length < 1 || contextCallIds.length > 16 ||
       new Set(contextCallIds).size !== contextCallIds.length ||
-      contextCallIds.some(id => typeof id !== 'string' || !/^[a-z0-9._:-]{1,128}$/i.test(id)) ||
+      contextCallIds.some(id => typeof id !== 'string' || !/^[a-z0-9._:-]{1,200}$/i.test(id)) ||
       !(await currentConversationDocument(source, conversationId)))
     return { ok: false, error: 'invalid_gemini_context_delivery' };
   const grant = await call('/mcp-bridge/context-delivery', {
@@ -6806,7 +6806,7 @@ function armGeminiMcpResultIntent(message, source) {
   if (contextCallIds !== undefined && (!Array.isArray(contextCallIds) ||
       contextCallIds.length < 1 || contextCallIds.length > 16 ||
       new Set(contextCallIds).size !== contextCallIds.length ||
-      contextCallIds.some(id => typeof id !== 'string' || !/^[a-z0-9._:-]{1,128}$/i.test(id))))
+      contextCallIds.some(id => typeof id !== 'string' || !/^[a-z0-9._:-]{1,200}$/i.test(id))))
     return { ok: false, error: 'invalid_gemini_result_intent' };
   const connection = connectionEpoch;
   const current = async () => {
@@ -7308,11 +7308,13 @@ const HANDLERS = {
     const surface = message.surface;
     const name = message.name;
     const callId = message.callId;
+    const explicitCallId = message.explicitCallId;
     const args = message.arguments;
     const agentCommandId = message.agentCommandId;
     if (!conversationId || message.conversationId !== conversationId ||
         !['core', 'desktop', 'plugins'].includes(surface) || typeof name !== 'string' || !/^[a-z0-9_.-]{1,64}$/i.test(name) ||
-        typeof callId !== 'string' || !/^[a-z0-9._:-]{1,128}$/i.test(callId) ||
+        typeof callId !== 'string' || !/^[a-z0-9._:-]{1,200}$/i.test(callId) ||
+        (explicitCallId !== undefined && (typeof explicitCallId !== 'string' || explicitCallId.length < 1 || explicitCallId.length > 200 || /[\u0000-\u0020\u007f]/.test(explicitCallId))) ||
         !args || typeof args !== 'object' || Array.isArray(args) ||
         // Bridge command ids are generated as 16 lowercase hex characters.
         // An older UUID-shaped id remains valid for compatibility, but a
@@ -7329,7 +7331,8 @@ const HANDLERS = {
     if (!serializedArguments || serializedArguments.length > 64_000) return { ok: false, error: 'mcp_arguments_too_large' };
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
     const body = JSON.stringify({ surface, name, arguments: args, conversationId, provider: 'gemini',
-      agentCommandId, callId, ...(message.suppressInbox === true ? { suppressInbox: true } : {}),
+      agentCommandId, callId, ...(typeof explicitCallId === 'string' ? { explicitCallId } : {}),
+      ...(message.suppressInbox === true ? { suppressInbox: true } : {}),
       capabilities: { durableWaitBarrier: 1 },
       ...(Array.isArray(message.priorBatchCallIds) && message.priorBatchCallIds.length > 0 ? { priorBatchCallIds: message.priorBatchCallIds } : {}),
       ...(message.sourceAssistantTurn && typeof message.sourceAssistantTurn === 'object' ? { sourceAssistantTurn: message.sourceAssistantTurn } : {}),

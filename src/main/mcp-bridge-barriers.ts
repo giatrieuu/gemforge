@@ -1725,20 +1725,30 @@ export async function armBarrierDeliveryIntentNow(
       }
     }
 
-    // Gate FP-B (B1): Immutable resultRevision & server-authorized canonical/archived envelope validation.
+    // Gate FP-B (B1) / PR-04: Immutable resultRevision & server-authorized canonical/archived envelope validation.
+    // Strict routes (`requireResultRevision: true`) MUST NOT authorize delivery when expected or supplied revision is absent!
     const assembled = barrier.resultPayload;
     const expectedRevision = typeof assembled.resultRevision === 'string' && assembled.resultRevision.trim()
       ? assembled.resultRevision.trim()
       : null;
-    const suppliedRevision = typeof input.resultRevision === 'string' ? input.resultRevision.trim() : null;
-    if (expectedRevision) {
+    const suppliedRevision = typeof input.resultRevision === 'string' && input.resultRevision.trim()
+      ? input.resultRevision.trim()
+      : null;
+    if (input.requireResultRevision === true) {
+      if (!expectedRevision) {
+        return { authorized: false, reason: 'missing_expected_result_revision' };
+      }
+      if (!suppliedRevision) {
+        return { authorized: false, reason: 'missing_result_revision' };
+      }
+      if (suppliedRevision !== expectedRevision) {
+        return { authorized: false, reason: 'result_revision_mismatch' };
+      }
+    } else if (expectedRevision) {
       if (suppliedRevision !== null && suppliedRevision !== expectedRevision) {
         return { authorized: false, reason: 'result_revision_mismatch' };
       }
-      if (input.requireResultRevision === true && !suppliedRevision) {
-        return { authorized: false, reason: 'missing_result_revision' };
-      }
-    } else if (suppliedRevision !== null && suppliedRevision.length > 0) {
+    } else if (suppliedRevision !== null) {
       return { authorized: false, reason: 'result_revision_mismatch' };
     }
 
@@ -2292,10 +2302,17 @@ async function confirmBarrierDeliveryUnlocked(
       ? barrier.resultPayload.resultRevision.trim()
       : null);
   const suppliedRev = typeof input.resultRevision === 'string' ? input.resultRevision.trim() : '';
-  if (expectedRev) {
-    if (requireRev && !suppliedRev) {
+  if (requireRev) {
+    if (!expectedRev) {
+      return failToUnknownIfIntent('expected_result_revision_missing');
+    }
+    if (!suppliedRev) {
       return failToUnknownIfIntent('result_revision_missing');
     }
+    if (suppliedRev !== expectedRev) {
+      return failToUnknownIfIntent('result_revision_mismatch');
+    }
+  } else if (expectedRev) {
     if (suppliedRev && suppliedRev !== expectedRev) {
       return failToUnknownIfIntent('result_revision_mismatch');
     }
@@ -3045,15 +3062,39 @@ export async function reconcileBarriersWithParentLedger(
       conversationId?: string;
       sessionId?: string;
       slotId?: string | null;
+      agentCommandId?: string;
       barrierId?: string | null;
       state: 'admitted' | 'completed';
-      deliveryWitness?: { barrierId?: string; deliveredReportIds?: string[] } | null;
-      consumptionReconciliation?: { status?: 'pending' | 'reconciled' } | null;
+      completionKind?: 'barrier_delivered' | 'barrier_cancelled';
+      deliveryWitness?: {
+        barrierId?: string;
+        callId?: string;
+        conversationId?: string;
+        sessionId?: string;
+        primeRunId?: string;
+        agentCommandId?: string;
+        slotId?: string | null;
+        slotGeneration?: number | null;
+        deliveryAttemptId?: string;
+        payloadSha256?: string;
+        acceptedUserMessageId?: string;
+        deliveredReportIds?: string[];
+      } | null;
+      consumptionReconciliation?: { status?: 'pending' | 'reconciled'; unresolvedReportIds?: string[] } | null;
     }
   >,
   options?: { deferWatchers?: boolean; parentStoreAbsentEmpty?: boolean }
 ): Promise<Set<string>> {
   ensureBarrierAgentProvidersRegistered();
+  const sameNonEmptySet = (a: readonly string[], b: readonly string[]): boolean => {
+    const setA = new Set(a.filter((id): id is string => typeof id === 'string' && id.length > 0));
+    const setB = new Set(b.filter((id): id is string => typeof id === 'string' && id.length > 0));
+    if (setA.size !== setB.size) return false;
+    for (const id of setA) {
+      if (!setB.has(id)) return false;
+    }
+    return true;
+  };
   let rawSaved: unknown;
   try {
     rawSaved = await readDurable<unknown>(MCP_BRIDGE_BARRIERS_STATE, { strict: true });
@@ -3069,11 +3110,26 @@ export async function reconcileBarriersWithParentLedger(
   }
 
   if (rawSaved === null) {
-    // Cross-file consistency check: `absent_empty` sidecar with conflicting persisted parent barrier evidence -> `malformed`!
+    // Cross-file consistency check (FA-03 / PR-02 / PR-03): `absent_empty` sidecar with conflicting persisted parent barrier
+    // or pending-consumption obligations -> fail closed `malformed` without destroying parent evidence!
     for (const parent of parentRecords.values()) {
       if (parent.state === 'admitted' && typeof parent.barrierId === 'string' && parent.barrierId.trim().length > 0) {
         setBarrierStoreHealth('malformed', 'cross_file_sidecar_missing_with_parent_barrier');
         throw new BarrierCrossFileConflictError('cross_file_sidecar_missing_with_parent_barrier');
+      }
+      if (parent.state === 'completed') {
+        if (parent.completionKind === 'barrier_cancelled' && (parent.deliveryWitness || parent.consumptionReconciliation)) {
+          setBarrierStoreHealth('malformed', 'cross_file_contradictory_cancelled_parent');
+          throw new BarrierCrossFileConflictError('cross_file_contradictory_cancelled_parent');
+        }
+        if (parent.deliveryWitness && parent.consumptionReconciliation?.status !== 'pending' && parent.consumptionReconciliation?.status !== 'reconciled') {
+          setBarrierStoreHealth('malformed', 'cross_file_missing_consumption_reconciliation');
+          throw new BarrierCrossFileConflictError('cross_file_missing_consumption_reconciliation');
+        }
+        if (parent.consumptionReconciliation?.status === 'pending') {
+          setBarrierStoreHealth('malformed', 'cross_file_missing_pending_consumption_sidecar');
+          throw new BarrierCrossFileConflictError('cross_file_missing_pending_consumption_sidecar');
+        }
       }
     }
     await mutateBarrierTransaction<Set<string>>('boot_reconcile', (draftMap) => {
@@ -3103,7 +3159,7 @@ export async function reconcileBarriersWithParentLedger(
     throw new BarrierCrossFileConflictError('cross_file_parent_missing_with_active_barriers');
   }
 
-  // FA-03: Bidirectional Parent <-> Sidecar pre-validation BEFORE touching `activeBarriers` or disk!
+  // FA-03 / PR-02 / PR-03: Bidirectional Parent <-> Sidecar pre-validation BEFORE touching `activeBarriers` or disk!
   const sidecarByKey = new Map<string, DurableWaitBarrierRecord>();
   const sidecarByBarrierId = new Set<string>();
   for (const raw of saved.barriers) {
@@ -3119,6 +3175,88 @@ export async function reconcileBarriersWithParentLedger(
     sidecarByBarrierId.add(raw.barrierId);
   }
 
+  const validatePendingConsumptionSidecarMatch = (
+    parent: NonNullable<ReturnType<typeof parentRecords.get>>,
+    raw: DurableWaitBarrierRecord | undefined
+  ): string | null => {
+    const w = parent.deliveryWitness;
+    if (!w || typeof w.barrierId !== 'string' || !w.barrierId.trim()) {
+      return 'cross_file_missing_pending_delivery_witness';
+    }
+    if (!raw) {
+      return 'cross_file_missing_pending_consumption_sidecar';
+    }
+    if (raw.key !== parent.key || raw.barrierId !== w.barrierId) {
+      return 'cross_file_witness_barrier_id_mismatch';
+    }
+    if (typeof parent.barrierId === 'string' && parent.barrierId.trim() && parent.barrierId !== raw.barrierId) {
+      return 'cross_file_barrier_id_mismatch';
+    }
+    if (raw.callId !== parent.callId || (w.callId !== undefined && w.callId !== parent.callId)) {
+      return 'cross_file_sidecar_identity_mismatch';
+    }
+    if (
+      (w.conversationId !== undefined && raw.conversationId !== w.conversationId) ||
+      (parent.conversationId !== undefined && raw.conversationId !== parent.conversationId)
+    ) {
+      return 'cross_file_sidecar_identity_mismatch';
+    }
+    if (
+      (w.sessionId !== undefined && raw.sessionId !== w.sessionId) ||
+      (parent.sessionId !== undefined && raw.sessionId !== parent.sessionId)
+    ) {
+      return 'cross_file_sidecar_identity_mismatch';
+    }
+    if (
+      (w.slotId !== undefined && (raw.slotId ?? null) !== (w.slotId ?? null)) ||
+      (parent.slotId !== undefined && (raw.slotId ?? null) !== (parent.slotId ?? null))
+    ) {
+      return 'cross_file_sidecar_identity_mismatch';
+    }
+    if (
+      w.slotGeneration !== undefined &&
+      w.slotGeneration !== null &&
+      raw.slotGeneration !== undefined &&
+      raw.slotGeneration !== null &&
+      raw.slotGeneration !== w.slotGeneration
+    ) {
+      return 'cross_file_sidecar_slot_generation_mismatch';
+    }
+    if (
+      (typeof w.agentCommandId === 'string' && w.agentCommandId.length > 0 && raw.agentCommandId !== w.agentCommandId) ||
+      (typeof parent.agentCommandId === 'string' && parent.agentCommandId.length > 0 && raw.agentCommandId !== parent.agentCommandId)
+    ) {
+      return 'cross_file_sidecar_command_mismatch';
+    }
+    if (typeof w.primeRunId === 'string' && w.primeRunId.length > 0 && raw.primeRunId !== w.primeRunId) {
+      return 'cross_file_sidecar_run_mismatch';
+    }
+    if (raw.deliveryReceipt) {
+      if (
+        (typeof w.deliveryAttemptId === 'string' && raw.deliveryReceipt.deliveryAttemptId !== w.deliveryAttemptId) ||
+        (typeof w.payloadSha256 === 'string' &&
+          raw.deliveryReceipt.payloadSha256.toLowerCase() !== w.payloadSha256.toLowerCase()) ||
+        (typeof raw.deliveryReceipt.acceptedUserMessageId === 'string' &&
+          raw.deliveryReceipt.acceptedUserMessageId.length > 0 &&
+          typeof w.acceptedUserMessageId === 'string' &&
+          raw.deliveryReceipt.acceptedUserMessageId !== w.acceptedUserMessageId)
+      ) {
+        return 'cross_file_delivery_receipt_mismatch';
+      }
+    }
+    const witnessReports = Array.isArray(w.deliveredReportIds) ? w.deliveredReportIds : null;
+    if (witnessReports && Array.isArray(raw.deliveredReportIds) && !sameNonEmptySet(raw.deliveredReportIds, witnessReports)) {
+      return 'cross_file_delivered_reports_mismatch';
+    }
+    if (witnessReports && Array.isArray(raw.resultPayload?.peekedMessageIds)) {
+      const peeked = new Set(raw.resultPayload.peekedMessageIds);
+      if (witnessReports.some((id) => !peeked.has(id))) {
+        return 'cross_file_delivered_reports_outside_peeked';
+      }
+    }
+    return null;
+  };
+
   // 1. Parent -> Sidecar check (applies even when `saved.barriers` is valid `[]` or non-empty with other rows!)
   for (const parent of parentRecords.values()) {
     if (parent.state === 'admitted' && typeof parent.barrierId === 'string' && parent.barrierId.trim().length > 0) {
@@ -3130,11 +3268,32 @@ export async function reconcileBarriersWithParentLedger(
         raw.callId === parent.callId &&
         (!parent.conversationId || raw.conversationId === parent.conversationId) &&
         (!parent.sessionId || raw.sessionId === parent.sessionId) &&
+        (!parent.agentCommandId || raw.agentCommandId === parent.agentCommandId) &&
         (parent.slotId === undefined || (parent.slotId ?? null) === (raw.slotId ?? null))
       );
       if (!exactMatch) {
         setBarrierStoreHealth('malformed', 'cross_file_missing_or_mismatched_barrier_row');
         throw new BarrierCrossFileConflictError('cross_file_missing_or_mismatched_barrier_row');
+      }
+    } else if (parent.state === 'completed') {
+      if (parent.completionKind === 'barrier_cancelled' && (parent.deliveryWitness || parent.consumptionReconciliation)) {
+        setBarrierStoreHealth('malformed', 'cross_file_contradictory_cancelled_parent');
+        throw new BarrierCrossFileConflictError('cross_file_contradictory_cancelled_parent');
+      }
+      if (
+        parent.deliveryWitness &&
+        parent.consumptionReconciliation?.status !== 'pending' &&
+        parent.consumptionReconciliation?.status !== 'reconciled'
+      ) {
+        setBarrierStoreHealth('malformed', 'cross_file_missing_consumption_reconciliation');
+        throw new BarrierCrossFileConflictError('cross_file_missing_consumption_reconciliation');
+      }
+      if (parent.consumptionReconciliation?.status === 'pending') {
+        const pendingErr = validatePendingConsumptionSidecarMatch(parent, sidecarByKey.get(parent.key));
+        if (pendingErr) {
+          setBarrierStoreHealth('malformed', pendingErr);
+          throw new BarrierCrossFileConflictError(pendingErr);
+        }
       }
     }
   }
@@ -3153,7 +3312,8 @@ export async function reconcileBarriersWithParentLedger(
     const convMismatch = Boolean(parent.conversationId && parent.conversationId !== raw.conversationId);
     const sessionMismatch = Boolean(parent.sessionId && parent.sessionId !== raw.sessionId);
     const callMismatch = parent.callId !== raw.callId;
-    if (callMismatch || convMismatch || sessionMismatch || slotMismatch) {
+    const cmdMismatch = Boolean(parent.agentCommandId && parent.agentCommandId !== raw.agentCommandId);
+    if (callMismatch || convMismatch || sessionMismatch || slotMismatch || cmdMismatch) {
       setBarrierStoreHealth('malformed', 'cross_file_sidecar_identity_mismatch');
       throw new BarrierCrossFileConflictError('cross_file_sidecar_identity_mismatch');
     }
@@ -3169,13 +3329,20 @@ export async function reconcileBarriersWithParentLedger(
       preValidatedActiveConversations.add(raw.conversationId);
       preValidatedActiveCount += 1;
     } else if (parent.consumptionReconciliation?.status === 'pending') {
-      if (!parent.deliveryWitness || parent.deliveryWitness.barrierId !== raw.barrierId) {
+      const pendingErr = validatePendingConsumptionSidecarMatch(parent, raw);
+      if (pendingErr) {
+        setBarrierStoreHealth('malformed', pendingErr);
+        throw new BarrierCrossFileConflictError(pendingErr);
+      }
+    } else if (parent.deliveryWitness) {
+      if (parent.consumptionReconciliation?.status !== 'reconciled') {
+        setBarrierStoreHealth('malformed', 'cross_file_missing_consumption_reconciliation');
+        throw new BarrierCrossFileConflictError('cross_file_missing_consumption_reconciliation');
+      }
+      if (parent.deliveryWitness.barrierId && parent.deliveryWitness.barrierId !== raw.barrierId) {
         setBarrierStoreHealth('malformed', 'cross_file_witness_barrier_id_mismatch');
         throw new BarrierCrossFileConflictError('cross_file_witness_barrier_id_mismatch');
       }
-    } else if (parent.deliveryWitness?.barrierId && parent.deliveryWitness.barrierId !== raw.barrierId) {
-      setBarrierStoreHealth('malformed', 'cross_file_witness_barrier_id_mismatch');
-      throw new BarrierCrossFileConflictError('cross_file_witness_barrier_id_mismatch');
     }
   }
 

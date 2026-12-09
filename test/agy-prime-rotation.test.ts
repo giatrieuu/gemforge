@@ -558,7 +558,8 @@ describe('Tri-Provider Rotating Prime (AGY ↔ Gemini Web ↔ ChatGPT Web)', () 
     expect((longRow?.error ?? '').length).toBeLessThanOrEqual(200);
     expect(reloaded.find(r => r.id === stuckId)?.state).toBe('failed');
 
-    // 3. P0-3: restoreSwarm preserves prime with provider='agy' and rejects worker with provider='agy'.
+    // 3. P0-3 + FA-02: restoreSwarm preserves prime with provider='agy' on valid snapshots,
+    // and fails closed ('malformed') without publishing a worker carrying illegal provider='agy'.
     resetAgentsForTests();
     const now = Date.now();
     const runId = 'cccc0001-1111-4111-8111-111111111111';
@@ -575,9 +576,8 @@ describe('Tri-Provider Rotating Prime (AGY ↔ Gemini Web ↔ ChatGPT Web)', () 
         primeConversationId: primeConv,
         startedAt: now,
         agents: [
-          { info: { id: 'prime', role: 'prime', label: 'Prime', provider: 'agy', conversationId: primeConv, state: 'working', revivable: false, pending: 0, awaitingAck: 0, contextTokens: 0, model: null, reasoningEffort: null, lastSeenAt: now, runId, primeConversationId: primeConv }, queue: [] },
-          { info: { id: 'worker-1', role: 'worker', label: 'Good', provider: 'chatgpt', conversationId: '12345678-1111-4222-8333-1234567890ab', state: 'working', revivable: true, pending: 0, awaitingAck: 0, contextTokens: 0, model: 'gpt-6-thinking', reasoningEffort: 'xhigh', lastSeenAt: now, runId, primeConversationId: primeConv }, queue: [] },
-          { info: { id: 'worker-2', role: 'worker', label: 'BadAgy', provider: 'agy', conversationId: 'agy-bad-worker-001', state: 'working', revivable: false, pending: 0, awaitingAck: 0, contextTokens: 0, model: null, reasoningEffort: null, lastSeenAt: now, runId, primeConversationId: primeConv }, queue: [] }
+          { info: { id: 'prime', role: 'prime', label: 'Prime', provider: 'agy', conversationId: primeConv, state: 'active', revivable: false, pending: 0, awaitingAck: 0, contextTokens: 0, model: null, reasoningEffort: null, lastSeenAt: now, runId, primeConversationId: primeConv }, queue: [] },
+          { info: { id: 'worker-1', role: 'worker', label: 'Good', provider: 'chatgpt', conversationId: '12345678-1111-4222-8333-1234567890ab', state: 'active', revivable: true, pending: 0, awaitingAck: 0, contextTokens: 0, model: 'gpt-6-thinking', reasoningEffort: 'xhigh', lastSeenAt: now, runId, primeConversationId: primeConv }, queue: [] }
         ]
       }],
       dormantRuns: []
@@ -586,6 +586,27 @@ describe('Tri-Provider Rotating Prime (AGY ↔ Gemini Web ↔ ChatGPT Web)', () 
     expect(st.state.agents.find(a => a.id === 'prime')?.provider).toBe('agy');
     expect(st.state.agents.map(a => a.id)).toEqual(['prime', 'worker-1']);
     expect(snapshotSwarm()).not.toBeNull();
+    // FA-02: Snapshot containing an illegal provider='agy' worker fails closed without clearing live runs.
+    restoreSwarm({
+      version: 7,
+      savedAt: now,
+      runId: null,
+      primeConversationId: null,
+      startedAt: 0,
+      agents: [],
+      activeRuns: [{
+        runId,
+        primeConversationId: primeConv,
+        startedAt: now,
+        agents: [
+          { info: { id: 'prime', role: 'prime', label: 'Prime', provider: 'agy', conversationId: primeConv, state: 'active', revivable: false, pending: 0, awaitingAck: 0, contextTokens: 0, model: null, reasoningEffort: null, lastSeenAt: now, runId, primeConversationId: primeConv }, queue: [] },
+          { info: { id: 'worker-2', role: 'worker', label: 'BadAgy', provider: 'agy', conversationId: 'agy-bad-worker-001', state: 'active', revivable: false, pending: 0, awaitingAck: 0, contextTokens: 0, model: null, reasoningEffort: null, lastSeenAt: now, runId, primeConversationId: primeConv }, queue: [] }
+        ]
+      }],
+      dormantRuns: []
+    } as unknown as Parameters<typeof restoreSwarm>[0]);
+    const stAfterBad = statusForCaller({ conversationId: primeConv, provider: 'agy', runId });
+    expect(stAfterBad.state.agents.map(a => a.id)).toEqual(['prime', 'worker-1']);
 
     // 4. P0-4 + P2 collision: sessionControlsFor/stopSessionTurn stop active AGY turn; rebind preserves activeTurnId and blocks duplicate agy-* id.
     const dupSess = await createSession({

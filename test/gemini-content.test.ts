@@ -1815,7 +1815,8 @@ it('executes stable final Gemini fences once and sends multiple tool results in 
   await vi.waitFor(() => expect(pageFixture.bridgeCalls).toHaveLength(1));
   expect(pageFixture.bridgeCalls[0]).toMatchObject({
     type: 'mcp_bridge_call', surface: 'core', name: 'list_files',
-    arguments: { path: '.' }, conversationId: CONVERSATION, callId: expect.stringMatching(/^gemini-/)
+    arguments: { path: '.' }, conversationId: CONVERSATION,
+    callId: expect.stringMatching(/^gmc1:[A-Za-z0-9_-]+:[0-9a-f]{20}$/)
   });
   await pageFixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
   expect(pageFixture.bridgeCalls).toHaveLength(1);
@@ -1875,7 +1876,8 @@ it('dispatches only a broker-owned, settled native Gemini assistant fence withou
   await vi.waitFor(() => expect(fixture.bridgeCalls).toHaveLength(1));
   expect(fixture.bridgeCalls[0]).toMatchObject({
     type: 'mcp_bridge_call', surface: 'core', name: 'read',
-    conversationId: CONVERSATION, agentCommandId: commandId, callId: 'native-current-only-001',
+    conversationId: CONVERSATION, agentCommandId: commandId,
+    callId: expect.stringMatching(new RegExp(`^gmc1:${Buffer.from(commandId, 'utf8').toString('base64url')}:[0-9a-f]{20}$`)),
     arguments: { paths: ['/gemini-smoke/README.md'] }
   });
   await fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
@@ -1905,7 +1907,8 @@ it('automatically rechecks one stable ACK-owned Gemini assistant fence without a
   expect(fixture.bridgeCalls).toHaveLength(0);
   await vi.waitFor(() => expect(fixture.bridgeCalls).toHaveLength(1), { timeout: 3000 });
   expect(fixture.bridgeCalls[0]).toMatchObject({ name: 'read', surface: 'core',
-    agentCommandId: '1234567890abcdef', callId: 'auto-owned-scan-001' });
+    agentCommandId: '1234567890abcdef',
+    callId: expect.stringMatching(new RegExp(`^gmc1:${Buffer.from('1234567890abcdef', 'utf8').toString('base64url')}:[0-9a-f]{20}$`)) });
   await new Promise(resolve => setTimeout(resolve, 100));
   expect(fixture.bridgeCalls).toHaveLength(1);
   fixture.win.__CLF_CONTENT_RECORDER__?.stop();
@@ -1949,7 +1952,7 @@ it('settles an ACK-owned Gemini read first rendered after a five-minute native t
     expect(fixture.bridgeCalls[0]).toMatchObject({
       type: 'mcp_bridge_call', surface: 'core', name: 'read',
       conversationId: CONVERSATION, agentCommandId: commandId,
-      callId: 'late-thinking-native-001'
+      callId: expect.stringMatching(new RegExp(`^gmc1:${Buffer.from(commandId, 'utf8').toString('base64url')}:[0-9a-f]{20}$`))
     });
     await new Promise(resolve => setTimeout(resolve, 100));
     expect(fixture.bridgeCalls).toHaveLength(1);
@@ -1980,7 +1983,7 @@ it('starts a bounded MCP settlement scan when ACK arms after the exact native as
   await vi.waitFor(() => expect(fixture.bridgeCalls).toHaveLength(1), { timeout: 3000 });
   expect(fixture.bridgeCalls[0]).toMatchObject({
     type: 'mcp_bridge_call', name: 'read', agentCommandId: 'abcdefabcdef1234',
-    callId: 'late-ack-owned-001'
+    callId: expect.stringMatching(new RegExp(`^gmc1:${Buffer.from('abcdefabcdef1234', 'utf8').toString('base64url')}:[0-9a-f]{20}$`))
   });
   fixture.win.__CLF_CONTENT_RECORDER__?.stop();
 });
@@ -2010,7 +2013,8 @@ it('keeps one bounded ACK-owned scan when the native Gemini final appears after 
   await vi.waitFor(() => expect(fixture.bridgeCalls).toHaveLength(1), { timeout: 5000 });
   expect(fixture.bridgeCalls[0]).toMatchObject({
     type: 'mcp_bridge_call', surface: 'core', name: 'read',
-    agentCommandId: 'fedcba9876543210', callId: 'late-native-final-001'
+    agentCommandId: 'fedcba9876543210',
+    callId: expect.stringMatching(new RegExp(`^gmc1:${Buffer.from('fedcba9876543210', 'utf8').toString('base64url')}:[0-9a-f]{20}$`))
   });
   await new Promise(resolve => setTimeout(resolve, 1450));
   expect(fixture.bridgeCalls).toHaveLength(1);
@@ -2044,7 +2048,8 @@ it('rechecks the same ACK-owned Gemini MCP request after a temporary composer ow
   await vi.waitFor(() => expect(fixture.bridgeCalls).toHaveLength(1), { timeout: 4500 });
   expect(fixture.bridgeCalls[0]).toMatchObject({
     type: 'mcp_bridge_call', name: 'read', surface: 'core',
-    agentCommandId: 'a0b1c2d3e4f50617', callId: 'owner-recheck-001'
+    agentCommandId: 'a0b1c2d3e4f50617',
+    callId: expect.stringMatching(new RegExp(`^gmc1:${Buffer.from('a0b1c2d3e4f50617', 'utf8').toString('base64url')}:[0-9a-f]{20}$`))
   });
   fixture.win.__CLF_CONTENT_RECORDER__?.stop();
 });
@@ -2135,7 +2140,7 @@ it('re-proves one committed Gemini revival after the latest native user row remo
   expect(fixture.bridgeCalls[0]).toMatchObject({
     type: 'mcp_bridge_call', surface: 'core', name: 'read',
     conversationId: CONVERSATION, agentCommandId: '1122334455667788',
-    callId: 'revival-remounted-read-001'
+    callId: expect.stringMatching(new RegExp(`^gmc1:${Buffer.from('1122334455667788', 'utf8').toString('base64url')}:[0-9a-f]{20}$`))
   });
   const unrelated = fixture.win.document.createElement('user-query');
   unrelated.innerHTML = '<div class="query-text">An unrelated later user</div>';
@@ -2243,7 +2248,7 @@ it('recovers the exact SECOND committed Gemini MCP turn when Angular unmounts th
     expect(fixture.bridgeCalls[0]).toMatchObject({
       type: 'mcp_bridge_call', surface: 'core', name: 'read',
       conversationId: CONVERSATION, agentCommandId: commandId,
-      callId: 'v19-second-committed-read-001'
+      callId: expect.stringMatching(new RegExp(`^gmc1:${Buffer.from(commandId, 'utf8').toString('base64url')}:[0-9a-f]{20}$`))
     });
     // A second native Send is the authenticated cos-mcp-result, not a replay
     // of the already committed worker instruction.

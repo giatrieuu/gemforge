@@ -1706,6 +1706,7 @@ export function fenceWorkerGenerationAdmission(
   conversationId: string,
   assignmentSeq?: number
 ): { fenced: boolean; assignmentSeq: number; agentId: string } | null {
+  ensureClosingDrainToolListener();
   const found = findWorkerByConversation(conversationId);
   if (!found) return null;
   const { agent } = found;
@@ -1807,6 +1808,7 @@ export function getWorkerUnknownOutcomeCount(conversationId: string): number {
 
 function ensureClosingDrainToolListener(): void {
   if (closingDrainToolListenerInstalled) return;
+  if (typeof onRunningToolChange !== 'function') return;
   closingDrainToolListenerInstalled = true;
   onRunningToolChange((conversationId) => {
     retryClosingWorkerGenerations(conversationId);
@@ -1883,8 +1885,6 @@ export function retryClosingWorkerGenerations(conversationId?: string): void {
     });
   }
 }
-
-ensureClosingDrainToolListener();
 
 function validateWorkerGenerationClosure(
   input: WorkerGenerationClosureInput,

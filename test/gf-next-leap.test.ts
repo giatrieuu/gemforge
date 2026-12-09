@@ -648,8 +648,8 @@ describe('GemForge Next-Leap (v15) — Adversarial Falsification & Correctness S
       expect(afterAbort.content[0]).toEqual({ type: 'text', text: 'recovered' });
 
       // Client HTTP disconnect cancels guarded Gemini Prime read-only core.exec and frees callId for retry (no permanent 409) (P1-2).
+      const reusesBeforeSock = getCodeModePoolStats().warmReuses;
       const sockAbort = new AbortController();
-      const sockStart = performance.now();
       const sockReq = fetch(`${base}/mcp-bridge/call`, {
         method: 'POST',
         signal: sockAbort.signal,
@@ -668,7 +668,10 @@ describe('GemForge Next-Leap (v15) — Adversarial Falsification & Correctness S
           arguments: { code: 'while (true) {}' }
         })
       }).catch(() => null);
-      setTimeout(() => sockAbort.abort(), 50);
+      // Wait until the warm worker has actually been acquired for `while (true) {}` before disconnecting the socket.
+      await vi.waitFor(() => expect(getCodeModePoolStats().warmReuses).toBeGreaterThan(reusesBeforeSock), { timeout: 3_000, interval: 5 });
+      const sockStart = performance.now();
+      sockAbort.abort();
       await sockReq;
       await vi.waitFor(() => expect(getCodeModePoolStats().hasIdleWorker).toBe(false), { timeout: 1_000 });
       expect(performance.now() - sockStart).toBeLessThan(1_000);
@@ -980,8 +983,10 @@ describe('GemForge Next-Leap (v15) — Adversarial Falsification & Correctness S
     expect(indexSrc).toContain('onSchedulesChanged');
     expect(indexSrc).toContain('disposeScheduleRunner');
     expect(indexSrc).toContain('Promise.race([');
-    expect(indexSrc).toContain('readDurable<RetiredWorkersSnapshot>(RETIRED_WORKERS_STATE)');
-    expect(indexSrc).toContain('readDurable<SwarmSnapshot>(SWARM_STATE)');
+    expect(indexSrc).toContain('restoreSwarmAuthorityNow()');
+    const agentsSrc = readFileSync(new URL('../src/main/agents.ts', import.meta.url), 'utf8');
+    expect(agentsSrc).toContain('readDurable<unknown>(RETIRED_WORKERS_AUTHORITY_STATE, { strict: true })');
+    expect(agentsSrc).toContain('readDurable<unknown>(SWARM_AUTHORITY_STATE, { strict: true })');
     expect(indexSrc).toContain('readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE)');
   });
 });

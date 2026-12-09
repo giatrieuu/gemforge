@@ -906,6 +906,8 @@ interface CommandReceipt {
   completedAt: number;
   /** Immutable worker+document proof from a committed Gemini bootstrap/revival ACK. */
   geminiLease?: GeminiBridgeWorkerLease;
+  /** Monotonic worker generation sequence for `geminiLease` (top-level so `geminiLease` keeps its exact 3-key shape). */
+  generationSeq?: number;
   /** Immutable destination-document proof from the app-owned Gemini resume. */
   geminiPrimeDocument?: GeminiBridgeDocument;
   geminiPrimeSessionId?: string;
@@ -1144,6 +1146,11 @@ function sameGeminiBridgeIdentity(a: GeminiBridgeDocument | undefined, b: Gemini
   return Boolean(a && b && a.browserId === b.browserId && a.tab === b.tab && a.documentId === b.documentId);
 }
 
+function receiptGenerationSeq(receipt: CommandReceipt | null | undefined): number | undefined {
+  const seq = receipt?.generationSeq ?? receipt?.geminiLease?.generationSeq;
+  return typeof seq === 'number' && Number.isSafeInteger(seq) && seq > 0 ? seq : undefined;
+}
+
 function geminiWorkerLease(conversation: string, commandId: string | undefined, source: GeminiBridgeDocument | undefined): GeminiBridgeWorkerLease | null {
   if (!commandId || !source) return null;
   const owner = agentInfoForOwnedConversation(conversation);
@@ -1153,17 +1160,19 @@ function geminiWorkerLease(conversation: string, commandId: string | undefined, 
     command.claimedAt !== null && revivalDeliveryProven(command) &&
     command.spec.conversationId === conversation && command.spec.runId === owner.runId && command.spec.agent === owner.id);
   if (owner.state !== 'active' && !(owner.state === 'waking' && pendingWake)) return null;
-  const lease = receiptFor(commandId)?.geminiLease;
+  const receipt = receiptFor(commandId);
+  const lease = receipt?.geminiLease;
   if (!lease || !sameGeminiBridgeDocument(lease.document, source) ||
       lease.agent !== owner.id || lease.runId !== owner.runId ||
-      receiptFor(commandId)?.conversationId !== conversation) return null;
+      receipt?.conversationId !== conversation) return null;
   const newer = [...commandReceipts].reverse().find(receipt => receipt.committed && receipt.conversationId === conversation &&
     receipt.geminiLease?.agent === owner.id && receipt.geminiLease.runId === owner.runId);
   if (newer && newer.id !== commandId) return null;
   // Any newer wake lease fences the previous page, even if it retained the old chat route.
   if (commands.some(command => command.spec.type === 'revive' && command.spec.runId === owner.runId &&
       command.spec.agent === owner.id && command.claimedAt !== null && command.id !== commandId)) return null;
-  return lease;
+  const genSeq = receiptGenerationSeq(receipt);
+  return genSeq !== undefined ? { ...lease, generationSeq: genSeq } : lease;
 }
 
 /** One lease per Gemini Prime conversation: the newest app-owned send receipt. */
@@ -1415,8 +1424,7 @@ function authorizeGeminiBridgeSession(conversation: string, commandId: string | 
   if (!commandId || !source) return null;
   const workerOwner = agentInfoForOwnedConversation(conversation);
   if (workerOwner?.role === 'worker') {
-    const receiptLease = receiptFor(commandId)?.geminiLease;
-    const effectiveGenSeq = receiptLease?.generationSeq ?? workerOwner.assignmentSeq;
+    const effectiveGenSeq = receiptGenerationSeq(receiptFor(commandId)) ?? workerOwner.assignmentSeq;
     if (isGeminiAuthorityRetired(conversation, commandId, effectiveGenSeq)) return null;
     const lease = geminiWorkerLease(conversation, commandId, source);
     if (!lease) return null;
@@ -1959,11 +1967,13 @@ let mcpBridgeLedgerWriteFaultHookForTests: ((snapRev: number, includedKeys: Read
 let parentLedgerStoreStatus: AuthoritativeStoreHealthStatus = 'not_loaded';
 let parentLedgerStoreReason: string | null = 'not_loaded';
 let parentLedgerStoreUpdatedAt = Date.now();
+let parentLedgerAmbiguousOnlyFromReadRollback = false;
 
 function setParentLedgerStoreHealth(status: AuthoritativeStoreHealthStatus, reason: string | null): void {
   parentLedgerStoreStatus = status;
   parentLedgerStoreReason = reason;
   parentLedgerStoreUpdatedAt = Date.now();
+  parentLedgerAmbiguousOnlyFromReadRollback = false;
 }
 
 export function isParentLedgerHealthy(): boolean {
@@ -2355,7 +2365,8 @@ function findSafelyCompactableWorkerCommandIds(
     }
     // Never compact if any live command receipt for this command lacks a strictly covered generationSeq.
     const liveReceipt = commandReceipts.find((r) => r.id === cmdId && r.conversationId === wm.conversationId);
-    if (liveReceipt?.geminiLease && (liveReceipt.geminiLease.generationSeq === undefined || liveReceipt.geminiLease.generationSeq >= effectiveRetiredBeforeSeq)) {
+    const liveReceiptSeq = receiptGenerationSeq(liveReceipt);
+    if (liveReceipt?.geminiLease && (liveReceiptSeq === undefined || liveReceiptSeq >= effectiveRetiredBeforeSeq)) {
       continue;
     }
     // Never compact if any live parent ledger record depends on this commandId without an authorityGenerationSeq < seq.
@@ -2709,7 +2720,7 @@ function retireGeminiWorkerAuthorityCommands(
   );
   const oldCommandSeqs = new Map<string, number | undefined>();
   for (const row of matchingReceipts) {
-    oldCommandSeqs.set(row.id, row.geminiLease?.generationSeq);
+    oldCommandSeqs.set(row.id, receiptGenerationSeq(row));
   }
   if (
     workerInfo &&
@@ -2840,6 +2851,7 @@ const mcpBridgeSessionCallLocks = new Map<string, Promise<unknown>>();
 let mcpBridgeLedgerLoaded: Promise<void> | null = null;
 let mcpBridgeLedgerRevision = 0;
 let mcpBridgeLedgerPersistedRevision = 0;
+let parentLedgerLastNonReadOnlyRevision = 0;
 let mcpBridgeLedgerGeneration = 0;
 let mcpBridgeLedgerDrain: Promise<void> | null = null;
 interface McpBridgeLedgerWaiter {
@@ -3235,6 +3247,7 @@ function ensureBarrierHostHooks(): void {
           resolveRec = resolve;
         });
         const enqueuedRevision = ++mcpBridgeLedgerRevision;
+        parentLedgerLastNonReadOnlyRevision = enqueuedRevision;
         mcpBridgePendingReconciliations.set(key, {
           key,
           reconciliation: structuredClone(reconciliation),
@@ -3672,10 +3685,23 @@ function kickMcpBridgeLedgerDrain(): void {
       } catch (error) {
         if (gen !== mcpBridgeLedgerGeneration) return;
         if (writeAttempted) {
+          const wasAlreadyHardAmbiguous =
+            parentLedgerStoreStatus === 'persistence_ambiguous' && !parentLedgerAmbiguousOnlyFromReadRollback;
+          const batchOnlyReadOnlyAdmissions =
+            !wasAlreadyHardAmbiguous &&
+            parentLedgerLastNonReadOnlyRevision <= mcpBridgeLedgerPersistedRevision &&
+            includedCompletions.length === 0 &&
+            includedReconciliations.length === 0 &&
+            includedAmbiguousOverlays.size === 0 &&
+            mcpBridgeAmbiguousCompletionKeys.size === 0 &&
+            mcpBridgeAmbiguousCompletionOverlays.size === 0;
           setParentLedgerStoreHealth(
             'persistence_ambiguous',
             error instanceof Error && error.message ? error.message : 'parent_ledger_write_ambiguous'
           );
+          if (batchOnlyReadOnlyAdmissions) {
+            parentLedgerAmbiguousOnlyFromReadRollback = true;
+          }
         }
         // FC-04 / P1-1 / P2-1: Only mark keys ambiguous when `writeDurableNow` was actually attempted.
         // Deterministic pre-write rejections (`writeAttempted === false`) never touched disk and must not
@@ -3730,8 +3756,11 @@ function flushMcpBridgeLedgerIfDirty(): Promise<void> {
   return mcpBridgeLedgerDrain ?? Promise.resolve();
 }
 
-function persistMcpBridgeLedger(): Promise<void> {
+function persistMcpBridgeLedger(options?: { readOnlyAdmission?: boolean }): Promise<void> {
   const target = ++mcpBridgeLedgerRevision;
+  if (options?.readOnlyAdmission !== true) {
+    parentLedgerLastNonReadOnlyRevision = target;
+  }
   const wait = new Promise<void>((resolve, reject) => {
     mcpBridgeLedgerWaiters.push({ target, resolve, reject });
   });
@@ -5027,16 +5056,25 @@ async function performMcpBridgeCall(
   if (mutating || gemini) {
     const storeHealth = checkRequiredAuthoritativeStoresHealthy();
     if (!storeHealth.ok) {
-      return {
-        status: 503,
-        body: {
-          error: 'authoritative_store_unhealthy',
-          reason: storeHealth.reason,
-          ...(storeHealth.store ? { store: storeHealth.store } : {}),
-          ...(storeHealth.status ? { storeStatus: storeHealth.status } : {}),
-          executed: false
-        }
-      };
+      const allowReadRecovery =
+        !mutating &&
+        storeHealth.store === 'parentLedger' &&
+        storeHealth.status === 'persistence_ambiguous' &&
+        parentLedgerAmbiguousOnlyFromReadRollback &&
+        mcpBridgeAmbiguousCompletionKeys.size === 0 &&
+        mcpBridgeAmbiguousCompletionOverlays.size === 0;
+      if (!allowReadRecovery) {
+        return {
+          status: 503,
+          body: {
+            error: 'authoritative_store_unhealthy',
+            reason: storeHealth.reason,
+            ...(storeHealth.store ? { store: storeHealth.store } : {}),
+            ...(storeHealth.status ? { storeStatus: storeHealth.status } : {}),
+            executed: false
+          }
+        };
+      }
     }
   }
   // R4.4: Persisted operator admission-pause fence blocks new mutating MCP admissions.
@@ -5243,7 +5281,7 @@ async function performMcpBridgeCall(
     try {
       // Commit this boundary before MCP dispatch. If the app dies after this point, we
       // refuse to replay an admitted call whose external outcome may be unknown.
-      await persistMcpBridgeLedger();
+      await persistMcpBridgeLedger({ readOnlyAdmission: !mutating });
     } catch {
       if (mcpBridgeCallRecords.get(key) === record) deleteMcpBridgeCallRecord(key);
       restoreMcpBridgeLedgerUndo(capacity.undo);
@@ -5774,6 +5812,7 @@ function resetMcpBridgeCallsForTests(options?: { notLoaded?: boolean }): void {
   mcpBridgeLedgerGeneration += 1;
   mcpBridgeLedgerRevision = 0;
   mcpBridgeLedgerPersistedRevision = 0;
+  parentLedgerLastNonReadOnlyRevision = 0;
   mcpBridgeLedgerDrain = null;
   setParentLedgerStoreHealth(
     options?.notLoaded === true ? 'not_loaded' : 'absent_empty',
@@ -15976,6 +16015,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           noteWorkerRevived(revive.agent, conversation, messageIds, command.id, revive.runId));
         if (woke) {
           const reviveWorkerSeq = agentInfoForOwnedConversation(conversation)?.assignmentSeq;
+          const validReviveSeq =
+            typeof reviveWorkerSeq === 'number' && Number.isSafeInteger(reviveWorkerSeq) && reviveWorkerSeq > 0
+              ? reviveWorkerSeq
+              : undefined;
           receipt = {
             id,
             client: client || command.owner,
@@ -15984,11 +16027,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             committed: true,
             error: null,
             completedAt: Date.now(),
-            ...(geminiAckDocument ? { geminiLease: { document: geminiAckDocument,
-              agent: revive.agent, runId: revive.runId,
-              ...(typeof reviveWorkerSeq === 'number' && Number.isSafeInteger(reviveWorkerSeq) && reviveWorkerSeq > 0
-                ? { generationSeq: reviveWorkerSeq }
-                : {}) } } : {})
+            ...(geminiAckDocument ? {
+              geminiLease: { document: geminiAckDocument, agent: revive.agent, runId: revive.runId },
+              ...(validReviveSeq !== undefined ? { generationSeq: validReviveSeq } : {})
+            } : {})
           };
         } else {
           const why = wrongChat
@@ -16325,7 +16367,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             retiredBeforeSeq,
             priorWorkerReceipts.map(prior => ({
               commandId: prior.id,
-              generationSeq: prior.geminiLease?.generationSeq ?? null
+              generationSeq: receiptGenerationSeq(prior) ?? null
             }))
           );
           if (!capCheck.ok) {
@@ -16342,7 +16384,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
               retiredBeforeSeq,
               prior.id,
               null,
-              prior.geminiLease?.generationSeq ?? null
+              receiptGenerationSeq(prior) ?? null
             );
             if (!wmRes.ok) {
               if (prevWmSnapshot) retiredAuthorityWatermarks.set(wmKey, prevWmSnapshot);
@@ -18002,11 +18044,13 @@ async function settleGeminiWorkerAck(
         await maybeStampSessionGeminiSlot(workerSession, conversation, workerAuthSlot.slotId);
       }
       const boundWorkerSeq = agentInfoForOwnedConversation(conversation)?.assignmentSeq;
+      const validBoundSeq =
+        typeof boundWorkerSeq === 'number' && Number.isSafeInteger(boundWorkerSeq) && boundWorkerSeq > 0
+          ? boundWorkerSeq
+          : 1;
       receipt = { id: command.id, client, conversationId: conversation, outcome: 'committed', committed: true,
-        error: null, completedAt: Date.now(), geminiLease: { document: source, agent: spec.agent, runId: spec.runId,
-          generationSeq: typeof boundWorkerSeq === 'number' && Number.isSafeInteger(boundWorkerSeq) && boundWorkerSeq > 0
-            ? boundWorkerSeq
-            : 1 } };
+        error: null, completedAt: Date.now(), geminiLease: { document: source, agent: spec.agent, runId: spec.runId },
+        generationSeq: validBoundSeq };
     }
     try {
       if (!(await persistCriticalSwarmNow())) return [503, { error: 'worker_state_not_durable', retryable: true }];
@@ -24957,6 +25001,14 @@ function restoredReceipt(raw: Partial<CommandReceipt>, now: number): CommandRece
   ) {
     return null;
   }
+  const restoredGenerationSeq =
+    typeof raw.generationSeq === 'number' && Number.isSafeInteger(raw.generationSeq) && raw.generationSeq > 0
+      ? raw.generationSeq
+      : typeof rawGeminiLease?.generationSeq === 'number' &&
+          Number.isSafeInteger(rawGeminiLease.generationSeq) &&
+          rawGeminiLease.generationSeq > 0
+        ? rawGeminiLease.generationSeq
+        : undefined;
   return {
     id: raw.id,
     client: typeof raw.client === 'string' ? raw.client : null,
@@ -24966,12 +25018,10 @@ function restoredReceipt(raw: Partial<CommandReceipt>, now: number): CommandRece
     error: typeof raw.error === 'string' ? raw.error.slice(0, 200) : null,
     completedAt: Number(raw.completedAt),
     ...(primeDocument ? { geminiPrimeDocument: primeDocument, geminiPrimeSessionId: raw.geminiPrimeSessionId } : {}),
-    ...(rawGeminiLease && restoredDocument ? { geminiLease: {
-      document: restoredDocument, agent: rawGeminiLease.agent, runId: rawGeminiLease.runId,
-      ...(typeof rawGeminiLease.generationSeq === 'number' && Number.isSafeInteger(rawGeminiLease.generationSeq) && rawGeminiLease.generationSeq > 0
-        ? { generationSeq: rawGeminiLease.generationSeq }
-        : {})
-    } } : {})
+    ...(rawGeminiLease && restoredDocument ? {
+      geminiLease: { document: restoredDocument, agent: rawGeminiLease.agent, runId: rawGeminiLease.runId },
+      ...(restoredGenerationSeq !== undefined ? { generationSeq: restoredGenerationSeq } : {})
+    } : {})
   };
 }
 

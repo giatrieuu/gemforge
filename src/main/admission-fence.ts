@@ -11,7 +11,7 @@
  * Persisted with `{ sync: true }` BEFORE declaring a stable quiescence checkpoint.
  */
 
-import { durableRevision, readDurable, writeDurableNow } from './durable.js';
+import { readDurable, writeDurableNow } from './durable.js';
 import type { AuthoritativeStoreHealth, AuthoritativeStoreHealthStatus } from '../shared/types.js';
 
 export const ADMISSION_FENCE_STATE = 'admission-fence' as const;
@@ -29,6 +29,7 @@ let updatedAt = 0;
 let pauseReason: string | null = null;
 let loaded = false;
 let explicitNotLoaded = false;
+let fenceEverWrittenInProcess = false;
 let storeStatus: AuthoritativeStoreHealthStatus = 'not_loaded';
 let storeReason: string | null = 'not_loaded';
 let storeHealthUpdatedAt = Date.now();
@@ -93,6 +94,12 @@ export function setAdmissionFenceStoreHealthForTests(
   }
 }
 
+export function markAdmissionFenceBootPending(): void {
+  loaded = false;
+  explicitNotLoaded = true;
+  setStoreHealth('not_loaded', 'not_loaded');
+}
+
 export function isAdmissionFenceHealthy(): boolean {
   return storeStatus === 'absent_empty' || storeStatus === 'loaded_valid';
 }
@@ -110,7 +117,7 @@ export function getAdmissionFenceStoreHealth(): AuthoritativeStoreHealth {
 export function isAdmissionsPaused(): boolean {
   const notLoadedFailClosed =
     storeStatus === 'not_loaded' &&
-    (explicitNotLoaded || durableRevision(ADMISSION_FENCE_STATE) > 0);
+    (explicitNotLoaded || fenceEverWrittenInProcess);
   return (
     admissionsPaused ||
     notLoadedFailClosed ||
@@ -143,10 +150,10 @@ export function getAdmissionFenceState(): {
 }
 
 async function restoreAdmissionFenceUnlocked(): Promise<boolean> {
-  explicitNotLoaded = false;
   try {
     const raw = await readDurable<unknown>(ADMISSION_FENCE_STATE, { strict: true });
     loaded = true;
+    explicitNotLoaded = false;
     if (raw === null) {
       admissionsPaused = false;
       admissionsPausedDurable = false;
@@ -172,6 +179,7 @@ async function restoreAdmissionFenceUnlocked(): Promise<boolean> {
   } catch (err) {
     // Never overwrite unreadable/damaged admission-fence state; fail closed paused.
     loaded = true;
+    explicitNotLoaded = false;
     admissionsPaused = true;
     admissionsPausedDurable = false;
     const damaged = (err as { damaged?: boolean } | null)?.damaged === true;
@@ -211,7 +219,7 @@ export async function setAdmissionsPausedNow(
   return enqueueFenceWrite(async () => {
     const notLoadedStrict =
       storeStatus === 'not_loaded' &&
-      (explicitNotLoaded || durableRevision(ADMISSION_FENCE_STATE) > 0);
+      (explicitNotLoaded || fenceEverWrittenInProcess);
     if (!paused && notLoadedStrict) {
       throw new Error('admission_fence_store_unhealthy: refusing to unpause while admission-fence state is not_loaded');
     }
@@ -235,6 +243,7 @@ export async function setAdmissionsPausedNow(
       await writeFaultHookForTests(paused);
     }
     try {
+      fenceEverWrittenInProcess = true;
       await writeDurableNow(ADMISSION_FENCE_STATE, payload, { sync: true });
     } catch (writeErr) {
       admissionsPausedDurable = false;
@@ -262,6 +271,7 @@ export function resetAdmissionFenceForTests(options?: { notLoaded?: boolean }): 
   pauseReason = null;
   loaded = false;
   explicitNotLoaded = options?.notLoaded === true;
+  fenceEverWrittenInProcess = false;
   setStoreHealth(options?.notLoaded === true ? 'not_loaded' : 'absent_empty', options?.notLoaded === true ? 'not_loaded' : null);
   writeChain = Promise.resolve();
   writesInFlight = 0;

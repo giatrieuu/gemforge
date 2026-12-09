@@ -49,7 +49,7 @@ import { executableFingerprint, initKeychainNotice } from './keychain-notice.js'
 import { pluginManager } from './plugins/manager.js';
 import { disposeCodeModePool } from './mcp/code-mode-runtime.js';
 import { markOrphanedCodeModeJournalStepsUnknownNow } from './mcp/code-mode-tool.js';
-import { isAdmissionsPaused, restoreAdmissionFenceNow } from './admission-fence.js';
+import { isAdmissionsPaused, markAdmissionFenceBootPending, restoreAdmissionFenceNow } from './admission-fence.js';
 import { setGoalAdmissionPausedChecker } from './goal.js';
 import { terminateAllAgyRuns } from './agy.js';
 import { setAgySessionHooks } from './agy-session-runner.js';
@@ -560,6 +560,7 @@ void app.whenReady().then(async () => {
   markStartup('config');
   setRecordingStorageLimit(getConfig().sessions.storageLimitGiB ?? DEFAULT_RECORDING_STORAGE_GIB);
   setGoalAdmissionPausedChecker(isAdmissionsPaused);
+  markAdmissionFenceBootPending();
   const [, , , enrolledSurfaces] = await Promise.all([
     loadConnectorProof(),
     loadWorkerArchive(),

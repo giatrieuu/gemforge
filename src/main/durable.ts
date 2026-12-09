@@ -202,6 +202,26 @@ function scheduleRetry(name: string): void {
   schedule(name, delay);
 }
 
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [15, 35, 75] as const;
+
+async function renameWithWindowsRetry(src: string, dst: string, retryEbusy: boolean): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fs.rename(src, dst);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      const retryable =
+        process.platform === 'win32' &&
+        (code === 'EPERM' || (retryEbusy && code === 'EBUSY'));
+      if (!retryable || attempt >= WINDOWS_RENAME_RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, WINDOWS_RENAME_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
 async function flushOne(name: string, slot: PendingWrite): Promise<void> {
   if (slot.background && pending.get(name) !== slot) return;
   const target = fileFor(name);
@@ -230,7 +250,7 @@ async function flushOne(name: string, slot: PendingWrite): Promise<void> {
           const toClose = handle;
           handle = null;
           await toClose.close();
-          await fs.rename(syncTmp, target);
+          await renameWithWindowsRetry(syncTmp, target, true);
         } catch (syncErr) {
           if (handle) await handle.close().catch(() => undefined);
           await fs.rm(syncTmp, { force: true }).catch(() => undefined);
@@ -238,7 +258,7 @@ async function flushOne(name: string, slot: PendingWrite): Promise<void> {
         }
       } else {
         await fs.writeFile(tmp, payload, 'utf8');
-        await fs.rename(tmp, target);
+        await renameWithWindowsRetry(tmp, target, false);
       }
     }
   } catch (err) {

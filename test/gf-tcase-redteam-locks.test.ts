@@ -1217,7 +1217,8 @@ describe('Lock 3 (RT-A P0-1 / RT-B P0-2): Barrier & Goal route slot auth (403) +
       boot.headersA
     );
     expect(claimA.status).toBe(200);
-    const payloadText = claimA.body.result.content[0].text as string;
+    const payloadText = claimA.body.canonicalDeliveryText as string;
+    const resultRevision = claimA.body.resultRevision as string;
 
     const intentA = await httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-intent`,
@@ -1227,6 +1228,7 @@ describe('Lock 3 (RT-A P0-1 / RT-B P0-2): Barrier & Goal route slot auth (403) +
         conversationId: primeConv,
         deliveryAttemptId: 'att-a-1',
         payloadText,
+        resultRevision,
         priorRowAnchorId: 'a-lock3-turn',
         source: prime.source
       },
@@ -2111,7 +2113,15 @@ describe('Lock 6 (RT-B P1-1/2/3/4/6/7/10): CodeMode, exec_command caps.read, Evi
     stageFinishAgent({ conversationId: wConv, runId: spawned.runId }, 'Report ready').commit();
     await vi.waitFor(() => expect(getBarrierById(barrierId)?.phase).toBe('result_ready'), { timeout: 1_500, interval: 10 });
 
-    // Arm durable `delivery_intent` (click authorized!)
+    // Claim canonical envelope and arm durable `delivery_intent` (click authorized!)
+    const claimRes = await httpJson(
+      `${boot.base}/mcp-bridge/barrier/claim`,
+      'POST',
+      { barrierId, conversationId: primeConv, source: prime.authority.source },
+      boot.headersA
+    );
+    expect(claimRes.status).toBe(200);
+
     const intentRes = await httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-intent`,
       'POST',
@@ -2119,7 +2129,8 @@ describe('Lock 6 (RT-B P1-1/2/3/4/6/7/10): CodeMode, exec_command caps.read, Evi
         barrierId,
         conversationId: primeConv,
         deliveryAttemptId: 'att-signoff-p11',
-        payloadText: '```cos-mcp-result\n{"ok":true}\n```',
+        payloadText: claimRes.body.canonicalDeliveryText as string,
+        resultRevision: claimRes.body.resultRevision as string,
         priorRowAnchorId: 'u-prior-75',
         source: prime.authority.source
       },

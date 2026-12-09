@@ -1445,9 +1445,15 @@ async function dispatchTracked(
   // receive its inbox. Doing it inside acknowledgeOffers would let `agents status` destroy
   // the run halfway through identifying itself; here the handler and result are already done.
   const callerRunId = currentRunForCaller(context.caller);
-  if (!deliveryFenced && callerRunId) releaseQuiescentRun({}, callerRunId);
+  let parkedRun = false;
+  if (!deliveryFenced && callerRunId) parkedRun = releaseQuiescentRun({}, callerRunId);
   else if (!deliveryFenced && !context.caller.runId) {
-    for (const family of agentFamiliesForCaller(context.caller)) if (family.running) releaseQuiescentRun({}, family.run_id);
+    for (const family of agentFamiliesForCaller(context.caller)) {
+      if (family.running) parkedRun = releaseQuiescentRun({}, family.run_id) || parkedRun;
+    }
+  }
+  if (parkedRun) {
+    await persistCriticalSwarmNow().catch(() => undefined);
   }
   markTiming('recorder', true);
   return delivered;

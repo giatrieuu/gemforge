@@ -10876,12 +10876,63 @@
       const geminiChatMode = typeof CLF_DOM.geminiChatMode === 'function' ? CLF_DOM.geminiChatMode() : 'chat';
       if (geminiChatMode === 'task') return false;
 
-      const preSendMessages = CLF_DOM.messages();
-      const priorUserRow = preSendMessages.filter(row => row.role === 'user' && row.node?.isConnected).at(-1) ?? null;
-      const priorAssistantRow = preSendMessages.filter(row => row.role === 'assistant' && row.node?.isConnected).at(-1) ?? null;
-      const priorRowAnchorId = priorUserRow?.id ?? null;
-      const priorAssistantId = priorAssistantRow?.id ?? (claim.sourceAssistantTurn?.messageId || null);
+      // R2.1 / FC-05: Local browser supersession detection — verify sourceAssistantTurn is still
+      // the latest turn and NO manual user message has appeared after it, even before events reach Main.
+      const expectedSourceAssistantId = typeof claim.sourceAssistantTurn?.messageId === 'string' && claim.sourceAssistantTurn.messageId.trim()
+        ? claim.sourceAssistantTurn.messageId.trim()
+        : null;
+      const checkLocalSourceTurn = () => {
+        const connected = CLF_DOM.messages().filter(row => row && row.node?.isConnected);
+        const latestUser = connected.filter(row => row.role === 'user').at(-1) ?? null;
+        const latestAssistant = connected.filter(row => row.role === 'assistant').at(-1) ?? null;
+        const lastRow = connected.at(-1) ?? null;
+        let superseded = false;
+        if (expectedSourceAssistantId) {
+          const sourceIdx = connected.findIndex(row => row.role === 'assistant' && row.id === expectedSourceAssistantId);
+          if (sourceIdx < 0) {
+            // Source assistant row missing or replaced (manual interjection or remount without reproof).
+            superseded = true;
+          } else {
+            // Any user message (or newer assistant turn) after sourceIdx means the thread moved on.
+            const hasLaterRow = connected.slice(sourceIdx + 1).some(row => row.role === 'user' || row.role === 'assistant');
+            if (hasLaterRow) superseded = true;
+          }
+        } else if (lastRow && lastRow.role === 'user') {
+          // Even without messageId, a trailing user row means a manual prompt superseded this wait.
+          superseded = true;
+        }
+        return { connected, latestUser, latestAssistant, superseded };
+      };
+
+      const initialTurnCheck = checkLocalSourceTurn();
+      if (initialTurnCheck.superseded) {
+        reportGeminiMcpDiag('barrier-superseded-locally', `barrierId=${barrierId} expected=${expectedSourceAssistantId || 'none'}`, target);
+        await ask({
+          type: 'mcp_barrier_cancel',
+          conversationId: target,
+          kind: 'user_interjection',
+          reason: 'local_source_turn_superseded'
+        }).catch(() => undefined);
+        return false;
+      }
+
+      const priorUserRow = initialTurnCheck.latestUser;
+      const priorAssistantRow = initialTurnCheck.latestAssistant;
+      const priorRowAnchorId = priorUserRow?.id ?? priorAssistantRow?.id ?? null;
+      const priorAssistantId = priorAssistantRow?.id ?? null;
       const priorAssistantText = priorAssistantRow ? sendText(priorAssistantRow.text) : '';
+
+      const sha256Normalized = async text => {
+        const normalized = String(text ?? '').replace(/\r\n?/g, '\n').trim();
+        if (typeof crypto?.subtle?.digest !== 'function') return null;
+        try {
+          const bytes = new TextEncoder().encode(normalized);
+          const digest = await crypto.subtle.digest('SHA-256', bytes);
+          return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+        } catch {
+          return null;
+        }
+      };
 
       deliveryAttemptId = typeof crypto?.randomUUID === 'function'
         ? crypto.randomUUID()
@@ -10894,6 +10945,7 @@
         deliveryAttemptId,
         payloadText,
         ...(priorRowAnchorId ? { priorRowAnchorId } : {}),
+        observedPriorAssistantId: priorAssistantId,
         geminiChatMode
       });
       if (!intentReply?.ok || intentReply.data?.authorized !== true) {
@@ -10902,7 +10954,17 @@
       }
       deliveryIntentArmed = true;
 
-      if (!pageReady() || CLF_DOM.composerAuthoredText().trim()) {
+      const postIntentTurnCheck = checkLocalSourceTurn();
+      const anchorsStillCurrent = () => {
+        const check = checkLocalSourceTurn();
+        if (check.superseded) return false;
+        const currentAnchor = check.latestUser?.id ?? check.latestAssistant?.id ?? null;
+        const currentAssistant = check.latestAssistant?.id ?? null;
+        if (priorRowAnchorId && currentAnchor !== priorRowAnchorId) return false;
+        if (priorAssistantId && currentAssistant !== priorAssistantId) return false;
+        return true;
+      };
+      if (!pageReady() || CLF_DOM.composerAuthoredText().trim() || postIntentTurnCheck.superseded || !anchorsStillCurrent()) {
         await abortPreClick();
         return false;
       }
@@ -10914,7 +10976,7 @@
 
       let acceptedResultUser = null;
       let sendRefusal = null;
-      const preClickCurrent = () => pageReady() && draft.current();
+      const preClickCurrent = () => pageReady() && draft.current() && anchorsStillCurrent();
       const sent = await CLF_DOM.send({
         acceptanceTimeoutMs: 15_000,
         stillCurrent: () => sendAttempted ? onDocument() : preClickCurrent(),
@@ -10941,7 +11003,8 @@
             priorAssistantId,
             priorAssistantText,
             attachmentNames: null,
-            text: sendText(payloadText)
+            text: sendText(payloadText),
+            observedText: sendText(user.text)
           };
           return true;
         }
@@ -10986,6 +11049,33 @@
         return false;
       }
 
+      // FC-05: Detect ambiguous identical user rows after priorRowAnchorId so manual identical messages
+      // never falsely confirm delivery.
+      const postSendConnected = CLF_DOM.messages().filter(row => row && row.node?.isConnected);
+      const anchorIdx = priorRowAnchorId
+        ? postSendConnected.findIndex(row => row.id === priorRowAnchorId)
+        : -1;
+      const rowsAfterAnchor = anchorIdx >= 0 ? postSendConnected.slice(anchorIdx + 1) : postSendConnected;
+      const matchingNewUserRows = rowsAfterAnchor.filter(
+        row => row.role === 'user' && sendText(row.text) === sendText(payloadText)
+      );
+      if (matchingNewUserRows.length > 1) {
+        ackSent = true;
+        await ask({
+          type: 'mcp_barrier_delivery_ack',
+          barrierId,
+          conversationId: target,
+          deliveryAttemptId,
+          clicked: true,
+          sent: false,
+          reason: 'ambiguous_manual_duplicate'
+        }).catch(() => undefined);
+        reportGeminiMcpDiag('barrier-delivery-unknown', `barrierId=${barrierId} why=ambiguous_manual_duplicate`, target);
+        return false;
+      }
+
+      const observedPayloadSha256 = await sha256Normalized(acceptedResultUser.observedText ?? acceptedResultUser.text);
+
       ackSent = true;
       const ackReply = await ask({
         type: 'mcp_barrier_delivery_ack',
@@ -10994,7 +11084,11 @@
         deliveryAttemptId,
         clicked: true,
         sent: true,
-        acceptedUserMessageId: acceptedResultUser.id
+        acceptedUserMessageId: acceptedResultUser.id,
+        ...(observedPayloadSha256 ? { observedPayloadSha256 } : {}),
+        ...(priorAssistantId ? { observedPriorAssistantId: priorAssistantId } : {}),
+        ...(priorRowAnchorId ? { observedPriorUserRowId: priorRowAnchorId } : {}),
+        ambiguousManualDuplicate: false
       }).catch(() => undefined);
 
       emit({
@@ -11009,7 +11103,10 @@
       const commandId = typeof claim.agentCommandId === 'string' && claim.agentCommandId
         ? claim.agentCommandId
         : (typeof barrier.agentCommandId === 'string' && barrier.agentCommandId ? barrier.agentCommandId : agentCommandId);
-      if (commandId && onDocument() && ackReply?.ok === true) {
+      // FC-05: Privileged Prime rearm requires verified ACK ok + verified expected source assistant turn
+      // (never rearming merely because a message ID changed or onto an unrelated manual turn).
+      const sourceTurnVerifiedForRearm = !expectedSourceAssistantId || priorAssistantId === expectedSourceAssistantId;
+      if (commandId && onDocument() && ackReply?.ok === true && sourceTurnVerifiedForRearm) {
         if (!agent) {
           clearGeminiPrimeArmTimer();
           geminiMcpRole = 'prime';
@@ -11028,7 +11125,7 @@
         let armed = ownerForArm
           ? armGeminiMcpAfterAcceptedResultSend(ownerForArm, commandId, acceptedResultUser, payloadText, nextResultTurn)
           : false;
-        if (!armed && armGeminiNativeMcpTurn(target, commandId, acceptedResultUser.id, nextResultTurn, null)) {
+        if (!armed && !expectedSourceAssistantId && armGeminiNativeMcpTurn(target, commandId, acceptedResultUser.id, nextResultTurn, null)) {
           geminiNativeMcpTurn.resultReceipt = {
             at: acceptedResultUser.at,
             text: payloadText,
@@ -15289,6 +15386,7 @@
               provider: 'gemini',
               messageId: sentGoalUser.id,
               sourceTurnId: typeof draft.turnId === 'string' && draft.turnId ? draft.turnId : null,
+              priorRowAnchorId: priorAssistantId || previousGoalUserId || null,
               sendAttemptId,
               sentAt
             }

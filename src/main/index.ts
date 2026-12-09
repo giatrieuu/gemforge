@@ -48,6 +48,9 @@ import { isMainText } from '../shared/main-texts.js';
 import { executableFingerprint, initKeychainNotice } from './keychain-notice.js';
 import { pluginManager } from './plugins/manager.js';
 import { disposeCodeModePool } from './mcp/code-mode-runtime.js';
+import { markOrphanedCodeModeJournalStepsUnknownNow } from './mcp/code-mode-tool.js';
+import { isAdmissionsPaused, restoreAdmissionFenceNow } from './admission-fence.js';
+import { setGoalAdmissionPausedChecker } from './goal.js';
 import { terminateAllAgyRuns } from './agy.js';
 import { setAgySessionHooks } from './agy-session-runner.js';
 import { disposeAgyWorkerBroker, setAgyWorkerReadinessHook, sweepStaleAgyWorkerTickets } from './agy-worker-broker.js';
@@ -558,11 +561,14 @@ void app.whenReady().then(async () => {
   }
   markStartup('config');
   setRecordingStorageLimit(getConfig().sessions.storageLimitGiB ?? DEFAULT_RECORDING_STORAGE_GIB);
+  setGoalAdmissionPausedChecker(isAdmissionsPaused);
   const [, , , enrolledSurfaces] = await Promise.all([
     loadConnectorProof(),
     loadWorkerArchive(),
     loadBrowserProof(),
-    enrolledPluginSurfaces()
+    enrolledPluginSurfaces(),
+    restoreAdmissionFenceNow().catch(() => false),
+    markOrphanedCodeModeJournalStepsUnknownNow().catch(() => 0)
   ]);
   // Worker chats are archived in ChatGPT when the setting is on: a little after their worker reports
   // its task done (#1701), and once the broker retired them for good (#1460).
@@ -909,13 +915,13 @@ void app.whenReady().then(async () => {
   // keeping both sinks wired from startup guarantees the first spawn can cross its durable
   // acceptance barrier even when this launch began with multi-agent disabled.
   onSwarmPersist(() => writeDurableSoon(SWARM_STATE, snapshotSwarm()));
-  onSwarmPersistNow((snapshot) => writeDurableNow(SWARM_STATE, snapshot));
+  onSwarmPersistNow((snapshot) => writeDurableNow(SWARM_STATE, snapshot, { sync: true }));
 
   // A multi-agent run outlives this process. Restoring it before the bridge starts
   // means a worker that never joined gets its chat re-requested through the same queue
   // as a fresh one, rather than being stranded with a key nobody has.
   onRetiredWorkersPersist(() => writeDurableSoon(RETIRED_WORKERS_STATE, snapshotRetiredWorkers()));
-  onRetiredWorkersPersistNow((snapshot) => writeDurableNow(RETIRED_WORKERS_STATE, snapshot));
+  onRetiredWorkersPersistNow((snapshot) => writeDurableNow(RETIRED_WORKERS_STATE, snapshot, { sync: true }));
   restoreRetiredWorkers(retiredWorkers);
   // From the saved snapshot itself, so families the restore prunes as expired keep their names in
   // history; in the background, since startup does not wait on presentation.

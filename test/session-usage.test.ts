@@ -323,7 +323,7 @@ describe('passive usage limits and canonical token totals', () => {
     expect(await usage.usageOverview()).toMatchObject({ contextTokenCap: 256_000, tokens: 128_000 });
     expect(store.readEvents).toHaveBeenCalledTimes(1);
   });
-  it.each([4, 5, 6, 7, 8, 9])('rebuilds old cache version %i and reuses the corrected cache after restart', async (version) => {
+  it.each([4, 5, 6, 7, 8, 9, 10])('rebuilds old cache version %i and reuses the corrected cache after restart', async (version) => {
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     durable.readDurable.mockResolvedValue({ version, rows: [{ id: 'one', revision: `${timezone}:1:1:2000000`, days: [['2026-09-05', [{ model: 'gpt-6-pro', reasoningEffort: null, assumed: false, tokens: 1_000_000 }]]] }] });
     store.listUsageSessions.mockResolvedValue([{ id: 'one', updatedAt: 1, events: 1, estimatedTokens: 2_000_000 }]);
@@ -331,7 +331,7 @@ describe('passive usage limits and canonical token totals', () => {
     expect((await usage.usageOverview()).tokens).toBe(128_000);
     expect(store.readEvents).toHaveBeenCalledTimes(1);
     const persisted = durable.writeDurableSoon.mock.calls.at(-1)![1];
-    expect(persisted.version).toBe(10);
+    expect(persisted.version).toBe(11);
     vi.resetModules(); durable.readDurable.mockResolvedValue(persisted); store.readEvents.mockClear();
     usage = await import('../src/main/session/usage.js');
     expect((await usage.usageOverview()).tokens).toBe(128_000);
@@ -590,8 +590,8 @@ describe('AT-04: accurate local usage accounting', () => {
     expect(intel.localEstimated.inputTokensEst).toBe(1_500);
     expect(intel.localEstimated.outputTokensEst).toBe(3_500);
     expect(intel.localEstimated.unbucketedTokensEst).toBe(0);
-    expect(intel.localEstimated.accountingStatus).toBe('bucketed');
-    expect(intel.accountingStatus).toBe('bucketed');
+    expect(intel.localEstimated.accountingStatus).toBe('hourly_compacted');
+    expect(intel.accountingStatus).toBe('hourly_compacted');
 
     // Only the 2h-ago turn falls into 5h/24h/7d; the 10d-ago turn stays in 30d/all.
     expect(intel.localEstimated.windows['5h']).toMatchObject({ requests: 1, localEstimatedTokens: 2_000 });
@@ -809,7 +809,7 @@ describe('AT-04: accurate local usage accounting', () => {
     expect(intel.localEstimated.inputTokensEst).toBe(1_000);
     expect(intel.localEstimated.outputTokensEst).toBe(3_000);
     expect(intel.localEstimated.byProviderModel.some(m => m.model === 'hydrogen')).toBe(false);
-    expect(durable.writeDurableSoon.mock.calls.at(-1)![1].version).toBe(10);
+    expect(durable.writeDurableSoon.mock.calls.at(-1)![1].version).toBe(11);
   });
 
   it('tracks missing-timestamp events as unbucketedTokensEst with partial_unbucketed status instead of leaking into 5h', async () => {

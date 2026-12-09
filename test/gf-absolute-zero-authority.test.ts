@@ -660,19 +660,19 @@ describe('P1-01: Exact Goal Send Authority (End-to-End)', () => {
       headers
     );
     expect(bareAck.status).toBe(200);
-    expect(bareAck.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
+    expect(bareAck.body).toEqual({ acknowledged: false, draftRetired: false, authorityOutcome: 'denied', outcome: 'rejected' });
     expect(bareAck.body.geminiPrime).toBeUndefined();
     expect(bareAck.body.commandId).toBeUndefined();
     expect((await getSession(bareSeed.session.id))?.geminiSlotId).toBeUndefined();
     expect((await getSession(bareSeed.session.id))?.geminiConversationSlots?.[convBare]).toBeUndefined();
 
     // (b) Missing sentAt only, missing messageId only, whitespace messageId, and out-of-window sentAt
-    const badProofs: Array<{ suffix: string; extra: Record<string, unknown> }> = [
-      { suffix: '02', extra: { messageId: 'u-no-sentat' } },
-      { suffix: '03', extra: { sentAt: Date.now() } },
-      { suffix: '04', extra: { messageId: '   ', sentAt: Date.now() } },
-      { suffix: '05', extra: { messageId: 'u-zero-ts', sentAt: 0 } },
-      { suffix: '06', extra: { messageId: 'u-future-ts', sentAt: Date.now() + 180_000 } }
+    const badProofs: Array<{ suffix: string; extra: Record<string, unknown>; expectedAck: boolean }> = [
+      { suffix: '02', extra: { messageId: 'u-no-sentat' }, expectedAck: false },
+      { suffix: '03', extra: { sentAt: Date.now() }, expectedAck: false },
+      { suffix: '04', extra: { messageId: '   ', sentAt: Date.now() }, expectedAck: false },
+      { suffix: '05', extra: { messageId: 'u-zero-ts', sentAt: 0 }, expectedAck: false },
+      { suffix: '06', extra: { messageId: 'u-future-ts', sentAt: Date.now() + 180_000 }, expectedAck: false }
     ];
     for (const [idx, item] of badProofs.entries()) {
       const conv = `a1010000000000${item.suffix}`;
@@ -694,7 +694,11 @@ describe('P1-01: Exact Goal Send Authority (End-to-End)', () => {
         headers
       );
       expect(res.status).toBe(200);
-      expect(res.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
+      expect(res.body).toEqual(
+        item.expectedAck
+          ? { acknowledged: true, draftRetired: true, authorityOutcome: 'denied', outcome: 'draft_retired' }
+          : { acknowledged: false, draftRetired: false, authorityOutcome: 'denied', outcome: 'rejected' }
+      );
       expect(res.body.geminiPrime).toBeUndefined();
       expect((await getSession(seed.session.id))?.geminiSlotId).toBeUndefined();
     }
@@ -717,7 +721,7 @@ describe('P1-01: Exact Goal Send Authority (End-to-End)', () => {
       headers
     );
     expect(boundBareAck.status).toBe(200);
-    expect(boundBareAck.body).toMatchObject({ acknowledged: true, draftRetired: true, authorityOutcome: 'denied' });
+    expect(boundBareAck.body).toEqual({ acknowledged: false, draftRetired: false, authorityOutcome: 'denied', outcome: 'rejected' });
     expect(boundBareAck.body.geminiPrime).toBeUndefined();
     expect((await getSession(boundSeed.session.id))?.geminiSlotId).toBe(slotA.slotId);
     expect((await getSession(boundSeed.session.id))?.geminiConversationSlots?.[convBound]).toBe(slotA.slotId);
@@ -798,12 +802,30 @@ describe('P1-01: Exact Goal Send Authority (End-to-End)', () => {
     expect(goalViewFor(convA, '81')?.stage).toBe('ready');
     expect(goalPendingReplyFor(convA)?.turnId).toBe('t-owner-1');
 
-    // Legitimate owner (Slot A) STILL succeeds in ACKing & minting geminiPrime!
+    // Legitimate owner (Slot A) STILL succeeds in arming send-intent, ACKing & minting geminiPrime!
+    const legitAttemptId = 'att-legit-owner-1';
+    const legitIntent = await httpJson(
+      `${base}/goal/intent`,
+      'POST',
+      {
+        conversationId: convA,
+        token: seedA.draft.token,
+        clientId: '81',
+        sendAttemptId: legitAttemptId,
+        provider: 'gemini',
+        priorRowAnchorId: 'a-owner-1',
+        source: { tab: 81, documentId: 'doc-owner-81', navigationEpoch: 2 }
+      },
+      headersA
+    );
+    expect(legitIntent.status).toBe(200);
+    expect(legitIntent.body.authorized).toBe(true);
     const legitRes = await httpJson(
       `${base}/goal/ack`,
       'POST',
       {
         ...attackBody,
+        sendAttemptId: legitAttemptId,
         messageId: 'u-legit-owner-1',
         sentAt: Date.now()
       },
@@ -1026,10 +1048,27 @@ describe('P1-01: Exact Goal Send Authority (End-to-End)', () => {
     const inputDeliveredAt = earlierInput.deliveredRow.deliveredAt!;
     await new Promise((r) => setTimeout(r, 30));
 
-    // Goal actually sent at T3 > T2
+    // Goal actually armed and sent at T3 > T2
+    const goalSourceA = { tab: 71, documentId: 'doc-goal-a', navigationEpoch: 2 };
+    const goalAttemptA = 'att-goal-newer-t3';
+    const goalIntentA = await httpJson(
+      `${base}/goal/intent`,
+      'POST',
+      {
+        conversationId: convGoalNewer,
+        token: seedA.draft.token,
+        clientId: '71',
+        sendAttemptId: goalAttemptA,
+        provider: 'gemini',
+        priorRowAnchorId: 'a-prec-a',
+        source: goalSourceA
+      },
+      headersA
+    );
+    expect(goalIntentA.status).toBe(200);
+    expect(goalIntentA.body.authorized).toBe(true);
     const goalSentAt = Date.now();
     expect(goalSentAt).toBeGreaterThan(inputDeliveredAt);
-    const goalSourceA = { tab: 71, documentId: 'doc-goal-a', navigationEpoch: 2 };
     const goalAckA = await httpJson(
       `${base}/goal/ack`,
       'POST',
@@ -1037,6 +1076,7 @@ describe('P1-01: Exact Goal Send Authority (End-to-End)', () => {
         conversationId: convGoalNewer,
         token: seedA.draft.token,
         clientId: '71',
+        sendAttemptId: goalAttemptA,
         sent: true,
         provider: 'gemini',
         messageId: 'u-goal-newer-t3',
@@ -3679,7 +3719,7 @@ describe('P2-05 + Section III-A: Quota Refresh Integrity & Truthful Usage Intell
     // Persisted cache: CACHE_VERSION === 10 AND ZERO private text / paths / secrets!
     const persistedCache = await readDurable<{ version: number; rows: unknown[] }>('usage-cache');
     expect(persistedCache).toBeTruthy();
-    expect(persistedCache!.version).toBe(10);
+    expect(persistedCache!.version).toBe(11);
     const cacheText = JSON.stringify(persistedCache);
     expect(cacheText).not.toContain(CANARY_SECRET);
     expect(cacheText).not.toContain(CANARY_PROMPT);

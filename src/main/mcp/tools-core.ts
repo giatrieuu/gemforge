@@ -10,6 +10,7 @@ import { exportImage, ImageExportError } from '../image-export.js';
 import { awaitRequestCorrelation } from '../session/correlation.js';
 import { announceSessionFinish, sessionFinishDeadline } from '../session/finish.js';
 import { getConfig } from '../config.js';
+import { isAdmissionsPaused } from '../admission-fence.js';
 import { createHash } from 'node:crypto';
 import { checkAutomaticSend } from '../send-check.js';
 import { liveConnectorName } from './surfaces.js';
@@ -130,15 +131,13 @@ import {
   agentForCaller,
   agentFamiliesForCaller,
   agentInfoForOwnedConversation,
-  completeWorkerGenerationClosure,
+  completeWorkerGenerationClosureDurable,
   evaluateCallerBarrierStatus,
   fenceWorkerGenerationAdmission,
   getWorkerInFlightBridgeCallsCount,
   getWorkerUnknownOutcomeCount,
   hasOfferableAgentMessages,
   peekOfferableAgentMessages,
-  persistAgentAuthorityNow,
-  persistCriticalSwarmNow,
   reconcileAgentRequestOwners,
   rollbackUncommittedWorkerGenerationFence,
   PRIME_ID,
@@ -202,6 +201,9 @@ import {
   type SurfaceRegistrar,
   type ToolResult
 } from './kernel.js';
+
+const ADMISSIONS_PAUSED_ERROR =
+  'admissions_paused: new mutating tool work is paused while draining for rollback quiescence';
 
 /** Entries one `read` of a directory returns before it says it stopped. */
 const MAX_DIR_ENTRIES = 200;
@@ -688,6 +690,9 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
       })),
       async ({ path, nth }) =>
         guard('save_image', async () => {
+          if (isAdmissionsPaused()) {
+            return fail(ADMISSIONS_PAUSED_ERROR);
+          }
           if (!caps.create) {
             return fail('TOOL_DISABLED: save_image is disabled by the current GemForge permissions. Ask the user to enable creating files in the app.');
           }
@@ -954,6 +959,9 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
       })),
       async ({ patch }) =>
         guard('apply_patch', async () => {
+          if (isAdmissionsPaused()) {
+            return fail(ADMISSIONS_PAUSED_ERROR);
+          }
           if (!caps.create && !caps.edit && !caps.move && !caps.deleteFile) {
             return fail(
               'TOOL_DISABLED: apply_patch is disabled by the current GemForge permissions. Ask the user to enable changing files in the app.'
@@ -1036,6 +1044,9 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
       })),
       async (input) =>
         reg.guarded('command', 'exec_command', async () => {
+          if (isAdmissionsPaused()) {
+            return fail(ADMISSIONS_PAUSED_ERROR);
+          }
           const dir = await resolveCwd(ctx, input.workdir);
           const rawCommands = input.cmd === undefined ? input.cmds! : [input.cmd];
           const isBatch = input.cmd === undefined;
@@ -1405,6 +1416,9 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
       })),
       async (input) =>
         reg.guarded('command', 'write_stdin', async () => {
+          if (isAdmissionsPaused() && typeof input.chars === 'string' && input.chars.length > 0) {
+            return fail(ADMISSIONS_PAUSED_ERROR);
+          }
           // Project Lock: input to a running process is a command too, checked before anything
           // else about the process. Empty polls stay allowed.
           if (projectLockEnabled()) {
@@ -1916,6 +1930,9 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
       const startedAt = currentCall()?.startedAt ?? Date.now();
       return guard('agents', async () => {
         if (!reg.agentToolsLive) return reg.featureDisabled('Multi-agent mode', 'Multi-agent mode (experimental)');
+        if (isAdmissionsPaused() && (input.action === 'spawn' || input.action === 'message')) {
+          return fail(ADMISSIONS_PAUSED_ERROR);
+        }
 
         if (input.action === 'spawn') {
           if (!input.workers) return fail('agents action=spawn requires workers.');
@@ -2398,7 +2415,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           const { info, report, repeat } = staged;
           if (!repeat && info.conversationId && info.finishReceiptId && report) {
             const finalClosureCounts = closureCountsFor(info.conversationId);
-            const closure = completeWorkerGenerationClosure({
+            const closed = await completeWorkerGenerationClosureDurable({
               conversationId: info.conversationId,
               assignmentSeq: info.assignmentSeq ?? 1,
               inFlightAdmittedCount: finalClosureCounts.inFlightToolCount,
@@ -2406,10 +2423,10 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               finishReceiptId: info.finishReceiptId,
               reportId: report.id
             });
-            if (closure.verifiedTerminal && info.generationState === 'closing') {
-              await persistAgentAuthorityNow()
-                .then((ok) => (ok ? true : persistCriticalSwarmNow()))
-                .catch(() => false);
+            if (!closed.verifiedTerminal) {
+              logWarn(
+                `multi-agent: worker ${info.id} generation closure not yet verified_terminal (${closed.reason}); leaving generation fenced/closing`
+              );
             }
           }
           if (!repeat && info.state === 'sleeping') await captureWorkerGitPorcelainSnapshot(info);

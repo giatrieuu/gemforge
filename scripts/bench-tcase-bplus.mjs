@@ -1,28 +1,42 @@
 /**
- * GEMFORGE OMEGA — TCASE B+ Fair Scientific Offline Ablation Harness (A0 vs A1 vs B vs B+)
+ * GEMFORGE OMEGA — TCASE B+ Fair Scientific Benchmark & Objective Correctness Harness
+ * (Gate R5.3 Reliability Closure — Strict 4-Layer Separation)
  *
- * Executes ALL 15 deterministic workloads across 4 explicitly defined ablation arms using REAL
- * compiled GemForge production modules (`esbuild` with `metafile: true` and cryptographic input
- * provenance hashing) and real `extension/content.js` pre-validation on isolated temp directories
- * and ephemeral loopback ports.
+ * Executes ALL 4 strictly separated measurement layers using REAL compiled GemForge production
+ * modules (`esbuild` with `metafile: true` and cryptographic input provenance hashing), real
+ * `extension/content.js` pre-validation, and real `node node_modules/typescript/bin/tsc --noEmit`
+ * compiler verification on isolated temp directories and ephemeral loopback ports:
  *
- * Epistemic Honesty Contract:
- *   - ZERO live Gemini Web or ChatGPT provider calls are ever executed (`liveProviderCallsExecuted = 0`).
- *   - Every provider turn / invocation count is derived strictly from the shared deterministic
- *     state-machine event tracker (`createSimulatedInvocationTracker()`) along executed control-flow
- *     transitions and tagged `basis: "offline_simulation"`. Failed runs (`taskAcceptancePassed === false`)
- *     are NEVER credited with turn savings (`credited: false`).
- *   - `actualGeminiWebQuotaSavings` is unconditionally `"NOT_RUN"`.
- *   - Real local latency, CPU, RAM, event-loop delay, fsync write cost, byte payloads,
- *     listener/timer cleanup, and safety/correctness gates are directly measured with raw samples.
- *   - Heterogeneous workload latencies are NEVER collapsed into a single cross-workload median;
- *     they are reported strictly within homogeneous metric categories (`byMetricCategory`).
+ *   - Layer A (`layerA_simulatedOrchestrationPolicy`):
+ *       15 ablation workloads across 4 arms (`A0`, `A1`, `B`, `B+`) executed in balanced 4x4
+ *       Williams Latin-square interleaved order (`balanced_latin_square_4x4`). EVERY simulated
+ *       quantity is explicitly tagged `simulated: true` and `layer: "layerA_simulated"`.
+ *   - Layer B (`layerB_realLocalProductionMeasurements`):
+ *       7 real local production measurements with empirical `fs.promises.open`/`handle.sync`/
+ *       `writeFile`/`rename` counters (ZERO hardcoded fsync assumptions):
+ *       1) Barrier full lifecycle latency (`admit -> suspend -> result_ready -> claim ->
+ *          delivery_intent -> delivery_ack -> report_consumption -> cleanup`) with strict proofs
+ *       2) Empirical per-stage & per-file file-write and `fsync` counts
+ *       3) Report-consumption reconciliation latency overhead (Stage 2 + Stage 3)
+ *       4) Independent-key barrier throughput vs same-key `withBarrierOpFence` contention
+ *       5) Wake latency & idle coalescing latency (single-worker fast wake vs multi-worker coalesce)
+ *       6) Memory / retention footprint (serialized ledger + sidecar bytes across representative loads)
+ *       7) End-to-end proactive error-evidence latency (`buildProactiveErrorEvidence`) across normal
+ *          TS files AND pathological deep-nesting input, truthfully reporting p50/p95/max & worst-case
+ *          overshoot beyond the 25ms cooperative slice budget.
+ *   - Layer C (`layerC_objectiveTaskCorrectness`):
+ *       Objective compiler-verified task correctness for W07 (single-file type mismatch) and W08
+ *       (multi-file import/interface cascade): real `tsc --noEmit` non-zero before fix -> real
+ *       `buildProactiveErrorEvidence` slice extraction -> deterministic slice-guided TS patch ->
+ *       real `tsc --noEmit` exits `0` (0 errors).
+ *   - Layer D (`layerD_actualProviderBehavior`):
+ *       Explicitly `NOT_RUN` (`liveProviderCallsExecuted: 0`, `actualGeminiQuotaSavings: "NOT_RUN"`).
  *
  * Usage:
  *   node scripts/bench-tcase-bplus.mjs \
- *     [--runs=10] \
- *     [--workloads=W01,W02,...] \
- *     [--out-dir=outputs/gf-tcase-bplus-20261209] \
+ *     [--samples 30] \
+ *     [--workloads W01,W02,...] \
+ *     [--out-dir outputs/gf-tcase-bplus-reliability-closure-20261209] \
  *     [--dry-run]
  */
 
@@ -32,7 +46,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build as esbuild } from 'esbuild';
@@ -41,8 +55,12 @@ const THIS_FILE = fileURLToPath(import.meta.url);
 const HERE = path.dirname(THIS_FILE);
 const REPO_ROOT = path.resolve(HERE, '..');
 const CONTENT_JS_PATH = path.join(REPO_ROOT, 'extension', 'content.js');
+const TSC_BIN_PATH = path.join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
 
-const DEFAULT_OUT_DIR = path.join(REPO_ROOT, 'outputs', 'gf-tcase-bplus-20261209');
+const FROZEN_DOSSIER_DIR = path.join(REPO_ROOT, 'outputs', 'gf-tcase-bplus-20261209');
+const DEFAULT_OUT_DIR = path.join(REPO_ROOT, 'outputs', 'gf-tcase-bplus-reliability-closure-20261209');
+const DEFAULT_SAMPLES = 30;
+const COOPERATIVE_SLICE_BUDGET_MS = 25;
 const FIXTURE_SEED = 20261209;
 const BOOTSTRAP_RESAMPLES = 1000;
 const EXTENSION_ORIGIN = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
@@ -50,6 +68,13 @@ const SLOT_ALPHA = 'slot-tcasebench01';
 const SLOT_BETA = 'slot-tcasebench02';
 
 const ARMS = ['A0', 'A1', 'B', 'B+'];
+const EXECUTION_ORDER_SCHEDULE = 'balanced_latin_square_4x4';
+const LATIN_SQUARE_4X4 = [
+  ['A0', 'A1', 'B', 'B+'],
+  ['A1', 'B+', 'A0', 'B'],
+  ['B', 'A0', 'B+', 'A1'],
+  ['B+', 'B', 'A1', 'A0']
+];
 
 const ARM_DEFINITIONS = {
   A0: {
@@ -253,28 +278,47 @@ function createSimulatedInvocationTracker() {
     snapshot(accepted) {
       if (!accepted) {
         return {
+          simulated: true,
+          layer: 'layerA_simulated',
           offlineSimulatedProviderInvocations: {
+            layer: 'layerA_simulated',
+            simulated: true,
             basis: 'offline_simulation',
             credited: false,
+            simulatedPrimeWakeups: null,
+            simulatedWorkerTurns: null,
+            simulatedGoalJudgeTurns: null,
+            simulatedTotalTurns: null,
             prime: null,
             workers: null,
             goalJudge: null,
             total: null,
             breakdown: `UNCREDITED (taskAcceptancePassed=false); observed: ${events.join(' -> ') || 'none'}`
           },
+          simulatedPollingTurns: statusPolls,
           aiStatusPollingRequests: statusPolls
         };
       }
+      const total = prime + workers + goalJudge;
       return {
+        simulated: true,
+        layer: 'layerA_simulated',
         offlineSimulatedProviderInvocations: {
+          layer: 'layerA_simulated',
+          simulated: true,
           basis: 'offline_simulation',
           credited: true,
+          simulatedPrimeWakeups: prime,
+          simulatedWorkerTurns: workers,
+          simulatedGoalJudgeTurns: goalJudge,
+          simulatedTotalTurns: total,
           prime,
           workers,
           goalJudge,
-          total: prime + workers + goalJudge,
+          total,
           breakdown: events.length > 0 ? events.join(' -> ') : 'local verification only (0 provider turns)'
         },
+        simulatedPollingTurns: statusPolls,
         aiStatusPollingRequests: statusPolls
       };
     }
@@ -285,35 +329,82 @@ function createSimulatedInvocationTracker() {
 // CLI & Deterministic Math / Statistics Helpers
 // ---------------------------------------------------------------------------
 
+function assertNotFrozenDossierPath(resolvedOutDir) {
+  const normTarget = path.resolve(resolvedOutDir).replace(/[\\/]+$/, '');
+  const normFrozen = path.resolve(FROZEN_DOSSIER_DIR).replace(/[\\/]+$/, '');
+  const cmpTarget = process.platform === 'win32' ? normTarget.toLowerCase() : normTarget;
+  const cmpFrozen = process.platform === 'win32' ? normFrozen.toLowerCase() : normFrozen;
+  if (cmpTarget === cmpFrozen || cmpTarget.startsWith(cmpFrozen + path.sep.toLowerCase())) {
+    throw new Error(
+      `Refusing to overwrite frozen dossier directory: ${FROZEN_DOSSIER_DIR}. ` +
+        `Use --out-dir <path> (default: ${DEFAULT_OUT_DIR}).`
+    );
+  }
+}
+
+function parsePositiveSamples(raw, flagName) {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > 500) {
+    throw new Error(`Invalid ${flagName} value: ${raw} (expected integer 1..500)`);
+  }
+  return n;
+}
+
 function parseArgs(argv) {
   const opts = {
-    runs: 10,
+    samples: DEFAULT_SAMPLES,
+    runs: DEFAULT_SAMPLES,
+    samplesExplicit: false,
     workloads: null,
     outDir: DEFAULT_OUT_DIR,
     dryRun: false
   };
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
     if (arg === '--dry-run') {
       opts.dryRun = true;
-      opts.runs = 2;
-    } else if (arg.startsWith('--runs=')) {
-      const n = Number(arg.slice('--runs='.length));
-      if (!Number.isInteger(n) || n < 1 || n > 100) {
-        throw new Error(`Invalid --runs value: ${arg}`);
+      if (!opts.samplesExplicit) {
+        opts.samples = 4;
+        opts.runs = 4;
       }
+    } else if (arg === '--samples' || arg === '--runs') {
+      const next = argv[++i];
+      if (next === undefined) throw new Error(`Missing value after ${arg}`);
+      const n = parsePositiveSamples(next, arg);
+      opts.samples = n;
       opts.runs = n;
+      opts.samplesExplicit = true;
+    } else if (arg.startsWith('--samples=')) {
+      const n = parsePositiveSamples(arg.slice('--samples='.length), '--samples');
+      opts.samples = n;
+      opts.runs = n;
+      opts.samplesExplicit = true;
+    } else if (arg.startsWith('--runs=')) {
+      const n = parsePositiveSamples(arg.slice('--runs='.length), '--runs');
+      opts.samples = n;
+      opts.runs = n;
+      opts.samplesExplicit = true;
+    } else if (arg === '--workloads') {
+      const next = argv[++i];
+      if (next === undefined) throw new Error('Missing value after --workloads');
+      opts.workloads = next.split(',').map((s) => s.trim()).filter(Boolean);
     } else if (arg.startsWith('--workloads=')) {
       opts.workloads = arg
         .slice('--workloads='.length)
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+    } else if (arg === '--out-dir') {
+      const next = argv[++i];
+      if (next === undefined) throw new Error('Missing value after --out-dir');
+      opts.outDir = path.resolve(REPO_ROOT, next);
     } else if (arg.startsWith('--out-dir=')) {
       opts.outDir = path.resolve(REPO_ROOT, arg.slice('--out-dir='.length));
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
   }
+  assertNotFrozenDossierPath(opts.outDir);
   return opts;
 }
 
@@ -397,15 +488,39 @@ function quantileSorted(sorted, q) {
   return sorted[lo] * (1 - frac) + sorted[hi] * frac;
 }
 
-function summarizeSeries(rawValues, seedLabel) {
+function summarizeSeries(rawValues, seedLabel, layer = 'layerB_real_local') {
   const raw = rawValues.map((v) => roundNum(v, 3));
   const sorted = [...raw].sort((a, b) => a - b);
   const n = sorted.length;
+  const simulated = layer === 'layerA_simulated';
   if (n === 0) {
-    return { n: 0, min: 0, max: 0, median: 0, mean: 0, p95: 0, ci95: { low: 0, high: 0 }, raw: [] };
+    return {
+      layer,
+      simulated,
+      n: 0,
+      min: 0,
+      max: 0,
+      p25: 0,
+      p50: 0,
+      median: 0,
+      p75: 0,
+      iqr: 0,
+      mean: 0,
+      p95: 0,
+      ci95: { low: 0, high: 0, method: 'seeded_percentile_bootstrap_median', resamples: BOOTSTRAP_RESAMPLES },
+      raw: []
+    };
   }
   const mean = raw.reduce((s, v) => s + v, 0) / n;
-  let ci95 = { low: sorted[0], high: sorted[n - 1] };
+  const p25 = quantileSorted(sorted, 0.25);
+  const p50 = medianSorted(sorted);
+  const p75 = quantileSorted(sorted, 0.75);
+  let ci95 = {
+    low: roundNum(sorted[0], 3),
+    high: roundNum(sorted[n - 1], 3),
+    method: 'seeded_percentile_bootstrap_median',
+    resamples: BOOTSTRAP_RESAMPLES
+  };
   if (n >= 2) {
     const rand = mulberry32(seedFromLabel(seedLabel));
     const meds = new Array(BOOTSTRAP_RESAMPLES);
@@ -418,18 +533,109 @@ function summarizeSeries(rawValues, seedLabel) {
     meds.sort((a, b2) => a - b2);
     ci95 = {
       low: roundNum(quantileSorted(meds, 0.025), 3),
-      high: roundNum(quantileSorted(meds, 0.975), 3)
+      high: roundNum(quantileSorted(meds, 0.975), 3),
+      method: 'seeded_percentile_bootstrap_median',
+      resamples: BOOTSTRAP_RESAMPLES
     };
   }
   return {
+    layer,
+    simulated,
     n,
     min: roundNum(sorted[0], 3),
     max: roundNum(sorted[n - 1], 3),
-    median: roundNum(medianSorted(sorted), 3),
+    p25: roundNum(p25, 3),
+    p50: roundNum(p50, 3),
+    median: roundNum(p50, 3),
+    p75: roundNum(p75, 3),
+    iqr: roundNum(p75 - p25, 3),
     mean: roundNum(mean, 3),
     p95: roundNum(quantileSorted(sorted, 0.95), 3),
     ci95,
     raw
+  };
+}
+
+function summarizePairedDiff(valuesFrom, valuesTo, seedLabel, layer = 'layerB_real_local') {
+  const n = Math.min(valuesFrom.length, valuesTo.length);
+  const simulated = layer === 'layerA_simulated';
+  if (n === 0) {
+    return {
+      layer,
+      simulated,
+      n: 0,
+      min: 0,
+      max: 0,
+      p25: 0,
+      p50: 0,
+      median: 0,
+      p75: 0,
+      iqr: 0,
+      mean: 0,
+      p95: 0,
+      pairedBootstrapMedianCi95: { low: 0, high: 0 },
+      pairedBootstrapMeanCi95: { low: 0, high: 0 },
+      method: 'seeded_paired_bootstrap',
+      resamples: BOOTSTRAP_RESAMPLES
+    };
+  }
+  const diffs = new Array(n);
+  for (let i = 0; i < n; i++) {
+    diffs[i] = roundNum(valuesTo[i] - valuesFrom[i], 3);
+  }
+  const sorted = [...diffs].sort((a, b) => a - b);
+  const p25 = quantileSorted(sorted, 0.25);
+  const p50 = medianSorted(sorted);
+  const p75 = quantileSorted(sorted, 0.75);
+  const mean = diffs.reduce((s, v) => s + v, 0) / n;
+
+  let pairedBootstrapMedianCi95 = { low: roundNum(sorted[0], 3), high: roundNum(sorted[n - 1], 3) };
+  let pairedBootstrapMeanCi95 = { low: roundNum(sorted[0], 3), high: roundNum(sorted[n - 1], 3) };
+  if (n >= 2) {
+    const rand = mulberry32(seedFromLabel(`paired:${seedLabel}`));
+    const bootMeds = new Array(BOOTSTRAP_RESAMPLES);
+    const bootMeans = new Array(BOOTSTRAP_RESAMPLES);
+    const draw = new Array(n);
+    for (let b = 0; b < BOOTSTRAP_RESAMPLES; b++) {
+      let sum = 0;
+      for (let i = 0; i < n; i++) {
+        const idx = Math.floor(rand() * n);
+        const d = diffs[idx];
+        draw[i] = d;
+        sum += d;
+      }
+      draw.sort((a, b2) => a - b2);
+      bootMeds[b] = medianSorted(draw);
+      bootMeans[b] = sum / n;
+    }
+    bootMeds.sort((a, b2) => a - b2);
+    bootMeans.sort((a, b2) => a - b2);
+    pairedBootstrapMedianCi95 = {
+      low: roundNum(quantileSorted(bootMeds, 0.025), 3),
+      high: roundNum(quantileSorted(bootMeds, 0.975), 3)
+    };
+    pairedBootstrapMeanCi95 = {
+      low: roundNum(quantileSorted(bootMeans, 0.025), 3),
+      high: roundNum(quantileSorted(bootMeans, 0.975), 3)
+    };
+  }
+  return {
+    layer,
+    simulated,
+    n,
+    min: roundNum(sorted[0], 3),
+    max: roundNum(sorted[n - 1], 3),
+    p25: roundNum(p25, 3),
+    p50: roundNum(p50, 3),
+    median: roundNum(p50, 3),
+    p75: roundNum(p75, 3),
+    iqr: roundNum(p75 - p25, 3),
+    mean: roundNum(mean, 3),
+    p95: roundNum(quantileSorted(sorted, 0.95), 3),
+    pairedBootstrapMedianCi95,
+    pairedBootstrapMeanCi95,
+    method: 'seeded_paired_bootstrap',
+    resamples: BOOTSTRAP_RESAMPLES
   };
 }
 
@@ -630,13 +836,49 @@ function freshFsCounters() {
     fsync: 0,
     fsyncMs: 0,
     durableWriteTotalMs: 0,
+    fileWrites: 0,
+    syncedFileWrites: 0,
     fsyncedWriteFiles: 0,
     unSyncedWriteFiles: 0,
     writeFile: 0,
     writeBytes: 0,
     readFile: 0,
     readBytes: 0,
-    rename: 0
+    rename: 0,
+    byFile: {}
+  };
+}
+
+function cloneFsCounters(raw) {
+  const src = raw || freshFsCounters();
+  const byFile = {};
+  for (const [k, v] of Object.entries(src.byFile || {})) {
+    byFile[k] = {
+      opens: v.opens || 0,
+      fileWrites: v.fileWrites || 0,
+      syncedFileWrites: v.syncedFileWrites || 0,
+      unsyncedFileWrites: v.unsyncedFileWrites || 0,
+      fsyncs: v.fsyncs || 0,
+      renames: v.renames || 0,
+      writeBytes: v.writeBytes || 0,
+      fsyncMs: roundNum(v.fsyncMs || 0, 3)
+    };
+  }
+  return {
+    open: src.open || 0,
+    fsync: src.fsync || 0,
+    fsyncMs: roundNum(src.fsyncMs || 0, 3),
+    durableWriteTotalMs: roundNum(src.durableWriteTotalMs || 0, 3),
+    fileWrites: src.fileWrites || 0,
+    syncedFileWrites: src.syncedFileWrites || 0,
+    fsyncedWriteFiles: src.fsyncedWriteFiles || 0,
+    unSyncedWriteFiles: src.unSyncedWriteFiles || 0,
+    writeFile: src.writeFile || 0,
+    writeBytes: src.writeBytes || 0,
+    readFile: src.readFile || 0,
+    readBytes: src.readBytes || 0,
+    rename: src.rename || 0,
+    byFile
   };
 }
 
@@ -646,6 +888,7 @@ async function buildProductionBundle(bundleCacheDir) {
     `export * as configMod from './src/main/config.ts';`,
     `export * as secretsMod from './src/main/secrets.ts';`,
     `export * as durableMod from './src/main/durable.ts';`,
+    `export * as admissionFenceMod from './src/main/admission-fence.ts';`,
     `export * as storeMod from './src/main/session/store.ts';`,
     `export * as inputMod from './src/main/session/input.ts';`,
     `export * as recorderMod from './src/main/session/recorder.ts';`,
@@ -744,10 +987,36 @@ async function buildProductionBundle(bundleCacheDir) {
       b.onLoad({ filter: /^fs-wrap$/, namespace: 'fs-wrap' }, () => ({
         contents: `
           import * as actual from 'node:fs/promises';
+          import nodePath from 'node:path';
           import { performance } from 'node:perf_hooks';
           function inc(key, n = 1) {
             const c = globalThis.__GF_FS_COUNTERS__;
             if (c) c[key] = (c[key] || 0) + n;
+          }
+          function canonicalTargetName(p) {
+            const base = nodePath.basename(String(p || ''));
+            return base
+              .replace(/\\.\\d+\\.[0-9a-f-]+\\.tmp$/i, '')
+              .replace(/\\.tmp$/i, '') || 'unknown';
+          }
+          function incFile(p, key, n = 1) {
+            const c = globalThis.__GF_FS_COUNTERS__;
+            if (!c) return;
+            if (!c.byFile) c.byFile = {};
+            const name = canonicalTargetName(p);
+            if (!c.byFile[name]) {
+              c.byFile[name] = {
+                opens: 0,
+                fileWrites: 0,
+                syncedFileWrites: 0,
+                unsyncedFileWrites: 0,
+                fsyncs: 0,
+                renames: 0,
+                writeBytes: 0,
+                fsyncMs: 0
+              };
+            }
+            c.byFile[name][key] = (c.byFile[name][key] || 0) + n;
           }
           function byteLen(data) {
             if (typeof data === 'string') return Buffer.byteLength(data);
@@ -757,6 +1026,7 @@ async function buildProductionBundle(bundleCacheDir) {
           export const open = async (p, ...args) => {
             const tOpen = performance.now();
             inc('open');
+            incFile(p, 'opens', 1);
             const handle = await actual.open(p, ...args);
             const openMs = performance.now() - tOpen;
             let pendingWriteFiles = 0;
@@ -764,6 +1034,7 @@ async function buildProductionBundle(bundleCacheDir) {
             const origSync = handle.sync.bind(handle);
             const origClose = handle.close.bind(handle);
             const origWriteFile = handle.writeFile.bind(handle);
+            const origWrite = handle.write.bind(handle);
             const origRead = handle.read.bind(handle);
             const origReadFile = handle.readFile.bind(handle);
             handle.sync = async (...a) => {
@@ -772,6 +1043,8 @@ async function buildProductionBundle(bundleCacheDir) {
               const dt = performance.now() - t0;
               inc('fsync', 1);
               inc('fsyncMs', dt);
+              incFile(p, 'fsyncs', 1);
+              incFile(p, 'fsyncMs', dt);
               if (pendingWriteFiles > 0) {
                 inc('fsyncedWriteFiles', pendingWriteFiles);
                 inc('durableWriteTotalMs', writeAccumMs + dt);
@@ -782,9 +1055,29 @@ async function buildProductionBundle(bundleCacheDir) {
             };
             handle.writeFile = async (data, ...a) => {
               const t0 = performance.now();
-              inc('writeBytes', byteLen(data));
+              const bytes = byteLen(data);
+              inc('fileWrites', 1);
+              inc('syncedFileWrites', 1);
+              inc('writeBytes', bytes);
+              incFile(p, 'fileWrites', 1);
+              incFile(p, 'syncedFileWrites', 1);
+              incFile(p, 'writeBytes', bytes);
               pendingWriteFiles += 1;
               const res = await origWriteFile(data, ...a);
+              writeAccumMs += performance.now() - t0;
+              return res;
+            };
+            handle.write = async (...a) => {
+              const t0 = performance.now();
+              const res = await origWrite(...a);
+              const bytes = res && typeof res.bytesWritten === 'number' ? res.bytesWritten : 0;
+              inc('fileWrites', 1);
+              inc('syncedFileWrites', 1);
+              inc('writeBytes', bytes);
+              incFile(p, 'fileWrites', 1);
+              incFile(p, 'syncedFileWrites', 1);
+              incFile(p, 'writeBytes', bytes);
+              pendingWriteFiles += 1;
               writeAccumMs += performance.now() - t0;
               return res;
             };
@@ -804,9 +1097,14 @@ async function buildProductionBundle(bundleCacheDir) {
             return handle;
           };
           export const writeFile = async (p, data, ...rest) => {
+            const bytes = byteLen(data);
             inc('writeFile');
-            inc('writeBytes', byteLen(data));
+            inc('fileWrites', 1);
+            inc('writeBytes', bytes);
             inc('unSyncedWriteFiles');
+            incFile(p, 'fileWrites', 1);
+            incFile(p, 'unsyncedFileWrites', 1);
+            incFile(p, 'writeBytes', bytes);
             return actual.writeFile(p, data, ...rest);
           };
           export const readFile = async (p, ...rest) => {
@@ -818,6 +1116,7 @@ async function buildProductionBundle(bundleCacheDir) {
           export const rename = async (...args) => {
             const t0 = performance.now();
             inc('rename');
+            incFile(args[1] || args[0], 'renames', 1);
             const res = await actual.rename(...args);
             const dt = performance.now() - t0;
             const c = globalThis.__GF_FS_COUNTERS__;
@@ -963,7 +1262,9 @@ function measureLedgerDiskBytes(userDataDir) {
     'mcp-bridge-barriers.json',
     'goal-send-intents.json',
     'tcase-observation-telemetry.json',
-    'swarm.json'
+    'swarm.json',
+    'retired-workers.json',
+    'admission-fence.json'
   ];
   let total = 0;
   for (const f of files) {
@@ -998,6 +1299,7 @@ async function setupIsolatedRuntime(mods, prefix, options = {}) {
     configMod,
     secretsMod,
     durableMod,
+    admissionFenceMod,
     storeMod,
     inputMod,
     recorderMod,
@@ -1033,7 +1335,9 @@ async function setupIsolatedRuntime(mods, prefix, options = {}) {
   durableMod.initDurableStore(dir);
   storeMod.initSessionStore(dir);
 
+  admissionFenceMod.resetAdmissionFenceForTests();
   goalMod.resetGoalStateForTests();
+  barriersMod.setBarrierHostHooks(null);
   barriersMod.resetBarriersForTests();
   agentsMod.resetAgentsForTests();
   approvalWaitMod.resetApprovalWaits();
@@ -1047,6 +1351,7 @@ async function setupIsolatedRuntime(mods, prefix, options = {}) {
   inputMod.resetInputForTests();
   inputMod.configureInputDelivery({ applyAutomation: async () => undefined, changed: () => undefined });
   agentsMod.onSwarmPersistNow((snapshot) => durableMod.writeDurableNow('swarm', snapshot));
+  agentsMod.onRetiredWorkersPersistNow((snapshot) => durableMod.writeDurableNow('retired-workers', snapshot));
 
   const allCaps = Object.fromEntries(CAPABILITIES.map((c) => [c, true]));
   const baseCfg = configMod.defaultConfig();
@@ -1212,10 +1517,13 @@ async function setupIsolatedRuntime(mods, prefix, options = {}) {
       bridgeMod.resetBridgeForTests();
       baseUrl = null;
     }
+    admissionFenceMod.resetAdmissionFenceForTests();
     goalMod.resetGoalStateForTests();
     geminiOwnerMod.mainGeminiBrowserOwner.revoke();
+    barriersMod.setBarrierHostHooks(null);
     barriersMod.resetBarriersForTests();
     agentsMod.onSwarmPersistNow(null);
+    agentsMod.onRetiredWorkersPersistNow(null);
     agentsMod.resetAgentsForTests();
     approvalWaitMod.resetApprovalWaits();
     telemetryObserverMod.resetTelemetryObserverForTests();
@@ -1305,7 +1613,7 @@ async function measureSingleRun(mods, userDataDirGetter, fn) {
   const cpuDelta = process.cpuUsage(cpuBefore);
   const memAfter = process.memoryUsage();
   const ledgerAfter = userDataDirGetter() ? measureLedgerDiskBytes(userDataDirGetter()) : 0;
-  const fsCounters = { ...(globalThis.__GF_FS_COUNTERS__ || freshFsCounters()) };
+  const fsCounters = cloneFsCounters(globalThis.__GF_FS_COUNTERS__);
 
   const eldMean = Number.isFinite(eld.mean) ? eld.mean / 1e6 : 0;
   const eldP95 = Number.isFinite(eld.percentile(95)) ? eld.percentile(95) / 1e6 : 0;
@@ -1313,6 +1621,7 @@ async function measureSingleRun(mods, userDataDirGetter, fn) {
 
   return {
     ...out,
+    simulatedPromptBytes: out.contextPayloadBytes ?? 0,
     wallMs: roundNum(wallMs, 3),
     cpuUserMs: roundNum(cpuDelta.user / 1000, 3),
     cpuSystemMs: roundNum(cpuDelta.system / 1000, 3),
@@ -1324,21 +1633,23 @@ async function measureSingleRun(mods, userDataDirGetter, fn) {
     heapUsedAfterKb: roundNum(memAfter.heapUsed / 1024, 2),
     rssAfterKb: roundNum(memAfter.rss / 1024, 2),
     durableWriteCostMs: roundNum(fsCounters.durableWriteTotalMs || fsCounters.fsyncMs || 0, 3),
+    fileWriteCalls: fsCounters.fileWrites || 0,
     fsyncCalls: fsCounters.fsync || 0,
     fsyncMs: roundNum(fsCounters.fsyncMs || 0, 3),
+    renameCalls: fsCounters.rename || 0,
     ledgerGrowthBytes: Math.max(0, ledgerAfter - ledgerBefore),
     ledgerFinalBytes: ledgerAfter
   };
 }
 
-// Helper: complete a worker via real Fence-Then-Drain closure
-function finishWorkerWithFence(agentsMod, workerConv, reportText) {
+// Helper: complete a worker via real durable Fence-Then-Drain closure (P0-3)
+async function finishWorkerWithFence(agentsMod, workerConv, reportText) {
   const fenced = agentsMod.fenceWorkerGenerationAdmission(workerConv);
   const admitBlockedWhileClosing = agentsMod.isWorkerGenerationAdmitting(workerConv) === false;
   const fin = agentsMod.finishWorkerConversation(workerConv, reportText);
   let closure = null;
   if (fenced && fin && fin.report && fin.info.finishReceiptId) {
-    closure = agentsMod.completeWorkerGenerationClosure({
+    closure = await agentsMod.completeWorkerGenerationClosureDurable({
       conversationId: workerConv,
       assignmentSeq: fenced.assignmentSeq,
       inFlightAdmittedCount: 0,
@@ -1350,8 +1661,8 @@ function finishWorkerWithFence(agentsMod, workerConv, reportText) {
   return { fenced, admitBlockedWhileClosing, fin, closure };
 }
 
-// Helper: drive complete extension delivery cycle for a result_ready barrier
-async function deliverBarrierEndToEnd(rt, prime, barrierId, priorRowAnchorId = 'anchor-prev-row-1') {
+// Helper: drive complete extension delivery cycle for a result_ready barrier with strict R2.1 proofs
+async function deliverBarrierEndToEnd(rt, prime, barrierId, priorRowAnchorId = 'anchor-prev-row-1', options = {}) {
   const claim = await httpJson(
     `${rt.baseUrl}/mcp-bridge/barrier/claim`,
     'POST',
@@ -1361,6 +1672,10 @@ async function deliverBarrierEndToEnd(rt, prime, barrierId, priorRowAnchorId = '
   if (claim.status !== 200) {
     return { ok: false, step: 'claim', status: claim.status, body: claim.body };
   }
+  const observedPriorAssistantId =
+    options.observedPriorAssistantId !== undefined
+      ? options.observedPriorAssistantId
+      : (claim.body?.sourceAssistantTurn?.messageId ?? null);
   const deliveryAttemptId = `att-${crypto.randomUUID().slice(0, 10)}`;
   const payloadText = JSON.stringify({
     callId: claim.body.callId,
@@ -1376,7 +1691,8 @@ async function deliverBarrierEndToEnd(rt, prime, barrierId, priorRowAnchorId = '
       deliveryAttemptId,
       payloadText,
       source: prime.source,
-      priorRowAnchorId
+      priorRowAnchorId,
+      ...(observedPriorAssistantId ? { observedPriorAssistantId } : {})
     },
     prime.headers
   );
@@ -1392,7 +1708,11 @@ async function deliverBarrierEndToEnd(rt, prime, barrierId, priorRowAnchorId = '
       deliveryAttemptId,
       sent: true,
       clicked: true,
-      acceptedUserMessageId: `u-bar-ack-${deliveryAttemptId}`
+      acceptedUserMessageId: `u-bar-ack-${deliveryAttemptId}`,
+      source: prime.source,
+      observedPayloadSha256: intent.body.payloadSha256,
+      observedPriorUserRowId: priorRowAnchorId,
+      ...(observedPriorAssistantId ? { observedPriorAssistantId } : {})
     },
     prime.headers
   );
@@ -1513,7 +1833,7 @@ function buildMultiFileCascadeFixture() {
 // 15 Workload Implementations (Each runs across A0, A1, B, B+)
 // ---------------------------------------------------------------------------
 
-async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
+async function runSingleWorkloadArmSample(mods, contentSource, workloadId, arm, runIndex) {
   const {
     agentsMod,
     approvalWaitMod,
@@ -1535,7 +1855,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
   const rawRuns = [];
   const auditFindings = [];
 
-  for (let runIndex = 0; runIndex < runs; runIndex++) {
+  {
     let rt = null;
     try {
       // ---------------------------------------------------------------------
@@ -1575,7 +1895,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
             agentsMod.bindConversation(wId, workerConv);
             await delay(12);
             completedAt = performance.now();
-            finishWorkerWithFence(agentsMod, workerConv, 'W01 short task verified ok');
+            await finishWorkerWithFence(agentsMod, workerConv, 'W01 short task verified ok');
             inv.workerTurn('short_worker');
             // Legacy A0 issues an extra status poll call
             const statusRes = await httpJson(
@@ -1626,7 +1946,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
             agentsMod.bindConversation(wId, workerConv);
             await delay(12);
             completedAt = performance.now();
-            finishWorkerWithFence(agentsMod, workerConv, 'W01 short task verified ok');
+            await finishWorkerWithFence(agentsMod, workerConv, 'W01 short task verified ok');
             inv.workerTurn('short_worker');
             const res = await callPromise;
             deliveredAt = performance.now();
@@ -1664,7 +1984,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
             agentsMod.bindConversation(wId, workerConv);
             await delay(12);
             completedAt = performance.now();
-            finishWorkerWithFence(agentsMod, workerConv, 'W01 short task verified ok');
+            await finishWorkerWithFence(agentsMod, workerConv, 'W01 short task verified ok');
             inv.workerTurn('short_worker');
             const res = await callPromise;
             deliveredAt = performance.now();
@@ -1773,7 +2093,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
             let lastStatusText = '';
             for (let pollIdx = 1; pollIdx <= 14; pollIdx++) {
               if (pollIdx === 3) {
-                finishWorkerWithFence(agentsMod, workerConvs[0], reports[0]);
+                await finishWorkerWithFence(agentsMod, workerConvs[0], reports[0]);
                 inv.workerTurn('worker1_90s');
               }
               if (pollIdx === 4) {
@@ -1781,12 +2101,12 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
                 inv.goalJudgeTurn('mid_wait_goal_check');
               }
               if (pollIdx === 8) {
-                finishWorkerWithFence(agentsMod, workerConvs[1], reports[1]);
+                await finishWorkerWithFence(agentsMod, workerConvs[1], reports[1]);
                 inv.workerTurn('worker2_240s');
               }
               if (pollIdx === 14) {
                 w3CompletedAt = performance.now();
-                finishWorkerWithFence(agentsMod, workerConvs[2], reports[2]);
+                await finishWorkerWithFence(agentsMod, workerConvs[2], reports[2]);
                 inv.workerTurn('worker3_420s');
               }
               const pollRes = await httpJson(
@@ -1843,7 +2163,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
             const workers = agentsMod.swarmState().agents.filter((a) => a.role === 'worker');
             workers.forEach((w, idx) => agentsMod.bindConversation(w.id, workerConvs[idx]));
             await delay(5);
-            finishWorkerWithFence(agentsMod, workerConvs[0], reports[0]);
+            await finishWorkerWithFence(agentsMod, workerConvs[0], reports[0]);
             inv.workerTurn('worker1_90s');
             const spawnWaitRes = await spawnWaitP;
             contextPayloadBytes += Buffer.byteLength(spawnWaitRes.text, 'utf8');
@@ -1888,7 +2208,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
               prime.headers
             );
             await delay(5);
-            finishWorkerWithFence(agentsMod, workerConvs[1], reports[1]);
+            await finishWorkerWithFence(agentsMod, workerConvs[1], reports[1]);
             inv.workerTurn('worker2_240s');
             const w2WaitRes = await w2WaitP;
             inv.statusPoll('bounded_wait_wake_w2');
@@ -1933,7 +2253,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
             );
             await delay(5);
             w3CompletedAt = performance.now();
-            finishWorkerWithFence(agentsMod, workerConvs[2], reports[2]);
+            await finishWorkerWithFence(agentsMod, workerConvs[2], reports[2]);
             inv.workerTurn('worker3_420s');
             const w3WaitRes = await w3WaitP;
             deliveredAt = performance.now();
@@ -1987,7 +2307,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
 
             // Staggered completion 1: W1 finishes (simulated 90s) -> barrier MUST stay suspended!
             await delay(10);
-            const f1 = finishWorkerWithFence(agentsMod, workerConvs[0], reports[0]);
+            const f1 = await finishWorkerWithFence(agentsMod, workerConvs[0], reports[0]);
             inv.workerTurn('worker1_90s');
             await delay(15);
             if (barriersMod.getBarrierById(barrierId)?.phase !== 'suspended') prematureWakeOccurred = true;
@@ -2012,14 +2332,14 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
 
             // Staggered completion 2: W2 finishes (simulated 240s) -> barrier MUST stay suspended!
             await delay(10);
-            const f2 = finishWorkerWithFence(agentsMod, workerConvs[1], reports[1]);
+            const f2 = await finishWorkerWithFence(agentsMod, workerConvs[1], reports[1]);
             inv.workerTurn('worker2_240s');
             await delay(15);
             if (barriersMod.getBarrierById(barrierId)?.phase !== 'suspended') prematureWakeOccurred = true;
 
             // Staggered completion 3: W3 finishes (simulated 420s) -> barrier settles & coalesces all 3 reports!
             w3CompletedAt = performance.now();
-            const f3 = finishWorkerWithFence(agentsMod, workerConvs[2], reports[2]);
+            const f3 = await finishWorkerWithFence(agentsMod, workerConvs[2], reports[2]);
             inv.workerTurn('worker3_420s');
             const readyWait = await waitForCondition(
               () => barriersMod.getBarrierById(barrierId)?.phase === 'result_ready',
@@ -2029,7 +2349,9 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
             if (!readyWait.matched) {
               throw new Error(`W02 barrier failed to reach result_ready (phase=${barriersMod.getBarrierById(barrierId)?.phase})`);
             }
-            const delivered = await deliverBarrierEndToEnd(rt, prime, barrierId, `anchor-w02-${runIndex}`);
+            const delivered = await deliverBarrierEndToEnd(rt, prime, barrierId, `anchor-w02-${runIndex}`, {
+              observedPriorAssistantId: `a-w02-${runIndex}`
+            });
             deliveredAt = performance.now();
             contextPayloadBytes = delivered.payloadBytes || 0;
 
@@ -2288,7 +2610,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
             for (let p = 1; p <= 5; p++) {
               if (p === 5) {
                 w1CompletedAt = performance.now();
-                finishWorkerWithFence(agentsMod, w1Conv, 'CriticalW1 schema generated');
+                await finishWorkerWithFence(agentsMod, w1Conv, 'CriticalW1 schema generated');
               }
               const st = await httpJson(
                 `${rt.baseUrl}/mcp-bridge/call`,
@@ -2350,7 +2672,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
             );
             await delay(5);
             w1CompletedAt = performance.now();
-            finishWorkerWithFence(agentsMod, w1Conv, 'CriticalW1 schema generated');
+            await finishWorkerWithFence(agentsMod, w1Conv, 'CriticalW1 schema generated');
             const w1Res = await w1WaitP;
             deliveredAt = performance.now();
             inv.statusPoll('bounded_wait_wake_w1');
@@ -2399,7 +2721,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
             }
             await delay(10);
             w1CompletedAt = performance.now();
-            finishWorkerWithFence(agentsMod, w1Conv, 'CriticalW1 schema generated');
+            await finishWorkerWithFence(agentsMod, w1Conv, 'CriticalW1 schema generated');
             const ready = await waitForCondition(
               () => barriersMod.getBarrierById(barrierId)?.phase === 'result_ready',
               3000,
@@ -3433,6 +3755,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
               }
             } finally {
               globalThis.fetch = prevFetch;
+              await waitForCondition(() => barriersMod.isBarrierWriteLaneIdle(), 500, 1);
               barriersMod.resetBarriersForTests();
               goalMod.resetGoalStateForTests();
             }
@@ -3615,7 +3938,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
             );
 
             // Now worker completes AFTER reboot -> barrier wakes, delivers both pinned prior output & worker report!
-            finishWorkerWithFence(agentsMod, w1Conv, 'W11 worker report survived crash');
+            await finishWorkerWithFence(agentsMod, w1Conv, 'W11 worker report survived crash');
             const ready = await waitForCondition(
               () => barriersMod.getBarrierById(barrierId)?.phase === 'result_ready',
               3000,
@@ -3842,7 +4165,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
               prime.headers
             );
             const barrierId = wait202.body.barrierId;
-            finishWorkerWithFence(agentsMod, w1Conv, 'W12 exact payload');
+            await finishWorkerWithFence(agentsMod, w1Conv, 'W12 exact payload');
             await waitForCondition(() => barriersMod.getBarrierById(barrierId)?.phase === 'result_ready', 3000, 2);
 
             const claim = await httpJson(
@@ -4061,7 +4384,7 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
               prime.headers
             );
             const barrierId = wait202.body.barrierId;
-            finishWorkerWithFence(agentsMod, w1Conv, 'W13 secret worker output');
+            await finishWorkerWithFence(agentsMod, w1Conv, 'W13 secret worker output');
             await waitForCondition(() => barriersMod.getBarrierById(barrierId)?.phase === 'result_ready', 3000, 2);
 
             const snapBefore = JSON.stringify(barriersMod.getBarrierById(barrierId));
@@ -4093,7 +4416,8 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
               slotGeneration: newSlotA.slotGeneration,
               document: { ...prime.source, browserId: newSlotA.browserId },
               deliveryAttemptId: 'att-revoked',
-              payloadText: 'forged'
+              payloadText: 'forged',
+              priorRowAnchorId: `anchor-w13-${runIndex}`
             });
             const snapAfter = JSON.stringify(barriersMod.getBarrierById(barrierId));
             if (snapBefore !== snapAfter) mutationsObserved += 1;
@@ -4318,6 +4642,9 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
             });
             barrier33Rejected = b32.ok === true && b33.ok === false && b33.error === 'barrier_capacity_exhausted';
             contextPayloadBytes = Buffer.byteLength(overBudgetRes.text, 'utf8');
+            // Clean up the 31 synthetically seeded admitted parent records + barriers before quiescence check.
+            await mods.bridgeMod.shutdownBridge().catch(() => undefined);
+            mods.bridgeMod.resetBridgeForTests();
             barriersMod.resetBarriersForTests();
             accepted = ledger503FailClosed && pinnedRetained && barrier33Rejected;
           }
@@ -4465,6 +4792,10 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
     }
   }
 
+  return { runMetric: rawRuns[0], auditFindings };
+}
+
+function aggregateWorkloadArm(workloadId, arm, rawRuns, auditFindings) {
   // Aggregate across N measured runs & verify cross-run qualityDetails consistency (RT-B P2-6)
   const firstRun = rawRuns[0];
   const firstQualityJson = stableStringify(firstRun.qualityDetails);
@@ -4481,50 +4812,80 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
     (r) => stableStringify(r.offlineSimulatedProviderInvocations) === firstInvJson
   );
 
+  // Layer A (simulated orchestration policy quantities — explicitly tagged simulated: true)
+  const simulatedPromptBytesSeries = summarizeSeries(
+    rawRuns.map((r) => r.simulatedPromptBytes ?? r.contextPayloadBytes ?? 0),
+    `${workloadId}:${arm}:simBytes`,
+    'layerA_simulated'
+  );
+  const simulatedPollingSeries = summarizeSeries(
+    rawRuns.map((r) => r.simulatedPollingTurns ?? r.aiStatusPollingRequests ?? 0),
+    `${workloadId}:${arm}:simPolls`,
+    'layerA_simulated'
+  );
+
+  // Layer B (local harness execution metrics recorded alongside each sample — strictly tagged layerB_real_local)
   const deliverySeries = summarizeSeries(
     rawRuns.map((r) => r.workerCompletionToDeliveryLatencyMs),
-    `${workloadId}:${arm}:delivery`
+    `${workloadId}:${arm}:delivery`,
+    'layerB_real_local'
   );
   const wallSeries = summarizeSeries(
     rawRuns.map((r) => r.wallMs),
-    `${workloadId}:${arm}:wall`
+    `${workloadId}:${arm}:wall`,
+    'layerB_real_local'
   );
   const durableSeries = summarizeSeries(
     rawRuns.map((r) => r.durableWriteCostMs),
-    `${workloadId}:${arm}:durable`
+    `${workloadId}:${arm}:durable`,
+    'layerB_real_local'
   );
   const eldP95Series = summarizeSeries(
     rawRuns.map((r) => r.eventLoopDelayP95Ms),
-    `${workloadId}:${arm}:eldP95`
+    `${workloadId}:${arm}:eldP95`,
+    'layerB_real_local'
   );
   const eldMeanSeries = summarizeSeries(
     rawRuns.map((r) => r.eventLoopDelayMeanMs),
-    `${workloadId}:${arm}:eldMean`
+    `${workloadId}:${arm}:eldMean`,
+    'layerB_real_local'
   );
   const heapSeries = summarizeSeries(
     rawRuns.map((r) => r.heapDeltaKb),
-    `${workloadId}:${arm}:heap`
+    `${workloadId}:${arm}:heap`,
+    'layerB_real_local'
   );
   const rssSeries = summarizeSeries(
     rawRuns.map((r) => r.rssDeltaKb),
-    `${workloadId}:${arm}:rss`
+    `${workloadId}:${arm}:rss`,
+    'layerB_real_local'
   );
   const ledgerSeries = summarizeSeries(
     rawRuns.map((r) => r.ledgerGrowthBytes),
-    `${workloadId}:${arm}:ledger`
+    `${workloadId}:${arm}:ledger`,
+    'layerB_real_local'
   );
-  const bytesSeries = summarizeSeries(
-    rawRuns.map((r) => r.contextPayloadBytes),
-    `${workloadId}:${arm}:bytes`
-  );
+
+  const runOrderPositionCounts = [0, 0, 0, 0];
+  for (const r of rawRuns) {
+    if (Number.isInteger(r.runOrderIndex) && r.runOrderIndex >= 0 && r.runOrderIndex < 4) {
+      runOrderPositionCounts[r.runOrderIndex] += 1;
+    }
+  }
 
   const allRunsPassed = rawRuns.every((r) => r.taskAcceptancePassed === true);
   // Enforce non-crediting rule across N runs: if ANY run failed, do NOT credit arm with turn savings!
   const summaryInvocations = allRunsPassed
     ? firstRun.offlineSimulatedProviderInvocations
     : {
+        layer: 'layerA_simulated',
+        simulated: true,
         basis: 'offline_simulation',
         credited: false,
+        simulatedPrimeWakeups: null,
+        simulatedWorkerTurns: null,
+        simulatedGoalJudgeTurns: null,
+        simulatedTotalTurns: null,
         prime: null,
         workers: null,
         goalJudge: null,
@@ -4533,33 +4894,76 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
       };
 
   const summary = {
+    layer: 'layerA_simulated',
+    simulated: true,
+    executionOrderSchedule: EXECUTION_ORDER_SCHEDULE,
+    runOrderPositionCounts,
+    samples: rawRuns.length,
     runs: rawRuns.length,
+    simulatedPrimeWakeups: summaryInvocations.credited ? summaryInvocations.simulatedPrimeWakeups : null,
+    simulatedWorkerTurns: summaryInvocations.credited ? summaryInvocations.simulatedWorkerTurns : null,
+    simulatedGoalJudgeTurns: summaryInvocations.credited ? summaryInvocations.simulatedGoalJudgeTurns : null,
+    simulatedTotalTurns: summaryInvocations.credited ? summaryInvocations.simulatedTotalTurns : null,
+    simulatedPollingTurns: Math.max(...rawRuns.map((r) => r.simulatedPollingTurns ?? r.aiStatusPollingRequests ?? 0)),
+    simulatedPollingTurnsStats: simulatedPollingSeries,
+    simulatedPromptBytes: Math.round(simulatedPromptBytesSeries.median),
+    simulatedPromptBytesStats: simulatedPromptBytesSeries,
     offlineSimulatedProviderInvocations: summaryInvocations,
     invocationsConsistentAcrossAllRuns,
-    aiStatusPollingRequests: Math.max(...rawRuns.map((r) => r.aiStatusPollingRequests)),
-    contextPayloadBytes: Math.round(bytesSeries.median),
-    contextPayloadBytesStats: bytesSeries,
-    workerCompletionToDeliveryLatencyMs: deliverySeries,
-    operationWallLatencyMs: wallSeries,
-    eventLoopDelayMs: {
-      medianMeanMs: eldMeanSeries.median,
-      medianP95Ms: eldP95Series.median,
-      maxMs: roundNum(Math.max(...rawRuns.map((r) => r.eventLoopDelayMaxMs)), 3),
-      rawP95Ms: eldP95Series.raw
-    },
-    heapDeltaKb: { median: heapSeries.median, mean: heapSeries.mean, max: heapSeries.max, raw: heapSeries.raw },
-    rssDeltaKb: { median: rssSeries.median, mean: rssSeries.mean, max: rssSeries.max, raw: rssSeries.raw },
-    durableWriteCostMs: {
-      median: durableSeries.median,
-      p95: durableSeries.p95,
-      max: durableSeries.max,
-      totalFsyncCalls: rawRuns.reduce((s, r) => s + r.fsyncCalls, 0),
-      raw: durableSeries.raw
-    },
-    ledgerGrowthBytes: {
-      median: Math.round(ledgerSeries.median),
-      max: Math.round(ledgerSeries.max),
-      raw: ledgerSeries.raw.map((v) => Math.round(v))
+    aiStatusPollingRequests: Math.max(...rawRuns.map((r) => r.aiStatusPollingRequests ?? 0)),
+    contextPayloadBytes: Math.round(simulatedPromptBytesSeries.median),
+    localExecutionTelemetry: {
+      layer: 'layerB_real_local',
+      simulated: false,
+      workerCompletionToDeliveryLatencyMs: deliverySeries,
+      operationWallLatencyMs: wallSeries,
+      eventLoopDelayMs: {
+        layer: 'layerB_real_local',
+        simulated: false,
+        medianMeanMs: eldMeanSeries.median,
+        medianP95Ms: eldP95Series.median,
+        maxMs: roundNum(Math.max(...rawRuns.map((r) => r.eventLoopDelayMaxMs)), 3),
+        rawP95Ms: eldP95Series.raw
+      },
+      heapDeltaKb: {
+        layer: 'layerB_real_local',
+        simulated: false,
+        median: heapSeries.median,
+        p50: heapSeries.p50,
+        p95: heapSeries.p95,
+        iqr: heapSeries.iqr,
+        mean: heapSeries.mean,
+        max: heapSeries.max
+      },
+      rssDeltaKb: {
+        layer: 'layerB_real_local',
+        simulated: false,
+        median: rssSeries.median,
+        p50: rssSeries.p50,
+        p95: rssSeries.p95,
+        iqr: rssSeries.iqr,
+        mean: rssSeries.mean,
+        max: rssSeries.max
+      },
+      durableWriteCostMs: {
+        layer: 'layerB_real_local',
+        simulated: false,
+        median: durableSeries.median,
+        p50: durableSeries.p50,
+        p95: durableSeries.p95,
+        iqr: durableSeries.iqr,
+        mean: durableSeries.mean,
+        max: durableSeries.max,
+        totalFileWriteCalls: rawRuns.reduce((s, r) => s + (r.fileWriteCalls || 0), 0),
+        totalFsyncCalls: rawRuns.reduce((s, r) => s + (r.fsyncCalls || 0), 0),
+        totalRenameCalls: rawRuns.reduce((s, r) => s + (r.renameCalls || 0), 0)
+      },
+      ledgerGrowthBytes: {
+        layer: 'layerB_real_local',
+        simulated: false,
+        median: Math.round(ledgerSeries.median),
+        max: Math.round(ledgerSeries.max)
+      }
     },
     listenerTimerCleanupClean: rawRuns.every((r) => r.listenerTimerCleanupClean === true),
     lostOrDuplicateEvidenceCount: rawRuns.reduce((s, r) => s + r.lostOrDuplicateEvidenceCount, 0),
@@ -4573,7 +4977,2023 @@ async function runWorkloadArm(mods, contentSource, workloadId, arm, runs) {
 }
 
 // ---------------------------------------------------------------------------
-// Main Runner & Report Synthesis
+// Pathological Deep-Nesting Fixture & Real `tsc --noEmit` Compiler Runner
+// ---------------------------------------------------------------------------
+
+function buildPathologicalDeepNestingTsFixture(relPath = 'src/pathological/deep-nesting.ts') {
+  // Construct a genuinely pathological deeply-nested TypeScript input strictly below
+  // `maxParseFileBytes` (256 KiB) so it enters @lezer/javascript (`ts jsx`) GLR parsing
+  // and exercises cooperative parse budgeting & fallback behavior honestly.
+  const lines = [];
+  lines.push('export type Box<T> = { readonly v: T };');
+  lines.push('export type Pair<A, B> = [A, B];');
+  lines.push('export type Cond<T> = T extends Box<infer U> ? U : T;');
+  lines.push('export function wrap<T>(x: T): Box<T> { return { v: x }; }');
+  lines.push('');
+
+  const buildNestedGenericType = (depth) => {
+    let s = 'number';
+    for (let d = 0; d < depth; d++) {
+      s = d % 2 === 0 ? `Box<Pair<${s}, string>>` : `Cond<Box<${s}>>`;
+    }
+    return s;
+  };
+
+  const buildNestedArrowTernary = (depth) => {
+    let expr = 'seed + 1';
+    for (let d = 0; d < depth; d++) {
+      expr = `((a${d} < b${d} ? (${expr}) : (c${d} > d${d} ? (${expr}) : ${d})))`;
+    }
+    return expr;
+  };
+
+  const buildNestedGenericCall = (depth) => {
+    let s = 'seed';
+    for (let d = 0; d < depth; d++) {
+      s = `wrap<Box<Pair<number, string>>>(${s})`;
+    }
+    return s;
+  };
+
+  const deepTypeExpr = buildNestedGenericType(26);
+  const deepCallExpr = buildNestedGenericCall(140);
+  const deepTernary = buildNestedArrowTernary(6);
+  let targetErrorLine = 0;
+
+  // Include a 120-level nested block section to stress AST cursor depth & GLR parser state stack.
+  lines.push('export function deeplyNestedControlFlow(x: number): number {');
+  for (let d = 0; d < 120; d++) {
+    lines.push(`if (x > ${d}) {`);
+  }
+  lines.push('return x + 120;');
+  for (let d = 0; d < 120; d++) {
+    lines.push('}');
+  }
+  lines.push('return x;');
+  lines.push('}');
+  lines.push('');
+
+  let blockIdx = 0;
+  let byteCount = Buffer.byteLength(lines.join('\n'), 'utf8');
+  const targetMaxBytes = 215 * 1024; // Strictly < 256 KiB so resolveSafeProjectFile accepts it
+
+  while (byteCount < targetMaxBytes) {
+    const block = [];
+    block.push(`export type DeepChain_${blockIdx} = ${deepTypeExpr};`);
+    block.push(`export function deepEval_${blockIdx}(seed: number): number {`);
+    block.push(`  const a0 = seed, b0 = seed + 1, c0 = seed + 2, d0 = seed + 3;`);
+    block.push(`  const a1 = seed, b1 = seed + 1, c1 = seed + 2, d1 = seed + 3;`);
+    block.push(`  const a2 = seed, b2 = seed + 1, c2 = seed + 2, d2 = seed + 3;`);
+    block.push(`  const a3 = seed, b3 = seed + 1, c3 = seed + 2, d3 = seed + 3;`);
+    block.push(`  const a4 = seed, b4 = seed + 1, c4 = seed + 2, d4 = seed + 3;`);
+    block.push(`  const a5 = seed, b5 = seed + 1, c5 = seed + 2, d5 = seed + 3;`);
+    block.push(`  const nested = ${deepTernary};`);
+    block.push(`  const wrapped = ${deepCallExpr};`);
+    if (blockIdx === 12 && targetErrorLine === 0) {
+      targetErrorLine = lines.length + block.length + 1;
+      block.push(`  const badAssign: number = String(wrapped ? nested : seed); // deliberate TS2322`);
+    } else {
+      block.push(`  const okVal = wrapped ? nested : seed;`);
+    }
+    block.push(`  return (typeof nested === 'number' ? nested : 0) + seed;`);
+    block.push('}');
+    const chunkText = block.join('\n') + '\n';
+    const chunkBytes = Buffer.byteLength(chunkText, 'utf8');
+    if (byteCount + chunkBytes > targetMaxBytes) break;
+    lines.push(...block);
+    byteCount += chunkBytes;
+    blockIdx++;
+  }
+
+  if (targetErrorLine === 0) targetErrorLine = Math.max(1, Math.floor(lines.length / 2));
+  const source = lines.join('\n') + '\n';
+  const fileBytes = Buffer.byteLength(source, 'utf8');
+  const tscOutput = [
+    `${relPath}(${targetErrorLine},9): error TS2322: Type 'string' is not assignable to type 'number'.`,
+    'Found 1 error in 1 file.'
+  ].join('\n');
+
+  return {
+    relPath,
+    source,
+    fileBytes,
+    lineCount: lines.length,
+    targetErrorLine,
+    tscOutput
+  };
+}
+
+function runRealTsc(projectDir) {
+  const tsconfigPath = path.join(projectDir, 'tsconfig.json');
+  const t0 = performance.now();
+  const proc = spawnSync(
+    process.execPath,
+    [TSC_BIN_PATH, '--noEmit', '--pretty', 'false', '-p', tsconfigPath],
+    {
+      cwd: projectDir,
+      encoding: 'utf8',
+      windowsHide: true
+    }
+  );
+  const elapsedMs = performance.now() - t0;
+  if (proc.error) {
+    throw proc.error;
+  }
+  const stdout = proc.stdout || '';
+  const stderr = proc.stderr || '';
+  const output = [stdout, stderr].filter(Boolean).join('\n').trim();
+  const diagnosticCodes = [];
+  const codeRe = /error\s+(TS\d+):/g;
+  let m;
+  while ((m = codeRe.exec(output)) !== null) {
+    diagnosticCodes.push(m[1]);
+  }
+  return {
+    exitCode: typeof proc.status === 'number' ? proc.status : -1,
+    stdout,
+    stderr,
+    output,
+    elapsedMs: roundNum(elapsedMs, 3),
+    diagnosticCodes,
+    uniqueDiagnosticCodes: [...new Set(diagnosticCodes)].sort()
+  };
+}
+
+function makeTempTsConfig() {
+  return JSON.stringify(
+    {
+      compilerOptions: {
+        target: 'ES2022',
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        lib: ['ES2022'],
+        types: [],
+        strict: true,
+        noEmit: true,
+        skipLibCheck: true
+      },
+      include: ['src/**/*.ts']
+    },
+    null,
+    2
+  );
+}
+
+function buildLayerCW08MultiFileProject() {
+  const contractsTs = [
+    'export interface WorkerReceipt {',
+    '  workerId: string;',
+    '  assignmentSeq: number;',
+    '  verified: boolean;',
+    '}',
+    '',
+    'export function createReceipt(workerId: string, assignmentSeq: number): WorkerReceipt {',
+    '  return { workerId, assignmentSeq, verified: true };',
+    '}',
+    '',
+    'export function buildReceiptTag(receipt: WorkerReceipt): string {',
+    '  return `${receipt.workerId}#${receipt.assignmentSeq}`;',
+    '}',
+    '',
+    'export function buildReceiptSummary(receipt: WorkerReceipt): number {',
+    '  const tag = buildReceiptTag(receipt);',
+    '  const score: number = tag;',
+    '  return score;',
+    '}',
+    ''
+  ].join('\n');
+
+  const service1Ts = [
+    "import { WorkerReceipt, createReceipt, formatReceiptTag } from './contracts';",
+    '',
+    'export function dispatchReceipt(workerId: string, seq: number): { receipt: WorkerReceipt; tag: string } {',
+    '  const receipt = createReceipt(workerId, seq);',
+    '  const tag = formatReceiptTag(receipt);',
+    '  return { receipt, tag };',
+    '}',
+    ''
+  ].join('\n');
+
+  const service2Lines = [
+    "import type { WorkerReceipt } from './contracts';",
+    '',
+    'export function reconcileBatchReceipts(receipts: readonly WorkerReceipt[]): number {',
+    '  let total = 0;'
+  ];
+  for (let i = 1; i <= 50; i++) {
+    service2Lines.push(`  const weight_${i} = ${i};`);
+  }
+  service2Lines.push('  for (const r of receipts) {');
+  service2Lines.push('    const code: number = r.statusCode;');
+  service2Lines.push('    total += code + weight_50;');
+  service2Lines.push('  }');
+  for (let i = 51; i <= 86; i++) {
+    service2Lines.push(`  const tail_${i} = total + ${i};`);
+  }
+  service2Lines.push('  return tail_86;');
+  service2Lines.push('}');
+  service2Lines.push('');
+  const service2Ts = service2Lines.join('\n');
+
+  const service3Ts = [
+    "import type { WorkerReceipt } from './contracts';",
+    '',
+    'export function summarizeBatch(receipts: readonly WorkerReceipt[]): number {',
+    '  const labels = receipts.map((r) => `${r.workerId}:${r.assignmentSeq}`);',
+    "  return labels.join(',');",
+    '}',
+    ''
+  ].join('\n');
+
+  const service4Ts = [
+    "import { createReceipt, buildReceiptSummary } from './contracts';",
+    "import { dispatchReceipt } from './service_1';",
+    '',
+    'export function runCoordinatorStep(workerId: string, seq: number): number {',
+    '  const dispatched = dispatchReceipt(workerId, seq);',
+    '  return buildReceiptSummary(dispatched.receipt) + createReceipt(workerId, seq).assignmentSeq;',
+    '}',
+    ''
+  ].join('\n');
+
+  const service5Ts = [
+    "import { createReceipt } from './contracts';",
+    "import { reconcileBatchReceipts } from './service_2';",
+    "import { summarizeBatch } from './service_3';",
+    '',
+    'export function runBatchPipeline(): number {',
+    "  const batch = [createReceipt('w1', 1), createReceipt('w2', 2)];",
+    '  return reconcileBatchReceipts(batch) + summarizeBatch(batch);',
+    '}',
+    ''
+  ].join('\n');
+
+  return {
+    files: [
+      { rel: 'src/mod/contracts.ts', content: contractsTs },
+      { rel: 'src/mod/service_1.ts', content: service1Ts },
+      { rel: 'src/mod/service_2.ts', content: service2Ts },
+      { rel: 'src/mod/service_3.ts', content: service3Ts },
+      { rel: 'src/mod/service_4.ts', content: service4Ts },
+      { rel: 'src/mod/service_5.ts', content: service5Ts }
+    ],
+    expectedBrokenFiles: [
+      'src/mod/contracts.ts',
+      'src/mod/service_1.ts',
+      'src/mod/service_2.ts',
+      'src/mod/service_3.ts'
+    ],
+    expectedDiagnosticCodes: ['TS2305', 'TS2322', 'TS2339']
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Layer B: Real Local Production Measurements (7 Dedicated Benchmarks)
+// ---------------------------------------------------------------------------
+
+function createDirectParentLedgerHooks(durableMod, agentsMod, parentMap) {
+  const persistParent = async () => {
+    const snapshot = {
+      version: 1,
+      calls: [...parentMap.values()]
+    };
+    await durableMod.writeDurableNow('mcp-bridge-calls', snapshot, { sync: true });
+  };
+
+  return {
+    persistParent,
+    hooks: {
+      inFlightBridgeCallsForConversation: () => 0,
+      wakeBrowser: () => {},
+      hasAdmittedParentRecord: (key) => parentMap.get(key)?.state === 'admitted',
+      commitParentCompleted: async (key, response, meta) => {
+        const rec = parentMap.get(key);
+        if (!rec || rec.state !== 'admitted') {
+          return { committed: false, conflict: true, reason: 'parent_not_admitted' };
+        }
+        rec.state = 'completed';
+        rec.completedAt = Date.now();
+        rec.response = response;
+        rec.completionKind = meta.completionKind;
+        rec.completionId = meta.completionId;
+        if (meta.deliveryWitness) rec.deliveryWitness = structuredClone(meta.deliveryWitness);
+        if (meta.consumptionReconciliation) {
+          rec.consumptionReconciliation = structuredClone(meta.consumptionReconciliation);
+        }
+        await persistParent();
+        return { committed: true };
+      },
+      markParentConsumptionReconciled: async (key, reconciliation) => {
+        const rec = parentMap.get(key);
+        if (!rec || !rec.deliveryWitness) return false;
+        rec.consumptionReconciliation = structuredClone(reconciliation);
+        await persistParent();
+        return true;
+      },
+      listPendingDeliveryWitnesses: () => {
+        const out = [];
+        for (const [k, rec] of parentMap.entries()) {
+          if (rec.deliveryWitness && rec.consumptionReconciliation?.status === 'pending') {
+            out.push({ key: k, witness: rec.deliveryWitness, reconciliation: rec.consumptionReconciliation });
+          }
+        }
+        return out;
+      },
+      isAdmissionsPaused: () => false,
+      isParentLedgerDrainIdle: () => true,
+      countParentAdmittedAndPending: () => ({
+        admittedParentRecords: [...parentMap.values()].filter((r) => r.state === 'admitted').length,
+        pendingCompletionFlights: 0,
+        inFlightAuthorityOperations: 0
+      })
+    }
+  };
+}
+
+function mergeByFileSnapshots(stageSamples) {
+  // Compute median empirical counts per target file across N samples for one stage
+  const fileNames = new Set();
+  for (const s of stageSamples) {
+    for (const name of Object.keys(s.byFile || {})) fileNames.add(name);
+  }
+  const out = {};
+  for (const name of [...fileNames].sort()) {
+    const fileWrites = stageSamples.map((s) => s.byFile?.[name]?.fileWrites ?? 0);
+    const syncedFileWrites = stageSamples.map((s) => s.byFile?.[name]?.syncedFileWrites ?? 0);
+    const unsyncedFileWrites = stageSamples.map((s) => s.byFile?.[name]?.unsyncedFileWrites ?? 0);
+    const fsyncs = stageSamples.map((s) => s.byFile?.[name]?.fsyncs ?? 0);
+    const renames = stageSamples.map((s) => s.byFile?.[name]?.renames ?? 0);
+    const writeBytes = stageSamples.map((s) => s.byFile?.[name]?.writeBytes ?? 0);
+    out[name] = {
+      fileWrites: Math.round(medianSorted([...fileWrites].sort((a, b) => a - b))),
+      syncedFileWrites: Math.round(medianSorted([...syncedFileWrites].sort((a, b) => a - b))),
+      unsyncedFileWrites: Math.round(medianSorted([...unsyncedFileWrites].sort((a, b) => a - b))),
+      fsyncs: Math.round(medianSorted([...fsyncs].sort((a, b) => a - b))),
+      renames: Math.round(medianSorted([...renames].sort((a, b) => a - b))),
+      medianWriteBytes: Math.round(medianSorted([...writeBytes].sort((a, b) => a - b)))
+    };
+  }
+  return out;
+}
+
+async function runLayerBRealLocalProductionMeasurements(mods, samples) {
+  const { agentsMod, barriersMod, durableMod, errorEvidenceMod, storeMod } = mods;
+
+  // =========================================================================
+  // B1 & B2: Barrier Full Lifecycle Latency + Empirical File Writes & Fsyncs
+  // =========================================================================
+  process.stdout.write(`[Layer B | 1-2/7] Barrier full lifecycle + empirical fileWrites/fsyncs (N=${samples})... `);
+  const b1Stages = ['admit_and_suspend', 'result_ready', 'claim', 'delivery_intent', 'delivery_ack_4stage'];
+  const b1Raw = [];
+
+  for (let i = 0; i < samples; i++) {
+    const rt = await setupIsolatedRuntime(mods, 'gf-lb1-', { withBridge: true, withMcp: true });
+    try {
+      const prime = await rt.establishGeminiPrime();
+      await httpJson(
+        `${rt.baseUrl}/mcp-bridge/call`,
+        'POST',
+        {
+          callId: `lb1-spawn-${i}`,
+          conversationId: prime.conversationId,
+          provider: 'gemini',
+          agentCommandId: prime.agentCommandId,
+          source: prime.source,
+          surface: 'core',
+          name: 'agents',
+          arguments: { action: 'spawn', workers: [{ label: 'LifecycleW1', task: 'Measure real lifecycle' }] }
+        },
+        prime.headers
+      );
+      const w1 = agentsMod.swarmState().agents.find((a) => a.role === 'worker');
+      const w1Conv = `lb1w${i}${crypto.randomUUID().slice(0, 8)}`;
+      agentsMod.bindConversation(w1.id, w1Conv);
+      await durableMod.flushDurable();
+
+      const sourceAssistantMsgId = `a-lb1-src-${i}`;
+      const priorAnchor = `anchor-lb1-${i}`;
+      const waitCallId = `lb1-wait-${i}`;
+      const stageMetrics = {};
+
+      // Stage 1: admit -> suspend (HTTP 202)
+      globalThis.__GF_FS_COUNTERS__ = freshFsCounters();
+      const tAdmit = performance.now();
+      const wait202 = await httpJson(
+        `${rt.baseUrl}/mcp-bridge/call`,
+        'POST',
+        {
+          callId: waitCallId,
+          conversationId: prime.conversationId,
+          provider: 'gemini',
+          agentCommandId: prime.agentCommandId,
+          source: prime.source,
+          surface: 'core',
+          name: 'agents',
+          capabilities: { durableWaitBarrier: 1 },
+          fastPathMs: 1,
+          sourceAssistantTurn: {
+            messageId: sourceAssistantMsgId,
+            turnId: `t-lb1-${i}`,
+            blocksSignature: `sig-lb1-${i}`
+          },
+          arguments: { action: 'wait', mode: 'all_terminal' }
+        },
+        prime.headers
+      );
+      const admitMs = performance.now() - tAdmit;
+      stageMetrics.admit_and_suspend = { latencyMs: roundNum(admitMs, 3), fs: cloneFsCounters(globalThis.__GF_FS_COUNTERS__) };
+      const barrierId = wait202.body?.barrierId;
+      if (wait202.status !== 202 || !barrierId) {
+        throw new Error(`Layer B1 expected HTTP 202, got ${wait202.status} ${wait202.text}`);
+      }
+
+      // Stage 2: worker finish -> result_ready
+      globalThis.__GF_FS_COUNTERS__ = freshFsCounters();
+      const tReady = performance.now();
+      await finishWorkerWithFence(agentsMod, w1Conv, `Layer B1 verified report #${i}`);
+      const readyWait = await waitForCondition(
+        () => barriersMod.getBarrierById(barrierId)?.phase === 'result_ready' && barriersMod.isBarrierWriteLaneIdle(),
+        3000,
+        1
+      );
+      const readyMs = performance.now() - tReady;
+      stageMetrics.result_ready = { latencyMs: roundNum(readyMs, 3), fs: cloneFsCounters(globalThis.__GF_FS_COUNTERS__) };
+      if (!readyWait.matched) throw new Error('Layer B1 barrier did not reach result_ready');
+
+      // Stage 3: claim
+      globalThis.__GF_FS_COUNTERS__ = freshFsCounters();
+      const tClaim = performance.now();
+      const claim = await httpJson(
+        `${rt.baseUrl}/mcp-bridge/barrier/claim`,
+        'POST',
+        { barrierId, conversationId: prime.conversationId, source: prime.source },
+        prime.headers
+      );
+      const claimMs = performance.now() - tClaim;
+      stageMetrics.claim = { latencyMs: roundNum(claimMs, 3), fs: cloneFsCounters(globalThis.__GF_FS_COUNTERS__) };
+      if (claim.status !== 200) throw new Error(`Layer B1 claim failed: HTTP ${claim.status}`);
+
+      // Stage 4: delivery_intent (strict R2.1 proofs: priorRowAnchorId + observedPriorAssistantId)
+      const deliveryAttemptId = `att-lb1-${i}-${crypto.randomUUID().slice(0, 8)}`;
+      const payloadText = JSON.stringify({
+        callId: claim.body.callId,
+        priorOutputs: claim.body.priorOutputs,
+        result: claim.body.result
+      });
+      globalThis.__GF_FS_COUNTERS__ = freshFsCounters();
+      const tIntent = performance.now();
+      const intent = await httpJson(
+        `${rt.baseUrl}/mcp-bridge/barrier/delivery-intent`,
+        'POST',
+        {
+          barrierId,
+          conversationId: prime.conversationId,
+          deliveryAttemptId,
+          payloadText,
+          source: prime.source,
+          priorRowAnchorId: priorAnchor,
+          observedPriorAssistantId: sourceAssistantMsgId
+        },
+        prime.headers
+      );
+      const intentMs = performance.now() - tIntent;
+      stageMetrics.delivery_intent = { latencyMs: roundNum(intentMs, 3), fs: cloneFsCounters(globalThis.__GF_FS_COUNTERS__) };
+      if (intent.status !== 200 || !intent.body?.authorized) {
+        throw new Error(`Layer B1 delivery-intent failed: HTTP ${intent.status} ${intent.text}`);
+      }
+
+      // Stage 5: delivery_ack (4-stage commit: Stage 1 parent commit + Stage 2/3 report consumption + Stage 4 cleanup)
+      const acceptedUserMessageId = `u-lb1-ack-${deliveryAttemptId}`;
+      globalThis.__GF_FS_COUNTERS__ = freshFsCounters();
+      const tAck = performance.now();
+      const ack = await httpJson(
+        `${rt.baseUrl}/mcp-bridge/barrier/delivery-ack`,
+        'POST',
+        {
+          barrierId,
+          conversationId: prime.conversationId,
+          deliveryAttemptId,
+          sent: true,
+          clicked: true,
+          acceptedUserMessageId,
+          source: prime.source,
+          observedPayloadSha256: intent.body.payloadSha256,
+          observedPriorUserRowId: priorAnchor,
+          observedPriorAssistantId: sourceAssistantMsgId
+        },
+        prime.headers
+      );
+      const ackMs = performance.now() - tAck;
+      stageMetrics.delivery_ack_4stage = { latencyMs: roundNum(ackMs, 3), fs: cloneFsCounters(globalThis.__GF_FS_COUNTERS__) };
+      if (ack.status !== 200 || ack.body?.ok !== true || ack.body?.consumedMessages !== 1) {
+        throw new Error(`Layer B1 delivery-ack failed: HTTP ${ack.status} ${ack.text}`);
+      }
+
+      // Untimed disk verification of immutable deliveryWitness + reconciled status
+      globalThis.__GF_FS_COUNTERS__ = null;
+      const parentDisk = await durableMod.readDurable('mcp-bridge-calls');
+      const waitKey = mcpBridgeCallKey(prime.conversationId, waitCallId);
+      const parentRec = parentDisk?.calls?.find((c) => c.key === waitKey);
+      const parentReconciled =
+        parentRec?.state === 'completed' &&
+        parentRec?.deliveryWitness?.acceptedUserMessageId === acceptedUserMessageId &&
+        parentRec?.consumptionReconciliation?.status === 'reconciled';
+      const quiescent = barriersMod.activeBarrierCount() === 0 && barriersMod.barrierRollbackQuiescenceStatus().quiescent;
+
+      const totalLifecycleMs = roundNum(b1Stages.reduce((s, st) => s + stageMetrics[st].latencyMs, 0), 3);
+      const totalFileWrites = b1Stages.reduce((s, st) => s + stageMetrics[st].fs.fileWrites, 0);
+      const totalSyncedFileWrites = b1Stages.reduce((s, st) => s + stageMetrics[st].fs.syncedFileWrites, 0);
+      const totalUnsyncedFileWrites = b1Stages.reduce((s, st) => s + stageMetrics[st].fs.unSyncedWriteFiles, 0);
+      const totalFsyncs = b1Stages.reduce((s, st) => s + stageMetrics[st].fs.fsync, 0);
+      const totalRenames = b1Stages.reduce((s, st) => s + stageMetrics[st].fs.rename, 0);
+
+      b1Raw.push({
+        sampleIndex: i,
+        totalLifecycleMs,
+        totalFileWrites,
+        totalSyncedFileWrites,
+        totalUnsyncedFileWrites,
+        totalFsyncs,
+        totalRenames,
+        parentReconciled,
+        quiescent,
+        stages: Object.fromEntries(
+          b1Stages.map((st) => [
+            st,
+            {
+              latencyMs: stageMetrics[st].latencyMs,
+              fileWrites: stageMetrics[st].fs.fileWrites,
+              syncedFileWrites: stageMetrics[st].fs.syncedFileWrites,
+              unsyncedFileWrites: stageMetrics[st].fs.unSyncedWriteFiles,
+              fsyncs: stageMetrics[st].fs.fsync,
+              renames: stageMetrics[st].fs.rename,
+              fsyncMs: stageMetrics[st].fs.fsyncMs,
+              writeBytes: stageMetrics[st].fs.writeBytes,
+              byFile: stageMetrics[st].fs.byFile
+            }
+          ])
+        )
+      });
+    } finally {
+      globalThis.__GF_FS_COUNTERS__ = null;
+      await rt.teardown();
+    }
+  }
+
+  const b1StageLatencies = {};
+  const fileWritesPerStage = {};
+  const syncedFileWritesPerStage = {};
+  const unsyncedFileWritesPerStage = {};
+  const fsyncsPerStage = {};
+  const renamesPerStage = {};
+  const byFilePerStage = {};
+  for (const st of b1Stages) {
+    b1StageLatencies[st] = summarizeSeries(
+      b1Raw.map((r) => r.stages[st].latencyMs),
+      `layerB:b1:${st}:ms`,
+      'layerB_real_local'
+    );
+    fileWritesPerStage[st] = Math.round(
+      medianSorted(b1Raw.map((r) => r.stages[st].fileWrites).sort((a, b) => a - b))
+    );
+    syncedFileWritesPerStage[st] = Math.round(
+      medianSorted(b1Raw.map((r) => r.stages[st].syncedFileWrites).sort((a, b) => a - b))
+    );
+    unsyncedFileWritesPerStage[st] = Math.round(
+      medianSorted(b1Raw.map((r) => r.stages[st].unsyncedFileWrites).sort((a, b) => a - b))
+    );
+    fsyncsPerStage[st] = Math.round(
+      medianSorted(b1Raw.map((r) => r.stages[st].fsyncs).sort((a, b) => a - b))
+    );
+    renamesPerStage[st] = Math.round(
+      medianSorted(b1Raw.map((r) => r.stages[st].renames).sort((a, b) => a - b))
+    );
+    byFilePerStage[st] = mergeByFileSnapshots(b1Raw.map((r) => r.stages[st]));
+  }
+  const b1TotalLatency = summarizeSeries(
+    b1Raw.map((r) => r.totalLifecycleMs),
+    'layerB:b1:totalMs',
+    'layerB_real_local'
+  );
+  const b1TotalFileWritesSeries = summarizeSeries(
+    b1Raw.map((r) => r.totalFileWrites),
+    'layerB:b1:fileWrites',
+    'layerB_real_local'
+  );
+  const b1TotalFsyncsSeries = summarizeSeries(
+    b1Raw.map((r) => r.totalFsyncs),
+    'layerB:b1:fsyncs',
+    'layerB_real_local'
+  );
+  const b1TotalRenamesSeries = summarizeSeries(
+    b1Raw.map((r) => r.totalRenames),
+    'layerB:b1:renames',
+    'layerB_real_local'
+  );
+  process.stdout.write(
+    `totalMed=${b1TotalLatency.median}ms p95=${b1TotalLatency.p95}ms ` +
+      `fileWrites=${Math.round(b1TotalFileWritesSeries.median)} fsyncs=${Math.round(b1TotalFsyncsSeries.median)}\n`
+  );
+
+  // =========================================================================
+  // B3: Report-Consumption Reconciliation Latency Overhead (Stage 2 + Stage 3)
+  // =========================================================================
+  process.stdout.write(`[Layer B | 3/7] Report-consumption reconciliation overhead Stage 2+3 (N=${samples})... `);
+  const b3Raw = [];
+
+  for (let i = 0; i < samples; i++) {
+    const rt = await setupIsolatedRuntime(mods, 'gf-lb3-', { withBridge: false, withMcp: false });
+    try {
+      const parentMap = new Map();
+      const { persistParent, hooks } = createDirectParentLedgerHooks(durableMod, agentsMod, parentMap);
+      barriersMod.setBarrierHostHooks(hooks);
+
+      // Part A: Direct isolated Stage 1 / Stage 2+3 / Stage 4 breakdown with 3 real worker reports
+      const convDirect = `lb3dir${i}${crypto.randomUUID().slice(0, 6)}`;
+      const sessDirect = await storeMod.createSession({ title: `LB3 direct ${i}`, conversationId: convDirect });
+      const callerDirect = { requestId: null, conversationId: convDirect, sessionId: sessDirect.id };
+      const spawnedDirect = agentsMod.spawn({
+        caller: callerDirect,
+        workers: [
+          { label: 'RecW1', task: 't1' },
+          { label: 'RecW2', task: 't2' },
+          { label: 'RecW3', task: 't3' }
+        ]
+      });
+      const wConvs = spawnedDirect.created.map((w, idx) => {
+        const c = `lb3dw${i}_${idx}_${crypto.randomUUID().slice(0, 6)}`;
+        agentsMod.bindConversation(w.id, c, spawnedDirect.runId);
+        return c;
+      });
+      const directCallId = `lb3-direct-${i}`;
+      const directKey = mcpBridgeCallKey(convDirect, directCallId);
+      parentMap.set(directKey, {
+        key: directKey,
+        callId: directCallId,
+        conversationId: convDirect,
+        state: 'admitted',
+        mutating: false,
+        createdAt: Date.now()
+      });
+      await persistParent();
+      const docDirect = { browserId: 'lb3-browser', tab: 11, documentId: `doc-lb3-${i}`, navigationEpoch: 1 };
+      const bDirectRes = await barriersMod.persistSuspendedBarrier({
+        key: directKey,
+        callId: directCallId,
+        agentCommandId: `cmd-lb3-${i}`,
+        primeRunId: spawnedDirect.runId,
+        sessionId: sessDirect.id,
+        conversationId: convDirect,
+        slotId: SLOT_ALPHA,
+        slotGeneration: 1,
+        document: docDirect,
+        sourceAssistantTurn: { messageId: `a-lb3-${i}`, turnId: `t-lb3-${i}`, blocksSignature: 'sig-lb3' },
+        mode: 'all_terminal',
+        targets: [],
+        urgentPreempt: true,
+        coalesceMs: 0,
+        deadlineAt: Date.now() + 60_000,
+        pinnedPriorBatchKeys: []
+      });
+      if (!bDirectRes.ok) throw new Error(`LB3 direct suspend failed: ${bDirectRes.error}`);
+      for (let k = 0; k < wConvs.length; k++) {
+        await finishWorkerWithFence(agentsMod, wConvs[k], `LB3 report #${k + 1} for sample ${i}`);
+      }
+      const readyDir = await waitForCondition(
+        () => barriersMod.getBarrierByKey(directKey)?.phase === 'result_ready' && barriersMod.isBarrierWriteLaneIdle(),
+        3000,
+        1
+      );
+      if (!readyDir.matched) throw new Error('LB3 direct barrier failed to reach result_ready');
+      const readyBarrier = barriersMod.getBarrierByKey(directKey);
+      const reportIds = [...(readyBarrier.resultPayload?.peekedMessageIds ?? [])];
+      if (reportIds.length !== 3) throw new Error(`LB3 expected 3 peeked reports, got ${reportIds.length}`);
+      await durableMod.flushDurable();
+
+      // Stage 1 isolated: commitParentCompleted with deliveryWitness (status: 'pending')
+      const witness = {
+        parentKey: directKey,
+        callId: directCallId,
+        barrierId: readyBarrier.barrierId,
+        sessionId: sessDirect.id,
+        conversationId: convDirect,
+        primeRunId: spawnedDirect.runId,
+        agentCommandId: readyBarrier.agentCommandId,
+        sourceAssistantTurn: structuredClone(readyBarrier.sourceAssistantTurn),
+        slotId: SLOT_ALPHA,
+        slotGeneration: 1,
+        document: docDirect,
+        deliveryAttemptId: `att-lb3-dir-${i}`,
+        payloadSha256: readyBarrier.resultPayload.canonicalPayloadSha256,
+        acceptedUserMessageId: `u-lb3-dir-${i}`,
+        deliveredAt: Date.now(),
+        deliveredReportIds: reportIds
+      };
+      globalThis.__GF_FS_COUNTERS__ = freshFsCounters();
+      const tSt1 = performance.now();
+      const st1Res = await hooks.commitParentCompleted(
+        directKey,
+        { status: 200, body: { ok: true, content: readyBarrier.resultPayload.content } },
+        {
+          completionKind: 'barrier_delivered',
+          completionId: witness.deliveryAttemptId,
+          deliveryWitness: witness,
+          consumptionReconciliation: { status: 'pending', unresolvedReportIds: [...reportIds] }
+        }
+      );
+      const stage1Ms = performance.now() - tSt1;
+      const stage1Fs = cloneFsCounters(globalThis.__GF_FS_COUNTERS__);
+      if (!st1Res.committed) throw new Error('LB3 Stage 1 parent commit failed');
+
+      // Stage 2 + Stage 3 isolated: reconcilePendingDeliveryWitnessNow
+      globalThis.__GF_FS_COUNTERS__ = freshFsCounters();
+      const tSt23 = performance.now();
+      const recOutcome = await barriersMod.reconcilePendingDeliveryWitnessNow(directKey, witness);
+      const stage2And3Ms = performance.now() - tSt23;
+      const stage2And3Fs = cloneFsCounters(globalThis.__GF_FS_COUNTERS__);
+      if (!recOutcome.reconciled || recOutcome.consumedNow !== 3 || !recOutcome.persisted) {
+        throw new Error(`LB3 Stage 2+3 reconciliation failed: ${JSON.stringify(recOutcome)}`);
+      }
+
+      // Stage 4 isolated: sidecar cleanup via boot reconciliation (since parent is now terminal completed)
+      globalThis.__GF_FS_COUNTERS__ = freshFsCounters();
+      const tSt4 = performance.now();
+      await barriersMod.reconcileBarriersWithParentLedger(parentMap);
+      const stage4Ms = performance.now() - tSt4;
+      const stage4Fs = cloneFsCounters(globalThis.__GF_FS_COUNTERS__);
+
+      // Part B: Paired confirmBarrierDeliveryNow (0 reports vs 3 reports, alternating order!)
+      const runConfirmTrial = async (numReports) => {
+        const conv = `lb3p${numReports}_${i}_${crypto.randomUUID().slice(0, 5)}`;
+        const sess = await storeMod.createSession({ title: `LB3 paired ${numReports}`, conversationId: conv });
+        const caller = { requestId: null, conversationId: conv, sessionId: sess.id };
+        let runId = `run-lb3-${numReports}-${i}`;
+        const localWConvs = [];
+        if (numReports > 0) {
+          const sp = agentsMod.spawn({
+            caller,
+            workers: Array.from({ length: numReports }, (_, k) => ({ label: `PW${k}`, task: `task ${k}` }))
+          });
+          runId = sp.runId;
+          sp.created.forEach((w, k) => {
+            const wc = `lb3pw${numReports}_${i}_${k}_${crypto.randomUUID().slice(0, 5)}`;
+            agentsMod.bindConversation(w.id, wc, runId);
+            localWConvs.push(wc);
+          });
+        }
+        const cid = `lb3-pair-${numReports}-${i}`;
+        const key = mcpBridgeCallKey(conv, cid);
+        parentMap.set(key, { key, callId: cid, conversationId: conv, state: 'admitted', mutating: false, createdAt: Date.now() });
+        await persistParent();
+        const doc = { browserId: 'lb3-browser', tab: 12 + numReports, documentId: `doc-${cid}`, navigationEpoch: 1 };
+        const srcMsgId = `a-src-${cid}`;
+        const bRes = await barriersMod.persistSuspendedBarrier({
+          key,
+          callId: cid,
+          agentCommandId: `cmd-${cid}`,
+          primeRunId: runId,
+          sessionId: sess.id,
+          conversationId: conv,
+          slotId: SLOT_ALPHA,
+          slotGeneration: 1,
+          document: doc,
+          sourceAssistantTurn: { messageId: srcMsgId, turnId: `t-${cid}`, blocksSignature: 'sig' },
+          mode: 'all_terminal',
+          targets: [],
+          urgentPreempt: true,
+          coalesceMs: 0,
+          deadlineAt: Date.now() + 60_000,
+          pinnedPriorBatchKeys: []
+        });
+        if (!bRes.ok) throw new Error(`LB3 paired suspend(${numReports}) failed: ${bRes.error}`);
+        for (let k = 0; k < localWConvs.length; k++) {
+          await finishWorkerWithFence(agentsMod, localWConvs[k], `Paired report ${k}`);
+        }
+        const rdy = await waitForCondition(
+          () => barriersMod.getBarrierByKey(key)?.phase === 'result_ready' && barriersMod.isBarrierWriteLaneIdle(),
+          3000,
+          1
+        );
+        if (!rdy.matched) throw new Error(`LB3 paired(${numReports}) did not reach result_ready`);
+        const bar = barriersMod.getBarrierByKey(key);
+        const payloadText = JSON.stringify(bar.resultPayload);
+        const anchor = `anchor-${cid}`;
+        const attemptId = `att-${cid}`;
+        const armed = await barriersMod.armBarrierDeliveryIntentNow({
+          barrierId: bar.barrierId,
+          conversationId: conv,
+          slotId: SLOT_ALPHA,
+          slotGeneration: 1,
+          document: doc,
+          deliveryAttemptId: attemptId,
+          payloadText,
+          priorRowAnchorId: anchor,
+          observedPriorAssistantId: srcMsgId,
+          requireStrictProof: true
+        });
+        if (!armed.authorized) throw new Error(`LB3 paired(${numReports}) arm failed: ${armed.reason}`);
+        await durableMod.flushDurable();
+
+        globalThis.__GF_FS_COUNTERS__ = freshFsCounters();
+        const t0 = performance.now();
+        const conf = await barriersMod.confirmBarrierDeliveryNow({
+          barrierId: bar.barrierId,
+          conversationId: conv,
+          deliveryAttemptId: attemptId,
+          acceptedUserMessageId: `u-ack-${cid}`,
+          observedPayloadSha256: armed.payloadSha256,
+          observedPriorUserRowId: anchor,
+          document: doc
+        });
+        const elapsedMs = performance.now() - t0;
+        const fsSnap = cloneFsCounters(globalThis.__GF_FS_COUNTERS__);
+        if (!conf.ok || conf.consumedMessages !== numReports) {
+          throw new Error(`LB3 paired(${numReports}) confirm failed: ${JSON.stringify(conf)}`);
+        }
+        return { elapsedMs: roundNum(elapsedMs, 3), fs: fsSnap };
+      };
+
+      let res0;
+      let res3;
+      if (i % 2 === 0) {
+        res0 = await runConfirmTrial(0);
+        res3 = await runConfirmTrial(3);
+      } else {
+        res3 = await runConfirmTrial(3);
+        res0 = await runConfirmTrial(0);
+      }
+
+      b3Raw.push({
+        sampleIndex: i,
+        order: i % 2 === 0 ? '0_then_3' : '3_then_0',
+        isolatedStages: {
+          stage1_parent_commit: {
+            latencyMs: roundNum(stage1Ms, 3),
+            fileWrites: stage1Fs.fileWrites,
+            fsyncs: stage1Fs.fsync,
+            renames: stage1Fs.rename,
+            byFile: stage1Fs.byFile
+          },
+          stage2_and_3_reconciliation: {
+            latencyMs: roundNum(stage2And3Ms, 3),
+            fileWrites: stage2And3Fs.fileWrites,
+            syncedFileWrites: stage2And3Fs.syncedFileWrites,
+            unsyncedFileWrites: stage2And3Fs.unSyncedWriteFiles,
+            fsyncs: stage2And3Fs.fsync,
+            renames: stage2And3Fs.rename,
+            byFile: stage2And3Fs.byFile
+          },
+          stage4_sidecar_cleanup: {
+            latencyMs: roundNum(stage4Ms, 3),
+            fileWrites: stage4Fs.fileWrites,
+            fsyncs: stage4Fs.fsync,
+            renames: stage4Fs.rename,
+            byFile: stage4Fs.byFile
+          }
+        },
+        pairedConfirm: {
+          with0ReportsMs: res0.elapsedMs,
+          with0ReportsFileWrites: res0.fs.fileWrites,
+          with0ReportsFsyncs: res0.fs.fsync,
+          with3ReportsMs: res3.elapsedMs,
+          with3ReportsFileWrites: res3.fs.fileWrites,
+          with3ReportsFsyncs: res3.fs.fsync,
+          overheadMs: roundNum(res3.elapsedMs - res0.elapsedMs, 3),
+          extraFileWrites: res3.fs.fileWrites - res0.fs.fileWrites,
+          extraFsyncs: res3.fs.fsync - res0.fs.fsync
+        }
+      });
+    } finally {
+      globalThis.__GF_FS_COUNTERS__ = null;
+      barriersMod.setBarrierHostHooks(null);
+      await rt.teardown();
+    }
+  }
+
+  const b3IsolatedStage1Ms = summarizeSeries(
+    b3Raw.map((r) => r.isolatedStages.stage1_parent_commit.latencyMs),
+    'layerB:b3:stage1',
+    'layerB_real_local'
+  );
+  const b3IsolatedStage23Ms = summarizeSeries(
+    b3Raw.map((r) => r.isolatedStages.stage2_and_3_reconciliation.latencyMs),
+    'layerB:b3:stage23',
+    'layerB_real_local'
+  );
+  const b3IsolatedStage4Ms = summarizeSeries(
+    b3Raw.map((r) => r.isolatedStages.stage4_sidecar_cleanup.latencyMs),
+    'layerB:b3:stage4',
+    'layerB_real_local'
+  );
+  const b3Confirm0Ms = summarizeSeries(
+    b3Raw.map((r) => r.pairedConfirm.with0ReportsMs),
+    'layerB:b3:confirm0',
+    'layerB_real_local'
+  );
+  const b3Confirm3Ms = summarizeSeries(
+    b3Raw.map((r) => r.pairedConfirm.with3ReportsMs),
+    'layerB:b3:confirm3',
+    'layerB_real_local'
+  );
+  const b3PairedOverhead = summarizePairedDiff(
+    b3Raw.map((r) => r.pairedConfirm.with0ReportsMs),
+    b3Raw.map((r) => r.pairedConfirm.with3ReportsMs),
+    'layerB:b3:overhead',
+    'layerB_real_local'
+  );
+  process.stdout.write(
+    `isolatedStage2+3Med=${b3IsolatedStage23Ms.median}ms pairedOverheadMed=${b3PairedOverhead.median}ms ` +
+      `extraWrites=${Math.round(medianSorted(b3Raw.map((r) => r.pairedConfirm.extraFileWrites).sort((a, b) => a - b)))} ` +
+      `extraFsyncs=${Math.round(medianSorted(b3Raw.map((r) => r.pairedConfirm.extraFsyncs).sort((a, b) => a - b)))}\n`
+  );
+
+  // =========================================================================
+  // B4: Independent-Key Throughput vs Same-Key Contention (`withBarrierOpFence`)
+  // =========================================================================
+  const B4_K = 8;
+  process.stdout.write(`[Layer B | 4/7] Independent-key throughput vs same-key contention (K=${B4_K}, N=${samples})... `);
+  const b4Raw = [];
+
+  for (let i = 0; i < samples; i++) {
+    const rt = await setupIsolatedRuntime(mods, 'gf-lb4-', { withBridge: false, withMcp: false });
+    try {
+      const parentMap = new Map();
+      const { hooks } = createDirectParentLedgerHooks(durableMod, agentsMod, parentMap);
+      barriersMod.setBarrierHostHooks(hooks);
+
+      // 4c: Measure concurrent persistSuspendedBarrier across K=8 distinct keys (write-lane throughput)
+      const specs = Array.from({ length: B4_K }, (_, k) => {
+        const conv = `lb4-c-${i}-${k}-${crypto.randomUUID().slice(0, 6)}`;
+        const cid = `lb4-call-${k}`;
+        const key = mcpBridgeCallKey(conv, cid);
+        parentMap.set(key, { key, callId: cid, conversationId: conv, state: 'admitted', mutating: false, createdAt: Date.now() });
+        return {
+          key,
+          callId: cid,
+          conversationId: conv,
+          doc: { browserId: 'lb4-browser', tab: 100 + k, documentId: `doc-${k}`, navigationEpoch: 1 }
+        };
+      });
+
+      globalThis.__GF_FS_COUNTERS__ = freshFsCounters();
+      const tWriteLane = performance.now();
+      const persisted = await Promise.all(
+        specs.map((s, k) =>
+          barriersMod.persistSuspendedBarrier({
+            key: s.key,
+            callId: s.callId,
+            agentCommandId: `cmd-lb4-${k}`,
+            primeRunId: `run-lb4-${k}`,
+            sessionId: `sess-lb4-${k}`,
+            conversationId: s.conversationId,
+            slotId: SLOT_ALPHA,
+            slotGeneration: 1,
+            document: s.doc,
+            sourceAssistantTurn: { messageId: null, turnId: null, blocksSignature: null },
+            mode: 'all_terminal',
+            targets: [],
+            urgentPreempt: true,
+            coalesceMs: 0,
+            deadlineAt: Date.now() + 60_000,
+            pinnedPriorBatchKeys: []
+          })
+        )
+      );
+      const writeLaneTotalMs = performance.now() - tWriteLane;
+      const writeLaneFs = cloneFsCounters(globalThis.__GF_FS_COUNTERS__);
+      if (!persisted.every((p) => p.ok)) throw new Error('LB4 persistSuspendedBarrier failed');
+
+      // Wait until all K barriers reach result_ready & write lane is idle
+      const allReady = await waitForCondition(
+        () =>
+          specs.every((s) => barriersMod.getBarrierByKey(s.key)?.phase === 'result_ready') &&
+          barriersMod.isBarrierWriteLaneIdle(),
+        4000,
+        1
+      );
+      if (!allReady.matched) throw new Error('LB4 barriers did not reach result_ready');
+      const liveBarriers = specs.map((s) => ({ spec: s, barrier: barriersMod.getBarrierByKey(s.key) }));
+
+      // 4a: Claim throughput (K distinct keys in parallel vs K concurrent claims on same key)
+      const runDistinctClaims = async () => {
+        const t0 = performance.now();
+        const res = await Promise.all(
+          liveBarriers.map(({ spec, barrier }) =>
+            barriersMod.claimBarrierForDeliveryNow({
+              barrierId: barrier.barrierId,
+              conversationId: spec.conversationId,
+              slotId: SLOT_ALPHA,
+              slotGeneration: 1,
+              document: spec.doc
+            })
+          )
+        );
+        const dt = performance.now() - t0;
+        if (!res.every((r) => r.ok)) throw new Error('LB4 distinct claim failed');
+        return dt;
+      };
+      const runSameKeyClaims = async () => {
+        const target = liveBarriers[0];
+        const t0 = performance.now();
+        const res = await Promise.all(
+          Array.from({ length: B4_K }, () =>
+            barriersMod.claimBarrierForDeliveryNow({
+              barrierId: target.barrier.barrierId,
+              conversationId: target.spec.conversationId,
+              slotId: SLOT_ALPHA,
+              slotGeneration: 1,
+              document: target.spec.doc
+            })
+          )
+        );
+        const dt = performance.now() - t0;
+        if (!res.every((r) => r.ok)) throw new Error('LB4 same-key claim failed');
+        return dt;
+      };
+
+      // 4b: Direct withBarrierOpFence parallel distinct keys vs same-key serialization over real durable read
+      const runDistinctFenceIo = async () => {
+        let inFlight = 0;
+        let maxConcurrent = 0;
+        const perOpMs = [];
+        const t0 = performance.now();
+        await Promise.all(
+          specs.map((s) => {
+            const opStart = performance.now();
+            return barriersMod.withBarrierOpFence(s.key, async () => {
+              inFlight += 1;
+              if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+              await durableMod.readDurable(barriersMod.MCP_BRIDGE_BARRIERS_STATE);
+              inFlight -= 1;
+              perOpMs.push(performance.now() - opStart);
+            });
+          })
+        );
+        return { totalMs: performance.now() - t0, maxConcurrent, meanOpMs: perOpMs.reduce((a, b) => a + b, 0) / perOpMs.length };
+      };
+      const runSameKeyFenceIo = async () => {
+        let inFlight = 0;
+        let maxConcurrent = 0;
+        const perOpMs = [];
+        const sharedKey = specs[0].key;
+        const t0 = performance.now();
+        await Promise.all(
+          Array.from({ length: B4_K }, () => {
+            const opStart = performance.now();
+            return barriersMod.withBarrierOpFence(sharedKey, async () => {
+              inFlight += 1;
+              if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+              await durableMod.readDurable(barriersMod.MCP_BRIDGE_BARRIERS_STATE);
+              inFlight -= 1;
+              perOpMs.push(performance.now() - opStart);
+            });
+          })
+        );
+        return { totalMs: performance.now() - t0, maxConcurrent, meanOpMs: perOpMs.reduce((a, b) => a + b, 0) / perOpMs.length };
+      };
+
+      let distinctClaimMs;
+      let sameKeyClaimMs;
+      let distinctFence;
+      let sameKeyFence;
+      if (i % 2 === 0) {
+        distinctClaimMs = await runDistinctClaims();
+        sameKeyClaimMs = await runSameKeyClaims();
+        distinctFence = await runDistinctFenceIo();
+        sameKeyFence = await runSameKeyFenceIo();
+      } else {
+        sameKeyClaimMs = await runSameKeyClaims();
+        distinctClaimMs = await runDistinctClaims();
+        sameKeyFence = await runSameKeyFenceIo();
+        distinctFence = await runDistinctFenceIo();
+      }
+
+      b4Raw.push({
+        sampleIndex: i,
+        k: B4_K,
+        writeLaneTotalMs: roundNum(writeLaneTotalMs, 3),
+        writeLaneOpsPerSec: roundNum(writeLaneTotalMs > 0 ? (B4_K * 1000) / writeLaneTotalMs : 0, 2),
+        writeLaneFsyncs: writeLaneFs.fsync,
+        distinctClaimTotalMs: roundNum(distinctClaimMs, 3),
+        distinctClaimOpsPerSec: roundNum(distinctClaimMs > 0 ? (B4_K * 1000) / distinctClaimMs : 0, 2),
+        sameKeyClaimTotalMs: roundNum(sameKeyClaimMs, 3),
+        sameKeyClaimOpsPerSec: roundNum(sameKeyClaimMs > 0 ? (B4_K * 1000) / sameKeyClaimMs : 0, 2),
+        distinctFenceTotalMs: roundNum(distinctFence.totalMs, 3),
+        distinctFenceMeanOpMs: roundNum(distinctFence.meanOpMs, 3),
+        distinctFenceOpsPerSec: roundNum(distinctFence.totalMs > 0 ? (B4_K * 1000) / distinctFence.totalMs : 0, 2),
+        maxConcurrentDistinctKeys: distinctFence.maxConcurrent,
+        sameKeyFenceTotalMs: roundNum(sameKeyFence.totalMs, 3),
+        sameKeyFenceMeanOpMs: roundNum(sameKeyFence.meanOpMs, 3),
+        sameKeyFenceOpsPerSec: roundNum(sameKeyFence.totalMs > 0 ? (B4_K * 1000) / sameKeyFence.totalMs : 0, 2),
+        maxConcurrentSameKey: sameKeyFence.maxConcurrent
+      });
+    } finally {
+      globalThis.__GF_FS_COUNTERS__ = null;
+      barriersMod.setBarrierHostHooks(null);
+      await rt.teardown();
+    }
+  }
+
+  const b4DistinctFenceMs = summarizeSeries(b4Raw.map((r) => r.distinctFenceTotalMs), 'layerB:b4:distFenceMs', 'layerB_real_local');
+  const b4SameKeyFenceMs = summarizeSeries(b4Raw.map((r) => r.sameKeyFenceTotalMs), 'layerB:b4:sameFenceMs', 'layerB_real_local');
+  const b4FenceContentionDiff = summarizePairedDiff(
+    b4Raw.map((r) => r.distinctFenceTotalMs),
+    b4Raw.map((r) => r.sameKeyFenceTotalMs),
+    'layerB:b4:fenceContentionDiff',
+    'layerB_real_local'
+  );
+  const b4WriteLaneOpsSec = summarizeSeries(b4Raw.map((r) => r.writeLaneOpsPerSec), 'layerB:b4:writeOpsSec', 'layerB_real_local');
+  const b4DistinctOpsSec = summarizeSeries(b4Raw.map((r) => r.distinctFenceOpsPerSec), 'layerB:b4:distOpsSec', 'layerB_real_local');
+  const b4SameKeyOpsSec = summarizeSeries(b4Raw.map((r) => r.sameKeyFenceOpsPerSec), 'layerB:b4:sameOpsSec', 'layerB_real_local');
+  const b4SameKeyStrictlySerialized = b4Raw.every((r) => r.maxConcurrentSameKey === 1);
+  const b4DistinctKeysRanInParallel = b4Raw.some((r) => r.maxConcurrentDistinctKeys > 1);
+  process.stdout.write(
+    `distinctFenceMed=${b4DistinctFenceMs.median}ms (${b4DistinctOpsSec.median} ops/s) ` +
+      `sameKeyFenceMed=${b4SameKeyFenceMs.median}ms (${b4SameKeyOpsSec.median} ops/s) ` +
+      `strictSameKeySerial=${b4SameKeyStrictlySerialized}\n`
+  );
+
+  // =========================================================================
+  // B5: Wake Latency & Idle Coalescing Latency
+  // =========================================================================
+  process.stdout.write(`[Layer B | 5/7] Wake latency & idle coalescing latency (N=${samples})... `);
+  const b5Raw = [];
+  const B5_COALESCE_WINDOW_MS = 120;
+
+  for (let i = 0; i < samples; i++) {
+    const rt = await setupIsolatedRuntime(mods, 'gf-lb5-', { withBridge: false, withMcp: false });
+    try {
+      const waitChangeResolvers = new Map();
+      const parentMap = new Map();
+      const { hooks } = createDirectParentLedgerHooks(durableMod, agentsMod, parentMap);
+      barriersMod.setBarrierHostHooks({
+        ...hooks,
+        onBarrierChanged: (convId) => {
+          const fn = waitChangeResolvers.get(convId);
+          if (fn) fn();
+        }
+      });
+
+      const waitForResultReadyEvent = (convId, barrierId, timeoutMs = 3000) =>
+        new Promise((resolve, reject) => {
+          if (barriersMod.getBarrierById(barrierId)?.phase === 'result_ready') {
+            resolve(performance.now());
+            return;
+          }
+          const timer = setTimeout(() => {
+            waitChangeResolvers.delete(convId);
+            reject(new Error(`B5 barrier ${barrierId} timed out waiting for result_ready`));
+          }, timeoutMs);
+          waitChangeResolvers.set(convId, () => {
+            if (barriersMod.getBarrierById(barrierId)?.phase === 'result_ready') {
+              clearTimeout(timer);
+              waitChangeResolvers.delete(convId);
+              resolve(performance.now());
+            }
+          });
+        });
+
+      const setupBarrierCase = async (tag, workerCount, mode, coalesceMs) => {
+        const conv = `lb5-${tag}-${i}-${crypto.randomUUID().slice(0, 5)}`;
+        const sess = await storeMod.createSession({ title: `LB5 ${tag}`, conversationId: conv });
+        const caller = { requestId: null, conversationId: conv, sessionId: sess.id };
+        const sp = agentsMod.spawn({
+          caller,
+          workers: Array.from({ length: workerCount }, (_, k) => ({ label: `${tag}W${k}`, task: 't' }))
+        });
+        const wConvs = sp.created.map((w, k) => {
+          const wc = `lb5w-${tag}-${i}-${k}-${crypto.randomUUID().slice(0, 5)}`;
+          agentsMod.bindConversation(w.id, wc, sp.runId);
+          return wc;
+        });
+        const cid = `lb5-call-${tag}-${i}`;
+        const key = mcpBridgeCallKey(conv, cid);
+        parentMap.set(key, { key, callId: cid, conversationId: conv, state: 'admitted', mutating: false, createdAt: Date.now() });
+        const res = await barriersMod.persistSuspendedBarrier({
+          key,
+          callId: cid,
+          agentCommandId: `cmd-${cid}`,
+          primeRunId: sp.runId,
+          sessionId: sess.id,
+          conversationId: conv,
+          slotId: SLOT_ALPHA,
+          slotGeneration: 1,
+          document: { browserId: 'lb5-browser', tab: 50, documentId: `doc-${cid}`, navigationEpoch: 1 },
+          sourceAssistantTurn: { messageId: null, turnId: null, blocksSignature: null },
+          mode,
+          targets: [],
+          urgentPreempt: true,
+          coalesceMs,
+          deadlineAt: Date.now() + 60_000,
+          pinnedPriorBatchKeys: []
+        });
+        if (!res.ok) throw new Error(`LB5 ${tag} suspend failed: ${res.error}`);
+        return { conv, key, barrierId: res.barrier.barrierId, wConvs };
+      };
+
+      const finishWorkerDurably = async (workerConv, reportText) => {
+        const fenced = agentsMod.fenceWorkerGenerationAdmission(workerConv);
+        const fin = agentsMod.finishWorkerConversation(workerConv, reportText);
+        if (fenced && fin && fin.report && fin.info.finishReceiptId) {
+          await agentsMod.completeWorkerGenerationClosureDurable({
+            conversationId: workerConv,
+            assignmentSeq: fenced.assignmentSeq,
+            inFlightAdmittedCount: 0,
+            unknownOutcomeCount: 0,
+            finishReceiptId: fin.info.finishReceiptId,
+            reportId: fin.report.id
+          });
+        }
+      };
+
+      // Case 5a: Single-worker fast wake (coalesceMs=750 configured, pendingWorkers=0 -> immediate bypass!)
+      const c5a = await setupBarrierCase('single', 1, 'all_terminal', 750);
+      const p5a = waitForResultReadyEvent(c5a.conv, c5a.barrierId);
+      const t5a = performance.now();
+      await finishWorkerDurably(c5a.wConvs[0], 'Single fast wake report');
+      const end5a = await p5a;
+      const singleWorkerFastWakeMs = roundNum(end5a - t5a, 3);
+      await barriersMod.cancelBarrierForConversationNow(c5a.conv, 'cancel_delivery', 'lb5_cleanup');
+
+      // Case 5b: Multi-worker coalesce window held (2 workers, mode='any', coalesceMs=120; W1 finishes, W2 stays active)
+      const c5b = await setupBarrierCase('coalesce', 2, 'any', B5_COALESCE_WINDOW_MS);
+      const p5b = waitForResultReadyEvent(c5b.conv, c5b.barrierId);
+      const t5b = performance.now();
+      await finishWorkerDurably(c5b.wConvs[0], 'W1 finished while W2 still active');
+      const end5b = await p5b;
+      const multiWorkerCoalesceWindowMs = roundNum(end5b - t5b, 3);
+      await barriersMod.cancelBarrierForConversationNow(c5b.conv, 'cancel_delivery', 'lb5_cleanup');
+
+      // Case 5c: Multi-worker burst coalesce short-circuit (2 workers, mode='any', coalesceMs=750; W2 finishes 20ms after W1)
+      const c5c = await setupBarrierCase('burst', 2, 'any', 750);
+      const p5c = waitForResultReadyEvent(c5c.conv, c5c.barrierId);
+      await finishWorkerDurably(c5c.wConvs[0], 'Burst W1 report');
+      await delay(20);
+      const t5cW2 = performance.now();
+      await finishWorkerDurably(c5c.wConvs[1], 'Burst W2 report');
+      const end5c = await p5c;
+      const burstAfterW2WakeMs = roundNum(end5c - t5cW2, 3);
+      const burstCoalescedCount = barriersMod.getBarrierById(c5c.barrierId)?.resultPayload?.peekedMessageIds?.length ?? 0;
+      await barriersMod.cancelBarrierForConversationNow(c5c.conv, 'cancel_delivery', 'lb5_cleanup');
+
+      // Case 5d: Urgent preemption bypasses 750ms coalesce window while W2 stays active
+      const c5d = await setupBarrierCase('urgent', 2, 'all_terminal', 750);
+      const p5d = waitForResultReadyEvent(c5d.conv, c5d.barrierId);
+      const t5d = performance.now();
+      agentsMod.sendMessage({ conversationId: c5d.wConvs[0] }, 'prime', 'URGENT_B5_FINDING', { urgent: true });
+      const end5d = await p5d;
+      const urgentPreemptWakeMs = roundNum(end5d - t5d, 3);
+      const urgentReason = barriersMod.getBarrierById(c5d.barrierId)?.resultPayload?.wakeReason ?? null;
+      await barriersMod.cancelBarrierForConversationNow(c5d.conv, 'cancel_delivery', 'lb5_cleanup');
+
+      b5Raw.push({
+        sampleIndex: i,
+        singleWorkerFastWakeMs,
+        multiWorkerCoalesceWindowMs,
+        configuredCoalesceWindowMs: B5_COALESCE_WINDOW_MS,
+        coalesceWindowHeld: multiWorkerCoalesceWindowMs >= B5_COALESCE_WINDOW_MS - 15,
+        burstAfterW2WakeMs,
+        burstCoalescedCount,
+        urgentPreemptWakeMs,
+        urgentReason
+      });
+    } finally {
+      barriersMod.setBarrierHostHooks(null);
+      await rt.teardown();
+    }
+  }
+
+  const b5SingleFast = summarizeSeries(b5Raw.map((r) => r.singleWorkerFastWakeMs), 'layerB:b5:single', 'layerB_real_local');
+  const b5CoalesceWin = summarizeSeries(b5Raw.map((r) => r.multiWorkerCoalesceWindowMs), 'layerB:b5:coalesce', 'layerB_real_local');
+  const b5BurstShort = summarizeSeries(b5Raw.map((r) => r.burstAfterW2WakeMs), 'layerB:b5:burst', 'layerB_real_local');
+  const b5UrgentPreempt = summarizeSeries(b5Raw.map((r) => r.urgentPreemptWakeMs), 'layerB:b5:urgent', 'layerB_real_local');
+  const b5CoalesceVsSingleDiff = summarizePairedDiff(
+    b5Raw.map((r) => r.singleWorkerFastWakeMs),
+    b5Raw.map((r) => r.multiWorkerCoalesceWindowMs),
+    'layerB:b5:coalesceMinusSingle',
+    'layerB_real_local'
+  );
+  process.stdout.write(
+    `singleFastMed=${b5SingleFast.median}ms coalesce(${B5_COALESCE_WINDOW_MS}ms)Med=${b5CoalesceWin.median}ms ` +
+      `burstShortMed=${b5BurstShort.median}ms urgentMed=${b5UrgentPreempt.median}ms\n`
+  );
+
+  // =========================================================================
+  // B6: Memory / Retention Footprint (Ledger + Sidecar Serialized Bytes)
+  // =========================================================================
+  process.stdout.write(`[Layer B | 6/7] Memory & retention footprint across 1 / 8 / 32 barriers (N=${samples})... `);
+  const b6Raw = [];
+  const loadLevels = [1, 8, 32];
+
+  for (let i = 0; i < samples; i++) {
+    const rt = await setupIsolatedRuntime(mods, 'gf-lb6-', { withBridge: false, withMcp: false });
+    try {
+      const levelSnapshots = {};
+      for (const count of loadLevels) {
+        const memBefore = process.memoryUsage();
+        const calls = [];
+        const barriers = [];
+        const parentMap = new Map();
+        const now = Date.now();
+
+        for (let b = 0; b < count; b++) {
+          const conv = `lb6-conv-${count}-${b}-${crypto.randomUUID().slice(0, 6)}`;
+          const pinnedKeys = [];
+          for (let p = 0; p < 2; p++) {
+            const pcid = `prior-${b}-${p}`;
+            const pkey = mcpBridgeCallKey(conv, pcid);
+            pinnedKeys.push(pkey);
+            const pRec = {
+              key: pkey,
+              fingerprint: sha256String(`fp-${b}-${p}`),
+              callId: pcid,
+              requestId: `cosmcp_${sha256String(`req-${b}-${p}`)}`,
+              conversationId: conv,
+              state: 'completed',
+              mutating: false,
+              completedAt: now - 10_000,
+              response: {
+                status: 200,
+                body: { ok: true, content: [{ type: 'text', text: `Pinned prior tool output #${b}-${p} (${'x'.repeat(256)})` }] }
+              }
+            };
+            calls.push(pRec);
+            parentMap.set(pkey, pRec);
+          }
+          const wcid = `wait-${b}`;
+          const wkey = mcpBridgeCallKey(conv, wcid);
+          const wRec = {
+            key: wkey,
+            fingerprint: sha256String(`fp-wait-${b}`),
+            callId: wcid,
+            requestId: `cosmcp_${sha256String(`req-wait-${b}`)}`,
+            conversationId: conv,
+            state: 'admitted',
+            mutating: false,
+            createdAt: now
+          };
+          calls.push(wRec);
+          parentMap.set(wkey, wRec);
+
+          const isReady = b % 2 === 1;
+          barriers.push({
+            key: wkey,
+            barrierId: `lb6-bid-${count}-${b}`,
+            callId: wcid,
+            agentCommandId: `cmd-${b}`,
+            primeRunId: `run-${b}`,
+            sessionId: `sess-${b}`,
+            conversationId: conv,
+            slotId: SLOT_ALPHA,
+            slotGeneration: 1,
+            document: { browserId: 'lb6-browser', tab: 200 + b, documentId: `doc-${b}`, navigationEpoch: 1 },
+            sourceAssistantTurn: { messageId: `a-${b}`, turnId: `t-${b}`, blocksSignature: `sig-${b}` },
+            workerGenerations: {
+              w1: { workerId: 'w1', conversationId: `wconv-${b}-1`, commandId: `wcmd-${b}-1`, assignmentSeq: 1 },
+              w2: { workerId: 'w2', conversationId: `wconv-${b}-2`, commandId: `wcmd-${b}-2`, assignmentSeq: 1 }
+            },
+            mode: 'all_terminal',
+            targets: ['w1', 'w2'],
+            urgentPreempt: true,
+            coalesceMs: 750,
+            phase: isReady ? 'result_ready' : 'suspended',
+            createdAt: now,
+            deadlineAt: now + 600_000,
+            updatedAt: now,
+            pinnedPriorBatchKeys: pinnedKeys,
+            ...(isReady
+              ? {
+                  resultPayload: {
+                    ok: true,
+                    wakeReason: 'all_terminal',
+                    content: [{ type: 'text', text: `Coalesced worker summary for barrier ${b}: ${'r'.repeat(512)}` }],
+                    canonicalPayloadSha256: sha256String(`payload-${b}`),
+                    peekedMessageIds: [`msg-${b}-1`, `msg-${b}-2`],
+                    assembledAt: now
+                  }
+                }
+              : {})
+          });
+        }
+
+        await durableMod.writeDurableNow('mcp-bridge-calls', { version: 1, calls }, { sync: true });
+        await durableMod.writeDurableNow(
+          barriersMod.MCP_BRIDGE_BARRIERS_STATE,
+          { version: 1, savedAt: now, barriers },
+          { sync: true }
+        );
+        await barriersMod.reconcileBarriersWithParentLedger(parentMap, { deferWatchers: true });
+        const memAfter = process.memoryUsage();
+
+        const estimatedSidecarBytes = barriersMod.estimatedBarrierSidecarBytes();
+        const sidecarDiskPath = path.join(rt.dir, 'state', 'mcp-bridge-barriers.json');
+        const parentDiskPath = path.join(rt.dir, 'state', 'mcp-bridge-calls.json');
+        const sidecarDiskBytes = existsSync(sidecarDiskPath) ? statSync(sidecarDiskPath).size : 0;
+        const parentDiskBytes = existsSync(parentDiskPath) ? statSync(parentDiskPath).size : 0;
+        const activeCount = barriersMod.activeBarrierCount();
+
+        barriersMod.resetBarriersForTests();
+        const postCleanupEstimatedBytes = barriersMod.estimatedBarrierSidecarBytes();
+        const postCleanupActiveCount = barriersMod.activeBarrierCount();
+
+        levelSnapshots[`load_${count}_barriers`] = {
+          barriers: count,
+          activeCountVerified: activeCount === count,
+          estimatedSidecarBytes,
+          sidecarDiskBytes,
+          parentDiskBytes,
+          combinedDiskBytes: sidecarDiskBytes + parentDiskBytes,
+          sidecarBytesPerBarrier: roundNum(sidecarDiskBytes / count, 1),
+          parentBytesPerBarrier: roundNum(parentDiskBytes / count, 1),
+          heapDeltaKb: roundNum((memAfter.heapUsed - memBefore.heapUsed) / 1024, 2),
+          rssDeltaKb: roundNum((memAfter.rss - memBefore.rss) / 1024, 2),
+          cleanupReclaimedToZero: postCleanupActiveCount === 0 && postCleanupEstimatedBytes === 0
+        };
+      }
+      b6Raw.push({ sampleIndex: i, levels: levelSnapshots });
+    } finally {
+      await rt.teardown();
+    }
+  }
+
+  const b6SummaryByLoad = {};
+  for (const count of loadLevels) {
+    const k = `load_${count}_barriers`;
+    b6SummaryByLoad[k] = {
+      layer: 'layerB_real_local',
+      simulated: false,
+      barriers: count,
+      estimatedSidecarBytes: summarizeSeries(b6Raw.map((r) => r.levels[k].estimatedSidecarBytes), `layerB:b6:${k}:est`, 'layerB_real_local'),
+      sidecarDiskBytes: summarizeSeries(b6Raw.map((r) => r.levels[k].sidecarDiskBytes), `layerB:b6:${k}:sidecar`, 'layerB_real_local'),
+      parentDiskBytes: summarizeSeries(b6Raw.map((r) => r.levels[k].parentDiskBytes), `layerB:b6:${k}:parent`, 'layerB_real_local'),
+      combinedDiskBytes: summarizeSeries(b6Raw.map((r) => r.levels[k].combinedDiskBytes), `layerB:b6:${k}:combined`, 'layerB_real_local'),
+      sidecarBytesPerBarrierMedian: roundNum(
+        medianSorted(b6Raw.map((r) => r.levels[k].sidecarBytesPerBarrier).sort((a, b) => a - b)),
+        1
+      ),
+      heapDeltaKb: summarizeSeries(b6Raw.map((r) => r.levels[k].heapDeltaKb), `layerB:b6:${k}:heap`, 'layerB_real_local'),
+      allVerifiedAndReclaimedToZero: b6Raw.every((r) => r.levels[k].activeCountVerified && r.levels[k].cleanupReclaimedToZero)
+    };
+  }
+  process.stdout.write(
+    `sidecar1=${Math.round(b6SummaryByLoad.load_1_barriers.sidecarDiskBytes.median)}B ` +
+      `sidecar8=${Math.round(b6SummaryByLoad.load_8_barriers.sidecarDiskBytes.median)}B ` +
+      `sidecar32=${Math.round(b6SummaryByLoad.load_32_barriers.sidecarDiskBytes.median)}B\n`
+  );
+
+  // =========================================================================
+  // B7: End-to-End Proactive Error-Evidence Latency (Normal + Pathological)
+  // =========================================================================
+  process.stdout.write(`[Layer B | 7/7] End-to-end buildProactiveErrorEvidence normal + pathological (N=${samples})... `);
+  const b7Dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gf-lb7-'));
+  const b7Raw = {
+    normalSingleTsFile: [],
+    normalMultiFileTsCascade: [],
+    pathologicalDeepNestingTs: []
+  };
+
+  try {
+    const singleFx = buildSingleFileTscFixture('src/engine/worker-reconciler.ts');
+    const multiFx = buildMultiFileCascadeFixture();
+    const pathFx = buildPathologicalDeepNestingTsFixture('src/pathological/deep-nesting.ts');
+
+    const singleRoot = path.join(b7Dir, 'single');
+    await fs.mkdir(path.join(singleRoot, 'src', 'engine'), { recursive: true });
+    await fs.writeFile(path.join(singleRoot, singleFx.fileRelPath), singleFx.source, 'utf8');
+
+    const multiRoot = path.join(b7Dir, 'multi');
+    for (const f of multiFx.files) {
+      const full = path.join(multiRoot, f.rel);
+      await fs.mkdir(path.dirname(full), { recursive: true });
+      await fs.writeFile(full, f.content, 'utf8');
+    }
+    await fs.writeFile(path.join(multiRoot, '.env'), multiFx.envContent, 'utf8');
+
+    const pathRoot = path.join(b7Dir, 'pathological');
+    const pathFull = path.join(pathRoot, pathFx.relPath);
+    await fs.mkdir(path.dirname(pathFull), { recursive: true });
+    await fs.writeFile(pathFull, pathFx.source, 'utf8');
+
+    const b7Cases = [
+      { key: 'normalSingleTsFile', root: singleRoot, output: singleFx.tscOutput, fileBytes: Buffer.byteLength(singleFx.source, 'utf8') },
+      {
+        key: 'normalMultiFileTsCascade',
+        root: multiRoot,
+        output: multiFx.tscOutput,
+        fileBytes: multiFx.files.reduce((s, f) => s + Buffer.byteLength(f.content, 'utf8'), 0)
+      },
+      { key: 'pathologicalDeepNestingTs', root: pathRoot, output: pathFx.tscOutput, fileBytes: pathFx.fileBytes }
+    ];
+    const b7OrderMatrix = [
+      [0, 1, 2],
+      [1, 2, 0],
+      [2, 0, 1]
+    ];
+
+    for (let i = 0; i < samples; i++) {
+      const order = b7OrderMatrix[i % 3];
+      for (const idx of order) {
+        const c = b7Cases[idx];
+        const t0 = performance.now();
+        const res = await errorEvidenceMod.buildProactiveErrorEvidence({
+          commandOutput: c.output,
+          projectRoot: c.root,
+          virtualRoot: '/workspace'
+        });
+        const wallElapsedMs = performance.now() - t0;
+        const overshoot25 = Math.max(0, wallElapsedMs - COOPERATIVE_SLICE_BUDGET_MS);
+        const overshoot15 = Math.max(0, wallElapsedMs - errorEvidenceMod.PROACTIVE_ERROR_EVIDENCE_DEFAULTS.targetCpuMs);
+        b7Raw[c.key].push({
+          sampleIndex: i,
+          wallElapsedMs: roundNum(wallElapsedMs, 3),
+          reportedElapsedMs: roundNum(res.elapsedMs, 3),
+          overshootBeyond25msMs: roundNum(overshoot25, 3),
+          overshootBeyond15msTargetMs: roundNum(overshoot15, 3),
+          softCpuBudgetReached: res.softCpuBudgetReached === true,
+          slicesCount: res.slices.length,
+          emittedBytes: res.text ? Buffer.byteLength(res.text, 'utf8') : 0,
+          omittedReasons: [...res.omittedReasons],
+          fallbackWindowUsed: res.softCpuBudgetReached === true && res.slices.length > 0,
+          fileBytes: c.fileBytes
+        });
+      }
+    }
+  } finally {
+    await fs.rm(b7Dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+
+  const summarizeB7Class = (key, rows) => {
+    const wallStats = summarizeSeries(rows.map((r) => r.wallElapsedMs), `layerB:b7:${key}:wall`, 'layerB_real_local');
+    const repStats = summarizeSeries(rows.map((r) => r.reportedElapsedMs), `layerB:b7:${key}:reported`, 'layerB_real_local');
+    const maxWall = wallStats.max;
+    const exceed25 = rows.filter((r) => r.wallElapsedMs > COOPERATIVE_SLICE_BUDGET_MS).length;
+    const softBudgetCount = rows.filter((r) => r.softCpuBudgetReached).length;
+    const fallbackCount = rows.filter((r) => r.fallbackWindowUsed).length;
+    return {
+      layer: 'layerB_real_local',
+      simulated: false,
+      fileBytes: rows[0]?.fileBytes ?? 0,
+      cooperativeSliceBudgetMs: COOPERATIVE_SLICE_BUDGET_MS,
+      productionTargetCpuMs: errorEvidenceMod.PROACTIVE_ERROR_EVIDENCE_DEFAULTS.targetCpuMs,
+      wallElapsedMs: wallStats,
+      reportedElapsedMs: repStats,
+      worstCaseCooperativeOvershootBeyond25msMs: roundNum(Math.max(0, maxWall - COOPERATIVE_SLICE_BUDGET_MS), 3),
+      worstCaseOvershootBeyond15msTargetMs: roundNum(
+        Math.max(0, maxWall - errorEvidenceMod.PROACTIVE_ERROR_EVIDENCE_DEFAULTS.targetCpuMs),
+        3
+      ),
+      samplesExceeding25msBudgetCount: exceed25,
+      samplesExceeding25msBudgetPct: rows.length > 0 ? roundNum((exceed25 / rows.length) * 100, 2) : 0,
+      softCpuBudgetReachedCount: softBudgetCount,
+      fallbackWindowUsedCount: fallbackCount,
+      slicesProducedMin: rows.length > 0 ? Math.min(...rows.map((r) => r.slicesCount)) : 0,
+      slicesProducedMax: rows.length > 0 ? Math.max(...rows.map((r) => r.slicesCount)) : 0
+    };
+  };
+
+  const b7Summary = {
+    layer: 'layerB_real_local',
+    simulated: false,
+    cooperativeSliceBudgetMs: COOPERATIVE_SLICE_BUDGET_MS,
+    productionTargetCpuMs: errorEvidenceMod.PROACTIVE_ERROR_EVIDENCE_DEFAULTS.targetCpuMs,
+    normalSingleTsFile: summarizeB7Class('normalSingleTsFile', b7Raw.normalSingleTsFile),
+    normalMultiFileTsCascade: summarizeB7Class('normalMultiFileTsCascade', b7Raw.normalMultiFileTsCascade),
+    pathologicalDeepNestingTs: summarizeB7Class('pathologicalDeepNestingTs', b7Raw.pathologicalDeepNestingTs)
+  };
+  const b7AllMax = Math.max(
+    b7Summary.normalSingleTsFile.wallElapsedMs.max,
+    b7Summary.normalMultiFileTsCascade.wallElapsedMs.max,
+    b7Summary.pathologicalDeepNestingTs.wallElapsedMs.max
+  );
+  b7Summary.overallWorstCaseMaxMs = roundNum(b7AllMax, 3);
+  b7Summary.overallWorstCaseCooperativeOvershootBeyond25msMs = roundNum(
+    Math.max(0, b7AllMax - COOPERATIVE_SLICE_BUDGET_MS),
+    3
+  );
+  process.stdout.write(
+    `singleMed=${b7Summary.normalSingleTsFile.wallElapsedMs.median}ms ` +
+      `multiMed=${b7Summary.normalMultiFileTsCascade.wallElapsedMs.median}ms ` +
+      `pathologicalMed=${b7Summary.pathologicalDeepNestingTs.wallElapsedMs.median}ms ` +
+      `pathologicalMax=${b7Summary.pathologicalDeepNestingTs.wallElapsedMs.max}ms ` +
+      `overshoot25=${b7Summary.overallWorstCaseCooperativeOvershootBeyond25msMs}ms\n`
+  );
+
+  // Assemble Layer B summary
+  const directStageBreakdown = {
+    stage1_parent_commit: {
+      fileWrites: Math.round(medianSorted(b3Raw.map((r) => r.isolatedStages.stage1_parent_commit.fileWrites).sort((a, b) => a - b))),
+      fsyncs: Math.round(medianSorted(b3Raw.map((r) => r.isolatedStages.stage1_parent_commit.fsyncs).sort((a, b) => a - b))),
+      renames: Math.round(medianSorted(b3Raw.map((r) => r.isolatedStages.stage1_parent_commit.renames).sort((a, b) => a - b))),
+      byFile: mergeByFileSnapshots(b3Raw.map((r) => r.isolatedStages.stage1_parent_commit))
+    },
+    stage2_and_3_reconciliation: {
+      fileWrites: Math.round(medianSorted(b3Raw.map((r) => r.isolatedStages.stage2_and_3_reconciliation.fileWrites).sort((a, b) => a - b))),
+      syncedFileWrites: Math.round(medianSorted(b3Raw.map((r) => r.isolatedStages.stage2_and_3_reconciliation.syncedFileWrites).sort((a, b) => a - b))),
+      unsyncedFileWrites: Math.round(medianSorted(b3Raw.map((r) => r.isolatedStages.stage2_and_3_reconciliation.unsyncedFileWrites).sort((a, b) => a - b))),
+      fsyncs: Math.round(medianSorted(b3Raw.map((r) => r.isolatedStages.stage2_and_3_reconciliation.fsyncs).sort((a, b) => a - b))),
+      renames: Math.round(medianSorted(b3Raw.map((r) => r.isolatedStages.stage2_and_3_reconciliation.renames).sort((a, b) => a - b))),
+      byFile: mergeByFileSnapshots(b3Raw.map((r) => r.isolatedStages.stage2_and_3_reconciliation))
+    },
+    stage4_sidecar_cleanup: {
+      fileWrites: Math.round(medianSorted(b3Raw.map((r) => r.isolatedStages.stage4_sidecar_cleanup.fileWrites).sort((a, b) => a - b))),
+      fsyncs: Math.round(medianSorted(b3Raw.map((r) => r.isolatedStages.stage4_sidecar_cleanup.fsyncs).sort((a, b) => a - b))),
+      renames: Math.round(medianSorted(b3Raw.map((r) => r.isolatedStages.stage4_sidecar_cleanup.renames).sort((a, b) => a - b))),
+      byFile: mergeByFileSnapshots(b3Raw.map((r) => r.isolatedStages.stage4_sidecar_cleanup))
+    }
+  };
+
+  return {
+    summary: {
+      layer: 'layerB_real_local',
+      simulated: false,
+      samplesPerBenchmark: samples,
+      barrierFullLifecycle: {
+        layer: 'layerB_real_local',
+        simulated: false,
+        allSamplesReconciledAndQuiescent: b1Raw.every((r) => r.parentReconciled && r.quiescent),
+        totalLifecycleLatencyMs: b1TotalLatency,
+        stageLatenciesMs: b1StageLatencies
+      },
+      empiricalFileWritesAndFsyncs: {
+        layer: 'layerB_real_local',
+        simulated: false,
+        measurementMethod:
+          'Empirical runtime instrumentation of node:fs/promises (open, handle.writeFile, handle.sync, writeFile, rename); zero hardcoded fsync assumptions.',
+        fileWritesPerStage,
+        syncedFileWritesPerStage,
+        unsyncedFileWritesPerStage,
+        fsyncsPerStage,
+        renamesPerStage,
+        byFilePerStage,
+        totalFileWrites: Math.round(b1TotalFileWritesSeries.median),
+        totalSyncedFileWrites: Math.round(medianSorted(b1Raw.map((r) => r.totalSyncedFileWrites).sort((a, b) => a - b))),
+        totalUnsyncedFileWrites: Math.round(medianSorted(b1Raw.map((r) => r.totalUnsyncedFileWrites).sort((a, b) => a - b))),
+        totalFsyncs: Math.round(b1TotalFsyncsSeries.median),
+        totalRenames: Math.round(b1TotalRenamesSeries.median),
+        totalFileWritesStats: b1TotalFileWritesSeries,
+        totalFsyncsStats: b1TotalFsyncsSeries,
+        totalRenamesStats: b1TotalRenamesSeries,
+        directDeliveryConfirmStageBreakdown: directStageBreakdown
+      },
+      reportConsumptionReconciliationOverhead: {
+        layer: 'layerB_real_local',
+        simulated: false,
+        isolatedStage1ParentCommitMs: b3IsolatedStage1Ms,
+        isolatedStage2And3ReconciliationMs: b3IsolatedStage23Ms,
+        isolatedStage4SidecarCleanupMs: b3IsolatedStage4Ms,
+        isolatedStage2And3FileWrites: directStageBreakdown.stage2_and_3_reconciliation.fileWrites,
+        isolatedStage2And3Fsyncs: directStageBreakdown.stage2_and_3_reconciliation.fsyncs,
+        pairedConfirmWith0ReportsMs: b3Confirm0Ms,
+        pairedConfirmWith3ReportsMs: b3Confirm3Ms,
+        pairedStage2And3OverheadMs: b3PairedOverhead,
+        pairedExtraFileWritesMedian: Math.round(
+          medianSorted(b3Raw.map((r) => r.pairedConfirm.extraFileWrites).sort((a, b) => a - b))
+        ),
+        pairedExtraFsyncsMedian: Math.round(
+          medianSorted(b3Raw.map((r) => r.pairedConfirm.extraFsyncs).sort((a, b) => a - b))
+        )
+      },
+      independentKeyThroughputVsSameKeyContention: {
+        layer: 'layerB_real_local',
+        simulated: false,
+        concurrencyK: B4_K,
+        sameKeyStrictlySerialized: b4SameKeyStrictlySerialized,
+        distinctKeysObservedParallelExecution: b4DistinctKeysRanInParallel,
+        maxConcurrentDistinctKeysObserved: Math.max(...b4Raw.map((r) => r.maxConcurrentDistinctKeys)),
+        maxConcurrentSameKeyObserved: Math.max(...b4Raw.map((r) => r.maxConcurrentSameKey)),
+        independentKeysClaimTotalMs: summarizeSeries(b4Raw.map((r) => r.distinctClaimTotalMs), 'layerB:b4:distClaimMs', 'layerB_real_local'),
+        sameKeyClaimTotalMs: summarizeSeries(b4Raw.map((r) => r.sameKeyClaimTotalMs), 'layerB:b4:sameClaimMs', 'layerB_real_local'),
+        independentKeysFenceTotalMs: b4DistinctFenceMs,
+        sameKeyContentionFenceTotalMs: b4SameKeyFenceMs,
+        independentKeysFenceThroughputOpsPerSec: b4DistinctOpsSec,
+        sameKeyContentionFenceThroughputOpsPerSec: b4SameKeyOpsSec,
+        pairedContentionLatencyDeltaMs: b4FenceContentionDiff,
+        contentionRatioMedian:
+          b4DistinctFenceMs.median > 0 ? roundNum(b4SameKeyFenceMs.median / b4DistinctFenceMs.median, 3) : 1,
+        writeLaneSerializedThroughputOpsPerSec: b4WriteLaneOpsSec,
+        writeLaneTotalMs: summarizeSeries(b4Raw.map((r) => r.writeLaneTotalMs), 'layerB:b4:writeLaneMs', 'layerB_real_local'),
+        writeLaneFsyncsMedian: Math.round(medianSorted(b4Raw.map((r) => r.writeLaneFsyncs).sort((a, b) => a - b)))
+      },
+      wakeAndCoalescingLatency: {
+        layer: 'layerB_real_local',
+        simulated: false,
+        configuredCoalesceWindowMs: B5_COALESCE_WINDOW_MS,
+        allCoalesceWindowsHeld: b5Raw.every((r) => r.coalesceWindowHeld),
+        allBurstsCoalescedBothReports: b5Raw.every((r) => r.burstCoalescedCount === 2),
+        allUrgentPreemptionsClassified: b5Raw.every((r) => r.urgentReason === 'urgent_action_required'),
+        singleWorkerFastWakeMs: b5SingleFast,
+        multiWorkerCoalesceWindowMs: b5CoalesceWin,
+        multiWorkerBurstCoalesceShortCircuitMs: b5BurstShort,
+        urgentPreemptWakeMs: b5UrgentPreempt,
+        pairedCoalesceMinusSingleFastMs: b5CoalesceVsSingleDiff
+      },
+      memoryAndRetentionFootprint: {
+        layer: 'layerB_real_local',
+        simulated: false,
+        byLoadLevel: b6SummaryByLoad
+      },
+      proactiveErrorEvidenceEndToEnd: b7Summary
+    },
+    rawSamples: {
+      barrierFullLifecycle: b1Raw,
+      reportConsumptionReconciliationOverhead: b3Raw,
+      independentKeyThroughputVsSameKeyContention: b4Raw,
+      wakeAndCoalescingLatency: b5Raw,
+      memoryAndRetentionFootprint: b6Raw,
+      proactiveErrorEvidenceEndToEnd: b7Raw
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Layer C: Objective Compiler-Verified Task Correctness (W07 & W08 Real `tsc`)
+// ---------------------------------------------------------------------------
+
+function applyPatchWithinExtractedSlices(fileContent, fileSlices, replacements) {
+  const lines = fileContent.split(/\r?\n/);
+  const appliedPatches = [];
+
+  for (const rep of replacements) {
+    let matchedLineNo = null;
+    for (const slice of fileSlices) {
+      const start = Math.max(1, slice.startLine);
+      const end = Math.min(lines.length, slice.endLine);
+      for (let ln = start; ln <= end; ln++) {
+        if (lines[ln - 1].includes(rep.find)) {
+          lines[ln - 1] = lines[ln - 1].replace(rep.find, rep.replace);
+          matchedLineNo = ln;
+          break;
+        }
+      }
+      if (matchedLineNo !== null) break;
+    }
+    if (matchedLineNo === null) {
+      return { ok: false, reason: `target_not_inside_extracted_slices:${rep.find}`, appliedPatches };
+    }
+    appliedPatches.push({ line: matchedLineNo, find: rep.find, replace: rep.replace });
+  }
+
+  return { ok: true, patchedContent: lines.join('\n'), appliedPatches };
+}
+
+async function runLayerCObjectiveTaskCorrectness(mods, samples) {
+  const { errorEvidenceMod, outlineMod } = mods;
+
+  // =========================================================================
+  // Layer C — W07: Single-File Type Mismatch (real tsc --noEmit before & after)
+  // =========================================================================
+  process.stdout.write(`[Layer C | W07] Objective tsc --noEmit verification single-file type mismatch (N=${samples})... `);
+  const w07Raw = [];
+
+  for (let i = 0; i < samples; i++) {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gf-lc-w07-'));
+    try {
+      const fx = buildSingleFileTscFixture('src/engine/worker-reconciler.ts');
+      const fullPath = path.join(dir, fx.fileRelPath);
+      await fs.mkdir(path.dirname(fullPath), { recursive: true });
+      await fs.writeFile(path.join(dir, 'tsconfig.json'), makeTempTsConfig(), 'utf8');
+      await fs.writeFile(fullPath, fx.source, 'utf8');
+
+      const beforeTsc = runRealTsc(dir);
+      const beforeFailedWithExpectedCode =
+        beforeTsc.exitCode !== 0 && beforeTsc.uniqueDiagnosticCodes.includes('TS2322');
+
+      const tEv = performance.now();
+      const evidence = await errorEvidenceMod.buildProactiveErrorEvidence({
+        commandOutput: beforeTsc.output,
+        projectRoot: dir,
+        virtualRoot: '/workspace'
+      });
+      const evidenceMs = performance.now() - tEv;
+
+      const expectedVp = `/workspace/${fx.fileRelPath}`;
+      const fileSlices = evidence.slices.filter((s) => s.virtualPath === expectedVp);
+      const sym = outlineMod.extractEnclosingSymbolRanges(expectedVp, fx.source, [fx.errorLine]);
+      const extractedCoversErrorLine = fileSlices.some((s) => fx.errorLine >= s.startLine && fx.errorLine <= s.endLine);
+      const extractedExactFunction =
+        fileSlices.length === 1 &&
+        fileSlices[0].startLine === fx.fnStartLine &&
+        fileSlices[0].endLine === fx.fnEndLine &&
+        sym?.symbolKind === 'FunctionDeclaration';
+
+      const patch = applyPatchWithinExtractedSlices(fx.source, fileSlices, [
+        {
+          find: 'const expectedNumber: number = label;',
+          replace: 'const expectedNumber: number = normalizedSeq + label.length;'
+        }
+      ]);
+      if (patch.ok) {
+        await fs.writeFile(fullPath, patch.patchedContent, 'utf8');
+      }
+
+      const afterTsc = runRealTsc(dir);
+      const afterCompiledZeroErrors = afterTsc.exitCode === 0 && afterTsc.diagnosticCodes.length === 0;
+      const passed =
+        beforeFailedWithExpectedCode &&
+        extractedCoversErrorLine &&
+        extractedExactFunction &&
+        patch.ok &&
+        afterCompiledZeroErrors;
+
+      w07Raw.push({
+        sampleIndex: i,
+        passed,
+        beforeTscExitCode: beforeTsc.exitCode,
+        beforeDiagnosticCodes: beforeTsc.uniqueDiagnosticCodes,
+        beforeTscMs: beforeTsc.elapsedMs,
+        proactiveEvidenceMs: roundNum(evidenceMs, 3),
+        extractedVirtualPaths: evidence.slices.map((s) => s.virtualPath),
+        extractedLineRanges: fileSlices.map((s) => ({ startLine: s.startLine, endLine: s.endLine })),
+        enclosingSymbolKind: sym?.symbolKind ?? null,
+        extractedCoversErrorLine,
+        extractedExactFunction,
+        patchAppliedInsideSlice: patch.ok,
+        patchedLines: patch.appliedPatches.map((p) => p.line),
+        afterTscExitCode: afterTsc.exitCode,
+        afterDiagnosticCodes: afterTsc.uniqueDiagnosticCodes,
+        afterTscMs: afterTsc.elapsedMs
+      });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+  const w07PassedCount = w07Raw.filter((r) => r.passed).length;
+  process.stdout.write(
+    `pass=${w07PassedCount}/${samples} beforeCodes=[${w07Raw[0]?.beforeDiagnosticCodes.join(',')}] ` +
+      `afterExit=${w07Raw[0]?.afterTscExitCode}\n`
+  );
+
+  // =========================================================================
+  // Layer C — W08: Multi-File Import/Interface Cascade (real tsc --noEmit)
+  // =========================================================================
+  process.stdout.write(`[Layer C | W08] Objective tsc --noEmit verification multi-file import/interface cascade (N=${samples})... `);
+  const w08Raw = [];
+
+  for (let i = 0; i < samples; i++) {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gf-lc-w08-'));
+    try {
+      const proj = buildLayerCW08MultiFileProject();
+      await fs.writeFile(path.join(dir, 'tsconfig.json'), makeTempTsConfig(), 'utf8');
+      for (const f of proj.files) {
+        const full = path.join(dir, f.rel);
+        await fs.mkdir(path.dirname(full), { recursive: true });
+        await fs.writeFile(full, f.content, 'utf8');
+      }
+
+      const beforeTsc = runRealTsc(dir);
+      const beforeHasAllExpectedCodes =
+        beforeTsc.exitCode !== 0 &&
+        proj.expectedDiagnosticCodes.every((code) => beforeTsc.uniqueDiagnosticCodes.includes(code));
+
+      const tEv = performance.now();
+      const evidence = await errorEvidenceMod.buildProactiveErrorEvidence({
+        commandOutput: beforeTsc.output,
+        projectRoot: dir,
+        virtualRoot: '/workspace'
+      });
+      const evidenceMs = performance.now() - tEv;
+
+      const parsedDiags = errorEvidenceMod.parseCompilerDiagnostics(beforeTsc.output);
+      const extractedUniquePaths = [...new Set(evidence.slices.map((s) => s.virtualPath))].sort();
+      const expectedExtractedPaths = proj.expectedBrokenFiles.map((rel) => `/workspace/${rel}`).sort();
+      const all4BrokenFilesExtracted =
+        extractedUniquePaths.length === expectedExtractedPaths.length &&
+        expectedExtractedPaths.every((p) => extractedUniquePaths.includes(p));
+
+      let allDiagLinesCoveredBySlices = parsedDiags.length > 0;
+      for (const d of parsedDiags) {
+        const normRel = d.rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
+        const vp = `/workspace/${normRel}`;
+        const slicesForFile = evidence.slices.filter((s) => s.virtualPath === vp);
+        if (!slicesForFile.some((s) => d.line >= s.startLine && d.line <= s.endLine)) {
+          allDiagLinesCoveredBySlices = false;
+        }
+      }
+
+      // Apply genuine deterministic fixes STRICTLY inside the line slices returned by buildProactiveErrorEvidence
+      const filePatches = [
+        {
+          rel: 'src/mod/contracts.ts',
+          replacements: [{ find: 'const score: number = tag;', replace: 'const score: number = receipt.assignmentSeq + tag.length;' }]
+        },
+        {
+          rel: 'src/mod/service_1.ts',
+          replacements: [
+            { find: 'formatReceiptTag } from', replace: 'buildReceiptTag } from' },
+            { find: 'formatReceiptTag(receipt)', replace: 'buildReceiptTag(receipt)' }
+          ]
+        },
+        {
+          rel: 'src/mod/service_2.ts',
+          replacements: [{ find: 'const code: number = r.statusCode;', replace: 'const code: number = r.assignmentSeq;' }]
+        },
+        {
+          rel: 'src/mod/service_3.ts',
+          replacements: [{ find: "return labels.join(',');", replace: 'return labels.length + receipts.reduce((s, r) => s + r.assignmentSeq, 0);' }]
+        }
+      ];
+
+      let allPatchesInsideSlices = true;
+      const patchTrace = {};
+      for (const fp of filePatches) {
+        const vp = `/workspace/${fp.rel}`;
+        const slicesForFile = evidence.slices.filter((s) => s.virtualPath === vp);
+        const full = path.join(dir, fp.rel);
+        const currentContent = await fs.readFile(full, 'utf8');
+        const patched = applyPatchWithinExtractedSlices(currentContent, slicesForFile, fp.replacements);
+        patchTrace[fp.rel] = {
+          ok: patched.ok,
+          patchedLines: patched.appliedPatches.map((p) => p.line),
+          sliceRanges: slicesForFile.map((s) => ({ startLine: s.startLine, endLine: s.endLine }))
+        };
+        if (!patched.ok) {
+          allPatchesInsideSlices = false;
+        } else {
+          await fs.writeFile(full, patched.patchedContent, 'utf8');
+        }
+      }
+
+      const afterTsc = runRealTsc(dir);
+      const afterCompiledZeroErrors = afterTsc.exitCode === 0 && afterTsc.diagnosticCodes.length === 0;
+      const passed =
+        beforeHasAllExpectedCodes &&
+        all4BrokenFilesExtracted &&
+        allDiagLinesCoveredBySlices &&
+        allPatchesInsideSlices &&
+        afterCompiledZeroErrors;
+
+      w08Raw.push({
+        sampleIndex: i,
+        passed,
+        beforeTscExitCode: beforeTsc.exitCode,
+        beforeDiagnosticCodes: beforeTsc.uniqueDiagnosticCodes,
+        beforeDiagnosticCount: beforeTsc.diagnosticCodes.length,
+        beforeTscMs: beforeTsc.elapsedMs,
+        proactiveEvidenceMs: roundNum(evidenceMs, 3),
+        emittedBytes: evidence.text ? Buffer.byteLength(evidence.text, 'utf8') : 0,
+        extractedUniquePaths,
+        all4BrokenFilesExtracted,
+        allDiagLinesCoveredBySlices,
+        allPatchesInsideSlices,
+        patchTrace,
+        afterTscExitCode: afterTsc.exitCode,
+        afterDiagnosticCodes: afterTsc.uniqueDiagnosticCodes,
+        afterTscMs: afterTsc.elapsedMs
+      });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+  const w08PassedCount = w08Raw.filter((r) => r.passed).length;
+  process.stdout.write(
+    `pass=${w08PassedCount}/${samples} beforeCodes=[${w08Raw[0]?.beforeDiagnosticCodes.join(',')}] ` +
+      `afterExit=${w08Raw[0]?.afterTscExitCode}\n`
+  );
+
+  const summarizeLayerC = (id, rows) => {
+    const passedCount = rows.filter((r) => r.passed).length;
+    return {
+      layer: 'layerC_objective_tsc',
+      simulated: false,
+      workloadId: id,
+      samples: rows.length,
+      passedCount,
+      objectiveCompilerPassRate: rows.length > 0 ? roundNum(passedCount / rows.length, 4) : 0,
+      allSamplesCompilerVerified: passedCount === rows.length && rows.length > 0,
+      beforeFixAllNonZero: rows.every((r) => r.beforeTscExitCode !== 0),
+      beforeFixDiagnosticCodes: rows[0]?.beforeDiagnosticCodes ?? [],
+      afterFixAllExitZero: rows.every((r) => r.afterTscExitCode === 0 && r.afterDiagnosticCodes.length === 0),
+      proactiveEvidenceMs: summarizeSeries(rows.map((r) => r.proactiveEvidenceMs), `layerC:${id}:evMs`, 'layerC_objective_tsc'),
+      beforeTscMs: summarizeSeries(rows.map((r) => r.beforeTscMs), `layerC:${id}:beforeTsc`, 'layerC_objective_tsc'),
+      afterTscMs: summarizeSeries(rows.map((r) => r.afterTscMs), `layerC:${id}:afterTsc`, 'layerC_objective_tsc'),
+      sampleVerificationProof: rows[0] ?? null
+    };
+  };
+
+  const w07Summary = summarizeLayerC('W07_single_file_type_mismatch', w07Raw);
+  const w08Summary = summarizeLayerC('W08_multi_file_import_interface_cascade', w08Raw);
+
+  return {
+    summary: {
+      layer: 'layerC_objective_tsc',
+      simulated: false,
+      compiler: 'node node_modules/typescript/bin/tsc --noEmit',
+      samplesPerWorkload: samples,
+      allObjectiveChecksPassed: w07Summary.allSamplesCompilerVerified && w08Summary.allSamplesCompilerVerified,
+      workloads: {
+        W07_single_file_type_mismatch: w07Summary,
+        W08_multi_file_import_interface_cascade: w08Summary
+      }
+    },
+    rawSamples: {
+      W07_single_file_type_mismatch: w07Raw,
+      W08_multi_file_import_interface_cascade: w08Raw
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Main Runner & Strict 4-Layer Report Synthesis
 // ---------------------------------------------------------------------------
 
 async function main() {
@@ -4598,47 +7018,136 @@ async function main() {
     bundle = await buildProductionBundle(bundleCacheDir);
     const { mods } = bundle;
 
-    // One-time untimed JIT warmup for @lezer/javascript parser before measured runs begin (documented in methodologyNotes).
-    mods.outlineMod.extractEnclosingSymbolRanges(
-      '/warmup.ts',
-      'export interface Warm { id: string; n: number; }\nexport function warmup(w: Warm): number {\n  const s = `${w.id}:${w.n}`;\n  return s.length > 0 ? w.n + 1 : 0;\n}\n',
-      [3]
-    );
+    // One-time untimed JIT warmup for @lezer/javascript parser + error-evidence pipeline before measured runs begin (documented in methodologyNotes).
+    const warmupLines = [
+      'export interface Warm { id: string; n: number; }',
+      ...Array.from({ length: 45 }, (_, k) => `export const WARM_K_${k} = ${k * 7};`),
+      'export function warmup(w: Warm): number {',
+      '  const s = `${w.id}:${w.n}`;',
+      '  return s.length > 0 ? w.n + 1 : 0;',
+      '}'
+    ];
+    const warmupSource = warmupLines.join('\n') + '\n';
+    const warmupDir = path.join(bundleCacheDir, 'warmup-proj');
+    await fs.mkdir(warmupDir, { recursive: true });
+    await fs.writeFile(path.join(warmupDir, 'warmup.ts'), warmupSource, 'utf8');
+    for (let w = 0; w < 3; w++) {
+      mods.outlineMod.extractEnclosingSymbolRanges('/warmup.ts', warmupSource, [48]);
+      await mods.errorEvidenceMod.buildProactiveErrorEvidence({
+        commandOutput: 'warmup.ts(48,3): error TS2322: warmup',
+        projectRoot: warmupDir,
+        virtualRoot: '/workspace'
+      });
+    }
 
+    // =========================================================================
+    // LAYER A: Simulated Orchestration Policy (Balanced 4x4 Williams Latin Square)
+    // =========================================================================
     const workloadsOut = [];
-    const rawSamplesOut = [];
+    const layerARawSamplesOut = [];
+    const layerAExecutionTraces = {};
     const allAuditFindings = [];
 
-    for (const meta of selectedWorkloads) {
+    for (let wIdx = 0; wIdx < selectedWorkloads.length; wIdx++) {
+      const meta = selectedWorkloads[wIdx];
+      const rawRunsByArm = Object.fromEntries(ARMS.map((a) => [a, []]));
+      const auditFindingsByArm = Object.fromEntries(ARMS.map((a) => [a, []]));
+      const executionOrderTrace = [];
+      let globalExecutionSeq = 0;
+
+      process.stdout.write(
+        `[Layer A | LatinSquare4x4] ${meta.id} (N=${opts.samples} balanced interleaved blocks)... `
+      );
+      for (let sampleIndex = 0; sampleIndex < opts.samples; sampleIndex++) {
+        const latinSquareRow = (sampleIndex + wIdx) % LATIN_SQUARE_4X4.length;
+        const armOrder = LATIN_SQUARE_4X4[latinSquareRow];
+        for (let runOrderIndex = 0; runOrderIndex < armOrder.length; runOrderIndex++) {
+          const arm = armOrder[runOrderIndex];
+          const { runMetric, auditFindings } = await runSingleWorkloadArmSample(
+            mods,
+            contentSource,
+            meta.id,
+            arm,
+            sampleIndex
+          );
+          const enriched = {
+            layer: 'layerA_simulated',
+            simulated: true,
+            executionOrderSchedule: EXECUTION_ORDER_SCHEDULE,
+            sampleIndex,
+            runIndex: sampleIndex,
+            latinSquareRow,
+            armOrder: [...armOrder],
+            runOrderIndex,
+            globalExecutionSeq: globalExecutionSeq++,
+            ...runMetric
+          };
+          rawRunsByArm[arm].push(enriched);
+          for (const f of auditFindings) auditFindingsByArm[arm].push(f);
+          executionOrderTrace.push({
+            sampleIndex,
+            latinSquareRow,
+            runOrderIndex,
+            globalExecutionSeq: enriched.globalExecutionSeq,
+            arm
+          });
+        }
+      }
+
       const armResults = {};
       for (const arm of ARMS) {
-        process.stdout.write(`[TCASE B+ Ablation] ${meta.id} | Arm ${arm} (N=${opts.runs})... `);
-        const res = await runWorkloadArm(mods, contentSource, meta.id, arm, opts.runs);
-        armResults[arm] = res.summary;
-        rawSamplesOut.push({
+        const agg = aggregateWorkloadArm(meta.id, arm, rawRunsByArm[arm], auditFindingsByArm[arm]);
+        armResults[arm] = agg.summary;
+        layerARawSamplesOut.push({
+          layer: 'layerA_simulated',
+          simulated: true,
+          executionOrderSchedule: EXECUTION_ORDER_SCHEDULE,
           workloadId: meta.id,
           metricCategory: meta.metricCategory,
           arm,
-          runs: res.rawRuns
+          runs: agg.rawRuns
         });
-        for (const f of res.auditFindings) allAuditFindings.push(f);
-        const simLabel = res.summary.offlineSimulatedProviderInvocations.credited
-          ? String(res.summary.offlineSimulatedProviderInvocations.total)
-          : 'UNCREDITED';
-        process.stdout.write(
-          `pass=${res.summary.taskAcceptancePassed} consistent=${res.summary.qualityDetailsConsistentAcrossAllRuns} ` +
-            `polls=${res.summary.aiStatusPollingRequests} simInv=${simLabel} ` +
-            `latMed=${res.summary.workerCompletionToDeliveryLatencyMs.median}ms\n`
-        );
+        for (const f of agg.auditFindings) allAuditFindings.push(f);
       }
+      layerAExecutionTraces[meta.id] = executionOrderTrace;
+
+      // Paired bootstrap comparisons per workload (strictly separating simulated prompt bytes from real local latency)
+      const pairedPair = (fromArm, toArm) => ({
+        simulatedPromptBytesDiff: summarizePairedDiff(
+          rawRunsByArm[fromArm].map((r) => r.simulatedPromptBytes ?? r.contextPayloadBytes ?? 0),
+          rawRunsByArm[toArm].map((r) => r.simulatedPromptBytes ?? r.contextPayloadBytes ?? 0),
+          `${meta.id}:${fromArm}:${toArm}:simBytes`,
+          'layerA_simulated'
+        ),
+        localDeliveryLatencyDiffMs: summarizePairedDiff(
+          rawRunsByArm[fromArm].map((r) => r.workerCompletionToDeliveryLatencyMs),
+          rawRunsByArm[toArm].map((r) => r.workerCompletionToDeliveryLatencyMs),
+          `${meta.id}:${fromArm}:${toArm}:localLatMs`,
+          'layerB_real_local'
+        )
+      });
+
+      const passSummary = ARMS.map((a) => `${a}:${armResults[a].taskAcceptancePassed ? 'ok' : 'FAIL'}`).join(' ');
+      process.stdout.write(`${passSummary}\n`);
+
       workloadsOut.push({
+        layer: 'layerA_simulated',
+        simulated: true,
+        executionOrderSchedule: EXECUTION_ORDER_SCHEDULE,
         id: meta.id,
         title: meta.title,
         category: meta.category,
         metricCategory: meta.metricCategory,
         modulesExercised: meta.modulesExercised,
         ...(meta.note ? { note: meta.note } : {}),
-        arms: armResults
+        arms: armResults,
+        pairedComparisons: {
+          B_vs_A0: pairedPair('A0', 'B'),
+          B_vs_A1: pairedPair('A1', 'B'),
+          Bplus_vs_A0: pairedPair('A0', 'B+'),
+          Bplus_vs_A1: pairedPair('A1', 'B+'),
+          Bplus_vs_B: pairedPair('B', 'B+')
+        }
       });
     }
 
@@ -4671,16 +7180,16 @@ async function main() {
         const a = w.arms[arm];
         const invObj = a.offlineSimulatedProviderInvocations;
         if (invObj.credited) {
-          primeInv += invObj.prime;
-          workerInv += invObj.workers;
-          judgeInv += invObj.goalJudge;
-          totalInv += invObj.total;
+          primeInv += invObj.simulatedPrimeWakeups;
+          workerInv += invObj.simulatedWorkerTurns;
+          judgeInv += invObj.simulatedGoalJudgeTurns;
+          totalInv += invObj.simulatedTotalTurns;
         } else {
           uncreditedWorkloadsCount += 1;
         }
-        totalPolls += a.aiStatusPollingRequests;
-        if (stableExplicitWaitIds.has(w.id)) stableWaitPolls += a.aiStatusPollingRequests;
-        totalBytes += a.contextPayloadBytes;
+        totalPolls += a.simulatedPollingTurns;
+        if (stableExplicitWaitIds.has(w.id)) stableWaitPolls += a.simulatedPollingTurns;
+        totalBytes += a.simulatedPromptBytes;
         totalLostDup += a.lostOrDuplicateEvidenceCount;
         if (!a.listenerTimerCleanupClean) allClean = false;
         if (!a.qualityDetailsConsistentAcrossAllRuns) allQualityConsistent = false;
@@ -4693,14 +7202,13 @@ async function main() {
         if (categoryBuckets[w.metricCategory]) {
           categoryBuckets[w.metricCategory].push({
             workloadId: w.id,
-            medianMs: a.workerCompletionToDeliveryLatencyMs.median,
-            p95Ms: a.workerCompletionToDeliveryLatencyMs.p95,
-            durableWriteMedianMs: a.durableWriteCostMs.median
+            medianMs: a.localExecutionTelemetry.workerCompletionToDeliveryLatencyMs.median,
+            p95Ms: a.localExecutionTelemetry.workerCompletionToDeliveryLatencyMs.p95,
+            durableWriteMedianMs: a.localExecutionTelemetry.durableWriteCostMs.median
           });
         }
       }
 
-      // Homogeneous category-grouped latency summaries (RT-B P1-9 #5)
       const byMetricCategory = {};
       for (const cat of METRIC_CATEGORY_ORDER) {
         const entries = categoryBuckets[cat];
@@ -4708,6 +7216,8 @@ async function main() {
         const medians = entries.map((e) => e.medianMs).sort((x, y) => x - y);
         const durableMeds = entries.map((e) => e.durableWriteMedianMs).sort((x, y) => x - y);
         byMetricCategory[cat] = {
+          layer: 'layerB_real_local',
+          simulated: false,
           description: METRIC_CATEGORY_DESCRIPTIONS[cat],
           metricUnit: 'ms',
           includedWorkloads: entries.map((e) => e.workloadId),
@@ -4721,19 +7231,32 @@ async function main() {
       }
 
       armAggregates[arm] = {
+        layer: 'layerA_simulated',
+        simulated: true,
+        actualGeminiQuotaSavings: 'NOT_RUN',
+        simulatedPrimeWakeups: primeInv,
+        simulatedWorkerTurns: workerInv,
+        simulatedGoalJudgeTurns: judgeInv,
+        simulatedTotalTurns: totalInv,
+        simulatedPollingTurns: totalPolls,
+        simulatedStableExplicitWaitPollingTurns: stableWaitPolls,
+        simulatedPromptBytes: totalBytes,
         totalOfflineSimulatedProviderInvocations: {
+          layer: 'layerA_simulated',
+          simulated: true,
           basis: 'offline_simulation',
           allWorkloadsCredited: uncreditedWorkloadsCount === 0,
           uncreditedWorkloadsCount,
+          simulatedPrimeWakeups: primeInv,
+          simulatedWorkerTurns: workerInv,
+          simulatedGoalJudgeTurns: judgeInv,
+          simulatedTotalTurns: totalInv,
           prime: primeInv,
           workers: workerInv,
           goalJudge: judgeInv,
           total: totalInv
         },
-        totalAiStatusPollingRequests: totalPolls,
-        stableExplicitWaitAiStatusPollingRequests: stableWaitPolls,
-        totalContextPayloadBytes: totalBytes,
-        byMetricCategory,
+        byMetricCategoryLocalTelemetry: byMetricCategory,
         totalLostOrDuplicateEvidenceCount: totalLostDup,
         allListenerTimerCleanupsPassed: allClean,
         allQualityDetailsConsistentAcrossAllRuns: allQualityConsistent,
@@ -4749,62 +7272,138 @@ async function main() {
       const bothCredited =
         a.totalOfflineSimulatedProviderInvocations.allWorkloadsCredited &&
         b.totalOfflineSimulatedProviderInvocations.allWorkloadsCredited;
-      const pFrom = a.totalOfflineSimulatedProviderInvocations.prime;
-      const pTo = b.totalOfflineSimulatedProviderInvocations.prime;
-      const jFrom = a.totalOfflineSimulatedProviderInvocations.goalJudge;
-      const jTo = b.totalOfflineSimulatedProviderInvocations.goalJudge;
-      const tFrom = a.totalOfflineSimulatedProviderInvocations.total;
-      const tTo = b.totalOfflineSimulatedProviderInvocations.total;
+      const pFrom = a.simulatedPrimeWakeups;
+      const pTo = b.simulatedPrimeWakeups;
+      const jFrom = a.simulatedGoalJudgeTurns;
+      const jTo = b.simulatedGoalJudgeTurns;
+      const tFrom = a.simulatedTotalTurns;
+      const tTo = b.simulatedTotalTurns;
+
+      // Aggregate paired per-sample simulated prompt bytes across all selected workloads
+      const pairedSumFromBytes = new Array(opts.samples).fill(0);
+      const pairedSumToBytes = new Array(opts.samples).fill(0);
+      for (const meta of selectedWorkloads) {
+        const fromEntry = layerARawSamplesOut.find((e) => e.workloadId === meta.id && e.arm === fromArm);
+        const toEntry = layerARawSamplesOut.find((e) => e.workloadId === meta.id && e.arm === toArm);
+        for (let i = 0; i < opts.samples; i++) {
+          pairedSumFromBytes[i] += fromEntry?.runs[i]?.simulatedPromptBytes ?? 0;
+          pairedSumToBytes[i] += toEntry?.runs[i]?.simulatedPromptBytes ?? 0;
+        }
+      }
+
       return {
+        layer: 'layerA_simulated',
+        simulated: true,
         basis: 'offline_simulation',
+        actualGeminiQuotaSavings: 'NOT_RUN',
         bothArmsFullyCredited: bothCredited,
-        note: 'Simulated offline turn/byte deltas only; NOT measured Gemini Web provider quota % savings.',
-        primeInvocationsDelta: bothCredited ? pTo - pFrom : null,
-        primeInvocationsReductionPct: bothCredited && pFrom > 0 ? roundNum(((pFrom - pTo) / pFrom) * 100, 2) : null,
-        goalJudgeInvocationsDelta: bothCredited ? jTo - jFrom : null,
-        totalInvocationsDelta: bothCredited ? tTo - tFrom : null,
-        aiStatusPollingRequestsDelta: b.totalAiStatusPollingRequests - a.totalAiStatusPollingRequests,
-        contextPayloadBytesDelta: b.totalContextPayloadBytes - a.totalContextPayloadBytes,
-        contextPayloadBytesReductionPct:
-          a.totalContextPayloadBytes > 0
-            ? roundNum(((a.totalContextPayloadBytes - b.totalContextPayloadBytes) / a.totalContextPayloadBytes) * 100, 2)
-            : 0
+        note: 'Simulated offline orchestration policy deltas ONLY (simulated: true); NEVER actual Gemini Web provider quota savings.',
+        simulatedPrimeWakeupsDelta: bothCredited ? pTo - pFrom : null,
+        simulatedPrimeWakeupsReductionPct: bothCredited && pFrom > 0 ? roundNum(((pFrom - pTo) / pFrom) * 100, 2) : null,
+        simulatedGoalJudgeTurnsDelta: bothCredited ? jTo - jFrom : null,
+        simulatedTotalTurnsDelta: bothCredited ? tTo - tFrom : null,
+        simulatedPollingTurnsDelta: b.simulatedPollingTurns - a.simulatedPollingTurns,
+        simulatedPromptBytesDelta: b.simulatedPromptBytes - a.simulatedPromptBytes,
+        simulatedPromptBytesReductionPct:
+          a.simulatedPromptBytes > 0
+            ? roundNum(((a.simulatedPromptBytes - b.simulatedPromptBytes) / a.simulatedPromptBytes) * 100, 2)
+            : 0,
+        simulatedPromptBytesPairedDiff: summarizePairedDiff(
+          pairedSumFromBytes,
+          pairedSumToBytes,
+          `layerA:totalSimBytes:${fromArm}:${toArm}`,
+          'layerA_simulated'
+        )
       };
     };
 
+    const layerA_simulatedOrchestrationPolicy = {
+      layer: 'layerA_simulated',
+      simulated: true,
+      basis: 'offline_simulation',
+      actualGeminiQuotaSavings: 'NOT_RUN',
+      executionOrderSchedule: EXECUTION_ORDER_SCHEDULE,
+      latinSquareMatrix: LATIN_SQUARE_4X4,
+      samplesPerCell: opts.samples,
+      totalWorkloads: workloadsOut.length,
+      totalArms: ARMS.length,
+      totalMeasuredRuns: workloadsOut.length * ARMS.length * opts.samples,
+      armAggregates,
+      ablationDeltas: {
+        B_vs_A0: deltaPair('A0', 'B'),
+        B_vs_A1: deltaPair('A1', 'B'),
+        Bplus_vs_A0: deltaPair('A0', 'B+'),
+        Bplus_vs_A1: deltaPair('A1', 'B+'),
+        Bplus_vs_B: deltaPair('B', 'B+')
+      },
+      realAuditFindings: allAuditFindings,
+      workloads: workloadsOut
+    };
+
+    // =========================================================================
+    // LAYER B: Real Local Production Measurements (7 Dedicated Benchmarks)
+    // =========================================================================
+    console.log('');
+    const layerB = await runLayerBRealLocalProductionMeasurements(mods, opts.samples);
+
+    // =========================================================================
+    // LAYER C: Objective Compiler-Verified Task Correctness (W07 & W08 Real tsc)
+    // =========================================================================
+    console.log('');
+    const layerC = await runLayerCObjectiveTaskCorrectness(mods, opts.samples);
+
+    // =========================================================================
+    // LAYER D: Actual Provider Behavior (Explicit NOT_RUN)
+    // =========================================================================
+    const layerD_actualProviderBehavior = {
+      layer: 'layerD_not_run',
+      status: 'NOT_RUN',
+      liveProviderCallsExecuted: 0,
+      actualGeminiQuotaSavings: 'NOT_RUN',
+      actualGeminiWebQuotaSavings: 'NOT_RUN',
+      reason:
+        'Live Gemini/ChatGPT provider calls are outside Reliability Closure authorization; reserved for separate Phase 4 operator approval.'
+    };
+
     const epistemicStatus = {
+      strictFourLayerSeparation: true,
+      layers: {
+        layerA: 'layerA_simulated (all turn/poll/prompt-byte counts explicitly simulated: true)',
+        layerB: 'layerB_real_local (real compiled production modules + empirical fs/fsync counters)',
+        layerC: 'layerC_objective_tsc (real node_modules/typescript/bin/tsc --noEmit exit 0 verification)',
+        layerD: 'layerD_not_run (0 live provider calls; actualGeminiQuotaSavings = NOT_RUN)'
+      },
       offlineSimulation: true,
+      actualGeminiQuotaSavings: 'NOT_RUN',
       actualGeminiWebQuotaSavings: 'NOT_RUN',
       liveProviderCallsExecuted: 0,
-      note: 'Offline simulated invocation counts and local byte/latency measurements do NOT constitute measured Gemini Web provider quota % savings.'
+      note: 'Simulated Layer A metrics and real local Layer B/C measurements are strictly separated and NEVER mixed or claimed as actual Gemini Web provider quota savings.'
     };
 
     const methodologyNotes = {
-      smallSampleBootstrapNotice:
-        `With N = ${opts.runs} measured runs per (workload, arm) cell, the ${BOOTSTRAP_RESAMPLES}-resample percentile ` +
-        'bootstrap ci95 intervals are descriptive small-sample dispersion intervals for the sample median and are NOT ' +
-        'asymptotic 95% coverage guarantees.',
-      invocationAccountingRule:
-        'All simulated provider turns and polling counts are recorded exclusively by createSimulatedInvocationTracker() ' +
-        'along actual executed control-flow branches (zero hardcoded per-arm lookup tables). Any arm/workload failing ' +
-        'taskAcceptancePassed is marked credited=false and excluded from turn-saving claims.',
-      baselineApplesToApplesFairness:
-        'A0/A1/B retain existing 089f479 capabilities: core.exec (runCodeMode) in W03 (0 fabricated byte win), ' +
-        'summarizeExecCommandOutput + ranged core.read (path:125-155 / 4-file windows) in W07/W08, actual HTTP bounded ' +
-        'wait calls in W02/W04 A1 (no byte multiplication), fastPathHttp200=true in W01 A1, and real Phase 0 Goal Send ' +
-        'send_intent -> unknown_outcome fencing in W12 A0/A1. B+ proactive error evidence in W07/W08 runs at production ' +
-        'default targetCpuMs=15 without synthetic compileTimeFileHashes.',
-      homogeneousLatencyGrouping:
-        'Workloads measure distinct local operations (barrier wake, AST evidence parse, QuickJS compound exec, Goal ' +
-        'deferral, crash reload/fence, auth/capacity gates) and are NEVER collapsed into one cross-workload median; ' +
-        'latencies are aggregated strictly within homogeneous byMetricCategory groups.',
-      crossRunConsistencyAudit:
-        'Every (workload, arm) cell checks canonical equality of qualityDetails and simulated invocation records across ' +
-        `all N = ${opts.runs} runs (qualityDetailsConsistentAcrossAllRuns, invocationsConsistentAcrossAllRuns).`,
+      fourLayerEpistemicSeparation:
+        'All results are strictly separated into Layer A (simulated orchestration policy, simulated: true), ' +
+        'Layer B (real local production code paths with empirical fs.promises.open/handle.sync/writeFile/rename instrumentation), ' +
+        'Layer C (objective real tsc --noEmit compiler verification before/after deterministic slice-guided fixes), and ' +
+        'Layer D (actual provider behavior: NOT_RUN). Simulated and real ratios are NEVER mixed.',
+      balancedInterleavedExecutionOrder:
+        `Layer A executes all 4 arms in a balanced 4x4 Williams Latin square (${EXECUTION_ORDER_SCHEDULE}) across every ` +
+        `sampleIndex = 0..${opts.samples - 1}, shifting the starting row per workload so sequential thermal/GC/cache bias is eliminated. ` +
+        'Every raw sample records sampleIndex, latinSquareRow, armOrder, runOrderIndex, and globalExecutionSeq.',
+      empiricalFsyncMeasurement:
+        'Layer B measures actual file writes, synced/unsynced writes, fsync calls, and atomic renames empirically per stage and per file ' +
+        'via node:fs/promises instrumentation (zero hardcoded "2 fsyncs" assumptions).',
+      objectiveCompilerCorrectness:
+        'Layer C runs real node node_modules/typescript/bin/tsc --noEmit on isolated temp projects for W07 and W08: verifying non-zero ' +
+        'exit with expected diagnostics (TS2322, TS2305, TS2339) before fix, verifying buildProactiveErrorEvidence extracts exact covering ' +
+        'slices, applying deterministic fixes strictly inside extracted slice bounds, and verifying tsc exits 0 (0 errors) after fix.',
+      statisticalRigor:
+        `All numeric series compute median, p50, p95, p25, p75, IQR, mean, and seeded ${BOOTSTRAP_RESAMPLES}-resample bootstrap CI ` +
+        '(plus paired bootstrap CIs for paired differences), explicitly tagged with their layer.',
       warmupDisclosure:
-        'A single untimed 1-line extractEnclosingSymbolRanges warmup runs once at harness startup before any workload ' +
-        'begins so run 0 does not measure one-time @lezer/javascript V8 JIT initialization; all measured W07/W08 runs ' +
-        'execute under production targetCpuMs=15.'
+        'A 3-iteration untimed 50-line extractEnclosingSymbolRanges + buildProactiveErrorEvidence warmup runs once at harness startup ' +
+        'before measured runs begin so sample 0 does not measure one-time @lezer/javascript and Secrets Shield V8 JIT tier-up; ' +
+        'all measured runs execute under production targetCpuMs=15.'
     };
 
     const provenance = {
@@ -4817,7 +7416,9 @@ async function main() {
       bundleMetafileInputCount: bundle.metafileInputCount,
       bundleMetafileInputsSha256: bundle.metafileInputsSha256,
       fixtureSeed: FIXTURE_SEED,
-      runsPerCell: opts.runs,
+      samplesPerCell: opts.samples,
+      runsPerCell: opts.samples,
+      executionOrderSchedule: EXECUTION_ORDER_SCHEDULE,
       dryRun: opts.dryRun,
       nodeVersion: process.version,
       platform: process.platform,
@@ -4826,42 +7427,51 @@ async function main() {
       cpuCores: os.cpus().length
     };
 
+    const generatedAt = new Date().toISOString();
+
     const ablationResults = {
-      schemaVersion: 2,
-      suite: 'gemforge-omega-tcase-bplus-ablation',
+      schemaVersion: 3,
+      suite: 'gemforge-omega-tcase-bplus-reliability-closure',
       startedAt,
-      generatedAt: new Date().toISOString(),
+      generatedAt,
       epistemicStatus,
       methodologyNotes,
       provenance,
       arms: ARM_DEFINITIONS,
-      summary: {
-        totalWorkloads: workloadsOut.length,
-        totalArms: ARMS.length,
-        totalMeasuredRuns: workloadsOut.length * ARMS.length * opts.runs,
-        armAggregates,
-        ablationDeltas: {
-          B_vs_A0: deltaPair('A0', 'B'),
-          B_vs_A1: deltaPair('A1', 'B'),
-          Bplus_vs_A0: deltaPair('A0', 'B+'),
-          Bplus_vs_A1: deltaPair('A1', 'B+'),
-          Bplus_vs_B: deltaPair('B', 'B+')
-        },
-        realAuditFindings: allAuditFindings
-      },
-      workloads: workloadsOut
+      layerA_simulatedOrchestrationPolicy,
+      layerB_realLocalProductionMeasurements: layerB.summary,
+      layerC_objectiveTaskCorrectness: layerC.summary,
+      layerD_actualProviderBehavior
     };
 
     const rawOutput = {
-      schemaVersion: 2,
-      suite: 'gemforge-omega-tcase-bplus-raw-samples',
+      schemaVersion: 3,
+      suite: 'gemforge-omega-tcase-bplus-reliability-closure-raw-samples',
       startedAt,
-      generatedAt: ablationResults.generatedAt,
+      generatedAt,
       epistemicStatus,
       methodologyNotes,
       provenance,
       arms: ARM_DEFINITIONS,
-      rawSamples: rawSamplesOut
+      layerA_simulatedOrchestrationPolicy: {
+        layer: 'layerA_simulated',
+        simulated: true,
+        executionOrderSchedule: EXECUTION_ORDER_SCHEDULE,
+        latinSquareMatrix: LATIN_SQUARE_4X4,
+        rawSamples: layerARawSamplesOut,
+        executionOrderTraces: layerAExecutionTraces
+      },
+      layerB_realLocalProductionMeasurements: {
+        layer: 'layerB_real_local',
+        simulated: false,
+        rawSamples: layerB.rawSamples
+      },
+      layerC_objectiveTaskCorrectness: {
+        layer: 'layerC_objective_tsc',
+        simulated: false,
+        rawSamples: layerC.rawSamples
+      },
+      layerD_actualProviderBehavior
     };
 
     await fs.mkdir(opts.outDir, { recursive: true });
@@ -4870,21 +7480,48 @@ async function main() {
     await fs.writeFile(ablationPath, JSON.stringify(ablationResults, null, 2) + '\n', 'utf8');
     await fs.writeFile(rawPath, JSON.stringify(rawOutput, null, 2) + '\n', 'utf8');
 
-    console.log('\n=== GEMFORGE OMEGA — TCASE B+ OFFLINE ABLATION SUMMARY ===');
-    console.log(`Epistemic: offlineSimulation=true | actualGeminiWebQuotaSavings=NOT_RUN | liveProviderCallsExecuted=0`);
+    console.log('\n=== GEMFORGE OMEGA — GATE R5.3 4-LAYER BENCHMARK SUMMARY ===');
+    console.log(
+      `Layer A (simulated: true | ${EXECUTION_ORDER_SCHEDULE} | N=${opts.samples}):`
+    );
     for (const arm of ARMS) {
       const ag = armAggregates[arm];
       console.log(
-        `  Arm ${arm.padEnd(2)} | simPrime=${String(ag.totalOfflineSimulatedProviderInvocations.prime).padStart(2)} ` +
-          `simJudge=${String(ag.totalOfflineSimulatedProviderInvocations.goalJudge).padStart(2)} ` +
-          `polls=${String(ag.totalAiStatusPollingRequests).padStart(2)} ` +
-          `bytes=${String(ag.totalContextPayloadBytes).padStart(7)} ` +
+        `  Arm ${arm.padEnd(2)} | simPrime=${String(ag.simulatedPrimeWakeups).padStart(2)} ` +
+          `simJudge=${String(ag.simulatedGoalJudgeTurns).padStart(2)} ` +
+          `simPolls=${String(ag.simulatedPollingTurns).padStart(2)} ` +
+          `simBytes=${String(ag.simulatedPromptBytes).padStart(7)} ` +
           `lostDup=${ag.totalLostOrDuplicateEvidenceCount} ` +
           `clean=${ag.allListenerTimerCleanupsPassed} ` +
-          `consistent=${ag.allQualityDetailsConsistentAcrossAllRuns} ` +
           `pass=${ag.workloadsPassedCount}/${ag.workloadsTotalCount}`
       );
     }
+    const lbEmp = layerB.summary.empiricalFileWritesAndFsyncs;
+    const lbLife = layerB.summary.barrierFullLifecycle;
+    const lbRec = layerB.summary.reportConsumptionReconciliationOverhead;
+    const lbEv = layerB.summary.proactiveErrorEvidenceEndToEnd;
+    console.log(
+      `Layer B (real local production | N=${opts.samples}):\n` +
+        `  Barrier lifecycle: med=${lbLife.totalLifecycleLatencyMs.median}ms p95=${lbLife.totalLifecycleLatencyMs.p95}ms ` +
+        `| empirical totalFileWrites=${lbEmp.totalFileWrites} totalFsyncs=${lbEmp.totalFsyncs} totalRenames=${lbEmp.totalRenames}\n` +
+        `  Stage 2+3 reconciliation: isolatedMed=${lbRec.isolatedStage2And3ReconciliationMs.median}ms ` +
+        `pairedOverheadMed=${lbRec.pairedStage2And3OverheadMs.median}ms (CI=[${lbRec.pairedStage2And3OverheadMs.pairedBootstrapMedianCi95.low}, ${lbRec.pairedStage2And3OverheadMs.pairedBootstrapMedianCi95.high}]ms)\n` +
+        `  Error evidence E2E: normalSingleMed=${lbEv.normalSingleTsFile.wallElapsedMs.median}ms ` +
+        `normalMultiMed=${lbEv.normalMultiFileTsCascade.wallElapsedMs.median}ms ` +
+        `pathologicalMed=${lbEv.pathologicalDeepNestingTs.wallElapsedMs.median}ms max=${lbEv.pathologicalDeepNestingTs.wallElapsedMs.max}ms ` +
+        `overshoot>25ms=${lbEv.overallWorstCaseCooperativeOvershootBeyond25msMs}ms`
+    );
+    console.log(
+      `Layer C (objective tsc --noEmit | N=${opts.samples}):\n` +
+        `  W07=${layerC.summary.workloads.W07_single_file_type_mismatch.passedCount}/${opts.samples} ` +
+        `W08=${layerC.summary.workloads.W08_multi_file_import_interface_cascade.passedCount}/${opts.samples} ` +
+        `allPassed=${layerC.summary.allObjectiveChecksPassed}`
+    );
+    console.log(
+      `Layer D (actual provider behavior): status=${layerD_actualProviderBehavior.status} | ` +
+        `liveProviderCallsExecuted=${layerD_actualProviderBehavior.liveProviderCallsExecuted} | ` +
+        `actualGeminiQuotaSavings=${layerD_actualProviderBehavior.actualGeminiQuotaSavings}`
+    );
     if (allAuditFindings.length > 0) {
       console.log('\n=== REAL AUDIT FINDINGS DISCOVERED ===');
       for (const f of allAuditFindings) {

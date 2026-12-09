@@ -1171,7 +1171,23 @@ export interface SettingsBackupChoice {
 }
 
 /** Accounting provenance for local estimated token totals (strictly separate from provider quota). */
-export type UsageAccountingStatus = 'bucketed' | 'partial_unbucketed' | 'unbucketed';
+export type UsageAccountingStatus =
+  | 'exact'
+  | 'bucketed'
+  | 'hourly_compacted'
+  | 'raw_tail_overflow'
+  | 'partial_unbucketed'
+  | 'unbucketed';
+
+/** Boundary uncertainty bounds for rolling time windows containing hourly-compacted edge buckets. */
+export interface UsageWindowBoundaryBounds {
+  lowerBoundTokensEst: number;
+  upperBoundTokensEst: number;
+  lowerBoundRequests: number;
+  upperBoundRequests: number;
+  approximateEdge: boolean;
+  rawTailOverflow: boolean;
+}
 
 /** Outcome of an explicit IPC Gemini `/usage` refresh request (never conflated with quota exhaustion). */
 export interface GeminiUsageRefreshStatus {
@@ -1179,6 +1195,14 @@ export interface GeminiUsageRefreshStatus {
   ok: boolean;
   timedOut: boolean;
   slotId: string | null;
+  error?: string | null;
+}
+
+/** Unified IPC contract for `usage:limits` across Main, Preload, and Renderer. */
+export interface UsageLimitsIpcResponse {
+  limits: import('./usage.js').ModelUsage[];
+  providerLimits?: import('./usage.js').ProviderLimitObservation[];
+  refresh?: GeminiUsageRefreshStatus;
 }
 
 /** Per-slot requested Gemini `/usage` refresh outcome recorded by main usage accounting. */
@@ -1188,6 +1212,66 @@ export interface GeminiUsageRefreshOutcome {
   ok: boolean;
   timedOut: boolean;
   staleOrUnapplied: boolean;
+}
+
+/** Unified quiescence & recovery status across barriers, Goal Send intents, parent ledger, and consumption. */
+export interface SystemQuiescenceStatus {
+  quiescent: boolean;
+  admissionsPaused: boolean;
+  admissionsPausedDurable: boolean;
+  activeSuspended: number;
+  pendingDeliveries: number;
+  deliveryIntents: number;
+  unknownBarrierOutcomes: number;
+  unresolvedGoalSendIntents: number;
+  goalSendInFlight: number;
+  goalSendUnknownOutcomes: number;
+  admittedParentRecords: number;
+  pendingCompletionFlights: number;
+  pendingConsumptionReconciliations: number;
+  inFlightAuthorityOperations: number;
+  writerLanesIdle: boolean;
+  pinnedPriorKeys: number;
+  totalBarrierBytes: number;
+}
+
+export interface OperatorRecoveryBarrierItem {
+  barrierId: string;
+  conversationId: string;
+  sessionId: string;
+  phase: 'suspended' | 'result_ready' | 'delivery_intent' | 'delivery_unknown';
+  updatedAt: number;
+  unknownReason: string | null;
+  payloadSha256: string | null;
+  preservedReportCount: number;
+  canRetryWithDuplicateRisk?: boolean;
+}
+
+export interface OperatorRecoveryGoalItem {
+  conversationId: string;
+  sessionId: string;
+  state: 'send_intent' | 'unknown_outcome';
+  sendAttemptId: string;
+  updatedAt: number;
+  unknownReason: string | null;
+  promptHash: string | null;
+}
+
+export interface OperatorRecoveryConsumptionItem {
+  parentKey: string;
+  barrierId: string;
+  conversationId: string;
+  sessionId: string;
+  pendingReportIds: string[];
+  deliveredAt: number;
+  unresolvedReason: string | null;
+}
+
+export interface OperatorRecoverySnapshot {
+  quiescence: SystemQuiescenceStatus;
+  barriers: OperatorRecoveryBarrierItem[];
+  goalSends: OperatorRecoveryGoalItem[];
+  pendingConsumptions: OperatorRecoveryConsumptionItem[];
 }
 
 declare module './usage.js' {
@@ -1212,11 +1296,17 @@ declare module './usage.js' {
     unbucketedTokensEst?: number;
     /** Overall bucket accounting status across local sessions. */
     accountingStatus?: UsageAccountingStatus;
+    /** Per-window lower/upper bounds when hourly compaction straddles a rolling cutoff. */
+    windowBounds?: Partial<Record<'5h' | '24h' | '7d' | '30d', UsageWindowBoundaryBounds>>;
   }
 
   export interface UsageUnknownMetrics {
     /** Sessions whose lifetime tokens could not be attributed to timestamped event buckets. */
     unbucketedSessionsCount?: number;
+    /** True when any session's bounded `<6h` raw event tail overflowed into hourly compaction. */
+    rawTailOverflowSessionsCount?: number;
+    /** Tokens lacking immutable slot attribution (`slotId: 'unattributed'`). */
+    unattributedSlotTokensEst?: number;
   }
 
   export interface UsageIntelligence {
@@ -1224,6 +1314,8 @@ declare module './usage.js' {
     unbucketedTokensEst?: number;
     /** Overall bucket accounting status across local sessions. */
     accountingStatus?: UsageAccountingStatus;
+    /** Per-window boundary uncertainty intervals for compacted rolling windows. */
+    windowBounds?: Partial<Record<'5h' | '24h' | '7d' | '30d', UsageWindowBoundaryBounds>>;
   }
 
   export interface UsageOverview {

@@ -2284,6 +2284,8 @@ export interface ChatObservation {
   providerMessageId?: string;
   /** Server-reported model of an assistant reply; see SessionEvent.resolvedModel. */
   resolvedModel?: string;
+  /** Server-reported reasoning effort of an assistant reply, when explicitly observed from provider metadata. */
+  resolvedEffort?: string;
   /** Sources an assistant reply cites inline; see SessionEvent.references. */
   references?: import('../../shared/session.js').MessageReference[];
   /** Exact non-secret provider asset id for a native generated image. */
@@ -2540,16 +2542,39 @@ export async function recordRequestEvidence(
   return sessionId;
 }
 
+export interface AcceptedTurnEndInfo {
+  turnId: string;
+  conversationId: string;
+  sessionId: string;
+  observedAt: number;
+  model?: string | null;
+  effort?: string | null;
+  status?: 'terminal' | 'failed' | 'stopped';
+}
+
+export interface RecordChatObservationsOptions {
+  onAcceptedTurnEnd?: (info: AcceptedTurnEndInfo) => void;
+}
+
+function acceptedTurnEndStatus(outcome: TurnOutcome | undefined): 'terminal' | 'failed' | 'stopped' | undefined {
+  if (outcome === 'stopped') return 'stopped';
+  if (outcome === 'failed' || outcome === 'stalled' || outcome === 'interrupted') return 'failed';
+  if (outcome === 'completed') return 'terminal';
+  return undefined;
+}
+
 export function recordChatObservations(
   conversationId: string,
   observations: readonly ChatObservation[],
   agent?: string | null,
-  provider: ChatProvider = 'chatgpt'
+  provider: ChatProvider = 'chatgpt',
+  options?: RecordChatObservationsOptions
 ): Promise<{
   sessionId: string | null;
   stored: number;
   activity: { meaningful: boolean; working: boolean; terminal: boolean; at?: number; startedAt?: number; endedTurnId?: string };
   goalCandidates: Array<{ replyId: string; turnId: string; eventSeq: number }>;
+  acceptedTurnEnds: AcceptedTurnEndInfo[];
 }> {
   const hasEvidence = observations.some((item) => item.kind === 'tool_evidence');
   const ownership = hasEvidence ? recordRequestEvidence(conversationId, observations, provider) : null;
@@ -2559,7 +2584,7 @@ export function recordChatObservations(
   const transcript = hasEvidence ? observations.filter((item) => item.kind !== 'tool_evidence') : observations;
   return serializeObservations(conversationId, async () => {
     await ownership;
-    return recordChatObservationsNow(conversationId, transcript, agent, provider);
+    return recordChatObservationsNow(conversationId, transcript, agent, provider, options);
   });
 }
 
@@ -2666,20 +2691,22 @@ async function recordChatObservationsNow(
   conversationId: string,
   observations: readonly ChatObservation[],
   agent?: string | null,
-  provider: ChatProvider = 'chatgpt'
+  provider: ChatProvider = 'chatgpt',
+  options?: RecordChatObservationsOptions
 ): Promise<{
   sessionId: string | null;
   stored: number;
   activity: { meaningful: boolean; working: boolean; terminal: boolean; at?: number; startedAt?: number; endedTurnId?: string };
   goalCandidates: Array<{ replyId: string; turnId: string; eventSeq: number }>;
+  acceptedTurnEnds: AcceptedTurnEndInfo[];
 }> {
   const activity: { meaningful: boolean; working: boolean; terminal: boolean; at?: number; startedAt?: number; endedTurnId?: string } = { meaningful: false, working: false, terminal: false };
-  if (!recordingEnabled()) return { sessionId: null, stored: 0, activity, goalCandidates: [] };
+  if (!recordingEnabled()) return { sessionId: null, stored: 0, activity, goalCandidates: [], acceptedTurnEnds: [] };
   if (!conversations.has(conversationId)) {
     const lineage = await supersededLineage(conversationId);
     if (lineage) {
       const stored = await recordSupersededMessages(lineage, conversationId, observations, provider);
-      return { sessionId: lineage, stored, activity, goalCandidates: [] };
+      return { sessionId: lineage, stored, activity, goalCandidates: [], acceptedTurnEnds: [] };
     }
   }
   let firstUser: ChatObservation | undefined;
@@ -2706,11 +2733,38 @@ async function recordChatObservationsNow(
     true,
     provider
   );
-  if (!sessionId) return { sessionId: null, stored: 0, activity, goalCandidates: [] };
+  if (!sessionId) return { sessionId: null, stored: 0, activity, goalCandidates: [], acceptedTurnEnds: [] };
   const live = conversations.get(conversationId);
   let stored = 0;
   let recoveredGoalSeen = false;
   const goalCandidates: Array<{ replyId: string; turnId: string; eventSeq: number }> = [];
+  const acceptedTurnEnds: AcceptedTurnEndInfo[] = [];
+  const observedTurnMeta = new Map<string, { model?: string; effort?: string }>();
+  const noteObservedTurnMeta = (
+    turnId: string | undefined,
+    model: string | undefined,
+    effort: string | undefined,
+    prefer: boolean
+  ): void => {
+    if (!turnId) return;
+    const trimmedModel = model?.trim();
+    const trimmedEffort = effort?.trim();
+    if (!trimmedModel && !trimmedEffort) return;
+    const existing = observedTurnMeta.get(turnId) ?? {};
+    if (trimmedModel && (prefer || !existing.model)) existing.model = trimmedModel;
+    if (trimmedEffort && (prefer || !existing.effort)) existing.effort = trimmedEffort;
+    observedTurnMeta.set(turnId, existing);
+  };
+  const recordAcceptedTurnEnd = (info: AcceptedTurnEndInfo): void => {
+    acceptedTurnEnds.push(info);
+    if (options?.onAcceptedTurnEnd) {
+      try {
+        options.onAcceptedTurnEnd(info);
+      } catch {
+        /* observation-only callback never disrupts recording */
+      }
+    }
+  };
   // Reload can lose or replace the page's turn id. The canonical message store keeps
   // the first exact owner of that stable assistant message through every revision.
   // Decide recovery from its committed result, never the replacement page's hint.
@@ -2750,6 +2804,8 @@ async function recordChatObservationsNow(
         // A message with no ChatGPT identity cannot participate in the canonical transcript.
         // Dropping it is safer than minting a local id that can collide on reload.
         if (!item.messageId) continue;
+        // Never populate observedTurnMeta from user_message.model / reasoningEffort: those are
+        // picker/configured values, not server-observed assistant execution evidence.
         const written = await upsertMessageEvent(sessionId, {
           ...base,
           kind: 'user_message',
@@ -2800,6 +2856,7 @@ async function recordChatObservationsNow(
       }
       case 'assistant_message': {
         if (!item.messageId) continue;
+        noteObservedTurnMeta(item.turnId, item.resolvedModel, item.resolvedEffort, true);
         const state = item.state ?? (item.final === true ? 'final' : 'streaming');
         // A reload can destroy the document-local generation id after this recorder already
         // made the only honest lifecycle verdict it could: unknown/failed/interrupted/stalled.
@@ -2906,6 +2963,14 @@ async function recordChatObservationsNow(
           logInfo(`session recorder: ${conversationId} reported a message of turn ${item.turnId} after that turn ended; kept in history, not counted as new work`);
         }
         const canonicalTurn = written.event.turnId;
+        if (written.event.kind === 'assistant_message') {
+          noteObservedTurnMeta(
+            canonicalTurn ?? item.turnId,
+            written.event.resolvedModel ?? item.resolvedModel,
+            item.resolvedEffort,
+            true
+          );
+        }
         if (live && !live.turnId && live.questionOrigin !== undefined &&
             (written.event.origin ?? written.event.seq) > live.questionOrigin &&
             item.activeNow === true && item.authoredTime !== true && !lateNoteOfEndedTurn && !canonicalTurn &&
@@ -2972,6 +3037,18 @@ async function recordChatObservationsNow(
             live && !live.turnId && runningToolCalls(conversationId) === 0) {
           await appendEvent(sessionId, { ...base, kind: 'turn_end', turnId: canonicalTurn, outcome: 'completed',
             detail: 'the exact native final superseded the failed view' });
+          if (canonicalTurn) {
+            const turnMeta = observedTurnMeta.get(canonicalTurn);
+            recordAcceptedTurnEnd({
+              turnId: canonicalTurn,
+              conversationId,
+              sessionId,
+              observedAt: item.time,
+              model: written.event.resolvedModel?.trim() || item.resolvedModel?.trim() || turnMeta?.model || null,
+              effort: item.resolvedEffort?.trim() || turnMeta?.effort || null,
+              status: 'terminal'
+            });
+          }
           live.lastTurnOutcome = 'completed';
           activity.endedTurnId = canonicalTurn;
           activity.terminal = true;
@@ -3163,6 +3240,17 @@ async function recordChatObservationsNow(
           ...(item.detail ? { detail: item.detail } : {}),
           ...(item.continued === true ? { continued: true as const } : {})
         });
+        const acceptedMeta = observedTurnMeta.get(item.turnId);
+        const acceptedStatus = acceptedTurnEndStatus(item.outcome);
+        recordAcceptedTurnEnd({
+          turnId: item.turnId,
+          conversationId,
+          sessionId,
+          observedAt: item.time,
+          model: item.resolvedModel?.trim() || acceptedMeta?.model || null,
+          effort: item.resolvedEffort?.trim() || acceptedMeta?.effort || null,
+          ...(acceptedStatus ? { status: acceptedStatus } : {})
+        });
         // Anchor the response before closing it, even when no tool has run yet. Its next
         // continued turn may be the first place ChatGPT starts a hidden tool workflow.
         if (live?.turnId === item.turnId && item.outcome === 'completed' && item.continued === true) {
@@ -3234,6 +3322,16 @@ async function recordChatObservationsNow(
       detail: 'recovered from a final assistant message after the ChatGPT page reloaded',
       ...(agent ? { agent } : {})
     });
+    const recoveredMeta = observedTurnMeta.get(turnId);
+    recordAcceptedTurnEnd({
+      turnId,
+      conversationId,
+      sessionId,
+      observedAt: time,
+      model: recoveredMeta?.model || null,
+      effort: recoveredMeta?.effort || null,
+      status: 'terminal'
+    });
     // Commit before publishing, preserving the same late-tool evidence as an explicit end.
     live.openTurns.delete(turnId);
     live.knownTurnEnds.add(turnId);
@@ -3252,7 +3350,7 @@ async function recordChatObservationsNow(
   }
   if (recoveredGoalSeen && live) live.lastTurnOutcome = 'completed';
   notifyExtensionChanged(sessionId);
-  return { sessionId, stored, activity, goalCandidates };
+  return { sessionId, stored, activity, goalCandidates, acceptedTurnEnds };
 }
 
 /** Records something the app itself decided, e.g. a saved handoff. */

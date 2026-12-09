@@ -21,9 +21,17 @@ import { connectorsSharingTunnel } from '../../shared/tunnel-ids.js';
 
 export const CODE_MODE_STEP_JOURNAL_STATE = 'code-mode-step-journal' as const;
 export const MAX_CODE_MODE_STEP_JOURNAL_ENTRIES = 200;
+/**
+ * Explicit architectural scope (RC-12 / C2-09 / R4.1):
+ * This journal is strictly DIAGNOSTIC-ONLY — NOT an authority or anti-replay store.
+ * Outer Gemini DOM-bridge `core.exec` no-replay protection is owned solely by the parent
+ * `state/mcp-bridge-calls.json` ledger (fsynced before dispatch).
+ */
+export const CODE_MODE_STEP_JOURNAL_AUTHORITY_SCOPE = 'diagnostic-only' as const;
 
 export interface DurableCodeModeStepEntry extends CodeModeStepRecord {
   runId: string;
+  diagnosticOnly?: true;
   surface?: SurfaceId;
   requestId?: string | null;
   sessionId?: string | null;
@@ -32,6 +40,7 @@ export interface DurableCodeModeStepEntry extends CodeModeStepRecord {
 
 interface DurableCodeModeStepJournalStore {
   version: 1;
+  scope?: 'diagnostic-only';
   entries: DurableCodeModeStepEntry[];
 }
 
@@ -122,14 +131,51 @@ async function upsertDurableStepEntry(entry: DurableCodeModeStepEntry): Promise<
     const trimmed = next.length > MAX_CODE_MODE_STEP_JOURNAL_ENTRIES
       ? next.slice(next.length - MAX_CODE_MODE_STEP_JOURNAL_ENTRIES)
       : next;
-    const payload: DurableCodeModeStepJournalStore = { version: 1, entries: trimmed };
+    const payload: DurableCodeModeStepJournalStore = {
+      version: 1,
+      scope: CODE_MODE_STEP_JOURNAL_AUTHORITY_SCOPE,
+      entries: trimmed
+    };
     await writeDurableNow(CODE_MODE_STEP_JOURNAL_STATE, payload);
     cachedJournalEntries = trimmed;
     cachedJournalRevision = durableRevision(CODE_MODE_STEP_JOURNAL_STATE);
   });
 }
 
-/** Reads the bounded persisted `code-mode-step-journal` entries from durable storage. */
+/**
+ * Optional boot hygiene pass for the diagnostic-only step journal:
+ * converts any orphaned `'admitted'` entries left by an abrupt prior process exit into
+ * `'unknown_outcome'` so diagnostic inspection never misreports a dead step as in-flight.
+ */
+export async function markOrphanedCodeModeJournalStepsUnknownNow(now = Date.now()): Promise<number> {
+  return enqueueDurableJournalOp(async () => {
+    const existing = await loadJournalEntriesLocked();
+    let updated = 0;
+    const next = existing.map(entry => {
+      if (entry.status !== 'admitted') return entry;
+      updated += 1;
+      return {
+        ...entry,
+        status: 'unknown_outcome' as const,
+        endedAt: now,
+        error: entry.error ?? 'process_restarted_before_step_end'
+      };
+    });
+    if (updated > 0) {
+      const payload: DurableCodeModeStepJournalStore = {
+        version: 1,
+        scope: CODE_MODE_STEP_JOURNAL_AUTHORITY_SCOPE,
+        entries: next
+      };
+      await writeDurableNow(CODE_MODE_STEP_JOURNAL_STATE, payload);
+      cachedJournalEntries = next;
+      cachedJournalRevision = durableRevision(CODE_MODE_STEP_JOURNAL_STATE);
+    }
+    return updated;
+  });
+}
+
+/** Reads the bounded persisted diagnostic `code-mode-step-journal` entries. */
 export async function readDurableCodeModeStepJournal(): Promise<DurableCodeModeStepEntry[]> {
   return enqueueDurableJournalOp(async () => {
     const raw = await readDurable<unknown>(CODE_MODE_STEP_JOURNAL_STATE);
@@ -140,7 +186,7 @@ export async function readDurableCodeModeStepJournal(): Promise<DurableCodeModeS
   });
 }
 
-/** Creates a crash-surviving, 200-entry bounded `CodeModeStepJournal` backed by `durable.ts`. */
+/** Creates a diagnostic-only, 200-entry bounded `CodeModeStepJournal` backed by `durable.ts`. */
 export function createDurableCodeModeStepJournal(meta: {
   runId?: string;
   surface?: SurfaceId;
@@ -153,6 +199,7 @@ export function createDurableCodeModeStepJournal(meta: {
   const toEntry = (step: CodeModeStepRecord): DurableCodeModeStepEntry => ({
     ...step,
     runId,
+    diagnosticOnly: true,
     ...(meta.surface ? { surface: meta.surface } : {}),
     ...(meta.requestId !== undefined ? { requestId: meta.requestId } : {}),
     ...(meta.sessionId !== undefined ? { sessionId: meta.sessionId } : {}),

@@ -32,7 +32,7 @@ const MAX_STRUCTURAL_OUTLINE_ROWS = 240;
 const MAX_OUTLINE_SYMBOLS = 2_000;
 const MAX_AST_DEPTH = 64;
 const DEFAULT_PARSE_BUDGET_MS = 12;
-const STRUCTURAL_OUTLINE_BUDGET_MS = 50;
+const STRUCTURAL_OUTLINE_BUDGET_MS = 150;
 const PARSE_ADVANCE_CHECK_INTERVAL = 200;
 const MAX_TARGET_LINES = 32;
 
@@ -266,11 +266,12 @@ function parseWithBudget(
   spec: LangSpec,
   text: string,
   budgetMs: number,
-  started = performance.now()
+  started?: number
 ): { tree: Tree | null; timedOut: boolean } {
   if (budgetMs <= 0) return { tree: null, timedOut: true };
   try {
     const parser = spec.getParser();
+    const parseStarted = started ?? performance.now();
     if (typeof parser.startParse !== 'function') {
       return { tree: parser.parse(text), timedOut: false };
     }
@@ -280,7 +281,7 @@ function parseWithBudget(
       const tree = parse.advance();
       if (tree !== null) return { tree, timedOut: false };
       steps++;
-      if (steps % PARSE_ADVANCE_CHECK_INTERVAL === 0 && performance.now() - started >= budgetMs) {
+      if (steps % PARSE_ADVANCE_CHECK_INTERVAL === 0 && performance.now() - parseStarted >= budgetMs) {
         return { tree: null, timedOut: true };
       }
     }

@@ -24,8 +24,41 @@ export const MAX_FUTURE_CLOCK_SKEW_MS = 300_000;
 export const INTERVAL_CENSORED_ROUNDING_ERROR_PCT = 1 as const;
 export const MAX_LATENCY_SAMPLES = 512;
 export const MAX_QUOTA_SLOTS = 32;
+export const MAX_SEEN_INVOCATION_KEYS = 4_000;
 const MAX_RESTORE_EVENT_SCAN = MAX_TELEMETRY_EVENTS * 10;
 const MAX_RESTORE_SLOT_SCAN = MAX_QUOTA_SLOTS * 4;
+const MAX_RESTORE_SEEN_KEY_SCAN = MAX_SEEN_INVOCATION_KEYS * 4;
+
+export const INVOCATION_LIFECYCLE_STATES = [
+  'dispatched',
+  'accepted',
+  'terminal',
+  'failed',
+  'stopped',
+  'unknown'
+] as const;
+export type InvocationLifecycleState = (typeof INVOCATION_LIFECYCLE_STATES)[number];
+
+export const INVOCATION_LIFECYCLE_ORIGINS = [
+  'app_dispatch',
+  'manual_turn',
+  'legacy'
+] as const;
+export type InvocationLifecycleOrigin = (typeof INVOCATION_LIFECYCLE_ORIGINS)[number];
+
+export const TELEMETRY_EFFORTS = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'pro',
+  'auto',
+  'unknown'
+] as const;
+export type TelemetryEffort = (typeof TELEMETRY_EFFORTS)[number];
 
 export const TELEMETRY_INVOCATION_ROLES = [
   'prime',
@@ -50,7 +83,16 @@ export const TELEMETRY_QUOTA_TIERS = [
 ] as const;
 export type TelemetryQuotaTier = (typeof TELEMETRY_QUOTA_TIERS)[number];
 
-export type TelemetryIdNamespace = 'slot' | 'session' | 'task' | 'worker';
+export type TelemetryIdNamespace =
+  | 'slot'
+  | 'session'
+  | 'task'
+  | 'worker'
+  | 'attempt'
+  | 'command'
+  | 'scope'
+  | 'conversation'
+  | 'turn';
 
 export interface TelemetryEpistemicMetadata {
   basis: 'observation_only';
@@ -67,6 +109,7 @@ export const TELEMETRY_EPISTEMIC_METADATA: Readonly<TelemetryEpistemicMetadata> 
 export interface InvocationObservationInput {
   role: TelemetryInvocationRole;
   observedAt?: number;
+  state?: InvocationLifecycleState;
   isRetry?: boolean;
   isStatusPolling?: boolean;
   provider?: TelemetryProvider;
@@ -75,11 +118,31 @@ export interface InvocationObservationInput {
   sessionId?: string;
   taskId?: string;
   workerId?: string;
+  /** Per-attempt unique ID (app-dispatched). Distinct from `lineageCommandId` so retries are never collapsed. */
+  invocationAttemptId?: string;
+  /** Orchestration command lineage ID linking retries/follow-ups without collapsing their counts. */
+  lineageCommandId?: string;
+  /** Scope identifier for app-dispatched attempts (e.g. conversationId, workerId, or sessionId). */
+  scopeId?: string;
+  /** Conversation ID for manual observed turns or scoped app attempts. */
+  conversationId?: string;
+  /** Canonical recorder-accepted turn ID for manual observed turns. */
+  canonicalTurnId?: string;
+  /** Configured/requested model slug (strictly separate from `observedModel`; defaults to `'unknown'`). */
+  configuredModel?: string | null;
+  /** Configured/requested reasoning effort (strictly separate from `observedEffort`; defaults to `'unknown'`). */
+  configuredEffort?: string | null;
+  /** Server/DOM-observed model slug (defaults to `'unknown'`, never populated from config). */
+  observedModel?: string | null;
+  /** Server/DOM-observed reasoning effort (defaults to `'unknown'`, never populated from config). */
+  observedEffort?: string | null;
   contextBytes?: number;
   estimatedInputTokens?: number;
   estimatedOutputTokens?: number;
   toolRoundTrips?: number;
 }
+
+export type InvocationLifecycleInput = InvocationObservationInput;
 
 export interface TaskYieldObservationInput {
   observedAt?: number;
@@ -141,7 +204,17 @@ export interface TelemetryQuotaSlotState {
 export interface TelemetryInvocationEvent {
   kind: 'invocation';
   observedAt: number;
+  updatedAt?: number;
   role: TelemetryInvocationRole;
+  lifecycleState?: InvocationLifecycleState;
+  origin?: InvocationLifecycleOrigin;
+  dedupKey?: string;
+  attemptIdHash?: string;
+  lineageCommandIdHash?: string;
+  configuredModel?: string;
+  configuredEffort?: TelemetryEffort;
+  observedModel?: string;
+  observedEffort?: TelemetryEffort;
   isRetry?: boolean;
   isStatusPolling?: boolean;
   provider?: TelemetryProvider;
@@ -154,6 +227,36 @@ export interface TelemetryInvocationEvent {
   estimatedInputTokens?: number;
   estimatedOutputTokens?: number;
   toolRoundTrips?: number;
+}
+
+export interface TelemetrySeenInvocationKey {
+  /** Deterministic 32-char lowercase hex SHA-256 dedup key. */
+  k: string;
+  /** Highest monotonic lifecycle state seen for this key. */
+  s: InvocationLifecycleState;
+  /** Latest observation timestamp (ms) for 14d TTL and budget eviction. */
+  t: number;
+}
+
+export interface TelemetryDedupStatus {
+  retainedSeenKeysCount: number;
+  dedupHorizonTruncated: boolean;
+  oldestRetainedAt: number | null;
+  maxBytes: typeof MAX_TELEMETRY_BYTES;
+  maxRetentionMs: typeof MAX_RETENTION_MS;
+  estimatedSerializedBytes: number;
+}
+
+export interface TelemetryInvocationLifecycleSummary {
+  totalUniqueInvocations: number;
+  byState: Record<InvocationLifecycleState, number>;
+  byRole: Record<TelemetryInvocationRole, number>;
+  byOrigin: Record<InvocationLifecycleOrigin, number>;
+  byConfiguredModel: Record<string, number>;
+  byObservedModel: Record<string, number>;
+  byConfiguredEffort: Record<string, number>;
+  byObservedEffort: Record<string, number>;
+  dedup: TelemetryDedupStatus;
 }
 
 export interface TelemetryTaskYieldEvent {
@@ -236,6 +339,9 @@ export interface TelemetrySnapshot {
   maxEvents: typeof MAX_TELEMETRY_EVENTS;
   maxBytes: typeof MAX_TELEMETRY_BYTES;
   estimatedSerializedBytes: number;
+  dedupHorizonTruncated: boolean;
+  oldestRetainedAt: number | null;
+  retainedSeenKeysCount: number;
   events: TelemetryEvent[];
   quotaSlots: TelemetryQuotaSlotState[];
 }
@@ -250,6 +356,8 @@ export interface TelemetrySummary {
   retainedEventCount: number;
   retainedQuotaSlotCount: number;
   estimatedSerializedBytes: number;
+  dedupHorizonTruncated: boolean;
+  oldestRetainedAt: number | null;
   invocations: TelemetryInvocationCounters;
   localVolume: TelemetryLocalVolumeMetrics;
   lifecycle: TelemetryLifecycleMetrics;
@@ -264,6 +372,8 @@ interface PersistedTelemetryStore {
   automaticControlCoupled: false;
   events: TelemetryEvent[];
   quotaSlots: TelemetryQuotaSlotState[];
+  seenInvocationKeys?: TelemetrySeenInvocationKey[];
+  dedupHorizonTruncated?: boolean;
 }
 
 interface InternalEventEntry {
@@ -271,10 +381,28 @@ interface InternalEventEntry {
   bytes: number;
 }
 
+interface InternalSeenKeyEntry {
+  state: InvocationLifecycleState;
+  lastSeenAt: number;
+  bytes: number;
+}
+
 const HASH_PATTERN = /^[a-f0-9]{24}$/;
+const DEDUP_KEY_PATTERN = /^[a-f0-9]{32}$/;
+const MODEL_TOKEN_PATTERN = /^[a-z0-9][a-z0-9._/-]{0,63}$/i;
 const INVOCATION_ROLE_SET = new Set<string>(TELEMETRY_INVOCATION_ROLES);
+const LIFECYCLE_STATE_SET = new Set<string>(INVOCATION_LIFECYCLE_STATES);
+const EFFORT_SET = new Set<string>(TELEMETRY_EFFORTS);
 const PROVIDER_SET = new Set<string>(TELEMETRY_PROVIDERS);
 const QUOTA_TIER_SET = new Set<string>(TELEMETRY_QUOTA_TIERS);
+const LIFECYCLE_RANK: Record<InvocationLifecycleState, number> = {
+  dispatched: 1,
+  accepted: 2,
+  unknown: 3,
+  failed: 4,
+  stopped: 5,
+  terminal: 5
+};
 const ENVELOPE_BASE_BYTES = Buffer.byteLength(
   JSON.stringify({
     version: TELEMETRY_SCHEMA_VERSION,
@@ -286,8 +414,18 @@ const ENVELOPE_BASE_BYTES = Buffer.byteLength(
   }),
   'utf8'
 );
+const SEEN_KEYS_FIELD_OVERHEAD_BYTES = Buffer.byteLength(',"seenInvocationKeys":[]', 'utf8');
+const TRUNCATED_FIELD_OVERHEAD_BYTES = Buffer.byteLength(',"dedupHorizonTruncated":true', 'utf8');
 
 const hashSchema = z.string().regex(HASH_PATTERN);
+const dedupKeySchema = z.string().regex(DEDUP_KEY_PATTERN);
+const modelTokenSchema = z.string()
+  .regex(MODEL_TOKEN_PATTERN)
+  .refine(v => !v.includes('..') && !v.includes('//'))
+  .transform(v => v.toLowerCase());
+const effortSchema = z.enum(TELEMETRY_EFFORTS);
+const lifecycleStateSchema = z.enum(INVOCATION_LIFECYCLE_STATES);
+const lifecycleOriginSchema = z.enum(INVOCATION_LIFECYCLE_ORIGINS);
 const positiveTimestampSchema = z.number().finite().positive().transform(v => Math.trunc(v));
 const nonNegSafeIntSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const nonNegLatencySchema = z.number().finite().nonnegative().transform(roundMillis);
@@ -295,6 +433,12 @@ const percentSchema = z.number().finite().min(0).max(100);
 const providerSchema = z.enum(TELEMETRY_PROVIDERS);
 const tierSchema = z.enum(TELEMETRY_QUOTA_TIERS);
 const roleSchema = z.enum(TELEMETRY_INVOCATION_ROLES);
+
+const persistedSeenInvocationKeySchema = z.object({
+  k: dedupKeySchema,
+  s: lifecycleStateSchema,
+  t: positiveTimestampSchema
+});
 
 const persistedQuotaWindowSchema = z.object({
   usedPercent: percentSchema.nullable(),
@@ -318,7 +462,17 @@ const persistedQuotaSlotSchema = z.object({
 const persistedInvocationEventSchema = z.object({
   kind: z.literal('invocation'),
   observedAt: positiveTimestampSchema,
+  updatedAt: positiveTimestampSchema.optional(),
   role: roleSchema,
+  lifecycleState: lifecycleStateSchema.optional(),
+  origin: lifecycleOriginSchema.optional(),
+  dedupKey: dedupKeySchema.optional(),
+  attemptIdHash: hashSchema.optional(),
+  lineageCommandIdHash: hashSchema.optional(),
+  configuredModel: modelTokenSchema.optional(),
+  configuredEffort: effortSchema.optional(),
+  observedModel: modelTokenSchema.optional(),
+  observedEffort: effortSchema.optional(),
   isRetry: z.boolean().optional(),
   isStatusPolling: z.boolean().optional(),
   provider: providerSchema.optional(),
@@ -383,6 +537,10 @@ const persistedEventSchema = z.discriminatedUnion('kind', [
 
 let eventEntries: InternalEventEntry[] = [];
 let totalEventBytes = 0;
+const invocationEntryByDedupKey = new Map<string, InternalEventEntry>();
+const seenInvocationKeys = new Map<string, InternalSeenKeyEntry>();
+let totalSeenKeysBytes = 0;
+let dedupHorizonTruncated = false;
 const quotaSlotsByKey = new Map<string, TelemetryQuotaSlotState>();
 let cachedQuotaSlotsBytes = 0;
 let restored = false;
@@ -394,6 +552,50 @@ export function hashTelemetryId(namespace: TelemetryIdNamespace, rawId: string):
     .update(`gemforge-tcase-telemetry-v1:${namespace}:${rawId.trim()}`)
     .digest('hex')
     .slice(0, 24);
+}
+
+/** Deterministic SHA-256 dedup key for an app-dispatched invocation attempt (32 lowercase hex chars). */
+export function computeAppInvocationDedupKey(parts: {
+  provider?: TelemetryProvider;
+  role: TelemetryInvocationRole;
+  scopeId: string;
+  invocationAttemptId: string;
+}): string {
+  const provider = parts.provider ?? 'unknown';
+  return createHash('sha256')
+    .update(`${provider}|${parts.role}|${parts.scopeId.trim()}|${parts.invocationAttemptId.trim()}`)
+    .digest('hex')
+    .slice(0, 32);
+}
+
+/** Deterministic SHA-256 dedup key for a manually observed canonical turn (32 lowercase hex chars). */
+export function computeManualTurnDedupKey(parts: {
+  provider?: TelemetryProvider;
+  role: TelemetryInvocationRole;
+  conversationId: string;
+  canonicalTurnId: string;
+}): string {
+  const provider = parts.provider ?? 'unknown';
+  return createHash('sha256')
+    .update(`${provider}|${parts.role}|${parts.conversationId.trim()}|manual|${parts.canonicalTurnId.trim()}`)
+    .digest('hex')
+    .slice(0, 32);
+}
+
+function mergeLifecycleState(
+  current: InvocationLifecycleState,
+  incoming: InvocationLifecycleState
+): InvocationLifecycleState {
+  if (current === incoming) return current;
+  if (current === 'terminal') return 'terminal';
+  if (current === 'stopped') return 'stopped';
+  if (current === 'failed') {
+    return incoming === 'stopped' || incoming === 'terminal' ? incoming : 'failed';
+  }
+  if (current === 'unknown') {
+    return LIFECYCLE_RANK[incoming] > LIFECYCLE_RANK.unknown ? incoming : 'unknown';
+  }
+  return LIFECYCLE_RANK[incoming] >= LIFECYCLE_RANK[current] ? incoming : current;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -467,6 +669,52 @@ function parseOptionalHashedId(
   const trimmed = value.trim();
   if (!trimmed) return { ok: true, value: undefined };
   return { ok: true, value: hashTelemetryId(namespace, trimmed) };
+}
+
+function parseOptionalRawId(value: unknown): { ok: true; value: string | undefined } | { ok: false } {
+  if (value === undefined || value === null) return { ok: true, value: undefined };
+  if (typeof value !== 'string') return { ok: false };
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, value: undefined };
+  return { ok: true, value: trimmed };
+}
+
+function parseOptionalLifecycleState(
+  value: unknown
+): { ok: true; value: InvocationLifecycleState | undefined } | { ok: false } {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (typeof value !== 'string' || !LIFECYCLE_STATE_SET.has(value)) return { ok: false };
+  return { ok: true, value: value as InvocationLifecycleState };
+}
+
+function parseOptionalModelToken(
+  value: unknown
+): { ok: true; value: string | undefined } | { ok: false } {
+  if (value === undefined || value === null) return { ok: true, value: undefined };
+  if (typeof value !== 'string') return { ok: false };
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, value: undefined };
+  // Live telemetry capture: map freeform/unrecognized labels (e.g. "GPT-5.4 Thinking",
+  // "Neon High", paths, or PII) to `'unknown'` instead of dropping the entire invocation count.
+  // Strict persisted-file load validation remains enforced by `modelTokenSchema`.
+  if (trimmed.includes('..') || trimmed.includes('//') || !MODEL_TOKEN_PATTERN.test(trimmed)) {
+    return { ok: true, value: 'unknown' };
+  }
+  return { ok: true, value: trimmed.toLowerCase() };
+}
+
+function parseOptionalEffort(
+  value: unknown
+): { ok: true; value: TelemetryEffort | undefined } | { ok: false } {
+  if (value === undefined || value === null) return { ok: true, value: undefined };
+  if (typeof value !== 'string') return { ok: false };
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return { ok: true, value: undefined };
+  // Live telemetry capture: normalize `'default'` -> `'auto'` and unknown labels -> `'unknown'`
+  // instead of silently dropping the invocation count. Strict persisted load uses `effortSchema`.
+  if (normalized === 'default') return { ok: true, value: 'auto' };
+  if (!EFFORT_SET.has(normalized)) return { ok: true, value: 'unknown' };
+  return { ok: true, value: normalized as TelemetryEffort };
 }
 
 function parseQuotaWindowInput(
@@ -585,6 +833,16 @@ function cloneEvent(event: TelemetryEvent): TelemetryEvent {
       observedAt: event.observedAt,
       role: event.role
     };
+    if (event.updatedAt !== undefined) out.updatedAt = event.updatedAt;
+    if (event.lifecycleState !== undefined) out.lifecycleState = event.lifecycleState;
+    if (event.origin !== undefined) out.origin = event.origin;
+    if (event.dedupKey !== undefined) out.dedupKey = event.dedupKey;
+    if (event.attemptIdHash !== undefined) out.attemptIdHash = event.attemptIdHash;
+    if (event.lineageCommandIdHash !== undefined) out.lineageCommandIdHash = event.lineageCommandIdHash;
+    if (event.configuredModel !== undefined) out.configuredModel = event.configuredModel;
+    if (event.configuredEffort !== undefined) out.configuredEffort = event.configuredEffort;
+    if (event.observedModel !== undefined) out.observedModel = event.observedModel;
+    if (event.observedEffort !== undefined) out.observedEffort = event.observedEffort;
     if (event.isRetry !== undefined) out.isRetry = event.isRetry;
     if (event.isStatusPolling !== undefined) out.isStatusPolling = event.isStatusPolling;
     if (event.provider !== undefined) out.provider = event.provider;
@@ -655,11 +913,86 @@ function recomputeQuotaSlotsBytes(): void {
   cachedQuotaSlotsBytes = bytes;
 }
 
-function estimatedStoreBytes(): number {
-  return ENVELOPE_BASE_BYTES + totalEventBytes + cachedQuotaSlotsBytes;
+function measureSeenKeyBytes(k: string, s: InvocationLifecycleState, t: number): number {
+  return measureBytes({ k, s, t });
 }
 
-function insertEventEntry(event: TelemetryEvent): void {
+function upsertSeenInvocationKey(
+  dedupKey: string,
+  state: InvocationLifecycleState,
+  observedAt: number
+): InternalSeenKeyEntry {
+  const existing = seenInvocationKeys.get(dedupKey);
+  if (existing) {
+    const nextState = mergeLifecycleState(existing.state, state);
+    const nextLastSeenAt = Math.max(existing.lastSeenAt, observedAt);
+    if (nextState !== existing.state || nextLastSeenAt !== existing.lastSeenAt) {
+      const nextBytes = measureSeenKeyBytes(dedupKey, nextState, nextLastSeenAt);
+      totalSeenKeysBytes = Math.max(0, totalSeenKeysBytes - (existing.bytes + 1) + (nextBytes + 1));
+      existing.state = nextState;
+      existing.lastSeenAt = nextLastSeenAt;
+      existing.bytes = nextBytes;
+    }
+    return existing;
+  }
+  const bytes = measureSeenKeyBytes(dedupKey, state, observedAt);
+  const created: InternalSeenKeyEntry = { state, lastSeenAt: observedAt, bytes };
+  seenInvocationKeys.set(dedupKey, created);
+  totalSeenKeysBytes += bytes + 1;
+  return created;
+}
+
+function orderedSeenInvocationKeys(): TelemetrySeenInvocationKey[] {
+  return [...seenInvocationKeys.entries()]
+    .sort((a, b) => a[1].lastSeenAt - b[1].lastSeenAt || a[0].localeCompare(b[0]))
+    .map(([k, entry]) => ({ k, s: entry.state, t: entry.lastSeenAt }));
+}
+
+function evictOldestSeenKeys(count: number, markTruncated: boolean): number {
+  if (count <= 0 || seenInvocationKeys.size === 0) return 0;
+  const sorted = [...seenInvocationKeys.entries()]
+    .sort((a, b) => a[1].lastSeenAt - b[1].lastSeenAt || a[0].localeCompare(b[0]));
+  const toDrop = Math.min(count, sorted.length);
+  for (let i = 0; i < toDrop; i++) {
+    const [k, entry] = sorted[i]!;
+    seenInvocationKeys.delete(k);
+    totalSeenKeysBytes = Math.max(0, totalSeenKeysBytes - (entry.bytes + 1));
+  }
+  if (toDrop > 0 && markTruncated) {
+    dedupHorizonTruncated = true;
+  }
+  return toDrop;
+}
+
+function oldestSeenKeyTimestamp(): number {
+  let oldest = Infinity;
+  for (const entry of seenInvocationKeys.values()) {
+    if (entry.lastSeenAt < oldest) oldest = entry.lastSeenAt;
+  }
+  return oldest;
+}
+
+function computeOldestRetainedAt(): number | null {
+  let oldest = Infinity;
+  if (eventEntries.length > 0) {
+    oldest = Math.min(oldest, eventEntries[0]!.event.observedAt);
+  }
+  const seenOldest = oldestSeenKeyTimestamp();
+  if (seenOldest < oldest) oldest = seenOldest;
+  return Number.isFinite(oldest) ? oldest : null;
+}
+
+function estimatedStoreBytes(): number {
+  return (
+    ENVELOPE_BASE_BYTES +
+    totalEventBytes +
+    cachedQuotaSlotsBytes +
+    (seenInvocationKeys.size > 0 ? SEEN_KEYS_FIELD_OVERHEAD_BYTES + totalSeenKeysBytes : 0) +
+    (dedupHorizonTruncated ? TRUNCATED_FIELD_OVERHEAD_BYTES : 0)
+  );
+}
+
+function insertEventEntry(event: TelemetryEvent): InternalEventEntry {
   const clean = cloneEvent(event);
   const entry: InternalEventEntry = { event: clean, bytes: measureBytes(clean) };
   const last = eventEntries[eventEntries.length - 1];
@@ -680,6 +1013,10 @@ function insertEventEntry(event: TelemetryEvent): void {
     eventEntries.splice(lo, 0, entry);
   }
   totalEventBytes += entry.bytes + 1;
+  if (clean.kind === 'invocation' && clean.dedupKey) {
+    invocationEntryByDedupKey.set(clean.dedupKey, entry);
+  }
+  return entry;
 }
 
 function dropOldestEvents(count: number): void {
@@ -687,7 +1024,13 @@ function dropOldestEvents(count: number): void {
   const toDrop = Math.min(count, eventEntries.length);
   let removedBytes = 0;
   for (let i = 0; i < toDrop; i++) {
-    removedBytes += eventEntries[i]!.bytes + 1;
+    const entry = eventEntries[i]!;
+    removedBytes += entry.bytes + 1;
+    if (entry.event.kind === 'invocation' && entry.event.dedupKey) {
+      if (invocationEntryByDedupKey.get(entry.event.dedupKey) === entry) {
+        invocationEntryByDedupKey.delete(entry.event.dedupKey);
+      }
+    }
   }
   eventEntries.splice(0, toDrop);
   totalEventBytes = Math.max(0, totalEventBytes - removedBytes);
@@ -838,7 +1181,18 @@ function pruneAndEnforceBounds(now: number): void {
     }
   }
 
-  // 3. Cap retained quota slots.
+  // 3. Prune expired dedup tombstones (> 14 days old) and enforce tombstone count cap.
+  for (const [k, entry] of seenInvocationKeys.entries()) {
+    if (entry.lastSeenAt < cutoff) {
+      seenInvocationKeys.delete(k);
+      totalSeenKeysBytes = Math.max(0, totalSeenKeysBytes - (entry.bytes + 1));
+    }
+  }
+  if (seenInvocationKeys.size > MAX_SEEN_INVOCATION_KEYS) {
+    evictOldestSeenKeys(seenInvocationKeys.size - MAX_SEEN_INVOCATION_KEYS, true);
+  }
+
+  // 4. Cap retained quota slots.
   if (quotaSlotsByKey.size > MAX_QUOTA_SLOTS) {
     slotsMutated = true;
     const sortedKeys = [...quotaSlotsByKey.entries()]
@@ -853,22 +1207,34 @@ function pruneAndEnforceBounds(now: number): void {
     recomputeQuotaSlotsBytes();
   }
 
-  // 4. Enforce event count cap.
+  // 5. Enforce event count cap (tombstones remain retained until 14d TTL or byte cap).
   if (eventEntries.length > MAX_TELEMETRY_EVENTS) {
     dropOldestEvents(eventEntries.length - MAX_TELEMETRY_EVENTS);
   }
 
-  // 5. Enforce approximate serialized byte cap fast-path.
-  if (estimatedStoreBytes() > MAX_TELEMETRY_BYTES) {
-    let overshoot = estimatedStoreBytes() - MAX_TELEMETRY_BYTES;
-    let dropCount = 0;
-    let freed = 0;
-    while (dropCount < eventEntries.length && freed < overshoot) {
-      freed += eventEntries[dropCount]!.bytes + 1;
-      dropCount++;
-    }
-    if (dropCount > 0) {
-      dropOldestEvents(dropCount);
+  // 6. Enforce single combined 512 KiB serialized byte cap across events + tombstones together.
+  while (estimatedStoreBytes() > MAX_TELEMETRY_BYTES) {
+    const overshoot = estimatedStoreBytes() - MAX_TELEMETRY_BYTES;
+    const hasEvents = eventEntries.length > 0;
+    const hasSeenKeys = seenInvocationKeys.size > 0;
+    if (!hasEvents && !hasSeenKeys) break;
+
+    const oldestEventTs = hasEvents ? eventEntries[0]!.event.observedAt : Infinity;
+    const oldestKeyTs = hasSeenKeys ? oldestSeenKeyTimestamp() : Infinity;
+
+    if (hasSeenKeys && (!hasEvents || oldestKeyTs <= oldestEventTs)) {
+      // Evict oldest tombstones (and mark dedup horizon truncated).
+      const avgKeyBytes = Math.max(48, Math.floor(totalSeenKeysBytes / Math.max(1, seenInvocationKeys.size)));
+      const dropKeys = Math.max(1, Math.min(seenInvocationKeys.size, Math.ceil(overshoot / avgKeyBytes)));
+      evictOldestSeenKeys(dropKeys, true);
+    } else if (hasEvents) {
+      let dropCount = 0;
+      let freed = 0;
+      while (dropCount < eventEntries.length && freed < overshoot) {
+        freed += eventEntries[dropCount]!.bytes + 1;
+        dropCount++;
+      }
+      dropOldestEvents(Math.max(1, dropCount));
     }
   }
 }
@@ -877,13 +1243,16 @@ function buildPersistedPayload(now: number): { store: PersistedTelemetryStore; s
   pruneAndEnforceBounds(now);
 
   for (;;) {
+    const orderedKeys = seenInvocationKeys.size > 0 ? orderedSeenInvocationKeys() : undefined;
     const store: PersistedTelemetryStore = {
       version: TELEMETRY_SCHEMA_VERSION,
       basis: 'observation_only',
       liveQuotaSavingsClaim: 'NOT_RUN',
       automaticControlCoupled: false,
       events: eventEntries.map(entry => cloneEvent(entry.event)),
-      quotaSlots: orderedQuotaSlots()
+      quotaSlots: orderedQuotaSlots(),
+      ...(orderedKeys ? { seenInvocationKeys: orderedKeys } : {}),
+      ...(dedupHorizonTruncated ? { dedupHorizonTruncated: true } : {})
     };
     const serialized = JSON.stringify(store);
     const bytes = Buffer.byteLength(serialized, 'utf8');
@@ -891,8 +1260,20 @@ function buildPersistedPayload(now: number): { store: PersistedTelemetryStore; s
       return { store, serialized, bytes };
     }
 
-    if (eventEntries.length > 0) {
-      const overshoot = bytes - MAX_TELEMETRY_BYTES;
+    const overshoot = bytes - MAX_TELEMETRY_BYTES;
+    const hasEvents = eventEntries.length > 0;
+    const hasSeenKeys = seenInvocationKeys.size > 0;
+    const oldestEventTs = hasEvents ? eventEntries[0]!.event.observedAt : Infinity;
+    const oldestKeyTs = hasSeenKeys ? oldestSeenKeyTimestamp() : Infinity;
+
+    if (hasSeenKeys && (!hasEvents || oldestKeyTs <= oldestEventTs)) {
+      const avgKeyBytes = Math.max(48, Math.floor(totalSeenKeysBytes / Math.max(1, seenInvocationKeys.size)));
+      const dropKeys = Math.max(1, Math.min(seenInvocationKeys.size, Math.ceil(overshoot / avgKeyBytes)));
+      evictOldestSeenKeys(dropKeys, true);
+      continue;
+    }
+
+    if (hasEvents) {
       let dropCount = 0;
       let freed = 0;
       while (dropCount < eventEntries.length && freed < overshoot) {
@@ -927,12 +1308,85 @@ function scheduleBackgroundPersist(): void {
   writeDurableSnapshotSoon(TCASE_TELEMETRY_STATE, () => buildPersistedPayload(Date.now()).store);
 }
 
+function upsertInvocationEventInPlace(
+  existingEntry: InternalEventEntry,
+  incoming: TelemetryInvocationEvent
+): TelemetryInvocationEvent {
+  const target = existingEntry.event as TelemetryInvocationEvent;
+  const nextState = mergeLifecycleState(
+    target.lifecycleState ?? 'unknown',
+    incoming.lifecycleState ?? 'unknown'
+  );
+  target.lifecycleState = nextState;
+  target.updatedAt = Math.max(target.updatedAt ?? target.observedAt, incoming.updatedAt ?? incoming.observedAt);
+  if (!target.origin && incoming.origin) target.origin = incoming.origin;
+  if (!target.attemptIdHash && incoming.attemptIdHash) target.attemptIdHash = incoming.attemptIdHash;
+  if (!target.lineageCommandIdHash && incoming.lineageCommandIdHash) target.lineageCommandIdHash = incoming.lineageCommandIdHash;
+  if ((!target.provider || target.provider === 'unknown') && incoming.provider && incoming.provider !== 'unknown') {
+    target.provider = incoming.provider;
+  }
+  if ((!target.tier || target.tier === 'unknown') && incoming.tier && incoming.tier !== 'unknown') {
+    target.tier = incoming.tier;
+  }
+  if (!target.slotIdHash && incoming.slotIdHash) target.slotIdHash = incoming.slotIdHash;
+  if (!target.sessionIdHash && incoming.sessionIdHash) target.sessionIdHash = incoming.sessionIdHash;
+  if (!target.taskIdHash && incoming.taskIdHash) target.taskIdHash = incoming.taskIdHash;
+  if (!target.workerIdHash && incoming.workerIdHash) target.workerIdHash = incoming.workerIdHash;
+
+  // Keep configured vs observed model/effort strictly separate (never mislabel config as observed).
+  if (incoming.configuredModel && incoming.configuredModel !== 'unknown' &&
+      (!target.configuredModel || target.configuredModel === 'unknown')) {
+    target.configuredModel = incoming.configuredModel;
+  } else if (!target.configuredModel && incoming.configuredModel) {
+    target.configuredModel = incoming.configuredModel;
+  }
+  if (incoming.configuredEffort && incoming.configuredEffort !== 'unknown' &&
+      (!target.configuredEffort || target.configuredEffort === 'unknown')) {
+    target.configuredEffort = incoming.configuredEffort;
+  } else if (!target.configuredEffort && incoming.configuredEffort) {
+    target.configuredEffort = incoming.configuredEffort;
+  }
+  if (incoming.observedModel && incoming.observedModel !== 'unknown') {
+    target.observedModel = incoming.observedModel;
+  } else if (!target.observedModel && incoming.observedModel) {
+    target.observedModel = incoming.observedModel;
+  }
+  if (incoming.observedEffort && incoming.observedEffort !== 'unknown') {
+    target.observedEffort = incoming.observedEffort;
+  } else if (!target.observedEffort && incoming.observedEffort) {
+    target.observedEffort = incoming.observedEffort;
+  }
+
+  if (incoming.isRetry) target.isRetry = true;
+  if (incoming.isStatusPolling) target.isStatusPolling = true;
+  if (incoming.contextBytes !== undefined) {
+    target.contextBytes = Math.max(target.contextBytes ?? 0, incoming.contextBytes);
+  }
+  if (incoming.estimatedInputTokens !== undefined) {
+    target.estimatedInputTokens = Math.max(target.estimatedInputTokens ?? 0, incoming.estimatedInputTokens);
+  }
+  if (incoming.estimatedOutputTokens !== undefined) {
+    target.estimatedOutputTokens = Math.max(target.estimatedOutputTokens ?? 0, incoming.estimatedOutputTokens);
+  }
+  if (incoming.toolRoundTrips !== undefined) {
+    target.toolRoundTrips = Math.max(target.toolRoundTrips ?? 0, incoming.toolRoundTrips);
+  }
+
+  const nextBytes = measureBytes(target);
+  totalEventBytes = Math.max(0, totalEventBytes - existingEntry.bytes + nextBytes);
+  existingEntry.bytes = nextBytes;
+  return cloneEvent(target) as TelemetryInvocationEvent;
+}
+
 /**
- * Records a strictly passive invocation observation.
- * Unexpected/free-text keys are structurally ignored; invalid enum/numeric values are rejected.
+ * Records or monotonically upserts a per-invocation attempt lifecycle observation.
+ * - App-dispatched attempts deduplicate on `sha256(provider | role | scopeId | invocationAttemptId)`.
+ * - Manual observed turns deduplicate on `sha256(provider | role | conversationId | 'manual' | canonicalTurnId)`.
+ * - `lineageCommandId` is tracked separately as a one-way hash and NEVER collapses distinct retry attempts.
+ * - Configured model/effort are preserved strictly separately from observed model/effort (default `'unknown'`).
  */
-export function recordInvocationObservation(
-  input: InvocationObservationInput,
+export function recordInvocationLifecycle(
+  input: InvocationLifecycleInput,
   now?: number
 ): TelemetryInvocationEvent | null {
   if (!isPlainRecord(input)) return null;
@@ -945,6 +1399,7 @@ export function recordInvocationObservation(
   const observedAt = parseTimestamp(own(input, 'observedAt'), referenceNow);
   if (observedAt === null) return null;
 
+  const state = parseOptionalLifecycleState(own(input, 'state'));
   const isRetry = parseOptionalBoolean(own(input, 'isRetry'));
   const isStatusPolling = parseOptionalBoolean(own(input, 'isStatusPolling'));
   const provider = parseOptionalProvider(own(input, 'provider'));
@@ -953,12 +1408,24 @@ export function recordInvocationObservation(
   const sessionIdHash = parseOptionalHashedId('session', own(input, 'sessionId'));
   const taskIdHash = parseOptionalHashedId('task', own(input, 'taskId'));
   const workerIdHash = parseOptionalHashedId('worker', own(input, 'workerId'));
+  const rawAttemptId = parseOptionalRawId(own(input, 'invocationAttemptId'));
+  const rawLineageCommandId = parseOptionalRawId(own(input, 'lineageCommandId'));
+  const rawScopeId = parseOptionalRawId(own(input, 'scopeId'));
+  const rawConversationId = parseOptionalRawId(own(input, 'conversationId'));
+  const rawCanonicalTurnId = parseOptionalRawId(own(input, 'canonicalTurnId'));
+  const rawSessionIdForScope = parseOptionalRawId(own(input, 'sessionId'));
+  const rawWorkerIdForScope = parseOptionalRawId(own(input, 'workerId'));
+  const configuredModel = parseOptionalModelToken(own(input, 'configuredModel'));
+  const configuredEffort = parseOptionalEffort(own(input, 'configuredEffort'));
+  const observedModel = parseOptionalModelToken(own(input, 'observedModel'));
+  const observedEffort = parseOptionalEffort(own(input, 'observedEffort'));
   const contextBytes = parseOptionalNonNegInt(own(input, 'contextBytes'));
   const estimatedInputTokens = parseOptionalNonNegInt(own(input, 'estimatedInputTokens'));
   const estimatedOutputTokens = parseOptionalNonNegInt(own(input, 'estimatedOutputTokens'));
   const toolRoundTrips = parseOptionalNonNegInt(own(input, 'toolRoundTrips'));
 
   if (
+    !state.ok ||
     !isRetry.ok ||
     !isStatusPolling.ok ||
     !provider.ok ||
@@ -967,6 +1434,17 @@ export function recordInvocationObservation(
     !sessionIdHash.ok ||
     !taskIdHash.ok ||
     !workerIdHash.ok ||
+    !rawAttemptId.ok ||
+    !rawLineageCommandId.ok ||
+    !rawScopeId.ok ||
+    !rawConversationId.ok ||
+    !rawCanonicalTurnId.ok ||
+    !rawSessionIdForScope.ok ||
+    !rawWorkerIdForScope.ok ||
+    !configuredModel.ok ||
+    !configuredEffort.ok ||
+    !observedModel.ok ||
+    !observedEffort.ok ||
     !contextBytes.ok ||
     !estimatedInputTokens.ok ||
     !estimatedOutputTokens.ok ||
@@ -975,11 +1453,59 @@ export function recordInvocationObservation(
     return null;
   }
 
+  let dedupKey: string | undefined;
+  let origin: InvocationLifecycleOrigin | undefined;
+  let attemptIdHash: string | undefined;
+  const lineageCommandIdHash = rawLineageCommandId.value
+    ? hashTelemetryId('command', rawLineageCommandId.value)
+    : undefined;
+
+  if (rawAttemptId.value) {
+    const scopeId = rawScopeId.value ?? rawConversationId.value ?? rawSessionIdForScope.value ?? rawWorkerIdForScope.value ?? 'global';
+    dedupKey = computeAppInvocationDedupKey({
+      provider: provider.value ?? 'unknown',
+      role,
+      scopeId,
+      invocationAttemptId: rawAttemptId.value
+    });
+    origin = 'app_dispatch';
+    attemptIdHash = hashTelemetryId('attempt', rawAttemptId.value);
+  } else if (rawCanonicalTurnId.value) {
+    const convId = rawConversationId.value ?? rawScopeId.value ?? rawSessionIdForScope.value ?? 'unknown';
+    dedupKey = computeManualTurnDedupKey({
+      provider: provider.value ?? 'unknown',
+      role,
+      conversationId: convId,
+      canonicalTurnId: rawCanonicalTurnId.value
+    });
+    origin = 'manual_turn';
+  }
+
+  const isLifecycleTracked =
+    dedupKey !== undefined ||
+    state.value !== undefined ||
+    lineageCommandIdHash !== undefined ||
+    configuredModel.value !== undefined ||
+    configuredEffort.value !== undefined ||
+    observedModel.value !== undefined ||
+    observedEffort.value !== undefined;
+
   const event: TelemetryInvocationEvent = {
     kind: 'invocation',
     observedAt,
     role
   };
+  if (isLifecycleTracked) {
+    event.lifecycleState = state.value ?? (origin === 'manual_turn' ? 'terminal' : 'unknown');
+    event.origin = origin ?? 'legacy';
+    event.configuredModel = configuredModel.value ?? 'unknown';
+    event.configuredEffort = configuredEffort.value ?? 'unknown';
+    event.observedModel = observedModel.value ?? 'unknown';
+    event.observedEffort = observedEffort.value ?? 'unknown';
+  }
+  if (dedupKey !== undefined) event.dedupKey = dedupKey;
+  if (attemptIdHash !== undefined) event.attemptIdHash = attemptIdHash;
+  if (lineageCommandIdHash !== undefined) event.lineageCommandIdHash = lineageCommandIdHash;
   if (isRetry.value !== undefined) event.isRetry = isRetry.value;
   if (isStatusPolling.value !== undefined) event.isStatusPolling = isStatusPolling.value;
   if (provider.value !== undefined) event.provider = provider.value;
@@ -998,10 +1524,49 @@ export function recordInvocationObservation(
     return null;
   }
 
+  if (dedupKey !== undefined) {
+    const lifecycleState = event.lifecycleState ?? 'unknown';
+    const existingEntry = invocationEntryByDedupKey.get(dedupKey);
+    if (existingEntry) {
+      const updated = upsertInvocationEventInPlace(existingEntry, event);
+      upsertSeenInvocationKey(dedupKey, updated.lifecycleState ?? lifecycleState, observedAt);
+      pruneAndEnforceBounds(referenceNow);
+      scheduleBackgroundPersist();
+      return updated;
+    }
+
+    const existingTombstone = seenInvocationKeys.get(dedupKey);
+    if (existingTombstone) {
+      // Previously seen invocation whose event rolled out of the ring while its tombstone
+      // is still retained: advance tombstone monotonically without creating a duplicate count.
+      const mergedTombstone = upsertSeenInvocationKey(dedupKey, lifecycleState, observedAt);
+      pruneAndEnforceBounds(referenceNow);
+      scheduleBackgroundPersist();
+      return cloneEvent({ ...event, lifecycleState: mergedTombstone.state }) as TelemetryInvocationEvent;
+    }
+
+    insertEventEntry(event);
+    upsertSeenInvocationKey(dedupKey, lifecycleState, observedAt);
+    pruneAndEnforceBounds(referenceNow);
+    scheduleBackgroundPersist();
+    return cloneEvent(event) as TelemetryInvocationEvent;
+  }
+
   insertEventEntry(event);
   pruneAndEnforceBounds(referenceNow);
   scheduleBackgroundPersist();
   return cloneEvent(event) as TelemetryInvocationEvent;
+}
+
+/**
+ * Records a strictly passive invocation observation.
+ * Delegates cleanly to `recordInvocationLifecycle(...)` while remaining 100% backwards-compatible.
+ */
+export function recordInvocationObservation(
+  input: InvocationObservationInput,
+  now?: number
+): TelemetryInvocationEvent | null {
+  return recordInvocationLifecycle(input, now);
 }
 
 /**
@@ -1196,8 +1761,95 @@ export function telemetrySnapshot(now?: number): TelemetrySnapshot {
     maxEvents: MAX_TELEMETRY_EVENTS,
     maxBytes: MAX_TELEMETRY_BYTES,
     estimatedSerializedBytes: bytes,
+    dedupHorizonTruncated,
+    oldestRetainedAt: computeOldestRetainedAt(),
+    retainedSeenKeysCount: seenInvocationKeys.size,
     events: store.events,
     quotaSlots: store.quotaSlots
+  };
+}
+
+/** Returns current dedup tombstone retention & truncation horizon status within the 512 KiB / 14d budget. */
+export function getTelemetryDedupStatus(now?: number): TelemetryDedupStatus {
+  const referenceNow = normalizeNow(now);
+  const { bytes } = buildPersistedPayload(referenceNow);
+  return {
+    retainedSeenKeysCount: seenInvocationKeys.size,
+    dedupHorizonTruncated,
+    oldestRetainedAt: computeOldestRetainedAt(),
+    maxBytes: MAX_TELEMETRY_BYTES,
+    maxRetentionMs: MAX_RETENTION_MS,
+    estimatedSerializedBytes: bytes
+  };
+}
+
+/** Returns observation-only breakdown of retained unique invocations by lifecycle state, role, origin, and configured vs observed model/effort. */
+export function getInvocationLifecycleSummary(now?: number): TelemetryInvocationLifecycleSummary {
+  const referenceNow = normalizeNow(now);
+  const { store, bytes } = buildPersistedPayload(referenceNow);
+
+  const byState: Record<InvocationLifecycleState, number> = {
+    dispatched: 0,
+    accepted: 0,
+    terminal: 0,
+    failed: 0,
+    stopped: 0,
+    unknown: 0
+  };
+  const byRole: Record<TelemetryInvocationRole, number> = {
+    prime: 0,
+    gemini_worker: 0,
+    gpt_worker: 0,
+    goal_judge: 0,
+    reviewer: 0,
+    status_polling: 0
+  };
+  const byOrigin: Record<InvocationLifecycleOrigin, number> = {
+    app_dispatch: 0,
+    manual_turn: 0,
+    legacy: 0
+  };
+  const byConfiguredModel: Record<string, number> = {};
+  const byObservedModel: Record<string, number> = {};
+  const byConfiguredEffort: Record<string, number> = {};
+  const byObservedEffort: Record<string, number> = {};
+
+  let totalUniqueInvocations = 0;
+  for (const event of store.events) {
+    if (event.kind !== 'invocation') continue;
+    totalUniqueInvocations += 1;
+    const state: InvocationLifecycleState = event.lifecycleState ?? 'unknown';
+    const origin: InvocationLifecycleOrigin = event.origin ?? 'legacy';
+    const cfgModel = event.configuredModel ?? 'unknown';
+    const obsModel = event.observedModel ?? 'unknown';
+    const cfgEffort = event.configuredEffort ?? 'unknown';
+    const obsEffort = event.observedEffort ?? 'unknown';
+    byState[state] += 1;
+    byRole[event.role] += 1;
+    byOrigin[origin] += 1;
+    byConfiguredModel[cfgModel] = (byConfiguredModel[cfgModel] ?? 0) + 1;
+    byObservedModel[obsModel] = (byObservedModel[obsModel] ?? 0) + 1;
+    byConfiguredEffort[cfgEffort] = (byConfiguredEffort[cfgEffort] ?? 0) + 1;
+    byObservedEffort[obsEffort] = (byObservedEffort[obsEffort] ?? 0) + 1;
+  }
+
+  return {
+    totalUniqueInvocations,
+    byState,
+    byRole,
+    byOrigin,
+    byConfiguredModel,
+    byObservedModel,
+    byConfiguredEffort,
+    byObservedEffort,
+    dedup: {
+      retainedSeenKeysCount: seenInvocationKeys.size,
+      dedupHorizonTruncated,
+      oldestRetainedAt: computeOldestRetainedAt(),
+      maxBytes: MAX_TELEMETRY_BYTES,
+      maxRetentionMs: MAX_RETENTION_MS,
+      estimatedSerializedBytes: bytes
+    }
   };
 }
 
@@ -1319,6 +1971,8 @@ export function telemetrySummary(now?: number): TelemetrySummary {
     retainedEventCount: store.events.length,
     retainedQuotaSlotCount: store.quotaSlots.length,
     estimatedSerializedBytes: bytes,
+    dedupHorizonTruncated,
+    oldestRetainedAt: computeOldestRetainedAt(),
     invocations,
     localVolume,
     lifecycle,
@@ -1398,12 +2052,55 @@ export async function restoreTelemetryObserver(now?: number): Promise<TelemetryS
             } else {
               const observedAt = clampObservedTimestamp(ev.observedAt, referenceNow);
               if (observedAt < cutoff) continue;
-              stagedReversed.push({ ...ev, observedAt });
+              if (ev.kind === 'invocation' && ev.updatedAt !== undefined) {
+                stagedReversed.push({
+                  ...ev,
+                  observedAt,
+                  updatedAt: clampObservedTimestamp(ev.updatedAt, referenceNow)
+                });
+              } else {
+                stagedReversed.push({ ...ev, observedAt });
+              }
             }
           }
           for (let i = stagedReversed.length - 1; i >= 0; i--) {
-            insertEventEntry(stagedReversed[i]!);
+            const ev = stagedReversed[i]!;
+            if (ev.kind === 'invocation' && ev.dedupKey) {
+              const existingEntry = invocationEntryByDedupKey.get(ev.dedupKey);
+              if (existingEntry) {
+                upsertInvocationEventInPlace(existingEntry, ev);
+                upsertSeenInvocationKey(ev.dedupKey, existingEntry.event.kind === 'invocation' ? (existingEntry.event.lifecycleState ?? 'unknown') : 'unknown', ev.updatedAt ?? ev.observedAt);
+              } else {
+                insertEventEntry(ev);
+                upsertSeenInvocationKey(ev.dedupKey, ev.lifecycleState ?? 'unknown', ev.updatedAt ?? ev.observedAt);
+              }
+            } else {
+              insertEventEntry(ev);
+            }
           }
+        }
+
+        const rawSeenKeys = own(raw, 'seenInvocationKeys');
+        if (Array.isArray(rawSeenKeys)) {
+          let scannedKeys = 0;
+          let restoredKeys = 0;
+          for (
+            let i = rawSeenKeys.length - 1;
+            i >= 0 && restoredKeys < MAX_SEEN_INVOCATION_KEYS && scannedKeys < MAX_RESTORE_SEEN_KEY_SCAN;
+            i--
+          ) {
+            scannedKeys++;
+            const parsed = persistedSeenInvocationKeySchema.safeParse(rawSeenKeys[i]);
+            if (!parsed.success) continue;
+            const t = clampObservedTimestamp(parsed.data.t, referenceNow);
+            if (t < cutoff) continue;
+            upsertSeenInvocationKey(parsed.data.k, parsed.data.s, t);
+            restoredKeys++;
+          }
+        }
+
+        if (own(raw, 'dedupHorizonTruncated') === true) {
+          dedupHorizonTruncated = true;
         }
 
         const rawSlots = own(raw, 'quotaSlots');
@@ -1457,6 +2154,10 @@ export async function flushTelemetryObserver(now?: number): Promise<void> {
 export function resetTelemetryObserverForTests(): void {
   eventEntries = [];
   totalEventBytes = 0;
+  invocationEntryByDedupKey.clear();
+  seenInvocationKeys.clear();
+  totalSeenKeysBytes = 0;
+  dedupHorizonTruncated = false;
   quotaSlotsByKey.clear();
   cachedQuotaSlotsBytes = 0;
   restored = false;

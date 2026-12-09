@@ -15,6 +15,7 @@ import { initRecordingStorageSetting, paintRecordingStorageNotice, paintRecordin
 import { paintAutomaticPause } from './automatic-pause.js';
 import { paintCredentialsNotice } from './credentials-notice.js';
 import { paintPluginRefreshOffer } from './plugin-refresh-offer.js';
+import { mountOperatorRecoveryPanel } from './operator-recovery-panel.js';
 import { initUpdateReadiness, paintUpdateReadiness } from './update-readiness.js';
 import { updateErrorText } from './update-error.js';
 import { initUsage, refreshOtherApps, refreshUsage } from './usage.js';
@@ -328,6 +329,17 @@ $('pluginRefreshReset').addEventListener('click', async () => {
   }
 });
 initRecordingStorageSetting();
+const operatorRecoveryHost = document.getElementById('operatorRecoveryPanel');
+const operatorRecoveryController = operatorRecoveryHost && typeof api.getRecoverySnapshot === 'function'
+  ? mountOperatorRecoveryPanel(operatorRecoveryHost, {
+      getRecoverySnapshot: () => api.getRecoverySnapshot(),
+      setAdmissionsPaused: (paused, reason) => api.setAdmissionsPaused(paused, reason),
+      resolveUnknownBarrier: (input) => api.resolveUnknownBarrier(input),
+      resolveUnknownGoalSend: (input) => api.resolveUnknownGoalSend(input),
+      reconcilePendingConsumption: () => api.reconcilePendingConsumption()
+    })
+  : null;
+void operatorRecoveryController?.refresh().catch(() => undefined);
 publishStopNoticeTexts(texts => api.setStopNoticeTexts(texts));
 // The tray menu and desktop notices come from the main process, which has no catalogs.
 publishMainTexts(texts => api.setMainTexts?.(texts));

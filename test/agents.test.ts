@@ -6873,8 +6873,9 @@ describe('Phase 1.1 / 1.3 / 1.5 — Atomic Generation Closure, Barrier Evaluatio
       urgentWorkers: ['worker-2']
     });
 
-    // Worker-1 finishes cleanly, but while checkInFlightTools > 0 it is NOT settled.
+    // Worker-1 finishes cleanly, but while checkInFlightTools > 0 (or before durable persist) it is NOT settled.
     finishAgent(w1.caller, 'worker-1 verified');
+    await persistCriticalSwarmNow();
     expect(
       evaluateCallerBarrierStatus(
         prime,
@@ -6921,6 +6922,7 @@ describe('Phase 1.1 / 1.3 / 1.5 — Atomic Generation Closure, Barrier Evaluatio
     const silenceAt = Date.now() + WORKER_SILENCE_MS + 2_000;
     sleepSilentWorkers(silenceAt, undefined, (convId) => convId !== w2.caller.conversationId);
     finishAgent(w3.caller, 'worker-3 verified');
+    await persistCriticalSwarmNow();
     expect(evaluateCallerBarrierStatus(prime, { mode: 'all_terminal' })).toMatchObject({
       ready: true,
       reason: 'all_terminal_settled',
@@ -6939,8 +6941,14 @@ describe('Phase 1.1 / 1.3 / 1.5 — Atomic Generation Closure, Barrier Evaluatio
       mode: 'all_terminal',
       coalesceMs: 40
     });
-    setTimeout(() => finishAgent(w1.caller, 'first done'), 15);
-    setTimeout(() => finishAgent(w2.caller, 'second done'), 35);
+    setTimeout(() => {
+      finishAgent(w1.caller, 'first done');
+      void persistCriticalSwarmNow();
+    }, 15);
+    setTimeout(() => {
+      finishAgent(w2.caller, 'second done');
+      void persistCriticalSwarmNow();
+    }, 35);
     const result = await allTerminalPromise;
     expect(result.reason).toBe('barrier_ready');
     expect(result.barrier?.verifiedTerminalWorkers).toEqual(['worker-1', 'worker-2']);

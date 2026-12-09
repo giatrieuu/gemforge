@@ -102,7 +102,7 @@ import { CHATGPT_PROJECT_ID, PROJECT_COLORS } from '../shared/projects.js';
 import { chatgptProjectChoices } from './chatgpt-project-catalog.js';
 import { bridgePortSelection } from './bridge-ports.js';
 import { clearAllGoalSwitches, draftTaskPlan, listGoalModels, MODEL_PAGE_SIZE, resolveUnknownGoalSendByUserNow, retireGoalDrafts, goalBackendFor, goalSwitchFor, setGoalSwitchNow, setGoalReplyActiveNow, setGoalObjectiveNow } from './goal.js';
-import { barrierRollbackQuiescenceStatus, resolveUnknownBarrierByUserNow } from './mcp-bridge-barriers.js';
+import { resolveUnknownBarrierByUserNow } from './mcp-bridge-barriers.js';
 import { forgetExposedSurface } from './mcp/server.js';
 import { abortRunningToolWaits, runningToolActivity } from './mcp/call-context.js';
 import { onBackgroundExecChange, runningExecProcesses, stopExecProcess } from './codex/ownership.js';
@@ -156,7 +156,11 @@ import {
   setGhostBrowserMode,
   followChatInBackground,
   browserPickupContext,
-  notifyBrowserActivity
+  notifyBrowserActivity,
+  getSystemQuiescenceStatus,
+  getOperatorRecoverySnapshot,
+  setOperatorAdmissionsPausedNow,
+  reconcileOperatorPendingConsumptionsNow
 } from './bridge.js';
 import { extensionDir } from './extension-path.js';
 import { APP_VERSION, extensionDownloadUrl } from './version.js';
@@ -1146,37 +1150,47 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       fresh: z.boolean().optional(),
       slotId: z.string().regex(GEMINI_SLOT_PATTERN).nullable().optional()
     }).strict().optional().parse(payload);
-    const targetSlotId = options?.slotId ?? mainGeminiBrowserOwner.selectedSlot();
+    const targetSlotId = options?.slotId !== undefined ? options.slotId : mainGeminiBrowserOwner.selectedSlot();
     const hasValidGeminiSlot = mainGeminiBrowserOwner.listSlots().some(slot => slot.valid) || process.env.COS_GEMINI_STAGING === '1';
     let refreshAttempted = false;
     let refreshed = true;
+    let refreshError: string | null = null;
     if (options?.fresh === true && hasValidGeminiSlot) {
       refreshAttempted = true;
       await startBridge().catch(() => false);
-      refreshed = await requestGeminiUsageRefresh({
-        slotId: targetSlotId,
-        timeoutMs: 5000,
-        wake: () => wakeBrowserWork()
-      });
+      try {
+        refreshed = await requestGeminiUsageRefresh({
+          slotId: targetSlotId,
+          timeoutMs: 5000,
+          wake: () => wakeBrowserWork()
+        });
+        if (!refreshed) refreshError = 'refresh_timed_out';
+      } catch (err) {
+        refreshed = false;
+        refreshError = err instanceof Error ? err.message : 'refresh_failed';
+      }
     }
     const now = Date.now();
+    const explicitSlotScope = options?.slotId !== undefined ? options.slotId : undefined;
     const [limits, providerLimits] = await Promise.all([
-      currentUsageLimits(now),
-      currentProviderLimits(now)
+      currentUsageLimits(now, explicitSlotScope),
+      currentProviderLimits(now, explicitSlotScope)
     ]);
     const refresh = options?.fresh === true
       ? (refreshAttempted
           ? {
               requested: true,
               ok: refreshed,
-              timedOut: !refreshed,
-              slotId: targetSlotId ?? null
+              timedOut: !refreshed && refreshError === 'refresh_timed_out',
+              slotId: targetSlotId ?? null,
+              ...(refreshError ? { error: refreshError } : {})
             }
           : {
               requested: true,
               ok: false,
               timedOut: false,
-              slotId: null
+              slotId: null,
+              error: 'no_valid_gemini_slot'
             })
       : {
           requested: false,
@@ -2210,7 +2224,19 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return resolveUnknownBarrierByUserNow(input);
   });
 
-  handle('barrier:quiescenceStatus', async () => barrierRollbackQuiescenceStatus());
+  handle('barrier:quiescenceStatus', async () => getSystemQuiescenceStatus());
+
+  handle('recovery:snapshot', async () => getOperatorRecoverySnapshot());
+
+  handle('recovery:setAdmissionsPaused', async (payload) => {
+    const input = z.object({
+      paused: z.boolean(),
+      reason: z.string().trim().max(160).optional()
+    }).strict().parse(payload);
+    return setOperatorAdmissionsPausedNow(input.paused, input.reason);
+  });
+
+  handle('recovery:reconcileConsumption', async () => reconcileOperatorPendingConsumptionsNow());
 
   handle('binary:pick', async () => {
     const window = getWindow();

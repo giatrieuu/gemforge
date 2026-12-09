@@ -137,6 +137,7 @@ import {
   fenceWorkerGenerationAdmission,
   onSwarmPersistNow,
   peekOfferableAgentMessages,
+  persistCriticalSwarmNow,
   resetAgentsForTests,
   sendMessage as sendAgentMessage,
   spawn as spawnAgents,
@@ -172,6 +173,7 @@ import {
   armBarrierDeliveryIntentNow,
   barrierRollbackQuiescenceStatus,
   cancelBarrierForConversationNow,
+  canonicalBarrierPayloadSha256,
   getBarrierById,
   getBarrierForConversation,
   isDurableWaitBarriersEnabled,
@@ -611,6 +613,7 @@ async function finishWorkerCleanly(
     reportId
   });
   expect(closed).toEqual({ verifiedTerminal: true, reason: 'verified_terminal' });
+  await persistCriticalSwarmNow();
   return { finishReceiptId, reportId };
 }
 
@@ -814,6 +817,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         deliveryAttemptId,
         payloadText,
         priorRowAnchorId: 'a-prime-turn-e2e',
+        observedPriorAssistantId: 'a-prime-turn-e2e',
         source: prime.source
       },
       headers
@@ -838,7 +842,11 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         conversationId: primeConv,
         deliveryAttemptId,
         sent: true,
-        acceptedUserMessageId: 'u-barrier-delivered-1'
+        acceptedUserMessageId: 'u-barrier-delivered-1',
+        observedPayloadSha256: canonicalBarrierPayloadSha256(payloadText),
+        observedPriorAssistantId: 'a-prime-turn-e2e',
+        observedPriorUserRowId: 'a-prime-turn-e2e',
+        source: prime.source
       },
       headers
     );
@@ -1203,6 +1211,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         conversationId: primeConv,
         deliveryAttemptId,
         payloadText: claimRes.body.result.content[0].text,
+        priorRowAnchorId: 'a-fault-d-turn',
         source: prime.source
       },
       boot.headers
@@ -1229,7 +1238,10 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         conversationId: primeConv,
         deliveryAttemptId,
         sent: true,
-        acceptedUserMessageId: 'u-fault-d-delivered'
+        acceptedUserMessageId: 'u-fault-d-delivered',
+        observedPayloadSha256: canonicalBarrierPayloadSha256(claimRes.body.result.content[0].text),
+        observedPriorUserRowId: 'a-fault-d-turn',
+        source: prime.source
       },
       boot.headers
     );
@@ -1257,7 +1269,16 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
     expect(getBarrierById(barrierId)).toBeNull();
     expect(activeBarrierCount()).toBe(0);
     expect((await readDurable<DurableWaitBarrierSnapshot>(MCP_BRIDGE_BARRIERS_STATE))?.barriers).toEqual([]);
-    expect(barrierRollbackQuiescenceStatus().quiescent).toBe(true);
+    expect(barrierRollbackQuiescenceStatus()).toMatchObject({
+      quiescent: true,
+      pendingConsumptionReconciliations: 0,
+      barrierWriteLaneIdle: true,
+      swarmCriticalPersistIdle: true,
+      parentLedgerDrainIdle: true,
+      admittedParentRecords: 0,
+      pendingCompletionFlights: 0,
+      inFlightAuthorityOperations: 0
+    });
   });
 
   it('6. Fault E (Orphan sidecar with missing parent or mismatched callId/conversationId) + armBarrierDeliveryIntentNow parent_ledger_not_admitted guard', async () => {
@@ -1338,7 +1359,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
       inFlightBridgeCallsForConversation: () => 0,
       wakeBrowser: () => undefined,
       hasAdmittedParentRecord: () => false,
-      commitParentCompleted: async () => true
+      commitParentCompleted: async () => ({ committed: true })
     });
     const refused = await armBarrierDeliveryIntentNow({
       barrierId: 'b-valid',
@@ -1347,7 +1368,8 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
       slotGeneration: 1,
       document: { browserId: 'browser-e', tab: 10, documentId: 'doc-e', navigationEpoch: 1 },
       deliveryAttemptId: 'attempt-e-refused',
-      payloadText: 'stale'
+      payloadText: 'stale',
+      priorRowAnchorId: 'row-e1'
     });
     expect(refused).toEqual({ authorized: false, reason: 'parent_ledger_not_admitted' });
     setBarrierHostHooks(null);
@@ -1559,7 +1581,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
       reason: 'reconciled_confirmed'
     });
     expect(peekOfferableAgentMessages(primeCaller)).toHaveLength(0);
-    expect(barrierRollbackQuiescenceStatus().quiescent).toBe(true);
+    expect(barrierRollbackQuiescenceStatus()).toMatchObject({ quiescent: true });
 
     // Now test `POST /mcp-bridge/barrier/resolve-unknown` (retry requires userConfirmedDuplicateRisk: true).
     const primeConv2 = 'a507000000000002';
@@ -1600,6 +1622,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         conversationId: primeConv2,
         deliveryAttemptId: 'attempt-f2-1',
         payloadText: claim2.body.result.content[0].text,
+        priorRowAnchorId: 'a-fault-f2-turn',
         source: prime2.source
       },
       boot.headers
@@ -1651,6 +1674,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         conversationId: primeConv2,
         deliveryAttemptId: 'attempt-f2-2',
         payloadText: claim2.body.result.content[0].text,
+        priorRowAnchorId: 'a-fault-f2-turn',
         source: prime2.source
       },
       boot.headers
@@ -1677,7 +1701,8 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
     });
     expect(dismissRes).toEqual({ ok: true });
     expect(peekOfferableAgentMessages(run2.primeCaller)).toHaveLength(2);
-    expect(barrierRollbackQuiescenceStatus().quiescent).toBe(true);
+    await persistCriticalSwarmNow();
+    expect(barrierRollbackQuiescenceStatus()).toMatchObject({ quiescent: true });
   });
 
   it('8. Fault G (Capacity exhaustion & MAX_ACTIVE_BARRIERS): fails closed 503 barrier_capacity_exhausted without losing pending result_ready or delivery_unknown', async () => {
@@ -1752,6 +1777,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         conversationId: convUnknown,
         deliveryAttemptId: 'cap-attempt-1',
         payloadText: claimUnknown.body.result.content[0].text,
+        priorRowAnchorId: 'a-cap-unknown-turn',
         source: primeUnknown.source
       },
       boot.headers
@@ -1868,7 +1894,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
     expect(oldExtRes.body.suspended).toBeUndefined();
     expect(oldExtRes.body.ok).toBe(true);
     expect(activeBarrierCount()).toBe(0);
-    expect(barrierRollbackQuiescenceStatus().quiescent).toBe(true);
+    expect(barrierRollbackQuiescenceStatus()).toMatchObject({ quiescent: true });
 
     // (B) Main new + Extension new: returns HTTP 202 suspended.
     const convNew = 'a509000000000002';
@@ -1931,6 +1957,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         conversationId: convFence,
         deliveryAttemptId: 'fence-attempt-1',
         payloadText: fenceClaim.body.result.content[0].text,
+        priorRowAnchorId: 'a-fence-turn',
         source: primeFence.source
       },
       boot.headers
@@ -2009,6 +2036,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         conversationId: convNew,
         deliveryAttemptId: 'woken-attempt-1',
         payloadText: wokenClaim.body.result.content[0].text,
+        priorRowAnchorId: 'a-woken-turn',
         source: primeNew.source
       },
       boot.headers
@@ -2021,7 +2049,10 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         conversationId: convNew,
         deliveryAttemptId: 'woken-attempt-1',
         sent: true,
-        acceptedUserMessageId: 'u-woken-delivered'
+        acceptedUserMessageId: 'u-woken-delivered',
+        observedPayloadSha256: canonicalBarrierPayloadSha256(wokenClaim.body.result.content[0].text),
+        observedPriorUserRowId: 'a-woken-turn',
+        source: primeNew.source
       },
       boot.headers
     );

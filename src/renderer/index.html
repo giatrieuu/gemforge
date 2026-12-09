@@ -1581,6 +1581,7 @@
                     <span class="setting-text"><b id="pluginRefreshRecoveryError" role="alert">Could not read plugin-refresh state</b><em>Reset backs up the unreadable state and lets automatic plugin refresh start again. Refreshing can affect existing ChatGPT chats.</em></span>
                     <button id="pluginRefreshReset" class="btn" type="button">Reset plugin refresh</button>
                   </div>
+                  <div id="operatorRecoveryPanel" class="operator-recovery-panel"></div>
                   <label class="setting"><span class="setting-text"><b>Open tabs only when asked</b><em>No tabs open for automatic plugin refresh or chat recovery. New chats, sub-agents and Reload models still open tabs.</em></span><input id="browserOnly" type="checkbox" /></label>
                   <p class="muted">Idle app-created tabs close after five minutes, finished ones after two. Sleeping worker tabs can close earlier when the worker limit is exceeded. Active turns and unsent drafts stay open.</p>
                   <label class="setting"><span class="setting-text"><b>Overwrite ChatGPT tool rows</b><em>Show recorded local activity in the ChatGPT page.</em></span><input id="browserOverwrite" type="checkbox" disabled /></label>

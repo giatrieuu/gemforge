@@ -7376,6 +7376,9 @@ const HANDLERS = {
         deliveryAttemptId: String(message.deliveryAttemptId || ''),
         payloadText: String(message.payloadText || ''),
         ...(typeof message.priorRowAnchorId === 'string' && message.priorRowAnchorId ? { priorRowAnchorId: message.priorRowAnchorId } : {}),
+        observedPriorAssistantId: typeof message.observedPriorAssistantId === 'string' && message.observedPriorAssistantId
+          ? message.observedPriorAssistantId
+          : null,
         ...(message.geminiChatMode === 'task' || message.geminiChatMode === 'chat' ? { geminiChatMode: message.geminiChatMode } : {}),
         source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch }
       })
@@ -7403,8 +7406,20 @@ const HANDLERS = {
         barrierId: String(message.barrierId || ''),
         conversationId: String(message.conversationId || ''),
         deliveryAttemptId: String(message.deliveryAttemptId || ''),
+        source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch },
         ...(message.sent === true
-          ? { clicked: true, sent: true, acceptedUserMessageId: String(message.acceptedUserMessageId || '') }
+          ? {
+              clicked: true,
+              sent: true,
+              acceptedUserMessageId: String(message.acceptedUserMessageId || ''),
+              ...(typeof message.observedPayloadSha256 === 'string' && message.observedPayloadSha256
+                ? { observedPayloadSha256: message.observedPayloadSha256 } : {}),
+              ...(typeof message.observedPriorAssistantId === 'string' && message.observedPriorAssistantId
+                ? { observedPriorAssistantId: message.observedPriorAssistantId } : {}),
+              ...(typeof message.observedPriorUserRowId === 'string' && message.observedPriorUserRowId
+                ? { observedPriorUserRowId: message.observedPriorUserRowId } : {}),
+              ...(message.ambiguousManualDuplicate === true ? { ambiguousManualDuplicate: true } : { ambiguousManualDuplicate: false })
+            }
           : { clicked: message.clicked === true, sent: false, reason: String(message.reason || 'post_click_receipt_missing') })
       })
     });
@@ -8204,6 +8219,7 @@ const HANDLERS = {
         ? { sourceTurnId: message.sourceTurnId }
         : message.sourceTurnId === null ? { sourceTurnId: null } : {}),
       ...(typeof message.sendAttemptId === 'string' && message.sendAttemptId ? { sendAttemptId: message.sendAttemptId } : {}),
+      ...(typeof message.priorRowAnchorId === 'string' && message.priorRowAnchorId ? { priorRowAnchorId: message.priorRowAnchorId } : {}),
       ...(Number.isFinite(message.sentAt) && message.sentAt > 0 ? { sentAt: message.sentAt } : {}),
       ...(geminiSource ? { source: geminiSource } : {})
     } : {

@@ -18,8 +18,8 @@ describe('candidate-v13 P2 porcelain snapshot & live canary harness', () => {
   it('captures worker git porcelain snapshots on both native-settle and orphan-quiescence sleep paths in bridge.ts', () => {
     const src = fs.readFileSync(path.join(REPO_ROOT, 'src', 'main', 'bridge.ts'), 'utf8');
     expect(src).toMatch(/import\s*\{\s*captureWorkerGitPorcelainSnapshot\s*\}\s*from\s*'\.\/agent-admission\.js'/);
-    expect(src).toMatch(/staged\.commit\(\);\s*if\s*\(staged\.info\.state\s*===\s*'sleeping'\)\s*\{\s*await\s+captureWorkerGitPorcelainSnapshot\(staged\.info\);\s*\}/s);
-    expect(src).toMatch(/if\s*\(finished\?\.report\)\s*\{\s*if\s*\(finished\.info\.state\s*===\s*'sleeping'\)\s*\{\s*await\s+captureWorkerGitPorcelainSnapshot\(finished\.info\);\s*\}/s);
+    const stagedSleepCaptures = src.match(/staged\.commit\(\);\s*if\s*\(staged\.info\.state\s*===\s*'sleeping'\)\s*\{\s*await\s+captureWorkerGitPorcelainSnapshot\(staged\.info\);\s*\}/gs) ?? [];
+    expect(stagedSleepCaptures.length).toBeGreaterThanOrEqual(2);
   });
 
   it('passes node --check and --dry-run cleanly against a valid candidate receipt', async () => {

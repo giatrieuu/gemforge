@@ -1488,6 +1488,8 @@ describe('Suite D: Real bridge.ts MCP bridge ledger faults, transient recovery (
     messageId?: string;
     source?: { tab: number; documentId: string; navigationEpoch: number };
     reAckExistingInput?: boolean;
+    reuseProof?: string;
+    reuseProtectedSnapshot?: string;
   }) {
     const port = await startBridge();
     expect(port).toBeGreaterThan(0);
@@ -1500,16 +1502,26 @@ describe('Suite D: Real bridge.ts MCP bridge ledger faults, transient recovery (
       'utf8'
     );
     const browserId = options.browserId ?? randomUUID().replace(/-/g, '');
-    const proof = mainGeminiBrowserOwner.enrollAfterNativeApproval({
-      approved: true,
-      profilePath: profileDir,
-      extensionOrigin: EXTENSION_ORIGIN,
-      browserId,
-      bridgePort: port!,
-      tier: 'pro',
-      slotId: options.slotId,
-      label: 'AZ Pro'
-    })!;
+    let proof: string;
+    if (options.reuseProof && options.reuseProtectedSnapshot) {
+      // Simulate cold process restart: fresh GeminiMainBrowserOwner restores persisted grant from secrets.bin.
+      (mainGeminiBrowserOwner as unknown as { slotGenerations?: Map<string, number> }).slotGenerations?.clear();
+      const parsed = JSON.parse(options.reuseProtectedSnapshot) as Record<string, unknown>;
+      parsed.bridgePort = port!;
+      expect(mainGeminiBrowserOwner.restoreProtectedSnapshot(options.slotId, JSON.stringify(parsed))).toBe(true);
+      proof = options.reuseProof;
+    } else {
+      proof = mainGeminiBrowserOwner.enrollAfterNativeApproval({
+        approved: true,
+        profilePath: profileDir,
+        extensionOrigin: EXTENSION_ORIGIN,
+        browserId,
+        bridgePort: port!,
+        tier: 'pro',
+        slotId: options.slotId,
+        label: 'AZ Pro'
+      })!;
+    }
     expect(mainGeminiBrowserOwner.selectSlot(options.slotId)).toBe(true);
     await selectGeminiEnrollment(options.slotId);
     observeGeminiModels(
@@ -1579,7 +1591,18 @@ describe('Suite D: Real bridge.ts MCP bridge ledger faults, transient recovery (
     );
     expect(ack.status).toBe(200);
 
-    return { base, gHeaders, browserId, proof, sessionId, inputId, messageId, source, owner };
+    return {
+      base,
+      gHeaders,
+      browserId,
+      proof,
+      protectedSnapshot: mainGeminiBrowserOwner.protectedSnapshot(options.slotId)!,
+      sessionId,
+      inputId,
+      messageId,
+      source,
+      owner
+    };
   }
 
   it('D1: fails closed with HTTP 503 idempotency_state_unavailable and 0 tool executions on corrupt, truncated, NUL, and duplicate-key ledgers', async () => {
@@ -1857,7 +1880,9 @@ describe('Suite D: Real bridge.ts MCP bridge ledger faults, transient recovery (
       inputId,
       messageId,
       source,
-      reAckExistingInput: true
+      reAckExistingInput: true,
+      reuseProof: boot1.proof,
+      reuseProtectedSnapshot: boot1.protectedSnapshot
     });
 
     // 1. Exact replay with identical (browserId, source, agentCommandId, conversationId, callId, args)

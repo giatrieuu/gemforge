@@ -41,7 +41,33 @@ import {
 import { getChatModels } from '../chat-models.js';
 import { isProModel } from '../../shared/chat-models.js';
 import { mainGeminiBrowserOwner } from '../gemini-main-browser-owner.js';
-import type { GeminiUsageRefreshOutcome, UsageAccountingStatus } from '../../shared/types.js';
+import type {
+  GeminiUsageRefreshOutcome,
+  UsageAccountingStatus,
+  UsageWindowBoundaryBounds
+} from '../../shared/types.js';
+
+declare module '../../shared/usage.js' {
+  export interface UsageTopSession {
+    /** True when this session's hourly buckets exceeded MAX_HOURLY_BUCKET_ROWS and dropped oldest rows. */
+    hourlyBucketsTruncated?: boolean;
+  }
+
+  export interface UsageLocalEstimated {
+    /** True when any session's hourly buckets exceeded MAX_HOURLY_BUCKET_ROWS and dropped oldest rows. */
+    hourlyBucketsTruncated?: boolean;
+  }
+
+  export interface UsageUnknownMetrics {
+    /** Sessions whose hourly buckets exceeded MAX_HOURLY_BUCKET_ROWS and dropped oldest rows. */
+    hourlyBucketsTruncatedSessionsCount?: number;
+  }
+
+  export interface UsageIntelligence {
+    /** True when any session's hourly buckets exceeded MAX_HOURLY_BUCKET_ROWS and dropped oldest rows. */
+    hourlyBucketsTruncated?: boolean;
+  }
+}
 
 function readSessionUsageEvents(sessionId: string): Promise<SessionEvent[]> {
   if ('readUsageEvents' in sessionStore && typeof sessionStore.readUsageEvents === 'function') {
@@ -583,10 +609,23 @@ export function observeGeminiUsage(
   return projectGeminiSlot(record, now);
 }
 
-/** Durable Gemini `/usage` 5-hour and weekly quota readings across paired slots (excluding expired/stale). */
-export function reportedGeminiUsageLimits(now = Date.now()): ModelUsage[] {
+/** Durable Gemini `/usage` 5-hour and weekly quota readings across paired slots (excluding expired/stale).
+ * When a specific `slotId` is requested, returns exact slot matches ONLY (never legacy unscoped fallback). */
+export function reportedGeminiUsageLimits(now = Date.now(), slotId?: string | null): ModelUsage[] {
+  const requestedSlotId = slotId !== undefined && slotId !== null ? normalizeGeminiSlotId(slotId) : null;
+  if (requestedSlotId !== null) {
+    const exact = geminiUsageBySlot.get(requestedSlotId);
+    if (!exact || exact.slotId !== requestedSlotId) return [];
+    return projectGeminiSlot(exact, now);
+  }
   const slots = [...geminiUsageBySlot.values()].sort((a, b) => b.observedAt - a.observedAt);
   return slots.flatMap(slot => projectGeminiSlot(slot, now));
+}
+
+/** Ensures durable Gemini `/usage` state is loaded and returns exact slot-scoped readings (never unscoped fallback for a named slot). */
+export async function getGeminiUsageLimits(slotId?: string | null, now = Date.now()): Promise<ModelUsage[]> {
+  await ensureGeminiUsageLoaded();
+  return reportedGeminiUsageLimits(now, slotId);
 }
 
 function emptyAuthoritativeWindow(): AuthoritativeGeminiQuotaWindow {
@@ -726,8 +765,10 @@ export function resolveAuthoritativeGeminiQuota(
 /**
  * Truthful provider-reported limit observations across ChatGPT, Codex, and Gemini (including
  * fresh, stale, expired_window, and unknown enrolled Gemini slots — never mapping missing/stale to 0%).
+ * When a specific `slotId` is requested, Gemini rows match ONLY that exact slot (never unscoped fallback).
  */
-export function reportedProviderLimits(now = Date.now()): ProviderLimitObservation[] {
+export function reportedProviderLimits(now = Date.now(), slotId?: string | null): ProviderLimitObservation[] {
+  const requestedSlotId = slotId !== undefined && slotId !== null ? normalizeGeminiSlotId(slotId) : null;
   const out: ProviderLimitObservation[] = [];
 
   for (const entry of limits) {
@@ -762,7 +803,9 @@ export function reportedProviderLimits(now = Date.now()): ProviderLimitObservati
   }
 
   const seenGeminiSlots = new Set<string>();
-  const storedSlots = [...geminiUsageBySlot.values()].sort((a, b) => b.observedAt - a.observedAt);
+  const storedSlots = [...geminiUsageBySlot.values()]
+    .filter(slot => requestedSlotId === null || slot.slotId === requestedSlotId)
+    .sort((a, b) => b.observedAt - a.observedAt);
   for (const slot of storedSlots) {
     if (slot.slotId) seenGeminiSlots.add(slot.slotId);
     const { effectiveTier, enrolledTier, observedProviderTier, tierMismatch } = resolveGeminiSlotTiers(slot);
@@ -800,6 +843,7 @@ export function reportedProviderLimits(now = Date.now()): ProviderLimitObservati
   }
 
   for (const enrolled of mainGeminiBrowserOwner.listSlots(now)) {
+    if (requestedSlotId !== null && enrolled.id !== requestedSlotId) continue;
     if (seenGeminiSlots.has(enrolled.id)) continue;
     out.push({
       source: 'provider_reported',
@@ -828,18 +872,18 @@ export function reportedProviderLimits(now = Date.now()): ProviderLimitObservati
 }
 
 /** Lightweight O(1) current ChatGPT + Gemini quota limits with zero session disk or JSONL scans. */
-export async function currentUsageLimits(now = Date.now()): Promise<ModelUsage[]> {
+export async function currentUsageLimits(now = Date.now(), slotId?: string | null): Promise<ModelUsage[]> {
   await ensureGeminiUsageLoaded();
   const chatgptLimits = limits
     .filter((entry) => now - entry.observedAt <= FRESH_MS && (entry.resetAt === null || entry.resetAt > now))
     .map((entry) => ({ ...entry }));
-  return [...chatgptLimits, ...reportedGeminiUsageLimits(now)];
+  return [...chatgptLimits, ...reportedGeminiUsageLimits(now, slotId)];
 }
 
 /** Lightweight O(1) provider limit observations across fresh, stale, expired, and unknown enrolled slots. */
-export async function currentProviderLimits(now = Date.now()): Promise<ProviderLimitObservation[]> {
+export async function currentProviderLimits(now = Date.now(), slotId?: string | null): Promise<ProviderLimitObservation[]> {
   await ensureGeminiUsageLoaded();
-  return reportedProviderLimits(now);
+  return reportedProviderLimits(now, slotId);
 }
 
 export function pendingGeminiUsageRequest(
@@ -927,13 +971,16 @@ export function resetGeminiUsageForTests(): void {
 }
 // One derived cache owns token totals, verified sends, and compact per-session intelligence.
 // Display preferences project this baseline; only changed canonical session revisions reread transcripts.
-const CACHE_VERSION = 10;
+export const UNATTRIBUTED_SLOT_ID = 'unattributed' as const;
+export const MAX_RAW_TAIL_EVENTS = 1024;
+export const RAW_TAIL_WINDOW_MS = 6 * 3_600_000;
+const CACHE_VERSION = 11;
 const SLOW_OVERVIEW_MS = 250;
 const OVERSIZED_TOOL_RESULT_CHARS = 10_000;
 const HIGH_REPLAY_PEAK_THRESHOLD = 150_000;
 const HIGH_REPLAY_RATIO_THRESHOLD = 8;
-const MAX_INTEL_BUCKETS = 256;
 const MAX_HOURLY_INTEL_BUCKETS = 768;
+export const MAX_HOURLY_BUCKET_ROWS = 2048;
 const TOP_SESSIONS_LIMIT = 15;
 const WINDOW_DURATIONS_MS: Record<Exclude<UsageWindowKey, 'all'>, number> = {
   '5h': 5 * 3_600_000,
@@ -981,14 +1028,40 @@ const cachedIntelModelSchema = z.object({
 });
 type CachedIntelModel = z.infer<typeof cachedIntelModelSchema>;
 
-// Compact numeric tuple (zero strings/paths/prompts):
-// [timestampMs, requests, toolCalls, toolFailures, localEstimatedTokens, replayTokensEst, completedTurns, failedTurns]
+type BucketRole = UsageSessionRole | 'unknown';
+
+const cachedIntelStringsSchema = z.object({
+  slots: z.array(z.string().max(64)).max(128),
+  roles: z.array(z.enum(['prime', 'worker', 'helper', 'unknown'])).max(8),
+  models: z.array(z.string().min(1).max(100)).max(256),
+  efforts: z.array(z.string().min(1).max(100)).max(64)
+});
+type CachedIntelStrings = z.infer<typeof cachedIntelStringsSchema>;
+
+const cachedIntelSlotSchema = z.object({
+  slotId: z.string().max(64).nullable(),
+  aiRequests: z.number().int().nonnegative(),
+  toolCalls: z.number().int().nonnegative(),
+  localEstimatedTokens: z.number().finite().nonnegative(),
+  replayTokensEst: z.number().finite().nonnegative()
+});
+type CachedIntelSlot = z.infer<typeof cachedIntelSlotSchema>;
+
+// Compact 13-element numeric tuple (zero raw strings/paths/prompts; dimensions interned in `strings`):
+// [0: tsMs, 1: slotIdx, 2: roleIdx, 3: modelIdx, 4: effortIdx,
+//  5: inputTokensEst, 6: outputTokensEst, 7: requests, 8: toolCalls,
+//  9: toolFailures, 10: replayTokensEst, 11: completedTurns, 12: failedTurns]
 const cachedIntelBucketSchema = z.tuple([
   z.number().finite().nonnegative(),
   z.number().int().nonnegative(),
   z.number().int().nonnegative(),
   z.number().int().nonnegative(),
+  z.number().int().nonnegative(),
   z.number().finite().nonnegative(),
+  z.number().finite().nonnegative(),
+  z.number().int().nonnegative(),
+  z.number().int().nonnegative(),
+  z.number().int().nonnegative(),
   z.number().finite().nonnegative(),
   z.number().int().nonnegative(),
   z.number().int().nonnegative()
@@ -999,7 +1072,17 @@ const cachedSessionIntelSchema = z.object({
   inputTokensEst: z.number().finite().nonnegative(),
   outputTokensEst: z.number().finite().nonnegative(),
   unbucketedTokensEst: z.number().finite().nonnegative().optional(),
-  accountingStatus: z.enum(['bucketed', 'partial_unbucketed', 'unbucketed']).optional(),
+  unattributedSlotTokensEst: z.number().finite().nonnegative().optional(),
+  accountingStatus: z.enum([
+    'exact',
+    'bucketed',
+    'hourly_compacted',
+    'raw_tail_overflow',
+    'partial_unbucketed',
+    'unbucketed'
+  ]).optional(),
+  rawTailOverflow: z.boolean().optional(),
+  hourlyBucketsTruncated: z.boolean().optional(),
   contextPeakTokens: z.number().finite().nonnegative(),
   contextReplayTokensEst: z.number().finite().nonnegative(),
   aiRequests: z.number().int().nonnegative(),
@@ -1014,7 +1097,10 @@ const cachedSessionIntelSchema = z.object({
     abandoned: z.number().int().nonnegative()
   }),
   models: z.array(cachedIntelModelSchema).max(200),
-  buckets: z.array(cachedIntelBucketSchema).max(MAX_HOURLY_INTEL_BUCKETS),
+  slots: z.array(cachedIntelSlotSchema).max(64),
+  strings: cachedIntelStringsSchema,
+  rawTail: z.array(cachedIntelBucketSchema).max(MAX_RAW_TAIL_EVENTS),
+  buckets: z.array(cachedIntelBucketSchema).max(MAX_HOURLY_BUCKET_ROWS),
   waste: z.object({
     repeatedReadsCount: z.number().int().nonnegative(),
     repeatedReadsChars: z.number().int().nonnegative(),
@@ -1133,14 +1219,60 @@ function sessionRole(session: Partial<SessionSummary>): UsageSessionRole {
   return 'prime';
 }
 
-function sessionGeminiSlotId(session: Partial<SessionSummary>, provider: 'chatgpt' | 'gemini' | 'agy'): string | null {
+function normalizeConvId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, 256) : null;
+}
+
+/**
+ * Resolves an immutable single enrolled slot for a summary-only or empty Gemini session ONLY from
+ * `session.geminiConversationSlots` (NEVER mutable `session.geminiSlotId` or currently selected slot).
+ */
+function immutableSummaryGeminiSlotId(
+  session: Partial<SessionSummary>,
+  provider: 'chatgpt' | 'gemini' | 'agy'
+): string | null {
   if (provider !== 'gemini') return null;
-  const direct = normalizeGeminiSlotId(session.geminiSlotId);
-  if (direct) return direct;
-  if (session.conversationId && session.geminiConversationSlots) {
-    return normalizeGeminiSlotId(session.geminiConversationSlots[session.conversationId]);
+  const convSlots = session.geminiConversationSlots;
+  if (!convSlots || typeof convSlots !== 'object') return UNATTRIBUTED_SLOT_ID;
+  const entries = Object.entries(convSlots)
+    .map(([conv, slot]) => [normalizeConvId(conv), normalizeGeminiSlotId(slot)] as const)
+    .filter((pair): pair is readonly [string, string] => pair[0] !== null && pair[1] !== null);
+  if (entries.length === 0) return UNATTRIBUTED_SLOT_ID;
+  const distinctSlots = new Set(entries.map(([, slot]) => slot));
+  const chatIds = Array.isArray(session.chatIds)
+    ? session.chatIds.map(normalizeConvId).filter((c): c is string => c !== null)
+    : [];
+  const allConvs = new Set<string>([
+    ...chatIds,
+    ...entries.map(([conv]) => conv),
+    ...(normalizeConvId(session.conversationId) ? [normalizeConvId(session.conversationId)!] : [])
+  ]);
+  // If every conversation in the session maps to the exact same enrolled slot, that slot is unambiguous.
+  if (distinctSlots.size === 1 && allConvs.size <= entries.length) {
+    return [...distinctSlots][0]!;
   }
-  return null;
+  return UNATTRIBUTED_SLOT_ID;
+}
+
+/**
+ * Resolves the display slot ID for `topSessions` from immutable per-conversation ownership
+ * (`geminiConversationSlots` first; never borrowing mutable `geminiSlotId` across multi-slot histories).
+ */
+function topSessionDisplaySlotId(
+  session: Partial<SessionSummary>,
+  provider: 'chatgpt' | 'gemini' | 'agy',
+  intel: CachedSessionIntelligence
+): string | null {
+  if (provider !== 'gemini') return null;
+  const convId = normalizeConvId(session.conversationId);
+  const activeMapped = convId ? normalizeGeminiSlotId(session.geminiConversationSlots?.[convId]) : null;
+  if (activeMapped) return activeMapped;
+  const attributed = intel.slots
+    .filter(s => s.slotId !== null && s.slotId !== UNATTRIBUTED_SLOT_ID)
+    .sort((a, b) => b.localEstimatedTokens - a.localEstimatedTokens || b.aiRequests - a.aiRequests);
+  return attributed[0]?.slotId ?? null;
 }
 
 function emptyWindowTotals(): UsageWindowTotals {
@@ -1175,31 +1307,109 @@ function emptyTurnCounts(): UsageTurnCounts {
   return { completed: 0, failed: 0, stopped: 0, stalled: 0, abandoned: 0 };
 }
 
-function finalizeIntelBuckets(bucketMap: Map<number, CachedIntelBucket>): CachedIntelBucket[] {
-  if (bucketMap.size <= MAX_INTEL_BUCKETS) {
-    return [...bucketMap.values()].sort((a, b) => a[0] - b[0]);
-  }
-  const hourly = new Map<number, CachedIntelBucket>();
-  for (const entry of bucketMap.values()) {
-    const hourTs = Math.floor(entry[0] / 3_600_000) * 3_600_000;
-    const prev = hourly.get(hourTs);
-    if (!prev) {
-      hourly.set(hourTs, [hourTs, entry[1], entry[2], entry[3], entry[4], entry[5], entry[6], entry[7]]);
-    } else {
-      prev[1] += entry[1];
-      prev[2] += entry[2];
-      prev[3] += entry[3];
-      prev[4] += entry[4];
-      prev[5] += entry[5];
-      prev[6] += entry[6];
-      prev[7] += entry[7];
-    }
-  }
-  const sorted = [...hourly.values()].sort((a, b) => a[0] - b[0]);
-  return sorted.length > MAX_HOURLY_INTEL_BUCKETS ? sorted.slice(-MAX_HOURLY_INTEL_BUCKETS) : sorted;
+function emptyWindowBounds(): UsageWindowBoundaryBounds {
+  return {
+    lowerBoundTokensEst: 0,
+    upperBoundTokensEst: 0,
+    lowerBoundRequests: 0,
+    upperBoundRequests: 0,
+    approximateEdge: false,
+    rawTailOverflow: false
+  };
 }
 
-function intelFromSessionSummary(session: Partial<SessionSummary>): CachedSessionIntelligence {
+function emptyIntelStrings(): CachedIntelStrings {
+  return { slots: [], roles: [], models: [], efforts: [] };
+}
+
+function mergeIntoHourlyBucket(hourly: Map<string, CachedIntelBucket>, entry: CachedIntelBucket): void {
+  const hourTs = Math.floor(entry[0] / 3_600_000) * 3_600_000;
+  const key = `${hourTs}\0${entry[1]}\0${entry[2]}\0${entry[3]}\0${entry[4]}`;
+  const prev = hourly.get(key);
+  if (!prev) {
+    hourly.set(key, [
+      hourTs,
+      entry[1],
+      entry[2],
+      entry[3],
+      entry[4],
+      entry[5],
+      entry[6],
+      entry[7],
+      entry[8],
+      entry[9],
+      entry[10],
+      entry[11],
+      entry[12]
+    ]);
+  } else {
+    prev[5] += entry[5];
+    prev[6] += entry[6];
+    prev[7] += entry[7];
+    prev[8] += entry[8];
+    prev[9] += entry[9];
+    prev[10] += entry[10];
+    prev[11] += entry[11];
+    prev[12] += entry[12];
+  }
+}
+
+function finalizeRecentAndHourlyBuckets(
+  rawTailCandidates: CachedIntelBucket[],
+  hourlyMap: Map<string, CachedIntelBucket>
+): {
+  rawTail: CachedIntelBucket[];
+  buckets: CachedIntelBucket[];
+  rawTailOverflow: boolean;
+  hourlyBucketsTruncated: boolean;
+  truncatedHourlyTokensEst: number;
+} {
+  rawTailCandidates.sort((a, b) => a[0] - b[0]);
+  let rawTailOverflow = false;
+  let rawTail = rawTailCandidates;
+  if (rawTailCandidates.length > MAX_RAW_TAIL_EVENTS) {
+    rawTailOverflow = true;
+    const overflowCount = rawTailCandidates.length - MAX_RAW_TAIL_EVENTS;
+    for (let i = 0; i < overflowCount; i++) {
+      mergeIntoHourlyBucket(hourlyMap, rawTailCandidates[i]!);
+    }
+    rawTail = rawTailCandidates.slice(overflowCount);
+  }
+
+  let hourlySorted = [...hourlyMap.values()].sort(
+    (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3] || a[4] - b[4]
+  );
+  let hourlyBucketsTruncated = false;
+  let truncatedHourlyTokensEst = 0;
+  if (hourlySorted.length > 0) {
+    // Cap to newest MAX_HOURLY_INTEL_BUCKETS (768 = 32d) distinct hours, plus row cap.
+    const distinctHours: number[] = [];
+    for (const row of hourlySorted) {
+      if (distinctHours[distinctHours.length - 1] !== row[0]) {
+        distinctHours.push(row[0]);
+      }
+    }
+    if (distinctHours.length > MAX_HOURLY_INTEL_BUCKETS) {
+      const minHourTs = distinctHours[distinctHours.length - MAX_HOURLY_INTEL_BUCKETS]!;
+      hourlySorted = hourlySorted.filter(row => row[0] >= minHourTs);
+    }
+    if (hourlySorted.length > MAX_HOURLY_BUCKET_ROWS) {
+      hourlyBucketsTruncated = true;
+      const dropCount = hourlySorted.length - MAX_HOURLY_BUCKET_ROWS;
+      for (let i = 0; i < dropCount; i++) {
+        const dropped = hourlySorted[i]!;
+        truncatedHourlyTokensEst += dropped[5] + dropped[6];
+      }
+      hourlySorted = hourlySorted.slice(dropCount);
+    }
+  }
+  return { rawTail, buckets: hourlySorted, rawTailOverflow, hourlyBucketsTruncated, truncatedHourlyTokensEst };
+}
+
+function intelFromSessionSummary(
+  session: Partial<SessionSummary>,
+  provider: 'chatgpt' | 'gemini' | 'agy' = normalizeChatProvider(session.provider)
+): CachedSessionIntelligence {
   const userMessages = Math.max(0, Math.round(session.userMessages ?? 0));
   const toolCalls = Math.max(0, Math.round(session.toolCalls ?? 0));
   const aiRequests = userMessages + toolCalls;
@@ -1227,9 +1437,12 @@ function intelFromSessionSummary(session: Partial<SessionSummary>): CachedSessio
   }
   const hasUnbucketedHistory =
     aiRequests > 0 || localEstimatedTokens > 0 || completedTurns > 0 || failedTurns > 0;
-  // Never attribute historical summary-only sessions to mutable `session.selectedModel`,
+  const summarySlotId = immutableSummaryGeminiSlotId(session, provider);
+  const unattributedSlotTokensEst =
+    provider === 'gemini' && summarySlotId === UNATTRIBUTED_SLOT_ID ? localEstimatedTokens : 0;
+  // Never attribute historical summary-only sessions to mutable `session.selectedModel` or mutable `session.geminiSlotId`,
   // never fabricate inputTokensEst when role split is unknown, and NEVER stamp `session.updatedAt`
-  // into recent time windows (`buckets: []`).
+  // into recent time windows (`rawTail: [], buckets: []`).
   const models: CachedIntelModel[] = hasUnbucketedHistory
     ? [{
         model: 'unknown',
@@ -1241,11 +1454,23 @@ function intelFromSessionSummary(session: Partial<SessionSummary>): CachedSessio
         replayTokensEst: contextReplayTokensEst
       }]
     : [];
+  const slots: CachedIntelSlot[] = hasUnbucketedHistory
+    ? [{
+        slotId: summarySlotId,
+        aiRequests,
+        toolCalls,
+        localEstimatedTokens,
+        replayTokensEst: contextReplayTokensEst
+      }]
+    : [];
   return {
     inputTokensEst: 0,
     outputTokensEst: 0,
     unbucketedTokensEst: localEstimatedTokens,
-    accountingStatus: hasUnbucketedHistory ? 'unbucketed' : 'bucketed',
+    unattributedSlotTokensEst,
+    accountingStatus: hasUnbucketedHistory ? 'unbucketed' : 'exact',
+    rawTailOverflow: false,
+    hourlyBucketsTruncated: false,
     contextPeakTokens,
     contextReplayTokensEst,
     aiRequests,
@@ -1254,6 +1479,9 @@ function intelFromSessionSummary(session: Partial<SessionSummary>): CachedSessio
     hasObservedModel: false,
     turns,
     models,
+    slots,
+    strings: emptyIntelStrings(),
+    rawTail: [],
     buckets: [],
     waste
   };
@@ -1263,7 +1491,8 @@ function fallbackIntelFromLegacyV9(
   session: Partial<SessionSummary>,
   cachedDays: ReadonlyMap<string, UsageModelTokens[]>
 ): CachedSessionIntelligence {
-  const base = intelFromSessionSummary(session);
+  const provider = normalizeChatProvider(session.provider);
+  const base = intelFromSessionSummary(session, provider);
   const toolCalls = Math.max(0, Math.round(session.toolCalls ?? 0));
   if (toolCalls === 0 && cachedDays.size === 0) return base;
   const modelMap = new Map<string, CachedIntelModel>();
@@ -1294,15 +1523,27 @@ function fallbackIntelFromLegacyV9(
   const replayEst = Math.max(base.contextReplayTokensEst, totalReplay);
   const hasUnbucketedHistory =
     (base.unbucketedTokensEst ?? 0) > 0 || aiRequests > 0 || toolCalls > 0 || totalReplay > 0;
+  const summarySlotId = immutableSummaryGeminiSlotId(session, provider);
+  const slots: CachedIntelSlot[] = hasUnbucketedHistory
+    ? [{
+        slotId: summarySlotId,
+        aiRequests,
+        toolCalls,
+        localEstimatedTokens: base.unbucketedTokensEst ?? 0,
+        replayTokensEst: replayEst
+      }]
+    : base.slots;
   return {
     ...base,
     aiRequests,
     toolCalls,
     contextReplayTokensEst: replayEst,
     hasObservedModel,
-    accountingStatus: hasUnbucketedHistory ? 'unbucketed' : 'bucketed',
+    accountingStatus: hasUnbucketedHistory ? 'unbucketed' : 'exact',
     models: modelMap.size > 0 ? [...modelMap.values()] : base.models,
+    slots,
     // Never stamp `session.updatedAt` into recent time windows for legacy unbucketed summaries.
+    rawTail: [],
     buckets: []
   };
 }
@@ -1335,20 +1576,31 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
     session: SessionSummary;
     provider: 'chatgpt' | 'gemini' | 'agy';
     role: UsageSessionRole;
-    slotId: string | null;
     intel: CachedSessionIntelligence;
   }> = [];
+
+  const buildNow = Date.now();
+  const rawTailCutoff = buildNow - RAW_TAIL_WINDOW_MS;
 
   for (const session of sessions) {
     signal?.throwIfAborted();
     const sessionProvider = normalizeChatProvider(session.provider);
+    const currentRole = sessionRole(session);
     const fallbackAttribution: Attribution =
       sessionProvider === 'gemini'
         ? { model: 'gemini', reasoningEffort: null, assumed: true }
         : sessionProvider === 'agy'
           ? { model: 'agy', reasoningEffort: null, assumed: true }
           : LEGACY;
-    const revision = `${contextTokenCap}:${timezone}:${sessionProvider}:${session.updatedAt}:${session.events}:${session.estimatedTokens}`.slice(0, 200);
+    const convSlotSig =
+      session.geminiConversationSlots && Object.keys(session.geminiConversationSlots).length > 0
+        ? createHash('sha256').update(stableJson(session.geminiConversationSlots)).digest('hex').slice(0, 12)
+        : '';
+    const chatIdsSig =
+      Array.isArray(session.chatIds) && session.chatIds.length > 1
+        ? createHash('sha256').update(JSON.stringify(session.chatIds)).digest('hex').slice(0, 8)
+        : '';
+    const revision = `${contextTokenCap}:${timezone}:${sessionProvider}:${currentRole}:${convSlotSig}:${chatIdsSig}:${session.updatedAt}:${session.events}:${session.estimatedTokens}`.slice(0, 200);
     let cached = dayCache.get(session.id);
     if (cached?.revision !== revision || !cached.intel) {
       const hasSummaryActivity =
@@ -1359,7 +1611,7 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
       if (!hasSummaryActivity) {
         rebuilt++;
         dirty = true;
-        cached = { revision, days: new Map(), messages: [], intel: intelFromSessionSummary(session) };
+        cached = { revision, days: new Map(), messages: [], intel: intelFromSessionSummary(session, sessionProvider) };
         dayCache.set(session.id, cached);
       } else {
         // Startup and the Usage page share this one flight. Read only one changed
@@ -1378,6 +1630,7 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
         let inputTokensEst = 0;
         let outputTokensEst = 0;
         let unbucketedTokensEst = 0;
+        let unattributedSlotTokensEst = 0;
         let contextPeakTokens = 0;
         let contextReplayTokensEst = 0;
         let aiRequests = 0;
@@ -1387,10 +1640,57 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
         const turns = emptyTurnCounts();
         const waste = emptyIntelWaste();
         const intelModels = new Map<string, CachedIntelModel>();
-        const intelBuckets = new Map<number, CachedIntelBucket>();
+        const intelSlots = new Map<string, CachedIntelSlot>();
+        const stringTables: CachedIntelStrings = emptyIntelStrings();
+        const slotIdxMap = new Map<string, number>();
+        const roleIdxMap = new Map<BucketRole, number>();
+        const modelIdxMap = new Map<string, number>();
+        const effortIdxMap = new Map<string, number>();
+        const rawTailCandidates: CachedIntelBucket[] = [];
+        const hourlyBuckets = new Map<string, CachedIntelBucket>();
         const seenReadsByConv = new Map<string, Set<string>>();
         const prevAgentStatusByConv = new Map<string, boolean>();
         const lastFailedToolByConv = new Map<string, string | null>();
+
+        const internSlot = (slotId: string | null): number => {
+          const val = (slotId ?? '').slice(0, 64);
+          let idx = slotIdxMap.get(val);
+          if (idx === undefined) {
+            idx = stringTables.slots.length;
+            stringTables.slots.push(val);
+            slotIdxMap.set(val, idx);
+          }
+          return idx;
+        };
+        const internRole = (role: BucketRole): number => {
+          let idx = roleIdxMap.get(role);
+          if (idx === undefined) {
+            idx = stringTables.roles.length;
+            stringTables.roles.push(role);
+            roleIdxMap.set(role, idx);
+          }
+          return idx;
+        };
+        const internModel = (model: string | null | undefined): number => {
+          const val = (model?.trim() || 'unknown').slice(0, 100);
+          let idx = modelIdxMap.get(val);
+          if (idx === undefined) {
+            idx = stringTables.models.length;
+            stringTables.models.push(val);
+            modelIdxMap.set(val, idx);
+          }
+          return idx;
+        };
+        const internEffort = (effort: string | null | undefined): number => {
+          const val = (effort?.trim() || 'unknown').slice(0, 100);
+          let idx = effortIdxMap.get(val);
+          if (idx === undefined) {
+            idx = stringTables.efforts.length;
+            stringTables.efforts.push(val);
+            effortIdxMap.set(val, idx);
+          }
+          return idx;
+        };
 
         const intelModelIdentity = (attr: Attribution, overrideModel?: string): { model: string; reasoningEffort: string | null } => {
           const explicit = overrideModel?.trim();
@@ -1425,23 +1725,77 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
           intelModels.set(key, row);
         };
 
+        const addIntelSlot = (
+          slotId: string | null,
+          delta: { requests?: number; toolCalls?: number; localEstimatedTokens?: number; replayTokensEst?: number }
+        ): void => {
+          const key = slotId ?? '';
+          const row = intelSlots.get(key) ?? {
+            slotId,
+            aiRequests: 0,
+            toolCalls: 0,
+            localEstimatedTokens: 0,
+            replayTokensEst: 0
+          };
+          row.aiRequests += delta.requests ?? 0;
+          row.toolCalls += delta.toolCalls ?? 0;
+          row.localEstimatedTokens += delta.localEstimatedTokens ?? 0;
+          row.replayTokensEst += delta.replayTokensEst ?? 0;
+          intelSlots.set(key, row);
+          if (sessionProvider === 'gemini' && slotId === UNATTRIBUTED_SLOT_ID) {
+            unattributedSlotTokensEst += delta.localEstimatedTokens ?? 0;
+          }
+        };
+
         const addIntelBucket = (
           time: number,
-          delta: { requests?: number; toolCalls?: number; toolFailures?: number; localEstimatedTokens?: number; replayTokensEst?: number; completedTurns?: number; failedTurns?: number }
+          dims: { slotId: string | null; role: BucketRole; model: string; effort: string | null },
+          delta: {
+            inputTokens?: number;
+            outputTokens?: number;
+            requests?: number;
+            toolCalls?: number;
+            toolFailures?: number;
+            replayTokensEst?: number;
+            completedTurns?: number;
+            failedTurns?: number;
+          }
         ): void => {
+          const inTok = delta.inputTokens ?? 0;
+          const outTok = delta.outputTokens ?? 0;
+          const totalTok = inTok + outTok;
+          addIntelSlot(dims.slotId, {
+            requests: delta.requests ?? 0,
+            toolCalls: delta.toolCalls ?? 0,
+            localEstimatedTokens: totalTok,
+            replayTokensEst: delta.replayTokensEst ?? 0
+          });
           if (!Number.isFinite(time) || time <= 0) {
-            unbucketedTokensEst += delta.localEstimatedTokens ?? 0;
+            unbucketedTokensEst += totalTok;
             return;
           }
-          const bucket = intelBuckets.get(time) ?? [time, 0, 0, 0, 0, 0, 0, 0];
-          bucket[1] += delta.requests ?? 0;
-          bucket[2] += delta.toolCalls ?? 0;
-          bucket[3] += delta.toolFailures ?? 0;
-          bucket[4] += delta.localEstimatedTokens ?? 0;
-          bucket[5] += delta.replayTokensEst ?? 0;
-          bucket[6] += delta.completedTurns ?? 0;
-          bucket[7] += delta.failedTurns ?? 0;
-          intelBuckets.set(time, bucket);
+          const tuple: CachedIntelBucket = [
+            time,
+            internSlot(dims.slotId),
+            internRole(dims.role),
+            internModel(dims.model),
+            internEffort(dims.effort),
+            inTok,
+            outTok,
+            delta.requests ?? 0,
+            delta.toolCalls ?? 0,
+            delta.toolFailures ?? 0,
+            delta.replayTokensEst ?? 0,
+            delta.completedTurns ?? 0,
+            delta.failedTurns ?? 0
+          ];
+          if (time > rawTailCutoff) {
+            // Retain exact ms timestamp in bounded <6h raw tail so 5h cutoffs stay 100% exact.
+            rawTailCandidates.push(tuple);
+          } else {
+            // Compact >=6h events into hourly buckets keyed by (hourTs, slot, role, model, effort).
+            mergeIntoHourlyBucket(hourlyBuckets, tuple);
+          }
         };
 
         const finishSegment = () => {
@@ -1458,6 +1812,54 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
         };
         const events = await readSessionUsageEvents(session.id);
         signal?.throwIfAborted();
+
+        // Immutable per-event conversation & Gemini slot tracking (RC-08 / R3.1).
+        // Aligns with resolveAuthoritativeGeminiQuota: check session.geminiConversationSlots[evConvId]
+        // first, then immutable event-level slotId if present; NEVER borrow mutable session.geminiSlotId.
+        const convSlots = session.geminiConversationSlots ?? {};
+        const mappedConvIds = Object.keys(convSlots)
+          .map(normalizeConvId)
+          .filter((c): c is string => c !== null);
+        const chatIds = Array.isArray(session.chatIds)
+          ? session.chatIds.map(normalizeConvId).filter((c): c is string => c !== null)
+          : [];
+        const retiredChatAt = session.retiredChatAt ?? {};
+        const chatIdIndex = new Map<string, number>(chatIds.map((c, idx) => [c, idx]));
+        const allKnownConvs = new Set<string>([
+          ...chatIds,
+          ...mappedConvIds,
+          ...(normalizeConvId(session.conversationId) ? [normalizeConvId(session.conversationId)!] : [])
+        ]);
+        const isSingleConv = allKnownConvs.size <= 1;
+        const hasRetiredTimestamps = Object.keys(retiredChatAt).length > 0;
+        const extractExplicitEventConv = (ev: SessionEvent): string | null => {
+          if (ev.kind === 'session_start') return normalizeConvId(ev.conversationId);
+          if (ev.kind === 'tool_call') return normalizeConvId(ev.call.conversationId);
+          if ('conversationId' in ev) {
+            return normalizeConvId((ev as { conversationId?: unknown }).conversationId);
+          }
+          return null;
+        };
+        const hasExplicitConvMarker = events.some(ev => extractExplicitEventConv(ev) !== null);
+        let activeConv: string | null = isSingleConv
+          ? (normalizeConvId(session.conversationId) ?? chatIds[0] ?? mappedConvIds[0] ?? null)
+          : (chatIds.length > 0 && (hasExplicitConvMarker || hasRetiredTimestamps) ? chatIds[0]! : null);
+
+        const resolveEventSlot = (ev: SessionEvent, evConvId: string | null): string | null => {
+          if (sessionProvider !== 'gemini') return null;
+          const mapped = evConvId ? normalizeGeminiSlotId(convSlots[evConvId]) : null;
+          if (mapped) return mapped;
+          const rawEv = ev as { slotId?: unknown; geminiSlotId?: unknown };
+          const callEv = ev.kind === 'tool_call'
+            ? (ev.call as { slotId?: unknown; geminiSlotId?: unknown })
+            : undefined;
+          const eventSlot = normalizeGeminiSlotId(
+            rawEv.slotId ?? rawEv.geminiSlotId ?? callEv?.slotId ?? callEv?.geminiSlotId
+          );
+          if (eventSlot) return eventSlot;
+          return UNATTRIBUTED_SLOT_ID;
+        };
+
         // A send typed on the page carries no model of its own. The reply that answers it does:
         // ChatGPT's server stamps it with the model that actually ran. Only that reply, before
         // the next send, may prove the model — never the picker or a later tool.
@@ -1517,7 +1919,32 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
           const eventTime = event.kind === 'user_message' && Number.isFinite(event.authoredAt) && event.authoredAt! > 0
             ? event.authoredAt!
             : event.time;
-          const convKey = (event.kind === 'tool_call' ? event.call.conversationId : event.kind === 'user_message' ? event.conversationId : null) ?? conversation ?? '__default__';
+
+          // Track active conversation boundary for immutable per-event slot resolution.
+          const explicitEventConv = extractExplicitEventConv(event);
+          if (event.kind === 'session_start' && explicitEventConv) {
+            activeConv = explicitEventConv;
+          } else if (explicitEventConv) {
+            const curIdx = activeConv !== null ? (chatIdIndex.get(activeConv) ?? -1) : -1;
+            const nextIdx = chatIdIndex.get(explicitEventConv) ?? -1;
+            if (activeConv === null || nextIdx > curIdx || (curIdx === -1 && nextIdx === -1)) {
+              activeConv = explicitEventConv;
+            }
+          } else if (!isSingleConv && activeConv !== null && hasRetiredTimestamps && Number.isFinite(eventTime) && eventTime > 0) {
+            let curIdx = chatIdIndex.get(activeConv) ?? -1;
+            while (curIdx >= 0 && curIdx + 1 < chatIds.length) {
+              const retiredAt = retiredChatAt[chatIds[curIdx]!];
+              if (typeof retiredAt === 'number' && Number.isFinite(retiredAt) && eventTime > retiredAt) {
+                curIdx += 1;
+                activeConv = chatIds[curIdx]!;
+              } else {
+                break;
+              }
+            }
+          }
+          const evConvId = explicitEventConv ?? activeConv;
+          const eventSlotId = resolveEventSlot(event, evConvId);
+          const convKey = evConvId ?? conversation ?? '__default__';
 
           if (event.kind === 'user_message') {
             const isInternal = event.mcpResult === true || (!event.inputId && isInternalMcpResultPrompt(event.message?.text ?? ''));
@@ -1530,18 +1957,30 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
               prevAgentStatusByConv.set(convKey, false);
               const modelId = intelModelIdentity(selected);
               addIntelModel(modelId, { requests: 1, localEstimatedTokens: tok, replayTokensEst: replay });
-              addIntelBucket(eventTime, { requests: 1, localEstimatedTokens: tok, replayTokensEst: replay });
+              addIntelBucket(
+                eventTime,
+                { slotId: eventSlotId, role: currentRole, model: modelId.model, effort: modelId.reasoningEffort },
+                { inputTokens: tok, requests: 1, replayTokensEst: replay }
+              );
             } else if (tok > 0) {
               const modelId = intelModelIdentity(selected);
               addIntelModel(modelId, { localEstimatedTokens: tok });
-              addIntelBucket(eventTime, { localEstimatedTokens: tok });
+              addIntelBucket(
+                eventTime,
+                { slotId: eventSlotId, role: currentRole, model: modelId.model, effort: modelId.reasoningEffort },
+                { inputTokens: tok }
+              );
             }
           } else if (event.kind === 'assistant_message') {
             if (event.retracted !== true && tok > 0) {
               outputTokensEst += tok;
               const modelId = intelModelIdentity(selected, event.resolvedModel);
               addIntelModel(modelId, { localEstimatedTokens: tok });
-              addIntelBucket(eventTime, { localEstimatedTokens: tok });
+              addIntelBucket(
+                eventTime,
+                { slotId: eventSlotId, role: currentRole, model: modelId.model, effort: modelId.reasoningEffort },
+                { outputTokens: tok }
+              );
             }
           } else if (event.kind === 'agent_message') {
             prevAgentStatusByConv.set(convKey, false);
@@ -1549,36 +1988,45 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
               inputTokensEst += tok;
               const modelId = intelModelIdentity(selected);
               addIntelModel(modelId, { localEstimatedTokens: tok });
-              addIntelBucket(eventTime, { localEstimatedTokens: tok });
+              addIntelBucket(
+                eventTime,
+                { slotId: eventSlotId, role: currentRole, model: modelId.model, effort: modelId.reasoningEffort },
+                { inputTokens: tok }
+              );
             }
           } else if (event.kind === 'chat_error' || event.kind === 'note') {
             if (tok > 0) {
               inputTokensEst += tok;
               const modelId = intelModelIdentity(selected);
               addIntelModel(modelId, { localEstimatedTokens: tok });
-              addIntelBucket(eventTime, { localEstimatedTokens: tok });
+              addIntelBucket(
+                eventTime,
+                { slotId: eventSlotId, role: currentRole, model: modelId.model, effort: modelId.reasoningEffort },
+                { inputTokens: tok }
+              );
             }
           } else if (event.kind === 'turn_end') {
             const modelId = intelModelIdentity(selected);
+            const dims = { slotId: eventSlotId, role: currentRole, model: modelId.model, effort: modelId.reasoningEffort };
             if (event.outcome === 'completed') {
               turns.completed += 1;
-              addIntelBucket(eventTime, { completedTurns: 1 });
+              addIntelBucket(eventTime, dims, { completedTurns: 1 });
             } else {
               waste.abandonedOrNoProgressTurns += 1;
               if (event.outcome === 'failed') {
                 turns.failed += 1;
                 addIntelModel(modelId, { failedTurns: 1 });
-                addIntelBucket(eventTime, { failedTurns: 1 });
+                addIntelBucket(eventTime, dims, { failedTurns: 1 });
               } else if (event.outcome === 'stopped') {
                 turns.stopped += 1;
               } else if (event.outcome === 'stalled') {
                 turns.stalled += 1;
                 addIntelModel(modelId, { failedTurns: 1 });
-                addIntelBucket(eventTime, { failedTurns: 1 });
+                addIntelBucket(eventTime, dims, { failedTurns: 1 });
               } else {
                 turns.abandoned += 1;
                 addIntelModel(modelId, { failedTurns: 1 });
-                addIntelBucket(eventTime, { failedTurns: 1 });
+                addIntelBucket(eventTime, dims, { failedTurns: 1 });
               }
             }
           }
@@ -1657,7 +2105,18 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
 
           const modelId = intelModelIdentity(callAttr);
           addIntelModel(modelId, { requests: 1, toolCalls: 1, localEstimatedTokens: tok, replayTokensEst: replay });
-          addIntelBucket(eventTime, { requests: 1, toolCalls: 1, toolFailures: isFailure ? 1 : 0, localEstimatedTokens: tok, replayTokensEst: replay });
+          addIntelBucket(
+            eventTime,
+            { slotId: eventSlotId, role: currentRole, model: modelId.model, effort: modelId.reasoningEffort },
+            {
+              inputTokens: resultInTok,
+              outputTokens: argsOutTok,
+              requests: 1,
+              toolCalls: 1,
+              toolFailures: isFailure ? 1 : 0,
+              replayTokensEst: replay
+            }
+          );
 
           const day = usageDateKey(new Date(event.time));
           calls.push({ day, attribution: callAttr });
@@ -1679,18 +2138,34 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
           (session.userMessages ?? 0) > 0 ||
           (session.toolCalls ?? 0) > 0 ||
           (session.estimatedTokens ?? 0) > 0;
-        const finalBuckets = finalizeIntelBuckets(intelBuckets);
+        const {
+          rawTail,
+          buckets: finalBuckets,
+          rawTailOverflow,
+          hourlyBucketsTruncated,
+          truncatedHourlyTokensEst
+        } = finalizeRecentAndHourlyBuckets(
+          rawTailCandidates,
+          hourlyBuckets
+        );
+        const effectiveUnbucketedTokensEst = unbucketedTokensEst + truncatedHourlyTokensEst;
+        const sessionStatus: UsageAccountingStatus = rawTailOverflow
+          ? 'raw_tail_overflow'
+          : (effectiveUnbucketedTokensEst > 0 || hourlyBucketsTruncated)
+            ? (rawTail.length > 0 || finalBuckets.length > 0 ? 'partial_unbucketed' : 'unbucketed')
+            : finalBuckets.length > 0
+              ? 'hourly_compacted'
+              : 'exact';
         const intel: CachedSessionIntelligence = !hasEventActivity && hasLegacySummaryTotals
-          ? intelFromSessionSummary(session)
+          ? intelFromSessionSummary(session, sessionProvider)
           : {
               inputTokensEst,
               outputTokensEst,
-              unbucketedTokensEst,
-              accountingStatus: unbucketedTokensEst === 0
-                ? 'bucketed'
-                : finalBuckets.length > 0
-                  ? 'partial_unbucketed'
-                  : 'unbucketed',
+              unbucketedTokensEst: effectiveUnbucketedTokensEst,
+              unattributedSlotTokensEst,
+              accountingStatus: sessionStatus,
+              rawTailOverflow,
+              hourlyBucketsTruncated,
               contextPeakTokens,
               contextReplayTokensEst,
               aiRequests,
@@ -1699,6 +2174,9 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
               hasObservedModel,
               turns,
               models: [...intelModels.values()],
+              slots: [...intelSlots.values()],
+              strings: stringTables,
+              rawTail,
               buckets: finalBuckets,
               waste
             };
@@ -1716,8 +2194,7 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
     sessionIntels.push({
       session,
       provider: sessionProvider,
-      role: sessionRole(session),
-      slotId: sessionGeminiSlotId(session, sessionProvider),
+      role: currentRole,
       intel: sessionIntel
     });
 
@@ -1783,13 +2260,17 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
   let totalInputTokensEst = 0;
   let totalOutputTokensEst = 0;
   let totalUnbucketedTokensEst = 0;
+  let totalUnattributedSlotTokensEst = 0;
   let maxContextPeakTokens = 0;
   let totalContextReplayTokensEst = 0;
   let totalAiRequests = 0;
   let totalToolCalls = 0;
   let totalToolFailures = 0;
   let unbucketedSessionsCount = 0;
+  let rawTailOverflowSessionsCount = 0;
+  let hourlyBucketsTruncatedSessionsCount = 0;
   let hasBucketedData = false;
+  let hasHourlyCompactedData = false;
   const totalTurns = emptyTurnCounts();
   const wasteDetectors: UsageWasteDetectors = {
     repeatedReads: { count: 0, estimatedChars: 0 },
@@ -1814,27 +2295,48 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
     '30d': emptyWindowTotals(),
     all: emptyWindowTotals()
   };
+  const windowBounds: Record<Exclude<UsageWindowKey, 'all'>, UsageWindowBoundaryBounds> = {
+    '5h': emptyWindowBounds(),
+    '24h': emptyWindowBounds(),
+    '7d': emptyWindowBounds(),
+    '30d': emptyWindowBounds()
+  };
   let sessionsWithoutModelCount = 0;
   let sessionsWithoutSlotCount = 0;
   const observedGeminiSlots = new Set<string>();
 
   for (const item of sessionIntels) {
-    const { session, provider, role, slotId, intel } = item;
+    const { session, provider, role, intel } = item;
     const roleAttributedTokens = intel.inputTokensEst + intel.outputTokensEst;
     const sessionUnbucketedTokens = intel.unbucketedTokensEst ?? 0;
     const localEstimatedTokens = roleAttributedTokens > 0 ? roleAttributedTokens : sessionUnbucketedTokens;
+    const hasSessionBuckets = intel.rawTail.length > 0 || intel.buckets.length > 0;
+    const sessionHourlyBucketsTruncated = intel.hourlyBucketsTruncated === true;
     const sessionAccountingStatus: UsageAccountingStatus = intel.accountingStatus ?? (
-      sessionUnbucketedTokens > 0
-        ? (intel.buckets.length > 0 ? 'partial_unbucketed' : 'unbucketed')
-        : 'bucketed'
+      intel.rawTailOverflow
+        ? 'raw_tail_overflow'
+        : (sessionUnbucketedTokens > 0 || sessionHourlyBucketsTruncated)
+          ? (hasSessionBuckets ? 'partial_unbucketed' : 'unbucketed')
+          : intel.buckets.length > 0
+            ? 'hourly_compacted'
+            : 'exact'
     );
     const sessionFailedTurns = intel.turns.failed + intel.turns.stalled + intel.turns.abandoned;
 
     totalInputTokensEst += intel.inputTokensEst;
     totalOutputTokensEst += intel.outputTokensEst;
     totalUnbucketedTokensEst += sessionUnbucketedTokens;
-    if (intel.buckets.length > 0) hasBucketedData = true;
-    if (sessionAccountingStatus !== 'bucketed') unbucketedSessionsCount += 1;
+    if (hasSessionBuckets) hasBucketedData = true;
+    if (intel.buckets.length > 0) hasHourlyCompactedData = true;
+    if (sessionAccountingStatus === 'unbucketed' || sessionAccountingStatus === 'partial_unbucketed') {
+      unbucketedSessionsCount += 1;
+    }
+    if (intel.rawTailOverflow) {
+      rawTailOverflowSessionsCount += 1;
+    }
+    if (sessionHourlyBucketsTruncated) {
+      hourlyBucketsTruncatedSessionsCount += 1;
+    }
     maxContextPeakTokens = Math.max(maxContextPeakTokens, intel.contextPeakTokens);
     totalContextReplayTokensEst += intel.contextReplayTokensEst;
     totalAiRequests += intel.aiRequests;
@@ -1848,10 +2350,6 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
     totalTurns.abandoned += intel.turns.abandoned;
 
     if (!intel.hasObservedModel) sessionsWithoutModelCount += 1;
-    if (provider === 'gemini') {
-      if (slotId === null) sessionsWithoutSlotCount += 1;
-      else observedGeminiSlots.add(slotId);
-    }
 
     // Waste detectors
     wasteDetectors.repeatedReads.count += intel.waste.repeatedReadsCount;
@@ -1873,27 +2371,55 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
       wasteDetectors.highReplaySessions.totalReplayTokensEst += intel.contextReplayTokensEst;
     }
 
-    // By slot
-    const tier = provider === 'gemini' && slotId
-      ? (mainGeminiBrowserOwner.slotTier(slotId) ?? geminiUsageBySlot.get(slotId)?.tier ?? null)
-      : null;
-    const slotAggKey = JSON.stringify([provider, slotId, tier]);
-    const slotRow = slotMap.get(slotAggKey) ?? {
-      slotId,
-      tier,
-      provider,
-      sessions: 0,
-      aiRequests: 0,
-      toolCalls: 0,
-      localEstimatedTokens: 0,
-      replayTokensEst: 0
-    };
-    slotRow.sessions += 1;
-    slotRow.aiRequests += intel.aiRequests;
-    slotRow.toolCalls += intel.toolCalls;
-    slotRow.localEstimatedTokens += localEstimatedTokens;
-    slotRow.replayTokensEst += intel.contextReplayTokensEst;
-    slotMap.set(slotAggKey, slotRow);
+    // By enrolled account slot (strictly from immutable per-event/per-conversation slot attribution —
+    // NEVER attributing multi-slot Compact & Resume history to mutable `session.geminiSlotId`).
+    const sessionSlotEntries: CachedIntelSlot[] = intel.slots.length > 0
+      ? intel.slots
+      : [{
+          slotId: immutableSummaryGeminiSlotId(session, provider),
+          aiRequests: 0,
+          toolCalls: 0,
+          localEstimatedTokens: 0,
+          replayTokensEst: 0
+        }];
+    let sessionHasAttributedGeminiSlot = false;
+    for (const slotEntry of sessionSlotEntries) {
+      const effectiveSlotId = provider === 'gemini'
+        ? (slotEntry.slotId ?? UNATTRIBUTED_SLOT_ID)
+        : null;
+      const isUnattributedGemini = provider === 'gemini' && effectiveSlotId === UNATTRIBUTED_SLOT_ID;
+      if (provider === 'gemini') {
+        if (isUnattributedGemini) {
+          totalUnattributedSlotTokensEst += slotEntry.localEstimatedTokens;
+        } else if (effectiveSlotId) {
+          sessionHasAttributedGeminiSlot = true;
+          observedGeminiSlots.add(effectiveSlotId);
+        }
+      }
+      const tier = provider === 'gemini' && !isUnattributedGemini && effectiveSlotId
+        ? (mainGeminiBrowserOwner.slotTier(effectiveSlotId) ?? geminiUsageBySlot.get(effectiveSlotId)?.tier ?? null)
+        : null;
+      const slotAggKey = JSON.stringify([provider, effectiveSlotId, tier]);
+      const slotRow = slotMap.get(slotAggKey) ?? {
+        slotId: effectiveSlotId,
+        tier,
+        provider,
+        sessions: 0,
+        aiRequests: 0,
+        toolCalls: 0,
+        localEstimatedTokens: 0,
+        replayTokensEst: 0
+      };
+      slotRow.sessions += 1;
+      slotRow.aiRequests += slotEntry.aiRequests;
+      slotRow.toolCalls += slotEntry.toolCalls;
+      slotRow.localEstimatedTokens += slotEntry.localEstimatedTokens;
+      slotRow.replayTokensEst += slotEntry.replayTokensEst;
+      slotMap.set(slotAggKey, slotRow);
+    }
+    if (provider === 'gemini' && !sessionHasAttributedGeminiSlot) {
+      sessionsWithoutSlotCount += 1;
+    }
 
     // By provider/model
     for (const modelEntry of intel.models) {
@@ -1941,7 +2467,7 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
       sessionId: session.id,
       provider,
       role,
-      slotId,
+      slotId: topSessionDisplaySlotId(session, provider, intel),
       model: primaryModel,
       aiRequests: intel.aiRequests,
       toolCalls: intel.toolCalls,
@@ -1950,10 +2476,11 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
       localEstimatedTokens,
       replayTokensEst: intel.contextReplayTokensEst,
       unbucketedTokensEst: sessionUnbucketedTokens,
-      accountingStatus: sessionAccountingStatus
+      accountingStatus: sessionAccountingStatus,
+      hourlyBucketsTruncated: sessionHourlyBucketsTruncated
     });
 
-    // Time windows
+    // Time windows + honest rolling-window uncertainty bounds
     windows.all.requests += intel.aiRequests;
     windows.all.toolCalls += intel.toolCalls;
     windows.all.toolFailures += intel.toolFailures;
@@ -1962,20 +2489,64 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
     windows.all.completedTurns += intel.turns.completed;
     windows.all.failedTurns += sessionFailedTurns;
 
-    for (const bucket of intel.buckets) {
-      const ts = bucket[0];
+    // 1. Exact <6h raw event tail (millisecond timestamps — zero hourly flooring error).
+    for (const entry of intel.rawTail) {
+      const ts = entry[0];
       if (ts > now) continue;
-      const age = now - ts;
+      const entryTokens = entry[5] + entry[6];
+      const entryRequests = entry[7];
       for (const key of ['5h', '24h', '7d', '30d'] as const) {
-        if (age <= WINDOW_DURATIONS_MS[key]) {
+        const cutoff = now - WINDOW_DURATIONS_MS[key];
+        if (ts >= cutoff) {
           const target = windows[key];
-          target.requests += bucket[1];
-          target.toolCalls += bucket[2];
-          target.toolFailures += bucket[3];
-          target.localEstimatedTokens += bucket[4];
-          target.replayTokensEst += bucket[5];
-          target.completedTurns += bucket[6];
-          target.failedTurns += bucket[7];
+          target.requests += entryRequests;
+          target.toolCalls += entry[8];
+          target.toolFailures += entry[9];
+          target.localEstimatedTokens += entryTokens;
+          target.replayTokensEst += entry[10];
+          target.completedTurns += entry[11];
+          target.failedTurns += entry[12];
+
+          const bounds = windowBounds[key];
+          bounds.lowerBoundTokensEst += entryTokens;
+          bounds.upperBoundTokensEst += entryTokens;
+          bounds.lowerBoundRequests += entryRequests;
+          bounds.upperBoundRequests += entryRequests;
+        }
+      }
+    }
+
+    // 2. Hourly-compacted buckets: each bucket at `hourTs` spans `[hourTs, hourTs + 3_600_000)`.
+    for (const bucket of intel.buckets) {
+      const hourTs = bucket[0];
+      if (hourTs > now) continue;
+      const bucketTokens = bucket[5] + bucket[6];
+      const bucketRequests = bucket[7];
+      for (const key of ['5h', '24h', '7d', '30d'] as const) {
+        const cutoff = now - WINDOW_DURATIONS_MS[key];
+        const bounds = windowBounds[key];
+        if (hourTs >= cutoff) {
+          // Entire hour is strictly inside the rolling window.
+          const target = windows[key];
+          target.requests += bucketRequests;
+          target.toolCalls += bucket[8];
+          target.toolFailures += bucket[9];
+          target.localEstimatedTokens += bucketTokens;
+          target.replayTokensEst += bucket[10];
+          target.completedTurns += bucket[11];
+          target.failedTurns += bucket[12];
+
+          bounds.lowerBoundTokensEst += bucketTokens;
+          bounds.upperBoundTokensEst += bucketTokens;
+          bounds.lowerBoundRequests += bucketRequests;
+          bounds.upperBoundRequests += bucketRequests;
+          if (intel.rawTailOverflow) bounds.rawTailOverflow = true;
+        } else if (hourTs + 3_600_000 > cutoff) {
+          // Straddling edge bucket: may contain events inside [cutoff, hourTs + 3_600_000).
+          bounds.approximateEdge = true;
+          bounds.upperBoundTokensEst += bucketTokens;
+          bounds.upperBoundRequests += bucketRequests;
+          if (intel.rawTailOverflow) bounds.rawTailOverflow = true;
         }
       }
     }
@@ -1993,12 +2564,16 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
     .filter(slotId => !freshGeminiSlotIds.has(slotId))
     .sort((a, b) => a.localeCompare(b));
 
-  const hasUnbucketedData = totalUnbucketedTokensEst > 0 || unbucketedSessionsCount > 0;
-  const overviewAccountingStatus: UsageAccountingStatus = !hasUnbucketedData
-    ? 'bucketed'
-    : hasBucketedData
-      ? 'partial_unbucketed'
-      : 'unbucketed';
+  const hasHourlyBucketsTruncated = hourlyBucketsTruncatedSessionsCount > 0;
+  const hasUnbucketedData = totalUnbucketedTokensEst > 0 || unbucketedSessionsCount > 0 || hasHourlyBucketsTruncated;
+  const overviewAccountingStatus: UsageAccountingStatus =
+    rawTailOverflowSessionsCount > 0
+      ? 'raw_tail_overflow'
+      : hasUnbucketedData
+        ? (hasBucketedData ? 'partial_unbucketed' : 'unbucketed')
+        : hasHourlyCompactedData
+          ? 'hourly_compacted'
+          : 'exact';
 
   const intelligence: UsageIntelligence = {
     providerReported,
@@ -2008,6 +2583,8 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
       outputTokensEst: totalOutputTokensEst,
       unbucketedTokensEst: totalUnbucketedTokensEst,
       accountingStatus: overviewAccountingStatus,
+      hourlyBucketsTruncated: hasHourlyBucketsTruncated,
+      windowBounds,
       contextPeakTokens: maxContextPeakTokens,
       contextReplayTokensEst: totalContextReplayTokensEst,
       aiRequests: totalAiRequests,
@@ -2030,12 +2607,17 @@ async function computeOverview(signal?: AbortSignal): Promise<UsageOverview> {
     },
     unbucketedTokensEst: totalUnbucketedTokensEst,
     accountingStatus: overviewAccountingStatus,
+    hourlyBucketsTruncated: hasHourlyBucketsTruncated,
+    windowBounds,
     wasteDetectors,
     unknown: {
       sessionsWithoutModelCount,
       sessionsWithoutSlotCount,
       slotsWithoutRecentProviderUsage,
-      unbucketedSessionsCount
+      unbucketedSessionsCount,
+      rawTailOverflowSessionsCount,
+      hourlyBucketsTruncatedSessionsCount,
+      unattributedSlotTokensEst: totalUnattributedSlotTokensEst
     }
   };
 

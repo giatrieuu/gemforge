@@ -1652,10 +1652,11 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
       }
     });
     expect(unreadyAck.status).toBe(200);
-    expect(unreadyAck.body).toMatchObject({
-      acknowledged: true,
-      draftRetired: true,
-      authorityOutcome: 'denied'
+    expect(unreadyAck.body).toEqual({
+      acknowledged: false,
+      draftRetired: false,
+      authorityOutcome: 'denied',
+      outcome: 'rejected'
     });
     expect(unreadyAck.body.geminiPrime).toBeUndefined();
 
@@ -1724,7 +1725,23 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
     expect(cgAck.status).toBe(200);
     expect(cgAck.body.geminiPrime).toBeUndefined();
 
-    // 2. Authenticated Gemini /goal/ack on a settled `ready` draft with sent:true, provider:'gemini', native messageId & valid source mints deterministic goal:<32-hex> lease
+    // 2. Authenticated Gemini /goal/send-intent + /goal/ack on a settled `ready` draft with sent:true, provider:'gemini', native messageId & valid source mints deterministic goal:<32-hex> lease
+    const sendAttemptId = 'att-wave6-goal-1';
+    const intentRes = await bridgeRequest('POST', '/goal/intent', {
+      browser: browserId,
+      geminiProof: proof,
+      body: {
+        conversationId: conv,
+        token: draft.token,
+        clientId: '77',
+        sendAttemptId,
+        provider: 'gemini',
+        priorRowAnchorId: 'a-t1',
+        source
+      }
+    });
+    expect(intentRes.status).toBe(200);
+    expect(intentRes.body.authorized).toBe(true);
     const goalSentAt = Date.now();
     const ackRes = await bridgeRequest('POST', '/goal/ack', {
       browser: browserId,
@@ -1733,10 +1750,12 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
         conversationId: conv,
         token: draft.token,
         clientId: '77',
+        sendAttemptId,
         sent: true,
         provider: 'gemini',
         messageId: 'u-goal-wave6-1',
         sentAt: goalSentAt,
+        sourceTurnId: 't1',
         source
       }
     });
@@ -1758,10 +1777,12 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
         conversationId: conv,
         token: draft.token,
         clientId: '77',
+        sendAttemptId,
         sent: true,
         provider: 'gemini',
         messageId: 'u-goal-wave6-1',
         sentAt: goalSentAt,
+        sourceTurnId: 't1',
         source
       }
     });

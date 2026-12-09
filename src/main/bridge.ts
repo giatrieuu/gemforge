@@ -82,6 +82,8 @@ import {
   cancelPrimeTransfer as cancelSwarmPrimeTransfer,
   commitPrimeTransfer as commitSwarmPrimeTransfer,
   freezePrimeTransfer as freezeSwarmPrimeTransfer,
+  hasSwarmPersistSink,
+  isSwarmCriticalPersistIdle,
   isWorkerGenerationAdmitting,
   retryClosingWorkerGenerations,
   setWorkerClosureDrainHooks,
@@ -91,30 +93,47 @@ import {
   abortBarrierDeliveryPreClickNow,
   activeBarrierCount,
   armBarrierDeliveryIntentNow,
+  barrierRollbackQuiescenceStatus,
   cancelBarrierForConversationNow,
+  claimBarrierForDeliveryNow,
   confirmBarrierDeliveryNow,
   estimatedBarrierSidecarBytes,
   getBarrierById,
   getBarrierByParentKey,
   getBarrierForConversation,
+  isBarrierWriteLaneIdle,
   isDurableWaitBarriersEnabled,
   isMcpBridgeKeyPinnedByBarrier,
+  listOperatorRecoveryBarriers,
   markBarrierDeliveryUnknownNow,
   MAX_ACTIVE_BARRIERS,
   noteBarrierTabLifecycle,
   persistSuspendedBarrier,
   pinInFlightPriorBatchKeys,
   recheckSuspendedBarriers,
+  reconcileAllPendingDeliveryWitnessesNow,
   reconcileBarriersWithParentLedger,
   reconcileUnknownBarrierDeliveryNow,
+  reproveBarrierDocumentNow,
   resetBarriersForTests,
   setBarrierHostHooks,
   startRestoredBarrierWatchers,
+  type BarrierConsumptionReconciliation,
+  type BarrierDeliveryWitness,
+  type BarrierParentCommitMeta,
+  type BarrierParentCommitResult,
   type BarrierSourceAssistantTurn,
   type DurableWaitBarrierRecord
 } from './mcp-bridge-barriers.js';
 import {
-  recordInvocationObservation,
+  ensureAdmissionFenceLoaded,
+  isAdmissionFenceWriteLaneIdle,
+  isAdmissionsPaused,
+  isAdmissionsPausedDurable,
+  setAdmissionsPausedNow
+} from './admission-fence.js';
+import {
+  recordInvocationLifecycle,
   recordPassiveQuotaObservation
 } from './session/telemetry-observer.js';
 import { geminiForegroundPermitted } from '../shared/gemini-foreground-policy.js';
@@ -166,7 +185,18 @@ import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSend
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import http from 'node:http';
-import type { BridgeStatus, CompanionDiagnostics, CompanionEnvironment, CompanionPageDiagnostics, CompanionTabDiagnostics, CompanionTraceEntry, GhostBrowserStatus } from '../shared/types.js';
+import type {
+  BridgeStatus,
+  CompanionDiagnostics,
+  CompanionEnvironment,
+  CompanionPageDiagnostics,
+  CompanionTabDiagnostics,
+  CompanionTraceEntry,
+  GhostBrowserStatus,
+  OperatorRecoveryConsumptionItem,
+  OperatorRecoverySnapshot,
+  SystemQuiescenceStatus
+} from '../shared/types.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_BACKOFF_MS, BROWSER_PICKUP_MAX_ATTEMPTS, BROWSER_PICKUP_SLOW_MS, browserPickupDelay, recoveryBusyMs } from '../shared/recovery.js';
 import { CHAT_ACTIVE_MS, CHAT_SILENCE_MS, continuationMarkerOf, isReasoningEffort, normalizedToolOutcome, toolCallSummary, unescapeMarkdown,
   type ReasoningEffort, type SessionEvent, type SessionOrigin, type StoredText, type ToolCallRecord } from '../shared/session.js';
@@ -196,9 +226,12 @@ import {
   REQUEST_TIMEOUT_MS,
   goalDraftOwner,
   goalKeyPresent,
+  goalSendQuiescenceCounts,
   goalUnknownSendFor,
   invalidateGoalSendIntentDocument,
+  listUnresolvedGoalSendIntents,
   reconcileUnknownGoalSendNow,
+  setGoalAdmissionPausedChecker,
   updateGoalSendAuthorityOutcomeNow,
   type GoalDraftSource,
   type GoalSendProof,
@@ -210,6 +243,7 @@ import {
   GOAL_HOLD_TOOLS,
   goalObjectiveFor,
   goalPendingReplyFor,
+  goalSendRecordFor,
   goalReplySourceTurn,
   consumeGoalReplyForInputNow,
   goalSwitchFor,
@@ -328,7 +362,6 @@ import { ownCoreHint,
   finishSilentCeilingWorker,
   WORKER_SILENCE_MS,
   failWorkerRevival,
-  finishWorkerConversation,
   noteWorkerRevived,
   onReviveRequest,
   onSpawnRequest,
@@ -358,6 +391,7 @@ import { ownCoreHint,
   noteAgentAlive,
   noteAgentContextTokens,
   reactivateSilentCeilingRunForTerminal,
+  persistAgentAuthorityNow,
   persistCriticalSwarmNow,
   stageWorkerConversationFinish,
   workerConversationGone,
@@ -962,7 +996,7 @@ function bindLeasedWorkerCommand(agent: string | null, commandId: string | null,
       swarmRunning(command.spec.runId) &&
       command.claimedAt !== null
   );
-  return pending?.spec.type === 'worker' ? bindConversation(agent, conversation, pending.spec.runId) : false;
+  return pending?.spec.type === 'worker' ? bindConversation(agent, conversation, pending.spec.runId, pending.id) : false;
 }
 
 /** Binds a worker only from the exact server-owned command lease; request JSON has no agent authority. */
@@ -978,6 +1012,19 @@ interface McpBridgeCallResult {
   body: unknown;
 }
 
+interface RetiredAuthorityWatermark {
+  sessionId: string;
+  conversationId: string;
+  authorityKind: 'prime' | 'worker';
+  retiredBeforeGenerationSeq: number;
+  retiredBeforeDeliveredAt?: number;
+  retiredCommandIds: string[];
+  updatedAt: number;
+}
+
+const MAX_RETIRED_AUTHORITY_WATERMARKS = 512;
+const MAX_RETIRED_COMMAND_IDS_PER_WATERMARK = 32;
+
 interface McpBridgeCallRecord {
   key: string;
   fingerprint: string;
@@ -988,6 +1035,12 @@ interface McpBridgeCallRecord {
   conversationId?: string;
   /** Local session owning a mutating call for cross-conversation replay/conflict fencing. */
   sessionId?: string;
+  /** Authenticated Gemini slot owning this call (verified during boot reconciliation). */
+  slotId?: string | null;
+  /** Originating Gemini authority commandId bound at admission (for FC-07 durable retirement). */
+  agentCommandId?: string;
+  /** Originating lease generation sequence bound at admission (for FC-07 durable retirement). */
+  authorityGenerationSeq?: number;
   /** Whether this tool call could mutate host/workspace/session/plugin state. */
   mutating?: boolean;
   /** Conversation-independent semantic hash of `{ surface, name, args }` for cross-conversation replay checks. */
@@ -997,6 +1050,10 @@ interface McpBridgeCallRecord {
   completedAt?: number;
   /** Cold response body was trimmed to stay under ledger budget while keeping callId/archive fences. */
   responseCompacted?: true;
+  /** Immutable terminal delivery witness for barrier-delivered tool results (FC-02 / R1.4). */
+  deliveryWitness?: BarrierDeliveryWitness;
+  /** Separate monotonic report-consumption reconciliation marker (`pending` -> `reconciled`). */
+  consumptionReconciliation?: BarrierConsumptionReconciliation;
   /** Scope of a G2 archived result or retrieval, persisted with the existing
    * idempotency receipt so a cached response cannot bypass project revocation. */
   contextDocument?: { attachmentId: string; projectId: string | null; projectEpoch: string | null; sha256: string };
@@ -1012,6 +1069,8 @@ interface McpBridgeCallRecord {
 interface McpBridgeCallLedger {
   version: 1;
   calls: McpBridgeCallRecord[];
+  /** Compact durable authority retirement watermarks gating safe Pass 4 mutating receipt eviction (FC-07). */
+  retiredAuthorityWatermarks?: Record<string, RetiredAuthorityWatermark>;
 }
 
 interface McpBridgeCallInput {
@@ -1128,9 +1187,17 @@ async function maybeStampSessionGeminiSlot(
   session: SessionSummary | null | undefined,
   conversation: string | null | undefined,
   slotId: string | null | undefined,
-  options: { committedResumeDestination?: boolean } = {}
+  options: { committedResumeDestination?: boolean; slotGeneration?: number | null } = {}
 ): Promise<void> {
   if (!session || !slotId || normalizeChatProvider(session.provider) !== 'gemini') return;
+  if (
+    process.env.COS_GEMINI_STAGING !== '1' &&
+    options.slotGeneration !== undefined &&
+    options.slotGeneration !== null &&
+    !mainGeminiBrowserOwner.isSlotGenerationCurrent(slotId, options.slotGeneration)
+  ) {
+    return;
+  }
   const conv = conversation ?? session.conversationId ?? null;
   const validSlots = mainGeminiBrowserOwner.listSlots();
   const isValidEnrolled = (id: string | null | undefined): boolean =>
@@ -1177,30 +1244,94 @@ function mintGeminiPrimeLease(
     anchorUserMessageId?: string | null;
     priorAssistantMessageId?: string | null;
     promptSha256?: string | null;
+    requireExplicitSlotGeneration?: boolean;
   }
 ): boolean {
+  // FC-07: Never mint a lease for a durably retired commandId or timestamp at/before a retired watermark.
+  if (isGeminiAuthorityRetired(conversation, commandId, undefined, deliveredAt)) return false;
   const existing = geminiPrimeLeases.get(conversation);
+  // R2.2 / C2-05: Same commandId is idempotent ONLY if document & slot provenance match without upgrade;
+  // competing different commandIds with equal or older timestamps (`existing.deliveredAt >= deliveredAt`) fail closed.
   if (existing && (existing.commandId === commandId
     ? !sameGeminiBridgeDocument(existing.document, document)
-    : existing.deliveredAt > deliveredAt)) return false;
+    : existing.deliveredAt >= deliveredAt)) return false;
   const resolvedSlotId = slotId ?? mainGeminiBrowserOwner.slotIdForBrowserId(document.browserId) ?? null;
-  const resolvedSlotGeneration = provenance?.slotGeneration ??
-    (resolvedSlotId ? mainGeminiBrowserOwner.slotGeneration(resolvedSlotId) : null);
+  const hasExplicitSlotGen = provenance?.slotGeneration !== undefined && provenance.slotGeneration !== null;
+  if (
+    provenance?.requireExplicitSlotGeneration === true &&
+    process.env.COS_GEMINI_STAGING !== '1' &&
+    resolvedSlotId &&
+    !hasExplicitSlotGen
+  ) {
+    return false;
+  }
+  const resolvedSlotGeneration = hasExplicitSlotGen
+    ? provenance!.slotGeneration!
+    : (provenance?.requireExplicitSlotGeneration === true
+      ? null
+      : (resolvedSlotId ? mainGeminiBrowserOwner.slotGeneration(resolvedSlotId) : null));
+  if (
+    process.env.COS_GEMINI_STAGING !== '1' &&
+    resolvedSlotId &&
+    resolvedSlotGeneration !== null &&
+    !mainGeminiBrowserOwner.isSlotGenerationCurrent(resolvedSlotId, resolvedSlotGeneration)
+  ) {
+    return false;
+  }
   const lineage = session ? committedResumeAncestorsFromSummary(session, conversation) : undefined;
   if (existing?.commandId === commandId) {
-    if (session) {
+    // R2.2 / C2-05: Same-command repeat must NEVER silently upgrade slotId, slotGeneration, or anchorUserMessageId.
+    if (existing.slotId && resolvedSlotId && existing.slotId !== resolvedSlotId) return false;
+    if (
+      existing.slotGeneration !== undefined &&
+      existing.slotGeneration !== null &&
+      resolvedSlotGeneration !== null &&
+      existing.slotGeneration !== resolvedSlotGeneration
+    ) {
+      return false;
+    }
+    if (session && !existing.sessionId) {
       existing.sessionId = session.id;
       existing.lineageConversationIds = lineage;
     }
-    if (resolvedSlotId) existing.slotId = resolvedSlotId;
-    if (resolvedSlotGeneration !== null) existing.slotGeneration = resolvedSlotGeneration;
-    if (provenance?.anchorUserMessageId) existing.anchorUserMessageId = provenance.anchorUserMessageId;
-    if (provenance?.priorAssistantMessageId !== undefined) existing.priorAssistantMessageId = provenance.priorAssistantMessageId;
-    if (provenance?.promptSha256) existing.promptSha256 = provenance.promptSha256;
+    if (!existing.slotId && resolvedSlotId) existing.slotId = resolvedSlotId;
+    if ((existing.slotGeneration === undefined || existing.slotGeneration === null) && resolvedSlotGeneration !== null) {
+      existing.slotGeneration = resolvedSlotGeneration;
+    }
+    if (!existing.anchorUserMessageId && provenance?.anchorUserMessageId) {
+      existing.anchorUserMessageId = provenance.anchorUserMessageId;
+    }
+    if (existing.priorAssistantMessageId === undefined && provenance?.priorAssistantMessageId !== undefined) {
+      existing.priorAssistantMessageId = provenance.priorAssistantMessageId;
+    }
+    if (!existing.promptSha256 && provenance?.promptSha256) {
+      existing.promptSha256 = provenance.promptSha256;
+    }
     persistCommands();
     return true;
   }
   const nextGenerationSeq = (existing?.generationSeq ?? 0) + 1;
+  if (existing) {
+    const retiredSessionId = existing.sessionId ?? session?.id ?? '';
+    recordRetiredAuthorityWatermark(
+      retiredSessionId,
+      conversation,
+      'prime',
+      nextGenerationSeq,
+      existing.commandId,
+      existing.deliveredAt
+    );
+    // FC-07 / R4.1: Durably persist the retired authority watermark into `mcp-bridge-calls.json`
+    // so an immediate cold restart preserves retirement proof across receipt pruning.
+    void retireGeminiAuthorityGenerationNow(
+      retiredSessionId,
+      conversation,
+      'prime',
+      nextGenerationSeq,
+      existing.commandId,
+      existing.deliveredAt
+    ).catch(() => undefined);
+  }
   geminiPrimeLeases.delete(conversation);
   geminiPrimeLeases.set(conversation, {
     document,
@@ -1234,6 +1365,7 @@ function authorizeGeminiBridgeSession(conversation: string, commandId: string | 
   source: GeminiBridgeDocument | undefined): GeminiBridgeAuthority | null {
   if (!commandId || !source) return null;
   if (agentInfoForOwnedConversation(conversation)?.role === 'worker') {
+    if (isGeminiAuthorityRetired(conversation, commandId, undefined)) return null;
     const lease = geminiWorkerLease(conversation, commandId, source);
     return lease ? { kind: 'worker', lease } : null;
   }
@@ -1241,6 +1373,7 @@ function authorizeGeminiBridgeSession(conversation: string, commandId: string | 
   const lease = geminiPrimeLeases.get(conversation);
   if (!geminiPrimeLeaseValid(lease) || lease.commandId !== commandId || lease.conversationId !== conversation ||
       !sameGeminiBridgeDocument(lease.document, source)) return null;
+  if (isGeminiAuthorityRetired(conversation, commandId, lease.generationSeq, lease.deliveredAt)) return null;
   return { kind: 'prime', lease };
 }
 
@@ -1360,6 +1493,7 @@ async function mintGeminiPrimeInputLease(req: http.IncomingMessage, entry: impor
 /** Branch B minting from a committed Gemini Compact & Resume into its fresh destination chat. */
 async function mintGeminiPrimeResumeLease(req: http.IncomingMessage, commandId: string, receipt: CommandReceipt,
   body: Record<string, unknown>): Promise<boolean> {
+  if (getConfig().sessions.record === false && process.env.COS_GEMINI_STAGING !== '1') return false;
   const conversation = receipt.conversationId;
   if (!receipt.committed || !conversation || body['provider'] !== 'gemini' || body['status'] !== 'sent') return false;
   if (isChatBlocked(conversation)) return false;
@@ -1378,6 +1512,7 @@ async function mintGeminiPrimeResumeLease(req: http.IncomingMessage, commandId: 
   if ((await listInputs()).some(row => row.conversationId === conversation && row.deliveredAt !== undefined &&
       row.deliveredAt >= receipt.completedAt)) return false;
   // Re-verify authorization, block/worker exclusion, and destination slot synchronously after all awaits.
+  if (getConfig().sessions.record === false && process.env.COS_GEMINI_STAGING !== '1') return false;
   const authSlot = mainGeminiRequestSlot(req);
   if (process.env.COS_GEMINI_STAGING !== '1' && !authSlot) return false;
   if (process.env.COS_GEMINI_STAGING !== '1') {
@@ -1650,8 +1785,26 @@ function mcpBridgeRecordByteLength(record: McpBridgeCallRecord): number {
   return Buffer.byteLength(JSON.stringify(record));
 }
 
+let mcpBridgeWatermarksBytes = 0;
+
+function recomputeMcpBridgeWatermarksBytes(): void {
+  if (retiredAuthorityWatermarks.size === 0) {
+    mcpBridgeWatermarksBytes = 0;
+    return;
+  }
+  mcpBridgeWatermarksBytes = Buffer.byteLength(
+    `,"retiredAuthorityWatermarks":${JSON.stringify(Object.fromEntries(retiredAuthorityWatermarks.entries()))}`,
+    'utf8'
+  );
+}
+
 function mcpBridgeEstimatedLedgerBytes(): number {
-  return MCP_BRIDGE_LEDGER_ENVELOPE_BYTES + mcpBridgeLedgerBytes + Math.max(0, mcpBridgeCallRecords.size - 1);
+  return (
+    MCP_BRIDGE_LEDGER_ENVELOPE_BYTES +
+    mcpBridgeLedgerBytes +
+    Math.max(0, mcpBridgeCallRecords.size - 1) +
+    mcpBridgeWatermarksBytes
+  );
 }
 
 function setMcpBridgeCallRecord(record: McpBridgeCallRecord, bytes = mcpBridgeRecordByteLength(record)): void {
@@ -1683,7 +1836,7 @@ function deleteMcpBridgeCallRecord(key: string): boolean {
   return removed;
 }
 
-function clearMcpBridgeCallRecords(): void {
+function clearMcpBridgeRecordTableOnly(): void {
   mcpBridgeCallRecords.clear();
   mcpBridgeCallRecordBytes.clear();
   mcpBridgeLedgerBytes = 0;
@@ -1693,6 +1846,257 @@ function clearMcpBridgeCallRecords(): void {
   mcpBridgeRecordSessionCallKey.clear();
   mcpBridgeAdmittedKeys.clear();
   mcpBridgeHotCompletedKeys.clear();
+}
+
+function clearMcpBridgeCallRecords(): void {
+  clearMcpBridgeRecordTableOnly();
+  for (const pending of mcpBridgePendingCompletions.values()) {
+    pending.resolve({ committed: false, ambiguous: true, response: { status: 503, body: { error: 'call_outcome_unknown' } } });
+  }
+  mcpBridgePendingCompletions.clear();
+  mcpBridgeAmbiguousCompletionKeys.clear();
+  mcpBridgeAmbiguousCompletionOverlays.clear();
+  for (const pending of mcpBridgePendingReconciliations.values()) {
+    pending.resolve(false);
+  }
+  mcpBridgePendingReconciliations.clear();
+  retiredAuthorityWatermarks.clear();
+  persistedRetiredAuthorityWatermarks.clear();
+  mcpBridgeWatermarksBytes = 0;
+}
+
+interface PendingConsumptionReconciliation {
+  key: string;
+  reconciliation: BarrierConsumptionReconciliation;
+  enqueuedRevision: number;
+  promise: Promise<boolean>;
+  resolve: (ok: boolean) => void;
+}
+
+interface PendingParentCompletionOutcome {
+  committed: boolean;
+  response: McpBridgeCallResult;
+  conflict?: boolean;
+  ambiguous?: boolean;
+  reason?: string;
+}
+
+interface PendingParentCompletion {
+  key: string;
+  completionKind: 'tool_result' | 'barrier_delivered' | 'barrier_cancelled' | 'boot_unknown';
+  completionId: string;
+  enqueuedRevision: number;
+  provisionalRecord: McpBridgeCallRecord;
+  promise: Promise<PendingParentCompletionOutcome>;
+  resolve: (outcome: PendingParentCompletionOutcome) => void;
+}
+
+const mcpBridgePendingCompletions = new Map<string, PendingParentCompletion>();
+const mcpBridgeAmbiguousCompletionKeys = new Set<string>();
+const mcpBridgeAmbiguousCompletionOverlays = new Map<string, McpBridgeCallRecord>();
+const mcpBridgePendingReconciliations = new Map<string, PendingConsumptionReconciliation>();
+const retiredAuthorityWatermarks = new Map<string, RetiredAuthorityWatermark>();
+const persistedRetiredAuthorityWatermarks = new Map<string, RetiredAuthorityWatermark>();
+let mcpBridgeLedgerWriteFaultHookForTests: ((snapRev: number, includedKeys: ReadonlySet<string>) => Promise<void> | void) | null = null;
+
+export function setMcpBridgeLedgerWriteFaultHookForTests(
+  hook: ((snapRev: number, includedKeys: ReadonlySet<string>) => Promise<void> | void) | null
+): void {
+  mcpBridgeLedgerWriteFaultHookForTests = hook;
+}
+
+function recordIsUnknownOutcome(record: McpBridgeCallRecord | undefined): boolean {
+  if (!record || record.state !== 'completed' || !record.response) return false;
+  const body = record.response.body as Record<string, unknown> | null;
+  return record.response.status === 409 && body?.['error'] === 'call_outcome_unknown';
+}
+
+function recordHasPendingConsumption(record: McpBridgeCallRecord | undefined): boolean {
+  return Boolean(record?.deliveryWitness && record.consumptionReconciliation?.status === 'pending');
+}
+
+function retiredWatermarkKey(conversationId: string, authorityKind: 'prime' | 'worker'): string {
+  return `${authorityKind}:${conversationId}`;
+}
+
+function syncPersistedRetiredAuthorityWatermarks(
+  watermarks: Record<string, RetiredAuthorityWatermark> | undefined
+): void {
+  persistedRetiredAuthorityWatermarks.clear();
+  if (!watermarks) return;
+  for (const [wmKey, wm] of Object.entries(watermarks)) {
+    persistedRetiredAuthorityWatermarks.set(wmKey, {
+      ...wm,
+      retiredCommandIds: [...wm.retiredCommandIds]
+    });
+  }
+}
+
+function recordRetiredAuthorityWatermark(
+  sessionId: string,
+  conversationId: string,
+  authorityKind: 'prime' | 'worker',
+  retiredBeforeGenerationSeq: number,
+  retiredCommandId?: string | null,
+  retiredBeforeDeliveredAt?: number | null
+): void {
+  if (!conversationId) return;
+  const key = retiredWatermarkKey(conversationId, authorityKind);
+  const existing = retiredAuthorityWatermarks.get(key);
+  const cmdIds = new Set(existing?.retiredCommandIds ?? []);
+  if (retiredCommandId && retiredCommandId.trim()) {
+    cmdIds.add(retiredCommandId.trim());
+  }
+  const list = [...cmdIds];
+  const boundedList = list.length > MAX_RETIRED_COMMAND_IDS_PER_WATERMARK
+    ? list.slice(list.length - MAX_RETIRED_COMMAND_IDS_PER_WATERMARK)
+    : list;
+  const nextSeq = Math.max(existing?.retiredBeforeGenerationSeq ?? 0, Math.max(0, Math.floor(retiredBeforeGenerationSeq)));
+  const incomingDeliveredAt =
+    typeof retiredBeforeDeliveredAt === 'number' && Number.isFinite(retiredBeforeDeliveredAt) && retiredBeforeDeliveredAt > 0
+      ? retiredBeforeDeliveredAt
+      : 0;
+  const nextDeliveredAt = Math.max(existing?.retiredBeforeDeliveredAt ?? 0, incomingDeliveredAt);
+  retiredAuthorityWatermarks.set(key, {
+    sessionId: sessionId || existing?.sessionId || '',
+    conversationId,
+    authorityKind,
+    retiredBeforeGenerationSeq: nextSeq,
+    ...(nextDeliveredAt > 0 ? { retiredBeforeDeliveredAt: nextDeliveredAt } : {}),
+    retiredCommandIds: boundedList,
+    updatedAt: Date.now()
+  });
+  while (retiredAuthorityWatermarks.size > MAX_RETIRED_AUTHORITY_WATERMARKS) {
+    const oldest = retiredAuthorityWatermarks.keys().next().value;
+    if (!oldest) break;
+    retiredAuthorityWatermarks.delete(oldest);
+  }
+  recomputeMcpBridgeWatermarksBytes();
+}
+
+export async function retireGeminiAuthorityGenerationNow(
+  sessionId: string,
+  conversationId: string,
+  authorityKind: 'prime' | 'worker',
+  retiredBeforeGenerationSeq: number,
+  retiredCommandId?: string | null,
+  retiredBeforeDeliveredAt?: number | null
+): Promise<void> {
+  const capturedGen = mcpBridgeLedgerGeneration;
+  await ensureMcpBridgeLedger().catch(() => undefined);
+  if (capturedGen !== mcpBridgeLedgerGeneration) return;
+  recordRetiredAuthorityWatermark(
+    sessionId,
+    conversationId,
+    authorityKind,
+    retiredBeforeGenerationSeq,
+    retiredCommandId,
+    retiredBeforeDeliveredAt
+  );
+  await persistMcpBridgeLedger();
+}
+
+function retireGeminiWorkerAuthorityCommands(
+  workerConv: string,
+  sessionId = '',
+  excludeCommandId?: string
+): void {
+  if (!workerConv) return;
+  const workerInfo = agentInfoForOwnedConversation(workerConv);
+  const matchingReceipts = commandReceipts.filter(
+    row =>
+      row.committed &&
+      row.conversationId === workerConv &&
+      Boolean(row.geminiLease) &&
+      row.id !== excludeCommandId
+  );
+  const oldCommandIds = new Set<string>(matchingReceipts.map(row => row.id));
+  if (
+    workerInfo &&
+    workerInfo.role === 'worker' &&
+    normalizeChatProvider(workerInfo.provider) === 'gemini'
+  ) {
+    if (workerInfo.activeCommandId && workerInfo.activeCommandId !== excludeCommandId) {
+      oldCommandIds.add(workerInfo.activeCommandId);
+    }
+    if (workerInfo.lastRevivalCommandId && workerInfo.lastRevivalCommandId !== excludeCommandId) {
+      oldCommandIds.add(workerInfo.lastRevivalCommandId);
+    }
+  }
+  if (oldCommandIds.size === 0) return;
+  const capturedGen = mcpBridgeLedgerGeneration;
+  const existingWm = retiredAuthorityWatermarks.get(retiredWatermarkKey(workerConv, 'worker'));
+  const retiredBeforeSeq = Math.max(
+    existingWm?.retiredBeforeGenerationSeq ?? 0,
+    workerInfo ? (workerInfo.assignmentSeq ?? 0) + 1 : 0
+  );
+  void (async () => {
+    await ensureMcpBridgeLedger().catch(() => undefined);
+    if (capturedGen !== mcpBridgeLedgerGeneration) return;
+    for (const oldCommandId of oldCommandIds) {
+      recordRetiredAuthorityWatermark(
+        sessionId,
+        workerConv,
+        'worker',
+        retiredBeforeSeq,
+        oldCommandId
+      );
+    }
+    await persistMcpBridgeLedger();
+  })().catch(() => undefined);
+}
+
+function isGeminiAuthorityRetiredInMap(
+  watermarks: ReadonlyMap<string, RetiredAuthorityWatermark>,
+  conversationId: string,
+  commandId: string | undefined,
+  generationSeq: number | undefined,
+  deliveredAt?: number | undefined
+): boolean {
+  for (const kind of ['prime', 'worker'] as const) {
+    const wm = watermarks.get(retiredWatermarkKey(conversationId, kind));
+    if (!wm) continue;
+    if (commandId && wm.retiredCommandIds.includes(commandId)) return true;
+    if (typeof generationSeq === 'number' && generationSeq > 0 && generationSeq < wm.retiredBeforeGenerationSeq) {
+      return true;
+    }
+    if (
+      typeof deliveredAt === 'number' &&
+      Number.isFinite(deliveredAt) &&
+      typeof wm.retiredBeforeDeliveredAt === 'number' &&
+      Number.isFinite(wm.retiredBeforeDeliveredAt) &&
+      deliveredAt <= wm.retiredBeforeDeliveredAt
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isGeminiAuthorityRetired(
+  conversationId: string,
+  commandId: string | undefined,
+  generationSeq: number | undefined,
+  deliveredAt?: number | undefined
+): boolean {
+  return isGeminiAuthorityRetiredInMap(
+    retiredAuthorityWatermarks,
+    conversationId,
+    commandId,
+    generationSeq,
+    deliveredAt
+  );
+}
+
+function isRecordAuthorityDurablyRetired(record: McpBridgeCallRecord): boolean {
+  const conv = mcpBridgeRecordConversationId(record);
+  if (!conv) return false;
+  return isGeminiAuthorityRetiredInMap(
+    persistedRetiredAuthorityWatermarks,
+    conv,
+    record.agentCommandId,
+    record.authorityGenerationSeq
+  );
 }
 
 const mcpBridgeCallsInFlight = new Map<string, { fingerprint: string; requestFingerprint: string; mutating: boolean; sessionId?: string; input: McpBridgeCallInput; work: Promise<McpBridgeCallResult>;
@@ -1712,8 +2116,38 @@ interface McpBridgeLedgerWaiter {
 }
 let mcpBridgeLedgerWaiters: McpBridgeLedgerWaiter[] = [];
 
-function mcpBridgeLedgerSnapshot(): McpBridgeCallLedger {
-  return { version: 1, calls: [...mcpBridgeCallRecords.values()] };
+function mcpBridgeLedgerSnapshot(
+  includedCompletionKeys?: ReadonlySet<string>,
+  includedReconciliationKeys?: ReadonlySet<string>
+): McpBridgeCallLedger {
+  const calls: McpBridgeCallRecord[] = [];
+  for (const [key, record] of mcpBridgeCallRecords) {
+    const overlay = includedCompletionKeys?.has(key)
+      ? mcpBridgePendingCompletions.get(key)?.provisionalRecord
+      : undefined;
+    const baseRecord = overlay ?? mcpBridgeAmbiguousCompletionOverlays.get(key) ?? record;
+    const reconciliationOverlay = includedReconciliationKeys?.has(key)
+      ? mcpBridgePendingReconciliations.get(key)?.reconciliation
+      : undefined;
+    calls.push(
+      reconciliationOverlay && baseRecord.deliveryWitness
+        ? { ...baseRecord, consumptionReconciliation: structuredClone(reconciliationOverlay) }
+        : baseRecord
+    );
+  }
+  const watermarks = retiredAuthorityWatermarks.size > 0
+    ? Object.fromEntries(
+        [...retiredAuthorityWatermarks.entries()].map(([wmKey, wm]) => [
+          wmKey,
+          { ...wm, retiredCommandIds: [...wm.retiredCommandIds] }
+        ])
+      )
+    : undefined;
+  return {
+    version: 1,
+    calls,
+    ...(watermarks ? { retiredAuthorityWatermarks: watermarks } : {})
+  };
 }
 
 function validMcpBridgeCallRecord(value: unknown): value is McpBridgeCallRecord {
@@ -1726,6 +2160,9 @@ function validMcpBridgeCallRecord(value: unknown): value is McpBridgeCallRecord 
       (row['state'] !== 'admitted' && row['state'] !== 'completed')) return false;
   if (row['conversationId'] !== undefined && (typeof row['conversationId'] !== 'string' || row['conversationId'].length < 1 || row['conversationId'].length > 128)) return false;
   if (row['sessionId'] !== undefined && (typeof row['sessionId'] !== 'string' || row['sessionId'].length < 1 || row['sessionId'].length > 128)) return false;
+  if (row['slotId'] !== undefined && row['slotId'] !== null && (typeof row['slotId'] !== 'string' || row['slotId'].length > 128)) return false;
+  if (row['agentCommandId'] !== undefined && (typeof row['agentCommandId'] !== 'string' || row['agentCommandId'].length > 200)) return false;
+  if (row['authorityGenerationSeq'] !== undefined && (typeof row['authorityGenerationSeq'] !== 'number' || !Number.isSafeInteger(row['authorityGenerationSeq']) || row['authorityGenerationSeq'] < 0)) return false;
   if (row['mutating'] !== undefined && typeof row['mutating'] !== 'boolean') return false;
   if (row['requestFingerprint'] !== undefined && (typeof row['requestFingerprint'] !== 'string' || !/^[a-f0-9]{64}$/.test(row['requestFingerprint']))) return false;
   if (row['completedAt'] !== undefined && (typeof row['completedAt'] !== 'number' || !Number.isFinite(row['completedAt']) || row['completedAt'] < 0)) return false;
@@ -1803,6 +2240,7 @@ function unknownOutcomeCallsForConversation(convId: string): number {
 }
 
 function ensureBarrierHostHooks(): void {
+  setGoalAdmissionPausedChecker(isAdmissionsPaused);
   setWorkerClosureDrainHooks({
     inFlightBridgeCallsForConversation: inFlightBridgeKeysCount,
     unknownOutcomeCountForConversation: unknownOutcomeCallsForConversation
@@ -1810,24 +2248,80 @@ function ensureBarrierHostHooks(): void {
   setBarrierHostHooks({
     inFlightBridgeCallsForConversation: inFlightToolsForConversation,
     wakeBrowser: () => wakeBrowserWork(),
-    hasAdmittedParentRecord: (key: string) => mcpBridgeCallRecords.get(key)?.state === 'admitted',
-    commitParentCompleted: async (key: string, response: { status: number; body: Record<string, unknown> }) => {
+    hasAdmittedParentRecord: (key: string) =>
+      mcpBridgeCallRecords.get(key)?.state === 'admitted' &&
+      !mcpBridgePendingCompletions.has(key) &&
+      !mcpBridgeAmbiguousCompletionKeys.has(key),
+    commitParentCompleted: async (
+      key: string,
+      response: { status: number; body: Record<string, unknown> },
+      meta: BarrierParentCommitMeta
+    ): Promise<BarrierParentCommitResult> => {
       const record = mcpBridgeCallRecords.get(key);
-      if (!record) return false;
-      if (record.state === 'completed') return true;
-      try {
-        await completeMcpBridgeCall(record, response);
-        return mcpBridgeCallRecords.get(key)?.state === 'completed';
-      } catch {
-        return false;
+      if (!record) return { committed: false, reason: 'parent_record_missing' };
+      return completeMcpBridgeCallWithOutcome(record, response, {
+        completionKind: meta.completionKind,
+        completionId: meta.completionId,
+        deliveryWitness: meta.deliveryWitness,
+        consumptionReconciliation: meta.consumptionReconciliation
+      });
+    },
+    markParentConsumptionReconciled: async (
+      key: string,
+      reconciliation: BarrierConsumptionReconciliation
+    ): Promise<boolean> => {
+      for (;;) {
+        const record = mcpBridgeCallRecords.get(key);
+        if (!record || !record.deliveryWitness) return false;
+        // Monotonic transition only: never regress `reconciled` back to `pending` and never mutate `deliveryWitness`.
+        if (record.consumptionReconciliation?.status === 'reconciled') return true;
+        const existing = mcpBridgePendingReconciliations.get(key);
+        if (existing) {
+          if (existing.reconciliation.status === 'reconciled') {
+            return existing.promise;
+          }
+          await existing.promise;
+          continue;
+        }
+        let resolveRec!: (ok: boolean) => void;
+        const promise = new Promise<boolean>((resolve) => {
+          resolveRec = resolve;
+        });
+        const enqueuedRevision = ++mcpBridgeLedgerRevision;
+        mcpBridgePendingReconciliations.set(key, {
+          key,
+          reconciliation: structuredClone(reconciliation),
+          enqueuedRevision,
+          promise,
+          resolve: resolveRec
+        });
+        kickMcpBridgeLedgerDrain();
+        return promise;
       }
     },
+    listPendingDeliveryWitnesses: () => {
+      const out: Array<{ key: string; witness: BarrierDeliveryWitness; reconciliation: BarrierConsumptionReconciliation }> = [];
+      for (const [key, rec] of mcpBridgeCallRecords) {
+        if (rec.deliveryWitness && rec.consumptionReconciliation?.status === 'pending') {
+          out.push({ key, witness: rec.deliveryWitness, reconciliation: rec.consumptionReconciliation });
+        }
+      }
+      return out;
+    },
+    isAdmissionsPaused: () => isAdmissionsPaused(),
+    isParentLedgerDrainIdle: () => mcpBridgeLedgerDrain === null && mcpBridgeLedgerPersistedRevision >= mcpBridgeLedgerRevision,
+    countParentAdmittedAndPending: () => ({
+      admittedParentRecords: mcpBridgeAdmittedKeys.size,
+      pendingCompletionFlights: mcpBridgePendingCompletions.size + mcpBridgeAmbiguousCompletionKeys.size,
+      inFlightAuthorityOperations: mcpBridgeCallsInFlight.size + observationWritesInFlight
+    }),
     onBarrierChanged: () => changed()
   });
 }
 
 async function ensureMcpBridgeLedger(): Promise<void> {
   ensureBarrierHostHooks();
+  await ensureAdmissionFenceLoaded().catch(() => undefined);
   if (!mcpBridgeLedgerLoaded) {
     let loadPromise: Promise<void> | null = null;
     loadPromise = (async () => {
@@ -1843,7 +2337,63 @@ async function ensureMcpBridgeLedger(): Promise<void> {
         }
         const bytes = Buffer.byteLength(JSON.stringify(stored));
         if (bytes > MCP_BRIDGE_MAX_LEDGER_BYTES) throw new Error('MCP bridge call ledger exceeds its limit');
+        const preLoadWatermarks = [...retiredAuthorityWatermarks.values()].map(wm => ({
+          ...wm,
+          retiredCommandIds: [...wm.retiredCommandIds]
+        }));
         clearMcpBridgeCallRecords();
+        if (stored.retiredAuthorityWatermarks && typeof stored.retiredAuthorityWatermarks === 'object') {
+          for (const [wmKey, wm] of Object.entries(stored.retiredAuthorityWatermarks)) {
+            if (
+              wm &&
+              typeof wm.conversationId === 'string' &&
+              (wm.authorityKind === 'prime' || wm.authorityKind === 'worker') &&
+              typeof wm.retiredBeforeGenerationSeq === 'number' &&
+              Array.isArray(wm.retiredCommandIds)
+            ) {
+              const normalized: RetiredAuthorityWatermark = {
+                sessionId: typeof wm.sessionId === 'string' ? wm.sessionId : '',
+                conversationId: wm.conversationId,
+                authorityKind: wm.authorityKind,
+                retiredBeforeGenerationSeq: wm.retiredBeforeGenerationSeq,
+                ...(typeof wm.retiredBeforeDeliveredAt === 'number' &&
+                Number.isFinite(wm.retiredBeforeDeliveredAt) &&
+                wm.retiredBeforeDeliveredAt > 0
+                  ? { retiredBeforeDeliveredAt: wm.retiredBeforeDeliveredAt }
+                  : {}),
+                retiredCommandIds: wm.retiredCommandIds.filter((c): c is string => typeof c === 'string').slice(-MAX_RETIRED_COMMAND_IDS_PER_WATERMARK),
+                updatedAt: typeof wm.updatedAt === 'number' ? wm.updatedAt : Date.now()
+              };
+              retiredAuthorityWatermarks.set(wmKey, normalized);
+              persistedRetiredAuthorityWatermarks.set(wmKey, {
+                ...normalized,
+                retiredCommandIds: [...normalized.retiredCommandIds]
+              });
+            }
+          }
+          recomputeMcpBridgeWatermarksBytes();
+        }
+        // Merge any watermarks recorded in memory prior to lazy ledger load so they are never wiped.
+        for (const wm of preLoadWatermarks) {
+          recordRetiredAuthorityWatermark(
+            wm.sessionId,
+            wm.conversationId,
+            wm.authorityKind,
+            wm.retiredBeforeGenerationSeq,
+            undefined,
+            wm.retiredBeforeDeliveredAt
+          );
+          for (const cmdId of wm.retiredCommandIds) {
+            recordRetiredAuthorityWatermark(
+              wm.sessionId,
+              wm.conversationId,
+              wm.authorityKind,
+              wm.retiredBeforeGenerationSeq,
+              cmdId,
+              wm.retiredBeforeDeliveredAt
+            );
+          }
+        }
         const rawByKey = new Map<string, McpBridgeCallRecord>();
         for (const row of stored.calls) {
           if (rawByKey.has(row.key)) throw new Error('Duplicate MCP bridge call ledger key');
@@ -1856,9 +2406,6 @@ async function ensureMcpBridgeLedger(): Promise<void> {
         let recoveredAdmission = false;
         for (const row of stored.calls) {
           if (mcpBridgeCallRecords.has(row.key)) throw new Error('Duplicate MCP bridge call ledger key');
-          // A prior process may have died after the durable admission barrier. Its tool
-          // outcome is unknowable, so persist a terminal ambiguity receipt and release the
-          // reservation; never retry the MCP dispatch merely because the caller retried.
           if (row.state === 'admitted' && !barrierOwnedAdmittedKeys.has(row.key)) {
             row.state = 'completed';
             row.response = { status: 409, body: { error: 'call_outcome_unknown', callId: row.callId } };
@@ -1866,18 +2413,21 @@ async function ensureMcpBridgeLedger(): Promise<void> {
           }
           setMcpBridgeCallRecord(row);
         }
+        // FC-03: Reconcile any pending parent deliveryWitness report consumption BEFORE
+        // watchers start or ordinary report peeking runs!
+        await reconcileAllPendingDeliveryWitnessesNow().catch(() => undefined);
         startRestoredBarrierWatchers();
         const now = Date.now();
         const compactUndo = emptyMcpBridgeLedgerUndo();
         for (const row of mcpBridgeCallRecords.values()) {
-          if (row.state !== 'completed' || row.responseCompacted === true || isMcpBridgeKeyPinnedByBarrier(row.key)) continue;
+          if (row.state !== 'completed' || row.responseCompacted === true || isMcpBridgeKeyPinnedByBarrier(row.key) || recordHasPendingConsumption(row)) continue;
           if (typeof row.completedAt === 'number' && now - row.completedAt >= MCP_BRIDGE_HOT_RESPONSE_TTL_MS) {
             compactMcpBridgeRecord(row, compactUndo);
           }
         }
         if (mcpBridgeEstimatedLedgerBytes() > MCP_BRIDGE_SOFT_LEDGER_BYTES) {
           for (const row of mcpBridgeCallRecords.values()) {
-            if (row.state !== 'completed' || row.responseCompacted === true || isMcpBridgeKeyPinnedByBarrier(row.key)) continue;
+            if (row.state !== 'completed' || row.responseCompacted === true || isMcpBridgeKeyPinnedByBarrier(row.key) || recordHasPendingConsumption(row)) continue;
             if (typeof row.completedAt !== 'number') {
               compactMcpBridgeRecord(row, compactUndo);
             }
@@ -1886,12 +2436,14 @@ async function ensureMcpBridgeLedger(): Promise<void> {
         if (mcpBridgeEstimatedLedgerBytes() > MCP_BRIDGE_SOFT_LEDGER_BYTES) {
           for (const row of mcpBridgeCallRecords.values()) {
             if (mcpBridgeEstimatedLedgerBytes() <= MCP_BRIDGE_SOFT_LEDGER_BYTES) break;
-            if (row.state !== 'completed' || row.responseCompacted === true || isMcpBridgeKeyPinnedByBarrier(row.key)) continue;
+            if (row.state !== 'completed' || row.responseCompacted === true || isMcpBridgeKeyPinnedByBarrier(row.key) || recordHasPendingConsumption(row)) continue;
             compactMcpBridgeRecord(row, compactUndo);
           }
         }
         if (recoveredAdmission) {
-          await writeDurableNow(MCP_BRIDGE_CALLS_STATE, mcpBridgeLedgerSnapshot(), { sync: true });
+          const recoverySnapshot = mcpBridgeLedgerSnapshot();
+          await writeDurableNow(MCP_BRIDGE_CALLS_STATE, recoverySnapshot, { sync: true });
+          syncPersistedRetiredAuthorityWatermarks(recoverySnapshot.retiredAuthorityWatermarks);
         } else if (compactUndo.hadChanges) {
           void persistMcpBridgeLedger().catch(() => undefined);
         }
@@ -1928,8 +2480,26 @@ function kickMcpBridgeLedgerDrain(): void {
     while (gen === mcpBridgeLedgerGeneration && mcpBridgeLedgerPersistedRevision < mcpBridgeLedgerRevision) {
       const snapRev = mcpBridgeLedgerRevision;
       lastAttemptedRev = snapRev;
+      // FC-04 / R1.3: Identify the EXACT set of pending completion & reconciliation overlays included in this revision.
+      const includedCompletions: PendingParentCompletion[] = [];
+      const includedKeys = new Set<string>();
+      for (const pending of mcpBridgePendingCompletions.values()) {
+        if (pending.enqueuedRevision <= snapRev) {
+          includedCompletions.push(pending);
+          includedKeys.add(pending.key);
+        }
+      }
+      const includedReconciliations: PendingConsumptionReconciliation[] = [];
+      const includedReconciliationKeys = new Set<string>();
+      for (const pending of mcpBridgePendingReconciliations.values()) {
+        if (pending.enqueuedRevision <= snapRev) {
+          includedReconciliations.push(pending);
+          includedReconciliationKeys.add(pending.key);
+        }
+      }
+      let writeAttempted = false;
       try {
-        const snapshot = mcpBridgeLedgerSnapshot();
+        const snapshot = mcpBridgeLedgerSnapshot(includedKeys, includedReconciliationKeys);
         if (snapshot.calls.length > MCP_BRIDGE_MAX_CALLS) {
           throw new Error('MCP bridge call ledger exceeds its limit');
         }
@@ -1938,12 +2508,70 @@ function kickMcpBridgeLedgerDrain(): void {
         if (bytes > MCP_BRIDGE_MAX_LEDGER_BYTES) {
           throw new Error('MCP bridge call ledger exceeds its limit');
         }
+        writeAttempted = true;
+        if (mcpBridgeLedgerWriteFaultHookForTests) {
+          await mcpBridgeLedgerWriteFaultHookForTests(snapRev, includedKeys);
+        }
         await writeDurableNow(MCP_BRIDGE_CALLS_STATE, raw, { preSerialized: true, sync: true });
         if (gen !== mcpBridgeLedgerGeneration) return;
+        // P2-2: Publish persisted authority watermarks strictly AFTER durable write succeeds.
+        syncPersistedRetiredAuthorityWatermarks(snapshot.retiredAuthorityWatermarks);
+        // Publish ONLY the overlays that were actually committed in `snapRev`!
+        for (const pending of includedCompletions) {
+          const live = mcpBridgeCallRecords.get(pending.key);
+          if (live) {
+            Object.assign(live, pending.provisionalRecord);
+            syncMcpBridgeCallRecordBytes(live);
+          } else {
+            setMcpBridgeCallRecord(pending.provisionalRecord);
+          }
+          if (mcpBridgePendingCompletions.get(pending.key) === pending) {
+            mcpBridgePendingCompletions.delete(pending.key);
+          }
+          pending.resolve({
+            committed: true,
+            response: pending.provisionalRecord.response ?? { status: 200, body: { ok: true } }
+          });
+        }
+        // P1-2: Publish staged consumption reconciliations strictly AFTER durable write succeeds.
+        for (const pending of includedReconciliations) {
+          const live = mcpBridgeCallRecords.get(pending.key);
+          if (live && live.deliveryWitness && live.consumptionReconciliation?.status !== 'reconciled') {
+            live.consumptionReconciliation = structuredClone(pending.reconciliation);
+            syncMcpBridgeCallRecordBytes(live);
+          }
+          if (mcpBridgePendingReconciliations.get(pending.key) === pending) {
+            mcpBridgePendingReconciliations.delete(pending.key);
+          }
+          pending.resolve(true);
+        }
         mcpBridgeLedgerPersistedRevision = snapRev;
         settleMcpBridgeLedgerWaiters(snapRev, false);
       } catch (error) {
         if (gen !== mcpBridgeLedgerGeneration) return;
+        // FC-04 / P1-1: A thrown write error leaves disk outcome ambiguous — fence all included overlays
+        // and preserve their provisional records so no later unrelated snapshot can downgrade disk state.
+        for (const pending of includedCompletions) {
+          if (mcpBridgePendingCompletions.get(pending.key) === pending) {
+            mcpBridgePendingCompletions.delete(pending.key);
+          }
+          mcpBridgeAmbiguousCompletionKeys.add(pending.key);
+          if (writeAttempted) {
+            mcpBridgeAmbiguousCompletionOverlays.set(pending.key, structuredClone(pending.provisionalRecord));
+          }
+          pending.resolve({
+            committed: false,
+            ambiguous: true,
+            reason: 'parent_write_ambiguous',
+            response: { status: 503, body: { error: 'call_outcome_unknown' } }
+          });
+        }
+        for (const pending of includedReconciliations) {
+          if (mcpBridgePendingReconciliations.get(pending.key) === pending) {
+            mcpBridgePendingReconciliations.delete(pending.key);
+          }
+          pending.resolve(false);
+        }
         settleMcpBridgeLedgerWaiters(snapRev, true, error);
         if (mcpBridgeLedgerRevision <= snapRev) break;
         // Yield one microtask so failed callers run in-memory rollback before the next batch snapshots.
@@ -2722,7 +3350,7 @@ function restoreMcpBridgeLedgerUndo(undo: McpBridgeLedgerUndo): void {
     for (const [key, row] of mcpBridgeCallRecords) {
       if (!seen.has(key)) rebuilt.push(row);
     }
-    clearMcpBridgeCallRecords();
+    clearMcpBridgeRecordTableOnly();
     for (const row of rebuilt) setMcpBridgeCallRecord(row);
     return;
   }
@@ -2733,7 +3361,15 @@ function restoreMcpBridgeLedgerUndo(undo: McpBridgeLedgerUndo): void {
 }
 
 function compactMcpBridgeRecord(record: McpBridgeCallRecord, undo: McpBridgeLedgerUndo): void {
-  if (!record.response || record.responseCompacted === true || isMcpBridgeKeyPinnedByBarrier(record.key)) return;
+  if (
+    !record.response ||
+    record.responseCompacted === true ||
+    isMcpBridgeKeyPinnedByBarrier(record.key) ||
+    mcpBridgePendingCompletions.has(record.key) ||
+    mcpBridgeAmbiguousCompletionKeys.has(record.key) ||
+    mcpBridgePendingReconciliations.has(record.key) ||
+    recordHasPendingConsumption(record)
+  ) return;
   const responseBody = record.response.body as { error?: unknown; executed?: unknown } | null;
   if (record.response.status === 409 && responseBody?.error === 'call_outcome_unknown') return;
   if (responseBody?.executed === false) return;
@@ -2775,7 +3411,12 @@ function pruneMcpBridgeLedger(
     record.key !== excludeKey &&
     record.state === 'completed' &&
     !mcpBridgeCallsInFlight.has(record.key) &&
-    !isMcpBridgeKeyPinnedByBarrier(record.key);
+    !mcpBridgePendingCompletions.has(record.key) &&
+    !mcpBridgeAmbiguousCompletionKeys.has(record.key) &&
+    !mcpBridgePendingReconciliations.has(record.key) &&
+    !isMcpBridgeKeyPinnedByBarrier(record.key) &&
+    !recordHasPendingConsumption(record) &&
+    !recordIsUnknownOutcome(record);
   const isMutatingOrLegacy = (record: McpBridgeCallRecord) =>
     record.mutating === true || isLegacyProtectedMcpBridgeRecord(record);
 
@@ -2814,13 +3455,16 @@ function pruneMcpBridgeLedger(
   }
   if (!needsCount()) return undo;
 
-  // Pass 4: only if key count is still at MCP_BRIDGE_MAX_CALLS, evict old mutating/legacy receipts
-  // whose conversation & session are confirmed inactive (unresolved conversation fails closed).
+  // Pass 4 (FC-07 / R4.1): ONLY if key count is still at MCP_BRIDGE_MAX_CALLS, evict old
+  // mutating/legacy receipts whose conversation & session are inactive AND whose originating
+  // authority generation/command has been durably retired (never evicting `call_outcome_unknown`,
+  // pending consumption witnesses, or unretired authority merely because a conversation is idle).
   for (const [key, record] of mcpBridgeCallRecords) {
     if (!needsCount()) return undo;
     if (!eligible(record) || !isMutatingOrLegacy(record)) continue;
     const conv = mcpBridgeRecordConversationId(record);
     if (isMcpBridgeRecordProtectedActive(record, conv, activeScope)) continue;
+    if (!isRecordAuthorityDurablyRetired(record)) continue;
     recordAndDeleteMcpBridgeRecord(key, record, undo);
   }
   return undo;
@@ -2976,13 +3620,90 @@ async function mcpBridgeJsonRpc(
   return rpc;
 }
 
-async function completeMcpBridgeCall(record: McpBridgeCallRecord, response: McpBridgeCallResult): Promise<McpBridgeCallResult> {
+async function completeMcpBridgeCallWithOutcome(
+  record: McpBridgeCallRecord,
+  response: McpBridgeCallResult,
+  meta?: {
+    completionKind?: 'tool_result' | 'barrier_delivered' | 'barrier_cancelled' | 'boot_unknown';
+    completionId?: string;
+    deliveryWitness?: BarrierDeliveryWitness;
+    consumptionReconciliation?: BarrierConsumptionReconciliation;
+    allowSecurityRevocationOverride?: boolean;
+  }
+): Promise<PendingParentCompletionOutcome> {
+  const key = record.key;
+  const completionKind = meta?.completionKind ?? 'tool_result';
+  const completionId = meta?.completionId ?? record.callId;
+
+  // FC-04: Never allow a conflicting terminal transition over an ambiguous disk write.
+  if (mcpBridgeAmbiguousCompletionKeys.has(key)) {
+    return {
+      committed: false,
+      ambiguous: true,
+      reason: 'parent_write_ambiguous',
+      response: { status: 503, body: { error: 'call_outcome_unknown' } }
+    };
+  }
+
+  // R1.3 / C2-03: Single-flight completion arbitration.
+  const existingFlight = mcpBridgePendingCompletions.get(key);
+  if (existingFlight) {
+    if (existingFlight.completionKind === completionKind && existingFlight.completionId === completionId) {
+      return existingFlight.promise;
+    }
+    return {
+      committed: false,
+      conflict: true,
+      reason: 'conflicting_completion',
+      response: { status: 409, body: { error: 'conflicting_completion', callId: record.callId } }
+    };
+  }
+
+  // Already durably committed check.
+  const liveRecord = mcpBridgeCallRecords.get(key);
+  const canRedactSecurityRevocation = Boolean(
+    meta?.allowSecurityRevocationOverride === true &&
+    response.status === 403 &&
+    liveRecord &&
+    !liveRecord.deliveryWitness &&
+    completionKind === 'tool_result'
+  );
+  if (liveRecord?.state === 'completed' && liveRecord.response && !canRedactSecurityRevocation) {
+    const existingWasDelivered = Boolean(liveRecord.deliveryWitness);
+    const existingWasCancelled = Boolean(
+      liveRecord.response.body &&
+      typeof liveRecord.response.body === 'object' &&
+      (liveRecord.response.body as Record<string, unknown>)['cancelled'] === true
+    );
+    if (
+      (completionKind === 'barrier_delivered' && existingWasCancelled) ||
+      (completionKind === 'barrier_cancelled' && existingWasDelivered) ||
+      (completionKind === 'barrier_delivered' &&
+        liveRecord.deliveryWitness &&
+        liveRecord.deliveryWitness.deliveryAttemptId !== completionId)
+    ) {
+      return {
+        committed: false,
+        conflict: true,
+        reason: 'conflicting_completion',
+        response: { status: 409, body: { error: 'conflicting_completion', callId: record.callId } }
+      };
+    }
+    return { committed: true, response: liveRecord.response };
+  }
+
   const now = Date.now();
-  record.state = 'completed';
-  record.completedAt = now;
-  record.response = response;
-  delete record.responseCompacted;
-  syncMcpBridgeCallRecordBytes(record);
+  const provisionalRecord: McpBridgeCallRecord = {
+    ...record,
+    state: 'completed',
+    completedAt: now,
+    response,
+    ...(meta?.deliveryWitness ? { deliveryWitness: structuredClone(meta.deliveryWitness) } : {}),
+    ...(meta?.consumptionReconciliation ? { consumptionReconciliation: { ...meta.consumptionReconciliation } } : {})
+  };
+  delete provisionalRecord.responseCompacted;
+
+  // Compact cold unrelated completed records before snapshotting (never touching provisional or pinned keys).
   const ttlUndo = emptyMcpBridgeLedgerUndo();
   for (const priorKey of [...mcpBridgeHotCompletedKeys]) {
     const prior = mcpBridgeCallRecords.get(priorKey);
@@ -2990,29 +3711,56 @@ async function completeMcpBridgeCall(record: McpBridgeCallRecord, response: McpB
       mcpBridgeHotCompletedKeys.delete(priorKey);
       continue;
     }
-    if (prior === record || mcpBridgeCallsInFlight.has(prior.key)) continue;
+    if (prior.key === key || mcpBridgeCallsInFlight.has(prior.key) || mcpBridgePendingCompletions.has(prior.key)) continue;
     if (typeof prior.completedAt === 'number' && now - prior.completedAt >= MCP_BRIDGE_HOT_RESPONSE_TTL_MS) {
       compactMcpBridgeRecord(prior, ttlUndo);
     }
   }
-  const undo = mcpBridgeEstimatedLedgerBytes() > MCP_BRIDGE_SOFT_LEDGER_BYTES
-    ? pruneMcpBridgeLedger(0, MCP_BRIDGE_SOFT_LEDGER_BYTES, false, record.key)
+  const provisionalBytes = mcpBridgeRecordByteLength(provisionalRecord);
+  const currentBytes = mcpBridgeCallRecordBytes.get(key) ?? mcpBridgeRecordByteLength(record);
+  const deltaBytes = Math.max(0, provisionalBytes - currentBytes);
+  const undo = mcpBridgeEstimatedLedgerBytes() + deltaBytes > MCP_BRIDGE_SOFT_LEDGER_BYTES
+    ? pruneMcpBridgeLedger(deltaBytes, MCP_BRIDGE_SOFT_LEDGER_BYTES, false, key)
     : null;
+
+  let resolveFlight!: (outcome: PendingParentCompletionOutcome) => void;
+  const flightPromise = new Promise<PendingParentCompletionOutcome>((resolve) => {
+    resolveFlight = resolve;
+  });
+  // Register overlay BEFORE calling `persistMcpBridgeLedger()` so `snapRev` captures exact `enqueuedRevision`.
+  const enqueuedRevision = mcpBridgeLedgerRevision + 1;
+  mcpBridgePendingCompletions.set(key, {
+    key,
+    completionKind,
+    completionId,
+    enqueuedRevision,
+    provisionalRecord,
+    promise: flightPromise,
+    resolve: resolveFlight
+  });
+
+  const persistPromise = persistMcpBridgeLedger();
   try {
-    await persistMcpBridgeLedger();
-    return response;
+    await persistPromise;
+    return await flightPromise;
   } catch {
-    // The MCP request may already have mutated the workspace. Keep its durable state at
-    // `admitted` when persistence failed; a retry must report ambiguity, never dispatch twice.
-    record.state = 'admitted';
-    delete record.completedAt;
-    delete record.response;
-    delete record.responseCompacted;
-    syncMcpBridgeCallRecordBytes(record);
     if (undo) restoreMcpBridgeLedgerUndo(undo);
     if (ttlUndo.hadChanges) restoreMcpBridgeLedgerUndo(ttlUndo);
-    return { status: 503, body: { error: 'call_outcome_unknown' } };
+    return await flightPromise;
   }
+}
+
+async function completeMcpBridgeCall(
+  record: McpBridgeCallRecord,
+  response: McpBridgeCallResult,
+  options?: { allowSecurityRevocationOverride?: boolean }
+): Promise<McpBridgeCallResult> {
+  const outcome = await completeMcpBridgeCallWithOutcome(record, response, {
+    completionKind: 'tool_result',
+    completionId: record.callId,
+    ...(options?.allowSecurityRevocationOverride ? { allowSecurityRevocationOverride: true } : {})
+  });
+  return outcome.response;
 }
 
 /** A revoked result never discloses data or invites a second execution. */
@@ -3052,15 +3800,20 @@ async function findCrossConversationMutatingReplay(
       if (priorFingerprint !== requestFingerprint) {
         return { status: 409, body: { error: 'call_id_conflict', ...(gemini ? { executed: false } : {}) } };
       }
-      if (prior.state === 'completed' && prior.response) {
-        if ((prior.contextDocument || prior.contextReadScope) &&
-            !await contextDocumentCurrent(input, prior, input.name, true)) {
-          return revokedContextResult(prior);
+      const pendingPrior = mcpBridgePendingCompletions.get(priorKey);
+      if (pendingPrior) {
+        await pendingPrior.promise;
+      }
+      const refreshedPrior = mcpBridgeCallRecords.get(priorKey);
+      if (refreshedPrior?.state === 'completed' && refreshedPrior.response) {
+        if ((refreshedPrior.contextDocument || refreshedPrior.contextReadScope) &&
+            !await contextDocumentCurrent(input, refreshedPrior, input.name, true)) {
+          return revokedContextResult(refreshedPrior);
         }
-        if (prior.responseCompacted === true) {
+        if (refreshedPrior.responseCompacted === true) {
           return { status: 409, body: { error: 'call_outcome_unknown', callId: input.callId, completed: true } };
         }
-        return prior.response;
+        return refreshedPrior.response;
       }
       return { status: 409, body: { error: 'call_outcome_unknown', callId: input.callId } };
     }
@@ -3096,11 +3849,20 @@ async function performMcpBridgeCall(
       return { status: 403, body: { error: 'gemini_prime_tool_disabled' } };
     if (!isSessionDocumentRead(input) && (previous.contextDocument || previous.contextReadScope) && !await contextDocumentCurrent(input, previous))
       return revokedContextResult(previous);
-    if (previous.state === 'completed' && previous.response) {
-      if (previous.responseCompacted === true) {
+    // R1.3 / C2-03: Wait for any in-flight completion transaction before exposing terminal response.
+    const pendingCompletion = mcpBridgePendingCompletions.get(key);
+    if (pendingCompletion) {
+      await pendingCompletion.promise;
+    }
+    const committedRecord = mcpBridgeCallRecords.get(key);
+    if (committedRecord?.state === 'completed' && committedRecord.response) {
+      if (committedRecord.responseCompacted === true) {
         return { status: 409, body: { error: 'call_outcome_unknown', callId: input.callId, completed: true } };
       }
-      return previous.response;
+      return committedRecord.response;
+    }
+    if (mcpBridgeAmbiguousCompletionKeys.has(key)) {
+      return { status: 503, body: { error: 'call_outcome_unknown', callId: input.callId } };
     }
     const existingBarrier = getBarrierByParentKey(key);
     if (existingBarrier && existingBarrier.phase === 'suspended') {
@@ -3118,6 +3880,23 @@ async function performMcpBridgeCall(
     // A process restart may have happened after admission but before the receipt was saved.
     // This record is deliberately a permanent no-replay fence.
     return { status: 409, body: { error: 'call_outcome_unknown', callId: input.callId } };
+  }
+
+  // R4.4: Persisted operator admission-pause fence blocks new mutating MCP admissions.
+  if (mutating && isAdmissionsPaused()) {
+    return { status: 503, body: { error: 'admissions_paused', executed: false } };
+  }
+  // R2.3 Option B: When `sessions.record === false`, fail closed on Gemini authority-bearing
+  // MCP calls because durable conversation ownership cannot be established without recording.
+  if (gemini && getConfig().sessions.record === false && process.env.COS_GEMINI_STAGING !== '1') {
+    return {
+      status: 403,
+      body: {
+        error: 'durable_ownership_required_recording_disabled',
+        message: 'Gemini Prime MCP tools require session recording to be enabled so conversation ownership can be durably verified.',
+        executed: false
+      }
+    };
   }
 
   const endpoint = validateMcpBridgeEndpoint(input.surface);
@@ -3201,6 +3980,7 @@ async function performMcpBridgeCall(
       primeLease.sessionId = current.id;
       primeLease.lineageConversationIds = committedResumeAncestorsFromSummary(current, input.conversationId);
     }
+    const workerOwner = authority?.kind === 'worker' ? agentInfoForOwnedConversation(input.conversationId) : null;
     const record: McpBridgeCallRecord = {
       key,
       fingerprint,
@@ -3209,6 +3989,13 @@ async function performMcpBridgeCall(
       state: 'admitted',
       conversationId: input.conversationId,
       sessionId: session.id,
+      slotId: primeLease?.slotId ?? geminiStrictBoundSlot(current, input.conversationId) ?? null,
+      ...(input.agentCommandId ? { agentCommandId: input.agentCommandId } : {}),
+      ...(primeLease?.generationSeq !== undefined
+        ? { authorityGenerationSeq: primeLease.generationSeq }
+        : workerOwner?.assignmentSeq !== undefined
+          ? { authorityGenerationSeq: workerOwner.assignmentSeq }
+          : {}),
       mutating,
       ...(mutating ? { requestFingerprint } : {})
     };
@@ -3685,11 +4472,15 @@ async function performMcpBridgeCall(
     return completeMcpBridgeCall(record, { status: 502, body: { error: 'invalid_tool_result', callId: input.callId,
       ...(active?.contextMode === true ? { completed: true } : {}) } });
   }
+  if (isSessionDocumentRead(input) && !await currentDocumentReadScope(input))
+    return completeMcpBridgeCall(record, revokedContextResult(record), { allowSecurityRevocationOverride: true });
+  if (!isSessionDocumentRead(input) && (record.contextDocument || record.contextReadScope) && !await contextDocumentCurrent(input, record))
+    return completeMcpBridgeCall(record, revokedContextResult(record), { allowSecurityRevocationOverride: true });
   const completed = await completeMcpBridgeCall(record, { status: 200, body });
   if (isSessionDocumentRead(input) && !await currentDocumentReadScope(input))
-    return completeMcpBridgeCall(record, revokedContextResult(record));
+    return completeMcpBridgeCall(record, revokedContextResult(record), { allowSecurityRevocationOverride: true });
   if (!isSessionDocumentRead(input) && (record.contextDocument || record.contextReadScope) && !await contextDocumentCurrent(input, record))
-    return completeMcpBridgeCall(record, revokedContextResult(record));
+    return completeMcpBridgeCall(record, revokedContextResult(record), { allowSecurityRevocationOverride: true });
   if (gemini && !geminiBridgeAuthorized(input)) {
     // `agents.finish` ends its *own* worker while this authenticated call is
     // executing. The ordinary post-dispatch lease check must still suppress
@@ -6037,7 +6828,11 @@ async function reconcileWorkerFinish(id: string, sessionId: string, observations
   await recordAgentMessage(staged.report, 'sent', id);
   if (staged.info.runId) {
     await wakeQueuedStoppedWorkers([worker.id], staged.info.runId);
-    releaseQuiescentRun({}, staged.info.runId);
+    if (releaseQuiescentRun({}, staged.info.runId)) {
+      await persistCriticalSwarmNow().catch((err) =>
+        logWarn(`bridge: failed to persist quiescent run parking after worker finish — ${err instanceof Error ? err.message : String(err)}`)
+      );
+    }
   }
   return true;
 }
@@ -8650,19 +9445,25 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const source = geminiBridgeDocument(body['source'], browserOf(req));
     if (!barrierId || !conv || !source) return json(res, 400, { ok: false, error: 'bad_request' }, origin);
     await ensureMcpBridgeLedger().catch(() => undefined);
-    const barrier = getBarrierById(barrierId);
-    if (!barrier || barrier.conversationId !== conv) return json(res, 404, { ok: false, error: 'barrier_not_found' }, origin);
-    const slotAuth = requireBarrierSlotAuth(req, barrier);
+    const existing = getBarrierById(barrierId);
+    if (!existing || existing.conversationId !== conv) return json(res, 404, { ok: false, error: 'barrier_not_found' }, origin);
+    const slotAuth = requireBarrierSlotAuth(req, existing);
     if (!slotAuth.ok) return json(res, slotAuth.status, { ok: false, error: slotAuth.error }, origin);
     if (isChatBlocked(conv) || stopRequestedFor(conv) || compactingConversation(conv) !== null) {
       return json(res, 409, { ok: false, error: 'barrier_delivery_blocked' }, origin);
     }
-    if (barrier.phase === 'delivery_unknown') {
-      return json(res, 409, { ok: false, error: 'delivery_outcome_unknown', phase: barrier.phase, unknownReason: barrier.unknownReason ?? null }, origin);
+    const claimed = await claimBarrierForDeliveryNow({
+      barrierId,
+      conversationId: conv,
+      slotId: slotAuth.authSlot?.slotId ?? null,
+      slotGeneration: slotAuth.authSlot?.slotGeneration ?? null,
+      document: source
+    });
+    if (!claimed.ok) {
+      const status = claimed.reason === 'barrier_not_found' ? 404 : claimed.reason.startsWith('gemini_slot') ? 403 : 409;
+      return json(res, status, { ok: false, error: claimed.reason, ...(claimed.phase ? { phase: claimed.phase } : {}), ...(claimed.unknownReason !== undefined ? { unknownReason: claimed.unknownReason } : {}) }, origin);
     }
-    if (barrier.phase !== 'result_ready' || !barrier.resultPayload) {
-      return json(res, 409, { ok: false, error: `barrier_not_ready_${barrier.phase}`, phase: barrier.phase }, origin);
-    }
+    const barrier = claimed.barrier;
     const priorOutputs: Array<{ callId: string; status: number; body: unknown }> = [];
     for (const pinnedKey of barrier.pinnedPriorBatchKeys) {
       const sibling = mcpBridgeCallRecords.get(pinnedKey);
@@ -8675,7 +9476,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       barrierId: barrier.barrierId,
       callId: barrier.callId,
       agentCommandId: barrier.agentCommandId,
+      document: barrier.document,
       sourceAssistantTurn: barrier.sourceAssistantTurn,
+      canonicalPayloadSha256: barrier.resultPayload?.canonicalPayloadSha256 ?? null,
       priorOutputs,
       result: barrier.resultPayload
     }, origin);
@@ -8708,7 +9511,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       document: source,
       deliveryAttemptId,
       payloadText,
-      priorRowAnchorId: typeof body['priorRowAnchorId'] === 'string' ? body['priorRowAnchorId'].trim().slice(0, 256) : null
+      priorRowAnchorId: typeof body['priorRowAnchorId'] === 'string' ? body['priorRowAnchorId'].trim().slice(0, 256) : null,
+      observedPriorAssistantId: typeof body['observedPriorAssistantId'] === 'string' ? body['observedPriorAssistantId'].trim().slice(0, 256) : null,
+      requireStrictProof: true
     });
     if (!armed.authorized) {
       const status = armed.reason === 'delivery_intent_not_durable' ? 503 : armed.reason.startsWith('gemini_slot') ? 403 : 409;
@@ -8752,17 +9557,41 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const acceptedUserMessageId = typeof body['acceptedUserMessageId'] === 'string' ? body['acceptedUserMessageId'].trim() : '';
     if (!acceptedUserMessageId) return json(res, 400, { ok: false, error: 'missing_accepted_user_message_id' }, origin);
+    const ackSource = body['source'] ? geminiBridgeDocument(body['source'], browserOf(req)) : null;
+    const observedPayloadSha256 =
+      typeof body['observedPayloadSha256'] === 'string' && body['observedPayloadSha256'].trim()
+        ? body['observedPayloadSha256'].trim()
+        : null;
+    const observedPriorAssistantId =
+      typeof body['observedPriorAssistantId'] === 'string' && body['observedPriorAssistantId'].trim()
+        ? body['observedPriorAssistantId'].trim()
+        : null;
+    const observedPriorUserRowId =
+      typeof body['observedPriorUserRowId'] === 'string' && body['observedPriorUserRowId'].trim()
+        ? body['observedPriorUserRowId'].trim()
+        : null;
     const confirmed = await confirmBarrierDeliveryNow({
       barrierId,
       conversationId: conv,
       deliveryAttemptId,
-      acceptedUserMessageId
+      acceptedUserMessageId,
+      document: ackSource,
+      observedPayloadSha256,
+      observedPriorAssistantId,
+      observedPriorUserRowId,
+      requireStrictAckProof: true,
+      ...(body['ambiguousManualDuplicate'] === true ? { ambiguousManualDuplicate: true } : {})
     });
     if (!confirmed.ok) {
-      const status = confirmed.reason === 'parent_commit_failed' ? 503 : 409;
+      const status = confirmed.reason === 'parent_commit_failed' || confirmed.reason === 'parent_write_ambiguous' ? 503 : 409;
       return json(res, status, { ok: false, error: confirmed.reason }, origin);
     }
-    return json(res, 200, { ok: true, consumedMessages: confirmed.consumedMessages, phase: 'completed' }, origin);
+    return json(res, 200, {
+      ok: true,
+      consumedMessages: confirmed.consumedMessages,
+      ...(confirmed.reconciliationPending ? { reconciliationPending: true } : {}),
+      phase: 'completed'
+    }, origin);
   }
 
   if (route === '/mcp-bridge/barrier/cancel' && req.method === 'POST') {
@@ -9887,6 +10716,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   }
 
   if (route === '/repairs/claim' && req.method === 'POST') {
+    if (isAdmissionsPaused()) {
+      return json(res, 503, { allowed: false, error: 'admissions_paused', retryable: true }, origin);
+    }
     if (staleCompanion(req)) return json(res, 200, { allowed: false }, origin);
     const unchosen = notChosenBrowser(req);
     let body: unknown;
@@ -9927,6 +10759,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // claim transiently; the same unclaimed token remains eligible to be checked.
     // Synchronously re-verify Gemini slot ownership after all awaits immediately before mutating `repair.claimed`.
     const freshSession = current ? await getSession(repair.sessionId) : null;
+    if (isAdmissionsPaused()) {
+      return json(res, 503, { allowed: false, error: 'admissions_paused', retryable: true }, origin);
+    }
     const freshAuthSlot = mainGeminiRequestSlot(req);
     const freshRepairProvider = normalizeChatProvider(freshSession?.provider);
     const slotStillPermitted = freshRepairProvider === 'gemini'
@@ -10092,7 +10927,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         observations.length > 0 ||
         eventReconnecting ||
         reportedAgent !== null ||
-        parsed.some(item => item.kind === 'request_trace');
+        parsed.some(item => item.kind === 'request_trace' || item.kind === 'app_sightings');
       if (provider === 'gemini') {
         const authSlot = mainGeminiRequestSlot(req);
         const permitted = existingObservationSession
@@ -10136,6 +10971,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           }
           admittedGeminiSlot = authSlot;
         }
+        // R2.3 Option B / P2-5: Refuse Gemini business mutations when recording is disabled
+        // BEFORE any pre-observation business mutation or transcript write can execute.
+        if (hasBusinessMutation && getConfig().sessions.record === false && process.env.COS_GEMINI_STAGING !== '1') {
+          json(res, 403, { error: 'durable_ownership_required_recording_disabled' }, origin);
+          return;
+        }
       }
       const runPreObservationBusinessMutations = async (): Promise<boolean> => {
         if (admittedGeminiSlot && !mainGeminiBrowserOwner.isSlotGenerationCurrent(admittedGeminiSlot.slotId, admittedGeminiSlot.slotGeneration)) {
@@ -10172,6 +11013,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           if (observation.kind !== 'user_message' || !observation.messageId || !observation.text) continue;
           const marker = continuationMarkerOf(observation.text);
           if (marker?.kind !== 'RESUME') continue;
+          // R4.4: Pause fence blocks new continuation commits while admissions are paused.
+          if (isAdmissionsPaused()) {
+            json(res, 503, { error: 'admissions_paused', retryable: true }, origin);
+            return;
+          }
+          // R2.3 Option B: When `sessions.record === false`, refuse authority-bearing Gemini continuation commits.
+          if (provider === 'gemini' && getConfig().sessions.record === false && process.env.COS_GEMINI_STAGING !== '1') {
+            json(res, 403, { error: 'durable_ownership_required_recording_disabled' }, origin);
+            return;
+          }
           const entry = continuationByToken(marker.token);
           const resume = commands.find(command => command.spec.type === 'resume' && command.spec.token === marker.token);
           if (admittedGeminiSlot && entry) {
@@ -10180,6 +11031,28 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
               json(res, 403, { error: 'gemini_slot_mismatch' }, origin);
               return;
             }
+            // R2.3 / RC-06: Reserve durable ownership & recheck current slotGeneration BEFORE
+            // calling `recoverContinuationFromRecordedBootstrap` (so zero continuation commit occurs
+            // without verified durable ownership and active slot generation!).
+            if (!mainGeminiBrowserOwner.isSlotGenerationCurrent(admittedGeminiSlot.slotId, admittedGeminiSlot.slotGeneration)) {
+              json(res, 403, { error: 'gemini_slot_revoked' }, origin);
+              return;
+            }
+            const preReserve = await reserveDurableGeminiConversationSlot(id, admittedGeminiSlot.slotId, {
+              sessionId: entry.sessionId,
+              isSlotCurrent: () => mainGeminiBrowserOwner.isSlotGenerationCurrent(admittedGeminiSlot!.slotId, admittedGeminiSlot!.slotGeneration),
+              allowCreateReservation: false,
+              committedResumeDestination: true
+            });
+            if (!preReserve.ok) {
+              json(res, 403, { error: preReserve.reason === 'slot_revoked' ? 'gemini_slot_revoked' : 'gemini_slot_mismatch' }, origin);
+              return;
+            }
+            if (!mainGeminiBrowserOwner.isSlotGenerationCurrent(admittedGeminiSlot.slotId, admittedGeminiSlot.slotGeneration)) {
+              json(res, 403, { error: 'gemini_slot_revoked' }, origin);
+              return;
+            }
+            durableReservationCompleted = true;
           }
           const outcome = await recoverContinuationFromRecordedBootstrap(id, observation.messageId, observation.text);
           if (!outcome) continue; // An unverified marker must never select a session.
@@ -10193,7 +11066,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             retire(resume, 'the recorded replacement message committed the continuation');
           }
           if (outcome.status === 'committed' && entry) {
-            if (admittedGeminiSlot) {
+            if (admittedGeminiSlot && !durableReservationCompleted) {
               const reservedResume = await reserveDurableGeminiConversationSlot(id, admittedGeminiSlot.slotId, {
                 sessionId: entry.sessionId,
                 isSlotCurrent: () => mainGeminiBrowserOwner.isSlotGenerationCurrent(admittedGeminiSlot!.slotId, admittedGeminiSlot!.slotGeneration),
@@ -10235,32 +11108,23 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         if (observations.length > 0 && getBarrierForConversation(id)?.tabDeliberatelyClosed) {
           await noteBarrierTabLifecycle(id, 'reopened').catch(() => undefined);
         }
-        // Genuine manual user interjection cancels an active suspended wait barrier (without killing workers).
+        // R2.1 / RC-04: Genuine manual user interjection cancels BOTH `suspended` AND `result_ready`
+        // wait barriers so stale results never inject into a newer manual turn (while preserving
+        // `delivery_intent` uncertainty via `delivery_unknown` inside `cancelBarrierForConversationNow`).
         const manualInterjection = observations.some(obs =>
           obs.kind === 'user_message' &&
           obs.authoredNow === true &&
           !isInternalMcpResultMessage(obs) &&
           !(obs.text && continuationMarkerOf(obs.text))
         );
-        if (manualInterjection && getBarrierForConversation(id)?.phase === 'suspended') {
+        const existingBarrierPhase = getBarrierForConversation(id)?.phase;
+        if (
+          manualInterjection &&
+          (existingBarrierPhase === 'suspended' ||
+            existingBarrierPhase === 'result_ready' ||
+            existingBarrierPhase === 'delivery_intent')
+        ) {
           await cancelBarrierForConversationNow(id, 'user_interjection', 'manual_user_message').catch(() => undefined);
-        }
-        // Passive observation-only telemetry: record once per completed turn (never per tool block).
-        const endedTurns = observations.filter(obs => obs.kind === 'turn_end');
-        if (endedTurns.length > 0) {
-          const roleOwner = agentInfoForOwnedConversation(id);
-          const obsRole = roleOwner?.role === 'worker'
-            ? (provider === 'gemini' ? 'gemini_worker' : 'gpt_worker')
-            : 'prime';
-          for (const _turnEnd of endedTurns) {
-            recordInvocationObservation({
-              role: obsRole,
-              provider: provider === 'gemini' || provider === 'chatgpt' ? provider : 'local',
-              sessionId: existingObservationSession?.id,
-              slotId: admittedGeminiSlot?.slotId,
-              tier: admittedGeminiSlot?.tier ?? 'unknown'
-            });
-          }
         }
         const agent = agentForOwnedConversation(id);
         // The command acknowledgement normally supplies this origin before the worker's first
@@ -10280,6 +11144,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             });
           }
         }
+        if (admittedGeminiSlot && !mainGeminiBrowserOwner.isSlotGenerationCurrent(admittedGeminiSlot.slotId, admittedGeminiSlot.slotGeneration)) {
+          json(res, 403, { error: 'gemini_slot_revoked' }, origin);
+          return;
+        }
         let result;
         try {
           result = await recordChatObservations(id, observations, agent, provider);
@@ -10292,7 +11160,39 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           }
           throw err;
         }
+        if (admittedGeminiSlot && !mainGeminiBrowserOwner.isSlotGenerationCurrent(admittedGeminiSlot.slotId, admittedGeminiSlot.slotGeneration)) {
+          json(res, 403, { error: 'gemini_slot_revoked' }, origin);
+          return;
+        }
+        // R3.4 / RC-11 / FC-06: Record lifecycle telemetry strictly AFTER recorder acceptance & dedupe,
+        // keyed by canonical accepted turn ID so duplicate posts, 503 retries, and restarts never double-count.
+        if (result.acceptedTurnEnds.length > 0) {
+          const roleOwner = agentInfoForOwnedConversation(id);
+          const obsRole = roleOwner?.role === 'worker'
+            ? (provider === 'gemini' ? 'gemini_worker' : 'gpt_worker')
+            : 'prime';
+          const obsProvider = provider === 'gemini' || provider === 'chatgpt' ? provider : 'local';
+          for (const turn of result.acceptedTurnEnds) {
+            recordInvocationLifecycle({
+              role: obsRole,
+              provider: obsProvider,
+              sessionId: turn.sessionId,
+              conversationId: turn.conversationId,
+              canonicalTurnId: turn.turnId,
+              state: turn.status ?? 'terminal',
+              observedModel: turn.model ?? 'unknown',
+              observedEffort: turn.effort ?? 'unknown',
+              observedAt: turn.observedAt,
+              slotId: admittedGeminiSlot?.slotId,
+              tier: admittedGeminiSlot?.tier ?? 'unknown'
+            });
+          }
+        }
         const superseded = await conversationWasSuperseded(id);
+        if (admittedGeminiSlot && !mainGeminiBrowserOwner.isSlotGenerationCurrent(admittedGeminiSlot.slotId, admittedGeminiSlot.slotGeneration)) {
+          json(res, 403, { error: 'gemini_slot_revoked' }, origin);
+          return;
+        }
         if (!superseded && !isChatBlocked(id) && result.activity.working && result.activity.at) {
           const woke = result.activity.startedAt !== undefined
             ? noteAgentAlive(id, 'turn', result.activity.startedAt)
@@ -10329,9 +11229,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           compactionWatch.delete(id);
         } else {
           const authSlot = provider === 'gemini' ? mainGeminiRequestSlot(req) : null;
-          if (authSlot && result.sessionId) {
+          if (
+            authSlot &&
+            result.sessionId &&
+            (process.env.COS_GEMINI_STAGING === '1' ||
+              mainGeminiBrowserOwner.isSlotGenerationCurrent(authSlot.slotId, authSlot.slotGeneration))
+          ) {
             const observedSession = await getSession(result.sessionId).catch(() => null);
-            await maybeStampSessionGeminiSlot(observedSession, id, authSlot.slotId);
+            await maybeStampSessionGeminiSlot(observedSession, id, authSlot.slotId, {
+              slotGeneration: authSlot.slotGeneration
+            });
           }
           await noteRecoveryObservations(id, result.sessionId, observations, result.activity, {
             reconnecting: eventReconnecting,
@@ -11172,6 +12079,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       });
     };
     if (body['destinationAttempt'] === true) {
+      if (isAdmissionsPaused()) {
+        return json(res, 503, { error: 'admissions_paused', retryable: true }, origin);
+      }
       if (checkpoint?.from && getBarrierForConversation(checkpoint.from)) {
         await cancelBarrierForConversationNow(checkpoint.from, 'compact_handoff', 'compact_destination_attempt').catch(() => undefined);
       }
@@ -11318,6 +12228,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 200, { released: true, sourceSend: released, job: resumeJobFor(entry.sessionId) }, origin);
     }
     if (body['sourceAttempt'] === true) {
+      if (isAdmissionsPaused()) {
+        return json(res, 503, { error: 'admissions_paused', retryable: true }, origin);
+      }
       const entry = continuationByToken(checkpointToken);
       if (!entry || entry.from !== id) return json(res, 409, { error: 'no_such_continuation' }, origin);
       if (!await geminiCompactSourcePermitted(entry, id, req)) {
@@ -11354,10 +12267,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         : json(res, 200, { bound: true, job: resumeJobFor(entry.sessionId) }, origin);
     }
     if (typeof body['destinationMessageId'] === 'string') {
+      if (isAdmissionsPaused()) {
+        return json(res, 503, { error: 'admissions_paused', retryable: true }, origin);
+      }
       const entry = continuationByToken(checkpointToken);
       if (!entry) {
         noticeMarkedReplacement(id, checkpointToken, 'unknown continuation');
         return json(res, 409, { error: 'no_such_continuation' }, origin);
+      }
+      if (
+        normalizeChatProvider(entry.provider) === 'gemini' &&
+        getConfig().sessions.record === false &&
+        process.env.COS_GEMINI_STAGING !== '1'
+      ) {
+        return json(res, 403, { error: 'durable_ownership_required_recording_disabled' }, origin);
       }
       const destCommand = commands.find(
         (candidate) => candidate.spec.type === 'resume' && candidate.spec.token === checkpointToken
@@ -11397,6 +12320,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         retire(command, 'the marked replacement message committed the continuation');
       }
       if (result.status === 'committed' || result.status === 'already-committed') {
+        if (result.status === 'committed' && entry.from && normalizeChatProvider(entry.provider) === 'gemini') {
+          const priorLease = geminiPrimeLeases.get(entry.from);
+          await retireGeminiAuthorityGenerationNow(
+            entry.sessionId,
+            entry.from,
+            'prime',
+            (priorLease?.generationSeq ?? 0) + 1,
+            priorLease?.commandId,
+            priorLease?.deliveredAt
+          ).catch(() => undefined);
+        }
         clearConversationReadLedger(entry.from);
         clearConversationReadLedger(result.conversationId);
       }
@@ -11954,6 +12888,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       Boolean(draftMeta?.source) ||
       body['provider'] === 'gemini';
     if (isGeminiConversation) {
+      if (getConfig().sessions.record === false && process.env.COS_GEMINI_STAGING !== '1') {
+        return goalJson(res, 403, {
+          authorized: false,
+          error: 'durable_ownership_required_recording_disabled',
+          message: 'Goal Send authority on Gemini requires session recording to be enabled.'
+        }, origin);
+      }
       if (!geminiSessionRequestPermitted(targetSession, id, req, authSlot)) {
         return goalJson(res, 403, {
           authorized: false,
@@ -11964,6 +12905,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           !mainGeminiBrowserOwner.isSlotGenerationCurrent(authSlot.slotId, authSlot.slotGeneration)) {
         return goalJson(res, 403, { authorized: false, error: 'gemini_slot_revoked' }, origin);
       }
+    }
+    if (isAdmissionsPaused()) {
+      return goalJson(res, 503, { authorized: false, error: 'admissions_paused' }, origin);
     }
     const sourceDoc = body['source'] ? geminiBridgeDocument(body['source'], browserOf(req)) : null;
     const priorRowAnchorId = typeof body['priorRowAnchorId'] === 'string' && body['priorRowAnchorId'].trim()
@@ -12129,6 +13073,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     lease.document = source;
     if (!lease.anchorUserMessageId && anchorUserId) lease.anchorUserMessageId = anchorUserId;
     persistCommands();
+    const activeBarrier = getBarrierForConversation(id);
+    if (activeBarrier && activeBarrier.agentCommandId === lease.commandId) {
+      await reproveBarrierDocumentNow({
+        barrierId: activeBarrier.barrierId,
+        conversationId: id,
+        slotId: authSlot?.slotId ?? null,
+        slotGeneration: authSlot?.slotGeneration ?? null,
+        document: source
+      }).catch(() => undefined);
+    }
     return json(res, 200, { ok: true, commandId: lease.commandId, generationSeq: lease.generationSeq ?? 1 }, origin);
   }
 
@@ -12159,6 +13113,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return goalJson(res, 409, { acknowledged: false, error: 'chat_blocked' }, origin);
       }
       const draftMeta = goalDraftOwner(id);
+      const armedIntentMeta = goalSendRecordFor(id);
       const session = await findSessionByConversation(id, { requireUnique: true }).catch(() => null);
       const draftSession = !session && draftMeta?.sessionId
         ? await getSession(draftMeta.sessionId).catch(() => null)
@@ -12168,8 +13123,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const isGeminiConversation =
         normalizeChatProvider(targetSession?.provider) === 'gemini' ||
         geminiStrictBoundSlot(targetSession, id) !== null ||
-        Boolean(draftMeta?.source);
+        Boolean(draftMeta?.source) ||
+        Boolean(armedIntentMeta?.slotId || armedIntentMeta?.source);
       if (isGeminiConversation) {
+        if (
+          process.env.COS_GEMINI_STAGING !== '1' &&
+          armedIntentMeta?.state === 'send_intent' &&
+          armedIntentMeta.slotId &&
+          (!authSlot ||
+            authSlot.slotId !== armedIntentMeta.slotId ||
+            (armedIntentMeta.slotGeneration !== null && authSlot.slotGeneration !== armedIntentMeta.slotGeneration))
+        ) {
+          return goalJson(res, 403, {
+            acknowledged: false,
+            error: authSlot ? 'gemini_slot_mismatch' : 'gemini_main_browser_not_enrolled'
+          }, origin);
+        }
         if (!geminiSessionRequestPermitted(targetSession, id, req, authSlot)) {
           return goalJson(res, 403, {
             acknowledged: false,
@@ -12211,6 +13180,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const rawSendAttemptId = typeof body['sendAttemptId'] === 'string' && body['sendAttemptId'].trim().length > 0
         ? body['sendAttemptId'].trim().slice(0, 128)
         : undefined;
+      const rawPriorRowAnchorId = typeof body['priorRowAnchorId'] === 'string' && body['priorRowAnchorId'].trim().length > 0
+        ? body['priorRowAnchorId'].trim().slice(0, 256)
+        : undefined;
+      const rawNormalizedPromptHash = typeof body['reply'] === 'string' && body['reply'].trim().length > 0
+        ? createHash('sha256').update(body['reply'].normalize('NFKC').replace(/[\u0000\u200B-\u200D\u2060\uFEFF]/g, '').replace(/\u00A0/g, ' ').replace(/\r\n?/g, '\n').replace(/\s+/g, ' ').trim(), 'utf8').digest('hex')
+        : undefined;
       const sentProof: GoalSendProof | undefined = (
         body['provider'] === 'gemini' &&
         body['sent'] === true &&
@@ -12232,8 +13207,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         navigationEpoch: sourceDoc.navigationEpoch,
         browserId: sourceDoc.browserId,
         slotId: authSlot?.slotId ?? null,
+        slotGeneration: authSlot?.slotGeneration ?? null,
         messageId: rawMessageId,
         sentAt: rawSentAt,
+        ...(rawPriorRowAnchorId !== undefined ? { priorRowAnchorId: rawPriorRowAnchorId } : {}),
+        ...(rawNormalizedPromptHash !== undefined ? { normalizedPromptHash: rawNormalizedPromptHash } : {}),
         ...(rawSourceTurnId !== undefined ? { sourceTurnId: rawSourceTurnId } : {}),
         ...(rawSendAttemptId !== undefined ? { sendAttemptId: rawSendAttemptId } : {})
       } : undefined;
@@ -12241,6 +13219,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         ...(body['clicked'] === true ? { clicked: true } : body['clicked'] === false ? { clicked: false } : {}),
         ...(body['sent'] === true ? { sent: true } : body['sent'] === false ? { sent: false } : {}),
         ...(rawSendAttemptId !== undefined ? { sendAttemptId: rawSendAttemptId } : {}),
+        ...(body['provider'] === 'gemini' || body['provider'] === 'chatgpt' ? { provider: body['provider'] } : {}),
         ...(typeof body['reason'] === 'string' && body['reason'].trim() ? { reason: body['reason'].trim().slice(0, 160) } : {})
       });
       if (
@@ -12251,17 +13230,32 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         /^[0-9a-f]{16}$/i.test(id) &&
         sourceDoc !== null
       ) {
-        const inputRows = await listInputs();
-        const freshSession = await findSessionByConversation(id, { requireUnique: true }).catch(() => null);
-        // Synchronously re-verify caller slot, slotGeneration, bound ownership, block/worker exclusion,
-        // existing lease, and fresh session immediately before minting a Gemini Prime lease.
+        // R2.2 / C2-05: Perform ALL async reads BEFORE the final synchronous authority check &
+        // `mintGeminiPrimeLease` linearization point so revocation during an await cannot slip through!
+        const [inputRows, freshSession] = await Promise.all([
+          listInputs(),
+          findSessionByConversation(id, { requireUnique: true }).catch(() => null)
+        ]);
+        const latestAssistants = freshSession
+          ? await readRecentEvents(freshSession.id, 1, { kinds: ['assistant_message'] }).catch(() => [])
+          : [];
+        const priorAssistantMessageId = latestAssistants[0]?.kind === 'assistant_message'
+          ? latestAssistants[0].messageId ?? null
+          : null;
+
+        // Synchronous linearization point: re-verify original armed slotGeneration, current slot validity,
+        // bound ownership, block/worker exclusion, and competing inputs WITHOUT any further awaits.
         const freshAuthSlot = mainGeminiRequestSlot(req);
         const freshBoundSlot = geminiStrictBoundSlot(freshSession, id);
+        const originalArmedSlotGen = ack.armedSlotGeneration ?? null;
+        const slotGenMatchesOriginal = originalArmedSlotGen === null ||
+          (freshAuthSlot !== null && freshAuthSlot.slotGeneration === originalArmedSlotGen);
         const slotStillAuthorized = process.env.COS_GEMINI_STAGING === '1'
           ? true
           : Boolean(
               freshAuthSlot &&
-              mainGeminiBrowserOwner.isSlotGenerationCurrent(freshAuthSlot.slotId, freshAuthSlot.slotGeneration) &&
+              slotGenMatchesOriginal &&
+              mainGeminiBrowserOwner.isSlotGenerationCurrent(freshAuthSlot.slotId, originalArmedSlotGen ?? freshAuthSlot.slotGeneration) &&
               (!freshBoundSlot || freshAuthSlot.slotId === freshBoundSlot) &&
               (!draftMeta?.source?.slotId || freshAuthSlot.slotId === draftMeta.source.slotId)
             );
@@ -12280,16 +13274,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           const existingLease = geminiPrimeLeases.get(id);
           const hasTaskInput = inputRows.some(r => r.conversationId === id && r.geminiChatMode === 'task');
           const deliveredAt = ack.deliveredAt;
-          const hasNewerInput = inputRows.some(
-            r => r.conversationId === id && typeof r.deliveredAt === 'number' && r.deliveredAt > deliveredAt
+          const hasNewerOrTiedInput = inputRows.some(
+            r => r.conversationId === id &&
+              r.messageId !== rawMessageId &&
+              typeof r.deliveredAt === 'number' &&
+              r.deliveredAt >= deliveredAt
           );
-          if (existingLease?.chatMode !== 'task' && !hasTaskInput && !hasNewerInput) {
+          if (existingLease?.chatMode !== 'task' && !hasTaskInput && !hasNewerOrTiedInput) {
             const goalCommandId = 'goal:' + createHash('sha256').update(`${id}:${token}`).digest('hex').slice(0, 32);
             const rawReply = typeof body['reply'] === 'string' && body['reply'].trim()
               ? createHash('sha256').update(body['reply'].replace(/\r\n?/g, '\n').trim()).digest('hex')
               : null;
-            const latestAssistants = await readRecentEvents(freshSession.id, 1, { kinds: ['assistant_message'] }).catch(() => []);
-            const priorAssistantMessageId = latestAssistants[0]?.kind === 'assistant_message' ? latestAssistants[0].messageId ?? null : null;
             const minted = mintGeminiPrimeLease(
               id,
               goalCommandId,
@@ -12299,17 +13294,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
               freshSession,
               freshAuthSlot?.slotId ?? null,
               {
-                slotGeneration: freshAuthSlot?.slotGeneration ?? null,
+                slotGeneration: originalArmedSlotGen ?? freshAuthSlot?.slotGeneration ?? null,
+                requireExplicitSlotGeneration: originalArmedSlotGen !== null,
                 anchorUserMessageId: rawMessageId || null,
                 priorAssistantMessageId,
                 promptSha256: rawReply
               }
             );
             if (minted && freshAuthSlot) {
-              await maybeStampSessionGeminiSlot(freshSession, id, freshAuthSlot.slotId);
+              await maybeStampSessionGeminiSlot(freshSession, id, freshAuthSlot.slotId, {
+                slotGeneration: originalArmedSlotGen ?? freshAuthSlot.slotGeneration
+              });
             }
             if (!minted) {
-              await updateGoalSendAuthorityOutcomeNow(id, token, rawSendAttemptId || null, 'denied').catch(() => undefined);
+              await updateGoalSendAuthorityOutcomeNow(id, token, rawSendAttemptId || null, 'denied').catch((err) => {
+                logWarn(`bridge: failed to persist denied Goal authorityOutcome for ${id} — ${err instanceof Error ? err.message : String(err)}`);
+              });
             } else {
               logInfo(`bridge: geminiPrime lease minted from goal ack for ${id} (${goalCommandId})`);
             }
@@ -12327,7 +13327,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           ? 'denied'
           : ack.authorityOutcome;
       if (finalAuthorityOutcome === 'denied' && ack.authorityOutcome === 'granted') {
-        await updateGoalSendAuthorityOutcomeNow(id, token, rawSendAttemptId || null, 'denied').catch(() => undefined);
+        await updateGoalSendAuthorityOutcomeNow(id, token, rawSendAttemptId || null, 'denied').catch((err) => {
+          logWarn(`bridge: failed to reconcile denied Goal authorityOutcome for ${id} — ${err instanceof Error ? err.message : String(err)}`);
+        });
       }
       return goalJson(res, 200, {
         acknowledged: ack.acknowledged,
@@ -13622,7 +14624,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // This is where a worker starts. Do it only after the post-await command ownership
         // revalidation above; a page cancelled while noteChatOrigin ran must never bind a slot.
         if (agent && /^[a-z0-9-]{1,40}$/i.test(agent)) {
-          const boundNow = bindConversation(agent, conversation, command.spec.runId);
+          const boundNow = bindConversation(agent, conversation, command.spec.runId, command.id);
           // The worker inherited a workspace before its chat existed, under the reusable
           // friendly id `agent:worker-N`. The browser binding is the first authoritative moment
           // that exact ChatGPT conversation is known, so migrate the staging key now even if the
@@ -13783,6 +14785,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (receipt.geminiLease) {
         // Delivery proof belongs to the wake command and its document, even while the
         // broker waits for the worker's first live turn before retiring the command.
+        const priorWorkerReceipts = commandReceipts.filter(
+          row =>
+            row.id !== id &&
+            row.committed &&
+            row.conversationId === spec.conversationId &&
+            row.geminiLease?.agent === receipt.geminiLease!.agent &&
+            row.geminiLease?.runId === receipt.geminiLease!.runId
+        );
         const durable = await writeCommandTransition(command, async () => {
           if (receiptFor(id)?.committed) return true;
           if (!commands.includes(command) || !sameDelivery()) return false;
@@ -13797,6 +14807,26 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         });
         if (!durable) {
           return json(res, 503, { error: 'gemini_worker_lease_not_durable', retryable: true }, origin);
+        }
+        if (priorWorkerReceipts.length > 0) {
+          const capturedGen = mcpBridgeLedgerGeneration;
+          const existingWm = retiredAuthorityWatermarks.get(retiredWatermarkKey(spec.conversationId, 'worker'));
+          const currentWorkerSeq = agentInfoForOwnedConversation(spec.conversationId)?.assignmentSeq ?? 0;
+          const retiredBeforeSeq = Math.max(existingWm?.retiredBeforeGenerationSeq ?? 0, currentWorkerSeq);
+          void (async () => {
+            await ensureMcpBridgeLedger().catch(() => undefined);
+            if (capturedGen !== mcpBridgeLedgerGeneration) return;
+            for (const prior of priorWorkerReceipts) {
+              recordRetiredAuthorityWatermark(
+                session?.id ?? '',
+                spec.conversationId,
+                'worker',
+                retiredBeforeSeq,
+                prior.id
+              );
+            }
+            await persistMcpBridgeLedger();
+          })().catch(() => undefined);
         }
       }
       if (agentInfoForOwnedConversation(spec.conversationId)?.state !== 'waking') {
@@ -13839,7 +14869,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // A failed bootstrap/revival can be the transition that frees the final worker slot, and
     // unlike an MCP call there is no dispatcher epilogue after this ACK. Settle the durable
     // command first, then release/park the quiescent active incarnation if no slot is occupied.
-    releaseQuiescentRun();
+    if (releaseQuiescentRun()) {
+      await persistCriticalSwarmNow().catch((err) =>
+        logWarn(`bridge: failed to persist quiescent run parking after command ACK — ${err instanceof Error ? err.message : String(err)}`)
+      );
+    }
     if (status === 'failed' && command.spec.type === 'resume' && projectEntryDetail) {
       logWarn(`bridge: command ${id} failed: project entry ${projectEntryDetail}`);
     }
@@ -14072,15 +15106,45 @@ async function sweepOwnedSwarm(runId: string, now: number): Promise<boolean> {
     if (proof.lastOutcome === 'completed') {
       // It answered and stopped. Its own last message is the report, exactly as if it had
       // remembered to call finish, and the worker keeps everything it knows.
-      const finished = finishWorkerConversation(
-        worker.conversationId,
-        'Worker turn completed and remained durably inactive for the orphan grace period.'
-      );
-      if (finished?.report) {
-        if (finished.info.state === 'sleeping') {
-          await captureWorkerGitPorcelainSnapshot(finished.info);
+      let staged: ReturnType<typeof stageWorkerConversationFinish> = null;
+      try {
+        staged = stageWorkerConversationFinish(
+          worker.conversationId,
+          'Worker turn completed and remained durably inactive for the orphan grace period.',
+          {
+            inFlightToolCount: inFlightToolsForConversation(worker.conversationId),
+            unknownOutcomeCount: unknownOutcomeCallsForConversation(worker.conversationId)
+          }
+        );
+      } catch (err) {
+        logWarn(
+          `bridge: could not stage orphan finish for worker conversation ${worker.conversationId} — ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+        continue;
+      }
+      if (staged?.report) {
+        let persisted = false;
+        try {
+          persisted = (await persistAgentAuthorityNow()) || (await persistCriticalSwarmNow());
+        } catch (err) {
+          persisted = false;
+          logWarn(
+            `bridge: orphan finish state for worker conversation ${worker.conversationId} is not durable yet — ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
         }
-        await recordAgentMessage(finished.report, 'sent', finished.info.conversationId);
+        if (!persisted) {
+          staged.rollback();
+          continue;
+        }
+        staged.commit();
+        if (staged.info.state === 'sleeping') {
+          await captureWorkerGitPorcelainSnapshot(staged.info);
+        }
+        await recordAgentMessage(staged.report, 'sent', staged.info.conversationId);
         stoppedWorkers.push(worker.id);
       }
     } else {
@@ -14101,8 +15165,21 @@ async function sweepOwnedSwarm(runId: string, now: number): Promise<boolean> {
 
   await wakeQueuedStoppedWorkers(stoppedWorkers, runId);
 
-  if (!swarmRunning(runId) || swarmTransferActive(runId) || inFlightMcpRequests() > 0 || observationWritesInFlight > 0) return false;
-  return releaseQuiescentRun({}, runId) || stoppedWorkers.length > 0;
+  if (!swarmRunning(runId) || swarmTransferActive(runId) || inFlightMcpRequests() > 0 || observationWritesInFlight > 0) {
+    if (stoppedWorkers.length > 0) {
+      await persistCriticalSwarmNow().catch((err) =>
+        logWarn(`bridge: failed to persist worker sweep state — ${err instanceof Error ? err.message : String(err)}`)
+      );
+    }
+    return false;
+  }
+  const parked = releaseQuiescentRun({}, runId);
+  if (parked || stoppedWorkers.length > 0) {
+    await persistCriticalSwarmNow().catch((err) =>
+      logWarn(`bridge: failed to persist quiescent run sweep state — ${err instanceof Error ? err.message : String(err)}`)
+    );
+  }
+  return parked || stoppedWorkers.length > 0;
 }
 
 // -------------------------------------------------------------------- server
@@ -14461,6 +15538,7 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
   });
   dropWorkerFinishedListener?.();
   dropWorkerFinishedListener = onWorkerFinished((workerConversationId) => {
+    retireGeminiWorkerAuthorityCommands(workerConversationId);
     const prime = primeForOwnedConversation(workerConversationId);
     if (!prime) return;
     const hasSiblings = !stopRequestedFor(prime) &&
@@ -14561,7 +15639,10 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
   // previous listener registered and the next run end cancelled commands and typed
   // stop notices once per restart the app had ever done.
   dropSwarmEndListener?.();
-  dropSwarmEndListener = onSwarmEnd((reason, _retired, runId) => {
+  dropSwarmEndListener = onSwarmEnd((reason, retired, runId) => {
+    for (const item of retired) {
+      retireGeminiWorkerAuthorityCommands(item.conversationId);
+    }
     // Cancelling the queue stops the worker chats that have not opened yet. The ones
     // already open are not typed into: driving somebody's conversation to tell it to
     // stop is a second control channel, and the app has no business writing into a chat
@@ -15235,6 +16316,9 @@ async function settleGeminiWorkerAck(
       receipt = { id: command.id, client, conversationId: null, outcome: 'terminal-failure',
         committed: false, error: why, completedAt: Date.now() };
     } else {
+      if (getConfig().sessions.record === false && process.env.COS_GEMINI_STAGING !== '1') {
+        return [403, { error: 'durable_ownership_required_recording_disabled' }];
+      }
       if (!intent) return [409, { error: 'gemini_worker_intent_required' }];
       if (!geminiNativeConversation(conversation)) return [409, { error: 'bad_gemini_conversation_id' }];
       const candidateCurrent = () => {
@@ -15265,7 +16349,7 @@ async function settleGeminiWorkerAck(
         }
         command.geminiWorkerSendIntent = observed;
       }
-      if (!candidateCurrent() || !bindConversation(spec.agent, conversation, spec.runId))
+      if (!candidateCurrent() || !bindConversation(spec.agent, conversation, spec.runId, command.id))
         return [409, { error: 'gemini_worker_ack_identity_changed' }];
       stillCurrent = candidateCurrent;
       const origin = await specOrigin(spec);
@@ -15273,6 +16357,9 @@ async function settleGeminiWorkerAck(
         logWarn(`could not record the origin of a fresh Gemini chat: ${err.message}`));
       const workerSession = await findSessionByConversation(conversation, { requireUnique: true }).catch(() => null);
       const workerAuthSlot = mainGeminiRequestSlot(req);
+      if (getConfig().sessions.record === false && process.env.COS_GEMINI_STAGING !== '1') {
+        return [403, { error: 'durable_ownership_required_recording_disabled' }];
+      }
       if (process.env.COS_GEMINI_STAGING !== '1' && !workerAuthSlot) {
         return [409, { error: 'gemini_main_browser_not_enrolled' }];
       }
@@ -15293,7 +16380,11 @@ async function settleGeminiWorkerAck(
       return [409, { error: 'gemini_worker_ack_identity_changed' }];
     if (!(await finalizeCommandLocked(command, receipt)))
       return [503, { error: 'command_receipt_not_durable', retryable: true }];
-    releaseQuiescentRun();
+    if (releaseQuiescentRun()) {
+      await persistCriticalSwarmNow().catch((err) =>
+        logWarn(`bridge: failed to persist quiescent run parking after Gemini worker ACK — ${err instanceof Error ? err.message : String(err)}`)
+      );
+    }
     return [200, receiptReply(receipt)];
   });
 }
@@ -15591,6 +16682,7 @@ export async function cancelAutomaticResumesNow(
  * recovery key exists only if the user asks the app for one after that has failed.
  */
 export function queueWorkerBootstrap(agent: string, task: string, model: string | null, reasoningEffort: ReasoningEffort | null, runId: string, provider: ChatProvider = 'chatgpt'): BridgeCommand | null {
+  if (isAdmissionsPaused()) return null;
   // A worker bootstrap is authority for one concrete broker incarnation. There is no safe
   // meaning for one outside a run, and manufacturing an unscoped command here is exactly how
   // stale durable work later becomes somebody else's `worker-1`.
@@ -15618,6 +16710,7 @@ export function queueWorkerRevival(
   wake: readonly string[],
   runId: string
 ): BridgeCommand | null {
+  if (isAdmissionsPaused()) return null;
   // Same rule as a bootstrap: authority for one concrete broker incarnation, or nothing.
   if (!runId || !conversationId || !swarmRunning(runId)) return null;
   // An empty wake is not a wake. The broker republishes its whole `waking` list on every
@@ -15684,7 +16777,9 @@ export function queueResume(
   targetSlotId?: string,
   strictModelConfirmation?: boolean
 ): BridgeCommand | null {
+  if (isAdmissionsPaused()) return null;
   const command = queueResumeCommand(sessionId, token, targetSlotId, strictModelConfirmation);
+  if (!command) return null;
   void deliver();
   return describe(command, null);
 }
@@ -15694,7 +16789,8 @@ function queueResumeCommand(
   token: string,
   targetSlotId?: string,
   strictModelConfirmation?: boolean
-): Command {
+): Command | null {
+  if (isAdmissionsPaused()) return null;
   rememberToken(sessionId, token);
   const command = queue({
     type: 'resume',
@@ -16005,7 +17101,7 @@ async function captureCompactionBrief(
     entry.targetSlotId ?? undefined,
     normalizeChatProvider(entry.provider) === 'gemini' ? true : undefined
   );
-  if (sourceBuildWithheldAtCapture && entry.automatic) command.sourceBuildWithheldAtCapture = true;
+  if (command && sourceBuildWithheldAtCapture && entry.automatic) command.sourceBuildWithheldAtCapture = true;
   // This request is chat A's own page asking for the handoff it is in the middle of, so the
   // reply below can hand it the successor to open. Delivery may hold the OS opener back for
   // exactly as long as that is true — see offerPlacement.
@@ -17830,6 +18926,7 @@ function queueBrowserRecovery(
   now = Date.now(),
   assistantSource?: Repair['assistantSource']
 ): boolean {
+  if (isAdmissionsPaused()) return false;
   // MAIN Gemini wakes already have a proof-gated recovery owner: the revival
   // marker. A generic browser repair could open a second tab in another profile.
   if (process.env.COS_GEMINI_STAGING !== '1' && agentInfoForOwnedConversation(conversationId)?.provider === 'gemini') return false;
@@ -18908,9 +20005,11 @@ function hasActiveGeminiWorkerLease(
   session?: SessionSummary | null
 ): boolean {
   if (!geminiWorkerBoundSlotValid(conversationId, owner, session)) return false;
+  const expectedCommandId = owner.activeCommandId ?? owner.lastRevivalCommandId ?? null;
   const latestReceipt = [...commandReceipts].reverse().find(
     receipt => receipt.committed && receipt.conversationId === conversationId &&
-      receipt.geminiLease?.agent === owner.id && receipt.geminiLease.runId === owner.runId
+      receipt.geminiLease?.agent === owner.id && receipt.geminiLease.runId === owner.runId &&
+      (!expectedCommandId || receipt.id === expectedCommandId)
   );
   if (latestReceipt?.geminiLease) return true;
   if (owner.state === 'waking') {
@@ -18920,7 +20019,8 @@ function hasActiveGeminiWorkerLease(
         revivalDeliveryProven(command) &&
         command.spec.conversationId === conversationId &&
         command.spec.runId === owner.runId &&
-        command.spec.agent === owner.id
+        command.spec.agent === owner.id &&
+        (!expectedCommandId || command.id === expectedCommandId)
     );
   }
   return false;
@@ -18981,16 +20081,24 @@ async function geminiTurnAppOwnedForReconnect(
     if (question) {
       return isWorkerBootstrapUserMessage(question, owner);
     }
-    // Fail closed when `question === null` on a Gemini worker turn unless the worker has zero
-    // prior completed turns (initial bootstrap window) OR an active un-acked revival command is live.
+    // R2.4 / RC-07: Fail closed when `question === null` on a Gemini worker turn unless it is the
+    // initial assignment (`assignmentSeq === 1` with zero prior completed turns) OR a claimed,
+    // exact-generation revival command matches `(conversationId, runId, agent, commandId)`.
+    const ownerSeq = typeof owner.assignmentSeq === 'number' && Number.isSafeInteger(owner.assignmentSeq)
+      ? owner.assignmentSeq
+      : 1;
+    const expectedCmdId = owner.activeCommandId ?? owner.lastRevivalCommandId ?? null;
     const initialBootstrapWindow = Boolean(
-      !summary.lastAssistantFinalAt && !summary.lastTurnEndAt
+      ownerSeq === 1 && !summary.lastAssistantFinalAt && !summary.lastTurnEndAt
     );
     const activeUnackedRevival = commands.some(
       command => command.spec.type === 'revive' &&
+        command.claimedAt !== null &&
+        revivalDeliveryProven(command) &&
         command.spec.conversationId === conversationId &&
         command.spec.runId === owner.runId &&
-        command.spec.agent === owner.id
+        command.spec.agent === owner.id &&
+        (!expectedCmdId || command.id === expectedCmdId)
     );
     return initialBootstrapWindow || activeUnackedRevival;
   }
@@ -19855,14 +20963,16 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
     ) {
       // The brief exists but its fresh-chat transport failed before Send. The destination
       // checkpoint proves opening this same ticket again cannot duplicate the bootstrap.
-      queueResumeCommand(
+      const resumedCommand = queueResumeCommand(
         entry.sessionId,
         entry.token,
         entry.targetSlotId ?? undefined,
         normalizeChatProvider(entry.provider) === 'gemini' ? true : undefined
       );
-      void deliver();
-      acted = true;
+      if (resumedCommand) {
+        void deliver();
+        acted = true;
+      }
     }
     // A dispatched new-chat send is never replayed, so nothing is queued for it. While no browser attempt is out, the
     // quarter hour still counts as one of the opening pickups: an automatic ticket whose new chat stays silent reaches
@@ -20445,6 +21555,7 @@ async function takePendingRepairs(
   authSlot: { slotId: string; tier: GeminiAccountTier } | null = null,
   req: http.IncomingMessage | null = null
 ): Promise<Array<{ conversationId: string; token: string; reason: Repair['reason']; focus: boolean; provider?: 'gemini'; slotId?: string }>> {
+  if (isAdmissionsPaused()) return [];
   retireSpentRepairs();
   const pickupFloor = pickupWatchFloor;
   const owed = await owedPickups(now);
@@ -20518,6 +21629,7 @@ async function takePendingRepairs(
     continueFollows?: boolean;
   }> = [];
   const hasEnrolledGeminiProfile = mainGeminiBrowserOwner.listSlots(now).some(slot => slot.valid);
+  if (isAdmissionsPaused()) return [];
   for (const [conversationId, repair] of repairsInFlight) {
     const repairSession = await getSession(repair.sessionId);
     const repairProvider = normalizeChatProvider(repairSession?.provider);
@@ -22523,6 +23635,10 @@ export async function restoreCommands(): Promise<void> {
     }
 
     if (brokerRelevant) {
+      // Park any run whose last expired `waking` worker just transitioned to `sleeping` BEFORE
+      // the single atomic critical swarm persist so expired-revival settle and quiescent-run
+      // parking coalesce into one durable write.
+      releaseQuiescentRun();
       // Crash order is load-bearing: durable `sleeping` first, command pruning second. If the
       // command vanished first and the process died here, the next startup would restore
       // `waking` with no matching old command and recreate the fresh-TTL bug.
@@ -22587,7 +23703,11 @@ export async function restoreCommands(): Promise<void> {
   // Recovery may have just turned the last expired `waking` worker back into a stopped worker.
   // Do not resurrect the old global active claim merely because no request exists yet to run
   // the usual dispatcher/stale-sweep release hook.
-  releaseQuiescentRun();
+  if (releaseQuiescentRun()) {
+    await persistCriticalSwarmNow().catch((err) =>
+      logWarn(`bridge: failed to persist quiescent run parking during restore — ${err instanceof Error ? err.message : String(err)}`)
+    );
+  }
 }
 
 /** Test seam. */
@@ -22686,4 +23806,121 @@ export function resetBridgeForTests(): void {
 
 export function bridgePort(): number | null {
   return port;
+}
+
+/**
+ * Unified authoritative quiescence witness spanning barriers, Goal Send intents, parent ledger
+ * admissions/pending completions, pending report consumption, in-flight authority ops, and
+ * persisted admission-pause fence (R4.4 / RC-13 / C2-10).
+ */
+export function getSystemQuiescenceStatus(): SystemQuiescenceStatus {
+  const bq = barrierRollbackQuiescenceStatus();
+  const gq = goalSendQuiescenceCounts();
+  const admissionsPaused = isAdmissionsPaused();
+  const admissionsPausedDurable = isAdmissionsPausedDurable();
+  const pendingConsumptionReconciliations = [...mcpBridgeCallRecords.values()].filter(recordHasPendingConsumption).length;
+  const admittedParentRecords = mcpBridgeAdmittedKeys.size;
+  const pendingCompletionFlights = mcpBridgePendingCompletions.size + mcpBridgeAmbiguousCompletionKeys.size;
+  const inFlightAuthorityOperations = mcpBridgeCallsInFlight.size + observationWritesInFlight;
+  const parentDrainIdle = mcpBridgeLedgerDrain === null && mcpBridgeLedgerPersistedRevision >= mcpBridgeLedgerRevision;
+  const writerLanesIdle =
+    parentDrainIdle &&
+    isBarrierWriteLaneIdle() &&
+    isSwarmCriticalPersistIdle() &&
+    gq.writeLaneIdle &&
+    isAdmissionFenceWriteLaneIdle();
+
+  const quiescent = Boolean(
+    admissionsPausedDurable &&
+    bq.quiescent &&
+    bq.activeSuspended === 0 &&
+    bq.pendingDeliveries === 0 &&
+    bq.deliveryIntents === 0 &&
+    bq.unknownOutcomes === 0 &&
+    gq.totalUnresolved === 0 &&
+    admittedParentRecords === 0 &&
+    pendingCompletionFlights === 0 &&
+    pendingConsumptionReconciliations === 0 &&
+    inFlightAuthorityOperations === 0 &&
+    writerLanesIdle
+  );
+
+  return {
+    quiescent,
+    admissionsPaused,
+    admissionsPausedDurable,
+    activeSuspended: bq.activeSuspended,
+    pendingDeliveries: bq.pendingDeliveries,
+    deliveryIntents: bq.deliveryIntents,
+    unknownBarrierOutcomes: bq.unknownOutcomes,
+    unresolvedGoalSendIntents: gq.totalUnresolved,
+    goalSendInFlight: gq.sendIntents,
+    goalSendUnknownOutcomes: gq.unknownOutcomes,
+    admittedParentRecords,
+    pendingCompletionFlights,
+    pendingConsumptionReconciliations,
+    inFlightAuthorityOperations,
+    writerLanesIdle,
+    pinnedPriorKeys: bq.pinnedPriorKeys,
+    totalBarrierBytes: bq.totalBarrierBytes
+  };
+}
+
+/** Complete read-only Operator Recovery snapshot for native Settings UI & IPC (`recovery:snapshot`). */
+export function getOperatorRecoverySnapshot(): OperatorRecoverySnapshot {
+  const pendingConsumptions: OperatorRecoveryConsumptionItem[] = [];
+  for (const [key, rec] of mcpBridgeCallRecords) {
+    if (!rec.deliveryWitness || rec.consumptionReconciliation?.status !== 'pending') continue;
+    pendingConsumptions.push({
+      parentKey: key,
+      barrierId: rec.deliveryWitness.barrierId,
+      conversationId: rec.deliveryWitness.conversationId,
+      sessionId: rec.deliveryWitness.sessionId,
+      pendingReportIds: [...rec.deliveryWitness.deliveredReportIds],
+      deliveredAt: rec.deliveryWitness.deliveredAt,
+      unresolvedReason: rec.consumptionReconciliation.unresolvedReason ?? null
+    });
+  }
+  const barriers = listOperatorRecoveryBarriers()
+    .filter((item): item is typeof item & { phase: 'suspended' | 'result_ready' | 'delivery_intent' | 'delivery_unknown' } =>
+      item.phase !== 'completed')
+    .map(item => ({
+      barrierId: item.barrierId,
+      conversationId: item.conversationId,
+      sessionId: item.sessionId,
+      phase: item.phase,
+      updatedAt: item.updatedAt,
+      unknownReason: item.reason,
+      payloadSha256: item.payloadSha256,
+      preservedReportCount: item.deliveredReportIds.length,
+      canRetryWithDuplicateRisk: item.canRetryWithDuplicateRisk
+    }));
+  return {
+    quiescence: getSystemQuiescenceStatus(),
+    barriers,
+    goalSends: listUnresolvedGoalSendIntents(),
+    pendingConsumptions
+  };
+}
+
+export async function setOperatorAdmissionsPausedNow(
+  paused: boolean,
+  reason?: string
+): Promise<OperatorRecoverySnapshot> {
+  await ensureMcpBridgeLedger().catch(() => undefined);
+  await setAdmissionsPausedNow(paused, reason);
+  if (paused && !isSwarmCriticalPersistIdle() && hasSwarmPersistSink()) {
+    await persistCriticalSwarmNow().catch((err) =>
+      logWarn(`bridge: failed to flush critical swarm revisions during admission pause — ${err instanceof Error ? err.message : String(err)}`)
+    );
+  }
+  changed();
+  return getOperatorRecoverySnapshot();
+}
+
+export async function reconcileOperatorPendingConsumptionsNow(): Promise<{ reconciled: number; remaining: number }> {
+  await ensureMcpBridgeLedger().catch(() => undefined);
+  const res = await reconcileAllPendingDeliveryWitnessesNow();
+  changed();
+  return { reconciled: res.reconciled, remaining: res.pending };
 }

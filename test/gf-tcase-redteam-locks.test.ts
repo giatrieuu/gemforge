@@ -1222,7 +1222,14 @@ describe('Lock 3 (RT-A P0-1 / RT-B P0-2): Barrier & Goal route slot auth (403) +
     const intentA = await httpJson(
       `${boot.base}/mcp-bridge/barrier/delivery-intent`,
       'POST',
-      { barrierId, conversationId: primeConv, deliveryAttemptId: 'att-a-1', payloadText, source: prime.source },
+      {
+        barrierId,
+        conversationId: primeConv,
+        deliveryAttemptId: 'att-a-1',
+        payloadText,
+        priorRowAnchorId: 'a-lock3-turn',
+        source: prime.source
+      },
       boot.headersA
     );
     expect(intentA.status).toBe(200);

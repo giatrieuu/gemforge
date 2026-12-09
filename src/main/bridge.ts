@@ -146,8 +146,13 @@ import {
   setAdmissionsPausedNow
 } from './admission-fence.js';
 import {
+  getTelemetryDurabilityStatus,
+  reconcileTelemetryFromDurableEvents,
   recordInvocationLifecycle,
-  recordPassiveQuotaObservation
+  recordOrchestrationDecision,
+  recordPassiveQuotaObservation,
+  type InvocationLifecycleOrigin,
+  type InvocationObservationInput
 } from './session/telemetry-observer.js';
 import { geminiForegroundPermitted } from '../shared/gemini-foreground-policy.js';
 import { GEMINI_SLOT_PATTERN, mainGeminiBrowserOwner, type GeminiSlotInfo } from './gemini-main-browser-owner.js';
@@ -208,6 +213,7 @@ import type {
   CompanionTabDiagnostics,
   CompanionTraceEntry,
   GhostBrowserStatus,
+  OperatorConsumptionReconciliationResult,
   OperatorRecoveryConsumptionItem,
   OperatorRecoverySnapshot,
   SystemQuiescenceStatus,
@@ -1085,6 +1091,8 @@ interface McpBridgeCallRecord {
   deliveryWitness?: BarrierDeliveryWitness;
   /** Separate monotonic report-consumption reconciliation marker (`pending` -> `reconciled`). */
   consumptionReconciliation?: BarrierConsumptionReconciliation;
+  /** Optional barrier terminal completion classification persisted on barrier completions (FA-02). */
+  completionKind?: 'barrier_delivered' | 'barrier_cancelled';
   /** Scope of a G2 archived result or retrieval, persisted with the existing
    * idempotency receipt so a cached response cannot bypass project revocation. */
   contextDocument?: { attachmentId: string; projectId: string | null; projectEpoch: string | null; sha256: string };
@@ -2033,12 +2041,14 @@ function checkRequiredAuthoritativeStoresHealthy(): {
   return { ok: true };
 }
 
-// Gate FP-C: Active app-dispatched Prime & Worker invocation attempt lineage tracker.
+// Gate FP-C / FA-04: Active app-dispatched Prime & Worker invocation attempt lineage tracker.
 interface ActiveAppInvocationAttempt {
   invocationAttemptId: string;
   lineageCommandId: string;
+  attemptIndex: number;
+  commandId?: string;
   ownerTag?: string;
-  conversationId: string;
+  conversationId: string | null;
   scopeId: string;
   role: 'prime' | 'gemini_worker' | 'gpt_worker';
   provider: 'gemini' | 'chatgpt' | 'local';
@@ -2053,6 +2063,7 @@ interface ActiveAppInvocationAttempt {
   acceptedUserMessageId?: string | null;
   promptSha256?: string | null;
   matchedUserMessageId?: string | null;
+  crossedSendBoundary: boolean;
   dispatchedAt: number;
   settled: boolean;
 }
@@ -2072,9 +2083,37 @@ function normalizeAppPromptSha256(text: string | null | undefined): string | nul
 
 const MAX_TRACKED_APP_ATTEMPTS = 512;
 const activeAppAttemptsByKey = new Map<string, ActiveAppInvocationAttempt>();
-const latestAppAttemptByConv = new Map<string, ActiveAppInvocationAttempt>();
+const activeAppAttemptByCommandId = new Map<string, ActiveAppInvocationAttempt>();
+const unsettledAppAttemptsByConv = new Map<string, ActiveAppInvocationAttempt[]>();
+const appAttemptByUserMessageId = new Map<string, ActiveAppInvocationAttempt>();
 const appAttemptByCanonicalTurn = new Map<string, ActiveAppInvocationAttempt>();
-const appDispatchCountsByCommandId = new Map<string, number>();
+const observedTurnUserMessageId = new Map<string, string>();
+const manualUserMessageIds = new Set<string>();
+const lastObservedUserByConv = new Map<string, { messageId: string; isManual: boolean }>();
+const appAttemptIndexByLineage = new Map<string, number>();
+
+function registerUnsettledAttemptForConv(conv: string, attempt: ActiveAppInvocationAttempt): void {
+  let list = unsettledAppAttemptsByConv.get(conv);
+  if (!list) {
+    list = [];
+    unsettledAppAttemptsByConv.set(conv, list);
+  }
+  if (!list.includes(attempt)) {
+    list.push(attempt);
+    if (list.length > 32) {
+      list.splice(0, list.length - 32);
+    }
+  }
+}
+
+function removeUnsettledAttemptForConv(conv: string | null | undefined, attempt: ActiveAppInvocationAttempt): void {
+  if (!conv) return;
+  const list = unsettledAppAttemptsByConv.get(conv);
+  if (!list) return;
+  const next = list.filter((entry) => entry !== attempt && !entry.settled);
+  if (next.length === 0) unsettledAppAttemptsByConv.delete(conv);
+  else unsettledAppAttemptsByConv.set(conv, next);
+}
 
 function pruneTrackedAppAttempts(): void {
   while (activeAppAttemptsByKey.size > MAX_TRACKED_APP_ATTEMPTS) {
@@ -2082,33 +2121,65 @@ function pruneTrackedAppAttempts(): void {
     if (!oldestKey) break;
     activeAppAttemptsByKey.delete(oldestKey);
   }
-  while (latestAppAttemptByConv.size > MAX_TRACKED_APP_ATTEMPTS) {
-    const oldestConv = latestAppAttemptByConv.keys().next().value;
+  while (activeAppAttemptByCommandId.size > MAX_TRACKED_APP_ATTEMPTS) {
+    const oldestCmd = activeAppAttemptByCommandId.keys().next().value;
+    if (!oldestCmd) break;
+    activeAppAttemptByCommandId.delete(oldestCmd);
+  }
+  while (unsettledAppAttemptsByConv.size > MAX_TRACKED_APP_ATTEMPTS) {
+    const oldestConv = unsettledAppAttemptsByConv.keys().next().value;
     if (!oldestConv) break;
-    latestAppAttemptByConv.delete(oldestConv);
+    unsettledAppAttemptsByConv.delete(oldestConv);
+  }
+  while (appAttemptByUserMessageId.size > MAX_TRACKED_APP_ATTEMPTS * 2) {
+    const oldestMsg = appAttemptByUserMessageId.keys().next().value;
+    if (!oldestMsg) break;
+    appAttemptByUserMessageId.delete(oldestMsg);
   }
   while (appAttemptByCanonicalTurn.size > MAX_TRACKED_APP_ATTEMPTS * 2) {
     const oldestTurn = appAttemptByCanonicalTurn.keys().next().value;
     if (!oldestTurn) break;
     appAttemptByCanonicalTurn.delete(oldestTurn);
   }
-  while (appDispatchCountsByCommandId.size > MAX_TRACKED_APP_ATTEMPTS * 2) {
-    const oldestCmd = appDispatchCountsByCommandId.keys().next().value;
-    if (!oldestCmd) break;
-    appDispatchCountsByCommandId.delete(oldestCmd);
+  while (observedTurnUserMessageId.size > MAX_TRACKED_APP_ATTEMPTS * 2) {
+    const oldestObsTurn = observedTurnUserMessageId.keys().next().value;
+    if (!oldestObsTurn) break;
+    observedTurnUserMessageId.delete(oldestObsTurn);
+  }
+  while (manualUserMessageIds.size > MAX_TRACKED_APP_ATTEMPTS * 2) {
+    const oldestManual = manualUserMessageIds.values().next().value;
+    if (!oldestManual) break;
+    manualUserMessageIds.delete(oldestManual);
+  }
+  while (lastObservedUserByConv.size > MAX_TRACKED_APP_ATTEMPTS) {
+    const oldestUserConv = lastObservedUserByConv.keys().next().value;
+    if (!oldestUserConv) break;
+    lastObservedUserByConv.delete(oldestUserConv);
+  }
+  while (appAttemptIndexByLineage.size > MAX_TRACKED_APP_ATTEMPTS * 2) {
+    const oldestLineage = appAttemptIndexByLineage.keys().next().value;
+    if (!oldestLineage) break;
+    appAttemptIndexByLineage.delete(oldestLineage);
   }
 }
 
 function resetAppInvocationAttemptTracking(): void {
   activeAppAttemptsByKey.clear();
-  latestAppAttemptByConv.clear();
+  activeAppAttemptByCommandId.clear();
+  unsettledAppAttemptsByConv.clear();
+  appAttemptByUserMessageId.clear();
   appAttemptByCanonicalTurn.clear();
-  appDispatchCountsByCommandId.clear();
+  observedTurnUserMessageId.clear();
+  manualUserMessageIds.clear();
+  lastObservedUserByConv.clear();
+  appAttemptIndexByLineage.clear();
 }
 
 function noteAppInvocationDispatched(params: {
-  conversationId: string;
+  conversationId?: string | null;
+  scopeId?: string;
   lineageCommandId: string;
+  commandId?: string;
   ownerTag?: string;
   role: 'prime' | 'gemini_worker' | 'gpt_worker';
   provider: 'gemini' | 'chatgpt' | 'local';
@@ -2118,13 +2189,20 @@ function noteAppInvocationDispatched(params: {
   configuredEffort?: string | null;
   slotId?: string;
   tier?: 'pro' | 'ultra' | 'education' | 'chatgpt_plus' | 'chatgpt_pro' | 'unknown';
-  state?: 'dispatched' | 'accepted';
+  state?: 'claimed' | 'send_intent' | 'dispatched' | 'accepted';
   invocationAttemptId?: string;
+  minAttemptIndex?: number;
   acceptedUserMessageId?: string | null;
   promptSha256?: string | null;
 }): ActiveAppInvocationAttempt {
-  const attemptKey = `${params.conversationId}\0${params.lineageCommandId}`;
-  const existing = activeAppAttemptsByKey.get(attemptKey);
+  const conv = typeof params.conversationId === 'string' && params.conversationId.trim()
+    ? params.conversationId.trim()
+    : null;
+  const scopeId = (params.scopeId?.trim() || conv || params.lineageCommandId).trim();
+  const state = params.state ?? 'dispatched';
+  const attemptKey = `${conv ?? scopeId}\0${params.lineageCommandId}`;
+  const existingByCmd = params.commandId ? activeAppAttemptByCommandId.get(params.commandId) : undefined;
+  const existing = existingByCmd ?? activeAppAttemptsByKey.get(attemptKey);
   const cleanAcceptedUserMessageId =
     typeof params.acceptedUserMessageId === 'string' && params.acceptedUserMessageId.trim()
       ? params.acceptedUserMessageId.trim()
@@ -2133,17 +2211,22 @@ function noteAppInvocationDispatched(params: {
     typeof params.promptSha256 === 'string' && /^[0-9a-f]{64}$/i.test(params.promptSha256.trim())
       ? params.promptSha256.trim().toLowerCase()
       : null;
-  // Reuse the same invocationAttemptId ONLY if this is the exact same unsettled dispatch/owner (e.g. claim -> ack);
-  // any genuine new dispatch/retry (different owner or previously settled attempt) mints a fresh invocationAttemptId!
+  const explicitAttemptId = params.invocationAttemptId?.trim() || undefined;
+  // Reuse the same invocationAttemptId ONLY if this is the exact same unsettled attempt/owner
+  // (e.g. claimed -> send_intent -> accepted); any genuine retry or new attempt gets a fresh deterministic ID!
   const sameOwnerReplay = Boolean(
     existing &&
     !existing.settled &&
     (!params.ownerTag || !existing.ownerTag || existing.ownerTag === params.ownerTag) &&
-    (!params.invocationAttemptId || existing.invocationAttemptId === params.invocationAttemptId)
+    (!explicitAttemptId || existing.invocationAttemptId === explicitAttemptId)
   );
   let attempt: ActiveAppInvocationAttempt;
   if (sameOwnerReplay && existing) {
     attempt = existing;
+    if (conv && !attempt.conversationId) {
+      attempt.conversationId = conv;
+      activeAppAttemptsByKey.set(`${conv}\0${attempt.lineageCommandId}`, attempt);
+    }
     if (params.ownerTag && !attempt.ownerTag) attempt.ownerTag = params.ownerTag;
     if (params.sessionId && !attempt.sessionId) attempt.sessionId = params.sessionId;
     if (params.slotId && !attempt.slotId) attempt.slotId = params.slotId;
@@ -2156,15 +2239,26 @@ function noteAppInvocationDispatched(params: {
     if (cleanPromptSha256 && !attempt.promptSha256) {
       attempt.promptSha256 = cleanPromptSha256;
     }
+    if (state !== 'claimed') {
+      attempt.crossedSendBoundary = true;
+    }
   } else {
-    const count = (appDispatchCountsByCommandId.get(params.lineageCommandId) ?? 0) + 1;
-    appDispatchCountsByCommandId.set(params.lineageCommandId, count);
+    const minIndex =
+      typeof params.minAttemptIndex === 'number' && Number.isSafeInteger(params.minAttemptIndex) && params.minAttemptIndex >= 1
+        ? params.minAttemptIndex
+        : 1;
+    const prevCount = appAttemptIndexByLineage.get(params.lineageCommandId) ?? 0;
+    const attemptIndex = Math.max(minIndex, prevCount + 1);
+    appAttemptIndexByLineage.set(params.lineageCommandId, attemptIndex);
+    const deterministicAttemptId = explicitAttemptId ?? `${params.lineageCommandId}:attempt-${attemptIndex}`;
     attempt = {
-      invocationAttemptId: params.invocationAttemptId?.trim() || randomUUID(),
+      invocationAttemptId: deterministicAttemptId,
       lineageCommandId: params.lineageCommandId,
+      attemptIndex,
+      ...(params.commandId ? { commandId: params.commandId } : {}),
       ...(params.ownerTag ? { ownerTag: params.ownerTag } : {}),
-      conversationId: params.conversationId,
-      scopeId: params.conversationId,
+      conversationId: conv,
+      scopeId,
       role: params.role,
       provider: params.provider,
       ...(params.sessionId ? { sessionId: params.sessionId } : {}),
@@ -2173,22 +2267,31 @@ function noteAppInvocationDispatched(params: {
       configuredEffort: params.configuredEffort ?? null,
       ...(params.slotId ? { slotId: params.slotId } : {}),
       tier: params.tier ?? 'unknown',
-      isRetry: count > 1,
+      isRetry: attemptIndex > 1,
       ...(cleanAcceptedUserMessageId ? { acceptedUserMessageId: cleanAcceptedUserMessageId } : {}),
       ...(cleanPromptSha256 ? { promptSha256: cleanPromptSha256 } : {}),
+      crossedSendBoundary: state !== 'claimed',
       dispatchedAt: Date.now(),
       settled: false
     };
     activeAppAttemptsByKey.set(attemptKey, attempt);
+    if (params.commandId) {
+      activeAppAttemptByCommandId.set(params.commandId, attempt);
+    }
   }
-  latestAppAttemptByConv.set(params.conversationId, attempt);
+  if (attempt.conversationId) {
+    registerUnsettledAttemptForConv(attempt.conversationId, attempt);
+    if (attempt.acceptedUserMessageId) {
+      appAttemptByUserMessageId.set(`${attempt.conversationId}\0${attempt.acceptedUserMessageId}`, attempt);
+    }
+  }
   pruneTrackedAppAttempts();
   recordInvocationLifecycle({
     role: attempt.role,
     provider: attempt.provider,
-    state: params.state ?? 'dispatched',
+    state,
     scopeId: attempt.scopeId,
-    conversationId: attempt.conversationId,
+    ...(attempt.conversationId ? { conversationId: attempt.conversationId } : {}),
     ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}),
     ...(attempt.workerId ? { workerId: attempt.workerId } : {}),
     invocationAttemptId: attempt.invocationAttemptId,
@@ -2206,18 +2309,36 @@ function noteAppInvocationFailed(
   conversationId: string | null | undefined,
   lineageCommandId: string,
   role: 'prime' | 'gemini_worker' | 'gpt_worker',
-  provider: 'gemini' | 'chatgpt' | 'local'
+  provider: 'gemini' | 'chatgpt' | 'local',
+  commandId?: string
 ): void {
-  if (!conversationId) return;
-  const attempt = activeAppAttemptsByKey.get(`${conversationId}\0${lineageCommandId}`);
+  const attempt =
+    (commandId ? activeAppAttemptByCommandId.get(commandId) : undefined) ??
+    (conversationId ? activeAppAttemptsByKey.get(`${conversationId}\0${lineageCommandId}`) : undefined);
   if (!attempt || attempt.settled) return;
   attempt.settled = true;
+  removeUnsettledAttemptForConv(attempt.conversationId ?? conversationId, attempt);
+  // FA-04: Abandoned/failed claim before Send NEVER increments actual provider invocations!
+  if (!attempt.crossedSendBoundary) {
+    recordOrchestrationDecision({
+      kind: 'claimed_without_send',
+      role: attempt.role || role,
+      provider: attempt.provider || provider,
+      ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}),
+      ...(attempt.conversationId || conversationId ? { conversationId: (attempt.conversationId ?? conversationId)! } : {}),
+      ...(attempt.workerId ? { workerId: attempt.workerId } : {}),
+      lineageCommandId: attempt.lineageCommandId,
+      invocationAttemptId: attempt.invocationAttemptId,
+      reasonCode: 'failed_before_send'
+    });
+    return;
+  }
   recordInvocationLifecycle({
     role: attempt.role || role,
     provider: attempt.provider || provider,
     state: 'failed',
     scopeId: attempt.scopeId,
-    conversationId: attempt.conversationId,
+    ...(attempt.conversationId || conversationId ? { conversationId: (attempt.conversationId ?? conversationId)! } : {}),
     ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}),
     ...(attempt.workerId ? { workerId: attempt.workerId } : {}),
     invocationAttemptId: attempt.invocationAttemptId,
@@ -2231,80 +2352,192 @@ function noteAppInvocationFailed(
 }
 
 function clearUnsettledAppAttemptOnManualUserTurn(conversationId: string): void {
-  const latest = latestAppAttemptByConv.get(conversationId);
-  if (latest && !latest.settled && !latest.canonicalTurnId) {
-    latestAppAttemptByConv.delete(conversationId);
-  }
+  // FA-04: Only remove unsettled attempts lacking concrete userMessageId proof; keep causally bound
+  // unsettled attempts indexed by `acceptedUserMessageId` so out-of-order terminal A still joins A!
+  const list = unsettledAppAttemptsByConv.get(conversationId);
+  if (!list) return;
+  const retained = list.filter((attempt) => !attempt.settled && Boolean(attempt.acceptedUserMessageId || attempt.matchedUserMessageId));
+  if (retained.length === 0) unsettledAppAttemptsByConv.delete(conversationId);
+  else unsettledAppAttemptsByConv.set(conversationId, retained);
 }
 
 /**
- * P0-2: Matches an echoed `user_message` (`authoredNow: true` set by `extension/content.js::rememberUserSend`)
- * against the conversation's active unsettled app-dispatched attempt so app sends (desktop input, Goal,
- * worker bootstrap/revival, resume) are NEVER mistaken for manual interjections and double-counted.
- * Genuine manual user messages (different messageId after match, mismatched prompt hash, or after settlement)
- * return false so they still clear unsettled attempts and cancel wait barriers.
+ * FA-04: Strict causal echo matching for `user_message` (`authoredNow: true`).
+ * Requires positive causal proof: exact `obs.messageId === attempt.acceptedUserMessageId` (or bound
+ * `matchedUserMessageId`), OR exact unique `promptSha256` match across candidate unsettled attempts.
+ * NEVER falls back blindly when `acceptedUserMessageId` is absent or multiple candidates match.
  */
 function isEchoOfActiveAppAttempt(conversationId: string, obs: ChatObservation): boolean {
-  const attempt = latestAppAttemptByConv.get(conversationId);
-  if (!attempt || attempt.settled || attempt.canonicalTurnId) return false;
+  const candidates = (unsettledAppAttemptsByConv.get(conversationId) ?? []).filter(
+    (attempt) => !attempt.settled && !attempt.canonicalTurnId
+  );
+  if (candidates.length === 0) return false;
   const obsMsgId = typeof obs.messageId === 'string' && obs.messageId.trim() ? obs.messageId.trim() : null;
   const obsText = typeof obs.text === 'string' ? obs.text : '';
-  const matchesPromptHash = (): boolean => {
-    if (!attempt.promptSha256 || !obsText) return false;
+
+  if (obsMsgId) {
+    const direct = appAttemptByUserMessageId.get(`${conversationId}\0${obsMsgId}`);
+    if (direct && !direct.settled && !direct.canonicalTurnId) {
+      direct.matchedUserMessageId = obsMsgId;
+      return true;
+    }
+    const exactMatch = candidates.find(
+      (attempt) => attempt.acceptedUserMessageId === obsMsgId || attempt.matchedUserMessageId === obsMsgId
+    );
+    if (exactMatch) {
+      exactMatch.matchedUserMessageId = obsMsgId;
+      appAttemptByUserMessageId.set(`${conversationId}\0${obsMsgId}`, exactMatch);
+      return true;
+    }
+  }
+
+  if (obsText) {
     const unwrapped = userPromptText(obsText);
     const unescaped = unescapeMarkdown(obsText);
     const unwrappedUnescaped = unescaped !== obsText ? userPromptText(unescaped) : null;
-    const candidates = [obsText, unwrapped, unescaped, unwrappedUnescaped];
-    return candidates.some((candidate) => candidate && normalizeAppPromptSha256(candidate) === attempt.promptSha256);
-  };
-  if (obsMsgId) {
-    if (attempt.acceptedUserMessageId && obsMsgId === attempt.acceptedUserMessageId) {
-      attempt.matchedUserMessageId = obsMsgId;
-      return true;
+    const candidateHashes = new Set<string>();
+    for (const candidate of [obsText, unwrapped, unescaped, unwrappedUnescaped]) {
+      const hash = normalizeAppPromptSha256(candidate);
+      if (hash) candidateHashes.add(hash);
     }
-    if (attempt.matchedUserMessageId && obsMsgId === attempt.matchedUserMessageId) {
-      return true;
+    if (candidateHashes.size > 0) {
+      const promptMatches = candidates.filter((attempt) => {
+        if (!attempt.promptSha256 || !candidateHashes.has(attempt.promptSha256)) return false;
+        if (obsMsgId && attempt.acceptedUserMessageId && attempt.acceptedUserMessageId !== obsMsgId) return false;
+        if (obsMsgId && attempt.matchedUserMessageId && attempt.matchedUserMessageId !== obsMsgId) return false;
+        return true;
+      });
+      if (promptMatches.length === 1) {
+        const matched = promptMatches[0]!;
+        matched.matchedUserMessageId = obsMsgId ?? matched.matchedUserMessageId ?? '__matched_prompt__';
+        if (obsMsgId) {
+          appAttemptByUserMessageId.set(`${conversationId}\0${obsMsgId}`, matched);
+        }
+        return true;
+      }
     }
-    if (attempt.matchedUserMessageId) {
-      return false;
-    }
-  } else if (attempt.matchedUserMessageId) {
-    return matchesPromptHash();
   }
-  if (attempt.promptSha256) {
-    if (matchesPromptHash()) {
-      attempt.matchedUserMessageId = obsMsgId ?? '__matched__';
-      return true;
-    }
-    return false;
-  }
-  if (!attempt.acceptedUserMessageId) {
-    attempt.matchedUserMessageId = obsMsgId ?? '__matched__';
-    return true;
-  }
+
   return false;
 }
 
+/**
+ * FA-04: Strict causal turn-end correlation.
+ * Priority:
+ * 1. Exact `appAttemptByCanonicalTurn.get(conv\0turnId)`
+ * 2. Causal `userMessageId` (`turn.userMessageId` / observed turn user message / durable `stopUserAnchor`)
+ *    matching `acceptedUserMessageId` or `matchedUserMessageId` across ALL unsettled attempts (handles out-of-order A/B!).
+ * 3. When `userMessageId` is absent: match ONLY when there is strictly ONE unsettled attempt for
+ *    `(conv, role, provider)` that has ALREADY observed a matched user message and no competing unsettled attempt exists!
+ * Otherwise returns `attempt: null` with conservative `origin` (`'manual_turn'` when confirmed manual, else `'unknown'`).
+ */
 function matchActiveAppAttemptForTurnEnd(
   conversationId: string,
-  canonicalTurnId: string,
+  turn: { turnId: string; userMessageId?: string | null },
   role: 'prime' | 'gemini_worker' | 'gpt_worker',
-  provider: 'gemini' | 'chatgpt' | 'local'
-): ActiveAppInvocationAttempt | null {
-  const turnKey = `${conversationId}\0${canonicalTurnId}`;
+  provider: 'gemini' | 'chatgpt' | 'local',
+  causalUserMessageId?: string | null
+): { attempt: ActiveAppInvocationAttempt | null; origin: InvocationLifecycleOrigin } {
+  const turnKey = `${conversationId}\0${turn.turnId}`;
   const alreadyJoined = appAttemptByCanonicalTurn.get(turnKey);
-  if (alreadyJoined) return alreadyJoined;
-  const latest = latestAppAttemptByConv.get(conversationId);
-  if (
-    latest &&
-    !latest.settled &&
-    (!latest.canonicalTurnId || latest.canonicalTurnId === canonicalTurnId) &&
-    latest.role === role &&
-    latest.provider === provider
-  ) {
-    return latest;
+  if (alreadyJoined) return { attempt: alreadyJoined, origin: 'app_dispatch' };
+
+  const allUnsettled = (unsettledAppAttemptsByConv.get(conversationId) ?? []).filter(
+    (attempt) => !attempt.settled && (!attempt.canonicalTurnId || attempt.canonicalTurnId === turn.turnId)
+  );
+  const resolvedUserMsgId =
+    (typeof causalUserMessageId === 'string' && causalUserMessageId.trim() ? causalUserMessageId.trim() : null) ??
+    (typeof turn.userMessageId === 'string' && turn.userMessageId.trim() ? turn.userMessageId.trim() : null) ??
+    observedTurnUserMessageId.get(turnKey) ??
+    null;
+
+  if (resolvedUserMsgId) {
+    if (manualUserMessageIds.has(`${conversationId}\0${resolvedUserMsgId}`)) {
+      return { attempt: null, origin: 'manual_turn' };
+    }
+    const byMsg = appAttemptByUserMessageId.get(`${conversationId}\0${resolvedUserMsgId}`);
+    if (
+      byMsg &&
+      !byMsg.settled &&
+      (!byMsg.canonicalTurnId || byMsg.canonicalTurnId === turn.turnId) &&
+      byMsg.role === role &&
+      byMsg.provider === provider
+    ) {
+      return { attempt: byMsg, origin: 'app_dispatch' };
+    }
+    const matchingUnsettled = allUnsettled.filter(
+      (attempt) =>
+        attempt.role === role &&
+        attempt.provider === provider &&
+        (attempt.acceptedUserMessageId === resolvedUserMsgId || attempt.matchedUserMessageId === resolvedUserMsgId)
+    );
+    if (matchingUnsettled.length === 1) {
+      return { attempt: matchingUnsettled[0]!, origin: 'app_dispatch' };
+    }
+    const hasUnboundUnsettled = allUnsettled.some(
+      (attempt) => !attempt.acceptedUserMessageId && !attempt.matchedUserMessageId
+    );
+    return { attempt: null, origin: hasUnboundUnsettled ? 'unknown' : 'manual_turn' };
   }
-  return null;
+
+  const lastUser = lastObservedUserByConv.get(conversationId);
+  if (allUnsettled.length === 0) {
+    return { attempt: null, origin: 'manual_turn' };
+  }
+  if (allUnsettled.length === 1 && lastUser?.isManual !== true) {
+    const only = allUnsettled[0]!;
+    if (only.role === role && only.provider === provider && Boolean(only.matchedUserMessageId)) {
+      return { attempt: only, origin: 'app_dispatch' };
+    }
+  }
+  return { attempt: null, origin: lastUser?.isManual === true ? 'manual_turn' : 'unknown' };
+}
+
+/**
+ * FA-04: Passive read-only boot reconciliation from already-durable `commandReceipts` (zero new journal, zero fsync).
+ * Preserves `incompleteObservation` whenever completeness cannot be proved.
+ */
+function reconcileTelemetryPassivelyFromDurableBridgeEvidence(): void {
+  try {
+    const durability = getTelemetryDurabilityStatus();
+    if (!durability.incompleteObservation) return;
+    const events: InvocationObservationInput[] = [];
+    for (const receipt of commandReceipts.slice(-64)) {
+      if (!receipt.committed || !receipt.conversationId || receipt.geminiStopDocument) continue;
+      const conv = receipt.conversationId;
+      if (agentInfoForOwnedConversation(conv)?.reviewer === true) continue;
+      if (receipt.geminiLease) {
+        events.push({
+          role: 'gemini_worker',
+          provider: 'gemini',
+          state: 'accepted',
+          scopeId: `cmd:${receipt.id}`,
+          conversationId: conv,
+          workerId: receipt.geminiLease.agent,
+          invocationAttemptId: `cmd:${receipt.id}:attempt-1`,
+          lineageCommandId: `cmd:${receipt.id}`,
+          observedAt: receipt.completedAt
+        });
+      } else if (receipt.geminiPrimeDocument) {
+        events.push({
+          role: 'prime',
+          provider: 'gemini',
+          state: 'accepted',
+          scopeId: `cmd:${receipt.id}`,
+          conversationId: conv,
+          ...(receipt.geminiPrimeSessionId ? { sessionId: receipt.geminiPrimeSessionId } : {}),
+          invocationAttemptId: `cmd:${receipt.id}:attempt-1`,
+          lineageCommandId: `cmd:${receipt.id}`,
+          observedAt: receipt.completedAt
+        });
+      }
+    }
+    if (events.length > 0) {
+      reconcileTelemetryFromDurableEvents(events);
+    }
+  } catch {
+    /* strictly passive telemetry never disrupts bridge restore */
+  }
 }
 
 export function setMcpBridgeLedgerWriteFaultHookForTests(
@@ -2899,6 +3132,87 @@ function mcpBridgeLedgerSnapshot(
   };
 }
 
+function validBarrierDeliveryWitnessStrict(
+  value: unknown,
+  row: Record<string, unknown>
+): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const w = value as Record<string, unknown>;
+  if (
+    w['parentKey'] !== row['key'] ||
+    w['callId'] !== row['callId'] ||
+    typeof w['barrierId'] !== 'string' || w['barrierId'].trim().length === 0 || w['barrierId'].length > 128 ||
+    typeof w['sessionId'] !== 'string' || w['sessionId'].trim().length === 0 || w['sessionId'].length > 128 ||
+    typeof w['conversationId'] !== 'string' || w['conversationId'].trim().length === 0 || w['conversationId'].length > 128 ||
+    typeof w['primeRunId'] !== 'string' || w['primeRunId'].trim().length === 0 || w['primeRunId'].length > 128 ||
+    typeof w['agentCommandId'] !== 'string' || w['agentCommandId'].trim().length === 0 || w['agentCommandId'].length > 200 ||
+    typeof w['deliveryAttemptId'] !== 'string' || w['deliveryAttemptId'].trim().length === 0 || w['deliveryAttemptId'].length > 128 ||
+    typeof w['payloadSha256'] !== 'string' || !/^[a-f0-9]{64}$/i.test(w['payloadSha256']) ||
+    typeof w['acceptedUserMessageId'] !== 'string' || w['acceptedUserMessageId'].trim().length === 0 || w['acceptedUserMessageId'].length > 256 ||
+    typeof w['deliveredAt'] !== 'number' || !Number.isFinite(w['deliveredAt']) || w['deliveredAt'] < 0
+  ) {
+    return false;
+  }
+  if (row['conversationId'] !== undefined && w['conversationId'] !== row['conversationId']) return false;
+  if (row['sessionId'] !== undefined && w['sessionId'] !== row['sessionId']) return false;
+  if (w['slotId'] !== undefined && w['slotId'] !== null && (typeof w['slotId'] !== 'string' || w['slotId'].length > 128)) return false;
+  if (
+    w['slotGeneration'] !== undefined &&
+    w['slotGeneration'] !== null &&
+    (typeof w['slotGeneration'] !== 'number' || !Number.isSafeInteger(w['slotGeneration']) || w['slotGeneration'] < 0)
+  ) {
+    return false;
+  }
+  const doc = w['document'];
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false;
+  const d = doc as Record<string, unknown>;
+  if (
+    typeof d['browserId'] !== 'string' || d['browserId'].trim().length === 0 || d['browserId'].length > 128 ||
+    !Number.isSafeInteger(d['tab']) || Number(d['tab']) < 0 ||
+    typeof d['documentId'] !== 'string' || d['documentId'].trim().length === 0 || d['documentId'].length > 64 ||
+    !Number.isSafeInteger(d['navigationEpoch']) || Number(d['navigationEpoch']) < 0
+  ) {
+    return false;
+  }
+  const srcTurn = w['sourceAssistantTurn'];
+  if (!srcTurn || typeof srcTurn !== 'object' || Array.isArray(srcTurn)) return false;
+  const st = srcTurn as Record<string, unknown>;
+  for (const field of ['messageId', 'turnId', 'blocksSignature', 'textSha256', 'priorUserMessageId'] as const) {
+    if (st[field] !== undefined && st[field] !== null && typeof st[field] !== 'string') return false;
+  }
+  const reportIds = w['deliveredReportIds'];
+  if (!Array.isArray(reportIds)) return false;
+  const seenReportIds = new Set<string>();
+  for (const id of reportIds) {
+    if (typeof id !== 'string' || id.trim().length === 0 || seenReportIds.has(id)) return false;
+    seenReportIds.add(id);
+  }
+  return true;
+}
+
+function validBarrierConsumptionReconciliationStrict(value: unknown): { ok: true; status: 'pending' | 'reconciled' } | { ok: false } {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return { ok: false };
+  const rec = value as Record<string, unknown>;
+  const status = rec['status'];
+  if (status !== 'pending' && status !== 'reconciled') return { ok: false };
+  if (
+    rec['reconciledAt'] !== undefined &&
+    (typeof rec['reconciledAt'] !== 'number' || !Number.isFinite(rec['reconciledAt']) || rec['reconciledAt'] < 0)
+  ) {
+    return { ok: false };
+  }
+  if (rec['unresolvedReason'] !== undefined && rec['unresolvedReason'] !== null && typeof rec['unresolvedReason'] !== 'string') {
+    return { ok: false };
+  }
+  if (rec['unresolvedReportIds'] !== undefined) {
+    if (!Array.isArray(rec['unresolvedReportIds'])) return { ok: false };
+    for (const id of rec['unresolvedReportIds']) {
+      if (typeof id !== 'string' || id.trim().length === 0) return { ok: false };
+    }
+  }
+  return { ok: true, status };
+}
+
 function validMcpBridgeCallRecord(value: unknown): value is McpBridgeCallRecord {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
@@ -2908,6 +3222,7 @@ function validMcpBridgeCallRecord(value: unknown): value is McpBridgeCallRecord 
       typeof row['requestId'] !== 'string' || !/^cosmcp_[a-f0-9]{64}$/.test(row['requestId']) ||
       (row['state'] !== 'admitted' && row['state'] !== 'completed')) return false;
   if (row['conversationId'] !== undefined && (typeof row['conversationId'] !== 'string' || row['conversationId'].length < 1 || row['conversationId'].length > 128)) return false;
+  if (typeof row['conversationId'] === 'string' && row['key'] !== mcpBridgeCallKey(row['conversationId'], row['callId'])) return false;
   if (row['surface'] !== undefined && row['surface'] !== 'core' && row['surface'] !== 'desktop' && row['surface'] !== 'plugins') return false;
   if (row['toolName'] !== undefined && (typeof row['toolName'] !== 'string' || row['toolName'].length < 1 || row['toolName'].length > 128)) return false;
   if (row['barrierId'] !== undefined && (typeof row['barrierId'] !== 'string' || row['barrierId'].length < 1 || row['barrierId'].length > 128)) return false;
@@ -2919,6 +3234,27 @@ function validMcpBridgeCallRecord(value: unknown): value is McpBridgeCallRecord 
   if (row['requestFingerprint'] !== undefined && (typeof row['requestFingerprint'] !== 'string' || !/^[a-f0-9]{64}$/.test(row['requestFingerprint']))) return false;
   if (row['completedAt'] !== undefined && (typeof row['completedAt'] !== 'number' || !Number.isFinite(row['completedAt']) || row['completedAt'] < 0)) return false;
   if (row['responseCompacted'] !== undefined && (row['responseCompacted'] !== true || row['state'] !== 'completed')) return false;
+  // FA-02: Strict validation of deliveryWitness, consumptionReconciliation, completionKind & cross-field invariants.
+  const hasDeliveryWitness = row['deliveryWitness'] !== undefined;
+  const hasConsumptionReconciliation = row['consumptionReconciliation'] !== undefined;
+  const hasCompletionKind = row['completionKind'] !== undefined;
+  if (row['state'] === 'admitted' && (hasDeliveryWitness || hasConsumptionReconciliation || hasCompletionKind)) {
+    return false;
+  }
+  if (hasCompletionKind && row['completionKind'] !== 'barrier_delivered' && row['completionKind'] !== 'barrier_cancelled') {
+    return false;
+  }
+  if (hasDeliveryWitness && !validBarrierDeliveryWitnessStrict(row['deliveryWitness'], row)) {
+    return false;
+  }
+  if (hasConsumptionReconciliation) {
+    const recCheck = validBarrierConsumptionReconciliationStrict(row['consumptionReconciliation']);
+    if (!recCheck.ok) return false;
+    if (recCheck.status === 'pending' && !hasDeliveryWitness) return false;
+  }
+  if (row['completionKind'] === 'barrier_delivered' && !hasDeliveryWitness) {
+    return false;
+  }
   if (row.contextReadScope !== undefined) {
     const scope = row.contextReadScope as McpBridgeCallRecord['contextReadScope'];
     if (!scope || !(scope.projectId === null || typeof scope.projectId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(scope.projectId)) ||
@@ -3353,6 +3689,7 @@ export async function ensureMcpBridgeLedger(): Promise<void> {
             throw reconcileErr;
           }
           setParentLedgerStoreHealth('absent_empty', null);
+          reconcileTelemetryPassivelyFromDurableBridgeEvidence();
           return;
         }
         if (
@@ -3479,14 +3816,19 @@ export async function ensureMcpBridgeLedger(): Promise<void> {
         let recoveredAdmission = false;
         for (const row of ledger.calls) {
           if (row.state === 'admitted' && !barrierOwnedAdmittedKeys.has(row.key)) {
+            if (typeof row.barrierId === 'string' && row.barrierId.trim().length > 0) {
+              // FA-03 defense-in-depth: NEVER silently strip `row.barrierId` on an unowned admitted parent!
+              setParentLedgerStoreHealth('malformed', 'cross_file_missing_or_mismatched_barrier_row');
+              throw new BarrierCrossFileConflictError('cross_file_missing_or_mismatched_barrier_row');
+            }
             row.state = 'completed';
-            delete row.barrierId;
             row.response = { status: 409, body: { error: 'call_outcome_unknown', callId: row.callId } };
             recoveredAdmission = true;
           }
           setMcpBridgeCallRecord(row);
         }
         setParentLedgerStoreHealth('loaded_valid', null);
+        reconcileTelemetryPassivelyFromDurableBridgeEvidence();
         // FC-03 / FP-A: Reconcile strictly committed pending parent deliveryWitness report consumption BEFORE
         // watchers start or ordinary report peeking runs!
         await reconcileAllPendingDeliveryWitnessesNow().catch(() => undefined);
@@ -3781,6 +4123,74 @@ function canonicalJson(value: unknown, depth = 0, budget = { nodes: 0 }): string
     return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key], depth + 1, budget)}`).join(',')}}`;
   }
   throw new Error('invalid_arguments');
+}
+
+export const CANONICAL_COMMAND_BOUND_CALL_ID_PREFIX = 'gmc1:' as const;
+
+export type ParsedCommandBoundCallId =
+  | { kind: 'unbound' }
+  | { kind: 'malformed'; reason: string }
+  | { kind: 'bound'; commandId: string; opDigest: string };
+
+const CANONICAL_CALL_ID_B64U_RE = /^[A-Za-z0-9_-]{1,174}$/;
+const CANONICAL_CALL_ID_DIGEST_RE = /^[0-9a-f]{20}$/;
+
+/**
+ * Deterministically builds a canonical command-bound callId (`gmc1:<base64url(commandId)>:<20-hex-sha256>`)
+ * with zero `:` delimiter ambiguity and length strictly `<= 200` chars (FA-01).
+ */
+export function makeCanonicalCommandBoundCallId(commandId: string, operationSeed: string): string {
+  const cleanCmd = commandId.trim();
+  if (!cleanCmd || /[\u0000-\u001f\u007f]/.test(cleanCmd)) {
+    throw new Error('invalid_command_id_for_canonical_call_id');
+  }
+  const cmdB64u = Buffer.from(cleanCmd, 'utf8').toString('base64url');
+  if (cmdB64u.length < 1 || cmdB64u.length > 174) {
+    throw new Error('command_id_exceeds_canonical_call_id_limit');
+  }
+  const digest20 = createHash('sha256').update(operationSeed, 'utf8').digest('hex').slice(0, 20);
+  return `${CANONICAL_COMMAND_BOUND_CALL_ID_PREFIX}${cmdB64u}:${digest20}`;
+}
+
+/**
+ * Parses a callId into `unbound`, `malformed`, or `bound` (`gmc1:<base64url(commandId)>:<20-hex-digest>`).
+ * Zero delimiter ambiguity: base64url contains only `[A-Za-z0-9_-]` and canonical roundtrip is enforced.
+ */
+export function parseCanonicalCommandBoundCallId(callId: string): ParsedCommandBoundCallId {
+  if (typeof callId !== 'string' || !callId.startsWith(CANONICAL_COMMAND_BOUND_CALL_ID_PREFIX)) {
+    return { kind: 'unbound' };
+  }
+  if (callId.length > 200) {
+    return { kind: 'malformed', reason: 'exceeds_max_length' };
+  }
+  const rest = callId.slice(CANONICAL_COMMAND_BOUND_CALL_ID_PREFIX.length);
+  const parts = rest.split(':');
+  if (parts.length !== 2) {
+    return { kind: 'malformed', reason: 'invalid_segment_count' };
+  }
+  const [cmdB64u, opDigest] = parts as [string, string];
+  if (!CANONICAL_CALL_ID_B64U_RE.test(cmdB64u) || cmdB64u.length % 4 === 1) {
+    return { kind: 'malformed', reason: 'invalid_command_encoding' };
+  }
+  if (!CANONICAL_CALL_ID_DIGEST_RE.test(opDigest)) {
+    return { kind: 'malformed', reason: 'invalid_digest' };
+  }
+  const decoded = Buffer.from(cmdB64u, 'base64url').toString('utf8');
+  if (
+    decoded.length < 1 ||
+    decoded.length > 200 ||
+    /[\u0000-\u001f\u007f]/.test(decoded) ||
+    Buffer.from(decoded, 'utf8').toString('base64url') !== cmdB64u
+  ) {
+    return { kind: 'malformed', reason: 'non_canonical_command_encoding' };
+  }
+  return { kind: 'bound', commandId: decoded, opDigest };
+}
+
+function isRecordCallIdBoundToCommand(record: McpBridgeCallRecord): boolean {
+  if (typeof record.agentCommandId !== 'string' || record.agentCommandId.length === 0) return false;
+  const parsed = parseCanonicalCommandBoundCallId(record.callId);
+  return parsed.kind === 'bound' && parsed.commandId === record.agentCommandId;
 }
 
 function mcpBridgeCallKey(conversation: string, callId: string): string {
@@ -4434,6 +4844,9 @@ function collectActiveMcpBridgeScope(): ActiveMcpBridgeScope {
   const conversations = new Set<string>();
   const sessionIds = new Set<string>();
   for (const [conv, lease] of geminiPrimeLeases) {
+    if (isGeminiAuthorityRetiredInMap(persistedRetiredAuthorityWatermarks, conv, lease.commandId, lease.generationSeq)) {
+      continue;
+    }
     conversations.add(conv);
     if (lease.sessionId) sessionIds.add(lease.sessionId);
     if (lease.lineageConversationIds) {
@@ -4624,16 +5037,17 @@ function pruneMcpBridgeLedger(
   }
   if (!needsCount()) return undo;
 
-  // Pass 4 (FC-07 / R4.1): ONLY if key count is still at MCP_BRIDGE_MAX_CALLS, evict old
-  // mutating/legacy receipts whose conversation & session are inactive AND whose originating
-  // authority generation/command has been durably retired (never evicting `call_outcome_unknown`,
-  // pending consumption witnesses, or unretired authority merely because a conversation is idle).
+  // Pass 4 (FC-07 / R4.1 / FA-01): ONLY if key count is still at MCP_BRIDGE_MAX_CALLS, evict old
+  // mutating receipts whose conversation & session are inactive, whose originating authority
+  // generation/command has been durably retired, AND whose callId is canonically bound (`gmc1:...`)
+  // to that retired command. NEVER evict unbound/legacy mutating receipts!
   for (const [key, record] of mcpBridgeCallRecords) {
     if (!needsCount()) return undo;
     if (!eligible(record) || !isMutatingOrLegacy(record)) continue;
     const conv = mcpBridgeRecordConversationId(record);
     if (isMcpBridgeRecordProtectedActive(record, conv, activeScope)) continue;
     if (!isRecordAuthorityDurablyRetired(record)) continue;
+    if (!isRecordCallIdBoundToCommand(record)) continue;
     recordAndDeleteMcpBridgeRecord(key, record, undo);
   }
   return undo;
@@ -4867,6 +5281,9 @@ async function completeMcpBridgeCallWithOutcome(
     state: 'completed',
     completedAt: now,
     response,
+    ...(completionKind === 'barrier_delivered' || completionKind === 'barrier_cancelled'
+      ? { completionKind }
+      : {}),
     ...(meta?.deliveryWitness ? { deliveryWitness: structuredClone(meta.deliveryWitness) } : {}),
     ...(meta?.consumptionReconciliation ? { consumptionReconciliation: { ...meta.consumptionReconciliation } } : {})
   };
@@ -4999,16 +5416,34 @@ async function performMcpBridgeCall(
   mutating: boolean
 ): Promise<McpBridgeCallResult> {
   const gemini = input.provider === 'gemini';
+  const parsedCallId = parseCanonicalCommandBoundCallId(input.callId);
+  if (parsedCallId.kind === 'malformed') {
+    return { status: 400, body: { error: 'invalid_canonical_call_id', reason: parsedCallId.reason, executed: false } };
+  }
+  if (parsedCallId.kind === 'bound') {
+    if (!input.agentCommandId || parsedCallId.commandId !== input.agentCommandId) {
+      return { status: 409, body: { error: 'call_id_conflict', reason: 'foreign_command_bound_call_id', executed: false } };
+    }
+  }
   if (await isGeminiTaskModeCallDisabled(input)) {
     return { status: 409, body: { error: 'gemini_task_mode_mcp_disabled' } };
   }
   if (gemini && !geminiBridgeAuthorized(input)) {
+    if (parsedCallId.kind === 'bound') {
+      await ensureMcpBridgeLedger().catch(() => undefined);
+      if (isGeminiAuthorityRetired(input.conversationId, parsedCallId.commandId, undefined)) {
+        return { status: 409, body: { error: 'call_id_conflict', reason: 'retired_command_bound_call_id', executed: false } };
+      }
+    }
     return { status: 409, body: { error: 'invalid_gemini_document_lease', executed: false } };
   }
   try {
     await ensureMcpBridgeLedger();
   } catch {
     return { status: 503, body: { error: 'idempotency_state_unavailable', executed: false } };
+  }
+  if (parsedCallId.kind === 'bound' && isGeminiAuthorityRetired(input.conversationId, parsedCallId.commandId, undefined)) {
+    return { status: 409, body: { error: 'call_id_conflict', reason: 'retired_command_bound_call_id', executed: false } };
   }
   const previous = mcpBridgeCallRecords.get(key);
   if (previous) {
@@ -5722,10 +6157,29 @@ async function performMcpBridgeCall(
 
 async function executeMcpBridgeCall(input: McpBridgeCallInput): Promise<McpBridgeCallResult> {
   const gemini = input.provider === 'gemini';
+  // FA-01: Validate canonical command-bound callId immediately before in-flight joining or execution.
+  const parsedCallId = parseCanonicalCommandBoundCallId(input.callId);
+  if (parsedCallId.kind === 'malformed') {
+    return { status: 400, body: { error: 'invalid_canonical_call_id', reason: parsedCallId.reason, executed: false } };
+  }
+  if (parsedCallId.kind === 'bound') {
+    if (!input.agentCommandId || parsedCallId.commandId !== input.agentCommandId) {
+      return { status: 409, body: { error: 'call_id_conflict', reason: 'foreign_command_bound_call_id', executed: false } };
+    }
+    if (isGeminiAuthorityRetired(input.conversationId, parsedCallId.commandId, undefined)) {
+      return { status: 409, body: { error: 'call_id_conflict', reason: 'retired_command_bound_call_id', executed: false } };
+    }
+  }
   if (await isGeminiTaskModeCallDisabled(input)) {
     return { status: 409, body: { error: 'gemini_task_mode_mcp_disabled' } };
   }
   if (gemini && !geminiBridgeAuthorized(input)) {
+    if (parsedCallId.kind === 'bound') {
+      await ensureMcpBridgeLedger().catch(() => undefined);
+      if (isGeminiAuthorityRetired(input.conversationId, parsedCallId.commandId, undefined)) {
+        return { status: 409, body: { error: 'call_id_conflict', reason: 'retired_command_bound_call_id', executed: false } };
+      }
+    }
     return { status: 409, body: { error: 'invalid_gemini_document_lease', executed: false } };
   }
   let fingerprint: string;
@@ -5836,6 +6290,8 @@ export function markAuthoritativeStoresNotLoadedForTests(): void {
  * crash side: restart can retry/reconcile it; only after broker durability may it disappear.
  */
 const commandRetirementsAwaitingBroker = new Map<string, Command>();
+/** Commands currently settling inside `/commands/ack` so `onSwarmChange -> tidyCommands` cannot prematurely retire them before `finalizeCommand`. */
+const ackSettlingCommandIds = new Set<string>();
 const commandWrites = new Map<string, Promise<unknown>>();
 /** Serializes the broker-claim + browser-lease half of one revival redeem. */
 const commandRedeems = new Map<string, Promise<void>>();
@@ -10567,6 +11023,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const agentCommandId = input['agentCommandId'];
     const provider = input['provider'];
     const source = geminiBridgeDocument(input['source'], browserOf(req));
+    if (typeof callId === 'string' && callId.startsWith(CANONICAL_COMMAND_BOUND_CALL_ID_PREFIX)) {
+      const parsedCanonical = parseCanonicalCommandBoundCallId(callId);
+      if (parsedCanonical.kind === 'malformed') {
+        return json(res, 400, { error: 'invalid_canonical_call_id', reason: parsedCanonical.reason, executed: false }, origin);
+      }
+    }
     if (typeof callId !== 'string' || callId.length < 1 || callId.length > 200 || /[\u0000-\u0020\u007f]/.test(callId) ||
         !conversation || typeof surface !== 'string' || !SURFACE_IDS.includes(surface as SurfaceId) ||
         typeof name !== 'string' || !/^[a-z0-9_.-]{1,64}$/i.test(name) ||
@@ -10808,7 +11270,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       observedPriorAssistantId: typeof body['observedPriorAssistantId'] === 'string' ? body['observedPriorAssistantId'].trim().slice(0, 256) : null,
       expectedCanonicalPayloadSha256: serverExpectedDigest,
       ...(resultRevision !== undefined ? { resultRevision } : {}),
-      requireResultRevision: route === '/mcp-bridge/barrier/arm',
+      requireResultRevision: true,
       deliveryMode,
       requireStrictProof: true
     });
@@ -10903,6 +11365,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       sent: true,
       clicked: body['clicked'] !== false,
       ...(resultRevision !== undefined ? { resultRevision } : {}),
+      requireResultRevision: true,
       document: ackSource,
       observedPayloadSha256,
       observedPriorAssistantId,
@@ -11842,7 +12305,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         const failRole = failRoleOwner?.role === 'worker'
           ? (failProvider === 'gemini' ? 'gemini_worker' : 'gpt_worker')
           : 'prime';
-        noteAppInvocationFailed(entry.conversationId, entry.id, failRole, failProvider);
+        noteAppInvocationFailed(entry.conversationId, `input:${entry.id}`, failRole, failProvider);
       }
       return json(res, 200, { ok }, origin);
     }
@@ -11922,7 +12385,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           const ackSlot = prov === 'gemini' ? mainGeminiRequestSlot(req) : null;
           noteAppInvocationDispatched({
             conversationId: deliveredConversation,
-            lineageCommandId: entry.id,
+            lineageCommandId: `input:${entry.id}`,
+            minAttemptIndex: (entry.pickupRetryCount ?? 0) + (entry.notTakenRetries ?? 0) + 1,
             ownerTag: entry.owner ?? undefined,
             role,
             provider: prov,
@@ -11983,7 +12447,34 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           (!sameGeminiBridgeDocument(entry.geminiClaimDocument, geminiBridgeDocument(body.source, browserOf(req)) ?? undefined) ||
             (process.env.COS_GEMINI_STAGING !== '1' && !mainGeminiRequestPermitted(req))))
         return json(res, 200, { ok: false }, origin);
-      return json(res, 200, { ok: await authorizeBrowserInput(body.id, body.owner, target) }, origin);
+      const authorized = await authorizeBrowserInput(body.id, body.owner, target);
+      if (authorized && entry && target && entry.purpose !== 'decision') {
+        const prov = normalizeChatProvider(entry.provider) === 'gemini' ? 'gemini' : 'chatgpt';
+        const roleOwner = agentInfoForOwnedConversation(target);
+        if (roleOwner?.reviewer !== true) {
+          const role = roleOwner?.role === 'worker'
+            ? (prov === 'gemini' ? 'gemini_worker' : 'gpt_worker')
+            : 'prime';
+          const authSlot = prov === 'gemini' ? mainGeminiRequestSlot(req) : null;
+          noteAppInvocationDispatched({
+            conversationId: target,
+            lineageCommandId: `input:${entry.id}`,
+            minAttemptIndex: (entry.pickupRetryCount ?? 0) + (entry.notTakenRetries ?? 0) + 1,
+            ownerTag: typeof body.owner === 'string' ? body.owner : undefined,
+            role,
+            provider: prov,
+            sessionId: entry.sessionId ?? undefined,
+            workerId: roleOwner?.role === 'worker' ? roleOwner.id : undefined,
+            configuredModel: entry.model ?? null,
+            configuredEffort: entry.reasoningEffort ?? null,
+            slotId: authSlot?.slotId,
+            tier: authSlot?.tier ?? 'unknown',
+            promptSha256: normalizeAppPromptSha256(entry.text),
+            state: 'send_intent'
+          });
+        }
+      }
+      return json(res, 200, { ok: authorized }, origin);
     }
     // A message for the running turn may go in while a call runs, exactly as /status offers it;
     // claimBrowserInput still requires that same turn. Everything else waits for the call.
@@ -12069,7 +12560,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       });
       // The first message for an existing chat after a new tunnel-client is what the hold learns from.
       if (input && target) noteRouteExistingChatSend(target);
-      // Gate FP-C / P0-2 / P1-4: Emit `dispatched` lifecycle attempt on claim for existing-conversation app inputs.
+      // Gate FP-C / FA-04: Emit `claimed` (pre-dispatch; does NOT increment provider invocation totals until Send!).
       if (input && target && input.purpose !== 'decision') {
         const prov = normalizeChatProvider(input.provider) === 'gemini' ? 'gemini' : 'chatgpt';
         const roleOwner = agentInfoForOwnedConversation(target);
@@ -12079,7 +12570,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             : 'prime';
           noteAppInvocationDispatched({
             conversationId: target,
-            lineageCommandId: input.id,
+            lineageCommandId: `input:${input.id}`,
+            minAttemptIndex: (input.pickupRetryCount ?? 0) + (input.notTakenRetries ?? 0) + 1,
             ownerTag: typeof body.owner === 'string' ? body.owner : undefined,
             role,
             provider: prov,
@@ -12090,7 +12582,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             slotId: authGeminiSlot?.slotId,
             tier: authGeminiSlot?.tier ?? 'unknown',
             promptSha256: normalizeAppPromptSha256(input.text),
-            state: 'dispatched'
+            state: 'claimed'
           });
         }
       }
@@ -12508,24 +13000,45 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         if (observations.length > 0 && getBarrierForConversation(id)?.tabDeliberatelyClosed) {
           await noteBarrierTabLifecycle(id, 'reopened').catch(() => undefined);
         }
-        // R2.1 / RC-04 / P0-2: Genuine manual user interjection cancels BOTH `suspended` AND `result_ready`
-        // wait barriers and clears unsettled app attempts, while echoed app-dispatched user messages
-        // (`rememberUserSend()` sets `authoredNow: true` on all sends) match the active attempt cleanly.
+        // R2.1 / RC-04 / FA-04: Track exact causal user_message -> turnId correlation while distinguishing
+        // echoed app-dispatched user messages from genuine manual user interjections (no blind fallback!).
         let manualInterjection = false;
         for (const obs of observations) {
-          if (
-            obs.kind !== 'user_message' ||
-            obs.authoredNow !== true ||
-            isInternalMcpResultMessage(obs) ||
-            (obs.text && continuationMarkerOf(obs.text))
-          ) {
+          if (obs.kind === 'user_message') {
+            if (isInternalMcpResultMessage(obs) || (obs.text && continuationMarkerOf(obs.text))) {
+              continue;
+            }
+            const obsMsgId = typeof obs.messageId === 'string' && obs.messageId.trim() ? obs.messageId.trim() : null;
+            const obsTurnId = typeof obs.turnId === 'string' && obs.turnId.trim() ? obs.turnId.trim() : null;
+            let isManualUser = false;
+            if (obs.authoredNow === true) {
+              if (!isEchoOfActiveAppAttempt(id, obs)) {
+                manualInterjection = true;
+                isManualUser = true;
+                if (obsMsgId) {
+                  manualUserMessageIds.add(`${id}\0${obsMsgId}`);
+                }
+              }
+            }
+            if (obsMsgId) {
+              lastObservedUserByConv.set(id, { messageId: obsMsgId, isManual: isManualUser });
+              if (obsTurnId) {
+                observedTurnUserMessageId.set(`${id}\0${obsTurnId}`, obsMsgId);
+              }
+            }
             continue;
           }
-          if (isEchoOfActiveAppAttempt(id, obs)) {
-            continue;
+          if (obs.kind === 'turn_start' && typeof obs.turnId === 'string' && obs.turnId.trim()) {
+            const turnKey = `${id}\0${obs.turnId.trim()}`;
+            if (!observedTurnUserMessageId.has(turnKey)) {
+              const lastUser = lastObservedUserByConv.get(id);
+              if (lastUser?.messageId) {
+                observedTurnUserMessageId.set(turnKey, lastUser.messageId);
+              }
+            }
           }
-          manualInterjection = true;
         }
+        pruneTrackedAppAttempts();
         if (manualInterjection) {
           clearUnsettledAppAttemptOnManualUserTurn(id);
         }
@@ -12582,6 +13095,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // `observeReviewerAccepted` (never emitting a duplicate `gpt_worker`/`gemini_worker` row).
         const eventRoleOwner = agentInfoForOwnedConversation(id);
         const reviewerPrimeConv = eventRoleOwner?.reviewer === true ? primeForOwnedConversation(id) : null;
+        let reviewerProviderResolved: 'gemini' | 'chatgpt' | undefined;
+        let reviewerSlotIdResolved: string | undefined;
+        if (eventRoleOwner?.reviewer === true && reviewerPrimeConv) {
+          reviewerProviderResolved = normalizeChatProvider(eventRoleOwner.provider ?? provider) === 'gemini' ? 'gemini' : 'chatgpt';
+          if (reviewerProviderResolved === 'gemini') {
+            reviewerSlotIdResolved = admittedGeminiSlot?.slotId ?? undefined;
+            if (!reviewerSlotIdResolved) {
+              const revSess = await findSessionByConversation(id, { requireUnique: true }).catch(() => null);
+              reviewerSlotIdResolved = geminiStrictBoundSlot(revSess, id) ?? undefined;
+            }
+          }
+        }
         if (result.acceptedTurnEnds.length > 0) {
           if (eventRoleOwner?.reviewer === true) {
             if (reviewerPrimeConv) {
@@ -12590,7 +13115,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
                   observedAt: turn.observedAt,
                   canonicalTurnId: turn.turnId,
                   observedModel: turn.model ?? 'unknown',
-                  observedEffort: turn.effort ?? 'unknown'
+                  observedEffort: turn.effort ?? 'unknown',
+                  ...(reviewerProviderResolved ? { provider: reviewerProviderResolved } : {}),
+                  ...(reviewerSlotIdResolved ? { slotId: reviewerSlotIdResolved } : {}),
+                  ...(eventRoleOwner.activeCommandId ? { commandId: eventRoleOwner.activeCommandId } : {}),
+                  ...(typeof eventRoleOwner.assignmentSeq === 'number' ? { generationSeq: eventRoleOwner.assignmentSeq } : {})
                 });
               }
             }
@@ -12600,15 +13129,31 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
               : 'prime';
             const obsProvider = provider === 'gemini' || provider === 'chatgpt' ? provider : 'local';
             for (const turn of result.acceptedTurnEnds) {
-              const matchedAttempt = matchActiveAppAttemptForTurnEnd(id, turn.turnId, obsRole, obsProvider);
+              const turnWithUser = turn as typeof turn & { userMessageId?: string | null };
+              let causalUserMsgId =
+                (typeof turnWithUser.userMessageId === 'string' && turnWithUser.userMessageId.trim()
+                  ? turnWithUser.userMessageId.trim()
+                  : null) ??
+                observedTurnUserMessageId.get(`${id}\0${turn.turnId}`) ??
+                null;
+              if (!causalUserMsgId && (unsettledAppAttemptsByConv.get(id)?.length ?? 0) > 0 && turn.sessionId) {
+                causalUserMsgId = (await stopUserAnchor(turn.sessionId, turn.turnId).catch(() => undefined)) ?? null;
+                if (causalUserMsgId) {
+                  observedTurnUserMessageId.set(`${id}\0${turn.turnId}`, causalUserMsgId);
+                }
+              }
+              const matchRes = matchActiveAppAttemptForTurnEnd(id, turnWithUser, obsRole, obsProvider, causalUserMsgId);
+              const matchedAttempt = matchRes.attempt;
               if (matchedAttempt) {
                 matchedAttempt.canonicalTurnId = turn.turnId;
                 matchedAttempt.settled = true;
+                removeUnsettledAttemptForConv(id, matchedAttempt);
                 appAttemptByCanonicalTurn.set(`${id}\0${turn.turnId}`, matchedAttempt);
                 pruneTrackedAppAttempts();
                 recordInvocationLifecycle({
                   role: matchedAttempt.role,
                   provider: matchedAttempt.provider,
+                  origin: 'app_dispatch',
                   sessionId: turn.sessionId ?? matchedAttempt.sessionId,
                   conversationId: turn.conversationId,
                   scopeId: matchedAttempt.scopeId,
@@ -12630,6 +13175,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
                 recordInvocationLifecycle({
                   role: obsRole,
                   provider: obsProvider,
+                  origin: matchRes.origin,
                   sessionId: turn.sessionId,
                   conversationId: turn.conversationId,
                   canonicalTurnId: turn.turnId,
@@ -12652,7 +13198,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         if (!superseded && !isChatBlocked(id) && result.activity.working && result.activity.at) {
           if (eventRoleOwner?.reviewer === true && reviewerPrimeConv) {
             observeReviewerAccepted(reviewerPrimeConv, eventRoleOwner.id, {
-              observedAt: result.activity.at
+              observedAt: result.activity.at,
+              ...(reviewerProviderResolved ? { provider: reviewerProviderResolved } : {}),
+              ...(reviewerSlotIdResolved ? { slotId: reviewerSlotIdResolved } : {}),
+              ...(eventRoleOwner.activeCommandId ? { commandId: eventRoleOwner.activeCommandId } : {}),
+              ...(typeof eventRoleOwner.assignmentSeq === 'number' ? { generationSeq: eventRoleOwner.assignmentSeq } : {})
             });
           }
           const woke = result.activity.startedAt !== undefined
@@ -14400,6 +14950,21 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const status = armed.reason === 'send_intent_not_durable' ? 503 : 409;
       return goalJson(res, status, { authorized: false, error: armed.reason }, origin);
     }
+    // FA-04: Emit `send_intent` as soon as durable pre-click Goal Send intent commits (so post-click ambiguity is never 0).
+    noteAppInvocationDispatched({
+      conversationId: id,
+      lineageCommandId: `goal:${armed.turnId || token}`,
+      invocationAttemptId: `goal-send:${armed.sendAttemptId}`,
+      role: 'prime',
+      provider: isGeminiConversation ? 'gemini' : 'chatgpt',
+      sessionId: armed.sessionId ?? targetSession?.id ?? undefined,
+      configuredModel: targetSession?.selectedModel?.model ?? null,
+      configuredEffort: targetSession?.selectedModel?.reasoningEffort ?? null,
+      ...(isGeminiConversation && authSlot?.slotId ? { slotId: authSlot.slotId } : {}),
+      tier: isGeminiConversation ? (authSlot?.tier ?? 'unknown') : 'unknown',
+      promptSha256: armed.normalizedPromptHash ?? null,
+      state: 'send_intent'
+    });
     return goalJson(res, 200, {
       authorized: true,
       sendAttemptId: armed.sendAttemptId,
@@ -14792,10 +15357,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             } else {
               logInfo(`bridge: geminiPrime lease minted from goal ack for ${id} (${goalCommandId})`);
             }
+            const goalAckAttemptToken = rawSendAttemptId || draftMeta?.sendAttemptId || armedIntentMeta?.sendAttemptId;
             noteAppInvocationDispatched({
               conversationId: id,
-              lineageCommandId: token,
-              invocationAttemptId: rawSendAttemptId || undefined,
+              lineageCommandId: `goal:${armedIntentMeta?.turnId || draftMeta?.turnId || token}`,
+              ...(goalAckAttemptToken ? { invocationAttemptId: `goal-send:${goalAckAttemptToken}` } : {}),
               role: 'prime',
               provider: 'gemini',
               sessionId: freshSession.id,
@@ -14840,10 +15406,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           body['provider'] === 'gemini' || (body['provider'] !== 'chatgpt' && isGeminiConversation)
             ? 'gemini'
             : 'chatgpt';
+        const goalAckAttemptToken = rawSendAttemptId || draftMeta?.sendAttemptId || armedIntentMeta?.sendAttemptId;
         noteAppInvocationDispatched({
           conversationId: id,
-          lineageCommandId: token,
-          invocationAttemptId: rawSendAttemptId || draftMeta?.sendAttemptId || armedIntentMeta?.sendAttemptId || undefined,
+          lineageCommandId: `goal:${armedIntentMeta?.turnId || draftMeta?.turnId || token}`,
+          ...(goalAckAttemptToken ? { invocationAttemptId: `goal-send:${goalAckAttemptToken}` } : {}),
           role: 'prime',
           provider: goalProvider,
           sessionId: targetSession?.id ?? ack.sessionId ?? draftMeta?.sessionId ?? undefined,
@@ -15537,7 +16104,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         const reviveSlot = mainGeminiRequestSlot(req);
         noteAppInvocationDispatched({
           conversationId: command.spec.conversationId,
-          lineageCommandId: command.id,
+          scopeId: `cmd:${command.id}`,
+          lineageCommandId: `cmd:${command.id}`,
+          commandId: command.id,
           ownerTag: client,
           role: geminiOpening ? 'gemini_worker' : 'gpt_worker',
           provider: geminiOpening ? 'gemini' : 'chatgpt',
@@ -15548,7 +16117,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           ...(reviveSlot?.slotId ? { slotId: reviveSlot.slotId } : {}),
           tier: reviveSlot?.tier ?? 'unknown',
           promptSha256: command.dispatchedPromptSha256,
-          state: 'dispatched'
+          state: 'claimed'
         });
       }
     }
@@ -15694,6 +16263,27 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           intentIds.length !== revival.messageIds.length ||
           intentIds.some((id, index) => id !== revival.messageIds[index]))
         return json(res, 409, { ok: false, error: 'gemini_revival_intent_expired' }, origin);
+      // FA-04: Emit `send_intent` as soon as durable Gemini revival pre-click intent commits.
+      if (currentWorker?.reviewer !== true) {
+        const reviveSlot = mainGeminiRequestSlot(req);
+        noteAppInvocationDispatched({
+          conversationId: chat,
+          scopeId: `cmd:${command.id}`,
+          lineageCommandId: `cmd:${command.id}`,
+          commandId: command.id,
+          ownerTag: client,
+          role: 'gemini_worker',
+          provider: 'gemini',
+          ...(freshReviveSession?.id ?? reviveSession?.id ? { sessionId: freshReviveSession?.id ?? reviveSession?.id } : {}),
+          workerId: command.spec.agent,
+          configuredModel: currentWorker?.model ?? worker.model ?? freshReviveSession?.selectedModel?.model ?? null,
+          configuredEffort: currentWorker?.reasoningEffort ?? worker.reasoningEffort ?? freshReviveSession?.selectedModel?.reasoningEffort ?? null,
+          ...(reviveSlot?.slotId ? { slotId: reviveSlot.slotId } : {}),
+          tier: reviveSlot?.tier ?? 'unknown',
+          promptSha256: command.dispatchedPromptSha256 ?? null,
+          state: 'send_intent'
+        });
+      }
       return json(res, 200, { ok: true, authorized: true }, origin);
     }
     // Gemini's opening Send is irrevocable, but its rendered native user row
@@ -15980,8 +16570,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (geminiResumeAck && !sameGeminiBridgeDocument(command.geminiDocument, originalResumeDocument))
       return json(res, 409, { error: 'invalid_gemini_document_lease' }, origin);
 
-    let receipt: CommandReceipt;
+    let receipt!: CommandReceipt;
     let resumeFenceAfterCommit = false;
+    ackSettlingCommandIds.add(command.id);
+    try {
     if (status === 'sent') {
       if (!conversation && command.spec.type !== 'worker') {
         // A successful page send without a concrete chat id is ambiguous, not terminal. Keep
@@ -16436,7 +17028,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
               : null);
           noteAppInvocationDispatched({
             conversationId: spec.conversationId,
-            lineageCommandId: command.id,
+            scopeId: `cmd:${command.id}`,
+            lineageCommandId: `cmd:${command.id}`,
+            commandId: command.id,
             ...(client || command.owner ? { ownerTag: (client || command.owner) ?? undefined } : {}),
             role: isGeminiWorker ? 'gemini_worker' : 'gpt_worker',
             provider: isGeminiWorker ? 'gemini' : 'chatgpt',
@@ -16474,6 +17068,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // the receipt itself is durable rather than treating an ambiguous local disk failure as
       // completion.
       return json(res, 503, { error: 'command_receipt_not_durable', retryable: true }, origin);
+    }
+    } finally {
+      ackSettlingCommandIds.delete(command.id);
     }
     // Branch B: a committed Gemini Compact & Resume continues the same local session as a
     // Prime in its fresh chat; only the exact sending document receives that lease.
@@ -16530,7 +17127,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
               : null);
           noteAppInvocationDispatched({
             conversationId: ackConv,
-            lineageCommandId: command.id,
+            scopeId: `cmd:${command.id}`,
+            lineageCommandId: `cmd:${command.id}`,
+            commandId: command.id,
             ...(client || command.owner ? { ownerTag: (client || command.owner) ?? undefined } : {}),
             role: ackRole,
             provider: ackProvider,
@@ -16545,7 +17144,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             state: 'accepted'
           });
         } else if (receipt.outcome === 'terminal-failure') {
-          noteAppInvocationFailed(ackConv, command.id, ackRole, ackProvider);
+          noteAppInvocationFailed(ackConv, `cmd:${command.id}`, ackRole, ackProvider, command.id);
         }
       }
     }
@@ -17946,6 +18545,27 @@ async function armGeminiWorkerSend(req: http.IncomingMessage, body: Record<strin
     armDeadline(command);
     if (!eligible() || Date.now() >= clickDeadline)
       return [409, { ok: false, error: 'gemini_worker_intent_owner_mismatch' }];
+    // FA-04: Emit `send_intent` as soon as durable Gemini worker pre-click intent commits!
+    const workerInfoForIntent = swarmState(spec.runId).agents.find(a => a.id === spec.agent) ?? null;
+    if (workerInfoForIntent?.reviewer !== true) {
+      const workerSlot = mainGeminiRequestSlot(req);
+      noteAppInvocationDispatched({
+        conversationId: null,
+        scopeId: `cmd:${command.id}`,
+        lineageCommandId: `cmd:${command.id}`,
+        commandId: command.id,
+        ownerTag: typeof body['client'] === 'string' ? body['client'] : undefined,
+        role: 'gemini_worker',
+        provider: 'gemini',
+        workerId: spec.agent,
+        configuredModel: spec.model ?? null,
+        configuredEffort: spec.reasoningEffort ?? null,
+        ...(workerSlot?.slotId ? { slotId: workerSlot.slotId } : {}),
+        tier: workerSlot?.tier ?? 'unknown',
+        promptSha256: command.dispatchedPromptSha256 ?? null,
+        state: 'send_intent'
+      });
+    }
     return [200, { ok: true, authorized: true }];
   });
 }
@@ -18082,7 +18702,9 @@ async function settleGeminiWorkerAck(
             : null);
         noteAppInvocationDispatched({
           conversationId: receipt.conversationId,
-          lineageCommandId: command.id,
+          scopeId: `cmd:${command.id}`,
+          lineageCommandId: `cmd:${command.id}`,
+          commandId: command.id,
           ownerTag: client,
           role: 'gemini_worker',
           provider: 'gemini',
@@ -18096,7 +18718,7 @@ async function settleGeminiWorkerAck(
           state: 'accepted'
         });
       } else if (receipt.outcome === 'terminal-failure') {
-        noteAppInvocationFailed(receipt.conversationId, command.id, 'gemini_worker', 'gemini');
+        noteAppInvocationFailed(receipt.conversationId, `cmd:${command.id}`, 'gemini_worker', 'gemini', command.id);
       }
     }
     return [200, receiptReply(receipt)];
@@ -24633,6 +25255,7 @@ function tidyCommands(): void {
   const pendingWorkers = new Set(pendingWorkerSpawns().map(worker => `${worker.runId}:${worker.id}`));
   const wakingWorkers = new Set(pendingWorkerRevivals().map(revival => `${revival.runId}:${revival.id}`));
   for (const command of [...commands]) {
+    if (ackSettlingCommandIds.has(command.id)) continue;
     const workerAgent = command.spec.type === 'worker' ? command.spec.agent : null;
     const owesGeminiReceipt = command.geminiDocument && !receiptFor(command.id) &&
       (geminiRevivalIntentPending(command) || revivalDeliveryProven(command));
@@ -25472,6 +26095,7 @@ export function resetBridgeForTests(): void {
   commands = [];
   commandReceipts = [];
   commandRetirementsAwaitingBroker.clear();
+  ackSettlingCommandIds.clear();
   commandWrites.clear();
   deliverDeferredByCommandWrite = false;
   deliverDepth = 0;
@@ -25545,6 +26169,18 @@ export function getSystemQuiescenceStatus(): SystemQuiescenceStatus {
   const storeHealth = getAllAuthoritativeStoreHealth();
   const allAuthoritativeStoresHealthy = Object.values(storeHealth).every((entry) => entry.healthy);
   const pendingConsumptionReconciliations = [...mcpBridgeCallRecords.values()].filter(recordHasPendingConsumption).length;
+  let pendingCustodyCount = 0;
+  for (const pending of mcpBridgePendingCompletions.values()) {
+    if (pending.provisionalRecord.deliveryWitness) {
+      pendingCustodyCount += 1;
+    }
+  }
+  let ambiguousCustodyCount = 0;
+  for (const overlay of mcpBridgeAmbiguousCompletionOverlays.values()) {
+    if (overlay.deliveryWitness) {
+      ambiguousCustodyCount += 1;
+    }
+  }
   const admittedParentRecords = mcpBridgeAdmittedKeys.size;
   const pendingFlightKeys = new Set<string>([
     ...mcpBridgePendingCompletions.keys(),
@@ -25582,6 +26218,8 @@ export function getSystemQuiescenceStatus(): SystemQuiescenceStatus {
     admittedParentRecords === 0 &&
     pendingCompletionFlights === 0 &&
     pendingConsumptionReconciliations === 0 &&
+    pendingCustodyCount === 0 &&
+    ambiguousCustodyCount === 0 &&
     inFlightAuthorityOperations === 0 &&
     writerLanesIdle
   );
@@ -25603,6 +26241,8 @@ export function getSystemQuiescenceStatus(): SystemQuiescenceStatus {
     admittedParentRecords,
     pendingCompletionFlights,
     pendingConsumptionReconciliations,
+    pendingCustodyCount,
+    ambiguousCustodyCount,
     inFlightAuthorityOperations,
     writerLanesIdle,
     pinnedPriorKeys: bq.pinnedPriorKeys,
@@ -25649,7 +26289,8 @@ export function getOperatorRecoverySnapshot(): OperatorRecoverySnapshot {
     goalSends: listUnresolvedGoalSendIntents(),
     pendingConsumptions,
     storeHealth,
-    watermarkCapacity: getWatermarkCapacityDiagnostics()
+    watermarkCapacity: getWatermarkCapacityDiagnostics(),
+    capturedAt: Date.now()
   };
 }
 
@@ -25675,9 +26316,9 @@ export async function setOperatorAdmissionsPausedNow(
   return getOperatorRecoverySnapshot();
 }
 
-export async function reconcileOperatorPendingConsumptionsNow(): Promise<{ reconciled: number; remaining: number }> {
-  // Gate FP-E1: Never swallow ledger restore/validation errors or silently return zero on corrupt stores.
-  // Allow recovery reconciliation when a store is `persistence_ambiguous` so reconciliation can flush and heal it.
+export async function reconcileOperatorPendingConsumptionsNow(): Promise<OperatorConsumptionReconciliationResult> {
+  // Gate FP-E1 / FA-06: Never swallow ledger restore/validation errors or claim completion while
+  // ambiguous custody, provisional in-flight custody, or unhealthy authoritative stores remain.
   await ensureMcpBridgeLedger();
   const hardCorrupt = (status: AuthoritativeStoreHealthStatus): boolean =>
     status === 'unreadable' || status === 'malformed' || status === 'not_loaded';
@@ -25689,7 +26330,56 @@ export async function reconcileOperatorPendingConsumptionsNow(): Promise<{ recon
     const storesCheck = checkRequiredAuthoritativeStoresHealthy();
     throw new Error(storesCheck.reason ?? 'authoritative_store_unhealthy');
   }
+  // Never prematurely consume provisional or ambiguous delivery custody overlays (Gate FP-A5);
+  // reconcile strictly committed parent delivery witnesses and report full custody/store status honestly.
   const res = await reconcileAllPendingDeliveryWitnessesNow();
+  const quiescence = getSystemQuiescenceStatus();
+  const committedPendingRemaining = quiescence.pendingConsumptionReconciliations;
+  const pendingCustodyCount = quiescence.pendingCustodyCount ?? 0;
+  const ambiguousCustodyCount = quiescence.ambiguousCustodyCount ?? 0;
+  const allAuthoritativeStoresHealthy = quiescence.allAuthoritativeStoresHealthy === true;
+  const remaining = Math.max(res.pending, committedPendingRemaining);
+  const completed = Boolean(
+    remaining === 0 &&
+    committedPendingRemaining === 0 &&
+    pendingCustodyCount === 0 &&
+    ambiguousCustodyCount === 0 &&
+    allAuthoritativeStoresHealthy
+  );
+
+  let blocker: string | null = null;
+  let prerequisites: string | null = null;
+  if (!completed) {
+    if (ambiguousCustodyCount > 0) {
+      blocker = 'ambiguous_custody_unresolved';
+      prerequisites =
+        'Verify disk health for state/mcp-bridge-calls.json, pause admissions, and flush/commit the parent ledger or restart GemForge before retrying reconciliation.';
+    } else if (!allAuthoritativeStoresHealthy) {
+      const unhealthy = checkRequiredAuthoritativeStoresHealthy();
+      blocker = 'authoritative_stores_unhealthy';
+      prerequisites =
+        `Repair or flush unhealthy authoritative store (${unhealthy.store ?? 'unknown'}:${unhealthy.status ?? 'unhealthy'}) until all required authoritative stores report healthy.`;
+    } else if (pendingCustodyCount > 0) {
+      blocker = 'pending_custody_in_flight';
+      prerequisites =
+        'Wait for in-flight parent ledger completion writes to commit to disk, then retry reconciliation.';
+    } else {
+      blocker = 'committed_consumption_pending';
+      prerequisites =
+        'Ensure the owning swarm run and local session history are loaded and writable, then retry reconciliation to consume remaining delivered reports.';
+    }
+  }
+
   changed();
-  return { reconciled: res.reconciled, remaining: res.pending };
+  return {
+    reconciled: res.reconciled,
+    remaining,
+    committedPendingRemaining,
+    pendingCustodyCount,
+    ambiguousCustodyCount,
+    allAuthoritativeStoresHealthy,
+    completed,
+    blocker,
+    prerequisites
+  };
 }

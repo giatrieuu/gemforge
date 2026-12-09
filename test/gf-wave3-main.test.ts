@@ -844,7 +844,7 @@ describe('Wave 3 Track 2: Main boot speed, AGY latency/fixes, RAM eviction, disk
         primeConversationId: geminiPrime,
         startedAt: now,
         agents: [
-          { info: { id: 'prime', role: 'prime', label: 'Prime', provider: 'gemini', conversationId: geminiPrime, state: 'working', revivable: false, pending: 0, awaitingAck: 0, contextTokens: 0, model: null, reasoningEffort: null, lastSeenAt: now, runId, primeConversationId: geminiPrime }, queue: [] },
+          { info: { id: 'prime', role: 'prime', label: 'Prime', provider: 'gemini', conversationId: geminiPrime, state: 'active', revivable: false, pending: 0, awaitingAck: 0, contextTokens: 0, model: null, reasoningEffort: null, lastSeenAt: now, runId, primeConversationId: geminiPrime }, queue: [] },
           { info: { id: 'worker-1', role: 'worker', label: 'Worker 1', provider: 'gemini', conversationId: geminiWorker, state: 'sleeping', revivable: true, pending: 0, awaitingAck: 0, contextTokens: 0, model: 'neon', reasoningEffort: 'high', lastSeenAt: now, sleptAt: now, runId, primeConversationId: geminiPrime }, queue: [] }
         ]
       }],

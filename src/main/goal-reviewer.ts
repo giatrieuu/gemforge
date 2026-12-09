@@ -10,7 +10,6 @@
  * the hold ends with the reviewer's answer or that limit, whichever comes first.
  */
 
-import { randomUUID } from 'node:crypto';
 import type { AgentInfo, SessionEvent, SessionSummary } from '../shared/session.js';
 import type { GoalMode } from '../shared/types.js';
 import { normalizeChatProvider, type ChatProvider } from '../shared/chat-provider.js';
@@ -134,6 +133,8 @@ export type DraftReview = { text: string } | { timedOut: true } | { unavailable:
 interface ReviewTelemetryContext {
   invocationAttemptId: string;
   lineageCommandId: string;
+  commandId?: string;
+  generationSeq?: number;
   conversationId: string;
   sessionId: string;
   provider: TelemetryProvider;
@@ -153,9 +154,74 @@ interface ReviewRow {
   askedAt: number;
   workerId: string | null;
   telemetry?: ReviewTelemetryContext;
+  timeoutDecisionRecorded?: boolean;
 }
 /** The step each Goal chat's reviewer was last asked about. In memory: after a restart Goal just goes on. */
 const reviews = new Map<string, ReviewRow>();
+/** Monotonic per-step attempt counter so retries of the same `(conversationId, turnId)` keep distinct stable attempt IDs. */
+const reviewAttemptSeqByStep = new Map<string, number>();
+const MAX_REVIEW_ATTEMPT_SEQ_KEYS = 512;
+
+function nextReviewAttemptSeq(conversationId: string, turnId: string): number {
+  const key = `${conversationId}\0${turnId}`;
+  const next = (reviewAttemptSeqByStep.get(key) ?? 0) + 1;
+  reviewAttemptSeqByStep.delete(key);
+  reviewAttemptSeqByStep.set(key, next);
+  while (reviewAttemptSeqByStep.size > MAX_REVIEW_ATTEMPT_SEQ_KEYS) {
+    const oldest = reviewAttemptSeqByStep.keys().next().value;
+    if (oldest === undefined) break;
+    reviewAttemptSeqByStep.delete(oldest);
+  }
+  return next;
+}
+
+function buildReviewerAttemptId(parts: {
+  conversationId: string;
+  turnId: string;
+  workerId?: string | null;
+  attemptSeq: number;
+  generationSeq?: number | null;
+}): string {
+  const workerPart = parts.workerId?.trim() ? `:${parts.workerId.trim()}` : '';
+  const genPart =
+    typeof parts.generationSeq === 'number' && Number.isSafeInteger(parts.generationSeq) && parts.generationSeq >= 0
+      ? `:gen-${parts.generationSeq}`
+      : '';
+  return `reviewer:${parts.conversationId}:${parts.turnId}${workerPart}${genPart}:attempt-${parts.attemptSeq}`;
+}
+
+function normalizeReviewerTelemetryProvider(
+  provider: TelemetryProvider | ChatProvider | null | undefined
+): TelemetryProvider | undefined {
+  if (provider === 'gemini' || provider === 'chatgpt' || provider === 'local') return provider;
+  if (provider === 'agy') return 'local';
+  return undefined;
+}
+
+type AgentInfoWithRuntimeTelemetry = AgentInfo & {
+  observedModel?: string | null;
+  observedEffort?: string | null;
+  geminiSlotId?: string | null;
+  slotId?: string | null;
+  generationSeq?: number | null;
+};
+
+function extractWorkerOwnGeminiSlot(info: AgentInfo | null | undefined): string | undefined {
+  const ext = info as AgentInfoWithRuntimeTelemetry | null | undefined;
+  const raw = ext?.geminiSlotId ?? ext?.slotId;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
+
+function extractWorkerGenerationSeq(info: AgentInfo | null | undefined): number | undefined {
+  const ext = info as AgentInfoWithRuntimeTelemetry | null | undefined;
+  const raw = ext?.assignmentSeq ?? ext?.generationSeq;
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : undefined;
+}
+
+function extractWorkerCommandId(info: AgentInfo | null | undefined): string | undefined {
+  const raw = info?.activeCommandId;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
 
 function inferReviewerProvider(
   model: string | null | undefined,
@@ -169,6 +235,7 @@ function inferReviewerProvider(
       normalized === 'neon' ||
       normalized === 'hydrogen' ||
       normalized === 'carbon' ||
+      normalized === 'argon' ||
       normalized.startsWith('gemini') ||
       /^(?:pro|ultra|education)-g\d+-/.test(normalized)
     ) {
@@ -195,19 +262,20 @@ function emitReviewerLifecycle(
 ): void {
   try {
     const workerId = extra?.workerId ?? ctx.workerId;
+    const slotId = ctx.provider === 'gemini' && ctx.slotId ? ctx.slotId : undefined;
     recordInvocationLifecycle(
       {
         role: 'reviewer',
         state,
         provider: ctx.provider,
         sessionId: ctx.sessionId,
-        ...(ctx.slotId ? { slotId: ctx.slotId } : {}),
+        ...(slotId ? { slotId } : {}),
         ...(workerId ? { workerId } : {}),
         scopeId: ctx.conversationId,
         conversationId: ctx.conversationId,
         invocationAttemptId: ctx.invocationAttemptId,
         ...(extra?.canonicalTurnId ? { canonicalTurnId: extra.canonicalTurnId } : {}),
-        lineageCommandId: ctx.lineageCommandId,
+        lineageCommandId: ctx.commandId ?? ctx.lineageCommandId,
         ...(ctx.isRetry ? { isRetry: true } : {}),
         configuredModel: ctx.configuredModel,
         configuredEffort: ctx.configuredEffort,
@@ -223,12 +291,14 @@ function emitReviewerLifecycle(
 }
 
 function recordReviewerDecision(
-  kind: 'reviewer_busy_or_paused' | 'goal_pre_dispatch_rejected' | 'other',
+  kind: 'reviewer_busy_or_paused' | 'reviewer_cancelled_while_queued' | 'goal_pre_dispatch_rejected' | 'other',
   fields: {
     conversationId: string;
     sessionId: string;
     provider?: TelemetryProvider;
+    workerId?: string;
     lineageCommandId?: string;
+    invocationAttemptId?: string;
     reasonCode: string;
     observedAt?: number;
   }
@@ -241,7 +311,9 @@ function recordReviewerDecision(
         ...(fields.provider ? { provider: fields.provider } : {}),
         sessionId: fields.sessionId,
         conversationId: fields.conversationId,
+        ...(fields.workerId ? { workerId: fields.workerId } : {}),
         ...(fields.lineageCommandId ? { lineageCommandId: fields.lineageCommandId } : {}),
+        ...(fields.invocationAttemptId ? { invocationAttemptId: fields.invocationAttemptId } : {}),
         reasonCode: fields.reasonCode,
         ...(fields.observedAt !== undefined ? { observedAt: fields.observedAt } : {})
       },
@@ -252,24 +324,63 @@ function recordReviewerDecision(
   }
 }
 
+export interface ObserveReviewerAcceptedOptions {
+  observedAt?: number;
+  canonicalTurnId?: string;
+  observedModel?: string | null;
+  observedEffort?: string | null;
+  slotId?: string | null;
+  provider?: TelemetryProvider | ChatProvider | null;
+  commandId?: string | null;
+  generationSeq?: number | null;
+}
+
 /**
  * Records genuine provider/worker acceptance for an active queued reviewer attempt ONLY when
  * observable worker execution progress arrives (distinct from local broker queue admission).
+ * Applies exact reviewer provider, generation, command, and evidenced Gemini slot attribution.
  */
 export function observeReviewerAccepted(
   conversationId: string,
   workerId?: string,
-  options?: {
-    observedAt?: number;
-    canonicalTurnId?: string;
-    observedModel?: string | null;
-    observedEffort?: string | null;
-  }
+  options?: ObserveReviewerAcceptedOptions
 ): boolean {
   const row = reviews.get(conversationId);
   const ctx = row?.telemetry;
   if (!row || !ctx || !ctx.queued || ctx.settled) return false;
   if (workerId && row.workerId && row.workerId !== workerId) return false;
+
+  const incomingGen =
+    typeof options?.generationSeq === 'number' && Number.isSafeInteger(options.generationSeq) && options.generationSeq >= 0
+      ? options.generationSeq
+      : undefined;
+  if (incomingGen !== undefined && ctx.generationSeq !== undefined && incomingGen < ctx.generationSeq) {
+    return false;
+  }
+  if (incomingGen !== undefined) {
+    ctx.generationSeq = incomingGen;
+  }
+
+  const incomingProvider = normalizeReviewerTelemetryProvider(options?.provider);
+  if (incomingProvider) {
+    ctx.provider = incomingProvider;
+  }
+
+  const incomingSlot = typeof options?.slotId === 'string' && options.slotId.trim() ? options.slotId.trim() : undefined;
+  if (ctx.provider === 'gemini') {
+    if (incomingSlot) {
+      ctx.slotId = incomingSlot;
+    }
+  } else {
+    delete ctx.slotId;
+  }
+
+  const incomingCommandId =
+    typeof options?.commandId === 'string' && options.commandId.trim() ? options.commandId.trim() : undefined;
+  if (incomingCommandId) {
+    ctx.commandId = incomingCommandId;
+  }
+
   const observedAt = options?.observedAt ?? Date.now();
   ctx.acceptedObserved = true;
   emitReviewerLifecycle(ctx, 'accepted', observedAt, {
@@ -285,13 +396,51 @@ function settleRowTelemetry(
   row: ReviewRow,
   state: InvocationLifecycleState,
   observedAt: number,
-  info?: AgentInfo | null
+  info?: AgentInfo | null,
+  preDispatchReasonCode = 'reviewer_cancelled_while_queued'
 ): void {
   const ctx = row.telemetry;
   if (!ctx || !ctx.queued || ctx.settled) return;
   ctx.settled = true;
+
+  // Counterexample E: A reviewer still strictly queued (never dispatched/accepted AND no terminal
+  // result produced) must NEVER emit `'stopped'`/`'failed'`/`'unknown'` on `invocationAttemptId`;
+  // record a non-AI orchestration decision so actual AI invocation count remains 0.
+  const hasTerminalResult = state === 'terminal';
+  if (!ctx.acceptedObserved && !hasTerminalResult) {
+    recordReviewerDecision('reviewer_cancelled_while_queued', {
+      conversationId: ctx.conversationId,
+      sessionId: ctx.sessionId,
+      provider: ctx.provider,
+      workerId: info?.id ?? row.workerId ?? undefined,
+      lineageCommandId: ctx.commandId ?? ctx.lineageCommandId,
+      invocationAttemptId: ctx.invocationAttemptId,
+      reasonCode: preDispatchReasonCode,
+      observedAt
+    });
+    return;
+  }
+
+  // Counterexample F: Update provider/command/slot strictly from reviewer worker's own evidence.
+  const workerProvider = normalizeReviewerTelemetryProvider(info?.provider);
+  if (workerProvider) {
+    ctx.provider = workerProvider;
+  }
+  const workerCommandId = extractWorkerCommandId(info);
+  if (workerCommandId && !ctx.commandId) {
+    ctx.commandId = workerCommandId;
+  }
+  const observed = info as AgentInfoWithRuntimeTelemetry | null | undefined;
+  if (ctx.provider === 'gemini') {
+    const workerSlot = extractWorkerOwnGeminiSlot(info);
+    if (workerSlot && !ctx.slotId) {
+      ctx.slotId = workerSlot;
+    }
+  } else {
+    delete ctx.slotId;
+  }
+
   // Never copy configured `info.model` / `info.reasoningEffort` into observedModel / observedEffort.
-  const observed = info as (AgentInfo & { observedModel?: string | null; observedEffort?: string | null }) | null | undefined;
   emitReviewerLifecycle(ctx, state, observedAt, {
     workerId: info?.id ?? row.workerId ?? undefined,
     observedModel: observed?.observedModel ?? 'unknown',
@@ -366,14 +515,10 @@ export async function startStepReview(input: { conversationId: string; sessionId
     }
     let skipForGeminiQuota = false;
     let sessionProvider: ChatProvider | null = null;
-    let sessionSlotId: string | undefined;
     if (useDefaultDeps) {
       const { getSession } = await import('./session/store.js');
       const session = await getSession(sessionId).catch(() => null);
       sessionProvider = session ? normalizeChatProvider(session.provider) : null;
-      sessionSlotId = session
-        ? (session.geminiConversationSlots?.[conversationId] ?? session.geminiSlotId ?? undefined)
-        : undefined;
       if (sessionProvider === 'gemini') {
         skipForGeminiQuota = isActiveGeminiQuotaCritical(session, resolvedDeps.now());
       }
@@ -407,7 +552,6 @@ export async function startStepReview(input: { conversationId: string; sessionId
     const caller: Caller = { conversationId, sessionId, setupProfileId: settings.profileId };
     const started = resolvedDeps.now();
     const lineageCommandId = `goal-review:${conversationId}:${turnId}`;
-    let attemptIndex = 0;
     for (;;) {
       if (reviews.get(conversationId) !== row) return 'failed';
       if (isAdmissionsPaused()) {
@@ -435,20 +579,7 @@ export async function startStepReview(input: { conversationId: string; sessionId
         reviews.delete(conversationId);
         return 'busy';
       }
-      const attemptCtx: ReviewTelemetryContext = {
-        invocationAttemptId: randomUUID(),
-        lineageCommandId,
-        conversationId,
-        sessionId,
-        provider: inferReviewerProvider(model, current?.provider, sessionProvider),
-        ...(sessionSlotId ? { slotId: sessionSlotId } : {}),
-        isRetry: attemptIndex > 0,
-        configuredModel: model ?? current?.model ?? 'unknown',
-        configuredEffort: current?.reasoningEffort ?? 'unknown',
-        queued: false,
-        acceptedObserved: false,
-        settled: false
-      };
+      const estimatedProvider = inferReviewerProvider(model, current?.provider, sessionProvider);
       try {
         if (current && current.state === 'sleeping' && current.revivable !== false && (current.model ?? null) === model) {
           await resolvedDeps.wake(caller, current.id, brief);
@@ -456,17 +587,70 @@ export async function startStepReview(input: { conversationId: string; sessionId
         } else {
           row.workerId = await resolvedDeps.spawn(caller, brief, model);
         }
-        attemptIndex += 1;
-        attemptCtx.workerId = row.workerId ?? undefined;
-        attemptCtx.queued = true;
+        const postStartInfo = resolvedDeps.reviewer(conversationId);
+        const freshWorkerInfo = postStartInfo && postStartInfo.id === row.workerId ? postStartInfo : null;
+        const resolvedProvider = inferReviewerProvider(
+          model,
+          freshWorkerInfo?.provider ?? current?.provider,
+          sessionProvider
+        );
+        const workerGenSeq = extractWorkerGenerationSeq(freshWorkerInfo ?? current);
+        const workerCommandId = extractWorkerCommandId(freshWorkerInfo ?? current);
+        // Counterexample F: NEVER copy Prime's Gemini slot onto a reviewer. Only attach a slot
+        // when provider === 'gemini' AND evidenced on the reviewer worker itself.
+        const workerOwnSlotId =
+          resolvedProvider === 'gemini' ? extractWorkerOwnGeminiSlot(freshWorkerInfo ?? current) : undefined;
+        const attemptSeq = nextReviewAttemptSeq(conversationId, turnId);
+        const attemptCtx: ReviewTelemetryContext = {
+          invocationAttemptId: buildReviewerAttemptId({
+            conversationId,
+            turnId,
+            workerId: row.workerId,
+            attemptSeq,
+            generationSeq: workerGenSeq
+          }),
+          lineageCommandId,
+          ...(workerCommandId ? { commandId: workerCommandId } : {}),
+          ...(workerGenSeq !== undefined ? { generationSeq: workerGenSeq } : {}),
+          conversationId,
+          sessionId,
+          provider: resolvedProvider,
+          ...(workerOwnSlotId ? { slotId: workerOwnSlotId } : {}),
+          workerId: row.workerId ?? undefined,
+          isRetry: attemptSeq > 1,
+          configuredModel: model ?? freshWorkerInfo?.model ?? current?.model ?? 'unknown',
+          configuredEffort: freshWorkerInfo?.reasoningEffort ?? current?.reasoningEffort ?? 'unknown',
+          queued: true,
+          acceptedObserved: false,
+          settled: false
+        };
         row.telemetry = attemptCtx;
         // Goal stopped while the reviewer was being started: the stop could not cancel it yet, so this does.
         if (reviews.get(conversationId) !== row) {
           const info = resolvedDeps.reviewer(conversationId);
           if (info && info.id === row.workerId && occupiesSlot(info.state)) await resolvedDeps.cancel(info);
-          settleRowTelemetry(row, 'stopped', resolvedDeps.now(), info);
+          settleRowTelemetry(row, 'stopped', resolvedDeps.now(), info, 'goal_stopped_while_starting');
           logInfo(`goal review: Goal stopped in ${conversationId} while ${row.workerId} was being asked; its review was cancelled, its chat stays`);
           return 'failed';
+        }
+        if (useDefaultDeps && attemptCtx.provider === 'gemini' && !attemptCtx.slotId && freshWorkerInfo?.conversationId) {
+          const { findSessionByConversation } = await import('./session/store.js');
+          const workerSession = await findSessionByConversation(freshWorkerInfo.conversationId, { requireUnique: true }).catch(() => null);
+          const boundWorkerSlot = workerSession
+            ? (workerSession.geminiConversationSlots?.[freshWorkerInfo.conversationId] ??
+               (workerSession.conversationId === freshWorkerInfo.conversationId ? workerSession.geminiSlotId : undefined) ??
+               undefined)
+            : undefined;
+          if (boundWorkerSlot) {
+            attemptCtx.slotId = boundWorkerSlot;
+          }
+          if (reviews.get(conversationId) !== row) {
+            const info = resolvedDeps.reviewer(conversationId);
+            if (info && info.id === row.workerId && occupiesSlot(info.state)) await resolvedDeps.cancel(info);
+            settleRowTelemetry(row, 'stopped', resolvedDeps.now(), info, 'goal_stopped_while_starting');
+            logInfo(`goal review: Goal stopped in ${conversationId} while ${row.workerId} was being asked; its review was cancelled, its chat stays`);
+            return 'failed';
+          }
         }
         row.askedAt = resolvedDeps.now();
         // Broker spawn/wake only queues local work — emit `'queued'` (NOT `'accepted'`) until
@@ -480,7 +664,7 @@ export async function startStepReview(input: { conversationId: string; sessionId
           recordReviewerDecision('reviewer_busy_or_paused', {
             conversationId,
             sessionId,
-            provider: attemptCtx.provider,
+            provider: estimatedProvider,
             lineageCommandId,
             reasonCode: 'no_free_slot',
             observedAt: resolvedDeps.now()
@@ -496,7 +680,7 @@ export async function startStepReview(input: { conversationId: string; sessionId
         recordReviewerDecision('goal_pre_dispatch_rejected', {
           conversationId,
           sessionId,
-          provider: attemptCtx.provider,
+          provider: estimatedProvider,
           lineageCommandId,
           reasonCode: 'reviewer_spawn_failed',
           observedAt: resolvedDeps.now()
@@ -505,7 +689,7 @@ export async function startStepReview(input: { conversationId: string; sessionId
       }
     }
   } catch (error) {
-    settleRowTelemetry(row, 'failed', resolvedDeps.now());
+    settleRowTelemetry(row, 'failed', resolvedDeps.now(), null, 'reviewer_start_error_while_queued');
     logWarn(`goal review: could not ask for a review of step ${turnId} in ${conversationId}: ${error instanceof Error ? error.message : String(error)}`);
     if (reviews.get(conversationId) === row) reviews.delete(conversationId);
     return 'failed';
@@ -534,7 +718,18 @@ export function reviewForDraft(conversationId: string, turnId: string, deps: Pic
   // Still reading the step or waiting for a worker slot: startStepReview drops the row when it gives up.
   if (!row.workerId) {
     if (deps.now() - row.askedAt >= REVIEW_MAX_MS) {
-      settleRowTelemetry(row, 'failed', deps.now());
+      if (row.telemetry) {
+        settleRowTelemetry(row, 'failed', deps.now(), null, 'reviewer_timed_out_before_spawn');
+      } else if (!row.timeoutDecisionRecorded) {
+        row.timeoutDecisionRecorded = true;
+        recordReviewerDecision('reviewer_cancelled_while_queued', {
+          conversationId,
+          sessionId: row.sessionId,
+          lineageCommandId: `goal-review:${conversationId}:${turnId}`,
+          reasonCode: 'reviewer_timed_out_before_spawn',
+          observedAt: deps.now()
+        });
+      }
       return { timedOut: true };
     }
     return { pending: true };
@@ -547,20 +742,35 @@ export function reviewForDraft(conversationId: string, turnId: string, deps: Pic
   }
   // The reviewer stopped (failed, cleared, or slept) without answering this step: nothing more will come.
   if (!fresh || !occupiesSlot(info.state)) {
-    settleRowTelemetry(row, 'failed', deps.now(), info);
+    settleRowTelemetry(row, 'failed', deps.now(), info, 'reviewer_unavailable_while_queued');
     return { unavailable: true };
   }
   // Observable worker execution progress: transition queued -> accepted once the worker actually activates.
   if (fresh && info.state === 'active' && row.telemetry && row.telemetry.queued && !row.telemetry.settled && !row.telemetry.acceptedObserved) {
-    const observed = info as AgentInfo & { observedModel?: string | null; observedEffort?: string | null };
+    const observed = info as AgentInfoWithRuntimeTelemetry;
+    const workerProvider = normalizeReviewerTelemetryProvider(info.provider);
+    const effectiveProvider = workerProvider ?? row.telemetry.provider;
+    const workerSlot = effectiveProvider === 'gemini' ? extractWorkerOwnGeminiSlot(info) : undefined;
+    const workerCommandId = extractWorkerCommandId(info);
+    const workerGenSeq = extractWorkerGenerationSeq(info);
     observeReviewerAccepted(conversationId, info.id, {
       observedAt: deps.now(),
       observedModel: observed.observedModel ?? 'unknown',
-      observedEffort: observed.observedEffort ?? 'unknown'
+      observedEffort: observed.observedEffort ?? 'unknown',
+      ...(workerProvider ? { provider: workerProvider } : {}),
+      ...(workerSlot ? { slotId: workerSlot } : {}),
+      ...(workerCommandId ? { commandId: workerCommandId } : {}),
+      ...(workerGenSeq !== undefined ? { generationSeq: workerGenSeq } : {})
     });
   }
   if (deps.now() - row.askedAt >= REVIEW_MAX_MS) {
-    settleRowTelemetry(row, row.telemetry?.acceptedObserved ? 'unknown' : 'failed', deps.now(), info);
+    settleRowTelemetry(
+      row,
+      row.telemetry?.acceptedObserved ? 'unknown' : 'failed',
+      deps.now(),
+      info,
+      'reviewer_timed_out_while_queued'
+    );
     return { timedOut: true };
   }
   return { pending: true };
@@ -619,14 +829,17 @@ export async function cancelStepReview(
   reviews.delete(conversationId);
   const info = deps.reviewer(conversationId);
   const cancelAt = typeof deps.now === 'function' ? deps.now() : Date.now();
-  if (row) settleRowTelemetry(row, 'stopped', cancelAt, info);
+  if (row) settleRowTelemetry(row, 'stopped', cancelAt, info, 'goal_stopped_while_queued');
   if (!info || !occupiesSlot(info.state)) return false;
   await deps.cancel(info);
   logInfo(`goal review: Goal stopped in ${conversationId}; the review by ${info.id} was cancelled, its chat stays`);
   return true;
 }
 
-export function resetStepReviewsForTests(): void { reviews.clear(); }
+export function resetStepReviewsForTests(): void {
+  reviews.clear();
+  reviewAttemptSeqByStep.clear();
+}
 
 function defaultDeps(): StepReviewDeps {
   return {

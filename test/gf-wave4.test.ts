@@ -176,6 +176,7 @@ import {
   agentInfoForOwnedConversation,
   bindConversation,
   finishAgent,
+  getSwarmAuthorityStoreHealth,
   hasUnresolvedAgentRequestOwners,
   isWorkerConversation,
   onSwarmPersistNow,
@@ -1381,7 +1382,7 @@ describe('Wave 4.3 — Bridge ledger coalescing, Swarm O(1) indexes & sessionCon
     resetSwarm();
     expect(hasUnresolvedAgentRequestOwners()).toBe(false);
 
-    // Cross-run duplicate worker conversation is rejected during restoreSwarm (`occupiedWorkers` fence).
+    // Cross-run duplicate worker conversation fails closed during restoreSwarm (FA-02: `malformed`, preserving prior live runs).
     const dupWorkerRun = structuredClone(baseRun!);
     dupWorkerRun.runId = '44444444-4444-4444-8444-444444444498';
     dupWorkerRun.primeConversationId = '44444444-4444-4444-8444-444444444499';
@@ -1396,7 +1397,13 @@ describe('Wave 4.3 — Bridge ledger coalescing, Swarm O(1) indexes & sessionCon
       activeRuns: [structuredClone(baseRun!), dupWorkerRun]
     };
     resetAgentsForTests();
+    restoreSwarm(snapBeforeRetire);
     restoreSwarm(dupWorkerSnapshot);
+    expect(getSwarmAuthorityStoreHealth()).toMatchObject({
+      status: 'malformed',
+      healthy: false,
+      reason: 'conflicting_worker_conversation'
+    });
     expect(agentForOwnedConversation(workerConv)).toBe(workerId);
     expect(agentForOwnedConversation(dupWorkerRun.primeConversationId)).toBeNull();
     expect(isWorkerConversation(workerConv)).toBe(true);

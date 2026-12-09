@@ -887,33 +887,458 @@ function validRetiredWorkersSnapshotStrict(value: unknown): value is RetiredWork
   return true;
 }
 
-function validSwarmSnapshotStrict(value: unknown): value is SwarmSnapshot {
-  if (!isPlainRecord(value)) return false;
-  const version = value['version'];
-  if (version !== 4 && version !== 5 && version !== 6 && version !== 7) return false;
-  if (typeof value['savedAt'] !== 'number' || !Number.isFinite(value['savedAt']) || value['savedAt'] < 0) return false;
-  if (!Array.isArray(value['agents'])) return false;
-  if (value['activeRuns'] !== undefined) {
-    if (!Array.isArray(value['activeRuns'])) return false;
-    for (const run of value['activeRuns']) {
-      if (!isPlainRecord(run) || typeof run['runId'] !== 'string' || run['runId'].length === 0 || !Array.isArray(run['agents'])) {
-        return false;
+const VALID_AGENT_ROLES = new Set<string>(['prime', 'worker']);
+const VALID_AGENT_STATES = new Set<AgentState>([
+  'invited',
+  'active',
+  'detached',
+  'waking',
+  'sleeping',
+  'finished',
+  'failed'
+]);
+const VALID_REQUEST_OWNER_PATTERN = /^[a-z0-9_-]{1,100}$/i;
+
+function validateQueuedMessageEntry(
+  message: unknown,
+  seenMessageIds: Set<string>
+): { ok: true } | { ok: false; reason: string } {
+  if (!isPlainRecord(message)) return { ok: false, reason: 'invalid_queue_message_entry' };
+  const id = message['id'];
+  if (typeof id !== 'string' || id.trim().length === 0 || id.length > 200) {
+    return { ok: false, reason: 'invalid_queue_message_id' };
+  }
+  if (seenMessageIds.has(id)) {
+    return { ok: false, reason: 'duplicate_queue_message_id' };
+  }
+  seenMessageIds.add(id);
+  const from = message['from'];
+  const to = message['to'];
+  if (typeof from !== 'string' || from.trim().length === 0 || from.length > 128) {
+    return { ok: false, reason: 'invalid_queue_message_from' };
+  }
+  if (typeof to !== 'string' || to.trim().length === 0 || to.length > 128) {
+    return { ok: false, reason: 'invalid_queue_message_to' };
+  }
+  if (typeof message['text'] !== 'string') {
+    return { ok: false, reason: 'invalid_queue_message_text' };
+  }
+  const ts = message['time'] !== undefined ? message['time'] : message['at'];
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts < 0) {
+    return { ok: false, reason: 'invalid_queue_message_timestamp' };
+  }
+  if (
+    message['offeredAt'] !== undefined &&
+    message['offeredAt'] !== null &&
+    (typeof message['offeredAt'] !== 'number' || !Number.isFinite(message['offeredAt']) || message['offeredAt'] < 0)
+  ) {
+    return { ok: false, reason: 'invalid_queue_message_offered_at' };
+  }
+  if (
+    message['ackedAt'] !== undefined &&
+    message['ackedAt'] !== null &&
+    (typeof message['ackedAt'] !== 'number' || !Number.isFinite(message['ackedAt']) || message['ackedAt'] < 0)
+  ) {
+    return { ok: false, reason: 'invalid_queue_message_acked_at' };
+  }
+  if (
+    message['offers'] !== undefined &&
+    (typeof message['offers'] !== 'number' || !Number.isSafeInteger(message['offers']) || message['offers'] < 0)
+  ) {
+    return { ok: false, reason: 'invalid_queue_message_offers' };
+  }
+  if (
+    message['sourceAssignmentSeq'] !== undefined &&
+    (typeof message['sourceAssignmentSeq'] !== 'number' ||
+      !Number.isSafeInteger(message['sourceAssignmentSeq']) ||
+      message['sourceAssignmentSeq'] < 1)
+  ) {
+    return { ok: false, reason: 'invalid_queue_message_assignment_seq' };
+  }
+  if (
+    message['sourceCommandId'] !== undefined &&
+    message['sourceCommandId'] !== null &&
+    typeof message['sourceCommandId'] !== 'string'
+  ) {
+    return { ok: false, reason: 'invalid_queue_message_command_id' };
+  }
+  return { ok: true };
+}
+
+function validateGenerationReceiptsArray(receipts: unknown): { ok: true } | { ok: false; reason: string } {
+  if (!Array.isArray(receipts)) return { ok: false, reason: 'invalid_generation_receipts' };
+  for (const r of receipts) {
+    if (!isPlainRecord(r)) return { ok: false, reason: 'invalid_generation_receipt_entry' };
+    if (typeof r['workerId'] !== 'string' || r['workerId'].trim().length === 0 || r['workerId'].length > 128) {
+      return { ok: false, reason: 'invalid_generation_receipt_worker_id' };
+    }
+    if (typeof r['runId'] !== 'string' || r['runId'].trim().length === 0 || r['runId'].length > 128) {
+      return { ok: false, reason: 'invalid_generation_receipt_run_id' };
+    }
+    if (
+      typeof r['assignmentSeq'] !== 'number' ||
+      !Number.isSafeInteger(r['assignmentSeq']) ||
+      r['assignmentSeq'] < 1
+    ) {
+      return { ok: false, reason: 'invalid_generation_receipt_assignment_seq' };
+    }
+    if (typeof r['outcome'] !== 'string' || !VALID_GENERATION_OUTCOMES.has(r['outcome'] as WorkerGenerationOutcome)) {
+      return { ok: false, reason: 'invalid_generation_receipt_outcome' };
+    }
+    if (typeof r['closedAt'] !== 'number' || !Number.isFinite(r['closedAt']) || r['closedAt'] < 0) {
+      return { ok: false, reason: 'invalid_generation_receipt_closed_at' };
+    }
+    if (r['commandId'] !== undefined && r['commandId'] !== null && typeof r['commandId'] !== 'string') {
+      return { ok: false, reason: 'invalid_generation_receipt_command_id' };
+    }
+    if (r['finishReceiptId'] !== undefined && r['finishReceiptId'] !== null && typeof r['finishReceiptId'] !== 'string') {
+      return { ok: false, reason: 'invalid_generation_receipt_finish_id' };
+    }
+    if (r['reportId'] !== undefined && r['reportId'] !== null && typeof r['reportId'] !== 'string') {
+      return { ok: false, reason: 'invalid_generation_receipt_report_id' };
+    }
+    if (r['durable'] !== undefined && typeof r['durable'] !== 'boolean') {
+      return { ok: false, reason: 'invalid_generation_receipt_durable' };
+    }
+  }
+  return { ok: true };
+}
+
+function validateSerializedAgentEntry(
+  entry: unknown,
+  seenAgentIds: Set<string>,
+  seenMessageIds: Set<string>
+): { ok: true; info: Record<string, unknown> } | { ok: false; reason: string } {
+  if (!isPlainRecord(entry)) return { ok: false, reason: 'invalid_agent_entry' };
+  const info = entry['info'];
+  if (!isPlainRecord(info)) return { ok: false, reason: 'invalid_agent_info' };
+
+  const id = info['id'];
+  if (typeof id !== 'string' || id.trim().length === 0 || id.length > 128) {
+    return { ok: false, reason: 'invalid_agent_id' };
+  }
+  if (seenAgentIds.has(id)) {
+    return { ok: false, reason: 'duplicate_agent_id' };
+  }
+  seenAgentIds.add(id);
+
+  const role = info['role'];
+  if (typeof role !== 'string' || !VALID_AGENT_ROLES.has(role)) {
+    return { ok: false, reason: 'invalid_agent_role' };
+  }
+  if ((id === PRIME_ID) !== (role === 'prime')) {
+    return { ok: false, reason: 'mismatched_prime_role_id' };
+  }
+
+  const state = info['state'];
+  if (typeof state !== 'string' || !VALID_AGENT_STATES.has(state as AgentState)) {
+    return { ok: false, reason: 'invalid_agent_state' };
+  }
+
+  const provider = info['provider'];
+  if (provider !== undefined) {
+    const allowedAgyPrime = provider === 'agy' && role === 'prime' && id === PRIME_ID;
+    if (provider !== 'chatgpt' && provider !== 'gemini' && !allowedAgyPrime) {
+      return { ok: false, reason: 'invalid_agent_provider' };
+    }
+  }
+
+  const assignmentSeq = info['assignmentSeq'];
+  if (
+    assignmentSeq !== undefined &&
+    (typeof assignmentSeq !== 'number' || !Number.isSafeInteger(assignmentSeq) || assignmentSeq < 0)
+  ) {
+    return { ok: false, reason: 'invalid_agent_assignment_seq' };
+  }
+
+  const conv = info['conversationId'];
+  if (conv !== undefined && conv !== null) {
+    if (typeof conv !== 'string' || conv.trim().length === 0 || conv.length > 128) {
+      return { ok: false, reason: 'invalid_agent_conversation_id' };
+    }
+  }
+
+  if (
+    info['createdAt'] !== undefined &&
+    (typeof info['createdAt'] !== 'number' || !Number.isFinite(info['createdAt']) || info['createdAt'] < 0)
+  ) {
+    return { ok: false, reason: 'invalid_agent_created_at' };
+  }
+
+  if (
+    info['generationState'] !== undefined &&
+    (typeof info['generationState'] !== 'string' ||
+      !VALID_GENERATION_STATES.has(info['generationState'] as WorkerGenerationState))
+  ) {
+    return { ok: false, reason: 'invalid_agent_generation_state' };
+  }
+
+  if (
+    info['terminalClassification'] !== undefined &&
+    info['terminalClassification'] !== null &&
+    (typeof info['terminalClassification'] !== 'string' ||
+      !VALID_TERMINAL_CLASSIFICATIONS.has(info['terminalClassification'] as WorkerTerminalClassification))
+  ) {
+    return { ok: false, reason: 'invalid_agent_terminal_classification' };
+  }
+
+  if (info['generationReceipts'] !== undefined) {
+    const res = validateGenerationReceiptsArray(info['generationReceipts']);
+    if (!res.ok) return res;
+  }
+  if (info['workerGenerationReceipts'] !== undefined) {
+    const res = validateGenerationReceiptsArray(info['workerGenerationReceipts']);
+    if (!res.ok) return res;
+  }
+  if (entry['workerGenerationReceipts'] !== undefined) {
+    const res = validateGenerationReceiptsArray(entry['workerGenerationReceipts']);
+    if (!res.ok) return res;
+  }
+
+  const queue = entry['queue'];
+  if (!Array.isArray(queue)) return { ok: false, reason: 'invalid_agent_queue' };
+  for (const msg of queue) {
+    const res = validateQueuedMessageEntry(msg, seenMessageIds);
+    if (!res.ok) return res;
+  }
+  for (const extraQueueKey of ['messages', 'pendingMessages', 'outbox'] as const) {
+    if (entry[extraQueueKey] !== undefined) {
+      if (!Array.isArray(entry[extraQueueKey])) {
+        return { ok: false, reason: `invalid_agent_${extraQueueKey}` };
+      }
+      for (const msg of entry[extraQueueKey] as unknown[]) {
+        const res = validateQueuedMessageEntry(msg, seenMessageIds);
+        if (!res.ok) return res;
       }
     }
   }
-  if (value['dormantRuns'] !== undefined) {
-    if (!Array.isArray(value['dormantRuns'])) return false;
-    for (const run of value['dormantRuns']) {
-      if (!isPlainRecord(run) || !Array.isArray(run['agents'])) return false;
+
+  if (entry['deliveredMessageIds'] !== undefined) {
+    if (!Array.isArray(entry['deliveredMessageIds'])) {
+      return { ok: false, reason: 'invalid_delivered_message_ids' };
     }
+    for (const msgId of entry['deliveredMessageIds']) {
+      if (typeof msgId !== 'string' || msgId.trim().length === 0 || msgId.length > 200) {
+        return { ok: false, reason: 'invalid_delivered_message_id_entry' };
+      }
+    }
+  }
+
+  return { ok: true, info };
+}
+
+/**
+ * Pure nested semantic pre-validator for persisted `SwarmSnapshot` payloads (FA-02).
+ * Rejects structurally/semantically corrupt nested agents, queues, generation receipts,
+ * or conflicting cross-run ownership BEFORE clearing in-memory `runs`/`dormantRuns` or
+ * scheduling any disk write, while preserving supported v4–v7 optional/legacy fields.
+ */
+export function validateSwarmSnapshotSemanticStrict(
+  value: unknown
+): { ok: true; snapshot: SwarmSnapshot } | { ok: false; reason: string } {
+  if (!isPlainRecord(value)) return { ok: false, reason: 'invalid_swarm_envelope' };
+  const version = value['version'];
+  if (version !== 4 && version !== 5 && version !== 6 && version !== 7) {
+    return { ok: false, reason: 'unsupported_swarm_version' };
+  }
+  if (typeof value['savedAt'] !== 'number' || !Number.isFinite(value['savedAt']) || value['savedAt'] < 0) {
+    return { ok: false, reason: 'invalid_swarm_saved_at' };
+  }
+  if (!Array.isArray(value['agents'])) return { ok: false, reason: 'invalid_swarm_agents' };
+  if (value['activeRuns'] !== undefined && !Array.isArray(value['activeRuns'])) {
+    return { ok: false, reason: 'invalid_swarm_active_runs' };
+  }
+  if (value['dormantRuns'] !== undefined && !Array.isArray(value['dormantRuns'])) {
+    return { ok: false, reason: 'invalid_swarm_dormant_runs' };
   }
   if (value['managedRetiredConversations'] !== undefined) {
-    if (!Array.isArray(value['managedRetiredConversations'])) return false;
+    if (!Array.isArray(value['managedRetiredConversations'])) {
+      return { ok: false, reason: 'invalid_managed_retired_conversations' };
+    }
     for (const conv of value['managedRetiredConversations']) {
-      if (typeof conv !== 'string') return false;
+      if (typeof conv !== 'string' || conv.trim().length === 0 || conv.length > 512) {
+        return { ok: false, reason: 'invalid_managed_retired_conversation_entry' };
+      }
     }
   }
-  return true;
+  if (value['managedWorktreeCleanupOffers'] !== undefined) {
+    if (!Array.isArray(value['managedWorktreeCleanupOffers'])) {
+      return { ok: false, reason: 'invalid_managed_worktree_cleanup_offers' };
+    }
+    for (const offer of value['managedWorktreeCleanupOffers']) {
+      if (!isPlainRecord(offer)) {
+        return { ok: false, reason: 'invalid_managed_worktree_cleanup_offer_entry' };
+      }
+    }
+  }
+
+  // Validate top-level `agents` entries (v4/v5 sole run or v6/v7 compatibility projection).
+  const topSeenAgentIds = new Set<string>();
+  const topSeenMessageIds = new Set<string>();
+  const topInfos: Array<Record<string, unknown>> = [];
+  for (const entry of value['agents'] as unknown[]) {
+    const res = validateSerializedAgentEntry(entry, topSeenAgentIds, topSeenMessageIds);
+    if (!res.ok) return res;
+    topInfos.push(res.info);
+  }
+
+  const seenRunIds = new Set<string>();
+  const occupiedPrimes = new Set<string>();
+  const ordinaryPrimes = new Set<string>();
+  const occupiedRequests = new Set<string>();
+  const occupiedWorkers = new Set<string>();
+
+  const validateRunOwnership = (
+    run: Record<string, unknown>,
+    kind: 'active' | 'dormant'
+  ): { ok: true } | { ok: false; reason: string } => {
+    if (!Array.isArray(run['agents'])) {
+      return { ok: false, reason: `invalid_${kind}_run_agents` };
+    }
+    if (kind === 'active') {
+      if (typeof run['runId'] !== 'string' || run['runId'].trim().length === 0 || run['runId'].length > 128) {
+        return { ok: false, reason: 'invalid_active_run_id' };
+      }
+      if (seenRunIds.has(run['runId'])) {
+        return { ok: false, reason: 'duplicate_run_id' };
+      }
+      seenRunIds.add(run['runId']);
+    }
+    if (
+      run['startedAt'] !== undefined &&
+      (typeof run['startedAt'] !== 'number' || !Number.isFinite(run['startedAt']) || run['startedAt'] < 0)
+    ) {
+      return { ok: false, reason: `invalid_${kind}_run_started_at` };
+    }
+    if (
+      kind === 'dormant' &&
+      run['parkedAt'] !== undefined &&
+      (typeof run['parkedAt'] !== 'number' || !Number.isFinite(run['parkedAt']) || run['parkedAt'] < 0)
+    ) {
+      return { ok: false, reason: 'invalid_dormant_run_parked_at' };
+    }
+
+    const primeConvRaw = run['primeConversationId'];
+    if (primeConvRaw !== null && primeConvRaw !== undefined) {
+      if (typeof primeConvRaw !== 'string' || primeConvRaw.trim().length === 0 || primeConvRaw.length > 128) {
+        return { ok: false, reason: `invalid_${kind}_prime_conversation_id` };
+      }
+    }
+    const primeConv = typeof primeConvRaw === 'string' ? primeConvRaw : null;
+
+    const rawPrimeRequestId = version === 7 ? run['primeRequestId'] : undefined;
+    if (rawPrimeRequestId !== undefined && (typeof rawPrimeRequestId !== 'string' || !VALID_REQUEST_OWNER_PATTERN.test(rawPrimeRequestId))) {
+      return { ok: false, reason: `invalid_${kind}_prime_request_id` };
+    }
+    const primeRequestId = typeof rawPrimeRequestId === 'string' ? rawPrimeRequestId : undefined;
+
+    const rawLocalOwnerId = run['localOwnerId'];
+    if (rawLocalOwnerId !== undefined && !validLocalOwner(rawLocalOwnerId)) {
+      return { ok: false, reason: `invalid_${kind}_local_owner_id` };
+    }
+    const localOwnerId = typeof rawLocalOwnerId === 'string' ? rawLocalOwnerId : undefined;
+
+    if (localOwnerId !== undefined && (primeConv !== null || primeRequestId !== undefined)) {
+      return { ok: false, reason: `conflicting_${kind}_local_owner` };
+    }
+    if (!primeConv && !primeRequestId && !localOwnerId) {
+      return { ok: false, reason: `missing_${kind}_run_owner` };
+    }
+
+    const seenAgentIds = new Set<string>();
+    const seenMessageIds = new Set<string>();
+    const agentInfos: Array<Record<string, unknown>> = [];
+    for (const entry of run['agents'] as unknown[]) {
+      const res = validateSerializedAgentEntry(entry, seenAgentIds, seenMessageIds);
+      if (!res.ok) return res;
+      agentInfos.push(res.info);
+    }
+
+    const primeInfo = agentInfos.find((info) => info['id'] === PRIME_ID);
+    if (!primeInfo || primeInfo['role'] !== 'prime') {
+      return { ok: false, reason: `missing_${kind}_run_prime` };
+    }
+    const primeInfoConv = typeof primeInfo['conversationId'] === 'string' ? primeInfo['conversationId'] : null;
+    if (primeInfoConv !== primeConv) {
+      return { ok: false, reason: `mismatched_${kind}_prime_conversation_id` };
+    }
+
+    if (kind === 'dormant') {
+      for (const info of agentInfos) {
+        if (info['role'] === 'worker' && occupiesSlot(info['state'] as AgentState)) {
+          return { ok: false, reason: 'dormant_run_contains_live_worker' };
+        }
+      }
+      const dormantRunId = primeInfo['runId'];
+      if (typeof dormantRunId === 'string' && dormantRunId.trim().length > 0) {
+        if (seenRunIds.has(dormantRunId)) {
+          return { ok: false, reason: 'duplicate_run_id' };
+        }
+        seenRunIds.add(dormantRunId);
+      }
+    }
+
+    if (primeRequestId && occupiedRequests.has(primeRequestId)) {
+      return { ok: false, reason: 'duplicate_prime_request_id' };
+    }
+    if (primeConv) {
+      if (occupiedWorkers.has(primeConv)) {
+        return { ok: false, reason: 'conflicting_prime_worker_conversation' };
+      }
+      if ((version < 7 && occupiedPrimes.has(primeConv)) || (!primeRequestId && ordinaryPrimes.has(primeConv))) {
+        return { ok: false, reason: 'conflicting_active_prime_conversation' };
+      }
+    }
+
+    const localWorkers = new Set<string>();
+    for (const info of agentInfos) {
+      if (info['id'] === PRIME_ID) continue;
+      const wConv = typeof info['conversationId'] === 'string' ? info['conversationId'] : null;
+      if (!wConv) continue;
+      if (wConv === primeConv) {
+        return { ok: false, reason: 'worker_matches_prime_conversation' };
+      }
+      if (localWorkers.has(wConv) || occupiedWorkers.has(wConv) || occupiedPrimes.has(wConv)) {
+        return { ok: false, reason: 'conflicting_worker_conversation' };
+      }
+      localWorkers.add(wConv);
+    }
+
+    for (const wConv of localWorkers) occupiedWorkers.add(wConv);
+    if (primeConv) {
+      occupiedPrimes.add(primeConv);
+      if (!primeRequestId) ordinaryPrimes.add(primeConv);
+    }
+    if (primeRequestId) occupiedRequests.add(primeRequestId);
+    return { ok: true };
+  };
+
+  if (version >= 5 && value['dormantRuns'] !== undefined) {
+    for (const dormant of value['dormantRuns'] as unknown[]) {
+      if (!isPlainRecord(dormant)) return { ok: false, reason: 'invalid_dormant_run_entry' };
+      const res = validateRunOwnership(dormant, 'dormant');
+      if (!res.ok) return res;
+    }
+  }
+
+  if (version >= 6) {
+    if (value['activeRuns'] !== undefined) {
+      for (const activeRun of value['activeRuns'] as unknown[]) {
+        if (!isPlainRecord(activeRun)) return { ok: false, reason: 'invalid_active_run_entry' };
+        const res = validateRunOwnership(activeRun, 'active');
+        if (!res.ok) return res;
+      }
+    }
+  } else if (topInfos.length > 0 || (typeof value['runId'] === 'string' && value['runId'].length > 0)) {
+    const res = validateRunOwnership(value, 'active');
+    if (!res.ok) return res;
+  }
+
+  return { ok: true, snapshot: value as unknown as SwarmSnapshot };
+}
+
+export function validSwarmSnapshotStrict(value: unknown): value is SwarmSnapshot {
+  return validateSwarmSnapshotSemanticStrict(value).ok;
 }
 
 export function setPendingDeliveryWitnessReportIdsProvider(
@@ -8140,12 +8565,16 @@ export async function restoreSwarmAuthorityNow(): Promise<AuthoritativeStoreHeal
     );
     return getSwarmAuthorityStoreHealth();
   }
-  if (rawSwarm !== null && !validSwarmSnapshotStrict(rawSwarm)) {
-    setSwarmAuthorityStoreHealth('malformed', 'invalid_swarm_schema');
-    return getSwarmAuthorityStoreHealth();
+  if (rawSwarm !== null) {
+    const validatedSwarm = validateSwarmSnapshotSemanticStrict(rawSwarm);
+    if (!validatedSwarm.ok) {
+      setSwarmAuthorityStoreHealth('malformed', validatedSwarm.reason);
+      return getSwarmAuthorityStoreHealth();
+    }
+    rawSwarm = validatedSwarm.snapshot;
   }
   restoreRetiredWorkers(rawRetired);
-  restoreSwarm(rawSwarm);
+  restoreSwarm(rawSwarm as SwarmSnapshot | null);
   swarmExplicitlyRestored = true;
   setSwarmAuthorityStoreHealth(rawSwarm !== null || rawRetired !== null ? 'loaded_valid' : 'absent_empty', null);
   return getSwarmAuthorityStoreHealth();
@@ -8183,9 +8612,13 @@ export async function verifySwarmAuthorityStoreHealthNow(): Promise<Authoritativ
     );
     return getSwarmAuthorityStoreHealth();
   }
-  if (rawSwarm !== null && !validSwarmSnapshotStrict(rawSwarm)) {
-    setSwarmAuthorityStoreHealth('malformed', 'invalid_swarm_schema');
-    return getSwarmAuthorityStoreHealth();
+  if (rawSwarm !== null) {
+    const validatedSwarm = validateSwarmSnapshotSemanticStrict(rawSwarm);
+    if (!validatedSwarm.ok) {
+      setSwarmAuthorityStoreHealth('malformed', validatedSwarm.reason);
+      return getSwarmAuthorityStoreHealth();
+    }
+    rawSwarm = validatedSwarm.snapshot;
   }
   const memoryEmpty =
     runs.size === 0 &&
@@ -8194,7 +8627,7 @@ export async function verifySwarmAuthorityStoreHealthNow(): Promise<Authoritativ
     retiredManagedWorkerConversations.size === 0;
   if (!swarmExplicitlyRestored && memoryEmpty) {
     if (rawRetired !== null) restoreRetiredWorkers(rawRetired);
-    if (rawSwarm !== null) restoreSwarm(rawSwarm);
+    if (rawSwarm !== null) restoreSwarm(rawSwarm as SwarmSnapshot);
     swarmExplicitlyRestored = true;
   }
   if (
@@ -8557,9 +8990,13 @@ function serializeAgents(agents: Map<string, Agent>, includeUnpublished: boolean
  * handover interrupted by a restart is abandoned, and the prime stays where it was.
  */
 export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
-  if (snapshot !== null && (!isPlainRecord(snapshot) || !Array.isArray(snapshot.agents))) {
-    setSwarmAuthorityStoreHealth('malformed', 'invalid_swarm_schema');
-    return;
+  if (snapshot !== null) {
+    const validated = validateSwarmSnapshotSemanticStrict(snapshot);
+    if (!validated.ok) {
+      // FA-02: Never clear live runs/dormantRuns or overwrite disk when semantic validation fails!
+      setSwarmAuthorityStoreHealth('malformed', validated.reason);
+      return;
+    }
   }
   requestOwnerEpoch++;
   requestOwnerRecovery = null;

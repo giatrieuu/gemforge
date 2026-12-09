@@ -1914,7 +1914,11 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
       const session = row.sessionId ? await getSession(row.sessionId) : null;
       if (!companion || !session || !queuedAfterTurn({ ...companion, state: 'queued' }, session)) return false;
     }
-    await commit(current.map(entry => sameDelivery(row, entry) ? { ...entry, sendAuthorizedAt: Date.now() } : entry));
+    const authorizedAt = Date.now();
+    await commit(current.map(entry => sameDelivery(row, entry) ? { ...entry, sendAuthorizedAt: authorizedAt } : entry));
+    if (row.purpose === 'decision') {
+      try { decisionWaiters.get(row.id)?.observer?.onSendIntent?.({ ...row, sendAuthorizedAt: authorizedAt }); } catch { /* observation-only */ }
+    }
     // Recorder work is serialized independently and can arrive during the durable
     // claim write. Keep the spent claim, but never publish stale Send permission.
     if (row.recovery && !await recoveryCurrent(row)) return false;
@@ -3019,6 +3023,9 @@ export function claimBrowserInput(
     await transition(current, current.map((row) => row === entry ? claimed : row === companion ? { ...row,
       state: 'browser', owner, conversationId, offeredAt: claimed.offeredAt, requiresAuthorization, completedTurnId: claimed.completedTurnId } : row),
       entry.state === 'queued' && entry.automation && conversationId && entry.purpose !== 'decision' ? [claimed] : [], 'before-send');
+    if (claimed.purpose === 'decision') {
+      try { decisionWaiters.get(claimed.id)?.observer?.onClaimed?.(claimed); } catch { /* observation-only */ }
+    }
     if (!requiresAuthorization && completedTurnId && entry.sessionId && conversationId)
       await consumeGoalReplyForInputNow(conversationId, entry.sessionId, completedTurnId);
     logInfo(`input ${id}: browser claimed after ${Math.max(0, Date.now() - entry.createdAt)} ms`);
@@ -3140,6 +3147,9 @@ export function acknowledgeBrowserInput(id: string, owner: string, conversationI
       state: acknowledged.state, error: acknowledged.error, deliveredSessionId: acknowledged.deliveredSessionId,
       messageId: acknowledged.messageId, deliveredAt: acknowledged.deliveredAt } : row),
       entry.state !== 'cancelled' && (entry.opening || !entry.sessionId) && entry.automation && deliveredConversation && entry.purpose !== 'decision' ? [acknowledged] : [], 'after-send');
+    if (acknowledged.purpose === 'decision' && acknowledged.state === 'decision') {
+      try { decisionWaiters.get(acknowledged.id)?.observer?.onDispatched?.(acknowledged); } catch { /* observation-only */ }
+    }
     if (entry.completedTurnId && entry.sessionId && deliveredConversation)
       await consumeGoalReplyForInputNow(deliveredConversation, entry.sessionId, entry.completedTurnId);
     if (messageId && deliveredConversation && entry.state !== 'cancelled') await rememberOwnSent(entry, current, deliveredConversation, messageId);
@@ -3480,7 +3490,13 @@ export function failBrowserInput(id: string, owner: string, error: string, detai
     // Only the picker failed to confirm the helper's model: nothing was typed, so Goal may ask again
     // (on ChatGPT's current selection) instead of stopping for a person (2026-11-01, Mac log).
     const code = detail === 'model-unconfirmed' && entry.purpose === 'decision' ? 'goal_helper_model_unconfirmed' : 'goal_browser_send_failed';
-    decisionWaiters.get(id)?.reject(new Error(code + ': ' + error.slice(0, 200)));
+    const waiter = decisionWaiters.get(id);
+    if (entry.purpose === 'decision' && entry.sendAuthorizedAt === undefined && entry.deliveredAt === undefined) {
+      try {
+        waiter?.observer?.onClaimedWithoutSend?.(entry, detail === 'model-unconfirmed' ? 'goal_helper_model_unconfirmed' : error);
+      } catch { /* observation-only */ }
+    }
+    waiter?.reject(new Error(code + ': ' + error.slice(0, 200)));
     decisionWaiters.delete(id);
     return true;
   });
@@ -3509,16 +3525,44 @@ export function failInputsForDeletedConversation(conversationId: string): Promis
     if (!ended.size) return 0;
     await commit(current.map(row => ended.has(row.id) ? { ...row, state: 'failed', owner: null, error: CONVERSATION_DELETED } : row));
     for (const id of ended) {
-      decisionWaiters.get(id)?.reject(new Error('goal_browser_send_failed: ' + CONVERSATION_DELETED));
+      const row = current.find(entry => entry.id === id);
+      const waiter = decisionWaiters.get(id);
+      if (row && row.purpose === 'decision' && row.state === 'browser' && row.sendAuthorizedAt === undefined && row.deliveredAt === undefined) {
+        try { waiter?.observer?.onClaimedWithoutSend?.(row, 'conversation_deleted'); } catch { /* observation-only */ }
+      }
+      waiter?.reject(new Error('goal_browser_send_failed: ' + CONVERSATION_DELETED));
       decisionWaiters.delete(id);
     }
     return ended.size;
   });
 }
 
+/** Strictly passive observation callbacks for browser decision queue/dispatch telemetry. */
+export interface BrowserDecisionLifecycleObserver {
+  /** Fired right after local admission commits the queued decision row (`state: 'queued'`). */
+  onAdmitted?: (entry: Readonly<InputEntry>) => void;
+  /** Alias for `onAdmitted`. */
+  onQueued?: (entry: Readonly<InputEntry>) => void;
+  /** Fired when a browser document claims the queued decision row (`state: 'browser'`). */
+  onClaimed?: (entry: Readonly<InputEntry>) => void;
+  /** Fired when a claimed decision fails cleanly BEFORE native Send was attempted. */
+  onClaimedWithoutSend?: (entry: Readonly<InputEntry>, reason: string) => void;
+  /** Fired when native Send is authorized (`sendAuthorizedAt` committed). */
+  onSendIntent?: (entry: Readonly<InputEntry>) => void;
+  /** Fired when the browser acknowledges delivery into the provider (`state: 'decision'`). */
+  onDispatched?: (entry: Readonly<InputEntry>) => void;
+  /** Fired when partial/streaming or final provider output arrives. */
+  onAccepted?: (entry: Readonly<InputEntry>) => void;
+}
+
 // The browser is an alternative decision transport, using this same exclusive outbox.
 // A timeout cancels authority; late answers cannot become messages in the source chat.
-const decisionWaiters = new Map<string, { resolve: (text: string) => void; reject: (reason: unknown) => void; publish?: (text: string) => void }>();
+const decisionWaiters = new Map<string, {
+  resolve: (text: string) => void;
+  reject: (reason: unknown) => void;
+  publish?: (text: string) => void;
+  observer?: BrowserDecisionLifecycleObserver;
+}>();
 /** Presentation only, fenced by the same exact decision claim as its eventual answer. */
 export async function publishBrowserDecision(id: string, owner: string, conversationId: string | null, text: string): Promise<boolean> {
   if (text.length > 8000) return false;
@@ -3526,6 +3570,7 @@ export async function publishBrowserDecision(id: string, owner: string, conversa
     row.conversationId === conversationId && ['browser', 'decision'].includes(row.state));
   const waiter = decisionWaiters.get(id);
   if (!entry || !waiter) return false;
+  try { waiter.observer?.onAccepted?.(entry); } catch { /* observation-only */ }
   waiter.publish?.(text); return true;
 }
 export async function requestBrowserDecision(text: string, signal: AbortSignal, options: {
@@ -3537,7 +3582,11 @@ export async function requestBrowserDecision(text: string, signal: AbortSignal, 
   publish?: (text: string) => void;
   /** ChatGPT took the prompt (exact receipt) and it ended without an answer. */
   onSentUnanswered?: () => void;
-} = {}): Promise<string> {
+  /** Passive hook fired strictly after local queue admission commits (`state: 'queued'`). */
+  onAdmitted?: (entry: Readonly<InputEntry>) => void;
+  /** Alias for `onAdmitted`. */
+  onQueued?: (entry: Readonly<InputEntry>) => void;
+} = {}, observer?: BrowserDecisionLifecycleObserver): Promise<string> {
   if (!text.trim() || text.length > MAX_CHATGPT_MESSAGE_CHARS) throw new Error('goal_context_too_large');
   signal.throwIfAborted();
   const id = randomUUID();
@@ -3545,7 +3594,7 @@ export async function requestBrowserDecision(text: string, signal: AbortSignal, 
   let rejectAnswer!: (reason: unknown) => void;
   const answer = new Promise<string>((resolve, reject) => { resolveAnswer = resolve; rejectAnswer = reject; });
   void answer.catch(() => undefined);
-  decisionWaiters.set(id, { resolve: resolveAnswer, reject: rejectAnswer, publish: options.publish });
+  decisionWaiters.set(id, { resolve: resolveAnswer, reject: rejectAnswer, publish: options.publish, observer });
   const cancel = () => {
     decisionWaiters.delete(id);
     rejectAnswer(new Error('goal_browser_cancelled'));
@@ -3600,6 +3649,10 @@ export async function requestBrowserDecision(text: string, signal: AbortSignal, 
       await commit(append(current, entry));
       return entry;
     });
+    try { options.onAdmitted?.(queued); } catch { /* observation-only */ }
+    try { options.onQueued?.(queued); } catch { /* observation-only */ }
+    try { observer?.onAdmitted?.(queued); } catch { /* observation-only */ }
+    try { observer?.onQueued?.(queued); } catch { /* observation-only */ }
     signal.throwIfAborted();
     await deliveryHooks?.wakeDecision?.(queued, signal);
     signal.throwIfAborted();
@@ -3632,6 +3685,9 @@ export function completeBrowserDecision(id: string, owner: string, response: str
     await commit(current.map((entry) => entry === row ? { ...entry, conversationId: conversationId ?? row.conversationId, state: 'sent', response } : entry));
     const waiter = decisionWaiters.get(id);
     if (!waiter) await commit((await load()).map((entry) => entry.id === id ? { ...entry, state: 'cancelled', response: undefined } : entry));
+    if (waiter) {
+      try { waiter.observer?.onAccepted?.({ ...row, conversationId: conversationId ?? row.conversationId, state: 'sent', response }); } catch { /* observation-only */ }
+    }
     waiter?.resolve(response);
     return !!waiter;
   });

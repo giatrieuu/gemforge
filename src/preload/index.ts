@@ -34,7 +34,7 @@ import type { PluginSnapshot, PluginInstallRequest, PluginConfigPatch } from '..
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { TurnFileChange } from '../main/session/turn-changes.js';
-import type { AppState, Capabilities, CommitFlow, CompanionDiagnostics, Config, Diagnosis, GhostBrowserStatus, LogEntry, OperatorRecoverySnapshot, ProjectMemoryView, SessionShiftBriefing, SettingsBackupChoice, SystemQuiescenceStatus, UsageLimitsIpcResponse } from '../shared/types.js';
+import type { AppState, Capabilities, CommitFlow, CompanionDiagnostics, Config, Diagnosis, GhostBrowserStatus, LogEntry, OperatorConsumptionReconciliationResult, OperatorRecoverySnapshot, ProjectMemoryView, SessionShiftBriefing, SettingsBackupChoice, SystemQuiescenceStatus, UsageLimitsIpcResponse } from '../shared/types.js';
 import type { SoundCue } from '../shared/sound-cues.js';
 import type { CommitState } from '../shared/project-git.js';
 import type { ScheduledRun } from '../main/scheduled-runs.js';
@@ -314,7 +314,7 @@ const api = {
   resolveUnknownGoalSend: (input: { conversationId: string; action: 'retry' | 'dismiss'; userConfirmedDuplicateRisk?: boolean }) =>
     call<{ ok: boolean; reason?: string }>('goal:resolveUnknown', input),
   reconcilePendingConsumption: () =>
-    call<{ reconciled: number; remaining: number }>('recovery:reconcileConsumption'),
+    call<OperatorConsumptionReconciliationResult>('recovery:reconcileConsumption'),
   getQuiescenceStatus: () => call<SystemQuiescenceStatus>('barrier:quiescenceStatus'),
   /** Codex's and Claude Code's usage from their logs here; `fresh` skips the 30-second cache. */
   getProviderUsage: (fresh = false) => call<ProviderUsage>('usage:providers', { fresh }),

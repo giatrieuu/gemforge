@@ -44,6 +44,8 @@ const MAX_RESTORE_SEEN_KEY_SCAN = MAX_SEEN_INVOCATION_KEYS * 4;
 
 export const INVOCATION_LIFECYCLE_STATES = [
   'queued',
+  'claimed',
+  'send_intent',
   'dispatched',
   'accepted',
   'terminal',
@@ -59,6 +61,8 @@ export const ORCHESTRATION_DECISION_KINDS = [
   'goal_pre_llm_stop',
   'goal_pre_dispatch_rejected',
   'reviewer_busy_or_paused',
+  'reviewer_cancelled_while_queued',
+  'claimed_without_send',
   'other'
 ] as const;
 export type OrchestrationDecisionKind = (typeof ORCHESTRATION_DECISION_KINDS)[number];
@@ -66,6 +70,7 @@ export type OrchestrationDecisionKind = (typeof ORCHESTRATION_DECISION_KINDS)[nu
 export const INVOCATION_LIFECYCLE_ORIGINS = [
   'app_dispatch',
   'manual_turn',
+  'unknown',
   'legacy'
 ] as const;
 export type InvocationLifecycleOrigin = (typeof INVOCATION_LIFECYCLE_ORIGINS)[number];
@@ -134,6 +139,8 @@ export interface InvocationObservationInput {
   role: TelemetryInvocationRole;
   observedAt?: number;
   state?: InvocationLifecycleState;
+  /** Optional explicit causal origin (`'unknown'` when causal proof between turn and attempt is unavailable). */
+  origin?: InvocationLifecycleOrigin;
   isRetry?: boolean;
   isStatusPolling?: boolean;
   provider?: TelemetryProvider;
@@ -235,6 +242,8 @@ export interface OrchestrationDecisionInput {
   taskId?: string;
   workerId?: string;
   lineageCommandId?: string;
+  /** Optional per-attempt identifier (one-way hashed) when recording pre-dispatch / claimed-without-send decisions. */
+  invocationAttemptId?: string;
   /** Safe closed reason code token (sanitized; never stores freeform prompts/paths/secrets). */
   reasonCode?: string | null;
 }
@@ -250,6 +259,7 @@ export interface TelemetryOrchestrationDecisionEvent {
   taskIdHash?: string;
   workerIdHash?: string;
   lineageCommandIdHash?: string;
+  attemptIdHash?: string;
   reasonCode?: string;
 }
 
@@ -324,6 +334,7 @@ export interface TelemetryDedupStatus {
 export interface TelemetryInvocationLifecycleSummary {
   totalUniqueInvocations: number;
   queuedCount: number;
+  claimedCount: number;
   byState: Record<InvocationLifecycleState, number>;
   byRole: Record<TelemetryInvocationRole, number>;
   byOrigin: Record<InvocationLifecycleOrigin, number>;
@@ -420,6 +431,7 @@ export interface TelemetrySnapshot {
   oldestRetainedAt: number | null;
   retainedSeenKeysCount: number;
   queuedCount: number;
+  claimedCount: number;
   events: TelemetryEvent[];
   orchestrationDecisions: TelemetryOrchestrationDecisionEvent[];
   decisionCounts: Record<OrchestrationDecisionKind, number>;
@@ -440,6 +452,7 @@ export interface TelemetrySummary {
   dedupHorizonTruncated: boolean;
   oldestRetainedAt: number | null;
   queuedCount: number;
+  claimedCount: number;
   decisionCounts: Record<OrchestrationDecisionKind, number>;
   invocations: TelemetryInvocationCounters;
   localVolume: TelemetryLocalVolumeMetrics;
@@ -459,6 +472,7 @@ interface PersistedTelemetryStore {
   seenInvocationKeys?: TelemetrySeenInvocationKey[];
   dedupHorizonTruncated?: boolean;
   eventRingEvicted?: boolean;
+  observationGapObserved?: boolean;
 }
 
 interface InternalEventEntry {
@@ -484,19 +498,26 @@ const MODEL_TOKEN_PATTERN = /^[a-z0-9][a-z0-9._/-]{0,63}$/i;
 const REASON_CODE_PATTERN = /^[a-z0-9][a-z0-9._:-]{0,63}$/i;
 const INVOCATION_ROLE_SET = new Set<string>(TELEMETRY_INVOCATION_ROLES);
 const LIFECYCLE_STATE_SET = new Set<string>(INVOCATION_LIFECYCLE_STATES);
+const LIFECYCLE_ORIGIN_SET = new Set<string>(INVOCATION_LIFECYCLE_ORIGINS);
 const ORCHESTRATION_DECISION_KIND_SET = new Set<string>(ORCHESTRATION_DECISION_KINDS);
 const EFFORT_SET = new Set<string>(TELEMETRY_EFFORTS);
 const PROVIDER_SET = new Set<string>(TELEMETRY_PROVIDERS);
 const QUOTA_TIER_SET = new Set<string>(TELEMETRY_QUOTA_TIERS);
 const LIFECYCLE_RANK: Record<InvocationLifecycleState, number> = {
   queued: 0,
-  dispatched: 1,
-  accepted: 2,
-  unknown: 3,
-  failed: 4,
-  stopped: 5,
-  terminal: 5
+  claimed: 1,
+  send_intent: 2,
+  dispatched: 3,
+  accepted: 4,
+  unknown: 5,
+  failed: 6,
+  stopped: 7,
+  terminal: 7
 };
+
+function isPreDispatchLifecycleState(state: InvocationLifecycleState | undefined): boolean {
+  return state === 'queued' || state === 'claimed';
+}
 const ENVELOPE_BASE_BYTES = Buffer.byteLength(
   JSON.stringify({
     version: TELEMETRY_SCHEMA_VERSION,
@@ -512,6 +533,7 @@ const SEEN_KEYS_FIELD_OVERHEAD_BYTES = Buffer.byteLength(',"seenInvocationKeys":
 const TRUNCATED_FIELD_OVERHEAD_BYTES = Buffer.byteLength(',"dedupHorizonTruncated":true', 'utf8');
 const DECISIONS_FIELD_OVERHEAD_BYTES = Buffer.byteLength(',"orchestrationDecisions":[]', 'utf8');
 const RING_EVICTED_FIELD_OVERHEAD_BYTES = Buffer.byteLength(',"eventRingEvicted":true', 'utf8');
+const OBSERVATION_GAP_FIELD_OVERHEAD_BYTES = Buffer.byteLength(',"observationGapObserved":true', 'utf8');
 
 const hashSchema = z.string().regex(HASH_PATTERN);
 const dedupKeySchema = z.string().regex(DEDUP_KEY_PATTERN);
@@ -553,6 +575,7 @@ const persistedOrchestrationDecisionSchema = z.object({
   taskIdHash: hashSchema.optional(),
   workerIdHash: hashSchema.optional(),
   lineageCommandIdHash: hashSchema.optional(),
+  attemptIdHash: hashSchema.optional(),
   reasonCode: reasonCodeSchema.optional()
 });
 
@@ -813,6 +836,14 @@ function parseOptionalLifecycleState(
   return { ok: true, value: value as InvocationLifecycleState };
 }
 
+function parseOptionalLifecycleOrigin(
+  value: unknown
+): { ok: true; value: InvocationLifecycleOrigin | undefined } | { ok: false } {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (typeof value !== 'string' || !LIFECYCLE_ORIGIN_SET.has(value)) return { ok: false };
+  return { ok: true, value: value as InvocationLifecycleOrigin };
+}
+
 function parseOptionalModelToken(
   value: unknown
 ): { ok: true; value: string | undefined } | { ok: false } {
@@ -871,6 +902,8 @@ function emptyDecisionCounts(): Record<OrchestrationDecisionKind, number> {
     goal_pre_llm_stop: 0,
     goal_pre_dispatch_rejected: 0,
     reviewer_busy_or_paused: 0,
+    reviewer_cancelled_while_queued: 0,
+    claimed_without_send: 0,
     other: 0
   };
 }
@@ -890,6 +923,7 @@ function cloneOrchestrationDecision(
   if (event.taskIdHash !== undefined) out.taskIdHash = event.taskIdHash;
   if (event.workerIdHash !== undefined) out.workerIdHash = event.workerIdHash;
   if (event.lineageCommandIdHash !== undefined) out.lineageCommandIdHash = event.lineageCommandIdHash;
+  if (event.attemptIdHash !== undefined) out.attemptIdHash = event.attemptIdHash;
   if (event.reasonCode !== undefined) out.reasonCode = event.reasonCode;
   return out;
 }
@@ -1223,7 +1257,8 @@ function estimatedStoreBytes(): number {
     (orchestrationDecisionEntries.length > 0 ? DECISIONS_FIELD_OVERHEAD_BYTES + totalDecisionBytes : 0) +
     (seenInvocationKeys.size > 0 ? SEEN_KEYS_FIELD_OVERHEAD_BYTES + totalSeenKeysBytes : 0) +
     (dedupHorizonTruncated ? TRUNCATED_FIELD_OVERHEAD_BYTES : 0) +
-    (eventRingEvicted ? RING_EVICTED_FIELD_OVERHEAD_BYTES : 0)
+    (eventRingEvicted ? RING_EVICTED_FIELD_OVERHEAD_BYTES : 0) +
+    (restoreCorruptionOrGapObserved ? OBSERVATION_GAP_FIELD_OVERHEAD_BYTES : 0)
   );
 }
 
@@ -1581,7 +1616,8 @@ function buildPersistedPayload(now: number): { store: PersistedTelemetryStore; s
       ...(decisions ? { orchestrationDecisions: decisions } : {}),
       ...(orderedKeys ? { seenInvocationKeys: orderedKeys } : {}),
       ...(dedupHorizonTruncated ? { dedupHorizonTruncated: true } : {}),
-      ...(eventRingEvicted ? { eventRingEvicted: true } : {})
+      ...(eventRingEvicted ? { eventRingEvicted: true } : {}),
+      ...(restoreCorruptionOrGapObserved ? { observationGapObserved: true } : {})
     };
     const serialized = JSON.stringify(store);
     const bytes = Buffer.byteLength(serialized, 'utf8');
@@ -1677,17 +1713,21 @@ function upsertInvocationEventInPlace(
   let changed = false;
 
   const prevState = target.lifecycleState ?? 'unknown';
-  const nextState = mergeLifecycleState(prevState, incoming.lifecycleState ?? 'unknown');
+  const incomingState = incoming.lifecycleState ?? 'unknown';
+  const nextState = mergeLifecycleState(prevState, incomingState);
+  const nonRegressing = LIFECYCLE_RANK[incomingState] >= LIFECYCLE_RANK[prevState];
   if (target.lifecycleState !== nextState) {
     target.lifecycleState = nextState;
     changed = true;
   }
   target.updatedAt = Math.max(target.updatedAt ?? target.observedAt, incoming.updatedAt ?? incoming.observedAt);
-  if ((!target.origin || (target.origin === 'manual_turn' && incoming.origin === 'app_dispatch')) && incoming.origin) {
-    if (target.origin !== incoming.origin) {
-      target.origin = incoming.origin;
-      changed = true;
-    }
+  const canUpgradeOrigin =
+    !target.origin ||
+    (incoming.origin === 'app_dispatch' && target.origin !== 'app_dispatch') ||
+    (incoming.origin === 'manual_turn' && (target.origin === 'unknown' || target.origin === 'legacy'));
+  if (incoming.origin && canUpgradeOrigin && target.origin !== incoming.origin) {
+    target.origin = incoming.origin;
+    changed = true;
   }
   if (!target.attemptIdHash && incoming.attemptIdHash) {
     target.attemptIdHash = incoming.attemptIdHash;
@@ -1697,19 +1737,33 @@ function upsertInvocationEventInPlace(
     target.canonicalTurnIdHash = incoming.canonicalTurnIdHash;
     changed = true;
   }
-  if (!target.lineageCommandIdHash && incoming.lineageCommandIdHash) {
+  if (
+    incoming.lineageCommandIdHash &&
+    (!target.lineageCommandIdHash || (nonRegressing && target.lineageCommandIdHash !== incoming.lineageCommandIdHash))
+  ) {
     target.lineageCommandIdHash = incoming.lineageCommandIdHash;
     changed = true;
   }
-  if ((!target.provider || target.provider === 'unknown') && incoming.provider && incoming.provider !== 'unknown') {
+  const canUpdateProvider =
+    incoming.provider &&
+    incoming.provider !== 'unknown' &&
+    (!target.provider || target.provider === 'unknown' || (isPreDispatchLifecycleState(prevState) && target.provider !== incoming.provider));
+  if (canUpdateProvider && incoming.provider) {
+    const providerSwitchedAwayFromGemini = target.provider === 'gemini' && incoming.provider !== 'gemini';
     target.provider = incoming.provider;
+    if (providerSwitchedAwayFromGemini && !incoming.slotIdHash && target.slotIdHash) {
+      delete target.slotIdHash;
+    }
     changed = true;
   }
   if ((!target.tier || target.tier === 'unknown') && incoming.tier && incoming.tier !== 'unknown') {
     target.tier = incoming.tier;
     changed = true;
   }
-  if (!target.slotIdHash && incoming.slotIdHash) {
+  if (
+    incoming.slotIdHash &&
+    (!target.slotIdHash || (nonRegressing && target.slotIdHash !== incoming.slotIdHash))
+  ) {
     target.slotIdHash = incoming.slotIdHash;
     changed = true;
   }
@@ -1819,6 +1873,7 @@ function recordInvocationLifecycleInternal(
   if (observedAt === null) return { event: null, changed: false, duplicate: false };
 
   const state = parseOptionalLifecycleState(own(input, 'state'));
+  const parsedOrigin = parseOptionalLifecycleOrigin(own(input, 'origin'));
   const isRetry = parseOptionalBoolean(own(input, 'isRetry'));
   const isStatusPolling = parseOptionalBoolean(own(input, 'isStatusPolling'));
   const provider = parseOptionalProvider(own(input, 'provider'));
@@ -1845,6 +1900,7 @@ function recordInvocationLifecycleInternal(
 
   if (
     !state.ok ||
+    !parsedOrigin.ok ||
     !isRetry.ok ||
     !isStatusPolling.ok ||
     !provider.ok ||
@@ -1874,6 +1930,7 @@ function recordInvocationLifecycleInternal(
 
   let dedupKey: string | undefined;
   let turnAliasKey: string | undefined;
+  const extraAliasKeys: string[] = [];
   let origin: InvocationLifecycleOrigin | undefined;
   let attemptIdHash: string | undefined;
   const canonicalTurnIdHash = rawCanonicalTurnId.value
@@ -1885,16 +1942,17 @@ function recordInvocationLifecycleInternal(
 
   const effectiveProvider: TelemetryProvider = provider.value ?? 'unknown';
   const convIdForTurn = rawConversationId.value ?? rawScopeId.value ?? rawSessionIdForScope.value ?? 'unknown';
+  let resolvedScopeId: string | undefined;
 
   if (rawAttemptId.value) {
-    const scopeId = rawScopeId.value ?? rawConversationId.value ?? rawSessionIdForScope.value ?? rawWorkerIdForScope.value ?? 'global';
+    resolvedScopeId = rawScopeId.value ?? rawConversationId.value ?? rawSessionIdForScope.value ?? rawWorkerIdForScope.value ?? 'global';
     dedupKey = computeAppInvocationDedupKey({
       provider: effectiveProvider,
       role,
-      scopeId,
+      scopeId: resolvedScopeId,
       invocationAttemptId: rawAttemptId.value
     });
-    origin = 'app_dispatch';
+    origin = parsedOrigin.value ?? 'app_dispatch';
     attemptIdHash = hashTelemetryId('attempt', rawAttemptId.value);
     if (rawCanonicalTurnId.value) {
       turnAliasKey = computeManualTurnDedupKey({
@@ -1924,13 +1982,16 @@ function recordInvocationLifecycleInternal(
       origin = 'app_dispatch';
     } else {
       dedupKey = exactTurnKey;
-      origin = 'manual_turn';
+      origin = parsedOrigin.value ?? 'manual_turn';
     }
+  } else if (parsedOrigin.value !== undefined) {
+    origin = parsedOrigin.value;
   }
 
   const isLifecycleTracked =
     dedupKey !== undefined ||
     state.value !== undefined ||
+    parsedOrigin.value !== undefined ||
     lineageCommandIdHash !== undefined ||
     configuredModel.value !== undefined ||
     configuredEffort.value !== undefined ||
@@ -1976,18 +2037,89 @@ function recordInvocationLifecycleInternal(
     const lifecycleState = event.lifecycleState ?? 'unknown';
     let coalescedOutOfOrderTurn = false;
 
-    // Out-of-order late binding: if a manual turn entry already existed under `turnAliasKey` before
-    // the app attempt linked them, coalesce it onto `dedupKey` so there is never a duplicate count.
+    // Resolve provider refinement on the exact same app `invocationAttemptId` (e.g. a pre-dispatch
+    // `'queued'`/`'claimed'` or `'unknown'`-provider record later refined to a concrete provider,
+    // or a follow-up update arriving with `'unknown'` provider for an existing concrete-provider attempt).
+    if (
+      rawAttemptId.value &&
+      resolvedScopeId &&
+      !invocationEntryByDedupKey.has(dedupKey) &&
+      !seenInvocationKeys.has(dedupKey)
+    ) {
+      const altProviders: TelemetryProvider[] =
+        effectiveProvider === 'unknown'
+          ? ['gemini', 'chatgpt', 'local']
+          : TELEMETRY_PROVIDERS.filter((p) => p !== effectiveProvider);
+      for (const altProvider of altProviders) {
+        const altKey = computeAppInvocationDedupKey({
+          provider: altProvider,
+          role,
+          scopeId: resolvedScopeId,
+          invocationAttemptId: rawAttemptId.value
+        });
+        const altEntry = invocationEntryByDedupKey.get(altKey);
+        const altSeen = seenInvocationKeys.get(altKey);
+        if (effectiveProvider === 'unknown') {
+          if (altEntry || altSeen) {
+            dedupKey = altSeen?.primaryKey ?? altKey;
+            event.dedupKey = dedupKey;
+            break;
+          }
+        } else if (altEntry) {
+          const altEv = altEntry.event as TelemetryInvocationEvent;
+          if (altProvider === 'unknown' || isPreDispatchLifecycleState(altEv.lifecycleState)) {
+            invocationEntryByDedupKey.delete(altKey);
+            altEv.dedupKey = dedupKey;
+            const nextBytes = measureBytes(altEv);
+            totalEventBytes = Math.max(0, totalEventBytes - altEntry.bytes + nextBytes);
+            altEntry.bytes = nextBytes;
+            invocationEntryByDedupKey.set(dedupKey, altEntry);
+            extraAliasKeys.push(altKey);
+            coalescedOutOfOrderTurn = true;
+            break;
+          }
+        } else if (altSeen && (altProvider === 'unknown' || isPreDispatchLifecycleState(altSeen.state))) {
+          extraAliasKeys.push(altKey);
+          break;
+        }
+      }
+    }
+
+    // Out-of-order late binding: if an unlinked turn entry already existed under `turnAliasKey`
+    // (including across `'unknown'` vs concrete provider asymmetry) before the app attempt linked
+    // them, coalesce it onto `dedupKey` so there is never a duplicate count.
     if (turnAliasKey && turnAliasKey !== dedupKey) {
-      const priorTurnEntry = invocationEntryByDedupKey.get(turnAliasKey);
-      if (priorTurnEntry) {
+      const candidateTurnKeys = [turnAliasKey];
+      if (rawCanonicalTurnId.value) {
+        const altTurnProviders: TelemetryProvider[] =
+          effectiveProvider === 'unknown' ? ['gemini', 'chatgpt', 'local'] : ['unknown'];
+        for (const altProvider of altTurnProviders) {
+          const altTurnKey = computeManualTurnDedupKey({
+            provider: altProvider,
+            role,
+            conversationId: convIdForTurn,
+            canonicalTurnId: rawCanonicalTurnId.value
+          });
+          if (altTurnKey !== dedupKey && altTurnKey !== turnAliasKey) {
+            candidateTurnKeys.push(altTurnKey);
+          }
+        }
+      }
+      for (const candidateTurnKey of candidateTurnKeys) {
+        const priorTurnEntry = invocationEntryByDedupKey.get(candidateTurnKey);
+        if (!priorTurnEntry) {
+          if (candidateTurnKey !== turnAliasKey && seenInvocationKeys.has(candidateTurnKey)) {
+            extraAliasKeys.push(candidateTurnKey);
+          }
+          continue;
+        }
         const existingAppEntry = invocationEntryByDedupKey.get(dedupKey);
         if (existingAppEntry && existingAppEntry !== priorTurnEntry) {
           upsertInvocationEventInPlace(existingAppEntry, priorTurnEntry.event as TelemetryInvocationEvent);
           removeEventEntry(priorTurnEntry);
           coalescedOutOfOrderTurn = true;
         } else if (!existingAppEntry) {
-          invocationEntryByDedupKey.delete(turnAliasKey);
+          invocationEntryByDedupKey.delete(candidateTurnKey);
           const targetEv = priorTurnEntry.event as TelemetryInvocationEvent;
           targetEv.dedupKey = dedupKey;
           targetEv.origin = 'app_dispatch';
@@ -1997,6 +2129,9 @@ function recordInvocationLifecycleInternal(
           priorTurnEntry.bytes = nextBytes;
           invocationEntryByDedupKey.set(dedupKey, priorTurnEntry);
           coalescedOutOfOrderTurn = true;
+        }
+        if (candidateTurnKey !== turnAliasKey) {
+          extraAliasKeys.push(candidateTurnKey);
         }
       }
     }
@@ -2008,7 +2143,12 @@ function recordInvocationLifecycleInternal(
       const seenPrimary = upsertSeenInvocationKey(dedupKey, mergedState, observedAt);
       let aliasChanged = false;
       if (turnAliasKey && turnAliasKey !== dedupKey) {
-        aliasChanged = upsertSeenInvocationKey(turnAliasKey, mergedState, observedAt, dedupKey).changed;
+        aliasChanged = upsertSeenInvocationKey(turnAliasKey, mergedState, observedAt, dedupKey).changed || aliasChanged;
+      }
+      for (const extraKey of extraAliasKeys) {
+        if (extraKey !== dedupKey) {
+          aliasChanged = upsertSeenInvocationKey(extraKey, mergedState, observedAt, dedupKey).changed || aliasChanged;
+        }
       }
       const changed = coalescedOutOfOrderTurn || eventChanged || seenPrimary.changed || aliasChanged;
       pruneAndEnforceBounds(referenceNow);
@@ -2019,14 +2159,22 @@ function recordInvocationLifecycleInternal(
       return { event: updated, changed, duplicate: !changed };
     }
 
-    const existingTombstone = seenInvocationKeys.get(dedupKey) ?? (turnAliasKey ? seenInvocationKeys.get(turnAliasKey) : undefined);
+    const existingTombstone =
+      seenInvocationKeys.get(dedupKey) ??
+      (turnAliasKey ? seenInvocationKeys.get(turnAliasKey) : undefined) ??
+      extraAliasKeys.map((k) => seenInvocationKeys.get(k)).find((v) => v !== undefined);
     if (existingTombstone) {
       // Previously seen invocation whose event rolled out of the ring while its tombstone
       // is still retained: advance tombstone monotonically without creating a duplicate count.
       const mergedPrimary = upsertSeenInvocationKey(dedupKey, mergeLifecycleState(existingTombstone.state, lifecycleState), observedAt);
       let aliasChanged = false;
       if (turnAliasKey && turnAliasKey !== dedupKey) {
-        aliasChanged = upsertSeenInvocationKey(turnAliasKey, mergedPrimary.entry.state, observedAt, dedupKey).changed;
+        aliasChanged = upsertSeenInvocationKey(turnAliasKey, mergedPrimary.entry.state, observedAt, dedupKey).changed || aliasChanged;
+      }
+      for (const extraKey of extraAliasKeys) {
+        if (extraKey !== dedupKey) {
+          aliasChanged = upsertSeenInvocationKey(extraKey, mergedPrimary.entry.state, observedAt, dedupKey).changed || aliasChanged;
+        }
       }
       const changed = coalescedOutOfOrderTurn || mergedPrimary.changed || aliasChanged;
       pruneAndEnforceBounds(referenceNow);
@@ -2046,6 +2194,11 @@ function recordInvocationLifecycleInternal(
     if (turnAliasKey && turnAliasKey !== dedupKey) {
       upsertSeenInvocationKey(turnAliasKey, lifecycleState, observedAt, dedupKey);
     }
+    for (const extraKey of extraAliasKeys) {
+      if (extraKey !== dedupKey) {
+        upsertSeenInvocationKey(extraKey, lifecycleState, observedAt, dedupKey);
+      }
+    }
     pruneAndEnforceBounds(referenceNow);
     currentRevision += 1;
     if (!options?.deferPersist) scheduleBackgroundPersist();
@@ -2062,9 +2215,11 @@ function recordInvocationLifecycleInternal(
 /**
  * Records or monotonically upserts a per-invocation attempt lifecycle observation.
  * - App-dispatched attempts deduplicate on `sha256(provider | role | scopeId | invocationAttemptId)`.
- * - Manual observed turns deduplicate on `sha256(provider | role | conversationId | 'manual' | canonicalTurnId)`.
+ * - Manual/unlinked observed turns deduplicate on `sha256(provider | role | conversationId | 'manual' | canonicalTurnId)`.
  * - When an app-dispatched attempt is bound to a `canonicalTurnId`, both keys join onto the same invocation record.
- * - `state: 'queued'` tracks queued orchestration work without counting as provider acceptance or an actual invocation.
+ * - Pre-dispatch states (`'queued'`, `'claimed'`) are tracked in `queuedCount`/`claimedCount`/`byState` without
+ *   counting as actual AI invocations until reaching `'send_intent'` or beyond.
+ * - `'send_intent'` IS counted as an actual attempt so ambiguous post-click Send outcomes are never counted as `0`.
  * - `lineageCommandId` is tracked separately as a one-way hash and NEVER collapses distinct retry attempts.
  * - Configured model/effort are preserved strictly separately from observed model/effort (default `'unknown'`).
  */
@@ -2100,6 +2255,7 @@ export function recordOrchestrationDecision(
   const taskIdHash = parseOptionalHashedId('task', own(input, 'taskId'));
   const workerIdHash = parseOptionalHashedId('worker', own(input, 'workerId'));
   const lineageCommandIdHash = parseOptionalHashedId('command', own(input, 'lineageCommandId'));
+  const attemptIdHash = parseOptionalHashedId('attempt', own(input, 'invocationAttemptId'));
   const reasonCode = parseOptionalReasonCode(own(input, 'reasonCode'));
 
   if (
@@ -2110,6 +2266,7 @@ export function recordOrchestrationDecision(
     !taskIdHash.ok ||
     !workerIdHash.ok ||
     !lineageCommandIdHash.ok ||
+    !attemptIdHash.ok ||
     !reasonCode.ok
   ) {
     return;
@@ -2132,6 +2289,7 @@ export function recordOrchestrationDecision(
   if (taskIdHash.value !== undefined) decision.taskIdHash = taskIdHash.value;
   if (workerIdHash.value !== undefined) decision.workerIdHash = workerIdHash.value;
   if (lineageCommandIdHash.value !== undefined) decision.lineageCommandIdHash = lineageCommandIdHash.value;
+  if (attemptIdHash.value !== undefined) decision.attemptIdHash = attemptIdHash.value;
   if (reasonCode.value !== undefined) decision.reasonCode = reasonCode.value;
 
   insertDecisionEntry(decision);
@@ -2142,26 +2300,37 @@ export function recordOrchestrationDecision(
 
 /**
  * Idempotently reconciles invocation observations reconstructed from existing durable session/recorder
- * evidence without adding a parallel journal or hot-path fsyncs.
+ * evidence without adding a parallel journal or hot-path fsyncs. Preserves `incompleteObservation: true`
+ * whenever restart/corruption/eviction gaps mean completeness cannot be established.
  */
 export function reconcileTelemetryFromDurableEvents(
   events: ReadonlyArray<InvocationObservationInput>,
-  now?: number
+  now?: number,
+  options?: { markIncompleteGap?: boolean; incompleteReason?: string }
 ): { reconciled: number; skippedDuplicates: number } {
-  if (!Array.isArray(events) || events.length === 0) {
-    return { reconciled: 0, skippedDuplicates: 0 };
-  }
   const referenceNow = normalizeNow(now);
   let reconciled = 0;
   let skippedDuplicates = 0;
   let mutated = false;
-  for (const item of events) {
-    const outcome = recordInvocationLifecycleInternal(item, referenceNow, { deferPersist: true });
-    if (outcome.changed) {
-      reconciled += 1;
+  if (options?.markIncompleteGap === true) {
+    const parsedReason = parseOptionalReasonCode(options.incompleteReason ?? 'reconciled_after_restart_gap');
+    const reason = parsedReason.ok && parsedReason.value ? parsedReason.value : 'reconciled_after_restart_gap';
+    if (!restoreCorruptionOrGapObserved || !restoreIncompleteDetails.has(reason)) {
+      restoreCorruptionOrGapObserved = true;
+      restoreIncompleteDetails.add(reason);
+      currentRevision += 1;
       mutated = true;
-    } else if (outcome.duplicate) {
-      skippedDuplicates += 1;
+    }
+  }
+  if (Array.isArray(events) && events.length > 0) {
+    for (const item of events) {
+      const outcome = recordInvocationLifecycleInternal(item, referenceNow, { deferPersist: true });
+      if (outcome.changed) {
+        reconciled += 1;
+        mutated = true;
+      } else if (outcome.duplicate) {
+        skippedDuplicates += 1;
+      }
     }
   }
   if (mutated) {
@@ -2382,6 +2551,16 @@ function countQueuedInvocations(events: ReadonlyArray<TelemetryEvent>): number {
   return queued;
 }
 
+function countClaimedInvocations(events: ReadonlyArray<TelemetryEvent>): number {
+  let claimed = 0;
+  for (const event of events) {
+    if (event.kind === 'invocation' && event.lifecycleState === 'claimed') {
+      claimed += 1;
+    }
+  }
+  return claimed;
+}
+
 /**
  * Returns honest background persistence, unflushed backlog, failure, eviction, and restore-gap status.
  * `normalFlushTargetMs` (300ms) is a normal debounce target and NOT a guaranteed maximum crash-loss bound.
@@ -2443,6 +2622,7 @@ export function telemetrySnapshot(now?: number): TelemetrySnapshot {
     oldestRetainedAt: computeOldestRetainedAt(),
     retainedSeenKeysCount: seenInvocationKeys.size,
     queuedCount: countQueuedInvocations(store.events),
+    claimedCount: countClaimedInvocations(store.events),
     events: store.events,
     orchestrationDecisions: decisions,
     decisionCounts: summarizeDecisionCounts(decisions),
@@ -2478,6 +2658,8 @@ export function getInvocationLifecycleSummary(now?: number): TelemetryInvocation
 
   const byState: Record<InvocationLifecycleState, number> = {
     queued: 0,
+    claimed: 0,
+    send_intent: 0,
     dispatched: 0,
     accepted: 0,
     terminal: 0,
@@ -2496,6 +2678,7 @@ export function getInvocationLifecycleSummary(now?: number): TelemetryInvocation
   const byOrigin: Record<InvocationLifecycleOrigin, number> = {
     app_dispatch: 0,
     manual_turn: 0,
+    unknown: 0,
     legacy: 0
   };
   const byConfiguredModel: Record<string, number> = {};
@@ -2505,14 +2688,20 @@ export function getInvocationLifecycleSummary(now?: number): TelemetryInvocation
 
   let totalUniqueInvocations = 0;
   let queuedCount = 0;
+  let claimedCount = 0;
   for (const event of store.events) {
     if (event.kind !== 'invocation') continue;
     const state: InvocationLifecycleState = event.lifecycleState ?? 'unknown';
     byState[state] += 1;
-    // Queued orchestration items are tracked in `queuedCount` / `byState.queued` without
-    // counting as provider acceptance or actual dispatched/accepted AI invocations.
+    // Pre-dispatch orchestration states (`queued`, `claimed`) are tracked in `queuedCount` /
+    // `claimedCount` / `byState` without ever incrementing actual AI invocation totals until
+    // the attempt reaches `send_intent` or beyond.
     if (state === 'queued') {
       queuedCount += 1;
+      continue;
+    }
+    if (state === 'claimed') {
+      claimedCount += 1;
       continue;
     }
     totalUniqueInvocations += 1;
@@ -2532,6 +2721,7 @@ export function getInvocationLifecycleSummary(now?: number): TelemetryInvocation
   return {
     totalUniqueInvocations,
     queuedCount,
+    claimedCount,
     byState,
     byRole,
     byOrigin,
@@ -2601,6 +2791,7 @@ export function telemetrySummary(now?: number): TelemetrySummary {
   };
 
   let queuedCount = 0;
+  let claimedCount = 0;
   let latencyCount = 0;
   let latencySumMs = 0;
   const allLatencies: number[] = [];
@@ -2609,6 +2800,10 @@ export function telemetrySummary(now?: number): TelemetrySummary {
     if (event.kind === 'invocation') {
       if (event.lifecycleState === 'queued') {
         queuedCount += 1;
+        continue;
+      }
+      if (event.lifecycleState === 'claimed') {
+        claimedCount += 1;
         continue;
       }
       switch (event.role) {
@@ -2679,6 +2874,7 @@ export function telemetrySummary(now?: number): TelemetrySummary {
     dedupHorizonTruncated,
     oldestRetainedAt: computeOldestRetainedAt(),
     queuedCount,
+    claimedCount,
     decisionCounts: summarizeDecisionCounts(decisions),
     invocations,
     localVolume,
@@ -2889,6 +3085,10 @@ export async function restoreTelemetryObserver(now?: number): Promise<TelemetryS
         }
         if (own(raw, 'eventRingEvicted') === true) {
           eventRingEvicted = true;
+        }
+        if (own(raw, 'observationGapObserved') === true) {
+          restoreCorruptionOrGapObserved = true;
+          restoreIncompleteDetails.add('restore_observation_gap_persisted');
         }
 
         const rawSlots = own(raw, 'quotaSlots');

@@ -193,6 +193,7 @@ import {
   getParentLedgerStoreHealth,
   getSystemQuiescenceStatus,
   getWatermarkCapacityDiagnostics,
+  makeCanonicalCommandBoundCallId,
   pendingCommands,
   reconcileOperatorPendingConsumptionsNow,
   resetBridgeForTests,
@@ -987,7 +988,14 @@ describe('Gate FP-A (LC-01 / FP-01): Native Delivery Witness Custody & Deferred 
 
     // BEFORE unrelated commit: ambiguous overlay is NOT committed consumption authority!
     expect(getOperatorRecoverySnapshot().pendingConsumptions).toHaveLength(0);
-    expect(await reconcileOperatorPendingConsumptionsNow()).toEqual({ reconciled: 0, remaining: 0 });
+    expect(await reconcileOperatorPendingConsumptionsNow()).toMatchObject({
+      reconciled: 0,
+      remaining: 0,
+      ambiguousCustodyCount: 1,
+      allAuthoritativeStoresHealthy: false,
+      completed: false,
+      blocker: 'ambiguous_custody_unresolved'
+    });
     expect(isMcpBridgeKeyPinnedByBarrier(priorKey)).toBe(true);
 
     // Unrelated parent ledger commit writes a fresh revision including the ambiguous overlay -> promotes to committed authority!
@@ -997,7 +1005,16 @@ describe('Gate FP-A (LC-01 / FP-01): Native Delivery Witness Custody & Deferred 
     expect(getOperatorRecoverySnapshot().pendingConsumptions[0]!.barrierId).toBe(b.barrierId);
 
     // ONLY NOW does consumption reconciliation succeed and release sidecar + prior pins!
-    expect(await reconcileOperatorPendingConsumptionsNow()).toEqual({ reconciled: 1, remaining: 0 });
+    expect(await reconcileOperatorPendingConsumptionsNow()).toMatchObject({
+      reconciled: 1,
+      remaining: 0,
+      committedPendingRemaining: 0,
+      pendingCustodyCount: 0,
+      ambiguousCustodyCount: 0,
+      allAuthoritativeStoresHealthy: true,
+      completed: true,
+      blocker: null
+    });
     expect(getBarrierById(b.barrierId)).toBeNull();
     expect(isMcpBridgeKeyPinnedByBarrier(priorKey)).toBe(false);
   });
@@ -1021,7 +1038,15 @@ describe('Gate FP-A (LC-01 / FP-01): Native Delivery Witness Custody & Deferred 
     }, boot.headers)).status).toBe(200);
     expect(peekOfferableAgentMessages(b.caller)).toHaveLength(0);
     expect((await reconcileAllPendingDeliveryWitnessesNow()).total).toBe(0);
-    expect(await reconcileOperatorPendingConsumptionsNow()).toEqual({ reconciled: 0, remaining: 0 });
+    expect(await reconcileOperatorPendingConsumptionsNow()).toMatchObject({
+      reconciled: 0,
+      remaining: 0,
+      pendingCustodyCount: 0,
+      ambiguousCustodyCount: 0,
+      allAuthoritativeStoresHealthy: true,
+      completed: true,
+      blocker: null
+    });
     // Pre-click abort proves report was NEVER consumed during delivery_intent!
     expect(await abortBarrierDeliveryPreClickNow(b.barrierId, 'att-fpa5-1')).toBe(true);
     expect(peekOfferableAgentMessages(b.caller)).toHaveLength(1);
@@ -1055,7 +1080,15 @@ describe('Gate FP-A (LC-01 / FP-01): Native Delivery Witness Custody & Deferred 
 
     // 2. Provisional pending completion: reconcilers MUST return 0!
     expect((await reconcileAllPendingDeliveryWitnessesNow()).total).toBe(0);
-    expect(await reconcileOperatorPendingConsumptionsNow()).toEqual({ reconciled: 0, remaining: 0 });
+    expect(await reconcileOperatorPendingConsumptionsNow()).toMatchObject({
+      reconciled: 0,
+      remaining: 0,
+      pendingCustodyCount: 1,
+      ambiguousCustodyCount: 0,
+      allAuthoritativeStoresHealthy: true,
+      completed: false,
+      blocker: 'pending_custody_in_flight'
+    });
 
     failGate();
     expect((await ackPromise).status).toBe(503);
@@ -1063,7 +1096,14 @@ describe('Gate FP-A (LC-01 / FP-01): Native Delivery Witness Custody & Deferred 
 
     // 3. Ambiguous overlay: reconcilers MUST STILL return 0!
     expect((await reconcileAllPendingDeliveryWitnessesNow()).total).toBe(0);
-    expect(await reconcileOperatorPendingConsumptionsNow()).toEqual({ reconciled: 0, remaining: 0 });
+    expect(await reconcileOperatorPendingConsumptionsNow()).toMatchObject({
+      reconciled: 0,
+      remaining: 0,
+      ambiguousCustodyCount: 1,
+      allAuthoritativeStoresHealthy: false,
+      completed: false,
+      blocker: 'ambiguous_custody_unresolved'
+    });
 
     // 4. After unrelated revision commits overlay -> reconciler finally consumes it (`consumedNow === 1` proves it was NOT consumed earlier!)
     await retireGeminiAuthorityGenerationNow('sess-fpa5-promo', 'fa05000000000099', 'prime', 2, 'cmd-fpa5-promo');
@@ -1113,7 +1153,13 @@ describe('Gate FP-A (LC-01 / FP-01): Native Delivery Witness Custody & Deferred 
 
     // Trigger ledger restore (which installs custody suppression before any offer runs)
     const reconAttempt = await reconcileOperatorPendingConsumptionsNow();
-    expect(reconAttempt).toEqual({ reconciled: 0, remaining: 1 });
+    expect(reconAttempt).toMatchObject({
+      reconciled: 0,
+      remaining: 1,
+      committedPendingRemaining: 1,
+      ambiguousCustodyCount: 0,
+      completed: false
+    });
     // Ordinary report peek MUST see 0 offerable messages (suppressed immediately after restart)!
     expect(peekOfferableAgentMessages(b.caller)).toHaveLength(0);
   });
@@ -1148,13 +1194,28 @@ describe('Gate FP-A (LC-01 / FP-01): Native Delivery Witness Custody & Deferred 
     // Restore Stage 2 (Swarm persist) BUT fail Stage 3 (Parent ledger mark reconciled) -> pins MUST STILL stay held!
     onSwarmPersistNow((snapshot) => writeDurableNow('swarm', snapshot, { sync: true }));
     setMcpBridgeLedgerWriteFaultHookForTests(async () => { throw new Error('EIO: stage 3 parent mark failed'); });
-    expect(await reconcileOperatorPendingConsumptionsNow()).toEqual({ reconciled: 0, remaining: 1 });
+    expect(await reconcileOperatorPendingConsumptionsNow()).toMatchObject({
+      reconciled: 0,
+      remaining: 1,
+      committedPendingRemaining: 1,
+      allAuthoritativeStoresHealthy: false,
+      completed: false
+    });
     expect(isMcpBridgeKeyPinnedByBarrier(priorKey)).toBe(true);
     expect(getBarrierById(b.barrierId)?.phase).toBe('awaiting_consumption');
 
     // Clear Stage 3 fault -> Stage 2+3 succeed and ONLY NOW are pins & sidecar released!
     setMcpBridgeLedgerWriteFaultHookForTests(null);
-    expect(await reconcileOperatorPendingConsumptionsNow()).toEqual({ reconciled: 1, remaining: 0 });
+    expect(await reconcileOperatorPendingConsumptionsNow()).toMatchObject({
+      reconciled: 1,
+      remaining: 0,
+      committedPendingRemaining: 0,
+      pendingCustodyCount: 0,
+      ambiguousCustodyCount: 0,
+      allAuthoritativeStoresHealthy: true,
+      completed: true,
+      blocker: null
+    });
     expect(isMcpBridgeKeyPinnedByBarrier(priorKey)).toBe(false);
     expect(getBarrierById(b.barrierId)).toBeNull();
     const disk = await readDurable<{ calls: any[] }>('mcp-bridge-calls');
@@ -1195,7 +1256,13 @@ describe('Gate FP-A (LC-01 / FP-01): Native Delivery Witness Custody & Deferred 
     expect(getBarrierById(b.barrierId)?.phase).toBe('awaiting_consumption');
     expect(getSystemQuiescenceStatus().pendingConsumptionReconciliations).toBe(1);
     expect(getSystemQuiescenceStatus().quiescent).toBe(false);
-    expect(await reconcileOperatorPendingConsumptionsNow()).toEqual({ reconciled: 0, remaining: 1 });
+    expect(await reconcileOperatorPendingConsumptionsNow()).toMatchObject({
+      reconciled: 0,
+      remaining: 1,
+      committedPendingRemaining: 1,
+      ambiguousCustodyCount: 0,
+      completed: false
+    });
   });
 
   it('FP-A9: duplicate ACK is idempotent while conflicting ACK / competing completion is rejected', async () => {
@@ -3220,7 +3287,7 @@ describe('Gate FP-D (LC-06 / FP-04): Bounded Fail-Closed Authority Watermarks & 
       makeMutatingLedgerRecord({
         conversationId: convOld,
         sessionId: 'sess-old-d5',
-        callId: `call-d5-${i}`,
+        callId: makeCanonicalCommandBoundCallId('cmd-old-d5', `d5-${i}`),
         agentCommandId: 'cmd-old-d5',
         authorityGenerationSeq: 1
       })
@@ -3297,11 +3364,12 @@ describe('Gate FP-D (LC-06 / FP-04): Bounded Fail-Closed Authority Watermarks & 
     const rt = await initTempRuntime('gf-fpd-06-');
     dir = rt.dir;
     const convOld = 'fd06000000000001';
+    const boundD6CallId = (i: number) => makeCanonicalCommandBoundCallId('cmd-old-d6', `d6-${i}`);
     const records = Array.from({ length: 10_000 }, (_, i) =>
       makeMutatingLedgerRecord({
         conversationId: convOld,
         sessionId: 'sess-old-d6',
-        callId: `call-d6-${i}`,
+        callId: boundD6CallId(i),
         agentCommandId: 'cmd-old-d6',
         authorityGenerationSeq: 1
       })
@@ -3339,7 +3407,7 @@ describe('Gate FP-D (LC-06 / FP-04): Bounded Fail-Closed Authority Watermarks & 
     expect(triggerRes.status).toBe(200);
 
     const diskBeforeRestart = await readDurable<{ calls: Array<{ callId: string }>; retiredAuthorityWatermarks: Record<string, any> }>('mcp-bridge-calls');
-    expect(diskBeforeRestart?.calls.some((c) => c.callId === 'call-d6-0')).toBe(false);
+    expect(diskBeforeRestart?.calls.some((c) => c.callId === boundD6CallId(0))).toBe(false);
     expect(diskBeforeRestart?.retiredAuthorityWatermarks?.[`prime:${convOld}`]?.retiredCommandIds).toContain('cmd-old-d6');
 
     // Cold restart keeping disk:
@@ -3355,7 +3423,7 @@ describe('Gate FP-D (LC-06 / FP-04): Bounded Fail-Closed Authority Watermarks & 
         conversationId: convOld,
         agentCommandId: 'cmd-old-d6',
         source: { tab: 70, documentId: 'doc-old-d6', navigationEpoch: 1 },
-        callId: 'call-d6-0',
+        callId: boundD6CallId(0),
         surface: 'core',
         name: 'apply_patch',
         arguments: { patch: '*** Begin Patch\n*** Add File: /workspace/d6-replay.txt\n+bad\n*** End Patch' }
@@ -4410,7 +4478,16 @@ describe('Gate FP-E1/E2 (LC-05 / FP-05): Fail-Closed Authoritative Store Health 
 
     // Restore Swarm & reconcile pending witness -> quiescent becomes true; then unpause to test Part B (ambiguous overlay with 0 active barriers):
     restoreSwarm(savedSwarm);
-    expect(await reconcileOperatorPendingConsumptionsNow()).toEqual({ reconciled: 1, remaining: 0 });
+    expect(await reconcileOperatorPendingConsumptionsNow()).toMatchObject({
+      reconciled: 1,
+      remaining: 0,
+      committedPendingRemaining: 0,
+      pendingCustodyCount: 0,
+      ambiguousCustodyCount: 0,
+      allAuthoritativeStoresHealthy: true,
+      completed: true,
+      blocker: null
+    });
     expect(getSystemQuiescenceStatus().quiescent).toBe(true);
     await setOperatorAdmissionsPausedNow(false);
 
@@ -5471,7 +5548,16 @@ describe('Red-Team Audit Regression Locks (RT-P0-1 .. RT-P3-3)', () => {
 
     // Once Swarm persistence recovers and reconciliation completes, sidecars clean up and pins release:
     onSwarmPersistNow((snapshot) => writeDurableNow('swarm', snapshot, { sync: true }));
-    expect(await reconcileOperatorPendingConsumptionsNow()).toEqual({ reconciled: 2, remaining: 0 });
+    expect(await reconcileOperatorPendingConsumptionsNow()).toMatchObject({
+      reconciled: 2,
+      remaining: 0,
+      committedPendingRemaining: 0,
+      pendingCustodyCount: 0,
+      ambiguousCustodyCount: 0,
+      allAuthoritativeStoresHealthy: true,
+      completed: true,
+      blocker: null
+    });
     expect(getBarrierById(d1.b.barrierId)).toBeNull();
     expect(getBarrierById(d2.b.barrierId)).toBeNull();
     expect(isMcpBridgeKeyPinnedByBarrier(d1.priorKey)).toBe(false);

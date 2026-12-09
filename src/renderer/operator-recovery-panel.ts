@@ -10,8 +10,19 @@
  * - Never exposes an unsafe raw IPC toggle and never claims live downgrade/restore certification.
  */
 
-import type { OperatorRecoverySnapshot } from '../shared/types.js';
+import type {
+  AuthoritativeStoreHealth,
+  OperatorConsumptionReconciliationResult,
+  OperatorRecoverySnapshot
+} from '../shared/types.js';
 import { el } from './dom.js';
+
+export type OperatorConsumptionReconciliationResponse =
+  | OperatorConsumptionReconciliationResult
+  | (Partial<OperatorConsumptionReconciliationResult> & {
+      reconciled: number;
+      remaining: number;
+    });
 
 export interface OperatorRecoveryClient {
   getRecoverySnapshot(): Promise<{ ok: boolean; data?: OperatorRecoverySnapshot; error?: string }>;
@@ -26,7 +37,11 @@ export interface OperatorRecoveryClient {
     action: 'retry' | 'dismiss';
     userConfirmedDuplicateRisk?: boolean;
   }): Promise<{ ok: boolean; data?: { ok: boolean; reason?: string }; error?: string }>;
-  reconcilePendingConsumption(): Promise<{ ok: boolean; data?: { reconciled: number; remaining: number }; error?: string }>;
+  reconcilePendingConsumption(): Promise<{
+    ok: boolean;
+    data?: OperatorConsumptionReconciliationResponse;
+    error?: string;
+  }>;
 }
 
 export interface OperatorRecoveryPanelController {
@@ -34,8 +49,98 @@ export interface OperatorRecoveryPanelController {
   render: (snapshot: OperatorRecoverySnapshot) => void;
 }
 
+interface ReconcileFeedbackState {
+  completed: boolean;
+  reconciled: number;
+  remaining: number;
+  committedPendingRemaining: number;
+  pendingCustodyCount?: number;
+  ambiguousCustodyCount?: number;
+  allAuthoritativeStoresHealthy?: boolean;
+  blocker: string | null;
+  prerequisites: string | null;
+}
+
 function shortId(id: string): string {
   return id.length > 18 ? `${id.slice(0, 12)}…${id.slice(-4)}` : id;
+}
+
+function extractStoreHealth(snapshot: OperatorRecoverySnapshot): AuthoritativeStoreHealth[] {
+  if (Array.isArray(snapshot.storeHealth) && snapshot.storeHealth.length > 0) {
+    return snapshot.storeHealth;
+  }
+  const byKey = snapshot.quiescence.storeHealth;
+  if (byKey && typeof byKey === 'object') {
+    return Object.values(byKey);
+  }
+  return [];
+}
+
+function isAuthoritativeStoreHealthy(store: AuthoritativeStoreHealth): boolean {
+  return store.healthy === true && (store.status === 'loaded_valid' || store.status === 'absent_empty');
+}
+
+function formatQuiescenceMetricsSummary(snapshot: OperatorRecoverySnapshot): string {
+  const q = snapshot.quiescence;
+  const pendingCustody = q.pendingCustodyCount ?? 0;
+  const ambiguousCustody = q.ambiguousCustodyCount ?? 0;
+  const unknownCalls = q.unresolvedCallOutcomeUnknowns ?? 0;
+  const capturedPart =
+    typeof snapshot.capturedAt === 'number' && Number.isFinite(snapshot.capturedAt)
+      ? ` · Captured=${new Date(snapshot.capturedAt).toISOString()}`
+      : '';
+  return (
+    `Paused=${q.admissionsPausedDurable ? 'yes (durable)' : q.admissionsPaused ? 'pending' : 'no'} · ` +
+    `Barriers(susp=${q.activeSuspended}, ready=${q.pendingDeliveries}, intent=${q.deliveryIntents}, unknown=${q.unknownBarrierOutcomes}) · ` +
+    `Goal(intent=${q.goalSendInFlight}, unknown=${q.goalSendUnknownOutcomes}) · ` +
+    `Parent(admitted=${q.admittedParentRecords}, pendingCommit=${q.pendingCompletionFlights}, ` +
+    `pendingConsume=${q.pendingConsumptionReconciliations}, pendingCustody=${pendingCustody}, ` +
+    `ambiguousCustody=${ambiguousCustody}, unknownCalls=${unknownCalls}, inFlight=${q.inFlightAuthorityOperations}) · ` +
+    `LanesIdle=${q.writerLanesIdle ? 'yes' : 'no'}${capturedPart}`
+  );
+}
+
+function normalizeReconcileFeedback(data: OperatorConsumptionReconciliationResponse): ReconcileFeedbackState {
+  const committedPendingRemaining =
+    typeof data.committedPendingRemaining === 'number' ? data.committedPendingRemaining : data.remaining;
+  const pendingCustodyCount = typeof data.pendingCustodyCount === 'number' ? data.pendingCustodyCount : undefined;
+  const ambiguousCustodyCount = typeof data.ambiguousCustodyCount === 'number' ? data.ambiguousCustodyCount : undefined;
+  const allAuthoritativeStoresHealthy =
+    typeof data.allAuthoritativeStoresHealthy === 'boolean' ? data.allAuthoritativeStoresHealthy : undefined;
+  const completed =
+    typeof data.completed === 'boolean'
+      ? data.completed
+      : data.remaining === 0 &&
+        committedPendingRemaining === 0 &&
+        (pendingCustodyCount ?? 0) === 0 &&
+        (ambiguousCustodyCount ?? 0) === 0 &&
+        allAuthoritativeStoresHealthy !== false;
+  const blocker =
+    typeof data.blocker === 'string' && data.blocker.trim().length > 0
+      ? data.blocker
+      : completed
+        ? null
+        : (ambiguousCustodyCount ?? 0) > 0
+          ? 'ambiguous_custody_unresolved'
+          : allAuthoritativeStoresHealthy === false
+            ? 'authoritative_store_unhealthy'
+            : (pendingCustodyCount ?? 0) > 0
+              ? 'pending_custody_in_flight'
+              : 'pending_consumptions_remaining';
+  const prerequisites =
+    typeof data.prerequisites === 'string' && data.prerequisites.trim().length > 0 ? data.prerequisites : null;
+
+  return {
+    completed,
+    reconciled: data.reconciled,
+    remaining: data.remaining,
+    committedPendingRemaining,
+    pendingCustodyCount,
+    ambiguousCustodyCount,
+    allAuthoritativeStoresHealthy,
+    blocker,
+    prerequisites
+  };
 }
 
 export function mountOperatorRecoveryPanel(
@@ -45,32 +150,177 @@ export function mountOperatorRecoveryPanel(
   let busy = false;
   let lastError: string | null = null;
   let lastSnapshot: OperatorRecoverySnapshot | null = null;
+  let snapshotStale = false;
+  let lastReconcileFeedback: ReconcileFeedbackState | null = null;
 
   const setBusy = (next: boolean): void => {
     busy = next;
     host.dataset.busy = next ? 'true' : 'false';
   };
 
-  const render = (snapshot: OperatorRecoverySnapshot): void => {
-    lastSnapshot = snapshot;
-    const q = snapshot.quiescence;
+  const makeReconcileButton = (): HTMLButtonElement => {
+    const reconcileBtn = el('button', 'btn') as HTMLButtonElement;
+    reconcileBtn.type = 'button';
+    reconcileBtn.dataset.action = 'reconcile-consumption';
+    reconcileBtn.textContent = 'Reconcile now';
+    reconcileBtn.disabled = busy;
+    reconcileBtn.addEventListener('click', () => {
+      void runAction(async () => {
+        lastReconcileFeedback = null;
+        const res = await client.reconcilePendingConsumption();
+        if (!res.ok) throw new Error(res.error || 'Consumption reconciliation failed');
+        if (res.data) {
+          lastReconcileFeedback = normalizeReconcileFeedback(res.data);
+        }
+        await refreshUnlocked();
+      });
+    });
+    return reconcileBtn;
+  };
+
+  const renderFooterNote = (): void => {
+    const note = el('p', 'hint');
+    note.dataset.recoveryKind = 'authorization-note';
+    note.textContent =
+      'Safe version-change checklist: (1) Pause new admissions, (2) Wait until rollback quiescence is verified current with healthy authoritative stores and resolve any Unknown items explicitly, ' +
+      '(3) Back up your GemForge state folder before changing versions. This panel does not execute ledger reset, history clearing, auto-replay, binary downgrade, restore, or Phase 4 actions — those require separate operator authorization.';
+    host.append(note);
+  };
+
+  const renderReconcileFeedback = (): void => {
+    if (!lastReconcileFeedback) return;
+    const fb = lastReconcileFeedback;
+    const row = el('div', 'setting');
+    row.dataset.recoveryKind = 'reconcile-feedback';
+    row.dataset.reconcileCompleted = fb.completed ? 'true' : 'false';
+    if (!fb.completed) {
+      row.dataset.recoveryBlocker = 'true';
+    }
+    const text = el('span', 'setting-text');
+    const b = el('b');
+    const em = el('em');
+    if (fb.completed) {
+      b.textContent = `Reconciliation completed (${fb.reconciled} reconciled, 0 remaining)`;
+      em.textContent =
+        `committedRemaining=${fb.committedPendingRemaining}` +
+        (fb.pendingCustodyCount !== undefined ? ` · pendingCustody=${fb.pendingCustodyCount}` : '') +
+        (fb.ambiguousCustodyCount !== undefined ? ` · ambiguousCustody=${fb.ambiguousCustodyCount}` : '') +
+        (fb.allAuthoritativeStoresHealthy !== undefined
+          ? ` · storesHealthy=${fb.allAuthoritativeStoresHealthy ? 'yes' : 'no'}`
+          : '');
+    } else {
+      row.setAttribute('role', 'alert');
+      b.textContent =
+        `Reconciliation INCOMPLETE (reconciled=${fb.reconciled}, remaining=${fb.remaining}, ` +
+        `committedRemaining=${fb.committedPendingRemaining})`;
+      const parts: string[] = [];
+      if (fb.pendingCustodyCount !== undefined) parts.push(`pendingCustody=${fb.pendingCustodyCount}`);
+      if (fb.ambiguousCustodyCount !== undefined) parts.push(`ambiguousCustody=${fb.ambiguousCustodyCount}`);
+      if (fb.allAuthoritativeStoresHealthy !== undefined) {
+        parts.push(`storesHealthy=${fb.allAuthoritativeStoresHealthy ? 'yes' : 'no'}`);
+      }
+      parts.push(`Blocker: ${fb.blocker ?? 'reconciliation_incomplete'}`);
+      if (fb.prerequisites) {
+        parts.push(`Prerequisites: ${fb.prerequisites}`);
+      }
+      em.textContent = parts.join(' · ');
+    }
+    text.append(b, em);
+    row.append(text);
+    host.append(row);
+  };
+
+  const renderView = (): void => {
     host.replaceChildren();
+    host.dataset.recoveryStale = snapshotStale ? 'true' : 'false';
+
+    if (snapshotStale) {
+      const statusBar = el('div', 'setting');
+      statusBar.dataset.recoveryKind = 'status';
+      statusBar.dataset.recoveryStale = 'true';
+      statusBar.dataset.quiescenceState = 'stale';
+
+      const statusText = el('span', 'setting-text');
+      const title = el('b');
+      title.textContent = 'Rollback Quiescence: STALE / UNAVAILABLE (refresh failed)';
+      const summary = el('em');
+      summary.textContent = lastSnapshot
+        ? `Last cached snapshot (stale — refresh required before relying on quiescence) · ${formatQuiescenceMetricsSummary(lastSnapshot)}`
+        : 'Last cached snapshot (stale — refresh required before relying on quiescence) · No cached snapshot available.';
+      statusText.append(title, summary);
+
+      const actionsWrap = el('div', 'step-actions');
+      const refreshBtn = el('button', 'btn') as HTMLButtonElement;
+      refreshBtn.type = 'button';
+      refreshBtn.dataset.action = 'refresh-recovery';
+      refreshBtn.textContent = 'Refresh';
+      refreshBtn.disabled = busy;
+      refreshBtn.addEventListener('click', () => {
+        void refresh();
+      });
+      actionsWrap.append(refreshBtn);
+      statusBar.append(statusText, actionsWrap);
+      host.append(statusBar);
+
+      if (lastError) {
+        const errNode = el('p', 'hint');
+        errNode.setAttribute('role', 'alert');
+        errNode.textContent = `Recovery error: ${lastError}`;
+        host.append(errNode);
+      }
+
+      renderReconcileFeedback();
+      renderFooterNote();
+      return;
+    }
+
+    if (!lastSnapshot) return;
+
+    const snapshot = lastSnapshot;
+    const q = snapshot.quiescence;
+    const stores = extractStoreHealth(snapshot);
+    const unhealthyStores = stores.filter((s) => !isAuthoritativeStoreHealthy(s));
+    const storesUnhealthy = unhealthyStores.length > 0 || q.allAuthoritativeStoresHealthy === false;
+    const unknownCalls = q.unresolvedCallOutcomeUnknowns ?? 0;
+    const pendingCustody = q.pendingCustodyCount ?? 0;
+    const ambiguousCustody = q.ambiguousCustodyCount ?? 0;
+    const wc = snapshot.watermarkCapacity;
+    const watermarkExhausted = wc?.capacityExhausted === true;
+
+    const hasExplicitBlocker =
+      storesUnhealthy ||
+      unknownCalls > 0 ||
+      ambiguousCustody > 0 ||
+      pendingCustody > 0 ||
+      watermarkExhausted ||
+      snapshot.barriers.length > 0 ||
+      snapshot.goalSends.length > 0 ||
+      snapshot.pendingConsumptions.length > 0;
+    const verifiedCurrentQuiescent =
+      q.quiescent === true && q.admissionsPausedDurable === true && !hasExplicitBlocker;
 
     const statusBar = el('div', 'setting');
+    statusBar.dataset.recoveryKind = 'status';
+    statusBar.dataset.recoveryStale = 'false';
+    statusBar.dataset.quiescenceState = verifiedCurrentQuiescent
+      ? 'quiescent'
+      : !q.admissionsPausedDurable
+        ? 'active'
+        : hasExplicitBlocker
+          ? 'blocked'
+          : 'draining';
+
     const statusText = el('span', 'setting-text');
     const title = el('b');
-    title.textContent = q.quiescent
-      ? 'Rollback Quiescence: QUIESCENT (admissions paused durably)'
+    title.textContent = verifiedCurrentQuiescent
+      ? 'Rollback Quiescence: QUIESCENT (verified current · admissions paused durably)'
       : q.admissionsPausedDurable
-        ? 'Rollback Quiescence: DRAINING / UNRESOLVED ITEMS REMAIN'
+        ? hasExplicitBlocker
+          ? 'Rollback Quiescence: DRAINING / BLOCKED (unresolved blockers remain)'
+          : 'Rollback Quiescence: DRAINING / UNRESOLVED ITEMS REMAIN'
         : 'Rollback Quiescence: NOT QUIESCENT (admissions active)';
     const summary = el('em');
-    summary.textContent =
-      `Paused=${q.admissionsPausedDurable ? 'yes (durable)' : q.admissionsPaused ? 'pending' : 'no'} · ` +
-      `Barriers(susp=${q.activeSuspended}, ready=${q.pendingDeliveries}, intent=${q.deliveryIntents}, unknown=${q.unknownBarrierOutcomes}) · ` +
-      `Goal(intent=${q.goalSendInFlight}, unknown=${q.goalSendUnknownOutcomes}) · ` +
-      `Parent(admitted=${q.admittedParentRecords}, pendingCommit=${q.pendingCompletionFlights}, pendingConsume=${q.pendingConsumptionReconciliations}, inFlight=${q.inFlightAuthorityOperations}) · ` +
-      `LanesIdle=${q.writerLanesIdle ? 'yes' : 'no'}`;
+    summary.textContent = formatQuiescenceMetricsSummary(snapshot);
     statusText.append(title, summary);
 
     const actionsWrap = el('div', 'step-actions');
@@ -81,10 +331,12 @@ export function mountOperatorRecoveryPanel(
     pauseBtn.disabled = busy;
     pauseBtn.addEventListener('click', () => {
       void runAction(async () => {
+        lastReconcileFeedback = null;
         const res = await client.setAdmissionsPaused(!q.admissionsPaused, 'operator_recovery_panel');
         if (!res.ok) throw new Error(res.error || 'Failed to update admission fence');
         if (res.data) {
           lastSnapshot = res.data;
+          snapshotStale = false;
         } else {
           await refreshUnlocked();
         }
@@ -96,7 +348,9 @@ export function mountOperatorRecoveryPanel(
     refreshBtn.dataset.action = 'refresh-recovery';
     refreshBtn.textContent = 'Refresh';
     refreshBtn.disabled = busy;
-    refreshBtn.addEventListener('click', () => { void refresh(); });
+    refreshBtn.addEventListener('click', () => {
+      void refresh();
+    });
 
     actionsWrap.append(pauseBtn, refreshBtn);
     statusBar.append(statusText, actionsWrap);
@@ -107,6 +361,124 @@ export function mountOperatorRecoveryPanel(
       errNode.setAttribute('role', 'alert');
       errNode.textContent = `Recovery error: ${lastError}`;
       host.append(errNode);
+    }
+
+    renderReconcileFeedback();
+
+    // Authoritative Store Health diagnostics
+    if (stores.length > 0 || q.allAuthoritativeStoresHealthy === false) {
+      const row = el('div', 'setting');
+      row.dataset.recoveryKind = 'store-health';
+      row.dataset.allStoresHealthy = storesUnhealthy ? 'false' : 'true';
+      row.dataset.unhealthyStores = unhealthyStores.map((s) => s.store).join(',');
+      if (storesUnhealthy) {
+        row.dataset.recoveryBlocker = 'true';
+      }
+      const text = el('span', 'setting-text');
+      const b = el('b');
+      const em = el('em');
+      if (storesUnhealthy) {
+        b.textContent = `Authoritative Store Health: UNHEALTHY (${unhealthyStores.length || 1} store(s) blocking quiescence)`;
+        em.textContent =
+          unhealthyStores.length > 0
+            ? unhealthyStores
+                .map((s) => `${s.store} [${s.status}]: ${s.reason ?? 'no reason provided'}`)
+                .join(' · ')
+            : 'allAuthoritativeStoresHealthy=false (unhealthy store details unavailable — inspect state folder)';
+      } else {
+        b.textContent = `Authoritative Store Health: HEALTHY (${stores.length} store(s))`;
+        em.textContent = stores.map((s) => `${s.store}=${s.status}`).join(' · ');
+      }
+      text.append(b, em);
+      row.append(text);
+      host.append(row);
+    }
+
+    // Unresolved Parent Call Outcome Unknowns blocker
+    if (unknownCalls > 0) {
+      const row = el('div', 'setting');
+      row.dataset.recoveryKind = 'call-outcome-unknowns';
+      row.dataset.recoveryBlocker = 'true';
+      row.dataset.unknownCalls = String(unknownCalls);
+      const text = el('span', 'setting-text');
+      const b = el('b');
+      b.textContent = `Unresolved Parent Call Outcomes (${unknownCalls}) — blocks quiescence`;
+      const em = el('em');
+      em.textContent =
+        `${unknownCalls} parent MCP bridge call outcome(s) remain unresolved (unknownCalls=${unknownCalls}). ` +
+        'Verify external tool side effects and resolve before relying on rollback quiescence.';
+      text.append(b, em);
+      row.append(text);
+      host.append(row);
+    }
+
+    // Provisional / In-Flight Delivery Custody (distinct from committed pendingConsumptions and ambiguousCustody)
+    if (pendingCustody > 0) {
+      const row = el('div', 'setting');
+      row.dataset.recoveryKind = 'pending-custody';
+      row.dataset.recoveryBlocker = 'true';
+      row.dataset.pendingCustodyCount = String(pendingCustody);
+      const text = el('span', 'setting-text');
+      const b = el('b');
+      b.textContent = `Provisional / In-Flight Delivery Custody (${pendingCustody})`;
+      const em = el('em');
+      em.textContent =
+        `${pendingCustody} uncommitted provisional/in-flight delivery custody witness(es) awaiting durable commit ` +
+        `(separate from committed pendingConsumptions=${snapshot.pendingConsumptions.length}, ambiguousCustody=${ambiguousCustody}).`;
+      text.append(b, em);
+      row.append(text);
+      host.append(row);
+    }
+
+    // Ambiguous Delivery Custody Overlays blocker (blocks quiescence even if committed pendingConsumptions is 0)
+    if (ambiguousCustody > 0) {
+      const row = el('div', 'setting');
+      row.dataset.recoveryKind = 'ambiguous-custody';
+      row.dataset.recoveryBlocker = 'true';
+      row.dataset.ambiguousCustodyCount = String(ambiguousCustody);
+      const text = el('span', 'setting-text');
+      const b = el('b');
+      b.textContent = `Ambiguous Delivery Custody Overlays (${ambiguousCustody}) — blocks quiescence`;
+      const em = el('em');
+      em.textContent =
+        `${ambiguousCustody} ambiguous write overlay(s) block rollback quiescence even when committed pendingConsumptions is 0 ` +
+        `(provisional pendingCustody=${pendingCustody}, committed pendingConsumptions=${snapshot.pendingConsumptions.length}).`;
+      text.append(b, em);
+      row.append(text);
+      if (snapshot.pendingConsumptions.length === 0) {
+        row.append(makeReconcileButton());
+      }
+      host.append(row);
+    }
+
+    // Watermark Capacity Diagnostics
+    if (wc) {
+      const row = el('div', 'setting');
+      row.dataset.recoveryKind = 'watermark-capacity';
+      row.dataset.capacityExhausted = wc.capacityExhausted ? 'true' : 'false';
+      if (wc.capacityExhausted) {
+        row.dataset.recoveryBlocker = 'true';
+      }
+      const text = el('span', 'setting-text');
+      const b = el('b');
+      b.textContent = wc.capacityExhausted
+        ? 'Watermark Capacity: EXHAUSTED — blocks admissions / quiescence'
+        : 'Watermark Capacity: WITHIN LIMITS';
+      const parts = [
+        `watermarks=${wc.watermarkCount}/${wc.watermarkLimit}`,
+        `maxCommandIdsPerWatermark=${wc.maxCommandIdsInAnyWatermark}/${wc.commandIdLimitPerWatermark}`,
+        `capacityExhausted=${wc.capacityExhausted ? 'true' : 'false'}`
+      ];
+      if (wc.exhaustedReason) parts.push(`exhaustedReason=${wc.exhaustedReason}`);
+      if (wc.compactionUnavailableReason) parts.push(`compactionUnavailable=${wc.compactionUnavailableReason}`);
+      if (wc.capacityExhausted && wc.recoveryPrerequisites) {
+        parts.push(`prerequisites=${wc.recoveryPrerequisites}`);
+      }
+      const em = el('em');
+      em.textContent = parts.join(' · ');
+      text.append(b, em);
+      row.append(text);
+      host.append(row);
     }
 
     // Unresolved barriers (especially delivery_unknown)
@@ -146,6 +518,7 @@ export function mountOperatorRecoveryPanel(
           retryBtn.addEventListener('click', () => {
             if (!checkbox.checked) return;
             void runAction(async () => {
+              lastReconcileFeedback = null;
               const res = await client.resolveUnknownBarrier({
                 barrierId: item.barrierId,
                 action: 'retry',
@@ -172,6 +545,7 @@ export function mountOperatorRecoveryPanel(
         dismissBtn.disabled = busy;
         dismissBtn.addEventListener('click', () => {
           void runAction(async () => {
+            lastReconcileFeedback = null;
             const res = await client.resolveUnknownBarrier({
               barrierId: item.barrierId,
               action: 'dismiss'
@@ -223,6 +597,7 @@ export function mountOperatorRecoveryPanel(
         retryBtn.addEventListener('click', () => {
           if (!checkbox.checked) return;
           void runAction(async () => {
+            lastReconcileFeedback = null;
             const res = await client.resolveUnknownGoalSend({
               conversationId: item.conversationId,
               action: 'retry',
@@ -242,6 +617,7 @@ export function mountOperatorRecoveryPanel(
         dismissBtn.disabled = busy;
         dismissBtn.addEventListener('click', () => {
           void runAction(async () => {
+            lastReconcileFeedback = null;
             const res = await client.resolveUnknownGoalSend({
               conversationId: item.conversationId,
               action: 'dismiss'
@@ -259,68 +635,70 @@ export function mountOperatorRecoveryPanel(
       host.append(row);
     }
 
-    // Pending report-consumption reconciliations
+    // Committed pending report-consumption reconciliations
     if (snapshot.pendingConsumptions.length > 0) {
       const row = el('div', 'setting');
       row.dataset.recoveryKind = 'consumption';
       const text = el('span', 'setting-text');
       const b = el('b');
-      b.textContent = `Pending Report Consumption (${snapshot.pendingConsumptions.length})`;
+      b.textContent = `Committed Pending Report Consumption (${snapshot.pendingConsumptions.length})`;
       const em = el('em');
       em.textContent = snapshot.pendingConsumptions
         .map(c => `${shortId(c.barrierId)}: ${c.pendingReportIds.length} report(s)${c.unresolvedReason ? ` (${c.unresolvedReason})` : ''}`)
         .join(' · ');
       text.append(b, em);
 
-      const reconcileBtn = el('button', 'btn') as HTMLButtonElement;
-      reconcileBtn.type = 'button';
-      reconcileBtn.dataset.action = 'reconcile-consumption';
-      reconcileBtn.textContent = 'Reconcile now';
-      reconcileBtn.disabled = busy;
-      reconcileBtn.addEventListener('click', () => {
-        void runAction(async () => {
-          const res = await client.reconcilePendingConsumption();
-          if (!res.ok) throw new Error(res.error || 'Consumption reconciliation failed');
-          await refreshUnlocked();
-        });
-      });
-
-      row.append(text, reconcileBtn);
+      row.append(text, makeReconcileButton());
       host.append(row);
     }
 
-    const note = el('p', 'hint');
-    note.textContent =
-      'Safe version-change checklist: (1) Pause new admissions, (2) Wait until Quiescent and resolve any Unknown items explicitly, ' +
-      '(3) Back up your GemForge state folder before changing versions. This panel does not execute binary downgrade or restore.';
-    host.append(note);
+    renderFooterNote();
+  };
+
+  const render = (snapshot: OperatorRecoverySnapshot): void => {
+    lastSnapshot = snapshot;
+    snapshotStale = false;
+    lastError = null;
+    lastReconcileFeedback = null;
+    renderView();
   };
 
   const refreshUnlocked = async (): Promise<void> => {
-    const res = await client.getRecoverySnapshot();
-    if (!res.ok || !res.data) {
-      throw new Error(res.error || 'Could not load recovery status');
+    let res: { ok: boolean; data?: OperatorRecoverySnapshot; error?: string };
+    try {
+      res = await client.getRecoverySnapshot();
+    } catch (err) {
+      snapshotStale = true;
+      throw err;
+    }
+    if (!res || !res.ok || !res.data) {
+      snapshotStale = true;
+      throw new Error(res?.error || 'Could not load recovery status');
     }
     lastSnapshot = res.data;
+    snapshotStale = false;
   };
 
   const runAction = async (fn: () => Promise<void>): Promise<void> => {
     if (busy) return;
     setBusy(true);
     lastError = null;
-    if (lastSnapshot) render(lastSnapshot);
+    if (lastSnapshot || snapshotStale) renderView();
     try {
       await fn();
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
     } finally {
       setBusy(false);
-      if (lastSnapshot) render(lastSnapshot);
+      if (lastSnapshot || snapshotStale || lastError) renderView();
     }
   };
 
   const refresh = async (): Promise<void> => {
-    await runAction(refreshUnlocked);
+    await runAction(async () => {
+      lastReconcileFeedback = null;
+      await refreshUnlocked();
+    });
   };
 
   return { refresh, render };

@@ -16,7 +16,7 @@
  * Zero toy replicas. Every crash boundary, protocol compatibility matrix case, generation closure
  * fence, mixed-batch pre-validation, and proactive error slice assertion exercises real code.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, webcrypto } from 'node:crypto';
 import { promises as fs, readFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -169,6 +169,7 @@ import {
   MAX_ACTIVE_BARRIERS,
   MCP_BRIDGE_BARRIERS_SCHEMA_VERSION,
   MCP_BRIDGE_BARRIERS_STATE,
+  BarrierCrossFileConflictError,
   activeBarrierCount,
   armBarrierDeliveryIntentNow,
   barrierRollbackQuiescenceStatus,
@@ -176,6 +177,7 @@ import {
   canonicalBarrierPayloadSha256,
   getBarrierById,
   getBarrierForConversation,
+  getBarrierSidecarStoreHealth,
   isDurableWaitBarriersEnabled,
   isMcpBridgeKeyPinnedByBarrier,
   markBarrierDeliveryUnknownNow,
@@ -1340,32 +1342,93 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
     const badCallKey = mcpCallKey('a506000000000002', 'orphan-call-mismatch');
     const badConvKey = mcpCallKey('a506000000000003', 'orphan-conv-mismatch');
     const validKey = mcpCallKey('a506000000000004', 'valid-call');
+    const completedKey = mcpCallKey('a506000000000005', 'stage4-completed-call');
 
-    const orphanSnapshot: DurableWaitBarrierSnapshot = {
+    // (a) FA-03 fail-closed: orphan sidecar row (missing parent) throws BarrierCrossFileConflictError,
+    //     marks barrier sidecar `malformed`, and NEVER overwrites disk!
+    const orphanOnlySnapshot: DurableWaitBarrierSnapshot = {
       version: MCP_BRIDGE_BARRIERS_SCHEMA_VERSION,
       savedAt: Date.now(),
       barriers: [
         makeOrphan(missingKey, 'b-missing-parent', 'orphan-missing', 'a506000000000001'),
+        makeOrphan(validKey, 'b-valid', 'valid-call', 'a506000000000004')
+      ]
+    };
+    await writeDurableNow(MCP_BRIDGE_BARRIERS_STATE, orphanOnlySnapshot, { sync: true });
+    const validParentMap = new Map<string, { key: string; callId: string; conversationId?: string; state: 'admitted' | 'completed'; barrierId?: string }>([
+      [validKey, { key: validKey, callId: 'valid-call', conversationId: 'a506000000000004', state: 'admitted', barrierId: 'b-valid' }]
+    ]);
+    await expect(reconcileBarriersWithParentLedger(validParentMap)).rejects.toThrow(BarrierCrossFileConflictError);
+    expect(getBarrierSidecarStoreHealth()).toMatchObject({
+      status: 'malformed',
+      healthy: false,
+      reason: 'cross_file_orphan_sidecar_row'
+    });
+    const orphanDiskAfterFail = await readDurable<DurableWaitBarrierSnapshot>(MCP_BRIDGE_BARRIERS_STATE);
+    expect(orphanDiskAfterFail?.barriers.map((b) => b.barrierId)).toEqual(['b-missing-parent', 'b-valid']);
+
+    // (b) FA-03 fail-closed: mismatched callId or conversationId throws BarrierCrossFileConflictError without pruning disk!
+    const mismatchSnapshot: DurableWaitBarrierSnapshot = {
+      version: MCP_BRIDGE_BARRIERS_SCHEMA_VERSION,
+      savedAt: Date.now(),
+      barriers: [
         makeOrphan(badCallKey, 'b-call-mismatch', 'orphan-call-mismatch', 'a506000000000002'),
         makeOrphan(badConvKey, 'b-conv-mismatch', 'orphan-conv-mismatch', 'a506000000000003'),
         makeOrphan(validKey, 'b-valid', 'valid-call', 'a506000000000004')
       ]
     };
-    await writeDurableNow(MCP_BRIDGE_BARRIERS_STATE, orphanSnapshot, { sync: true });
-
-    const parentMap = new Map<string, { key: string; callId: string; conversationId?: string; state: 'admitted' | 'completed' }>([
+    await writeDurableNow(MCP_BRIDGE_BARRIERS_STATE, mismatchSnapshot, { sync: true });
+    const mismatchParentMap = new Map<string, { key: string; callId: string; conversationId?: string; state: 'admitted' | 'completed'; barrierId?: string }>([
+      [badCallKey, { key: badCallKey, callId: 'DIFFERENT-CALL-ID', conversationId: 'a506000000000002', state: 'admitted', barrierId: 'b-call-mismatch' }],
+      [badConvKey, { key: badConvKey, callId: 'orphan-conv-mismatch', conversationId: 'ffffffffffffffff', state: 'admitted', barrierId: 'b-conv-mismatch' }],
+      [validKey, { key: validKey, callId: 'valid-call', conversationId: 'a506000000000004', state: 'admitted', barrierId: 'b-valid' }]
+    ]);
+    await expect(reconcileBarriersWithParentLedger(mismatchParentMap)).rejects.toThrow(BarrierCrossFileConflictError);
+    expect(getBarrierSidecarStoreHealth()).toMatchObject({
+      status: 'malformed',
+      healthy: false,
+      reason: 'cross_file_missing_or_mismatched_barrier_row'
+    });
+    // Also verify Sidecar -> Parent identity mismatch when parent omits `barrierId`:
+    const mismatchParentNoBarrierId = new Map<string, { key: string; callId: string; conversationId?: string; state: 'admitted' | 'completed'; barrierId?: string }>([
       [badCallKey, { key: badCallKey, callId: 'DIFFERENT-CALL-ID', conversationId: 'a506000000000002', state: 'admitted' }],
       [badConvKey, { key: badConvKey, callId: 'orphan-conv-mismatch', conversationId: 'ffffffffffffffff', state: 'admitted' }],
-      [validKey, { key: validKey, callId: 'valid-call', conversationId: 'a506000000000004', state: 'admitted' }]
+      [validKey, { key: validKey, callId: 'valid-call', conversationId: 'a506000000000004', state: 'admitted', barrierId: 'b-valid' }]
+    ]);
+    await expect(reconcileBarriersWithParentLedger(mismatchParentNoBarrierId)).rejects.toThrow(BarrierCrossFileConflictError);
+    expect(getBarrierSidecarStoreHealth()).toMatchObject({
+      status: 'malformed',
+      healthy: false,
+      reason: 'cross_file_sidecar_identity_mismatch'
+    });
+    const mismatchDiskAfterFail = await readDurable<DurableWaitBarrierSnapshot>(MCP_BRIDGE_BARRIERS_STATE);
+    expect(mismatchDiskAfterFail?.barriers.map((b) => b.barrierId)).toEqual([
+      'b-call-mismatch',
+      'b-conv-mismatch',
+      'b-valid'
     ]);
 
-    const owned = await reconcileBarriersWithParentLedger(parentMap);
+    // (c) Legitimate Stage-4 deferred cleanup: matched completed & reconciled parent prunes cleanly while preserving valid admitted barrier!
+    const stage4Snapshot: DurableWaitBarrierSnapshot = {
+      version: MCP_BRIDGE_BARRIERS_SCHEMA_VERSION,
+      savedAt: Date.now(),
+      barriers: [
+        makeOrphan(completedKey, 'b-stage4-done', 'stage4-completed-call', 'a506000000000005'),
+        makeOrphan(validKey, 'b-valid', 'valid-call', 'a506000000000004')
+      ]
+    };
+    await writeDurableNow(MCP_BRIDGE_BARRIERS_STATE, stage4Snapshot, { sync: true });
+    const stage4ParentMap = new Map<string, { key: string; callId: string; conversationId?: string; state: 'admitted' | 'completed'; barrierId?: string }>([
+      [completedKey, { key: completedKey, callId: 'stage4-completed-call', conversationId: 'a506000000000005', state: 'completed' }],
+      [validKey, { key: validKey, callId: 'valid-call', conversationId: 'a506000000000004', state: 'admitted', barrierId: 'b-valid' }]
+    ]);
+
+    const owned = await reconcileBarriersWithParentLedger(stage4ParentMap);
     expect([...owned]).toEqual([validKey]);
     expect(activeBarrierCount()).toBe(1);
-    expect(getBarrierById('b-missing-parent')).toBeNull();
-    expect(getBarrierById('b-call-mismatch')).toBeNull();
-    expect(getBarrierById('b-conv-mismatch')).toBeNull();
+    expect(getBarrierById('b-stage4-done')).toBeNull();
     expect(getBarrierById('b-valid')?.phase).toBe('result_ready');
+    expect(getBarrierSidecarStoreHealth()).toMatchObject({ status: 'loaded_valid', healthy: true });
 
     const cleanedDisk = await readDurable<DurableWaitBarrierSnapshot>(MCP_BRIDGE_BARRIERS_STATE);
     expect(cleanedDisk?.barriers.map((b) => b.barrierId)).toEqual(['b-valid']);
@@ -2648,7 +2711,7 @@ describe('AT-07: Mixed Batch Pre-Validation & HTTP 202 Suspend in Real extension
   function createRealDispatchHarness(askImpl: (msg: any) => Promise<any>) {
     const helpersSrc = sliceSource(
       contentSource,
-      '  function stableGeminiMcpHash(value) {',
+      "  const GEMINI_BOUND_CALL_ID_PREFIX = 'gmc1:';",
       '  function boundedGeminiMcpResult('
     );
     const replyHelpersSrc = sliceSource(
@@ -2711,6 +2774,9 @@ describe('AT-07: Mixed Batch Pre-Validation & HTTP 202 Suspend in Real extension
       Boolean,
       Promise,
       TextEncoder,
+      Uint8Array,
+      btoa: globalThis.btoa,
+      crypto: webcrypto,
       GEMINI_MCP_MAX_CALLS: 16,
       GEMINI_MCP_PARALLEL_READ_LIMIT: 4,
       GEMINI_MCP_RESULT_LIMIT: 24_000,

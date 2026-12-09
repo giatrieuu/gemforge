@@ -1271,6 +1271,10 @@ export interface SystemQuiescenceStatus {
   admittedParentRecords: number;
   pendingCompletionFlights: number;
   pendingConsumptionReconciliations: number;
+  /** Uncommitted provisional/in-flight delivery custody witnesses (distinct from committed pending reconciliations). */
+  pendingCustodyCount?: number;
+  /** Unresolved ambiguous delivery custody overlays whose commit outcome is uncertain. */
+  ambiguousCustodyCount?: number;
   inFlightAuthorityOperations: number;
   writerLanesIdle: boolean;
   pinnedPriorKeys: number;
@@ -1310,6 +1314,19 @@ export interface OperatorRecoveryConsumptionItem {
   unresolvedReason: string | null;
 }
 
+export interface OperatorConsumptionReconciliationResult {
+  reconciled: number;
+  remaining: number;
+  committedPendingRemaining: number;
+  pendingCustodyCount: number;
+  ambiguousCustodyCount: number;
+  allAuthoritativeStoresHealthy: boolean;
+  /** True ONLY when remaining === 0, ambiguousCustodyCount === 0, pendingCustodyCount === 0, and required stores are healthy. */
+  completed: boolean;
+  blocker: string | null;
+  prerequisites: string | null;
+}
+
 export interface OperatorRecoverySnapshot {
   quiescence: SystemQuiescenceStatus;
   barriers: OperatorRecoveryBarrierItem[];
@@ -1317,6 +1334,7 @@ export interface OperatorRecoverySnapshot {
   pendingConsumptions: OperatorRecoveryConsumptionItem[];
   storeHealth?: AuthoritativeStoreHealth[];
   watermarkCapacity?: WatermarkCapacityDiagnostics;
+  capturedAt?: number;
 }
 
 declare module './usage.js' {

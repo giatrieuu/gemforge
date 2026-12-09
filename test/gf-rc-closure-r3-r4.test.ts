@@ -189,6 +189,7 @@ import {
   bridgePort,
   getOperatorRecoverySnapshot,
   getSystemQuiescenceStatus,
+  makeCanonicalCommandBoundCallId,
   reconcileOperatorPendingConsumptionsNow,
   resetBridgeForTests,
   restoreCommands,
@@ -2132,14 +2133,17 @@ describe('R4.1 — Bounded Durable Replay Retention & Authority Retirement Water
     });
     const oldCommandId = `cmd-retired-${randomUUID().slice(0, 8)}`;
 
-    // Seed 10,000 mutating records: first 5 belong to convInactive (gen 1, oldCommandId), remaining 9,995 unretired
+    // Seed 10,000 mutating records: first 5 belong to convInactive (gen 1, oldCommandId, canonical bound callIds), remaining 9,995 unretired
+    const supersededCallIds = Array.from({ length: 5 }, (_, i) =>
+      makeCanonicalCommandBoundCallId(oldCommandId, `superseded-${i}`)
+    );
     const records: Array<Record<string, unknown>> = [];
     for (let i = 0; i < 5; i++) {
       records.push(
         makeMutatingLedgerRecord({
           conversationId: convInactive,
           sessionId: inactiveSession.id,
-          callId: `call-superseded-${i}`,
+          callId: supersededCallIds[i]!,
           agentCommandId: oldCommandId,
           authorityGenerationSeq: 1
         })
@@ -2214,19 +2218,19 @@ describe('R4.1 — Bounded Durable Replay Retention & Authority Retirement Water
       calls: Array<{ callId: string }>;
       retiredAuthorityWatermarks?: Record<string, { retiredBeforeGenerationSeq: number; retiredCommandIds: string[] }>;
     }>('mcp-bridge-calls');
-    expect(diskAfterPrune?.calls.some((c) => c.callId === 'call-superseded-0')).toBe(false);
+    expect(diskAfterPrune?.calls.some((c) => c.callId === supersededCallIds[0])).toBe(false);
     expect(diskAfterPrune?.calls.some((c) => c.callId === 'call-post-prune-1')).toBe(true);
     expect(diskAfterPrune?.retiredAuthorityWatermarks?.[`prime:${convInactive}`]).toMatchObject({
       retiredBeforeGenerationSeq: 2,
       retiredCommandIds: [oldCommandId]
     });
 
-    // Verify old commandId / evicted callId is STILL BLOCKED after its receipt was pruned!
+    // Verify old commandId / evicted bound callId is STILL BLOCKED after its receipt was pruned!
     const replayOld = await httpJson(
       `${restarted.base}/mcp-bridge/call`,
       'POST',
       {
-        callId: 'call-superseded-0',
+        callId: supersededCallIds[0],
         surface: 'core',
         name: 'apply_patch',
         arguments: {
@@ -2240,7 +2244,11 @@ describe('R4.1 — Bounded Durable Replay Retention & Authority Retirement Water
       restarted.headers
     );
     expect(replayOld.status).toBe(409);
-    expect(replayOld.body).toMatchObject({ error: 'invalid_gemini_document_lease', executed: false });
+    expect(replayOld.body).toMatchObject({
+      error: 'call_id_conflict',
+      reason: 'retired_command_bound_call_id',
+      executed: false
+    });
     await expect(fs.stat(path.join(workspaceDir, 'should-never-replay.txt'))).rejects.toThrow();
   });
 
@@ -2606,7 +2614,16 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
 
     // Reconciliation of pending consumption witnesses ALSO remains permitted while paused
     const reconRes = await reconcileOperatorPendingConsumptionsNow();
-    expect(reconRes).toEqual({ reconciled: 0, remaining: 0 });
+    expect(reconRes).toMatchObject({
+      reconciled: 0,
+      remaining: 0,
+      committedPendingRemaining: 0,
+      pendingCustodyCount: 0,
+      ambiguousCustodyCount: 0,
+      allAuthoritativeStoresHealthy: true,
+      completed: true,
+      blocker: null
+    });
   });
 
   it('blocks direct POST /compact destinationMessageId continuation commit while admissions are paused', async () => {
@@ -3052,7 +3069,16 @@ describe('R4.2 — Persisted Admission Pause & System-Wide Quiescence', () => {
     // Restore Swarm persist sink and reconcile pending consumption witness -> clears (b)
     onSwarmPersistNow((snapshot) => writeDurableNow('swarm', snapshot));
     const recon = await reconcileOperatorPendingConsumptionsNow();
-    expect(recon).toEqual({ reconciled: 1, remaining: 0 });
+    expect(recon).toMatchObject({
+      reconciled: 1,
+      remaining: 0,
+      committedPendingRemaining: 0,
+      pendingCustodyCount: 0,
+      ambiguousCustodyCount: 0,
+      allAuthoritativeStoresHealthy: true,
+      completed: true,
+      blocker: null
+    });
     expect(getSystemQuiescenceStatus().pendingConsumptionReconciliations).toBe(0);
 
     // (c) activeBarriers === 0 AND a writer lane (admission-fence write lane) is busy -> quiescent MUST be false!

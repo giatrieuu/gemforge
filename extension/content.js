@@ -6736,6 +6736,31 @@
     } catch { return false; }
   }
 
+  const GEMINI_BOUND_CALL_ID_PREFIX = 'gmc1:';
+
+  function encodeBase64UrlUtf8(value) {
+    const text = String(value ?? '');
+    if (typeof TextEncoder === 'function' && typeof btoa === 'function') {
+      const bytes = new TextEncoder().encode(text);
+      let binary = '';
+      for (let idx = 0; idx < bytes.length; idx++) binary += String.fromCharCode(bytes[idx]);
+      return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+    }
+    return '';
+  }
+
+  async function sha256Hex20(value) {
+    const text = String(value ?? '');
+    if (typeof TextEncoder === 'function' && typeof crypto?.subtle?.digest === 'function') {
+      try {
+        const bytes = new TextEncoder().encode(text);
+        const digest = await crypto.subtle.digest('SHA-256', bytes);
+        return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('').slice(0, 20);
+      } catch {}
+    }
+    return (stableGeminiMcpHash(text) + stableGeminiMcpHash(`gmc1:${text}`)).slice(0, 20);
+  }
+
   function stableGeminiMcpHash(value) {
     let left = 0x811c9dc5;
     let right = 0x9e3779b9;
@@ -6772,7 +6797,7 @@
         !['core', 'desktop', 'plugins'].includes(wrapped.surface) ||
         typeof wrapped.name !== 'string' || !/^[a-z0-9_.-]{1,64}$/i.test(wrapped.name) ||
         !wrapped.arguments || typeof wrapped.arguments !== 'object' || Array.isArray(wrapped.arguments) ||
-        (wrapped.callId !== undefined && (typeof wrapped.callId !== 'string' || !/^[a-z0-9._:-]{1,128}$/i.test(wrapped.callId)))) {
+        (wrapped.callId !== undefined && (typeof wrapped.callId !== 'string' || !/^[a-z0-9._:-]{1,200}$/i.test(wrapped.callId)))) {
       return { error: 'invalid_call' };
     }
     let argsSize;
@@ -7037,9 +7062,25 @@
     }
     reportGeminiMcpDiag('calling-mcp', `blocks=${blocks.length} role=${geminiMcpRole || (agent ? 'worker' : 'none')}`, ownerConversation);
     const outputs = [];
-    // Generated call IDs stay stable through DOM re-keying. MAIN's own
-    // fingerprint still refuses changed arguments or a foreign document.
+    // FA-01: Canonical command-bound call IDs (`gmc1:<base64url(commandId)>:<20-hex-sha256>`)
+    // stay stable through retransmission, DOM re-keying, and restart, while NEVER silently
+    // rewrapping a foreign or malformed `gmc1:` callId so Main can validate and reject conflicts.
+    const canonicalCommandToken = commandId ? encodeBase64UrlUtf8(commandId) : '';
+    const canBindCanonicalCallId = canonicalCommandToken.length >= 1 && canonicalCommandToken.length <= 174;
     const callIdFor = index => `gemini-${stableGeminiMcpHash(JSON.stringify([ownerConversation, commandId, resultTurn, index]))}`;
+    const resolveCallId = async (rawCallId, blockIndex) => {
+      if (typeof rawCallId === 'string' && rawCallId.startsWith(GEMINI_BOUND_CALL_ID_PREFIX)) {
+        return rawCallId;
+      }
+      if (canBindCanonicalCallId) {
+        const seed = typeof rawCallId === 'string' && rawCallId.length > 0
+          ? JSON.stringify(['explicit', ownerConversation, commandId, resultTurn, rawCallId])
+          : JSON.stringify(['generated', ownerConversation, commandId, resultTurn, blockIndex]);
+        const digest20 = await sha256Hex20(seed);
+        return `${GEMINI_BOUND_CALL_ID_PREFIX}${canonicalCommandToken}:${digest20}`;
+      }
+      return typeof rawCallId === 'string' && rawCallId.length > 0 ? rawCallId : callIdFor(blockIndex);
+    };
     const seenCalls = new Set();
     let refreshedMissingPrimeTool = false;
     const capped = blocks.slice(0, GEMINI_MCP_MAX_CALLS);
@@ -7063,6 +7104,11 @@
     // Phase 1.6 / III.5: Pre-validate mixed batch BEFORE running block [0].
     // An explicit suspending wait MUST be the final block in the turn (reject before mutation; never silently downgrade).
     const parsedBatchPreview = capped.map(b => parseGeminiMcpCall(b));
+    const resolvedBlockCallIds = await Promise.all(
+      capped.map((b, idx) => resolveCallId(parsedBatchPreview[idx].callId, b.index))
+    );
+    const limitCallId = blocks.length > GEMINI_MCP_MAX_CALLS ? await resolveCallId(null, 'limit') : null;
+    if (!ready()) return true;
     const misplacedWaitIdx = parsedBatchPreview.findIndex(
       (parsedCall, idx) => idx < parsedBatchPreview.length - 1 && isExplicitSuspendingWaitCall(parsedCall)
     );
@@ -7080,9 +7126,8 @@
     }, ready);
     const appendSkippedRemainingBlocks = fromIndex => {
       for (let k = fromIndex; k < capped.length; k++) {
-        const nextBlock = capped[k];
-        const nextCall = parseGeminiMcpCall(nextBlock);
-        const nextCallId = nextCall.callId ?? callIdFor(nextBlock.index);
+        const nextCall = parsedBatchPreview[k];
+        const nextCallId = resolvedBlockCallIds[k];
         if (seenCalls.has(nextCallId)) continue;
         seenCalls.add(nextCallId);
         outputs.push({
@@ -7097,9 +7142,8 @@
     };
     if (misplacedWaitIdx >= 0) {
       for (let k = 0; k < capped.length; k++) {
-        const block = capped[k];
         const call = parsedBatchPreview[k];
-        const cid = call.callId ?? callIdFor(block.index);
+        const cid = resolvedBlockCallIds[k];
         outputs.push({
           callId: cid,
           surface: call.surface || null,
@@ -7114,17 +7158,15 @@
       const serverCompletedCallIds = [];
       for (let i = 0; i < capped.length; ) {
         if (!ready()) return true;
-        const block = capped[i];
-        const call = parseGeminiMcpCall(block);
-        const callId = call.callId ?? callIdFor(block.index);
+        const call = parsedBatchPreview[i];
+        const callId = resolvedBlockCallIds[i];
         if (seenCalls.has(callId)) return true;
         if (primeScope && isParallelPureRead(call)) {
           const batch = [{ call, callId }];
           const batchIds = new Set([callId]);
           for (let j = i + 1; j < capped.length && batch.length < GEMINI_MCP_PARALLEL_READ_LIMIT; j++) {
-            const nextBlock = capped[j];
-            const nextCall = parseGeminiMcpCall(nextBlock);
-            const nextCallId = nextCall.callId ?? callIdFor(nextBlock.index);
+            const nextCall = parsedBatchPreview[j];
+            const nextCallId = resolvedBlockCallIds[j];
             if (seenCalls.has(nextCallId) || batchIds.has(nextCallId) || !isParallelPureRead(nextCall)) break;
             batchIds.add(nextCallId);
             batch.push({ call: nextCall, callId: nextCallId });
@@ -7230,7 +7272,7 @@
       }
     }
     if (blocks.length > GEMINI_MCP_MAX_CALLS) {
-      outputs.push({ callId: callIdFor('limit'), ok: false,
+      outputs.push({ callId: limitCallId ?? callIdFor('limit'), ok: false,
         error: 'too_many_calls', output: `Only the first ${GEMINI_MCP_MAX_CALLS} tool requests were considered.` });
     }
     const priorAssistantText = sendText(found.candidate?.text || '');
@@ -11056,25 +11098,7 @@
         return false;
       }
 
-      if (!onDocument()) {
-        ackSent = true;
-        await ask({
-          type: 'mcp_barrier_delivery_ack',
-          barrierId,
-          conversationId: target,
-          deliveryAttemptId,
-          ...(resultRevision ? { resultRevision } : {}),
-          clicked: true,
-          sent: false,
-          reason: 'post_click_document_changed'
-        }).catch(() => undefined);
-        reportGeminiMcpDiag('barrier-delivery-unknown', `barrierId=${barrierId} why=post_click_document_changed`, target);
-        return false;
-      }
-
-      if (!sent || !acceptedResultUser?.id) {
-        if (draft.current()) await draft.clear().catch(() => undefined);
-        const reason = sendRefusal ? `post_click_${sendRefusal}`.slice(0, 120) : 'post_click_receipt_missing';
+      const failPostSendUnknown = async reason => {
         ackSent = true;
         await ask({
           type: 'mcp_barrier_delivery_ack',
@@ -11088,35 +11112,84 @@
         }).catch(() => undefined);
         reportGeminiMcpDiag('barrier-delivery-unknown', `barrierId=${barrierId} why=${reason}`, target);
         return false;
+      };
+
+      // FA-05 (1): Re-verify exact document & navigationEpoch before emitting positive ACK.
+      if (!onDocument()) {
+        return failPostSendUnknown('document_navigated_during_send');
       }
 
-      // FC-05: Detect ambiguous identical user rows after priorRowAnchorId so manual identical messages
-      // never falsely confirm delivery.
-      const postSendConnected = CLF_DOM.messages().filter(row => row && row.node?.isConnected);
-      const anchorIdx = priorRowAnchorId
-        ? postSendConnected.findIndex(row => row.id === priorRowAnchorId)
-        : -1;
-      const rowsAfterAnchor = anchorIdx >= 0 ? postSendConnected.slice(anchorIdx + 1) : postSendConnected;
-      const matchingNewUserRows = rowsAfterAnchor.filter(
-        row => row.role === 'user' && sendText(row.text) === sendText(payloadText)
+      if (!sent || !acceptedResultUser?.id) {
+        if (draft.current()) await draft.clear().catch(() => undefined);
+        const reason = sendRefusal ? `post_click_${sendRefusal}`.slice(0, 120) : 'post_click_receipt_missing';
+        return failPostSendUnknown(reason);
+      }
+
+      // FA-05 (2)-(5): Strict freshly observed post-Send DOM receipt evidence (zero fallback when priorRowAnchorId is missing!).
+      if (acceptedResultUser.node?.isConnected !== true) {
+        return failPostSendUnknown('accepted_row_disconnected');
+      }
+      const postSendConnected = CLF_DOM.messages().filter(row => row && row.node?.isConnected === true);
+      if (!priorRowAnchorId) {
+        return failPostSendUnknown('prior_anchor_missing_post_send');
+      }
+      const anchorIdx = postSendConnected.findIndex(
+        row => row.id === priorRowAnchorId && row.node?.isConnected === true
       );
+      if (anchorIdx < 0) {
+        return failPostSendUnknown('prior_anchor_missing_post_send');
+      }
+      const observedPriorAnchorRow = postSendConnected[anchorIdx];
+      if (!observedPriorAnchorRow || observedPriorAnchorRow.node?.isConnected !== true || observedPriorAnchorRow.id !== priorRowAnchorId) {
+        return failPostSendUnknown('prior_anchor_missing_post_send');
+      }
+      if (acceptedResultUser.id === observedPriorAnchorRow.id) {
+        return failPostSendUnknown('accepted_message_matches_prior_anchor');
+      }
+      const rowsAfterAnchor = postSendConnected.slice(anchorIdx + 1);
+      const expectedNormalizedPayload = sendText(payloadText);
+      const matchingNewUserRows = rowsAfterAnchor.filter(
+        row => row.role === 'user' && row.node?.isConnected === true && sendText(row.text) === expectedNormalizedPayload
+      );
+      if (matchingNewUserRows.length === 0) {
+        return failPostSendUnknown('no_matching_connected_user_row');
+      }
       if (matchingNewUserRows.length > 1) {
-        ackSent = true;
-        await ask({
-          type: 'mcp_barrier_delivery_ack',
-          barrierId,
-          conversationId: target,
-          deliveryAttemptId,
-          ...(resultRevision ? { resultRevision } : {}),
-          clicked: true,
-          sent: false,
-          reason: 'ambiguous_manual_duplicate'
-        }).catch(() => undefined);
-        reportGeminiMcpDiag('barrier-delivery-unknown', `barrierId=${barrierId} why=ambiguous_manual_duplicate`, target);
-        return false;
+        return failPostSendUnknown('ambiguous_manual_duplicate');
+      }
+      const verifiedNewUserRow = matchingNewUserRows[0];
+      if (
+        !verifiedNewUserRow?.id ||
+        verifiedNewUserRow.node?.isConnected !== true ||
+        verifiedNewUserRow.id !== acceptedResultUser.id
+      ) {
+        return failPostSendUnknown('accepted_row_mismatch');
+      }
+      const verifiedUserIdx = postSendConnected.indexOf(verifiedNewUserRow);
+      if (verifiedUserIdx <= anchorIdx) {
+        return failPostSendUnknown('accepted_row_mismatch');
+      }
+      let observedPrecedingAssistantRow = null;
+      for (let idx = verifiedUserIdx - 1; idx >= 0; idx--) {
+        const candidate = postSendConnected[idx];
+        if (candidate?.role === 'assistant' && candidate.node?.isConnected === true) {
+          observedPrecedingAssistantRow = candidate;
+          break;
+        }
+      }
+      if (priorAssistantId && (!observedPrecedingAssistantRow || observedPrecedingAssistantRow.id !== priorAssistantId)) {
+        return failPostSendUnknown('source_assistant_anchor_mismatch');
+      }
+      if (expectedSourceAssistantId && (!observedPrecedingAssistantRow || observedPrecedingAssistantRow.id !== expectedSourceAssistantId)) {
+        return failPostSendUnknown('source_assistant_anchor_mismatch');
       }
 
-      const observedPayloadSha256 = await sha256Normalized(acceptedResultUser.observedText ?? acceptedResultUser.text);
+      const observedPriorUserRowId = observedPriorAnchorRow.id;
+      const observedPriorAssistantId = observedPrecedingAssistantRow?.id ?? null;
+      const observedPayloadSha256 = await sha256Normalized(verifiedNewUserRow.text);
+      if (!onDocument() || verifiedNewUserRow.node?.isConnected !== true) {
+        return failPostSendUnknown('document_navigated_during_send');
+      }
 
       ackSent = true;
       const ackReply = await ask({
@@ -11127,10 +11200,10 @@
         ...(resultRevision ? { resultRevision } : {}),
         clicked: true,
         sent: true,
-        acceptedUserMessageId: acceptedResultUser.id,
+        acceptedUserMessageId: verifiedNewUserRow.id,
         ...(observedPayloadSha256 ? { observedPayloadSha256 } : {}),
-        ...(priorAssistantId ? { observedPriorAssistantId: priorAssistantId } : {}),
-        ...(priorRowAnchorId ? { observedPriorUserRowId: priorRowAnchorId } : {}),
+        ...(observedPriorAssistantId ? { observedPriorAssistantId } : {}),
+        ...(observedPriorUserRowId ? { observedPriorUserRowId } : {}),
         ambiguousManualDuplicate: false
       }).catch(() => undefined);
 

@@ -1220,18 +1220,36 @@ describe('Gate R1 — Atomic Durability, Cross-Lane Arbitration & Delivery Witne
     await custodyEnteredPromise;
     // While parent fsync is HELD (provisional pending completion):
     // report is suppressed from offerable view, AND reconciliation refuses to prematurely consume it!
-    expect(peekOfferableAgentMessages(bCustody.caller)).toHaveLength(0);
-    expect(await reconcileOperatorPendingConsumptionsNow()).toEqual({ reconciled: 0, remaining: 0 });
-    expect(getSystemQuiescenceStatus().quiescent).toBe(false);
+    try {
+      expect(peekOfferableAgentMessages(bCustody.caller)).toHaveLength(0);
+      expect(await reconcileOperatorPendingConsumptionsNow()).toMatchObject({
+        reconciled: 0,
+        remaining: 0,
+        pendingCustodyCount: 1,
+        ambiguousCustodyCount: 0,
+        allAuthoritativeStoresHealthy: true,
+        completed: false,
+        blocker: 'pending_custody_in_flight'
+      });
+      expect(getSystemQuiescenceStatus().quiescent).toBe(false);
+    } finally {
+      failCustodyParent();
+    }
 
     // Fail parent write -> moves into ambiguous completion overlay (`mcpBridgeAmbiguousCompletionOverlays`):
     // report MUST stay suppressed, AND reconciliation MUST STILL refuse premature consumption!
-    failCustodyParent();
     const custodyAckRes = await custodyAckPromise;
     setMcpBridgeLedgerWriteFaultHookForTests(null);
     expect(custodyAckRes.status).toBe(503);
     expect(peekOfferableAgentMessages(bCustody.caller)).toHaveLength(0);
-    expect(await reconcileOperatorPendingConsumptionsNow()).toEqual({ reconciled: 0, remaining: 0 });
+    expect(await reconcileOperatorPendingConsumptionsNow()).toMatchObject({
+      reconciled: 0,
+      remaining: 0,
+      ambiguousCustodyCount: 1,
+      allAuthoritativeStoresHealthy: false,
+      completed: false,
+      blocker: 'ambiguous_custody_unresolved'
+    });
     expect(getSystemQuiescenceStatus().quiescent).toBe(false);
 
     // While parentLedger is in `persistence_ambiguous`, new Gemini admissions fail closed (503 authoritative_store_unhealthy):
@@ -1255,7 +1273,16 @@ describe('Gate R1 — Atomic Durability, Cross-Lane Arbitration & Delivery Witne
     // reconciliation consume the report and clean up the sidecar!
     await retireGeminiAuthorityGenerationNow('sess-unrelated-promo', 'aa14000000000098', 'prime', 2, 'cmd-unrelated-promo');
     const afterPromotionRecon = await reconcileOperatorPendingConsumptionsNow();
-    expect(afterPromotionRecon).toEqual({ reconciled: 1, remaining: 0 });
+    expect(afterPromotionRecon).toMatchObject({
+      reconciled: 1,
+      remaining: 0,
+      committedPendingRemaining: 0,
+      pendingCustodyCount: 0,
+      ambiguousCustodyCount: 0,
+      allAuthoritativeStoresHealthy: true,
+      completed: true,
+      blocker: null
+    });
     expect(getBarrierById(bCustody.barrierId)).toBeNull();
     expect(peekOfferableAgentMessages(bCustody.caller)).toHaveLength(0);
 

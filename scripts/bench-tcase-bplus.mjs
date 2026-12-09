@@ -6950,7 +6950,7 @@ async function runLayerBRealLocalProductionMeasurements(mods, samples) {
           tier: 'pro',
           slotId: SLOT_ALPHA,
           sessionId: `sess-ring-${i}`,
-          invocationId: `inv-ring-${i}-${e}`,
+          invocationAttemptId: `inv-ring-${i}-${e}`,
           contextBytes: 1024 + e * 16,
           toolRoundTrips: 1
         });
@@ -6969,6 +6969,7 @@ async function runLayerBRealLocalProductionMeasurements(mods, samples) {
       const telDiskPath = path.join(rt.dir, 'state', `${telemetryObserverMod.TCASE_TELEMETRY_STATE}.json`);
       const telDiskBytes = existsSync(telDiskPath) ? statSync(telDiskPath).size : 0;
       const readLedgerStats = localIntelligenceMod.conversationReadLedger.stats();
+      const observedTelemetrySeenKeys = telDedup.retainedSeenKeysCount;
       const boundedRings = {
         maxActiveBarriersCap: barriersMod.MAX_ACTIVE_BARRIERS,
         telemetryMaxEventsCap: telemetryObserverMod.MAX_TELEMETRY_EVENTS,
@@ -6977,13 +6978,15 @@ async function runLayerBRealLocalProductionMeasurements(mods, samples) {
         telemetryMaxQuotaSlotsCap: telemetryObserverMod.MAX_QUOTA_SLOTS,
         telemetryMaxSeenKeysCap: telemetryObserverMod.MAX_SEEN_INVOCATION_KEYS,
         observedTelemetryEvents: telSnap.events.length,
-        observedTelemetrySeenKeys: telDedup.seenKeysCount,
+        observedTelemetrySeenKeys,
         observedTelemetryDiskBytes: telDiskBytes,
         observedReadLedgerFiles: readLedgerStats.files,
         ringHeapDeltaKb: roundNum((ringMemAfter.heapUsed - ringMemBefore.heapUsed) / 1024, 2),
         withinAllCaps:
+          Number.isInteger(observedTelemetrySeenKeys) &&
+          observedTelemetrySeenKeys > 0 &&
           telSnap.events.length <= telemetryObserverMod.MAX_TELEMETRY_EVENTS &&
-          telDedup.seenKeysCount <= telemetryObserverMod.MAX_SEEN_INVOCATION_KEYS &&
+          observedTelemetrySeenKeys <= telemetryObserverMod.MAX_SEEN_INVOCATION_KEYS &&
           telDiskBytes <= telemetryObserverMod.MAX_TELEMETRY_BYTES
       };
 
@@ -8300,12 +8303,50 @@ async function main() {
       };
     }
 
+    const totalWorkloads = workloadsOut.length;
+    const isArmComplete = (ag) =>
+      ag.workloadsTotalCount === totalWorkloads &&
+      ag.workloadsPassedCount === totalWorkloads &&
+      ag.allQualityDetailsConsistentAcrossAllRuns === true &&
+      ag.totalOfflineSimulatedProviderInvocations.allWorkloadsCredited === true;
+
     const deltaPair = (fromArm, toArm) => {
       const a = armAggregates[fromArm];
       const b = armAggregates[toArm];
+      const fromComplete = isArmComplete(a);
+      const toComplete = isArmComplete(b);
       const bothCredited =
         a.totalOfflineSimulatedProviderInvocations.allWorkloadsCredited &&
         b.totalOfflineSimulatedProviderInvocations.allWorkloadsCredited;
+      const comparisonAvailable = fromComplete && toComplete;
+
+      if (!comparisonAvailable) {
+        const incompleteArms = [];
+        if (!fromComplete) incompleteArms.push(fromArm);
+        if (!toComplete) incompleteArms.push(toArm);
+        return {
+          layer: 'layerA_simulated',
+          simulated: true,
+          basis: 'offline_simulation',
+          actualGeminiQuotaSavings: 'NOT_RUN',
+          bothArmsFullyCredited: bothCredited,
+          comparisonAvailable: false,
+          unavailableReason: 'incomplete_arm_not_compared',
+          incompleteArms,
+          note:
+            'Comparative deltas withheld (incomplete_arm_not_compared): at least one arm has fewer than totalWorkloads ' +
+            'fully consistent, accepted, and credited workloads; partial arm totals are NEVER compared against a complete arm.',
+          simulatedPrimeWakeupsDelta: null,
+          simulatedPrimeWakeupsReductionPct: null,
+          simulatedGoalJudgeTurnsDelta: null,
+          simulatedTotalTurnsDelta: null,
+          simulatedPollingTurnsDelta: null,
+          simulatedPromptBytesDelta: null,
+          simulatedPromptBytesReductionPct: null,
+          simulatedPromptBytesPairedDiff: null
+        };
+      }
+
       const pFrom = a.simulatedPrimeWakeups;
       const pTo = b.simulatedPrimeWakeups;
       const jFrom = a.simulatedGoalJudgeTurns;
@@ -8331,11 +8372,13 @@ async function main() {
         basis: 'offline_simulation',
         actualGeminiQuotaSavings: 'NOT_RUN',
         bothArmsFullyCredited: bothCredited,
+        comparisonAvailable: true,
+        unavailableReason: null,
         note: 'Simulated offline orchestration policy deltas ONLY (simulated: true); NEVER actual Gemini Web provider quota savings.',
-        simulatedPrimeWakeupsDelta: bothCredited ? pTo - pFrom : null,
-        simulatedPrimeWakeupsReductionPct: bothCredited && pFrom > 0 ? roundNum(((pFrom - pTo) / pFrom) * 100, 2) : null,
-        simulatedGoalJudgeTurnsDelta: bothCredited ? jTo - jFrom : null,
-        simulatedTotalTurnsDelta: bothCredited ? tTo - tFrom : null,
+        simulatedPrimeWakeupsDelta: pTo - pFrom,
+        simulatedPrimeWakeupsReductionPct: pFrom > 0 ? roundNum(((pFrom - pTo) / pFrom) * 100, 2) : null,
+        simulatedGoalJudgeTurnsDelta: jTo - jFrom,
+        simulatedTotalTurnsDelta: tTo - tFrom,
         simulatedPollingTurnsDelta: b.simulatedPollingTurns - a.simulatedPollingTurns,
         simulatedPromptBytesDelta: b.simulatedPromptBytes - a.simulatedPromptBytes,
         simulatedPromptBytesReductionPct:

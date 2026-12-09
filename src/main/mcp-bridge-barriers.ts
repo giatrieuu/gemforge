@@ -360,6 +360,8 @@ export interface ConfirmBarrierDeliveryInput {
   sent?: boolean;
   clicked?: boolean;
   resultRevision?: string | null;
+  /** Require exact non-empty `resultRevision` matching the armed barrier/receipt (FA-05). */
+  requireResultRevision?: boolean;
   observedPayloadSha256?: string | null;
   observedPriorAssistantId?: string | null;
   observedPriorUserRowId?: string | null;
@@ -2280,14 +2282,27 @@ async function confirmBarrierDeliveryUnlocked(
   if (input.ambiguousManualDuplicate === true) {
     return failToUnknownIfIntent('ambiguous_manual_duplicate');
   }
-  if (input.resultRevision !== undefined && input.resultRevision !== null) {
-    const expectedRev = barrier.deliveryReceipt.resultRevision ?? barrier.resultPayload?.resultRevision ?? null;
-    if (!expectedRev || input.resultRevision.trim() !== expectedRev) {
+  const strictAckProof = input.requireStrictAckProof === true;
+  const requireRev = strictAckProof || input.requireResultRevision === true;
+  const expectedRev =
+    (typeof barrier.deliveryReceipt.resultRevision === 'string' && barrier.deliveryReceipt.resultRevision.trim()
+      ? barrier.deliveryReceipt.resultRevision.trim()
+      : null) ??
+    (typeof barrier.resultPayload?.resultRevision === 'string' && barrier.resultPayload.resultRevision.trim()
+      ? barrier.resultPayload.resultRevision.trim()
+      : null);
+  const suppliedRev = typeof input.resultRevision === 'string' ? input.resultRevision.trim() : '';
+  if (expectedRev) {
+    if (requireRev && !suppliedRev) {
+      return failToUnknownIfIntent('result_revision_missing');
+    }
+    if (suppliedRev && suppliedRev !== expectedRev) {
       return failToUnknownIfIntent('result_revision_mismatch');
     }
+  } else if (suppliedRev) {
+    return failToUnknownIfIntent('result_revision_mismatch');
   }
   const acceptedUserMessageId = input.acceptedUserMessageId.trim();
-  const strictAckProof = input.requireStrictAckProof === true;
   if (!acceptedUserMessageId) {
     if (strictAckProof) {
       return failToUnknownIfIntent('missing_accepted_user_message_id');
@@ -3028,10 +3043,11 @@ export async function reconcileBarriersWithParentLedger(
       key: string;
       callId: string;
       conversationId?: string;
+      sessionId?: string;
       slotId?: string | null;
       barrierId?: string | null;
       state: 'admitted' | 'completed';
-      deliveryWitness?: { deliveredReportIds?: string[] } | null;
+      deliveryWitness?: { barrierId?: string; deliveredReportIds?: string[] } | null;
       consumptionReconciliation?: { status?: 'pending' | 'reconciled' } | null;
     }
   >,
@@ -3087,38 +3103,94 @@ export async function reconcileBarriersWithParentLedger(
     throw new BarrierCrossFileConflictError('cross_file_parent_missing_with_active_barriers');
   }
 
+  // FA-03: Bidirectional Parent <-> Sidecar pre-validation BEFORE touching `activeBarriers` or disk!
+  const sidecarByKey = new Map<string, DurableWaitBarrierRecord>();
+  const sidecarByBarrierId = new Set<string>();
+  for (const raw of saved.barriers) {
+    if (sidecarByKey.has(raw.key)) {
+      setBarrierStoreHealth('malformed', 'cross_file_duplicate_sidecar_key');
+      throw new BarrierCrossFileConflictError('cross_file_duplicate_sidecar_key');
+    }
+    if (sidecarByBarrierId.has(raw.barrierId)) {
+      setBarrierStoreHealth('malformed', 'cross_file_duplicate_sidecar_barrier_id');
+      throw new BarrierCrossFileConflictError('cross_file_duplicate_sidecar_barrier_id');
+    }
+    sidecarByKey.set(raw.key, raw);
+    sidecarByBarrierId.add(raw.barrierId);
+  }
+
+  // 1. Parent -> Sidecar check (applies even when `saved.barriers` is valid `[]` or non-empty with other rows!)
+  for (const parent of parentRecords.values()) {
+    if (parent.state === 'admitted' && typeof parent.barrierId === 'string' && parent.barrierId.trim().length > 0) {
+      const raw = sidecarByKey.get(parent.key);
+      const exactMatch = Boolean(
+        raw &&
+        raw.key === parent.key &&
+        raw.barrierId === parent.barrierId &&
+        raw.callId === parent.callId &&
+        (!parent.conversationId || raw.conversationId === parent.conversationId) &&
+        (!parent.sessionId || raw.sessionId === parent.sessionId) &&
+        (parent.slotId === undefined || (parent.slotId ?? null) === (raw.slotId ?? null))
+      );
+      if (!exactMatch) {
+        setBarrierStoreHealth('malformed', 'cross_file_missing_or_mismatched_barrier_row');
+        throw new BarrierCrossFileConflictError('cross_file_missing_or_mismatched_barrier_row');
+      }
+    }
+  }
+
+  // 2. Sidecar -> Parent check (fail closed on orphans, mismatches, duplicates, or witness barrierId conflicts;
+  //    ONLY legitimate Stage-4 deferred cleanup of a matched terminal parent without pending consumption may prune!)
+  const preValidatedActiveConversations = new Set<string>();
+  let preValidatedActiveCount = 0;
+  for (const raw of saved.barriers) {
+    const parent = parentRecords.get(raw.key);
+    if (!parent) {
+      setBarrierStoreHealth('malformed', 'cross_file_orphan_sidecar_row');
+      throw new BarrierCrossFileConflictError('cross_file_orphan_sidecar_row');
+    }
+    const slotMismatch = parent.slotId !== undefined && (parent.slotId ?? null) !== (raw.slotId ?? null);
+    const convMismatch = Boolean(parent.conversationId && parent.conversationId !== raw.conversationId);
+    const sessionMismatch = Boolean(parent.sessionId && parent.sessionId !== raw.sessionId);
+    const callMismatch = parent.callId !== raw.callId;
+    if (callMismatch || convMismatch || sessionMismatch || slotMismatch) {
+      setBarrierStoreHealth('malformed', 'cross_file_sidecar_identity_mismatch');
+      throw new BarrierCrossFileConflictError('cross_file_sidecar_identity_mismatch');
+    }
+    if (parent.state === 'admitted') {
+      if (typeof parent.barrierId === 'string' && parent.barrierId.trim().length > 0 && parent.barrierId !== raw.barrierId) {
+        setBarrierStoreHealth('malformed', 'cross_file_barrier_id_mismatch');
+        throw new BarrierCrossFileConflictError('cross_file_barrier_id_mismatch');
+      }
+      if (preValidatedActiveConversations.has(raw.conversationId) || preValidatedActiveCount >= MAX_ACTIVE_BARRIERS) {
+        setBarrierStoreHealth('malformed', 'cross_file_conflicting_active_sidecar_barriers');
+        throw new BarrierCrossFileConflictError('cross_file_conflicting_active_sidecar_barriers');
+      }
+      preValidatedActiveConversations.add(raw.conversationId);
+      preValidatedActiveCount += 1;
+    } else if (parent.consumptionReconciliation?.status === 'pending') {
+      if (!parent.deliveryWitness || parent.deliveryWitness.barrierId !== raw.barrierId) {
+        setBarrierStoreHealth('malformed', 'cross_file_witness_barrier_id_mismatch');
+        throw new BarrierCrossFileConflictError('cross_file_witness_barrier_id_mismatch');
+      }
+    } else if (parent.deliveryWitness?.barrierId && parent.deliveryWitness.barrierId !== raw.barrierId) {
+      setBarrierStoreHealth('malformed', 'cross_file_witness_barrier_id_mismatch');
+      throw new BarrierCrossFileConflictError('cross_file_witness_barrier_id_mismatch');
+    }
+  }
+
   const ownedAdmittedKeys =
     (await mutateBarrierTransaction<Set<string>>('boot_reconcile', (draftMap, now) => {
       draftMap.clear();
       const owned = new Set<string>();
 
       let sidecarDirty = false;
-      const seenConversations = new Set<string>();
-      let activeWaitCount = 0;
 
       for (const raw of saved.barriers) {
-        const parent = parentRecords.get(raw.key);
-        const slotMismatch =
-          parent !== undefined &&
-          parent.slotId !== undefined &&
-          (parent.slotId ?? null) !== (raw.slotId ?? null);
-        const identityInvalid =
-          !parent ||
-          parent.callId !== raw.callId ||
-          (parent.conversationId && parent.conversationId !== raw.conversationId) ||
-          slotMismatch ||
-          draftMap.has(raw.key);
+        const parent = parentRecords.get(raw.key)!;
 
-        if (identityInvalid) {
-          sidecarDirty = true;
-          logInfo(
-            `barrier: pruned orphan/terminal/mismatched sidecar entry ${raw.barrierId} (parent=${parent?.state ?? 'missing'}${slotMismatch ? ', slot_mismatch' : ''})`
-          );
-          continue;
-        }
-
-        // P1-3: Parent completed with pending report consumption -> retain sidecar in `awaiting_consumption`
-        // so `pinnedPriorBatchKeys` & `workerGenerations` stay protected across boot until Stage 2+3+4 finish!
+        // P1-3 / FA-03: Parent completed with pending report consumption -> retain sidecar in `awaiting_consumption`
+        // so `pinnedPriorBatchKeys`, `workerGenerations`, & `deliveredReportIds` stay protected until Stage 2+3+4 finish!
         if (parent.state === 'completed' && parent.consumptionReconciliation?.status === 'pending') {
           const record: DurableWaitBarrierRecord = structuredClone(raw);
           const witnessIds = Array.isArray(parent.deliveryWitness?.deliveredReportIds)
@@ -3156,16 +3228,11 @@ export async function reconcileBarriersWithParentLedger(
           continue;
         }
 
-        // Addendum 1 Rule 3: Sidecar NEVER grants authority or resurrects when parent is already terminal
-        // (`completed` with no pending consumption), or exceeds active conversation/capacity bounds.
-        if (
-          parent.state !== 'admitted' ||
-          seenConversations.has(raw.conversationId) ||
-          activeWaitCount >= MAX_ACTIVE_BARRIERS
-        ) {
+        // Legitimate Stage-4 deferred cleanup: matched parent is already terminal (`completed`) with NO pending consumption.
+        if (parent.state === 'completed') {
           sidecarDirty = true;
           logInfo(
-            `barrier: pruned orphan/terminal/mismatched sidecar entry ${raw.barrierId} (parent=${parent.state})`
+            `barrier: completed deferred Stage-4 sidecar cleanup for terminal barrier ${raw.barrierId}`
           );
           continue;
         }
@@ -3184,8 +3251,6 @@ export async function reconcileBarriersWithParentLedger(
           sidecarDirty = true;
         }
         draftMap.set(record.key, record);
-        seenConversations.add(record.conversationId);
-        activeWaitCount += 1;
         owned.add(record.key);
       }
 

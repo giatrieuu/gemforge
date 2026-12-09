@@ -7,7 +7,7 @@
  * `src/main/agents.ts`, `src/main/mcp/code-mode-runtime.ts`, `src/main/mcp/code-mode-tool.ts`,
  * `src/main/mcp/error-evidence.ts`, `src/main/mcp/server.ts`, `src/main/session/local-intelligence.ts`).
  */
-import { randomUUID } from 'node:crypto';
+import { randomUUID, webcrypto } from 'node:crypto';
 import { promises as fs, readFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -815,6 +815,10 @@ describe('Lock 2 (RT-A P0-5 / RT-B P0-1 / RT-B P2-5): Extension pendingMcpBarrie
     const conv = 'abcd1234abcd5678';
     const userNode = { isConnected: true };
     const assistantNode = { isConnected: true };
+    const domMessages: Array<{ role: string; id: string; turnId?: string; node: { isConnected: boolean }; text: string }> = [
+      { role: 'user', id: 'u-prior-1', node: userNode, text: 'start' },
+      { role: 'assistant', id: 'a-prior-1', node: assistantNode, text: 'waiting on workers' }
+    ];
 
     const ctx: Record<string, any> = {
       console,
@@ -830,7 +834,8 @@ describe('Lock 2 (RT-A P0-5 / RT-B P0-1 / RT-B P2-5): Extension pendingMcpBarrie
       Boolean,
       Promise,
       TextEncoder,
-      crypto: { randomUUID },
+      Uint8Array,
+      crypto: { randomUUID, subtle: webcrypto.subtle },
       RUN_ID: 'rt-barrier-run',
       alive: true,
       epoch: 3,
@@ -863,10 +868,7 @@ describe('Lock 2 (RT-A P0-5 / RT-B P0-1 / RT-B P2-5): Extension pendingMcpBarrie
         composerWritable: () => true,
         hasComposerAttachments: () => false,
         composerAuthoredText: () => '',
-        messages: () => [
-          { role: 'user', id: 'u-prior-1', node: userNode, text: 'start' },
-          { role: 'assistant', id: 'a-prior-1', node: assistantNode, text: 'waiting on workers' }
-        ],
+        messages: () => domMessages.slice(),
         insertPrompt: (text: string) => {
           inserted.push(text);
           return true;
@@ -889,10 +891,16 @@ describe('Lock 2 (RT-A P0-5 / RT-B P0-1 / RT-B P2-5): Extension pendingMcpBarrie
             return false;
           }
           const deliveredText = inserted[inserted.length - 1] ?? '';
-          const accepted = sendOpts.acceptUserReceipt(
-            { id: 'u-barrier-delivered-1', turnId: 'turn-b-1', node: { isConnected: true }, text: deliveredText },
-            conv
-          );
+          const deliveredNode = { isConnected: true };
+          const deliveredRow = {
+            role: 'user',
+            id: 'u-barrier-delivered-1',
+            turnId: 'turn-b-1',
+            node: deliveredNode,
+            text: deliveredText
+          };
+          domMessages.push(deliveredRow);
+          const accepted = sendOpts.acceptUserReceipt(deliveredRow, conv);
           return accepted;
         }
       },
@@ -921,6 +929,7 @@ describe('Lock 2 (RT-A P0-5 / RT-B P0-1 / RT-B P2-5): Extension pendingMcpBarrie
               barrierId: msg.barrierId,
               callId: 'call-wait-1',
               agentCommandId: 'cmd-prime-1',
+              resultRevision: 'rev-rt-1',
               sourceAssistantTurn: { messageId: 'a-prior-1', turnId: 't-prior-1', blocksSignature: 'sig' },
               priorOutputs: [],
               result: {
@@ -974,15 +983,21 @@ describe('Lock 2 (RT-A P0-5 / RT-B P0-1 / RT-B P2-5): Extension pendingMcpBarrie
     ]);
     const happyIntent = happy.asked[1];
     const happyAck = happy.asked[2];
+    expect(happyIntent.resultRevision).toBe('rev-rt-1');
     expect(happyAck).toMatchObject({
       type: 'mcp_barrier_delivery_ack',
       barrierId: 'barrier-rt-1',
       conversationId: happy.conv,
       deliveryAttemptId: happyIntent.deliveryAttemptId,
+      resultRevision: 'rev-rt-1',
       clicked: true,
       sent: true,
-      acceptedUserMessageId: 'u-barrier-delivered-1'
+      acceptedUserMessageId: 'u-barrier-delivered-1',
+      observedPriorAssistantId: 'a-prior-1',
+      observedPriorUserRowId: 'u-prior-1',
+      ambiguousManualDuplicate: false
     });
+    expect(happyAck.observedPayloadSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(happy.inserted).toHaveLength(1);
     expect(happy.emitted.some((e) => e.kind === 'user_message' && e.mcpResult === true)).toBe(true);
     expect(happy.armedCalls).toHaveLength(1);

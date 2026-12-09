@@ -49,7 +49,11 @@ import {
   type InvocationLifecycleState,
   type TelemetryProvider
 } from './session/telemetry-observer.js';
-import { requestBrowserDecision, authorizeBrowserHelperRetry } from './session/input.js';
+import {
+  requestBrowserDecision,
+  authorizeBrowserHelperRetry,
+  type BrowserDecisionLifecycleObserver
+} from './session/input.js';
 import { admitAgyTurn, probeAgyStatus } from './agy.js';
 import {
   GEMINI_QUOTA_CRITICAL_PERCENT,
@@ -3710,11 +3714,13 @@ function recordGoalOrchestrationDecision(
     | 'goal_offline_template'
     | 'goal_pre_llm_stop'
     | 'goal_pre_dispatch_rejected'
+    | 'claimed_without_send'
     | 'other',
   fields: {
     sessionId?: string;
     conversationId?: string;
     lineageCommandId?: string;
+    invocationAttemptId?: string;
     provider?: TelemetryProvider;
     reasonCode: string;
   }
@@ -3727,6 +3733,7 @@ function recordGoalOrchestrationDecision(
       ...(fields.sessionId ? { sessionId: fields.sessionId } : {}),
       ...(fields.conversationId ? { conversationId: fields.conversationId } : {}),
       ...(fields.lineageCommandId ? { lineageCommandId: fields.lineageCommandId } : {}),
+      ...(fields.invocationAttemptId ? { invocationAttemptId: fields.invocationAttemptId } : {}),
       reasonCode: fields.reasonCode
     });
   } catch {
@@ -4143,9 +4150,49 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
         decisionOptions?.reasoningEffort ?? request.helper?.reasoningEffort ?? request.reasoning
       )
     };
-    emitGoalJudgeAttempt(browserAttempt, 'dispatched');
+    let admitted = false;
+    let claimed = false;
+    let sendAttempted = false;
+    let dispatchedObserved = false;
+    let claimedWithoutSendReason: string | null = null;
+    const browserObserver: BrowserDecisionLifecycleObserver = {
+      onAdmitted: () => {
+        admitted = true;
+        emitGoalJudgeAttempt(browserAttempt, 'queued');
+      },
+      onClaimed: () => {
+        admitted = true;
+        claimed = true;
+        emitGoalJudgeAttempt(browserAttempt, 'claimed');
+      },
+      onClaimedWithoutSend: (_entry, reason) => {
+        admitted = true;
+        claimed = true;
+        claimedWithoutSendReason = reason;
+      },
+      onSendIntent: () => {
+        admitted = true;
+        claimed = true;
+        sendAttempted = true;
+        emitGoalJudgeAttempt(browserAttempt, 'send_intent');
+      },
+      onDispatched: () => {
+        admitted = true;
+        claimed = true;
+        sendAttempted = true;
+        dispatchedObserved = true;
+        emitGoalJudgeAttempt(browserAttempt, 'dispatched');
+      },
+      onAccepted: () => {
+        admitted = true;
+        claimed = true;
+        sendAttempted = true;
+        dispatchedObserved = true;
+        emitGoalJudgeAttempt(browserAttempt, 'accepted');
+      }
+    };
     try {
-      const rawReply = await requestBrowserDecision(prompt, request.signal, decisionOptions).catch((error: unknown) => {
+      const rawReply = await requestBrowserDecision(prompt, request.signal, decisionOptions, browserObserver).catch((error: unknown) => {
         if (browserHelperProvider === 'chatgpt' && error instanceof Error && error.message.startsWith('goal_helper_model_unconfirmed')) noteHelperModelUnconfirmed();
         throw error;
       });
@@ -4160,10 +4207,72 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
       );
       return decision;
     } catch (error) {
-      emitGoalJudgeAttempt(
-        browserAttempt,
-        request.signal.aborted ? goalAbortedLifecycleState(request.signal) : 'failed'
-      );
+      const detail = error instanceof Error ? error.message : String(error);
+      if (!admitted) {
+        const preAdmissionReason =
+          detail === 'goal_browser_busy' ||
+          detail === 'goal_browser_send_unconfirmed' ||
+          detail === 'goal_context_too_large'
+            ? detail
+            : detail.startsWith('goal_helper_model_unconfirmed')
+              ? 'goal_helper_model_unconfirmed'
+              : detail.includes('not supported for AGY')
+                ? 'agy_browser_decision_unsupported'
+                : request.signal.aborted
+                  ? 'aborted_before_dispatch'
+                  : !detail.startsWith('goal_browser_send_failed')
+                    ? 'browser_pre_dispatch_rejected'
+                    : null;
+        if (preAdmissionReason) {
+          recordGoalOrchestrationDecision('goal_pre_dispatch_rejected', {
+            provider: browserHelperProvider,
+            sessionId: telemetry.sessionId,
+            conversationId: telemetry.conversationId,
+            lineageCommandId: telemetry.lineageCommandId,
+            invocationAttemptId: browserAttempt.invocationAttemptId,
+            reasonCode: preAdmissionReason
+          });
+        } else {
+          emitGoalJudgeAttempt(browserAttempt, 'failed');
+        }
+      } else if (!claimed && !sendAttempted) {
+        recordGoalOrchestrationDecision('goal_pre_dispatch_rejected', {
+          provider: browserHelperProvider,
+          sessionId: telemetry.sessionId,
+          conversationId: telemetry.conversationId,
+          lineageCommandId: telemetry.lineageCommandId,
+          invocationAttemptId: browserAttempt.invocationAttemptId,
+          reasonCode: request.signal.aborted ? 'aborted_while_queued' : 'cancelled_while_queued'
+        });
+      } else if (claimed && !sendAttempted) {
+        if (
+          claimedWithoutSendReason !== null ||
+          detail.startsWith('goal_helper_model_unconfirmed') ||
+          detail.includes('After-turn pickup was withdrawn before Send.')
+        ) {
+          recordGoalOrchestrationDecision('claimed_without_send', {
+            provider: browserHelperProvider,
+            sessionId: telemetry.sessionId,
+            conversationId: telemetry.conversationId,
+            lineageCommandId: telemetry.lineageCommandId,
+            invocationAttemptId: browserAttempt.invocationAttemptId,
+            reasonCode: detail.startsWith('goal_helper_model_unconfirmed')
+              ? 'goal_helper_model_unconfirmed'
+              : claimedWithoutSendReason === 'conversation_deleted'
+                ? 'conversation_deleted'
+                : 'claimed_without_send'
+          });
+        } else {
+          emitGoalJudgeAttempt(browserAttempt, 'unknown');
+        }
+      } else {
+        emitGoalJudgeAttempt(
+          browserAttempt,
+          request.signal.aborted
+            ? (dispatchedObserved ? goalAbortedLifecycleState(request.signal) : 'unknown')
+            : 'failed'
+        );
+      }
       throw error;
     }
   }
@@ -4285,6 +4394,17 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
       rememberCustomResponseFormat(formatKey, format);
       formatRetryIndex += 1;
       currentAttempt = makeHttpAttempt(formatRetryIndex);
+      if (request.signal.aborted) {
+        recordGoalOrchestrationDecision('goal_pre_dispatch_rejected', {
+          provider: 'local',
+          sessionId: telemetry.sessionId,
+          conversationId: telemetry.conversationId,
+          lineageCommandId: telemetry.lineageCommandId,
+          invocationAttemptId: currentAttempt.invocationAttemptId,
+          reasonCode: 'aborted_before_dispatch'
+        });
+        request.signal.throwIfAborted();
+      }
       emitGoalJudgeAttempt(currentAttempt, 'dispatched');
       try {
         response = await send();

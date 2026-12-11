@@ -7,11 +7,15 @@ const repo = process.cwd();
 describe('runtime multi-agent enable regression', () => {
   it('wires persistence before unconditional restore and preserves history while disabled', async () => {
     const source = await readFile(path.join(repo, 'src/main/index.ts'), 'utf8');
-    const persistSink = source.indexOf('onSwarmPersistNow((snapshot) => writeDurableNow(SWARM_STATE, snapshot))');
-    const restoreRead = source.indexOf('const savedSwarm = await readDurable<SwarmSnapshot>(SWARM_STATE)');
+    const persistSink = source.indexOf('onSwarmPersistNow((snapshot) => writeDurableNow(SWARM_STATE, snapshot, { sync: true }))');
+    const retiredSink = source.indexOf('onRetiredWorkersPersistNow((snapshot) => writeDurableNow(RETIRED_WORKERS_STATE, snapshot, { sync: true }))');
+    const restoreRead = source.indexOf('const swarmAuthorityHealth = await restoreSwarmAuthorityNow()');
     const shutdownFence = source.indexOf('if (windowActivation.isDisabled()) return;', restoreRead);
-    const restore = source.indexOf('restoreSwarm(savedSwarm)', restoreRead);
+    const restore = source.indexOf('const restoredSwarm = isSwarmAuthorityHealthy() ? snapshotSwarm() : null;', restoreRead);
+    const disabledGuard = source.indexOf('if (!getConfig().multiAgent.enabled && isSwarmAuthorityHealthy())', restore);
     const disabledPause = source.indexOf("pauseSwarmForDisable('multi-agent mode is disabled')");
+    const pausedSnapshot = source.indexOf('const pausedSnapshot = snapshotSwarm();', disabledPause);
+    const persistPaused = source.indexOf('await writeDurableNow(SWARM_STATE, pausedSnapshot, { sync: true })', pausedSnapshot);
 
     expect(persistSink).toBeGreaterThanOrEqual(0);
     expect(restoreRead).toBeGreaterThanOrEqual(0);
@@ -19,10 +23,36 @@ describe('runtime multi-agent enable regression', () => {
     expect(restore).toBeGreaterThanOrEqual(0);
     expect(disabledPause).toBeGreaterThanOrEqual(0);
     expect(persistSink).toBeLessThan(restoreRead);
+    expect(retiredSink).toBeGreaterThan(persistSink);
+    expect(retiredSink).toBeLessThan(restoreRead);
     expect(restoreRead).toBeLessThan(shutdownFence);
     expect(shutdownFence).toBeLessThan(restore);
-    expect(restore).toBeLessThan(disabledPause);
+    expect(disabledGuard).toBeGreaterThan(restore);
+    expect(disabledPause).toBeGreaterThan(disabledGuard);
+    expect(pausedSnapshot).toBeGreaterThan(disabledPause);
+    expect(persistPaused).toBeGreaterThan(pausedSnapshot);
     expect(source).not.toContain('await writeDurableNow(SWARM_STATE, null)');
+
+    // Boot now delegates to the strict authority loader rather than reading a
+    // nullable snapshot directly. Preserve the ordering of both validated stores.
+    const agents = await readFile(path.join(repo, 'src/main/agents.ts'), 'utf8');
+    const start = agents.indexOf('export async function restoreSwarmAuthorityNow(');
+    const end = agents.indexOf('export async function verifySwarmAuthorityStoreHealthNow(', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const loader = agents.slice(start, end);
+    const retiredRead = loader.indexOf('await readDurable<unknown>(RETIRED_WORKERS_AUTHORITY_STATE, { strict: true })');
+    const retiredValidation = loader.indexOf('!validRetiredWorkersSnapshotStrict(rawRetired)');
+    const swarmRead = loader.indexOf('await readDurable<unknown>(SWARM_AUTHORITY_STATE, { strict: true })');
+    const swarmValidation = loader.indexOf('validateSwarmSnapshotSemanticStrict(rawSwarm)');
+    const restoreRetired = loader.indexOf('restoreRetiredWorkers(rawRetired)');
+    const restoreSwarm = loader.indexOf('restoreSwarm(rawSwarm as SwarmSnapshot | null)');
+    expect(retiredRead).toBeGreaterThanOrEqual(0);
+    expect(retiredValidation).toBeGreaterThan(retiredRead);
+    expect(swarmRead).toBeGreaterThan(retiredValidation);
+    expect(swarmValidation).toBeGreaterThan(swarmRead);
+    expect(restoreRetired).toBeGreaterThan(swarmValidation);
+    expect(restoreSwarm).toBeGreaterThan(restoreRetired);
   });
 });
 

@@ -14,6 +14,15 @@ interface Highlight { icon: string; title: () => string; text: () => string }
 interface Release { lead: () => string; highlights: Highlight[] }
 
 const RELEASES: Readonly<Record<string, Release>> = {
+  '1.0.0': {
+    lead: () => t('Connect your workspace to Gemini and optional ChatGPT sub-agents.'),
+    highlights: [
+      { icon: 'i-plug', title: () => t('Local MCP bridge'), text: () => t('Gemini can now work in your folders through the local MCP bridge. Ask it anything in a new chat.') },
+      { icon: 'i-check-circle', title: () => t('Dual-Brain'), text: () => t("Dual-Brain Verify: ChatGPT reviews Gemini Prime's changes before finishing") },
+      { icon: 'i-retry', title: () => t('Chats update faster'), text: () => t('A new message or tool call shows up in the open chat much sooner.') },
+      { icon: 'i-agents', title: () => t("Goal chats don't stand idle"), text: () => t("A Goal or Loop chat whose Compact & Resume got stuck goes on from its saved summary.") }
+    ]
+  },
   '2.1.54': {
     lead: () => t("Goal chats that don't stand idle, a tidier Settings, faster chat updates, and the files a chat edited."),
     highlights: [

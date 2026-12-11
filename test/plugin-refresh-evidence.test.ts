@@ -16,6 +16,8 @@ afterEach(async () => { resetPluginRefreshForTests(); resetDurableForTests(); aw
 const publish = (version = '1', declarations = tools) => { publishPluginSurface('core', 'Chat On Steroids Core', version, 'Instructions', declarations); vi.advanceTimersByTime(20_000); };
 const claim = (request: { id: string }, declarations = [{ ...tools[0]!, description: 'Older declaration' }]) => claimPluginRefresh({ ...request, appId, connectorName: 'Chat On Steroids Core', tools: declarations });
 const consumeStartup = consumeRequestedPluginRefreshStartup;
+// An older installed build, distinct from the official 1.0.0 release.
+const PREVIOUS_APP_VERSION = '0.9.0';
 it('keeps a legacy click read-only on its own schema and starts over when the contract changes', async () => {
   publish(); const request = (await pendingPluginRefreshes())[0]!; expect(await claim(request)).toBe(true);
   const legacy = await readDurable('plugin-refresh') as any[]; delete legacy[0].tunnelKey;
@@ -53,7 +55,7 @@ it('retains a future manual-update target for its first startup even days later'
   vi.advanceTimersByTime(7 * 24 * 60 * 60_000);
   const saved = await readDurable('plugin-refresh') as any[];
   expect(saved[0].requestedVersion).toBe('99.0.0');
-  saved[0].requestedVersion = APP_VERSION; saved[0].requestedFromVersion = '1.0.0';
+  saved[0].requestedVersion = APP_VERSION; saved[0].requestedFromVersion = PREVIOUS_APP_VERSION;
   await writeDurableNow('plugin-refresh', saved); resetPluginRefreshForTests();
   expect(await consumeStartup()).toBe(true);
   resetPluginRefreshForTests(); expect(await consumeStartup()).toBe(false);
@@ -150,7 +152,7 @@ it('carries a requested app update through restart and pins only the first schem
   const saved = await readDurable('plugin-refresh') as any[];
   // The installer replaced the build. Keep the real persisted rows, with this test process as
   // the new app version; publication comes from the restarted app's new declarations.
-  saved[0].requestedVersion = APP_VERSION; saved[0].requestedFromVersion = '1.0.0';
+  saved[0].requestedVersion = APP_VERSION; saved[0].requestedFromVersion = PREVIOUS_APP_VERSION;
   await writeDurableNow('plugin-refresh', saved);
   resetPluginRefreshForTests(); setPluginRefreshTunnelGraceForTests(0);
   expect(await hasRequestedPluginRefresh()).toBe(true);
@@ -392,7 +394,7 @@ it('keeps target intent without live publications and adopts only their first sc
   await requestPluginRefreshes('99.0.0', ['core', 'desktop']);
   const saved = await readDurable('plugin-refresh') as any[];
   expect(saved).toHaveLength(2); expect(saved.every(row => row.schemaId === '')).toBe(true);
-  for (const row of saved) { row.requestedVersion = APP_VERSION; row.requestedFromVersion = '1.0.0'; }
+  for (const row of saved) { row.requestedVersion = APP_VERSION; row.requestedFromVersion = PREVIOUS_APP_VERSION; }
   await writeDurableNow('plugin-refresh', saved);
   resetPluginRefreshForTests(); setPluginRefreshTunnelGraceForTests(0);
   expect(await hasRequestedPluginRefresh()).toBe(true);

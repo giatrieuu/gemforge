@@ -1106,6 +1106,15 @@ function journalOf(session: FakeStorageArea): any[] {
   return Array.isArray(value) ? value : [];
 }
 
+/** Run the shipped repair code with its real normal-profile port declaration and helper. */
+function browserRepairSource(): string {
+  const ports = backgroundSource.match(/^const PORTS = \[[^\n]+\];$/m);
+  const start = backgroundSource.indexOf('function repairChangeDetail(');
+  const end = backgroundSource.indexOf('\nfunction conversationStillOpen(', start);
+  if (!ports || start < 0 || end <= start) throw new Error('Could not extract browser repair source');
+  return ports[0] + '\n' + backgroundSource.slice(start, end);
+}
+
 it.each(['discarded', 'frozen', 'woke', 'navigated', 'loading', 'closed', 'missing'])(
   'rechecks suspended-tab recovery at the browser action (%s)', async state => {
     const conversationId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
@@ -1113,8 +1122,7 @@ it.each(['discarded', 'frozen', 'woke', 'navigated', 'loading', 'closed', 'missi
     const reload = vi.fn();
     const create = vi.fn();
     const call = vi.fn(async () => ({ ok: true }));
-    const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
-      backgroundSource.indexOf('\nfunction conversationStillOpen('));
+    const source = browserRepairSource();
     const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
       tabConversations: { '71': conversationId }, tabDocuments: { '71': 'suspended-document' },
       conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1] ?? null,
@@ -1149,8 +1157,7 @@ it.each(['still-frozen', 'woke', 'navigated', 'new-document'] as const)(
       }
       return { ok: true, data: { allowed: true } };
     });
-    const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
-      backgroundSource.indexOf('\nfunction conversationStillOpen('));
+    const source = browserRepairSource();
     const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
       tabConversations: { '71': conversationId }, tabDocuments: documents,
       conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1] ?? null,
@@ -7885,8 +7892,7 @@ it.each([
   const tab = { id: 76, url: `https://chatgpt.com/c/${conversationId}`, discarded: false, frozen: false };
   const reload = vi.fn();
   const call = vi.fn(async () => ({ ok: true }));
-  const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
-    backgroundSource.indexOf('\nfunction conversationStillOpen('));
+  const source = browserRepairSource();
   const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
     tabConversations: { '76': conversationId }, tabDocuments: { '76': 'live-document' },
     conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1] ?? null,
@@ -7921,8 +7927,7 @@ it.each([true, false])('rejects another chat from the repair page check (streami
   const tab = { id: 76, url: `https://chatgpt.com/c/${conversationId}` };
   const reload = vi.fn();
   const call = vi.fn(async () => ({ ok: true }));
-  const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
-    backgroundSource.indexOf('\nfunction conversationStillOpen('));
+  const source = browserRepairSource();
   const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
     tabConversations: { '76': conversationId }, tabDocuments: { '76': 'live-document' },
     conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1] ?? null,

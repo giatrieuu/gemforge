@@ -9,6 +9,14 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [1.0.0] — Official GemForge version
+
+- Gemini and ChatGPT orchestration with local MCP tools and optional Dual-Brain review.
+- Gemini Timeline preserves structured Markdown, including code and nested lists.
+- Gemini opening prompts omit redundant tool descriptions and instructions while retaining tool identities and required parameters.
+- Completed Gemini responses publish the final text promptly and use a shorter settle window only with native completion proof; ambiguous responses retain the existing safety checks.
+- The app and companion now share version 1.0.0, with bridge protocol 15 unchanged. Reload the matching companion when installing this version.
+
 ## [2.1.54] — Goal chats that don't stand idle, a tidier Settings, and faster chat updates
 
 A Goal or Loop chat whose Compact & Resume got stuck now goes on by itself, Settings is easier to move around in, a chat shows new messages sooner, and Review lists the files a chat edited.

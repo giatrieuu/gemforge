@@ -309,13 +309,13 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
       : await currentCoreInstructions(library);
   // The compact Prime protocol does not use currentCoreInstructions(). Restore its
   // opt-in metadata catalog here rather than duplicating discovery or injecting
-  // every SKILL.md. Keep the ordinary R10 prompt when neither feature is enabled.
+  // every SKILL.md. Worker-first alone does not opt into the global catalog.
   const primeSkills = geminiPrime && caps.read && library.includeInstructions && library.skills.length &&
-      (config.ui.autoSelectSkills === true || config.ui.geminiWorkerFirst === true)
+      config.ui.autoSelectSkills === true
     ? skillLibraryInstructions({ ...library, maxContextTokens: Math.min(library.maxContextTokens ?? 500, 500) })
     : '';
   const packAdvice = geminiPrime && !!skillScope.projectPath && caps.read && library.includeInstructions &&
-      (config.ui.autoSelectSkills === true || config.ui.geminiWorkerFirst === true) &&
+      config.ui.autoSelectSkills === true &&
       scope.authoredSource !== 'none' && !scope.autoSkills?.length && !invokedSkills(authored).length
     ? projectSkillPackAdvice(authored, library.skills) : '';
   const chatgptPrime = !geminiPrime && await isTopLevelChatGptPrime(scope);

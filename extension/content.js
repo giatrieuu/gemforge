@@ -6549,6 +6549,7 @@
     if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return undefined;
     const summary = {};
     if (schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)) {
+      if (Object.keys(schema.properties).length === 0 && !(Array.isArray(schema.required) && schema.required.length)) return undefined;
       summary.properties = summarizeGeminiSchemaType(schema, 0);
     } else {
       summary.type = summarizeGeminiSchemaType(schema, 0);
@@ -6614,9 +6615,9 @@
         ...(summary ? { inputSchema: summary } : {})
       };
     });
-    const primeSignatureTools = nonCoreLimit => tools.map(tool => {
+    const primeSignatureTools = pluginLimit => tools.map(tool => {
       const summary = summarizeGeminiSchema(tool.inputSchema);
-      const descLimit = tool.surface === 'core' ? 0 : nonCoreLimit;
+      const descLimit = tool.surface === 'plugins' ? pluginLimit : 0;
       return {
         surface: tool.surface, name: tool.name,
         ...(descLimit && tool.description ? { description: tool.description.slice(0, descLimit) } : {}),
@@ -6630,8 +6631,8 @@
     }));
     // Gemini Prime openings default straight to compact parameter signatures to keep
     // native Quill drafts small and avoid Angular collapse/lag, without dropping any tool.
-    // When `# cos-mcp protocol` is already present, core tools omit redundant 80-char prose
-    // descriptions while desktop/plugins retain compact 60-char descriptions.
+    // When `# cos-mcp protocol` is already present, core and desktop omit redundant
+    // descriptions; only plugins retain compact 60-char descriptions.
     // Gemini Workers also start at compact signatureTools(60) to save 10-35 KB on turn 1
     // while preserving every tool name, surface, description, and parameter signature.
     // Other non-prime/decision callers keep progressive schema compaction.

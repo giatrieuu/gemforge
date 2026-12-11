@@ -301,7 +301,7 @@ afterEach(async () => {
 });
 
 describe('GemForge Next-Leap (v15) — Adversarial Falsification & Correctness Suite', () => {
-  it('Slice 1a: Prime Turn #1 strips redundant core prose descriptions, preserves desktop descriptions, and keeps 3.5k schemas (cap 8192)', async () => {
+  it('Slice 1a: Prime Turn #1 strips redundant core and desktop prose descriptions and keeps 3.5k schemas (cap 8192)', async () => {
     const bigProps = Object.fromEntries(Array.from({ length: 45 }, (_, i) => [
       `field_${i}`,
       { type: 'string', description: 'Verbose schema documentation segment for regression cliff verification '.repeat(1) }
@@ -344,16 +344,17 @@ describe('GemForge Next-Leap (v15) — Adversarial Falsification & Correctness S
     expect(primeRows[0].description).toBeUndefined();
     expect(primeRows[0].inputSchema?.required).toEqual(['field_0']);
     expect(Object.keys(primeRows[0].inputSchema?.properties ?? {})).toHaveLength(45);
-    // Desktop retains compact <= 60 char description.
-    expect(primeRows[1].surface).toBe('desktop');
-    expect(typeof primeRows[1].description).toBe('string');
-    expect(primeRows[1].description.length).toBeLessThanOrEqual(60);
+    // Canary B: desktop keeps its exact tool name and parameter signature, not redundant prose.
+    expect(primeRows[1]).toEqual({ surface: 'desktop', name: 'browser_tabs', inputSchema: { properties: { windowId: 'number' } } });
 
     // Compact & Resume (no # cos-mcp protocol) and workers still receive full header + core descriptions.
     expect(resumeOut).toContain('Preferred request format');
     const resumeRows = JSON.parse(resumeOut.split('Available tools (JSON):\n')[1]);
     expect(resumeRows[0].description).toContain('Coordinate subordinate');
+    expect(resumeRows[1].description).toContain('List or inspect open browser tabs');
     expect(workerOut).toContain('Preferred request format');
+    const workerRows = JSON.parse(workerOut.split('Available tools (JSON):\n')[1]);
+    expect(workerRows[1].description).toContain('List or inspect open browser tabs');
 
     // Instruction budget stays strictly < 1800 chars (FULL + 3 plugins).
     const fullCore = geminiPrimeCoreInstructions({ capabilities: ALL_CAPS, multiAgentEnabled: true, activePluginToolsCount: 3 });

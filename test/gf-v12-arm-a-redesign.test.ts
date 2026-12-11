@@ -10,6 +10,9 @@ import { defaultConfig, getConfig, initConfigPath, saveConfig } from '../src/mai
 import { flushDurable, initDurableStore, resetDurableForTests, writeDurableNow } from '../src/main/durable.js';
 import { initSecretsPath, setSecret } from '../src/main/secrets.js';
 import { addProject, assignSessionProject } from '../src/main/projects.js';
+import { formatProjectMemoryPrompt, initProjectMemoryPath, readProjectMemory } from '../src/main/project-memory.js';
+import * as skillLibraryModule from '../src/main/skill-library.js';
+import { pluginManager } from '../src/main/plugins/manager.js';
 import * as sessionStoreModule from '../src/main/session/store.js';
 import {
   clearImageStorage,
@@ -42,6 +45,7 @@ import { resetContinuationsForTests } from '../src/main/session/continuation.js'
 import { resetRecorderForTests } from '../src/main/session/recorder.js';
 import {
   commitDeliveredFollowupDirective,
+  prepareSessionPrompt,
   prepareSkillFollowup,
   resetFollowupDirectiveCacheForTest
 } from '../src/main/session/prompt.js';
@@ -77,6 +81,7 @@ import { startMcpServer, type McpEndpoint } from '../src/main/mcp/server.js';
 import type { ToolContext } from '../src/main/mcp/kernel.js';
 import { disposeCodeModePool } from '../src/main/mcp/code-mode-runtime.js';
 import { CAPABILITIES, type Capabilities, type Config } from '../src/shared/types.js';
+import { userPromptText } from '../src/shared/user-prompt.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
 
 vi.mock('../src/main/browser-startup.js', () => ({
@@ -234,6 +239,7 @@ async function mcpRpc(endpointUrl: string, method: string, params: object): Prom
 
 function startGeminiContentFixture(pathname: string, markup: string, options: {
   toolRows?: any[];
+  catalogRows?: Array<{ surface: string; tool: any }>;
   mcpReply?: (message: any) => any;
 } = {}) {
   openPage = new JSDOM(
@@ -268,7 +274,7 @@ function startGeminiContentFixture(pathname: string, markup: string, options: {
             status: 200,
             data: {
               surfaces: [{ surface: 'core', tools: options.toolRows ?? [] }],
-              tools: (options.toolRows ?? []).map((tool) => ({ surface: 'core', tool }))
+              tools: options.catalogRows ?? (options.toolRows ?? []).map((tool) => ({ surface: 'core', tool }))
             }
           };
         }
@@ -357,6 +363,102 @@ afterEach(async () => {
 });
 
 describe('GemForge candidate-v12 (Arm A Minimal Single-Owner Redesign)', () => {
+  it('Canary B: measures full Prime turn-1 with 22 desktop tools and a bounded approved Skill catalog', async () => {
+    const cfg = getConfig();
+    const ui = { ...cfg.ui, projectLock: false, geminiWorkerFirst: true, dualBrainVerify: true,
+      geminiCodeMode: true, geminiContextMode: true, autoSelectSkills: false };
+    await saveConfig({ ...cfg, ui, sessions: { ...cfg.sessions, record: true } });
+    const projectDir = path.join(workspaceDir, 'canary-b');
+    await fs.mkdir(projectDir, { recursive: true });
+    const project = await addProject(projectDir, { chatgpt: 'later' });
+    vi.spyOn(skillLibraryModule, 'listSkillLibrary').mockResolvedValue({
+      skills: [{ id: 'code-review', name: 'code-review', description: 'Review the actual diff and verify evidence.',
+        path: '/skills/code-review/SKILL.md', scope: 'managed', source: 'managed', managed: true, allowImplicitInvocation: true }],
+      errors: [], roots: [], includeInstructions: true, maxContextTokens: 500
+    });
+    const plugin = { name: 'fixture_plugin', description: 'A deliberately verbose plugin description for a separately authorized tool. '.repeat(3),
+      inputSchema: { type: 'object' as const, properties: { query: { type: 'string' } }, required: ['query'] } };
+    vi.spyOn(pluginManager, 'tools').mockReturnValue([plugin]);
+    const options = { capabilities: ALL_CAPS, multiAgentEnabled: true, activePluginToolsCount: 1,
+      workerFirst: true, dualBrainVerify: true, codeMode: true, contextMode: true,
+      defaultReviewerModel: cfg.multiAgent.defaultModel, defaultReviewerEffort: cfg.multiAgent.defaultReasoning };
+    const core = geminiPrimeCoreInstructions(options);
+    // Measured on the same fixture at the pre-Canary-B commit 69c317c.
+    expect(4795 - core.length).toBeGreaterThanOrEqual(500);
+    const r10Sha256 = createHash('sha256').update(geminiPrimeCoreInstructions({ ...options, workerFirst: false })).digest('hex');
+    expect(r10Sha256).toBe('b0697adbf0aa22376eef837d07d960511386d133cac3a4420be95e33d62e812b');
+    const coreTools = geminiPrimeCoreTools(ALL_CAPS, true, true, true);
+    const parameterSchema = { type: 'object', properties: { target: { type: 'string' } }, required: ['target'] };
+    const emptySchema = { type: 'object', properties: {}, required: [] };
+    const rows = [
+      ...coreTools.map(name => ({ surface: 'core', tool: { name, description: 'Core fixture ' + name, inputSchema: parameterSchema } })),
+      ...Array.from({ length: 22 }, (_, i) => ({ surface: 'desktop', tool: {
+        name: i === 0 ? 'read_clipboard' : 'desktop_tool_' + i,
+        description: 'Observe the target and validate the exact desktop action before proceeding. '.repeat(3),
+        inputSchema: i === 0 ? emptySchema : parameterSchema
+      } })),
+      { surface: 'plugins', tool: plugin }
+    ];
+    const fixture = startGeminiContentFixture('/app', '<rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea><button class="send-button" aria-label="Send"></button>', { catalogRows: rows });
+    await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+    const authored = 'Review this Electron app.';
+    const scope = { provider: 'gemini' as const, projectId: project.id };
+    const opening = await prepareSessionPrompt(authored, scope);
+    expect(userPromptText(opening)).toBe(authored);
+    expect(opening).toContain(core);
+    expect(opening).not.toContain('# Installed skills');
+    expect(opening).not.toContain('# Advisory Project Skill Pack:');
+    const emptyMemory = formatProjectMemoryPrompt('', false);
+    expect(emptyMemory.length).toBeLessThanOrEqual(220);
+    expect(emptyMemory).toContain('no memory yet');
+    expect(emptyMemory).toContain('Add File: /memory/MEMORY.md');
+    const primeDedup = await fixture.hook().withGeminiMcpBootstrapForTest(opening, 'canary-b-prime', () => true, { scope: 'prime' }, 64_000);
+    expect(primeDedup).not.toBeNull();
+    expect(primeDedup).toContain('## Local CoS MCP tools (cos-mcp v1)\nAvailable tools (JSON):\n');
+    expect(primeDedup.length).toBeLessThan(12279);
+    const catalog = JSON.parse(primeDedup.split('Available tools (JSON):\n')[1]);
+    expect(catalog.map((row: any) => [row.surface, row.name])).toEqual(rows.map(row => [row.surface, row.tool.name]));
+    expect(catalog.filter((row: any) => row.surface === 'desktop')).toHaveLength(22);
+    for (const row of catalog) {
+      if (row.surface === 'plugins') {
+        expect(row.description).toBe(plugin.description.slice(0, 60));
+        expect(row.inputSchema.required).toEqual(['query']);
+      } else {
+        expect(row).not.toHaveProperty('description');
+        if (row.name === 'read_clipboard') expect(row).not.toHaveProperty('inputSchema');
+        else expect(row.inputSchema.required).toEqual(['target']);
+      }
+    }
+    await saveConfig({ ...getConfig(), ui: { ...ui, autoSelectSkills: true } });
+    const skillsOn = await prepareSessionPrompt(authored, scope);
+    expect(skillsOn).toContain('# Installed skills');
+    expect(skillsOn).toContain('# Advisory Project Skill Pack: Software / app');
+    expect(userPromptText(skillsOn)).toBe(authored);
+    const skillsOnBoot = await fixture.hook().withGeminiMcpBootstrapForTest(skillsOn, 'canary-b-skills', () => true, { scope: 'prime' }, 64_000);
+    expect(skillsOnBoot.length).toBeGreaterThan(primeDedup.length);
+    // The measured baseline did not initialize project memory. Keep that
+    // comparison unchanged, then exercise real empty-memory injection separately
+    // using a case-local userData root rather than the mocked Electron app path.
+    initProjectMemoryPath(path.join(dir, 'canary-b-userData'));
+    let memoryOpeningTotal: number;
+    try {
+      await saveConfig({ ...getConfig(), ui });
+      expect(await readProjectMemory(project.id)).toMatchObject({ content: '', updatedAt: null, byteLength: 0 });
+      const withMemory = await prepareSessionPrompt(authored, scope);
+      expect(withMemory).toContain(emptyMemory);
+      expect(userPromptText(withMemory)).toBe(authored);
+      const memoryBoot = await fixture.hook().withGeminiMcpBootstrapForTest(withMemory, 'canary-b-memory', () => true, { scope: 'prime' }, 64_000);
+      expect(memoryBoot).not.toBeNull();
+      memoryOpeningTotal = memoryBoot.length;
+    } finally {
+      initProjectMemoryPath(null);
+    }
+    console.log('CANARY_B_SIZE', JSON.stringify({ core: core.length, opening: opening.length,
+      bootstrap: primeDedup.length - opening.length, total: primeDedup.length, skillsOnTotal: skillsOnBoot.length,
+      emptyMemory: emptyMemory.length, memoryOpeningTotal, r10Sha256,
+      desktop: 22, tools: catalog.length }));
+  });
+
   it('Slice 1a (H13): non-contextMode Gemini Prime overflow archives stamp version-2 contextScope and revoke on project/epoch change', async () => {
     await pair();
     const projADir = path.join(workspaceDir, 'proj-a');

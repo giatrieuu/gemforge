@@ -1,157 +1,87 @@
-<p align="center"><img src="docs/images/readme-hero.svg?v=2" width="960" alt="Turn ChatGPT into Codex-style local coding. Chat On Steroids: Your files. Your terminal. Your ChatGPT plan." /></p>
+# GemForge 1.0.0
 
-<p align="center">
-  <a href="https://github.com/totec448-spec/chat-on-steroids/releases/latest/download/Chat-On-Steroids-Setup-x64.exe"><img src="docs/images/download-windows.svg" width="208" height="56" alt="Download for Windows x64" /></a>&nbsp;
-  <a href="https://github.com/totec448-spec/chat-on-steroids/releases/latest/download/Chat-On-Steroids-macOS-arm64.dmg"><img src="docs/images/download-macos.svg" width="208" height="56" alt="Download for macOS Apple silicon" /></a>&nbsp;
-  <a href="https://github.com/totec448-spec/chat-on-steroids/releases/latest/download/Chat-On-Steroids-Linux-x64.deb"><img src="docs/images/download-linux.svg" width="208" height="56" alt="Download for Linux x64" /></a>
-</p>
+**Không gian làm việc AI trên máy tính — Gemini điều phối, ChatGPT và Gemini cùng thực hiện công việc trên dự án của bạn.**
 
-<p align="center"><a href="https://github.com/totec448-spec/chat-on-steroids/releases/latest">All downloads</a></p>
+GemForge là ứng dụng desktop Electron độc lập, kết nối các phiên Gemini Web và ChatGPT Web với công cụ cục bộ qua Model Context Protocol (MCP). GemForge lấy cảm hứng từ kiến trúc bridge/MCP của Chat On Steroids, nhưng được tùy biến theo hướng **Gemini Prime + Hybrid Sub-Agent Swarm**. Đây không phải bản cập nhật hay extension dùng chung của Chat On Steroids; hai ứng dụng có định danh, dữ liệu, connector và cổng kết nối riêng.
 
-<p align="center"><sub>Independent beta. Use at your own risk and within your provider's rules. <a href="#responsible-use-and-provider-rules">Read the usage notice</a> before connecting.</sub></p>
+## Điểm khác biệt
 
-<br />
+- **Gemini Prime:** mặc định điều phối phiên mới bằng Gemini. Làm việc với tệp, terminal và kế hoạch trong Project thông qua công cụ được cấp quyền; có thể chọn ChatGPT làm Prime khi phù hợp.
+- **Hybrid Swarm:** Prime phân chia nhiệm vụ độc lập cho worker ChatGPT hoặc Gemini, nhận báo cáo và tổng hợp kết quả. Worker chạy trong các tab trình duyệt được quản lý; số worker, quyền chỉnh sửa và khả năng chạy nền phụ thuộc cấu hình, tài khoản và điều kiện trình duyệt.
+- **Multi-Account Pool:** ghép nhiều tài khoản Gemini được phép sử dụng, ví dụ Ultra, Pro #1 và Pro #2, với các Chrome Profile riêng. Chọn tài khoản và model đã được xác minh trong native picker. Rotate Prime và Compact & Resume hỗ trợ tiếp tục công việc từ lịch sử cục bộ, không phải chuyển nguyên phiên native hay tăng hạn mức nhà cung cấp.
+- **Tự động hóa có kiểm soát:** Normal / Goal / Loop, Plan, Dual-Brain Verify, Project Lock, Skills, Project Memory và Scheduled. Các chế độ Gemini Worker-first, Context Mode và Code Mode là tùy chọn thử nghiệm, không thay thế việc kiểm tra kết quả.
 
-<p align="center"><a href="docs/images/demo.mp4"><img src="docs/images/demo.gif" width="960" alt="Chat On Steroids in action: model selection, task plans, live tool results and reusable workers" /></a></p>
+### Chạy song song, tách biệt
 
-<p align="center"><a href="#get-started">Get started</a> &nbsp;·&nbsp; <a href="docs/images/demo.mp4">Watch the demo</a> &nbsp;·&nbsp; <a href="CHANGELOG.md">What’s new</a></p>
+| Thành phần | GemForge |
+| --- | --- |
+| Định danh ứng dụng | `gemforge`, `com.gemforge.app`, tên hiển thị GemForge |
+| Dữ liệu Windows | `%APPDATA%\gemforge` (lịch sử, cấu hình và dữ liệu ứng dụng) |
+| Browser bridge | Loopback `127.0.0.1`, cổng chính `28765–28769`; Auto có dải dự phòng `29765–29769`, `39765–39769` |
+| Companion | `GemForge browser extension`, version `1.0.0`, bridge protocol `15` |
+| Connector ChatGPT | `GemForge Core`, `GemForge Desktop`, `GemForge Plugins`; có thể thêm suffix riêng từng máy |
+| Chrome | Profile riêng cho từng tài khoản Gemini, profile ChatGPT riêng khi dùng Hybrid Swarm |
 
-<br />
+Không dùng lại profile, tunnel, extension hoặc thư mục dữ liệu của Chat On Steroids. GemForge loại trừ `Profile 3` và `Profile 7` khi chọn Chrome Profile Gemini; nếu đã có CoS, tiếp tục giữ nguyên mọi profile dành cho CoS. Tính độc lập về định danh không phải một máy ảo hay ranh giới bảo mật tuyệt đối ở cấp hệ điều hành: vẫn phải kiểm soát quyền đọc/ghi, terminal và Desktop.
 
-<h2 align="center">Code. Delegate. Keep going.</h2>
+## Yêu cầu để bắt đầu
 
-<p align="center">
-<img src="docs/images/workspace.png" width="960" alt="Chat On Steroids at work: a conversation with live tool results, a task plan, and two workers beside it" />
-</p>
+- Máy Windows 10/11 64-bit (hướng dẫn này tập trung vào Windows x64); dung lượng và RAM đủ để chạy GemForge cùng Chrome và số tab worker bạn chọn. Không đặt ra mức RAM tối thiểu chưa được kiểm chứng.
+- Chrome phiên bản **125 trở lên** (theo manifest extension). Kết nối Internet tới dịch vụ AI; tài khoản Gemini Pro hoặc Ultra cho quy trình trong hướng dẫn. Có thể ghép Education / Student nếu tài khoản đó có model được hỗ trợ; không mặc định model hoặc quyền truy cập nào.
+- Tùy chọn: tài khoản ChatGPT có quyền dùng custom MCP connector, và tunnel phù hợp, nếu dùng ChatGPT Prime hoặc worker ChatGPT. Nếu workspace quản lý bởi tổ chức, cần admin cấp quyền khi cần.
+- Quyền truy cập thư mục dự án do bạn lựa chọn. Đăng nhập tài khoản trong đúng Chrome Profile; không cung cấp mật khẩu Google/ChatGPT hoặc cookie cho GemForge.
 
-**Work on the real project.** Let ChatGPT read and edit files, run tests, keep terminals open and use your desktop. Follow the actual tool results as they arrive.
+## Cài đặt nhanh trong 5 bước
 
-**Give it a team.** Split independent jobs across workers, then bring their results back. Workers keep their context, so the next task can pick up where they left off.
+1. **Cài GemForge 1.0.0.** Nhận bộ cài Windows x64 đã được nhà phân phối xác minh; tên phân phối dự kiến là `GemForge-Setup-1.0.0.exe`. Xem lưu ý tên tệp bên dưới. Nếu nâng từ bản thử nghiệm, sao lưu và làm theo hướng dẫn cài đặt đầy đủ trước khi gỡ bản cũ.
+2. **Kết nối Chrome.** Tạo profile dành riêng cho GemForge. Trong `Settings → Setup → Browser`, dùng `Open extension folder`; tại `chrome://extensions`, bật `Developer mode` rồi `Load unpacked` đúng thư mục. Kiểm tra popup companion và trạng thái Browser trong GemForge.
+3. **Ghép tài khoản Gemini.** Đăng nhập Gemini trong profile đã chọn. Vào `Settings → Appearance → Preferences → Gemini accounts and Chrome profiles`, chọn tier/tên tài khoản, `Pair browser`, xác nhận mã trong popup đúng profile rồi `Check` và `Refresh` tại `Available Gemini models`. Làm theo hướng dẫn cài đặt để chuẩn bị cửa sổ Gemini chuyên dụng và kiểm tra `Check Gemini placement readiness (read-only)`. Lặp lại với các tài khoản được phép dùng trên profile khác.
+4. **Thiết lập Hybrid Swarm (tùy chọn).** Tạo profile ChatGPT riêng, nạp cùng companion, đăng nhập ChatGPT. Trong `Settings → Setup`, cấu hình tunnel và đặt `Name for this computer` nếu dùng nhiều PC. Sau khi chia sẻ thư mục và kết nối ở bước 5, tạo các connector theo thẻ tên/mô tả của GemForge. Không cần tunnel ChatGPT khi chỉ dùng Gemini qua bridge cục bộ.
+5. **Tạo Project, kết nối và kiểm tra.** Bấm `+` ở Projects, chọn thư mục thử nghiệm (hoặc thêm thư mục trong bước Folder của Setup). Chọn `Read only` ở bước Access để bắt đầu. Tại `Settings → Setup → Connect`, bấm `Connect` và kiểm tra `Local MCP bridge ready` khi dùng Gemini. Nếu dùng ChatGPT, hoàn tất bước `Add it in ChatGPT` theo hướng dẫn chi tiết. Mở chat trong Project, chọn Gemini `Chat`, yêu cầu đọc một tệp đã biết và tóm tắt, không sửa tệp. Chỉ mở quyền chỉnh sửa, chạy lệnh và Sub-agents khi công việc cần.
 
-**Stay in control of long tasks.** Send a correction while work runs. Goal follows unfinished work; Loop keeps working within your brief. Compact & Resume carries the session and worker history into a fresh chat.
+> **Lưu ý về bộ cài:** tên phiên bản chính thức là GemForge 1.0.0. Hiện cấu hình NSIS sinh `GemForge-Setup-x64.exe` cho x64 (`GemForge-Setup-arm64.exe` cho arm64), không tự sinh tên có số phiên bản. Nhà phân phối có thể gắn nhãn bản x64 đã xác minh là `GemForge-Setup-1.0.0.exe` cho cài đặt thủ công, nhưng không thay tên asset mà updater yêu cầu. Tài liệu này không xác nhận bộ cài đã được build, ký số hay tải lên; chỉ sử dụng nguồn phân phối đáng tin và kiểm tra phiên bản sau cài.
 
-<p align="center"><strong>Uses your ChatGPT conversation rather than invoking Codex directly.</strong><br /><sub>ChatGPT Work and Codex share usage limits. Your account’s model availability, usage and context limits still apply. <a href="https://learn.chatgpt.com/docs/pricing">OpenAI usage details →</a></sub></p>
+## Tài liệu
 
-<br />
+| Tài liệu | Dành cho |
+| --- | --- |
+| [Cài đặt GemForge 1.0.0 từ A–Z](docs/HUONG_DAN_CAI_DAT_GEMFORGE_DAY_DU.md) | Cài lần đầu, ghép nhiều profile, kiểm tra kết nối, quyền và Project |
+| [Sử dụng GemForge thực chiến](docs/HUONG_DAN_SU_DUNG_GEMFORGE.md) | Composer, worker, Goal/Loop, đổi Prime, Skills, Memory, lịch chạy và xử lý sự cố |
+| [Thiết lập nhiều PC](docs/MULTI_PC_SETUP_3MIN.md) | Backup/Import Settings và ghép kết nối độc lập trên máy mới |
+| [Ghi chú phát hành 1.0.0](docs/release-notes/v1.0.0.md) | Các thay đổi của phiên bản chính thức |
+| [Mục lục tài liệu](docs/README.md) | Tài liệu hiện hành, kỹ thuật và lịch sử phát triển |
 
-## What you get
+## Build từ mã nguồn (dành cho lập trình viên)
 
-<table>
-<tr>
-<td width="50%" valign="top">
+Chuẩn bị Git, Node.js 22 (như CI của repository), npm và Windows PowerShell 5.1. Dùng một checkout phát triển riêng, thư mục `node_modules` thật trong checkout (không dùng symlink/junction trỏ tới bản cài khác). Các lệnh sau chỉ là hướng dẫn build, không được chạy khi chỉ cập nhật tài liệu:
 
-### When it needs a human, it says so
-Some steps only you can do: a sign-in, a USB key, a command it must not run. ChatGPT hands you a **step for you**, with the exact command, the folder and what it expects to see. You run it yourself and mark it **done**; the app never runs it.
+```powershell
+# Mo PowerShell tai thu muc goc repository
+npm ci
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+node scripts/write-extension-stamp.mjs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+npm run typecheck
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+node node_modules/vitest/vitest.mjs run test/issue-version.test.ts test/whats-new.test.ts test/extension-path.test.ts test/packaging.test.ts
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+npm run build
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+```
 
-<img src="docs/images/step-for-you.png" alt="A step handed to you: the command, its folder and Mark as done" />
+Để tạo bộ cài Windows x64 trên checkout phát triển đã sẵn sàng (cần Internet cho các dependency/tài nguyên đóng gói):
 
-</td>
-<td width="50%" valign="top">
+```powershell
+npm run dist:x64
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+```
 
-### Know what your chats are doing, away from your desk
-Get a message when a chat finishes, needs you or fails, through the free **ntfy** app or a **Telegram bot of your own**. With Telegram you can also ask `/status`, stop or pause a chat, and deny an approval from your phone. Nothing can be allowed remotely.
+`dist:x64` gọi `scripts/package.mjs`, chuẩn bị native resources, stamp, build, đóng gói và chạy packaged runtime smoke check. Đầu ra theo cấu hình hiện tại là `release/GemForge-Setup-x64.exe`; chỉ phát hành sau khi kiểm định artifact, không coi một lần typecheck hay build thành công là nghiệm thu sản phẩm. Chạy thêm các bộ test phù hợp với thay đổi, chẳng hạn `npm run verify:ci` trên môi trường kiểm thử riêng. Có thể dùng `npm run dev` để phát triển giao diện, nhưng app dev có thể dùng chung dữ liệu GemForge của người dùng hiện tại; không chạy song song với bản cài trên cùng dữ liệu.
 
-<img src="docs/images/phone-notifications.png" alt="Phone notification settings with ntfy and Telegram" />
+Đối chiếu kỹ thuật: [`package.json`](package.json), [`electron-builder.yml`](electron-builder.yml), [`scripts/package.mjs`](scripts/package.mjs), [`src/main/version.ts`](src/main/version.ts), [`src/shared/browser-bridge.ts`](src/shared/browser-bridge.ts), [`src/shared/connector-names.ts`](src/shared/connector-names.ts), [`extension/manifest.json`](extension/manifest.json).
 
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
+## Sử dụng có trách nhiệm
 
-### When a chat is stuck, one row tells you why
-Since when, how often the app tried, and every step it took. It turns amber once the app has stopped trying, so you know when it needs you.
+GemForge điều phối công cụ thực trên máy và tương tác với giao diện web của nhà cung cấp. MCP, ghép tài khoản và các chế độ tự động không cấp thêm quota, không bảo đảm quyền truy cập dịch vụ, và không phải API tự động hóa web chính thức. Chỉ dùng tài khoản, dữ liệu và tác vụ bạn được phép; tuân thủ điều khoản và giới hạn của Gemini, ChatGPT và dịch vụ liên quan. Không đổi tài khoản hoặc dùng worker để né hạn chế tài khoản, rate limit hay quyết định an toàn. Kiểm tra prompt, kế hoạch, diff, lệnh và kết quả; tắt quyền không cần, giữ bí mật và không chia sẻ connector/tunnel với người không tin cậy.
 
-<img src="docs/images/why-stuck.png" alt="A chat that could not be recovered: an amber row listing each recovery step with its time" />
-
-</td>
-<td width="50%" valign="top">
-
-### Give a project more context, not more access
-Add related folders to a project so ChatGPT knows about them. They never become the working folder and never widen what it may touch.
-
-<img src="docs/images/related-folders.png" alt="Related folders dialog listing two context folders" />
-
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-
-### Link your own Telegram bot in a minute
-Create a bot with @BotFather, paste its token, and send the shown code to it. Notifications then also arrive in Telegram. ntfy keeps working until you turn its switch off in the phone notification settings, and with "Include chat names and answers" on, either one can carry chat names and answers.
-
-<img src="docs/images/telegram-link.png" alt="Linking Telegram: send the shown /start code to your own bot" />
-
-</td>
-<td width="50%" valign="top">
-
-### Keep chats in projects
-Move a chat into a project from its menu or by dragging it, and undo it right away. Chats are grouped by date, and a project's folder is where its chats work.
-
-<img src="docs/images/move-to-project.png" alt="A chat's menu with Move to project and the list of projects" />
-
-</td>
-</tr>
-</table>
-
-- **Pick the model and effort per chat**, with the same controls ChatGPT offers.
-- **Folders you control.** Choose exactly which folders ChatGPT may touch, and what it may do there.
-- **Limit how many chats work at once**, so a busy day does not hit your usage in one burst.
-- **Command output in a dock.** Watch what a running command prints, read-only, and stop it with one click.
-- **Skills, plugins and pets**, 13 languages, light and dark.
-
-<p align="center">
-<img src="docs/images/model-picker.png" width="720" alt="Model and reasoning selection" />
-</p>
-
-## Responsible use and provider rules
-
-Chat On Steroids is an independent, open-source workspace for coding and other authorized tasks with your own files and tools. It is intended to support productive work within the rules of the services you use. **It is not intended to bypass usage limits, account restrictions or safety controls.**
-
-Use CoS in accordance with OpenAI's applicable [Terms of Use](https://openai.com/policies/terms-of-use/) ([Europe Terms](https://openai.com/policies/eu-terms-of-use/) for the EEA, Switzerland and UK), [Usage Policies](https://openai.com/policies/usage-policies/) and [Service Terms](https://openai.com/policies/service-terms/), plus your workspace's rules and any connected service's terms.
-
-- **Respect limits and access decisions.** Workers, Goal/Loop, Compact & Resume and finish checkpoints organize work; they do not grant extra quota or model access and must not be used to evade rate limits, usage caps or account restrictions. Do not switch accounts, chats, plugins or tunnels to evade a restriction.
-- **Respect safety decisions.** Do not use local tools, browser control, plugins or another worker to carry out an action that the provider blocked for safety. A local permission or an enabled MCP plugin is not permission to override a provider refusal.
-- **Understand the integration.** CoS connects local tools through MCP. Its browser extension also observes and automates the ChatGPT browser UI and records conversation content locally. This browser integration is not a public ChatGPT automation API. MCP availability does not establish permission for every form of browser automation or recording; OpenAI's terms also restrict automated or programmatic extraction of data or output.
-- **Use at your own risk.** Review the rules for your account and intended workflow before connecting, supervise automation and review tool actions and outputs. CoS cannot guarantee policy compliance, continued service access or protection from account warnings, restrictions or suspension. If a workflow is restricted or receives a policy warning, stop that workflow and seek clarification through the provider's support or appeal process.
-
-This notice states the project's intended use; it does not certify compliance or change provider rules. CoS is not affiliated with, endorsed by or approved by OpenAI. The software is provided as-is under the [MIT license](LICENSE); applicable statutory rights remain unaffected. See [Security](SECURITY.md) for local permissions and risks.
-
-<br />
-
-## Get started
-
-1. **Install CoS** and open **Settings → Setup**. It walks you through seven short steps, with pictures of what to click.
-2. **Connect your browser** (step 1): load the browser extension in Chrome, Edge or Brave. Setup shows your browser's own extensions page in your language: turn on **Developer mode**, click **Load unpacked** and choose the folder that **Open extension folder** shows. Pairing is automatic.
-3. **Share a folder and choose access** (steps 2–3): the folder ChatGPT may work in, and what it may do there.
-4. **Connect Core** (steps 4–7): create a tunnel and a restricted API key at OpenAI, press **Connect**, then add the app in ChatGPT under **Plugins → Add → Add custom MCP server**. [Tunnel setup →](docs/setup.md#tunnel-setup)
-5. **Choose a model, write your task and send.**
-
-<details>
-<summary>Requirements &amp; installation notes</summary>
-
-Windows 10/11, **macOS 13 Ventura or newer**, or a current desktop Linux. Chrome 125+, current Edge or Brave, plus a ChatGPT account/workspace that can create custom MCP apps (availability depends on your plan and workspace policy). [Check account availability](https://help.openai.com/en/articles/12584461-developer-mode-and-mcp-apps-in-chatgpt).
-
-- **Unsigned beta:** Windows is not publisher-signed; macOS is unsigned and unnotarized. Verify the package against the release checksums. Because of that, macOS asks once after each update for your login password so the new version can open its saved keys ("chat-on-steroids Safe Storage"); choose **Always Allow**. Until you answer, chats and the browser connection wait, and the app says so.
-- **Linux:** a Secret Service keyring is required. Prefer the DEB; when unprivileged user namespaces are disabled, the AppImage launcher can fall back to <code>--no-sandbox</code>.
-- **Permissions:** choose your approved folders and review capabilities before connecting. Fresh installs enable Core capabilities and two workers; Windows also enables Desktop permissions. Shell commands run with your normal user privileges.
-- **Languages:** English, German, Spanish, French, Korean, Portuguese (Brazil and Portugal), Russian, Turkish, Vietnamese, Japanese, and Simplified and Traditional Chinese. Choose one in **Appearance → Language**.
-- **After updating:** the browser extension updates itself once no chat is busy. If CoS asks you to refresh its apps in ChatGPT, do so; **Automatic plugin refresh** in Settings can do it for you.
-
-</details>
-
-<details>
-<summary>Folder and capability settings</summary>
-
-<img src="docs/images/settings.png" width="960" alt="Folder and capability settings" />
-
-</details>
-
-<br />
-
----
-
-<p align="center"><a href="docs/setup.md">Setup &amp; help</a> &nbsp;·&nbsp; <a href="docs/README.md">Docs</a> &nbsp;·&nbsp; <a href="docs/plugins.md">Plugins</a> &nbsp;·&nbsp; <a href="CONTRIBUTING.md">Contribute</a> &nbsp;·&nbsp; <a href="SECURITY.md">Security</a> &nbsp;·&nbsp; <a href="LICENSE">MIT license</a></p>
-
-<p align="center">Built with our <a href="CONTRIBUTORS.md">community contributors</a>. Thank you to the people behind the code, designs, bug reports and testing.</p>
-
-<p align="center"><sub>Not affiliated with or endorsed by OpenAI. ChatGPT and Codex are OpenAI trademarks.</sub></p>
+Giấy phép repository: [MIT](LICENSE). Xem [thông báo bên thứ ba](THIRD-PARTY-NOTICES.txt) và [tài liệu kiến trúc](docs/README.md) để biết thêm.

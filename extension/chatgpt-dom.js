@@ -1661,6 +1661,82 @@ var CLF_DOM = (() => {
           safeQueryAll(container, '[aria-busy="true"], .result-streaming').some(visible)
         ));
     }, false);
+    // Shared with content.js's active-turn reconnect projection. Do not mistake
+    // an authored code sample or a historical response for native transport UI.
+    const geminiResponseReconnecting = (roots, text = '') => safe(() => {
+      const literal = /^(?:(?:\.\.\.|…)\s*)?(?:reconnecting|đang kết nối lại)(?:\s*(?:\.\.\.|…))?$/i;
+      const status = '[role="status"], [role="alert"], [aria-live], [data-test-id*="status" i], [data-test-id*="reconnect" i], ' +
+        '[class*="status" i], [class*="reconnect" i], mat-snack-bar-container, simple-snack-bar, span, p, div';
+      const matching = value => {
+        const raw = String(value || '').replace(/\s+/g, ' ').trim();
+        return raw.length > 0 && raw.length <= 64 && literal.test(raw);
+      };
+      const shown = node => {
+        if (!node || node.isConnected === false || node.hidden === true ||
+            node.getAttribute?.('aria-hidden') === 'true') return false;
+        try {
+          const style = getComputedStyle(node);
+          if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) return false;
+        } catch { /* detached/mock style is not proof of absence */ }
+        return true;
+      };
+      if (matching(text)) return true;
+      for (const root of roots) {
+        for (const el of safeQueryAll(root, status)) {
+          if (!el.closest?.('user-query, [data-test-id="user-query"], pre, code, code-block') &&
+              matching(el.textContent) && shown(el)) return true;
+        }
+      }
+      return safeQueryAll(document, '[role="status"], [aria-live], mat-snack-bar-container, simple-snack-bar').some(el =>
+        !el.closest?.('user-query, [data-test-id="user-query"], message-content, .model-response-text, pre, code, code-block') &&
+        matching(el.textContent) && shown(el));
+    }, true);
+    const settledControlVisible = node => safe(() => {
+      if (!node?.isConnected || !visible(node)) return false;
+      const view = node.ownerDocument?.defaultView;
+      if (!view?.getComputedStyle) return false;
+      for (let el = node; el; el = el.parentElement) {
+        const style = view.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' ||
+            style.visibility === 'collapse' || style.opacity === '0') return false;
+      }
+      return true;
+    }, false);
+    // The live Vietnamese Gemini capture contains a visible MESSAGE-ACTIONS
+    // component with "Sao chép" and both feedback buttons. Require that native
+    // structure, not a volatile Angular class or a generic Copy button.
+    const geminiResponseSettled = (expectedNode = null) => safe(() => {
+      if (stopButton() || taskBusyActive() || !composerVisible() || !composerWritable() ||
+          geminiArenaState()?.active) return false;
+      const nodes = turnNodes(), latest = nodes.at(-1);
+      if (!latest || latest !== latestAssistant() || (expectedNode && latest !== expectedNode) ||
+          !latest.isConnected || String(latest.tagName || '').toLowerCase() !== 'model-response' ||
+          roleOf(nodes.at(-2)) !== 'user') return false;
+      if (latest.matches?.('.result-streaming') ||
+          safeQueryAll(latest, '.result-streaming, model-thoughts[aria-busy="true"], model-thoughts [aria-busy="true"], thought-summary[aria-busy="true"]').some(visible)) return false;
+      const outsideAuthored = node => node.closest?.('model-response') === latest &&
+        !node.closest?.('code-block, pre, code, .markdown, model-thoughts, thought-summary, user-query, [data-test-id="user-query"]');
+      const bars = safeQueryAll(latest, 'message-actions').filter(bar => outsideAuthored(bar) && settledControlVisible(bar));
+      if (bars.length !== 1) return false;
+      const labels = new Set(safeQueryAll(bars[0], 'button').filter(button =>
+        outsideAuthored(button) && settledControlVisible(button)).map(button =>
+        cleanText(button.getAttribute('aria-label')).toLowerCase()));
+      if (!(labels.has('sao chép') || labels.has('copy') || labels.has('copy response')) ||
+          !['câu trả lời tốt', 'câu trả lời không tốt', 'good response', 'bad response'].some(label => labels.has(label))) return false;
+      const text = messageText(latest);
+      if (!text || !safeQueryAll(latest, ASSISTANT_TEXT).some(settledControlVisible) ||
+          !settledControlVisible(composer()) || geminiResponseReconnecting([latest], text) ||
+          geminiErrors().length > 0 || matchesUnfulfilledPhrase(text) ||
+          text === 'I encountered an error doing what you asked. Could you try again?' ||
+          text === "I'm having a hard time fulfilling your request. Can I help you with something else instead?") return false;
+      // Do not turn stale aria-busy into early MCP execution authority, even for
+      // a malformed/incomplete marked fence. The original MCP guard stays intact.
+      if (/\bcos-mcp\b|"cos_mcp"\s*:\s*true\b/i.test(text) ||
+          mcpCodeBlocksInScope(latest).some(block => block.marked || /"cos_mcp"\s*:\s*true\b/i.test(block.text)) ||
+          safeQueryAll(latest, '.code-block-decoration span, [data-test-id="code-block-language"]').some(
+            node => cleanText(node.textContent).toLowerCase() === 'cos-mcp')) return false;
+      return true;
+    }, false);
     let staleBusyState = { node: null, text: '', since: 0 };
     const generating = () => safe(() => {
       if (stopButton() || taskBusyActive()) {
@@ -1681,6 +1757,10 @@ var CLF_DOM = (() => {
       if (!text) {
         staleBusyState = { node: null, text: '', since: 0 };
         return true;
+      }
+      if (geminiResponseSettled(latest)) {
+        staleBusyState = { node: null, text: '', since: 0 };
+        return false;
       }
       const now = Date.now();
       if (staleBusyState.node !== latest || staleBusyState.text !== text || now < staleBusyState.since) {
@@ -3667,6 +3747,8 @@ var CLF_DOM = (() => {
         return `${text.length}|${text.slice(-96)}`;
       },
       generating,
+      geminiResponseSettled,
+      geminiResponseReconnecting,
       approvalWaiting: no,
       approvalCard: none,
       answerApprovalCard: no,

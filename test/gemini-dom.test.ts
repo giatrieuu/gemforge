@@ -1711,6 +1711,87 @@ describe('Gemini DOM adapter', () => {
     expect(dom.userPromptText('plain hello')).toBeNull();
   });
 
+  it('Canary C: recognizes the live Vietnamese message-actions proof despite a stale busy attribute', () => {
+    const page = new JSDOM(
+      '<user-query><div class="query-text">Promise?</div></user-query>' +
+      '<model-response><message-content><div aria-busy="true"><p>A Promise represents an eventual result.</p></div></message-content>' +
+      '<message-actions class="hide-on-print ng-star-inserted"><button aria-label="Câu trả lời tốt"></button>' +
+      '<button aria-label="Câu trả lời không tốt"></button><button aria-label="Sao chép"></button></message-actions></model-response>' +
+      '<input-area-v2><rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea></input-area-v2>',
+      { url: 'https://gemini.google.com/app/4f8a9b2c1d3e5f60', runScripts: 'outside-only' }
+    );
+    const win = page.window as any;
+    Object.defineProperty(win.HTMLElement.prototype, 'getClientRects', { value() { return this.hidden ? [] : [{}]; } });
+    let clock = 1_000_000;
+    win.Date.now = () => clock;
+    win.eval(domSource);
+    const dom = win.CLF_DOM, response = win.document.querySelector('model-response');
+    const bar = response.querySelector('message-actions');
+    try {
+      expect(dom.geminiResponseSettled(response)).toBe(true);
+      expect(dom.generating()).toBe(false);
+      bar.remove();
+      expect(dom.geminiResponseSettled()).toBe(false);
+      expect(dom.generating()).toBe(true);
+      clock += 16_999;
+      expect(dom.generating()).toBe(true);
+      clock += 1;
+      expect(dom.generating()).toBe(false);
+      response.append(bar);
+      expect(dom.geminiResponseSettled()).toBe(true);
+      expect(dom.generating()).toBe(false);
+    } finally { dom.dispose(); win.close(); }
+  });
+
+  it.each([
+    'hidden', 'css-hidden', 'disabled-feedback', 'code-toolbar', 'copy-only', 'previous-turn',
+    'new-question', 'stop', 'streaming', 'thinking', 'reconnecting', 'arena', 'readonly',
+    'mcp', 'empty-marked-mcp', 'empty-text', 'native-error'
+  ])('Canary C: refuses fast native completion for %s', shape => {
+    const page = new JSDOM(
+      '<user-query><div class="query-text">Question</div></user-query>' +
+      '<model-response><message-content><div aria-busy="true"><p>Ordinary answer.</p></div></message-content>' +
+      '<message-actions><button aria-label="Câu trả lời tốt"></button><button aria-label="Sao chép"></button></message-actions></model-response>' +
+      '<input-area-v2><rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea></input-area-v2>',
+      { url: 'https://gemini.google.com/app/4f8a9b2c1d3e5f60', runScripts: 'outside-only' }
+    );
+    const win = page.window as any, doc = win.document;
+    Object.defineProperty(win.HTMLElement.prototype, 'getClientRects', { value() { return this.hidden ? [] : [{}]; } });
+    const response = doc.querySelector('model-response'), bar = response.querySelector('message-actions');
+    const body = response.querySelector('message-content');
+    if (shape === 'hidden') bar.hidden = true;
+    if (shape === 'css-hidden') bar.style.visibility = 'hidden';
+    if (shape === 'disabled-feedback') bar.querySelector('button').disabled = true;
+    if (shape === 'code-toolbar') {
+      const code = doc.createElement('code-block');
+      code.append(bar); body.append(code);
+    }
+    if (shape === 'copy-only') bar.querySelector('button').remove();
+    if (shape === 'previous-turn') {
+      response.insertAdjacentHTML('afterend', '<user-query><div class="query-text">New question</div></user-query><model-response><message-content><div aria-busy="true">New answer</div></message-content></model-response>');
+    }
+    if (shape === 'new-question') response.insertAdjacentHTML('afterend', '<user-query><div class="query-text">New question</div></user-query>');
+    if (shape === 'stop') doc.querySelector('input-area-v2').insertAdjacentHTML('beforeend', '<button aria-label="Stop response"></button>');
+    if (shape === 'streaming') body.querySelector('div').classList.add('result-streaming');
+    if (shape === 'thinking') response.insertAdjacentHTML('afterbegin', '<model-thoughts aria-busy="true">Still thinking</model-thoughts>');
+    if (shape === 'reconnecting') doc.body.insertAdjacentHTML('beforeend', '<div role="status">Đang kết nối lại…</div>');
+    if (shape === 'arena') {
+      response.insertAdjacentHTML('beforeend', '<button>Choose this response</button>');
+      response.insertAdjacentHTML('afterend', '<model-response><message-content><div aria-busy="true">Other candidate</div></message-content><button>Choose this response</button></model-response>');
+    }
+    if (shape === 'readonly') doc.querySelector('.ql-editor').setAttribute('contenteditable', 'false');
+    if (shape === 'mcp') body.querySelector('p').textContent = '{"cos_mcp":true,"surface":"core","name":"read"}';
+    if (shape === 'empty-marked-mcp') body.insertAdjacentHTML('beforeend', '<code-block><div class="code-block-decoration"><span>cos-mcp</span></div><pre><code></code></pre></code-block>');
+    if (shape === 'empty-text') body.querySelector('p').textContent = '';
+    if (shape === 'native-error') body.querySelector('p').textContent = 'I encountered an error doing what you asked. Could you try again?';
+    win.eval(domSource);
+    const dom = win.CLF_DOM;
+    try {
+      expect(dom.geminiResponseSettled()).toBe(false);
+      expect(dom.generating()).toBe(true);
+    } finally { dom.dispose(); win.close(); }
+  });
+
   it('prefers clean .markdown prose over sibling Google Weather/Search widget chrome and ages out stale aria-busy after 17s', () => {
     const response = new GeminiNode('model-response', '');
     const widgetAndMarkdown = new GeminiNode('message-content', 'Thứ Ba • Thành phố Hồ Chí Minh\nNhiệt độ\n1 CH\n20%\n92°\nHiện tại trời nhiều mây, 33°C.');

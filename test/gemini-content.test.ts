@@ -181,6 +181,190 @@ function startContentPage(pathname: string, markup: string, options: {
   };
 }
 
+const canaryCActionBar = '<message-actions><button aria-label="Câu trả lời tốt"></button>' +
+  '<button aria-label="Câu trả lời không tốt"></button><button aria-label="Sao chép"></button></message-actions>';
+
+async function canaryCLiveTurn() {
+  const wakes: Array<{ ms: number; resolve: (reply: any) => void }> = [];
+  const fixture = startContentPage('/app/' + CONVERSATION, '<div id="canary-thread"></div>' +
+    '<input-area-v2><rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>' +
+    '<button class="send-button" aria-label="Send"></button></input-area-v2>', {
+    settleWake: ms => new Promise(resolve => wakes.push({ ms, resolve }))
+  });
+  await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+  await fixture.hook().pullActivity();
+  const doc = fixture.win.document;
+  let now = fixture.win.Date.now();
+  fixture.win.Date.now = () => now;
+  const setTime = (delta: number) => { now += delta; };
+  const editor = doc.querySelector('.ql-editor');
+  const button = doc.querySelector('.send-button');
+  editor.textContent = 'Explain Promise briefly';
+  button.click();
+  editor.textContent = '';
+  button.classList.add('stop');
+  button.setAttribute('aria-label', 'Stop response');
+  doc.querySelector('#canary-thread').innerHTML =
+    '<user-query><div class="query-text">Explain Promise briefly</div></user-query>' +
+    '<model-response><message-content><div aria-busy="true"><p>Initial words</p></div></message-content></model-response>';
+  const response = doc.querySelector('model-response');
+  const body = response.querySelector('message-content');
+  const answer = body.querySelector('p');
+  const observe = () => fixture.hook().observe();
+  observe();
+  await vi.waitFor(() => {
+    expect(fixture.events().filter((event: any) => event.kind === 'turn_start')).toHaveLength(1);
+    expect(fixture.events()).toContainEqual(expect.objectContaining({
+      kind: 'assistant_message', text: 'Initial words', final: false
+    }));
+  });
+  const turnId = fixture.events().find((event: any) => event.kind === 'turn_start').turnId;
+  const setStop = (on: boolean) => {
+    button.classList.toggle('stop', on);
+    button.setAttribute('aria-label', on ? 'Stop response' : 'Send');
+  };
+  const ends = () => fixture.events().filter((event: any) => event.kind === 'turn_end' && event.turnId === turnId);
+  const finals = () => fixture.events().filter((event: any) => event.kind === 'assistant_message' && event.turnId === turnId && event.final === true);
+  const snapshot = async () => {
+    observe();
+    await fixture.hook().refreshFiber();
+    await fixture.hook().flush();
+  };
+  return { fixture, doc, wakes, turnId, response, body, answer, setTime, setStop, ends, finals, observe, snapshot };
+}
+
+it('Canary C: flushes final prose immediately, supersedes the stale 17s wake, then ends only after 700ms', async () => {
+  const t = await canaryCLiveTurn();
+  const finalText = 'A Promise represents an eventual result.';
+  t.answer.textContent = finalText;
+  t.setStop(false);
+  // The stale busy attribute without native actions is still a real hold.
+  t.observe();
+  expect(t.fixture.win.CLF_DOM.generating()).toBe(true);
+  await vi.waitFor(() => expect(t.wakes.some(wake => wake.ms === 17_200)).toBe(true));
+  t.response.insertAdjacentHTML('beforeend', canaryCActionBar);
+  t.observe();
+  expect(t.fixture.win.CLF_DOM.generating()).toBe(false);
+  expect(t.fixture.hook().TURN_SETTLE_MS).toBe(4000);
+  expect(t.fixture.hook().GEMINI_SETTLED_MS).toBe(700);
+  await vi.waitFor(() => expect(t.wakes.some(wake => wake.ms === 800)).toBe(true));
+  // No manual refresh/flush or time advance: observe's existing scan must
+  // transfer the final characters before the lifecycle becomes terminal.
+  await vi.waitFor(() => expect(t.fixture.events()).toContainEqual(expect.objectContaining({
+    kind: 'assistant_message', text: finalText, turnId: t.turnId, final: false
+  })), { timeout: 1000, interval: 10 });
+  expect(t.ends()).toHaveLength(0);
+  expect(t.finals()).toHaveLength(0);
+  t.setTime(699);
+  await t.snapshot();
+  expect(t.ends()).toHaveLength(0);
+  expect(t.finals()).toHaveLength(0);
+  t.setTime(1);
+  t.observe();
+  await vi.waitFor(() => {
+    expect(t.ends()).toEqual([expect.objectContaining({ outcome: 'completed' })]);
+    expect(t.finals()).toEqual([expect.objectContaining({ text: finalText })]);
+  });
+  t.fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});
+
+it('Canary C: abandons the short window when Stop flickers back, including the old background wake', async () => {
+  const t = await canaryCLiveTurn();
+  t.answer.textContent = 'Finished words';
+  t.response.insertAdjacentHTML('beforeend', canaryCActionBar);
+  t.setStop(false);
+  await t.snapshot();
+  const oldWake = t.wakes.find(wake => wake.ms === 800);
+  expect(oldWake).toBeTruthy();
+  t.setTime(400);
+  t.setStop(true);
+  await t.snapshot();
+  t.setTime(100);
+  t.setStop(false);
+  await t.snapshot();
+  t.setTime(300);
+  oldWake!.resolve({ ok: true });
+  await t.snapshot();
+  expect(t.ends()).toHaveLength(0);
+  expect(t.finals()).toHaveLength(0);
+  t.setTime(399);
+  await t.snapshot();
+  expect(t.ends()).toHaveLength(0);
+  t.setTime(1);
+  t.observe();
+  await vi.waitFor(() => expect(t.ends()).toEqual([expect.objectContaining({ outcome: 'completed' })]));
+  expect(t.fixture.events().filter((event: any) => event.kind === 'turn_start')).toHaveLength(1);
+  t.fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});
+
+it.each(['missing-bar', 'hidden-bar', 'mcp', 'lost-proof'] as const)(
+  'Canary C: retains the 4000ms legacy window for %s without publishing an early synthetic final', async shape => {
+    const t = await canaryCLiveTurn();
+    t.body.querySelector('[aria-busy]').removeAttribute('aria-busy');
+    t.answer.textContent = 'Final answer';
+    if (shape !== 'missing-bar') t.response.insertAdjacentHTML('beforeend', canaryCActionBar);
+    if (shape === 'hidden-bar') t.response.querySelector('message-actions').hidden = true;
+    if (shape === 'mcp') {
+      t.body.insertAdjacentHTML('beforeend', '<code-block><div class="code-block-decoration"><span>cos-mcp</span></div>' +
+        '<pre><code>{"cos_mcp":true,"surface":"core","name":"read","arguments":{"paths":["fixture.txt"]}}</code></pre></code-block>');
+    }
+    t.setStop(false);
+    await t.snapshot();
+    if (shape === 'lost-proof') {
+      t.setTime(300);
+      t.response.querySelector('message-actions').remove();
+      await t.snapshot();
+      t.setTime(400);
+    } else {
+      expect(t.wakes.some(wake => wake.ms === 4150)).toBe(true);
+      t.setTime(700);
+    }
+    await t.snapshot();
+    expect(t.ends()).toHaveLength(0);
+    expect(t.finals()).toHaveLength(0);
+    t.setTime(3299);
+    await t.snapshot();
+    expect(t.ends()).toHaveLength(0);
+    t.setTime(1);
+    t.observe();
+    await vi.waitFor(() => expect(t.ends()).toEqual([expect.objectContaining({ outcome: 'completed' })]));
+    expect(t.fixture.bridgeCalls).toHaveLength(0);
+    t.fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+  });
+
+it('Canary C: requires unchanged prose for a fresh full 700ms and holds throughout reconnecting', async () => {
+  const t = await canaryCLiveTurn();
+  t.answer.textContent = 'First final-looking answer';
+  t.response.insertAdjacentHTML('beforeend', canaryCActionBar);
+  t.setStop(false);
+  await t.snapshot();
+  t.setTime(600);
+  t.answer.textContent = 'Revised final-looking answer';
+  await t.snapshot();
+  t.setTime(100);
+  await t.snapshot();
+  expect(t.ends()).toHaveLength(0);
+  expect(t.finals()).toHaveLength(0);
+  const status = t.doc.createElement('div');
+  status.setAttribute('role', 'status');
+  status.textContent = 'Đang kết nối lại…';
+  t.doc.body.append(status);
+  await t.snapshot();
+  t.setTime(4000);
+  await t.snapshot();
+  expect(t.ends()).toHaveLength(0);
+  expect(t.finals()).toHaveLength(0);
+  status.remove();
+  await t.snapshot();
+  t.setTime(699);
+  await t.snapshot();
+  expect(t.ends()).toHaveLength(0);
+  t.setTime(1);
+  t.observe();
+  await vi.waitFor(() => expect(t.ends()).toEqual([expect.objectContaining({ outcome: 'completed' })]));
+  t.fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});
+
 it('does not hold an exact Gemini worker revival behind an unrelated pending status read', async () => {
   const commandId = 'abcdefabcdefabcd';
   const fixture = startContentPage(`/app/${CONVERSATION}`, `

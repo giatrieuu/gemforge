@@ -99,6 +99,7 @@
    * which nothing downstream reads as anything but the turn having taken that much longer.
    */
   const TURN_SETTLE_MS = 4000;
+  const GEMINI_SETTLED_MS = 700;
   /** How long a settled question's generation must hold, cleanly, before it counts as a regeneration. */
   const SETTLED_REGENERATION_MS = 20_000;
   // While ChatGPT is generating, keep the app-owned transcript close enough to feel like a
@@ -690,6 +691,7 @@
    */
   let quietTurn = null;
   let quietOutcome = null;
+  let geminiQuietProof = null;
   /**
    * Assistant sections that already had a completed-message action before this generation.
    *
@@ -2292,6 +2294,7 @@
     quietSince = 0;
     quietTurn = null;
     quietOutcome = null;
+    geminiQuietProof = null;
     stopRequestedAt = 0;
     stallReported = false;
     fiberTerminalMessageId = null;
@@ -2528,6 +2531,7 @@
     quietSince = 0;
     quietTurn = null;
     quietOutcome = null;
+    geminiQuietProof = null;
     turnId = null;
     genNode = null;
     priorSections = new WeakSet();
@@ -3032,6 +3036,10 @@
     if (!isGeminiProvider() || !generating || stopRequestedAt || fiberTerminalMessageId) return false;
     if (CLF_DOM.stopButton?.()) return false;
     const activeTurn = turnArg || generationTurn();
+    if (typeof CLF_DOM.geminiResponseReconnecting === 'function') {
+      return CLF_DOM.geminiResponseReconnecting(
+        (activeTurn?.nodes || [activeTurn?.node]).filter(Boolean), answerText(activeTurn));
+    }
     if (activeTurn) {
       const text = answerText(activeTurn).replace(/\s+/g, ' ').trim();
       if (text && text.length <= 64 && GEMINI_RECONNECTING_TEXT_RE.test(text)) return true;
@@ -3142,6 +3150,25 @@
       };
     }
     return { outcome: 'unknown' };
+  }
+
+  // Gemini's Fiber-compatible descriptor is synthesized from its DOM, not a
+  // provider end_turn bit. Admit it only as a candidate for the quiet window.
+  function quietEndOutcome(ended, current) {
+    const result = endOutcome(ended);
+    if (!isGeminiProvider() || result.outcome !== 'unknown' || !turnId || unwitnessedGeneration ||
+        !ended?.node || ended.node !== current?.node || localGenerationOf(ended) !== turnId ||
+        CLF_DOM.generating() || isGeminiTurnReconnecting(ended)) return result;
+    const latest = CLF_DOM.messages().at(-1);
+    if (latest?.role !== 'assistant' || latest.node !== ended.node || !latest.text?.trim() ||
+        settledFinals.has(latest.id)) return result;
+    if (!priorSections.has(ended.node) && CLF_DOM.geminiResponseSettled?.(ended.node)) return { outcome: 'completed' };
+    const descriptor = fiberTurnFor(ended);
+    if (descriptor?.endMessageId === latest.id && !descriptor.conversationConflict && descriptor.messages?.some(message =>
+        message.role === 'assistant' && message.messageId === latest.id && message.rawText === latest.text)) {
+      return { outcome: 'completed' };
+    }
+    return result;
   }
 
   /**
@@ -3468,6 +3495,7 @@
     quietSince = 0;
     quietTurn = null;
     quietOutcome = null;
+    geminiQuietProof = null;
     if (ended && endedTurnId) {
       for (const node of ended.nodes || [ended.node]) {
         if (node) {
@@ -3536,16 +3564,23 @@
   // When this document reached its current path: load for the first one, else the first look at
   // a new one. Every DOM change looks, so a page that left and came back starts again (#1759).
   let routeArrival = { path: location.pathname, at: 0 };
-  let settleWakePending = false;
-  function requestUnthrottledObserve(ms) {
-    if (!alive || settleWakePending) return;
-    settleWakePending = true;
+  let settleWakePending = null;
+  function requestUnthrottledObserve(ms, earlierGeminiQuiet = false) {
+    const due = Date.now() + ms;
+    // A stale 17.2s busy wake must not block a newly proven 800ms quiet
+    // wake. Superseded replies never clear or run the replacement wake.
+    if (!alive || (settleWakePending &&
+        (!earlierGeminiQuiet || due >= settleWakePending.due - 50))) return;
+    const wake = { due };
+    settleWakePending = wake;
     void ask({ type: 'settle_wake', ms })
       .then(reply => {
-        settleWakePending = false;
-        if (alive && reply?.ok === true) observe();
+        if (settleWakePending !== wake) return;
+        settleWakePending = null;
+        if (alive && reply?.ok === true &&
+            (!earlierGeminiQuiet || Date.now() >= due - 50)) observe();
       })
-      .catch(() => { settleWakePending = false; });
+      .catch(() => { if (settleWakePending === wake) settleWakePending = null; });
   }
   function routeAge() {
     if (routeArrival.path !== location.pathname) routeArrival = { path: location.pathname, at: performance.now() };
@@ -3892,6 +3927,7 @@
       quietSince = 0;
       quietTurn = null;
       quietOutcome = null;
+      geminiQuietProof = null;
       stopRequestedAt = 0;
       stallReported = false;
       genCount++;
@@ -3981,9 +4017,11 @@
     const pendingSendEvidence = (pageViewChecks.size > 0 && desktopInputBusy) ||
       pendingDecisionEvidence ||
       userSendReceipt && Date.now() - userSendReceipt.at < USER_SEND_RECEIPT_MS;
+    let liveRefresh = null;
     if (continuationJournalPending || generating || pendingSendEvidence) {
       const receipt = userSendReceipt, observedEpoch = epoch, observedConversation = conversationId;
-      void refreshFiber().then(refreshed => {
+      liveRefresh = refreshFiber();
+      void liveRefresh.then(refreshed => {
         // Native clicks also need the first shell scan: its slots have no message
         // ids until MAIN stamps them. Consume only this send's newly readable
         // receipt, without waiting for another mutation or a background timer.
@@ -4055,7 +4093,9 @@
     // The app's Stop still ends it: with the card standing there is no native Stop to press, and
     // the stop is recorded as the page sees it, as before (CodeRabbit on #1992).
     const heldForApproval = CLF_DOM.approvalWaiting() && !stopRequestedAt;
-    if (generating && (nowGenerating || heldForApproval) && quietSince > 0) {
+    const geminiNativeHold = isGeminiProvider() && generating && !nowGenerating && !stopRequestedAt &&
+      (geminiArenaResolving || CLF_DOM.geminiArenaState?.()?.active || isGeminiTurnReconnecting(turn));
+    if (generating && (nowGenerating || heldForApproval || geminiNativeHold) && quietSince > 0) {
       // The stop button came back, so it never went away in the sense that matters: this is
       // one turn that flickered, not two turns. Everything the generation holds — its id,
       // its baselines, its reported-progress map — is still the right state to carry on
@@ -4063,17 +4103,26 @@
       quietSince = 0;
       quietTurn = null;
       quietOutcome = null;
+      geminiQuietProof = null;
     }
 
-    if (generating && !nowGenerating && !heldForApproval) {
+    if (generating && !nowGenerating && !heldForApproval && !geminiNativeHold) {
       // The turn as it stood on the first quiet observation, read once. See quietOutcome.
+      const gemini = isGeminiProvider();
       if (quietSince === 0) {
         quietSince = Date.now();
         quietTurn = turn || null;
-        quietOutcome = endOutcome(turn);
-        requestUnthrottledObserve(TURN_SETTLE_MS + 150);
+        quietOutcome = quietEndOutcome(turn, turn);
+        geminiQuietProof = null;
+        if (gemini) {
+          // Publish the last prose as streaming now; final lifecycle is separate.
+          // Reuse this observation's scan and the flush's own in-flight fence.
+          if (!liveRefresh && !fiberAsking) void refreshFiber();
+          void flush();
+        } else requestUnthrottledObserve(TURN_SETTLE_MS + 150);
       }
-      const freshOutcome = endOutcome(quietTurn || turn);
+      const ended = quietTurn || turn;
+      const freshOutcome = quietEndOutcome(ended, turn);
       // An error discovered after an earlier quiet/unknown observation starts its
       // own grace. All subsequent real progress uses the existing lastChangeAt.
       if (freshOutcome.reason === 'thinking_failed' && quietOutcome?.reason !== 'thinking_failed') {
@@ -4096,7 +4145,25 @@
       // claiming server-side cancellation; later exact work can disprove it.
       if (stopRequestedAt) quietOutcome = { outcome: 'stopped' };
       let result = quietOutcome || endOutcome(quietTurn || turn);
-      const settled = result.reason === 'thinking_failed' || quietFor >= TURN_SETTLE_MS;
+      const fast = gemini && turnId && result.outcome === 'completed' && freshOutcome.outcome === 'completed' &&
+        !stopRequestedAt && !unwitnessedGeneration &&
+        ended?.node && ended.node === turn?.node && localGenerationOf(ended) === turnId &&
+        !priorSections.has(ended.node) &&
+        !geminiTurnCarriesMcpToolRequest(ended) && CLF_DOM.geminiResponseSettled?.(ended.node);
+      if (fast) {
+        const text = finalAnswerText(ended);
+        if (geminiQuietProof?.node !== ended.node || geminiQuietProof?.turnId !== turnId ||
+            geminiQuietProof.text !== text || Date.now() < geminiQuietProof.since) {
+          geminiQuietProof = { node: ended.node, turnId, text, since: Date.now() };
+        }
+      } else geminiQuietProof = null;
+      const remaining = geminiQuietProof
+        ? GEMINI_SETTLED_MS - (Date.now() - geminiQuietProof.since)
+        : TURN_SETTLE_MS - quietFor;
+      const settled = result.reason === 'thinking_failed' || remaining <= 0;
+      if (gemini && remaining > 0 && !stopRequestedAt) {
+        requestUnthrottledObserve(remaining + (geminiQuietProof ? 100 : 150), true);
+      }
       // `unknown` means exactly "nothing proves the turn ended". A real
       // answer/error/interrupt closes after the settle window, and ten minutes of genuine
       // silence upgrades itself to `stalled` through endOutcome().
@@ -4114,7 +4181,6 @@
         // The turn the end is about is the one that was on screen when it went quiet.
         // Re-reading it here would pick up whatever ChatGPT has rendered since, which during
         // a settle window can be a different section entirely.
-        const ended = quietTurn || turn;
         finishGeneration(ended, result);
       } else if (result.outcome === 'unknown' && settled) {
         maybeSettleStaleTurnForWaitingRevival(conversationId, turn);
@@ -4345,7 +4411,11 @@
           composer.contains(record.target) || record.target.contains?.(composer)));
         const busyChanged = records.some(record =>
           record.attributeName === 'aria-busy' && record.target?.closest?.(TURN_SECTION));
-        if (!composerChanged && !busyChanged) return;
+        const quietProofChanged = isGeminiProvider() && generating && records.some(record =>
+          record.target.closest?.('message-actions') ||
+          (geminiQuietProof && (geminiQuietProof.node.contains?.(record.target) ||
+            record.target.contains?.(geminiQuietProof.node))));
+        if (!composerChanged && !busyChanged && !quietProofChanged) return;
       }
       // Stop is mounted under the composer, outside TURN_SECTION. In a background tab the final
       // prose can arrive while Stop still exists (scheduling the throttled debounce below), and
@@ -4353,7 +4423,7 @@
       // edge before filtering to transcript mutations so that composer-side Stop removal wakes
       // the recorder in a microtask. observe() still owns every completion rule and therefore
       // remains conservative on transient tool-phase dropouts.
-      if (generating && !CLF_DOM.generating()) {
+      if (generating && (!CLF_DOM.generating() || (isGeminiProvider() && quietSince > 0))) {
         if (timer !== null) {
           clearTimeout(timer);
           timer = null;
@@ -8363,7 +8433,12 @@
         // upgrading every message in a completed turn to `final:true` made interim prose look
         // like a sequence of finished answers and could let recovery treat the wrong one as
         // completion evidence.
-        const terminalMessageId = turn.endMessageId;
+        // Gemini's DOM-backed synthetic endMessageId is not an independent
+        // native terminal proof. Do not publish final:true during local settle,
+        // since the recorder could otherwise close the generation itself.
+        const geminiQuietHeld = isGeminiProvider() && generating &&
+          (localOwner === turnId || index === activeTurnIndex || index === answer.turns.length - 1);
+        const terminalMessageId = geminiQuietHeld ? null : turn.endMessageId;
         // The running turn's last message is not final while ChatGPT's approval card waits: the
         // recorder would close the turn on it, and the turn goes on once the person answers (#1977,
         // CodeRabbit on #1992). The message's state is part of its signature, so the refresh after
@@ -8477,14 +8552,19 @@
     // button. If the final assistant message says `end_turn:true`, close the exact local
     // generation even if a stale Stop control remains mounted. Final message/activity
     // revisions above have already been emitted, so do not trigger a second Fiber final pass.
-    for (const seen of answer.turns) if (seen?.endMessageId) knownFinals.add(seen.endMessageId);
+    for (let index = 0; index < answer.turns.length; index++) {
+      const seen = answer.turns[index];
+      if (isGeminiProvider() && generating &&
+          (index === activeTurnIndex || index === answer.turns.length - 1)) continue;
+      if (seen?.endMessageId) knownFinals.add(seen.endMessageId);
+    }
     for (const bounded of [knownFinals, settledFinals]) {
       while (bounded.size > 2000) bounded.delete(bounded.values().next().value);
     }
     const closingTurn = activeClosingTurn || settledClosingTurn;
     if (
       generating &&
-      !(isGeminiProvider() && unwitnessedGeneration) &&
+      !isGeminiProvider() &&
       closingTurn?.endMessageId &&
       !settledFinals.has(closingTurn.endMessageId) &&
       // A turn waiting on ChatGPT's approval card is not over, whatever its last message says
@@ -20445,6 +20525,7 @@
       streamRootKeys: () => [...streamRootsByKey.keys()],
       /** So a test settles a turn by the real window rather than a copy of the number. */
       TURN_SETTLE_MS,
+      GEMINI_SETTLED_MS,
       APPROVAL_SETTLE_MS,
       DESKTOP_RECEIPT_MS,
       STALL_MS,

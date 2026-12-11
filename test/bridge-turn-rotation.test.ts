@@ -622,13 +622,13 @@ describe('stop fallback for fresh turns', () => {
     const spy = vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
     const fence = await import('../src/main/rotation-fence.js');
     const durable = await import('../src/main/durable.js');
-    const clear = fence.clearRotationFence;
+    const clear = fence.clearRotationFenceForTurn;
     let savedAtClear: unknown[] | null = null;
-    const clearSpy = vi.spyOn(fence, 'clearRotationFence').mockImplementation(async id => {
+    const clearSpy = vi.spyOn(fence, 'clearRotationFenceForTurn').mockImplementation(async (id, turnId) => {
       // What a restart at this moment would read: the commands as saved.
       await flushDurable();
       savedAtClear = (await durable.readDurable<{ commands?: unknown[] }>('bridge-commands'))?.commands ?? [];
-      return clear(id);
+      return clear(id, turnId);
     });
     try {
       const chat = 'f0f00003-1111-4111-8111-000000000419', turn = 'g-stopfb-0-19';

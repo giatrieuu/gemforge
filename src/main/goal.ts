@@ -949,7 +949,8 @@ function saveGoalControl<T>(
   conversationId: string,
   state: string,
   snapshot: () => unknown,
-  stage: (targetConversationId: string) => { snapshot: unknown; publish: () => T } | { result: T }
+  stage: (targetConversationId: string) => { snapshot: unknown; publish: () => T } | { result: T },
+  ownerCurrent: () => boolean = () => true
 ): Promise<T> {
   const write: GoalControlWrite = { conversationId, invalidated: false, changed: false };
   pending.add(write);
@@ -957,12 +958,14 @@ function saveGoalControl<T>(
     let attempted = false;
     try {
       for (let revision = 0; revision < 8; revision++) {
+        if (!ownerCurrent()) throw new Error('active_turn_changed');
         if (write.invalidated) throw new Error('Goal controls changed while saving; this request was superseded.');
         write.changed = false;
         const next = stage(write.conversationId);
         if ('result' in next) return next.result;
         attempted = true;
         await writeDurableNow(state, next.snapshot);
+        if (!ownerCurrent()) throw new Error('active_turn_changed');
         if (write.invalidated) throw new Error('Goal controls changed while saving; this request was superseded.');
         // Rebase when another synchronous projection or Compact & Resume changed the ledger.
         if (!write.changed) return next.publish();
@@ -1334,8 +1337,9 @@ export async function setGoalSwitchNow(
   on: boolean,
   afterTurn?: boolean,
   /** Who changed it, for the log line an accepted change writes (#1882). */
-  from?: string
+  from?: string, ownerCurrent: () => boolean = () => true
 ): Promise<{ enabled: boolean; mode: GoalMode }> {
+  if (!ownerCurrent()) return Promise.reject(new Error('active_turn_changed'));
   if (!on && goalSwitchFor(conversationId).mode === which) {
     invalidateGoalControlWrites(pendingGoalSwitches, [conversationId]);
   }
@@ -1372,11 +1376,11 @@ export async function setGoalSwitchNow(
           notifyGoalChange({ conversationId: targetConversationId });
           // Goal stopped here, or turned to Loop: a step review in progress is cancelled (#1832).
           if (!next.enabled || next.mode !== 'goal') void import('./goal-reviewer.js')
-            .then(({ cancelStepReview }) => cancelStepReview(targetConversationId)).catch(() => undefined);
+            .then(({ cancelStepReview }) => { if (ownerCurrent()) cancelStepReview(targetConversationId); }).catch(() => undefined);
           return { enabled: next.enabled, mode: next.mode };
         }
       };
-    });
+    }, ownerCurrent);
 }
 
 /**
@@ -3547,6 +3551,77 @@ export function retireGoalDraftsFor(conversationId: string): boolean {
   return true;
 }
 
+/** Retire only the exact source obligation of a locally reconciled STOP.
+ * An owner loss, an unresolved alias, or a relevant uncertain Send fails closed.
+ * A handled debt is still written on retry: an earlier write may have failed.
+ */
+export async function retireGoalDraftsForStoppedTurn(
+  conversationId: string, sessionId: string, turnId: string, ownerCurrent: () => boolean
+): Promise<boolean> {
+  // An arm/ACK may be persisting before its new map is published. Join the
+  // same serial chain rather than completing STOP on a stale empty intent map.
+  return serialGoalSendIntent(async () => {
+  try {
+    if (!conversationId || !sessionId || !turnId || !ownerCurrent()) return false;
+    if (isGoalSendIntentStoreUnhealthyForAdmission()) return false;
+    const draft = drafts.get(conversationId);
+    const debt = goalReplies.get(conversationId);
+    const intent = goalSendIntents.get(conversationId);
+    const draftGeneration = draft && { token: draft.token, sessionId: draft.sessionId, turnId: draft.turnId };
+    const debtGeneration = debt && { sessionId: debt.sessionId, turnId: debt.turnId,
+      replyId: debt.replyId, eventSeq: debt.eventSeq, acceptedAt: debt.acceptedAt,
+      silenceSourceTurnId: debt.silenceSourceTurnId, state: debt.state };
+    const current = (): boolean => ownerCurrent() &&
+      drafts.get(conversationId) === draft && goalReplies.get(conversationId) === debt &&
+      !isGoalSendIntentStoreUnhealthyForAdmission() && goalSendIntents.get(conversationId) === intent &&
+      (!draft || (draft.token === draftGeneration!.token && draft.sessionId === draftGeneration!.sessionId &&
+        draft.turnId === draftGeneration!.turnId)) &&
+      (!debt || (debt.sessionId === debtGeneration!.sessionId && debt.turnId === debtGeneration!.turnId &&
+        debt.replyId === debtGeneration!.replyId && debt.eventSeq === debtGeneration!.eventSeq &&
+        debt.acceptedAt === debtGeneration!.acceptedAt && debt.silenceSourceTurnId === debtGeneration!.silenceSourceTurnId &&
+        debt.state === debtGeneration!.state));
+    const matches = async (subject: { sessionId: string; turnId: string } | undefined): Promise<boolean | null> => {
+      if (!subject || subject.sessionId !== sessionId) return false;
+      // A fabricated silence obligation may name a synthetic turn. It is only
+      // resolvable through the exact captured debt's source, never the latest turn.
+      const source = debtGeneration?.sessionId === subject.sessionId && debtGeneration.turnId === subject.turnId
+        ? debtGeneration.silenceSourceTurnId ?? subject.turnId : subject.turnId;
+      if (source.startsWith('g-silence-') && source !== turnId) return null;
+      const canonical = await goalReplySourceTurn(sessionId, source);
+      if (!current() || !canonical) return null;
+      return canonical === turnId;
+    };
+    if (intent?.state === 'send_intent' || intent?.state === 'unknown_outcome') {
+      const intentMatch = await matches(intent);
+      if (!current() || intentMatch !== false) return false;
+    }
+    const draftMatch = await matches(draft);
+    if (!current() || draftMatch === null) return false;
+    const debtMatch = await matches(debt);
+    if (!current() || debtMatch === null) return false;
+    if (draftMatch && draft) {
+      draft.acknowledged = true;
+      draft.abort?.abort();
+      if (draft.settledAt === 0) draft.settledAt = Date.now();
+      draft.text = '';
+      draft.reply = '';
+    }
+    if (!current()) return false;
+    if (debtMatch && debt) {
+      debt.state = 'handled';
+      debtGeneration!.state = 'handled';
+      await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies(), { sync: true });
+      if (!current()) return false;
+    }
+    if (draftMatch || debtMatch) notifyGoalChange({ conversationId });
+    return current();
+  } catch (error) {
+    logWarn('goal: exact stopped-turn cleanup not durable or no longer current');
+    return false;
+  }
+  });
+}
+
 /**
  * Applies one chat switch to the durable Goal obligation, not merely to its current draft.
  *
@@ -3559,7 +3634,7 @@ export function retireGoalDraftsFor(conversationId: string): boolean {
  * old row leaves the reply safely retryable but can never let the now-revoked text reach the
  * composer. A later page simply drafts it again from the same durable reply identity.
  */
-export async function setGoalReplyActiveNow(conversationId: string, active: boolean, current: (silenceSourceTurnId?: string) => boolean = () => true): Promise<boolean> {
+export async function setGoalReplyActiveNow(conversationId: string, active: boolean, current: (silenceSourceTurnId?: string) => boolean = () => true, ownerCurrent: () => boolean = () => true): Promise<boolean> {
   if (active && goalUnknownSendFor(conversationId) !== null) return false;
   const activationReply = goalReplies.get(conversationId);
   const silenceSource = (activationReply?.listenUntil ?? 0) <= Date.now() ? activationReply?.silenceSourceTurnId : undefined;
@@ -3568,12 +3643,12 @@ export async function setGoalReplyActiveNow(conversationId: string, active: bool
   // observer may mint this activation: retain the exact ended source in the same
   // reply ledger, without pretending a failure was a final or a refresh receipt.
   if (active) {
-    if (!stillCurrent()) return false;
+    if (!ownerCurrent() || !stillCurrent()) return false;
     const control = goalSwitches.get(conversationId);
     const session = await findSessionByConversation(conversationId, { requireUnique: true });
     const [end] = session && (!session.activeTurnId || session.activeTurnId === silenceSource)
       ? await readRecentEvents(session.id, 1, { kinds: ['turn_start', 'turn_end', 'user_message'] }) : [];
-    if (!stillCurrent() || control !== goalSwitches.get(conversationId) || !goalArmedFor(conversationId) ||
+    if (!ownerCurrent() || !stillCurrent() || control !== goalSwitches.get(conversationId) || !goalArmedFor(conversationId) ||
         (session?.activeTurnId && session.activeTurnId !== silenceSource)) return false;
     const held = goalReplies.get(conversationId);
     if (held?.silencePro && !loopAfterTurnFor(conversationId)) return false;
@@ -3586,10 +3661,11 @@ export async function setGoalReplyActiveNow(conversationId: string, active: bool
         (!held || held.eventSeq < end.seq)) {
       await acceptGoalReplyNow({ conversationId, sessionId: session.id, turnId: end.turnId,
         replyId: `activation:${end.turnId}`.slice(0, 200), eventSeq: end.seq, blocked: false,
-        current: () => stillCurrent() && control === goalSwitches.get(conversationId) && goalArmedFor(conversationId) && !session.activeTurnId });
-      if (!stillCurrent() || control !== goalSwitches.get(conversationId) || !goalArmedFor(conversationId)) return false;
+        current: () => ownerCurrent() && stillCurrent() && control === goalSwitches.get(conversationId) && goalArmedFor(conversationId) && !session.activeTurnId });
+      if (!ownerCurrent() || !stillCurrent() || control !== goalSwitches.get(conversationId) || !goalArmedFor(conversationId)) return false;
     }
   }
+  if (!ownerCurrent()) return false;
   const before = goalReplies.get(conversationId);
   const draft = drafts.get(conversationId);
   if (draft) {
@@ -3620,16 +3696,17 @@ export async function setGoalReplyActiveNow(conversationId: string, active: bool
     await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());
     return false;
   }
-  return true;
+  return ownerCurrent();
 }
 
 /** A fabricated silence reply is not a final answer that a later On may re-arm. */
-export async function withdrawSilenceGoalReplyNow(conversationId: string, replyId: string): Promise<void> {
+export async function withdrawSilenceGoalReplyNow(conversationId: string, replyId: string, ownerCurrent: () => boolean = () => true): Promise<void> {
+  if (!ownerCurrent()) return;
   const reply = goalReplies.get(conversationId);
   if (!reply || reply.replyId !== replyId ||
       !(reply.replyId.startsWith('silence:') || reply.turnId.startsWith('g-silence-'))) return;
-  await setGoalReplyActiveNow(conversationId, false);
-  if (goalReplies.get(conversationId) !== reply) return;
+  const deactivated = await setGoalReplyActiveNow(conversationId, false, undefined, ownerCurrent);
+  if (!deactivated || !ownerCurrent() || goalReplies.get(conversationId) !== reply) return;
   goalReplies.delete(conversationId);
   try {
     await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());

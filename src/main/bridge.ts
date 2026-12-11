@@ -2,8 +2,8 @@ import { modelSelectionDiagnostic, type ModelSelectionDiagnostic } from '../shar
 import { compareGeminiSanitizedModes } from '../shared/gemini-model-lifecycle.js';
 import { nextWorkerArchive, onWorkerChatReady, readyForWake, settleWorkerArchive } from './worker-archive.js';
 import { considerTurnRotation, noteRotationDeclined, noteStopFallback, stopFallbackDue, type RotationDeps } from './turn-rotation.js';
-import { armRotationFence, clearRotationFence, FENCE_MS, restoreRotationFences, rotationFenced, rotationFenceTurn } from './rotation-fence.js';
-import { clearOwedContinue, noteOwedActivity, noteOwedContinue, type OwedDeps } from './owed-continue.js';
+import { armRotationFence, clearRotationFence, clearRotationFenceForTurn, FENCE_MS, restoreRotationFences, rotationFenced, rotationFenceTurn } from './rotation-fence.js';
+import { clearOwedContinue, noteOwedActivity, noteOwedContinueAndFileInitial, retireOwedContinueForStoppedTurn, type OwedDeps } from './owed-continue.js';
 import { conversationProgress } from './session/progress.js';
 import { cosSignInTransfer, SignInTransferError } from './cos-browser/sign-in-transfer.js';
 import { externalBrowserProof, noteExternalChromeProfile, noteExternalInstalled, noteExternalSignedIn, resetBrowserProofForTests } from './browser-proof.js';
@@ -76,7 +76,7 @@ import {
   recordHandoff as recordSessionHandoff,
   recordNote as recordSessionNote
 } from './session/recorder.js';
-import { rebindSession as rebindLocalSession } from './session/store.js';
+import { captureSessionTurnGuard, rebindSession as rebindLocalSession } from './session/store.js';
 import {
   beginPrimeTransfer as beginSwarmPrimeTransfer,
   cancelPrimeTransfer as cancelSwarmPrimeTransfer,
@@ -182,7 +182,7 @@ export { setBrowserWorkArea } from './browser-window-layout.js';
 import { pendingBrowserPreferenceRequest, acknowledgeBrowserPreferences } from './browser-preferences.js';
 import { sessionFinishHeld, releaseSessionFinish, getSessionFinishDraft, sessionFinishWaiting } from './session/finish.js';
 import { observeUsage, observeGeminiUsage, pendingGeminiUsageRequest } from './session/usage.js';
-import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, claimBrowserInput, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, lostBrowserOpening, completeBrowserDecision, listInputs, fileSilenceInput, fileRecoveryInput, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, queuedInputOfferBlocker, continueAsOrdinaryMessage, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, withdrawOwnContinuesAfterStop, endRecoveryInput, failBranchInput, retryUnclaimedInput, failInputsForDeletedConversation, ownUnsentTexts, ownSentResidue, retireMismatchedRecoveryInput, noteInputHeld } from './session/input.js';
+import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, claimBrowserInput, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, lostBrowserOpening, completeBrowserDecision, listInputs, fileSilenceInput, fileRecoveryInput, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, queuedInputOfferBlocker, continueAsOrdinaryMessage, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, withdrawContinuesAfterStop, endRecoveryInput, failBranchInput, retryUnclaimedInput, failInputsForDeletedConversation, ownUnsentTexts, ownSentResidue, retireMismatchedRecoveryInput, noteInputHeld } from './session/input.js';
 /**
  * The local bridge between the Chrome extension and this app.
  *
@@ -287,6 +287,7 @@ import {
   retireGoalDrafts,
   goalDraftNeedsIntervention,
   retireGoalDraftsFor,
+  retireGoalDraftsForStoppedTurn,
   setGoalReplyActiveNow,
   withdrawSilenceGoalReplyNow,
   setGoalObjectiveNow,
@@ -473,7 +474,7 @@ import {
 } from './session/continuation.js';
 import type { ContinuationView } from './session/continuation.js';
 import { noteResumeOpening } from './session/resume-gate.js';
-import { readDurable, writeDurableNow, writeDurableSoon } from './durable.js';
+import { statDurable, readDurable, writeDurableNow, writeDurableSoon } from './durable.js';
 import { APP_VERSION, BRIDGE_PROTOCOL } from './version.js';
 import { conversationHasMcpCallSince, observeSessionModel, readHandoff, readHandoffResponse } from './session/store.js';
 import { sessionWorkingAt } from '../shared/session-activity.js';
@@ -919,6 +920,11 @@ type GeminiBridgeAuthority =
   | { kind: 'prime'; lease: GeminiBridgePrimeLease };
 
 interface CommandReceipt {
+  /** An ordinary failed Stop retires transport before its local semantic cleanup. */
+  ackKind?: 'stop';
+  stopTurnId?: string;
+  stopCleanupScope?: 'ordinary';
+  stopFailure?: { sessionId: string; provider: 'chatgpt' | 'gemini'; rotation: boolean; pending: boolean };
   id: string;
   client: string | null;
   conversationId: string | null;
@@ -1160,7 +1166,7 @@ interface McpBridgeCallInput {
 const GEMINI_BRIDGE_CORE_TOOLS = new Set(['read', 'view_image', 'agents']);
 
 function geminiBridgeDocument(value: unknown, browserId: string | null): GeminiBridgeDocument | null {
-  if (!browserId || !value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (typeof browserId !== 'string' || !browserId || !value || typeof value !== 'object' || Array.isArray(value)) return null;
   const document = value as Record<string, unknown>;
   if (!Number.isSafeInteger(document['tab']) || Number(document['tab']) < 0 ||
       typeof document['documentId'] !== 'string' || document['documentId'].length < 1 || document['documentId'].length > 64 ||
@@ -10574,6 +10580,8 @@ export async function endOwnWorkAfterStop(sessionId: string, expectedTurnId: str
     logInfo(`bridge: Stop for turn ${expectedTurnId} in ${before.conversationId} found the session moved to ${id}; nothing there was changed`);
     return { ended: false, resumeGoesOn: true };
   }
+  const ownerCurrent = await captureSessionTurnGuard(sessionId, id, expectedTurnId);
+  if (!ownerCurrent()) return { ended: false, resumeGoesOn: false };
   const ended: string[] = [];
   // A Compact & Resume already committing cannot be stopped; the person is told so (CodeRabbit on #2066).
   let resumeGoesOn = false;
@@ -10581,12 +10589,23 @@ export async function endOwnWorkAfterStop(sessionId: string, expectedTurnId: str
   // Goal or Loop on when Stop was pressed counts, also when the Stop's own path already turned it off
   // before it found the turn gone (CodeRabbit on #2066).
   const armed = goalArmedFor(id) || (!!before && before.automation !== 'off');
-  await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${from}`);
+  try {
+    await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${from}`, ownerCurrent);
+  } catch (err) {
+    if (!ownerCurrent() || (err instanceof Error && err.message === 'active_turn_changed')) {
+      return { ended: false, resumeGoesOn: false };
+    }
+    throw err;
+  }
+  if (!ownerCurrent()) return { ended: false, resumeGoesOn: false };
   if (armed) ended.push('Goal or Loop');
   if (continuationForSession(sessionId)) {
-    if (await cancelResumeNow(sessionId)) ended.push('a pending Compact & Resume');
+    const cancelledResume = await cancelResumeNow(sessionId, ownerCurrent);
+    if (!ownerCurrent()) return { ended: false, resumeGoesOn: false };
+    if (cancelledResume) ended.push('a pending Compact & Resume');
     else { resumeGoesOn = true; logInfo(`bridge: Stop in ${id} came too late for its Compact & Resume, which was already moving the chat; it goes on`); }
   }
+  if (!ownerCurrent()) return { ended: false, resumeGoesOn: false };
   // The named turn's silence recovery ends with it, so no new Continue is filed for that turn; another
   // turn's activity is left alone (CodeRabbit on #2066).
   const repair = repairsInFlight.get(id);
@@ -10594,14 +10613,18 @@ export async function endOwnWorkAfterStop(sessionId: string, expectedTurnId: str
   if (silenced) repairsInFlight.delete(id);
   if (activeUntil.get(id)?.turnId === expectedTurnId) { endActivity(id); ended.push('the silence watch of that answer'); }
   // A Stop by the person ends what the app owed that chat after its own rotation Stop (#2131).
-  clearOwedContinue(id);
+  clearOwedContinue(id, sessionId, expectedTurnId);
   // A fresh turn the app was starting after that answer is cancelled, as a Stop of it cancels it.
   if (rotationFenceTurn(id) === expectedTurnId) {
-    if (!await clearRotationFence(id)) logWarn(`turn rotation: ${id} — the cancelled fresh turn could not be saved; a restart within ${Math.round(FENCE_MS / 1000)} s could still continue after the person's Stop`);
+    if (!await clearRotationFenceForTurn(id, expectedTurnId)) logWarn(`turn rotation: ${id} — the cancelled fresh turn could not be saved; a restart within ${Math.round(FENCE_MS / 1000)} s could still continue after the person's Stop`);
     ended.push('a fresh turn');
   }
-  const withdrawn = await withdrawOwnContinuesAfterStop(sessionId, expectedTurnId);
-  if (withdrawn || silenced) ended.push('an automatic Continue');
+  if (!ownerCurrent()) return { ended: false, resumeGoesOn: false };
+  let withdrawnCount = 0;
+  const withdrawn = await withdrawContinuesAfterStop(sessionId, id, expectedTurnId, ownerCurrent, { onWithdrawn: count => { withdrawnCount = count; } });
+  if (!ownerCurrent()) return { ended: false, resumeGoesOn: false };
+  if (!withdrawn) throw new Error('stop_cleanup_pending');
+  if (withdrawnCount > 0 || silenced) ended.push('an automatic Continue');
   logInfo(`bridge: Stop for turn ${expectedTurnId} in ${id} found that turn no longer running; ChatGPT was not asked to stop. ` +
     (ended.length ? `The app's own work ended: ${ended.join(', ')}` : 'The app had nothing of its own going on'));
   changed();
@@ -10631,17 +10654,29 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
     return sessionControlsFor(sessionId);
   }
   const id = await controlledConversation(sessionId);
+  const ownerCurrent = await captureSessionTurnGuard(sessionId, id, expectedTurnId);
+  const assertOwned = () => { if (!ownerCurrent()) throw new Error('active_turn_changed'); };
   const assertCurrent = async () => {
+    assertOwned();
     const latest = await getSession(sessionId);
     if (latest?.conversationId !== id || latest.activeTurnId !== expectedTurnId || !expectedTurnId ||
         await conversationWasSuperseded(id) || await stoppableTurn(sessionId) !== expectedTurnId) throw new Error('active_turn_changed');
+    assertOwned();
+    return latest;
   };
-  await assertCurrent();
+  const currentSession = await assertCurrent();
+  assertOwned();
   let tookOverRotationStop = false;
   if (!options.rotation) {
     // A turn the stopped request reopened is the person's to stop: what the app still owed after its own
     // rotation Stop ends with theirs, or it would file a Continue behind the Stop they asked for (CodeRabbit on #2136).
-    clearOwedContinue(id);
+    const turns = currentSession.timelineTurns;
+    const currentOrigin = turns?.[responseTurnId(turns, expectedTurnId)]?.origin;
+    clearOwedContinue(id, sessionId, expectedTurnId, owedTurnId => {
+      const owedOrigin = turns?.[responseTurnId(turns, owedTurnId)]?.origin;
+      return typeof owedOrigin === 'number' && Number.isFinite(owedOrigin) &&
+        typeof currentOrigin === 'number' && Number.isFinite(currentOrigin) && owedOrigin <= currentOrigin;
+    });
     // The person's Stop takes over a pending fresh-turn Stop of the same turn: no automatic continue
     // may follow the stop they asked for (CodeRabbit on #1954). The saved Stop loses its fresh-turn
     // mark first, so a restart restores neither it nor its fence.
@@ -10656,16 +10691,17 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
     if (rotationFenceTurn(id) === expectedTurnId) {
       // On disk before their Stop goes out, so a restart cannot bring the fence back and continue
       // after it (CodeRabbit on #1954). Their Stop goes out even when the disk refuses: it is theirs.
-      const cleared = await clearRotationFence(id);
+      const cleared = await clearRotationFenceForTurn(id, expectedTurnId);
       logInfo(`turn rotation: ${id} — the person stopped turn ${expectedTurnId}; the fresh turn the app was starting is cancelled`);
       if (!cleared) logWarn(`turn rotation: ${id} — the cancelled fresh turn could not be saved; a restart within ${Math.round(FENCE_MS / 1000)} s could still continue after the person's Stop`);
     }
-    await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${options.from ?? 'the app'}`);
-    await cancelBarrierForConversationNow(id, 'stop', `stop_session_turn:${expectedTurnId}`).catch(() => undefined);
+    assertOwned();
+    await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${options.from ?? 'the app'}`, ownerCurrent);
+    await assertCurrent();
+    await cancelBarrierForConversationNow(id, 'stop', `stop_session_turn:${expectedTurnId}`, { ownerCurrent }).catch(() => undefined);
     await assertCurrent();
     if (continuationForSession(sessionId)) {
-      await bumpSessionIntentRevisionNow(sessionId).catch(() => undefined);
-      await cancelResumeNow(sessionId);
+      await cancelResumeNow(sessionId, ownerCurrent);
       await assertCurrent();
     }
   }
@@ -10692,25 +10728,27 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   );
   if (forceStop) {
     await releaseSessionFinish(sessionId, expectedTurnId, 'stop');
-    await revokeSilenceInputs(sessionId);
+    assertOwned();
+    await withdrawContinuesAfterStop(sessionId, id, expectedTurnId, ownerCurrent);
+    assertOwned();
     clearSiblingWakeTimer(id);
     coalescedPrimeWakes.delete(id);
     abortInFlightMcpBridgeCalls(id);
     abortRunningToolWaits(id);
     endActivity(id);
     repairsInFlight.delete(id);
-    const closed = await endTurnStoppedByApp(sessionId, id, expectedTurnId, 'Force-stopped in GemForge after repeated Stop request.');
+    const closed = await endTurnStoppedByApp(sessionId, id, expectedTurnId, 'Force-stopped in GemForge after repeated Stop request.', ownerCurrent);
+    assertOwned();
     for (const entry of [...commands]) {
       if (entry.spec.type === 'stop' && entry.spec.sessionId === sessionId && entry.spec.turnId === expectedTurnId) {
         retire(entry, 'force-stopped by repeated user Stop request');
       }
     }
-    failedStopReceipts.delete(sessionId);
+    if (failedStopReceipts.get(sessionId)?.turnId === expectedTurnId) failedStopReceipts.delete(sessionId);
     if (closed) {
-      clearOwedContinue(id);
-      retireGoalDraftsFor(id);
-      forgetGoalWatch(id);
-      await withdrawOwnContinuesAfterStop(sessionId, expectedTurnId).catch(() => undefined);
+      clearOwedContinue(id, sessionId, expectedTurnId);
+      if (!await retireOrdinaryStoppedTurn(id, sessionId, expectedTurnId,
+        sessionProvider === 'gemini' ? 'gemini' : 'chatgpt', ownerCurrent)) throw new Error('stop_cleanup_pending');
     }
     logInfo(`bridge: desktop (sent by ${options.from ?? 'the app'}) Force-Stop closed session ${sessionId}, conversation ${id}, turn ${expectedTurnId} locally (closed=${closed})`);
     changed();
@@ -10722,6 +10760,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
     entry.spec.turnId === expectedTurnId && entry.spec.held === true);
   const held = pendingHeld || (!atQueue.activeTurnId && atQueue.heldTurnId === expectedTurnId);
   const alreadyQueued = existingPendingStop !== undefined;
+  assertOwned();
   const command = queue({ type: 'stop', sessionId, conversationId: id, turnId: expectedTurnId,
     ...(sessionProvider === 'gemini' ? { provider: 'gemini' as const } : {}),
     ...(userMessageId ? { userMessageId } : {}),
@@ -10737,7 +10776,8 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
     await assertCurrent();
   } catch (error) { retire(command, 'stop request could not be saved or its turn changed'); throw error; }
   armDeadline(command);
-  await revokeSilenceInputs(sessionId);
+  await withdrawContinuesAfterStop(sessionId, id, expectedTurnId, ownerCurrent);
+  assertOwned();
   clearSiblingWakeTimer(id);
   coalescedPrimeWakes.delete(id);
   abortInFlightMcpBridgeCalls(id);
@@ -10800,7 +10840,7 @@ async function pendingStopCommands(): Promise<Array<{ id: string; conversationId
   return pending;
 }
 /** Switch activation cannot spend a live generation or silence-recovery window. */
-function activateConversationGoalReply(id: string, active: boolean): Promise<boolean> {
+function activateConversationGoalReply(id: string, active: boolean, ownerCurrent: () => boolean = () => true): Promise<boolean> {
   const grant = activeUntil.get(id);
   const idle = (silenceSourceTurnId?: string) => {
     const live = liveConversations().find(row => row.conversationId === id);
@@ -10808,7 +10848,7 @@ function activateConversationGoalReply(id: string, active: boolean): Promise<boo
       (!chatIsWorking(id) || (!!silenceSourceTurnId && live?.activeTurnId === silenceSourceTurnId)) &&
       observationWritesInFlight === 0 && (!grant || grant.until <= Date.now());
   };
-  return setGoalReplyActiveNow(id, active, idle);
+  return setGoalReplyActiveNow(id, active, idle, ownerCurrent);
 }
 
 /** Both UIs write the existing objective/switch/ticket authorities in the same order. */
@@ -10854,18 +10894,27 @@ export function onSessionAutomationChange(listener: (sessionId: string, on: bool
 }
 export async function setSessionAutomation(sessionId: string, automation: SessionControlsView['automation'], afterTurn?: boolean,
   /** Who changed it, for the log (#1882). */
-  from?: string): Promise<SessionControlsView> {
+  from?: string, ownerCurrent?: () => boolean): Promise<SessionControlsView> {
+  const assertOwned = () => { if (ownerCurrent && !ownerCurrent()) throw new Error('active_turn_changed'); };
+  assertOwned();
   const id = await controlledConversation(sessionId);
+  assertOwned();
   if (automation !== 'off' && goalBlockReason(id)) throw new Error(goalWorkerChat(id) ? 'worker_goal_disabled' : 'chat_blocked');
   const mode = automation === 'off' ? goalSwitchFor(id).mode : automation;
   // The existing reply setter retires drafts and durably closes the pickup for Off.
-  const held = await setGoalSwitchNow(id, mode, automation !== 'off', afterTurn, from);
-  if (!loopAfterTurnFor(id) && goalPendingReplyFor(id)?.silencePro) await revokeSilenceLoop(id);
+  const held = await setGoalSwitchNow(id, mode, automation !== 'off', afterTurn, from, ownerCurrent);
+  assertOwned();
+  if (!loopAfterTurnFor(id) && goalPendingReplyFor(id)?.silencePro) {
+    await revokeSilenceLoop(id, ownerCurrent);
+    assertOwned();
+  }
   const keyPresent = held.enabled && await goalKeyPresent(mode);
   if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
+  assertOwned();
   const live = goalSwitchFor(id);
   await activateConversationGoalReply(id, held.enabled && live.enabled && live.mode === held.mode && !goalBlockReason(id)
-    && getConfig().sessions.record && keyPresent);
+    && getConfig().sessions.record && keyPresent, ownerCurrent);
+  assertOwned();
   forgetGoalWatch(id);
   notifyBrowserActivity(id);
   changed();
@@ -17701,6 +17750,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return json(res, 200, { ok: true }, origin);
   }
   if (route === '/commands/ack' && req.method === 'POST') {
+    const stopReceiptEpoch = bridgeLifecycleEpoch;
+    const stopReceiptOwnerCurrent = () => stopReceiptEpoch === bridgeLifecycleEpoch && !bridgeRecovering && !commandRestoreFailed;
     let body: Record<string, unknown>;
     try {
       body = (await readBody(req)) as Record<string, unknown>;
@@ -17740,6 +17791,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             geminiBridgeDocument(body['source'], browserOf(req)) ?? undefined)))
         return json(res, 409, { error: 'invalid_gemini_document_lease' }, origin);
       if (priorReceipt.geminiStopDocument) {
+        if (priorReceipt.stopCleanupScope === 'ordinary' && !stopAckProviderMatches(body['provider'], priorReceipt.stopFailure?.provider))
+          return json(res, 409, { error: 'stop_cleanup_identity_changed' }, origin);
         if (body['provider'] !== 'gemini' ||
             (process.env.COS_GEMINI_STAGING !== '1' && mainGeminiRequestSlot(req) === null) ||
             !sameGeminiBridgeDocument(priorReceipt.geminiStopDocument,
@@ -17753,6 +17806,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
       if ((priorReceipt.conversationId ?? null) !== conversation) {
         return json(res, 409, { error: 'receipt_conversation_changed' }, origin);
+      }
+      if (priorReceipt.stopCleanupScope === 'ordinary') {
+        if ((body['receiptKind'] !== undefined && body['receiptKind'] !== 'stop') ||
+            body['turnId'] !== priorReceipt.stopTurnId || body['status'] !== 'failed' ||
+            !stopAckProviderMatches(body['provider'], priorReceipt.stopFailure?.provider) ||
+            (priorReceipt.stopFailure?.provider === 'chatgpt' && dedicatedGeminiCompanion(req)) ||
+            (body['error'] != null && typeof body['error'] !== 'string') ||
+            priorReceipt.error !== (error || 'native_stop_unavailable'))
+          return json(res, 409, { error: 'stop_cleanup_identity_changed' }, origin);
+        const cleanup = await reconcileFailedStopReceipt(priorReceipt, stopReceiptOwnerCurrent);
+        if (cleanup === 'unbound') return json(res, 409, { error: 'stop_failure_cleanup_unbound' }, origin);
+        if (cleanup !== 'done') return json(res, 503, { error: 'stop_cleanup_pending', retryable: true }, origin);
       }
       const prime = priorReceipt.geminiPrimeDocument && await mintGeminiPrimeResumeLease(req, id, priorReceipt, body);
       return json(res, 200, { ...receiptReply(priorReceipt), ...(prime ? { geminiPrime: true } : {}) }, origin);
@@ -17840,8 +17905,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     if (ownedCommand.spec.type === 'stop') {
       const stopSession = await getSession(ownedCommand.spec.sessionId);
+      if (!stopReceiptOwnerCurrent()) return json(res, 503, { error: 'stop_cleanup_pending', retryable: true }, origin);
       const geminiStop = normalizeChatProvider(ownedCommand.spec.provider ?? stopSession?.provider) === 'gemini' || !!ownedCommand.geminiDocument;
-      if (normalizeChatProvider(body['provider']) !== (geminiStop ? 'gemini' : 'chatgpt') || (!geminiStop && dedicatedGeminiCompanion(req)))
+      if (!stopAckProviderMatches(body['provider'], geminiStop ? 'gemini' : 'chatgpt') || (!geminiStop && dedicatedGeminiCompanion(req)))
         return json(res, 409, { error: 'stop_provider_mismatch' }, origin);
       if (geminiStop) {
         if (!geminiStopPermitted(stopSession, ownedCommand.spec.conversationId, req))
@@ -17852,33 +17918,26 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
       if (!client || conversation !== ownedCommand.spec.conversationId || body.turnId !== ownedCommand.spec.turnId)
         return json(res, 409, { error: 'stop_identity_changed' }, origin);
+      if ((body['receiptKind'] !== undefined && body['receiptKind'] !== 'stop') ||
+          (body['status'] !== undefined && body['status'] !== 'failed' && body['status'] !== 'sent') ||
+          (body['error'] != null && typeof body['error'] !== 'string'))
+        return json(res, 409, { error: 'stop_identity_changed' }, origin);
+      const failedBeforeCommit = failedStopReceipts.get(ownedCommand.spec.sessionId);
+      const cleanupRequired = status !== 'sent' && ownedCommand.spec.rotation !== true;
       const receipt: CommandReceipt = { id, client, conversationId: conversation, outcome: status === 'sent' ? 'committed' : 'terminal-failure',
         committed: status === 'sent', error: status === 'sent' ? null : error || 'native_stop_unavailable', completedAt: Date.now(),
+        ...(cleanupRequired ? { ackKind: 'stop' as const, stopTurnId: ownedCommand.spec.turnId, stopCleanupScope: 'ordinary' as const,
+          stopFailure: { sessionId: ownedCommand.spec.sessionId, provider: geminiStop ? 'gemini' as const : 'chatgpt' as const, rotation: false, pending: true } } : {}),
         ...(geminiStop && ownedCommand.geminiDocument ? { geminiStopDocument: ownedCommand.geminiDocument } : {}) };
-      if (!await finalizeCommand(ownedCommand, receipt)) return json(res, 503, { error: 'command_receipt_not_durable' }, origin);
-      if (status !== 'sent') {
-        if (ownedCommand.spec.rotation !== true) {
-          failedStopReceipts.set(ownedCommand.spec.sessionId, { turnId: ownedCommand.spec.turnId, at: Date.now() });
-          if (failedStopReceipts.size > 200) failedStopReceipts.delete(failedStopReceipts.keys().next().value!);
-          if (runningToolCalls(conversation) === 0) {
-            const closed = await endTurnStoppedByApp(
-              ownedCommand.spec.sessionId,
-              conversation,
-              ownedCommand.spec.turnId,
-              'Stopped in GemForge after the browser could not confirm native cancellation.'
-            );
-            if (closed) {
-              failedStopReceipts.delete(ownedCommand.spec.sessionId);
-              clearOwedContinue(conversation);
-              retireGoalDraftsFor(conversation);
-              forgetGoalWatch(conversation);
-              endActivity(conversation);
-              await withdrawOwnContinuesAfterStop(ownedCommand.spec.sessionId, ownedCommand.spec.turnId).catch(() => undefined);
-            }
-          }
-        }
-      } else {
-        failedStopReceipts.delete(ownedCommand.spec.sessionId);
+      if (!await finalizeCommand(ownedCommand, receipt, stopReceiptOwnerCurrent)) return json(res, 503, { error: 'command_receipt_not_durable' }, origin);
+      if (status !== 'sent' && receipt.stopFailure) {
+        const cleanup = await reconcileFailedStopReceipt(receipt, stopReceiptOwnerCurrent);
+        if (cleanup === 'unbound') return json(res, 409, { error: 'stop_failure_cleanup_unbound' }, origin);
+        if (cleanup !== 'done') return json(res, 503, { error: 'stop_cleanup_pending', retryable: true }, origin);
+      } else if (status === 'sent') {
+        if (failedBeforeCommit?.turnId === ownedCommand.spec.turnId &&
+            failedStopReceipts.get(ownedCommand.spec.sessionId) === failedBeforeCommit)
+          failedStopReceipts.delete(ownedCommand.spec.sessionId);
       }
       changed();
       return json(res, 200, receiptReply(receipt), origin);
@@ -18373,19 +18432,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           // R03: Retain observation-bound delivery anchor on both the receipt AND live `command`
           // (ChatGPT revivals remain in `commands` until attributed worker activity arrives)
           // without emitting a duplicate `gpt_worker`/`gemini_worker` telemetry row.
-          if (reviveMsgId) {
-            receipt.acceptedUserMessageId = reviveMsgId;
-            command.acceptedUserMessageId = reviveMsgId;
-          }
-          if (revivePromptSha) {
-            receipt.promptSha256 = revivePromptSha;
-            command.dispatchedPromptSha256 = revivePromptSha;
-          }
-          if (typeof reviveOwnerNow.assignmentSeq === 'number') {
-            if (receipt.generationSeq === undefined) receipt.generationSeq = reviveOwnerNow.assignmentSeq;
-            command.revivalGenerationSeq = reviveOwnerNow.assignmentSeq;
-          }
-          persistCommands();
+          receipt = await enrichCommandReceipt(command, receipt, current => ({
+            ...(reviveMsgId ? { acceptedUserMessageId: reviveMsgId } : {}),
+            ...(revivePromptSha ? { promptSha256: revivePromptSha } : {}),
+            ...(typeof reviveOwnerNow.assignmentSeq === 'number' && current.generationSeq === undefined
+              ? { generationSeq: reviveOwnerNow.assignmentSeq } : {})
+          }));
+          if (reviveMsgId) command.acceptedUserMessageId = reviveMsgId;
+          if (revivePromptSha) command.dispatchedPromptSha256 = revivePromptSha;
+          if (typeof reviveOwnerNow.assignmentSeq === 'number') command.revivalGenerationSeq = reviveOwnerNow.assignmentSeq;
         } else {
           const reviveSlot = mainGeminiRequestSlot(req);
           const isGeminiWorker = geminiRevivalAck || normalizeChatProvider(reviveOwnerNow?.provider ?? session?.provider) === 'gemini';
@@ -18407,11 +18462,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             promptSha256: revivePromptSha,
             state: 'accepted'
           });
-          receipt.invocationAttemptId = recordedReviveAttempt.invocationAttemptId;
-          receipt.invocationAttemptIndex = recordedReviveAttempt.attemptIndex;
-          if (reviveMsgId) receipt.acceptedUserMessageId = reviveMsgId;
-          if (revivePromptSha) receipt.promptSha256 = revivePromptSha;
-          persistCommands();
+          receipt = await enrichCommandReceipt(command, receipt, () => ({
+            invocationAttemptId: recordedReviveAttempt.invocationAttemptId,
+            invocationAttemptIndex: recordedReviveAttempt.attemptIndex,
+            ...(reviveMsgId ? { acceptedUserMessageId: reviveMsgId } : {}),
+            ...(revivePromptSha ? { promptSha256: revivePromptSha } : {})
+          }));
         }
       }
       if (agentInfoForOwnedConversation(spec.conversationId)?.state !== 'waking') {
@@ -18484,15 +18540,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             (typeof body['promptSha256'] === 'string' && /^[0-9a-f]{64}$/i.test(body['promptSha256'].trim())
               ? body['promptSha256'].trim().toLowerCase()
               : null);
-          const savedReceipt = receiptFor(command.id);
-          if (savedReceipt) {
-            if (ackMsgId) savedReceipt.acceptedUserMessageId = ackMsgId;
-            if (ackPromptSha) savedReceipt.promptSha256 = ackPromptSha;
-            if (typeof workerInfo.assignmentSeq === 'number' && savedReceipt.generationSeq === undefined) {
-              savedReceipt.generationSeq = workerInfo.assignmentSeq;
-            }
-            persistCommands();
-          }
+          await enrichCommandReceipt(command, receipt, current => ({
+            ...(ackMsgId ? { acceptedUserMessageId: ackMsgId } : {}),
+            ...(ackPromptSha ? { promptSha256: ackPromptSha } : {}),
+            ...(typeof workerInfo.assignmentSeq === 'number' && current.generationSeq === undefined
+              ? { generationSeq: workerInfo.assignmentSeq } : {})
+          }));
         }
       } else {
         const isGeminiCmd = command.spec.type === 'worker'
@@ -18531,14 +18584,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             promptSha256: ackPromptSha,
             state: 'accepted'
           });
-          const savedReceipt = receiptFor(command.id);
-          if (savedReceipt) {
-            savedReceipt.invocationAttemptId = recordedAckAttempt.invocationAttemptId;
-            savedReceipt.invocationAttemptIndex = recordedAckAttempt.attemptIndex;
-            if (ackMsgId) savedReceipt.acceptedUserMessageId = ackMsgId;
-            if (ackPromptSha) savedReceipt.promptSha256 = ackPromptSha;
-            persistCommands();
-          }
+          await enrichCommandReceipt(command, receipt, () => ({
+            invocationAttemptId: recordedAckAttempt.invocationAttemptId,
+            invocationAttemptIndex: recordedAckAttempt.attemptIndex,
+            ...(ackMsgId ? { acceptedUserMessageId: ackMsgId } : {}),
+            ...(ackPromptSha ? { promptSha256: ackPromptSha } : {})
+          }));
         } else if (receipt.outcome === 'terminal-failure') {
           noteAppInvocationFailed(ackConv, `cmd:${command.id}`, ackRole, ackProvider, command.id);
         }
@@ -18894,6 +18945,8 @@ let bridgeShutdownRequested = false;
  * the other half of an expired revival before its broker transition is durable.
  */
 let bridgeRecovering = false;
+// A rejected command WAL must remain intact until a later successful recovery.
+let commandRestoreFailed = false;
 let bridgeError: string | null = null;
 const bridgeDrains = new Set<Promise<void>>();
 let dropSpawnRequestListener: (() => void) | null = null;
@@ -19094,11 +19147,15 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
     // start perform recovery from the same durable files again.
     if (server === instance) server = null;
     if (port === actual) port = null;
+    commandRestoreFailed = true;
     bridgeRecovering = false;
+    bridgeError = `bridge startup recovery failed: ${err instanceof Error ? err.message : String(err)}`;
     await new Promise<void>((resolve) => instance.close(() => resolve()));
-    logWarn(`bridge startup recovery failed: ${err instanceof Error ? err.message : String(err)}`);
+    logWarn(bridgeError);
+    changed();
     return null;
   }
+  commandRestoreFailed = false;
   // A stop can arrive while durable command recovery awaits disk/broker state. Recovery may
   // finish for consistency, but it must not cross the publication boundary afterwards: no
   // replay listeners, no timers, and especially no browser delivery belong to a stopped app.
@@ -19599,9 +19656,12 @@ function retainedCommandReceipts(receipts: readonly CommandReceipt[], now = Date
     live.set(`${lease.runId}\0${lease.agent}\0${receipt.conversationId}`, receipt);
   }
   const pinned = new Set(live.values());
-  const recent = receipts.filter(receipt => !pinned.has(receipt) && now - receipt.completedAt <= COMMAND_TTL_MS)
+  // Unfinished STOP cleanup is durable work, not an evictable replay cache entry.
+  const pendingStops = receipts.filter(receipt => receipt.stopFailure?.pending === true);
+  const pending = new Set(pendingStops);
+  const recent = receipts.filter(receipt => !pinned.has(receipt) && !pending.has(receipt) && now - receipt.completedAt <= COMMAND_TTL_MS)
     .slice(-MAX_COMMAND_RECEIPTS);
-  return [...new Set([...recent, ...[...pinned].slice(-64)])]
+  return [...new Set([...recent, ...[...pinned].slice(-64), ...pendingStops])]
     .sort((a, b) => a.completedAt - b.completedAt);
 }
 
@@ -19640,6 +19700,8 @@ function commandSnapshot(options: {
 }
 
 function persistCommands(): void {
+  // Deferred writers must not erase the rejected WAL with retained memory.
+  if (commandRestoreFailed) return;
   if (commandWrites.size) {
     // Never capture a stale full-ledger snapshot while a lease/receipt is staged.
     void Promise.allSettled([...commandWrites.values()]).then(() => persistCommands());
@@ -19652,7 +19714,7 @@ let deliverDeferredByCommandWrite = false;
 let deliverDepth = 0;
 
 /** Browser operations are independent; their shared durable ledger commits serially. */
-async function writeCommandTransition<T>(command: Command, transition: () => Promise<T>): Promise<T> {
+async function writeCommandTransition<T>(command: Command | CommandReceipt, transition: () => Promise<T>): Promise<T> {
   if (commandWrites.size) {
     await Promise.allSettled([...commandWrites.values()]);
     return writeCommandTransition(command, transition);
@@ -19674,7 +19736,7 @@ async function writeCommandTransition<T>(command: Command, transition: () => Pro
       deliverDeferredByCommandWrite = false;
       if (commands.some(entry => entry.claimedAt === null && (entry.spec.type === 'worker' || entry.spec.type === 'resume'))) {
         // Avoid tight retry loop when persistCommandLease itself just failed with the same command still unclaimed.
-        if ((threw || outcome === false) && command.claimedAt === null && commands.includes(command)) {
+        if ((threw || outcome === false) && 'claimedAt' in command && command.claimedAt === null && commands.includes(command)) {
           rearmUnclaimedGeminiWorkerDeadlines();
         } else {
           scheduleDeliver();
@@ -19682,6 +19744,26 @@ async function writeCommandTransition<T>(command: Command, transition: () => Pro
       }
     }
   }
+}
+
+/** Telemetry enrichment must not create a conflicting warm receipt mirror during restart.
+ * An unpublished GPT revival receipt remains local until its normal finalization. */
+async function enrichCommandReceipt(
+  command: Command, receipt: CommandReceipt, metadata: (current: CommandReceipt) => Partial<CommandReceipt>
+): Promise<CommandReceipt> {
+  return writeCommandTransition(command, async () => {
+    const current = receiptFor(command.id);
+    const updated = { ...(current ?? receipt), ...metadata(current ?? receipt) };
+    if (!current) return updated;
+    try {
+      await writeDurableNow(COMMANDS_STATE, commandSnapshot({ addReceipt: updated }), { noBackgroundRetry: true });
+    } catch (err) {
+      logWarn(`bridge: could not persist command receipt telemetry for ${command.id} — ${err instanceof Error ? err.message : String(err)}`);
+      return current;
+    }
+    commandReceipts = retainedCommandReceipts([...commandReceipts.filter(row => row.id !== updated.id), updated]);
+    return updated;
+  });
 }
 
 /** A fresh-turn Stop the person's own Stop takes over: saved without its mark (CodeRabbit on #1954). */
@@ -19831,6 +19913,11 @@ async function persistRevivalRedeem(
   }
 }
 
+// An ordinary ChatGPT Stop receipt omits provider on the actual wire.
+function stopAckProviderMatches(provider: unknown, expected: 'chatgpt' | 'gemini' | undefined): boolean {
+  return expected === 'gemini' ? provider === 'gemini' : expected === 'chatgpt' && (provider === undefined || provider === 'chatgpt');
+}
+
 function receiptFor(id: string): CommandReceipt | null {
   pruneReceipts();
   return commandReceipts.find((receipt) => receipt.id === id) ?? null;
@@ -19847,12 +19934,174 @@ function receiptReply(receipt: CommandReceipt): Record<string, unknown> {
   };
 }
 
-async function finalizeCommand(command: Command, receipt: CommandReceipt): Promise<boolean> {
-  return writeCommandTransition(command, () => finalizeCommandLocked(command, receipt));
+/** Positive successor proof from the durable chronology, not an absent active turn. */
+function stopLaterTurn(session: SessionSummary, turn: string, candidate: string): boolean {
+  const turns = session.timelineTurns;
+  const old = responseTurnId(turns, turn), later = responseTurnId(turns, candidate);
+  const source = turns?.[old], next = turns?.[later];
+  return old !== later && !!source && !!next &&
+    Number.isFinite(source.origin) && Number.isFinite(source.endOrigin) && source.endOrigin! >= source.origin &&
+    Number.isFinite(next.origin) && next.origin > source.endOrigin!;
+}
+
+/** Classify current map entries synchronously. Never clear a whole conversation
+ * on an old terminal observation, and never consume an unbound/claimed repair. */
+function retireStoppedTurnBridgeState(
+  chat: string, sessionId: string, turn: string, session: SessionSummary, ownerCurrent: () => boolean
+): boolean {
+  if (!ownerCurrent()) return false;
+  const grant = activeUntil.get(chat), repair = repairsInFlight.get(chat);
+  const exactOrLater = (source: string | null | undefined): boolean =>
+    !!source && (source === turn || stopLaterTurn(session, turn, source));
+  if (grant && (grant.sessionId !== sessionId || !exactOrLater(grant.turnId))) return false;
+  let repairTurn: string | null = null;
+  if (repair) {
+    if (repair.sessionId !== sessionId) return false;
+    const sources: string[] = [];
+    if (repair.silenceGrant) {
+      if (repair.silenceGrant.sessionId !== sessionId || !repair.silenceGrant.turnId) return false;
+      sources.push(repair.silenceGrant.turnId);
+    }
+    if (repair.assistantSource) {
+      if (!repair.assistantSource.turnId) return false;
+      sources.push(repair.assistantSource.turnId);
+    }
+    // Progress is a display anchor, not independent ownership of a repair.
+    if (!sources.length || sources.some(source => source !== sources[0])) return false;
+    repairTurn = sources[0]!;
+    if (repair.progress && (repair.progress.sessionId !== sessionId || repair.progress.turnId !== repairTurn)) return false;
+    if (!exactOrLater(repairTurn) || (repairTurn === turn && repair.claimed && repair.state !== 'done')) return false;
+  }
+  if (!ownerCurrent()) return false;
+  if (grant?.turnId === turn) activeUntil.delete(chat);
+  if (repair && repairTurn === turn) {
+    repairsInFlight.delete(chat);
+    if (providerDeferredColdStarts.get(chat)?.repair === repair) providerDeferredColdStarts.delete(chat);
+  }
+  // The existing sweep can wake early for a removed grant; no new repair is
+  // scheduled here and no other chat's bookkeeping is mutated.
+  return true;
+}
+
+/** Ordinary STOP already has a terminal transport receipt. Reconcile only the
+ * exact stopped source; uncertainty leaves custody in place, never replays it. */
+async function retireOrdinaryStoppedTurn(
+  chat: string, sessionId: string, turn: string, provider: 'chatgpt' | 'gemini',
+  ownerCurrent: () => boolean
+): Promise<boolean> {
+  try {
+    if (!ownerCurrent() || !await retireOwedContinueForStoppedTurn(chat, sessionId, turn, ownerCurrent) ||
+        !ownerCurrent() || !await retireGoalDraftsForStoppedTurn(chat, sessionId, turn, ownerCurrent) ||
+        !ownerCurrent() || !await withdrawContinuesAfterStop(sessionId, chat, turn, ownerCurrent) ||
+        !ownerCurrent()) return false;
+    const fresh = await getSession(sessionId);
+    return !!fresh && fresh.id === sessionId && normalizeChatProvider(fresh.provider) === provider &&
+      retireStoppedTurnBridgeState(chat, sessionId, turn, fresh, ownerCurrent);
+  } catch (error) {
+    logWarn(`bridge: exact ordinary STOP cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+}
+
+/** Retire the failed ordinary STOP's local consequences from its exact durable receipt.
+ * The native command is already retired. Retries never recreate a Stop or a Send. */
+async function reconcileFailedStopReceipt(receipt: CommandReceipt, ownerCurrent: () => boolean): Promise<'done' | 'pending' | 'stale' | 'unbound'> {
+  return writeCommandTransition(receipt, async () => {
+    if (!ownerCurrent()) return 'stale';
+    const current = receiptFor(receipt.id);
+    const failure = current?.stopFailure;
+    const original = receipt.stopFailure;
+    if (!current || current.ackKind !== 'stop' || current.committed || !failure || !original ||
+        current.client !== receipt.client || current.conversationId !== receipt.conversationId ||
+        current.stopTurnId !== receipt.stopTurnId || current.completedAt !== receipt.completedAt ||
+        current.error !== receipt.error || current.stopCleanupScope !== receipt.stopCleanupScope ||
+        failure.sessionId !== original.sessionId ||
+        failure.provider !== original.provider || failure.rotation !== original.rotation ||
+        !current.conversationId || !current.stopTurnId) return 'unbound';
+    if (!failure.pending) return 'done';
+    const chat = current.conversationId, turn = current.stopTurnId, sessionId = failure.sessionId;
+    const detail = 'Stopped in GemForge after the browser could not confirm native cancellation.';
+    try {
+      if (failure.rotation) return 'unbound';
+      const session = await getSession(sessionId);
+      if (!ownerCurrent()) return 'stale';
+      if (!session || session.id !== sessionId || normalizeChatProvider(session.provider) !== failure.provider) return 'pending';
+      if (session.conversationId !== chat) {
+        // Only a positive durable attachment move spends the old frontend.
+        if (!session.conversationId || !session.chatIds.includes(chat) ||
+            !session.chatIds.includes(session.conversationId)) return 'pending';
+      } else if (session.activeTurnId === turn) {
+        // This bounded convenience cache is not receipt authority. Never
+        // overwrite another turn's failure or evict unrelated state here.
+        if (!failedStopReceipts.has(sessionId) && failedStopReceipts.size < 200)
+          failedStopReceipts.set(sessionId, { turnId: turn, at: current.completedAt });
+        if (runningToolCalls(chat) !== 0) return 'pending';
+        const closed = await endTurnStoppedByApp(sessionId, chat, turn, detail, ownerCurrent);
+        if (!ownerCurrent()) return 'stale';
+        if (!closed) return 'pending';
+      } else if (session.activeTurnId) {
+        if (!stopLaterTurn(session, turn, session.activeTurnId)) return 'pending';
+      } else {
+        if (session.activeTurnId !== null) return 'pending';
+        const laterEnded = Object.entries(session.timelineTurns ?? {}).some(([candidate, entry]) =>
+          Number.isFinite(entry.endOrigin) && entry.endOrigin! >= entry.origin &&
+          stopLaterTurn(session, turn, candidate));
+        if (!laterEnded) {
+          const ended = await turnEndedDurably(sessionId, chat, turn);
+          if (!ownerCurrent()) return 'stale';
+          if (!ended) return 'pending';
+        }
+      }
+      // Exact source retirement is independently fenced at each sink. In
+      // particular, wait for a detached initial/retry owed file before the
+      // input owner withdraws rows, and retire Goal before withdrawing input.
+      if (!ownerCurrent()) return 'stale';
+      const owedRetired = await retireOwedContinueForStoppedTurn(chat, sessionId, turn, ownerCurrent);
+      if (!ownerCurrent()) return 'stale';
+      if (!owedRetired) return 'pending';
+      const goalRetired = await retireGoalDraftsForStoppedTurn(chat, sessionId, turn, ownerCurrent);
+      if (!ownerCurrent()) return 'stale';
+      if (!goalRetired) return 'pending';
+      const inputRetired = await withdrawContinuesAfterStop(sessionId, chat, turn, ownerCurrent);
+      if (!ownerCurrent()) return 'stale';
+      if (!inputRetired) return 'pending';
+      // Read only for positive identity of any *different* current tuple. The
+      // subsequent synchronous map operation can retire only the exact old
+      // tuple, so an inter-await successor start+end cannot clear its state.
+      const fresh = await getSession(sessionId);
+      if (!ownerCurrent()) return 'stale';
+      if (!fresh || fresh.id !== sessionId || normalizeChatProvider(fresh.provider) !== failure.provider ||
+          (fresh.conversationId === chat && (fresh.activeTurnId === undefined ||
+            (fresh.activeTurnId && !stopLaterTurn(fresh, turn, fresh.activeTurnId)))) ||
+          (fresh.conversationId !== chat && (!fresh.conversationId || !fresh.chatIds.includes(chat) ||
+            !fresh.chatIds.includes(fresh.conversationId)))) return 'pending';
+      if (!retireStoppedTurnBridgeState(chat, sessionId, turn, fresh, ownerCurrent)) return 'pending';
+      const failed = failedStopReceipts.get(sessionId);
+      if (failed?.turnId === turn && failed.at === current.completedAt) failedStopReceipts.delete(sessionId);
+      if (!ownerCurrent()) return 'stale';
+      const complete: CommandReceipt = { ...current, stopFailure: { ...failure, pending: false } };
+      await writeDurableNow(COMMANDS_STATE, commandSnapshot({ addReceipt: complete }));
+      // Publish the exact committed fact even if the started write outlived
+      // its request owner; never issue a stale successful ACK.
+      commandReceipts = retainedCommandReceipts([...commandReceipts.filter(row => row.id !== complete.id), complete]);
+      if (!ownerCurrent()) return 'stale';
+      changed();
+      return 'done';
+    } catch (err) {
+      logWarn(`bridge: failed STOP receipt cleanup not durable — ${err instanceof Error ? err.message : String(err)}`);
+      return ownerCurrent() ? 'pending' : 'stale';
+    }
+  });
+}
+
+async function finalizeCommand(command: Command, receipt: CommandReceipt, ownerCurrent: () => boolean = () => true): Promise<boolean> {
+  return writeCommandTransition(command, () => ownerCurrent() ? finalizeCommandLocked(command, receipt) : Promise.resolve(false));
 }
 
 async function finalizeCommandLocked(command: Command, receipt: CommandReceipt): Promise<boolean> {
   if (!commands.includes(command)) return receiptFor(receipt.id) !== null;
+  // A live revival can already have a published receipt. Never enrich that object in place.
+  receipt = { ...receipt };
   const activeAttempt = activeAppAttemptByCommandId.get(command.id);
   if (activeAttempt && receipt.committed) {
     if (!receipt.invocationAttemptId) receipt.invocationAttemptId = activeAttempt.invocationAttemptId;
@@ -19880,7 +20129,7 @@ async function finalizeCommandLocked(command: Command, receipt: CommandReceipt):
   // A fresh-turn Stop the page could not send protects nothing any more: no stop and no continue
   // follow, so its chat's calls run again at once (CodeRabbit on #1954). A Stop that went out keeps
   // the fence until its stopped end is processed, which files the continue.
-  if (receipt.outcome === 'terminal-failure' && command.spec.type === 'stop' && command.spec.rotation &&
+  if (receipt.outcome === 'terminal-failure' && !receipt.stopFailure && command.spec.type === 'stop' && command.spec.rotation &&
       rotationFenceTurn(command.spec.conversationId) === command.spec.turnId) {
     void clearRotationFence(command.spec.conversationId);
     logInfo(`turn rotation: ${command.spec.conversationId} — the page could not stop turn ${command.spec.turnId}; its calls run again and no fresh turn follows`);
@@ -20133,12 +20382,21 @@ async function settleGeminiWorkerAck(
 }
 
 function queue(spec: CommandSpec): Command {
+  if (commandRestoreFailed) throw new Error('bridge_command_restore_failed');
   const key = specKey(spec);
   const existing = commands.find((command) => specKey(command.spec) === key);
   if (existing) {
     // The same bootstrap arriving twice — a restart re-requesting a worker whose chat was
     // never bound, or the user pressing Compact & Resume again — is one job, not two tabs.
-    const superseded = JSON.stringify(existing.spec) !== JSON.stringify(spec);
+    // Restore reconstructs worker specs in a different property order. The
+    // exact bootstrap payload, not its JSON key order, determines supersession.
+    const previous = existing.spec;
+    const superseded = previous.type === 'worker' && spec.type === 'worker'
+      ? previous.agent !== spec.agent || previous.runId !== spec.runId ||
+        previous.task !== spec.task || previous.model !== spec.model ||
+        previous.reasoningEffort !== spec.reasoningEffort ||
+        normalizeChatProvider(previous.provider) !== normalizeChatProvider(spec.provider)
+      : JSON.stringify(previous) !== JSON.stringify(spec);
     if (superseded && !existing.geminiWorkerSendIntent) {
       // Only a genuinely different bootstrap restarts the clock and takes the lease back.
       // An identical repeat must leave the claim alone: releasing it would let the
@@ -20356,7 +20614,8 @@ export function cancelResume(sessionId: string): boolean {
  * only then is its browser transport retired. That ordering makes a crash between the two
  * safe: restoreCommands refuses a resume whose authoritative continuation is already aborted.
  */
-export async function cancelResumeNow(sessionId: string): Promise<boolean> {
+export async function cancelResumeNow(sessionId: string, ownerCurrent: () => boolean = () => true): Promise<boolean> {
+  if (!ownerCurrent()) return false;
   const token = sessionTokens.get(sessionId);
   const entry = continuationForSession(sessionId) ?? (token ? continuationByToken(token) : null);
   const queued = commands.find((command) => command.spec.type === 'resume' && command.spec.sessionId === sessionId) ?? null;
@@ -20364,7 +20623,8 @@ export async function cancelResumeNow(sessionId: string): Promise<boolean> {
   if (entry?.state === 'committing' || entry?.state === 'committed') return false;
   let aborted = false;
   if (entry && entry.state !== 'aborted') {
-    aborted = await abortContinuationNow(entry.token, 'cancelled');
+    aborted = await abortContinuationNow(entry.token, 'cancelled', ownerCurrent);
+    if (!ownerCurrent()) return false;
     const afterAbort = continuationByToken(entry.token);
     if (!aborted && (afterAbort?.state === 'committing' || afterAbort?.state === 'committed')) return false;
   }
@@ -20914,11 +21174,14 @@ async function captureRecordedBrief(
  * not necessarily the one chat A is in.
  */
 async function offerPlacement(command: Command): Promise<boolean> {
+  const epoch = bridgeLifecycleEpoch;
+  if (bridgeRecovering || commandRestoreFailed) return false;
   const home = commandHomeConversation(command.spec);
   let provider: ChatProvider;
   try { provider = await providerForCommand(command); } catch { return false; }
   if (!isBrowserProvider(provider)) return false;
   const sourceSession = command.spec.type === 'resume' ? await getSession(command.spec.sessionId) : null;
+  if (bridgeRecovering || commandRestoreFailed || epoch !== bridgeLifecycleEpoch) return false;
   const crossProviderResume = command.spec.type === 'resume' && sourceSession !== null &&
     normalizeChatProvider(sourceSession.provider) !== provider;
   const held = command.spec.type === 'resume' && !crossProviderResume && home !== null && chatHolders(home).length > 0;
@@ -21454,9 +21717,10 @@ async function suppressProSilence(conversationId: string): Promise<boolean> {
   return true;
 }
 
-async function revokeSilenceLoop(conversationId: string): Promise<void> {
+async function revokeSilenceLoop(conversationId: string, ownerCurrent?: () => boolean): Promise<void> {
+  if (ownerCurrent && !ownerCurrent()) return;
   const pending = goalPendingReplyFor(conversationId);
-  if (pending?.silenceSourceTurnId) await withdrawSilenceGoalReplyNow(conversationId, pending.replyId);
+  if (pending?.silenceSourceTurnId) await withdrawSilenceGoalReplyNow(conversationId, pending.replyId, ownerCurrent);
 }
 
 /** Outbox order and source consumption apply to every model and every Goal pickup. */
@@ -23018,8 +23282,7 @@ async function noteRecoveryObservations(
     void clearRotationFence(conversationId);
     // Owed from here until it is sent: a page that refuses it before Send, or a stopped request that keeps
     // working, no longer leaves the chat idle (#2131).
-    noteOwedContinue(conversationId, sessionId, fencedTurn, owedContinueDeps);
-    void fileRotationContinueAfterStop(sessionId, fencedTurn).then(row => {
+    void noteOwedContinueAndFileInitial(conversationId, sessionId, fencedTurn, owedContinueDeps, false).then(row => {
       logInfo(row ? `turn rotation: ${conversationId} — turn ${fencedTurn} stopped; continuing in a fresh turn`
         : `turn rotation: ${conversationId} — turn ${fencedTurn} stopped; a message was already waiting, so it goes instead of the continue`);
       changed();
@@ -25854,6 +26117,8 @@ function clearUnattributedIncident(): void {
  * for a tab that may open in an hour.
  */
 async function deliver(): Promise<void> {
+  if (bridgeRecovering || commandRestoreFailed) return;
+  const epoch = bridgeLifecycleEpoch;
   deliverDepth += 1;
   try {
     await deliverOne();
@@ -25861,11 +26126,13 @@ async function deliver(): Promise<void> {
     logWarn(`bridge command delivery failed: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
     deliverDepth = Math.max(0, deliverDepth - 1);
-    rearmUnclaimedGeminiWorkerDeadlines();
+    if (!bridgeRecovering && !commandRestoreFailed && epoch === bridgeLifecycleEpoch)
+      rearmUnclaimedGeminiWorkerDeadlines();
   }
 }
 
 async function deliverOne(): Promise<void> {
+  const epoch = bridgeLifecycleEpoch;
   tidyCommands();
   const command = nextDeliverable();
   if (!command) return;
@@ -25886,6 +26153,7 @@ async function deliverOne(): Promise<void> {
   }
   const claimedAt = Date.now();
   if (!(await persistCommandLease(command, null, claimedAt))) return;
+  if (bridgeRecovering || commandRestoreFailed || epoch !== bridgeLifecycleEpoch) return;
   armDeadline(command);
   changed();
   // The recorder can see a brand-new ChatGPT conversation before that page's content script has
@@ -25898,10 +26166,13 @@ async function deliverOne(): Promise<void> {
   // polling. Only that browser can put the new tab in the window the old one is in, and only
   // a tab it creates itself is guaranteed to be in a browser this extension is loaded in.
   try {
-    if (await offerPlacement(command)) armPlacementFallback(command);
+    const offered = await offerPlacement(command);
+    if (bridgeRecovering || commandRestoreFailed || epoch !== bridgeLifecycleEpoch) return;
+    if (offered) armPlacementFallback(command);
     else await openFreshChatInBrowser(command);
   } finally {
-    scheduleDeliver();
+    if (!bridgeRecovering && !commandRestoreFailed && epoch === bridgeLifecycleEpoch)
+      scheduleDeliver();
   }
 }
 
@@ -25952,6 +26223,8 @@ function isMainGeminiWorker(command: Command): boolean {
  * proof a page took it, and the lookup by id is what makes a stale timer harmless.
  */
 function armPlacementFallback(command: Command): void {
+  const epoch = bridgeLifecycleEpoch;
+  if (bridgeRecovering || commandRestoreFailed) return;
   const fallbackMs = command.spec.type === 'worker'
     ? Math.min(isMainGeminiWorker(command) ? MAIN_GEMINI_PLACEMENT_FALLBACK_MS : WORKER_PLACEMENT_FALLBACK_MS,
       Math.max(1, commandDeadlineDelay(command) - 5_000))
@@ -25966,6 +26239,10 @@ function armPlacementFallback(command: Command): void {
       (command.placement?.provider === 'gemini' || continuationByToken(command.spec.token)?.provider === 'gemini'));
   if (dedicatedGemini && command.placement) {
     geminiRetry = setInterval(() => {
+      if (bridgeRecovering || commandRestoreFailed || epoch !== bridgeLifecycleEpoch) {
+        stopGeminiRetry();
+        return;
+      }
       const current = commands.find(entry => entry.id === command.id);
       if (!current || current.owner !== null || !current.placement) {
         stopGeminiRetry();
@@ -25979,6 +26256,7 @@ function armPlacementFallback(command: Command): void {
   }
   const fallback = (afterGrace: boolean) => {
     stopGeminiRetry();
+    if (bridgeRecovering || commandRestoreFailed || epoch !== bridgeLifecycleEpoch) return;
     const current = commands.find((entry) => entry.id === command.id);
     if (!current || current.owner !== null) return;
     // A source tab running an outdated extension can regain authority when it
@@ -26043,12 +26321,15 @@ function commandProject(command: Command): string | null {
 }
 
 async function openFreshChatInBrowser(command: Command): Promise<void> {
+  const epoch = bridgeLifecycleEpoch;
+  if (bridgeRecovering || commandRestoreFailed) return;
   if (!openInBrowser) {
     drop(command, 'this app has no way to open a browser window');
     return;
   }
   try {
     const provider = await providerForCommand(command);
+    if (bridgeRecovering || commandRestoreFailed || epoch !== bridgeLifecycleEpoch) return;
     // An OS URL opener has no browser/profile identity. Staging has its own
     // verified profile-scoped fallback; main CoS must not launch Gemini into
     // the person's default Chrome (including Profile 3) before enrollment.
@@ -26058,20 +26339,22 @@ async function openFreshChatInBrowser(command: Command): Promise<void> {
     if (provider === 'chatgpt' && needsOrdinaryChromeCompanion()) {
       throw new Error('the ordinary Chrome companion did not collect the ChatGPT placement');
     }
+    const sourceSession = command.spec.type === 'resume' ? await getSession(command.spec.sessionId) : null;
+    if (bridgeRecovering || commandRestoreFailed || epoch !== bridgeLifecycleEpoch) return;
+    const crossProviderResume = command.spec.type === 'resume' && sourceSession !== null &&
+      normalizeChatProvider(sourceSession.provider) !== provider;
     logInfo(`bridge: opening a fresh ChatGPT chat for ${specKey(command.spec)}`);
     // Stamped whether or not a browser was already running: this process cannot tell the
     // difference, and the window it opens is only ever spent by a browser failing to appear.
     if (!browserPresent()) lastBrowserLaunchAt = Date.now();
     command.progress = { ...command.progress, opened: 'os' };
-    const sourceSession = command.spec.type === 'resume' ? await getSession(command.spec.sessionId) : null;
-    const crossProviderResume = command.spec.type === 'resume' && sourceSession !== null &&
-      normalizeChatProvider(sourceSession.provider) !== provider;
     await openInBrowser(
       command.spec.type === 'worker'
         ? commandUrl(command.id, command.spec.model, command.spec.reasoningEffort, null, null, provider)
         : commandUrl(command.id, null, null, crossProviderResume ? null : commandProject(command), crossProviderResume ? null : commandHomeConversation(command.spec), provider)
     );
   } catch (err) {
+    if (bridgeRecovering || commandRestoreFailed || epoch !== bridgeLifecycleEpoch) return;
     // One command is one browser-open attempt. A rejected opener can never produce an ACK,
     // so leaving the row unleased merely blocks everything behind it until some unrelated
     // future action calls deliver() again. End it honestly and immediately, then advance.
@@ -27009,7 +27292,9 @@ interface CommandRestorePlan {
 }
 
 /** One durable receipt that is still useful, rebuilt field-by-field. */
-function restoredReceipt(raw: Partial<CommandReceipt>, now: number): CommandReceipt | null {
+function restoredReceipt(raw: Partial<CommandReceipt>, now: number, retainExpired = false): CommandReceipt | null {
+  const failure = raw.stopFailure;
+  const stopDocument = raw.geminiStopDocument && geminiBridgeDocument(raw.geminiStopDocument, raw.geminiStopDocument.browserId);
   const rawGeminiLease = raw.geminiLease;
   const primeDocument = raw.geminiPrimeDocument && geminiBridgeDocument(raw.geminiPrimeDocument, raw.geminiPrimeDocument.browserId);
   const restoredDocument = rawGeminiLease ? geminiBridgeDocument(rawGeminiLease.document,
@@ -27019,15 +27304,38 @@ function restoredReceipt(raw: Partial<CommandReceipt>, now: number): CommandRece
     (raw.client !== null && raw.client !== undefined && (typeof raw.client !== 'string' || raw.client.length > 64)) ||
     (raw.conversationId !== null && raw.conversationId !== undefined && typeof raw.conversationId !== 'string') ||
     (raw.outcome !== 'committed' && raw.outcome !== 'terminal-failure') ||
+    (raw.ackKind !== undefined && raw.ackKind !== 'stop') ||
+    (raw.ackKind === 'stop' && (typeof raw.stopTurnId !== 'string' || !raw.stopTurnId || raw.stopTurnId.length > 256 || raw.geminiLease !== undefined || raw.geminiPrimeDocument !== undefined)) ||
+    (raw.ackKind !== 'stop' && raw.stopTurnId !== undefined) ||
+    (raw.stopCleanupScope !== undefined && (raw.stopCleanupScope !== 'ordinary' || !failure || failure.rotation !== false)) ||
+    (raw.ackKind === 'stop' && (raw.stopCleanupScope !== 'ordinary' || !failure)) ||
+    (failure !== undefined && raw.stopCleanupScope !== 'ordinary') ||
+    (failure !== undefined && (!failure || typeof failure !== 'object' || Array.isArray(failure) ||
+      Object.keys(failure).length !== 4 || raw.ackKind !== 'stop' || raw.committed !== false ||
+      typeof raw.client !== 'string' || !raw.client || !conversationId(raw.conversationId) ||
+      typeof failure.sessionId !== 'string' || !/^[a-z0-9-]{8,64}$/i.test(failure.sessionId) ||
+      (failure.provider !== 'chatgpt' && failure.provider !== 'gemini') ||
+      typeof raw.error !== 'string' || !raw.error || raw.error.length > 200 ||
+      (failure.provider === 'gemini' ? !stopDocument : raw.geminiStopDocument !== undefined) ||
+      failure.rotation !== false || typeof failure.pending !== 'boolean')) ||
+    (raw.geminiStopDocument !== undefined && !stopDocument) ||
     typeof raw.committed !== 'boolean' ||
-    !Number.isFinite(raw.completedAt) ||
-    (now - Number(raw.completedAt) > COMMAND_TTL_MS && !liveGeminiReceipt(raw as CommandReceipt)) ||
+    !Number.isFinite(raw.completedAt) || Number(raw.completedAt) < 0 ||
+    (raw.error !== undefined && raw.error !== null && (typeof raw.error !== 'string' || raw.error.length > 200)) ||
+    (!retainExpired && now - Number(raw.completedAt) > COMMAND_TTL_MS && failure?.pending !== true && !liveGeminiReceipt(raw as CommandReceipt)) ||
     (raw.outcome === 'committed') !== raw.committed ||
     (raw.geminiPrimeDocument !== undefined && (!primeDocument || !raw.committed || !geminiNativeConversation(raw.conversationId) ||
       typeof raw.geminiPrimeSessionId !== 'string' || !raw.geminiPrimeSessionId)) ||
     (rawGeminiLease !== undefined && (!restoredDocument || !raw.committed ||
       typeof rawGeminiLease.agent !== 'string' || !/^[a-z0-9-]{1,40}$/i.test(rawGeminiLease.agent) ||
-      typeof rawGeminiLease.runId !== 'string' || !rawGeminiLease.runId))
+      typeof rawGeminiLease.runId !== 'string' || !rawGeminiLease.runId ||
+      (rawGeminiLease.generationSeq !== undefined && (typeof rawGeminiLease.generationSeq !== 'number' ||
+        !Number.isSafeInteger(rawGeminiLease.generationSeq) || rawGeminiLease.generationSeq <= 0)))) ||
+    (raw.generationSeq !== undefined && (typeof raw.generationSeq !== 'number' || !Number.isSafeInteger(raw.generationSeq) || raw.generationSeq <= 0)) ||
+    (raw.invocationAttemptId !== undefined && (typeof raw.invocationAttemptId !== 'string' || !raw.invocationAttemptId.trim() || raw.invocationAttemptId.length > 200)) ||
+    (raw.invocationAttemptIndex !== undefined && (typeof raw.invocationAttemptIndex !== 'number' || !Number.isSafeInteger(raw.invocationAttemptIndex) || raw.invocationAttemptIndex < 1)) ||
+    (raw.acceptedUserMessageId != null && (typeof raw.acceptedUserMessageId !== 'string' || !raw.acceptedUserMessageId.trim() || raw.acceptedUserMessageId.length > 256)) ||
+    (raw.promptSha256 != null && (typeof raw.promptSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(raw.promptSha256)))
   ) {
     return null;
   }
@@ -27047,22 +27355,26 @@ function restoredReceipt(raw: Partial<CommandReceipt>, now: number): CommandRece
     committed: raw.committed,
     error: typeof raw.error === 'string' ? raw.error.slice(0, 200) : null,
     completedAt: Number(raw.completedAt),
+    ...(raw.ackKind ? {ackKind:raw.ackKind, ...(raw.ackKind === 'stop' ? {stopTurnId:raw.stopTurnId} : {})} : {}),
+    ...(failure ? { stopFailure: { ...failure } } : {}),
+    ...(raw.stopCleanupScope === 'ordinary' ? { stopCleanupScope: 'ordinary' as const } : {}),
+    ...(stopDocument ? {geminiStopDocument:stopDocument} : {}),
     ...(primeDocument ? { geminiPrimeDocument: primeDocument, geminiPrimeSessionId: raw.geminiPrimeSessionId } : {}),
     ...(rawGeminiLease && restoredDocument ? {
-      geminiLease: { document: restoredDocument, agent: rawGeminiLease.agent, runId: rawGeminiLease.runId },
-      ...(restoredGenerationSeq !== undefined ? { generationSeq: restoredGenerationSeq } : {})
+      geminiLease: { document: restoredDocument, agent: rawGeminiLease.agent, runId: rawGeminiLease.runId }
     } : {}),
+    ...(restoredGenerationSeq !== undefined ? { generationSeq: restoredGenerationSeq } : {}),
     ...(typeof raw.invocationAttemptId === 'string' && raw.invocationAttemptId.trim() && raw.invocationAttemptId.length <= 200
       ? { invocationAttemptId: raw.invocationAttemptId.trim() }
       : {}),
     ...(typeof raw.invocationAttemptIndex === 'number' && Number.isSafeInteger(raw.invocationAttemptIndex) && raw.invocationAttemptIndex >= 1
       ? { invocationAttemptIndex: raw.invocationAttemptIndex }
       : {}),
-    ...(typeof raw.acceptedUserMessageId === 'string' && raw.acceptedUserMessageId.trim() && raw.acceptedUserMessageId.length <= 256
-      ? { acceptedUserMessageId: raw.acceptedUserMessageId.trim() }
+    ...(raw.acceptedUserMessageId !== undefined
+      ? { acceptedUserMessageId: raw.acceptedUserMessageId === null ? null : raw.acceptedUserMessageId.trim() }
       : {}),
-    ...(typeof raw.promptSha256 === 'string' && /^[0-9a-f]{64}$/i.test(raw.promptSha256.trim())
-      ? { promptSha256: raw.promptSha256.trim().toLowerCase() }
+    ...(raw.promptSha256 !== undefined
+      ? { promptSha256: raw.promptSha256 === null ? null : raw.promptSha256.toLowerCase() }
       : {})
   };
 }
@@ -27075,13 +27387,16 @@ function restoredReceipt(raw: Partial<CommandReceipt>, now: number): CommandRece
  */
 function restoredCommandSpec(version: number, record: Partial<DurableCommandRecord>): CommandSpec | null {
   const raw = record.spec as Partial<CommandSpec> | undefined;
-  if (!raw) return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('malformed durable command');
   if (raw.type === 'stop') {
     const stop = raw as Partial<Extract<CommandSpec, { type: 'stop' }>>;
     if (typeof stop.sessionId !== 'string' || !/^[a-z0-9-]{8,64}$/i.test(stop.sessionId) ||
         typeof stop.conversationId !== 'string' || !conversationId(stop.conversationId) ||
-        typeof stop.turnId !== 'string' || !stop.turnId || stop.turnId.length > 256) return null;
-    if (stop.userMessageId !== undefined && (typeof stop.userMessageId !== 'string' || !stop.userMessageId || stop.userMessageId.length > 256)) return null;
+        typeof stop.turnId !== 'string' || !stop.turnId || stop.turnId.length > 256 ||
+        (stop.provider !== undefined && stop.provider !== 'chatgpt' && stop.provider !== 'gemini') ||
+        (stop.held !== undefined && typeof stop.held !== 'boolean') ||
+        (stop.rotation !== undefined && typeof stop.rotation !== 'boolean')) throw new Error('malformed durable command');
+    if (stop.userMessageId !== undefined && (typeof stop.userMessageId !== 'string' || !stop.userMessageId || stop.userMessageId.length > 256)) throw new Error('malformed durable command');
     return { type: 'stop', sessionId: stop.sessionId, conversationId: stop.conversationId, turnId: stop.turnId,
       ...(stop.provider === 'gemini' ? { provider: 'gemini' as const } : {}),
       ...(stop.userMessageId ? { userMessageId: stop.userMessageId } : {}),
@@ -27097,7 +27412,7 @@ function restoredCommandSpec(version: number, record: Partial<DurableCommandReco
     typeof (raw as Partial<Extract<CommandSpec, { type: 'worker' }>>).runId === 'string'
   ) {
     const worker = raw as Extract<CommandSpec, { type: 'worker' }>;
-    if (worker.provider !== undefined && worker.provider !== 'chatgpt' && worker.provider !== 'gemini') return null;
+    if (worker.provider !== undefined && worker.provider !== 'chatgpt' && worker.provider !== 'gemini') throw new Error('malformed durable command');
     if (!swarmRunning(worker.runId)) return null;
     // A retained transport may deliberately outlive its live queue entry while broker failure
     // is being fsynced. If restart sees the *newer* broker side first, a terminal/sleeping row is
@@ -27173,7 +27488,9 @@ function restoredCommandSpec(version: number, record: Partial<DurableCommandReco
       ...(strictModelConfirmation ? { strictModelConfirmation } : {})
     };
   }
-  return null;
+  // Older formats predate worker/revival custody. Preserve their retirement policy.
+  if ((raw.type === 'worker' && version < 3) || (raw.type === 'revive' && version < 4)) return null;
+  throw new Error('malformed durable command');
 }
 
 /** Snapshot an explicit command set. Restore must never serialize the live globals mid-plan. */
@@ -27200,13 +27517,63 @@ function restoredCommandSnapshot(
  * awaits can still fail.
  */
 function planCommandRestore(
-  saved: { version?: number; commands?: unknown; receipts?: unknown },
+  saved: { version?: number; commands?: unknown; receipts?: unknown; primeLeases?: unknown },
   now: number
 ): CommandRestorePlan | null {
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return null;
   const version = saved.version;
-  if (version !== 1 && version !== 2 && version !== 3 && version !== 4 || !Array.isArray(saved.commands)) return null;
+  if (version !== 1 && version !== 2 && version !== 3 && version !== 4 || !Array.isArray(saved.commands) ||
+      (saved.receipts !== undefined && !Array.isArray(saved.receipts)) ||
+      (saved.primeLeases !== undefined && !Array.isArray(saved.primeLeases))) return null;
 
   const plannedCommands = [...commands];
+  // Redeem, ACK and durable retirement correlate by transport ID, not specKey.
+  // Refuse ambiguity while the plan is still local: discarding a conflicting
+  // row could let broker replay recreate a command whose send is unknown.
+  const retainedTransportKeys = new Map<string, string>();
+  for (const command of plannedCommands) {
+    if (retainedTransportKeys.has(command.id))
+      throw new Error('duplicate command transport ID in retained commands');
+    retainedTransportKeys.set(command.id, specKey(command.spec));
+  }
+  const diskTransportIds = new Set<string>();
+  // Receipt IDs are transport authority too. Validate the entire raw identity
+  // set before filtering expired receipts or retaining only the newest lease.
+  const retainedReceiptIds = new Map<string, CommandReceipt>();
+  for (const receipt of commandReceipts) {
+    if (retainedReceiptIds.has(receipt.id))
+      throw new Error('duplicate command receipt ID in retained receipts');
+    retainedReceiptIds.set(receipt.id, receipt);
+  }
+  const diskReceipts = version !== 1 && Array.isArray(saved.receipts)
+    ? saved.receipts as Array<Partial<CommandReceipt>> : [];
+  const diskReceiptIds = new Set<string>();
+  // JSON key order is not identity; all serialized receipt fields (including
+  // nested owner, stop and telemetry provenance) must agree for a warm mirror.
+  const receiptIdentity = (receipt: Partial<CommandReceipt>): string =>
+    JSON.stringify(receipt, (_key, value) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value);
+  for (const raw of diskReceipts) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
+        typeof raw.id !== 'string' || !raw.id || raw.id.length > 64)
+      throw new Error('malformed durable command receipt');
+    if (diskReceiptIds.has(raw.id))
+      throw new Error('duplicate command receipt ID in durable receipts');
+    diskReceiptIds.add(raw.id);
+    const retained = retainedReceiptIds.get(raw.id);
+    if (retained && receiptIdentity(retained) !== receiptIdentity(raw))
+      throw new Error('duplicate command receipt ID across retained and durable receipts');
+  }
+  // Preserve duplicate-identity diagnostics across the entire raw set first.
+  // Then distinguish malformed singletons from valid expired receipts, before
+  // any TTL pruning or publication. Expiration cannot hide bad authority.
+  for (const receipt of commandReceipts) {
+    if (!restoredReceipt(receipt, now, true)) throw new Error('malformed retained command receipt');
+  }
+  for (const receipt of diskReceipts) {
+    if (!restoredReceipt(receipt, now, true)) throw new Error('malformed durable command receipt');
+  }
   const plannedReceipts = retainedCommandReceipts(commandReceipts, now);
   const receiptIds = new Set(plannedReceipts.map((receipt) => receipt.id));
   if (version !== 1 && Array.isArray(saved.receipts)) {
@@ -27243,11 +27610,29 @@ function planCommandRestore(
   let restored = 0;
 
   for (const raw of saved.commands as Array<Partial<DurableCommandRecord>>) {
-    if (!raw || typeof raw.id !== 'string' || raw.id.length === 0 || raw.id.length > 64) continue;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || typeof raw.id !== 'string' || raw.id.length === 0 || raw.id.length > 64)
+      throw new Error('malformed durable command');
+    // A durable snapshot must contain at most one command row per ID, even
+    // when a later spec/TTL filter would discard one of those rows.
+    if (diskTransportIds.has(raw.id))
+      throw new Error('duplicate command transport ID in durable commands');
+    diskTransportIds.add(raw.id);
+    if (typeof raw.createdAt !== 'number' || !Number.isFinite(raw.createdAt) || raw.createdAt < 0 ||
+        (version !== 1 && raw.phase !== 'queued' && raw.phase !== 'leased') ||
+        (raw.claimedAt != null && (typeof raw.claimedAt !== 'number' || !Number.isFinite(raw.claimedAt) || raw.claimedAt < 0)) ||
+        (raw.owner != null && (typeof raw.owner !== 'string' || raw.owner.length > 64)) ||
+        (raw.lastError != null && typeof raw.lastError !== 'string') ||
+        (raw.geminiDocument !== undefined && !geminiBridgeDocument(raw.geminiDocument, raw.geminiDocument?.browserId ?? null)))
+      throw new Error('malformed durable command');
     const spec = restoredCommandSpec(version, raw);
     if (!spec) continue;
     const createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : 0;
     const key = specKey(spec);
+    const retainedKey = retainedTransportKeys.get(raw.id);
+    // The same ID/key in memory and on disk is a legitimate warm mirror.
+    // A different key is never safe to merge, even if one row would be pruned.
+    if (retainedKey !== undefined && retainedKey !== key)
+      throw new Error('duplicate command transport ID across retained and durable commands');
     // In-memory state survived a settings stop/start and is newer authority than the disk
     // snapshot it produced. A stale old durable row for the same worker must never cancel or
     // replace that newer live transport merely because both have the same friendly key.
@@ -27344,47 +27729,73 @@ function planCommandRestore(
  * 1 is migrated conservatively, including resume commands whose continuation WAL survived.
  */
 export async function restoreCommands(): Promise<void> {
+  const warmPrimeLeaseKeys = new Set(geminiPrimeLeases.keys());
+  const before = await statDurable(COMMANDS_STATE);
+  if (before === 'error') throw new Error('command state is unreadable');
   const saved = await readDurable<{
     version?: number;
     commands?: unknown;
     receipts?: unknown;
     primeLeases?: unknown;
-  }>(COMMANDS_STATE);
-  if (!saved) return;
+  }>(COMMANDS_STATE, { strict: true });
+  const after = await statDurable(COMMANDS_STATE);
+  if (after === 'error' || (before === null) !== (after === null) ||
+      (before && after && (before.dev !== after.dev || before.ino !== after.ino ||
+        before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs)))
+    throw new Error('command state changed during recovery');
+  if (saved === null && before === null && after === null) return;
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('invalid command state envelope');
   const now = Date.now();
   const plan = planCommandRestore(saved, now);
-  if (!plan) return;
+  if (!plan) throw new Error('invalid command state envelope');
   const restoredPrimeLeases: GeminiBridgePrimeLease[] = [];
-  if (Array.isArray(saved.primeLeases)) {
+  if (saved.primeLeases !== undefined) {
+    if (!Array.isArray(saved.primeLeases)) throw new Error('malformed durable prime leases');
+    const seenPrimeLeaseConversations = new Set<string>();
     for (const raw of saved.primeLeases as Array<Partial<GeminiBridgePrimeLease>>) {
-      if (!raw || typeof raw.conversationId !== 'string' || typeof raw.commandId !== 'string' || !raw.document) continue;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
+          typeof raw.conversationId !== 'string' || !raw.conversationId || raw.conversationId.length > 128 ||
+          typeof raw.commandId !== 'string' || !raw.commandId || raw.commandId.length > 64 || !raw.document)
+        throw new Error('malformed durable prime lease');
+      if (seenPrimeLeaseConversations.has(raw.conversationId))
+        throw new Error('duplicate prime lease conversationId in durable state');
+      seenPrimeLeaseConversations.add(raw.conversationId);
       const doc = geminiBridgeDocument(raw.document, raw.document.browserId);
-      if (!doc || (raw.chatMode !== 'chat' && raw.chatMode !== 'task')) continue;
-      if (typeof raw.deliveredAt !== 'number' || !Number.isFinite(raw.deliveredAt)) continue;
+      if (!doc || (raw.chatMode !== 'chat' && raw.chatMode !== 'task'))
+        throw new Error('malformed durable prime lease');
+      if (typeof raw.deliveredAt !== 'number' || !Number.isFinite(raw.deliveredAt) || raw.deliveredAt < 0)
+        throw new Error('malformed durable prime lease');
+      if ((raw.mintedAt !== undefined && (typeof raw.mintedAt !== 'number' || !Number.isFinite(raw.mintedAt) || raw.mintedAt < 0)) ||
+          (raw.sessionId !== undefined && (typeof raw.sessionId !== 'string' || !raw.sessionId)) ||
+          (raw.lineageConversationIds !== undefined && (!Array.isArray(raw.lineageConversationIds) || !raw.lineageConversationIds.every((v): v is string => typeof v === 'string' && v.length > 0))) ||
+          (raw.slotId !== undefined && raw.slotId !== null && (typeof raw.slotId !== 'string' || !raw.slotId)) ||
+          (raw.slotGeneration !== undefined && raw.slotGeneration !== null && (typeof raw.slotGeneration !== 'number' || !Number.isFinite(raw.slotGeneration) || raw.slotGeneration < 0)) ||
+          (raw.generationSeq !== undefined && (typeof raw.generationSeq !== 'number' || !Number.isSafeInteger(raw.generationSeq) || raw.generationSeq <= 0)) ||
+          (raw.anchorUserMessageId !== undefined && raw.anchorUserMessageId !== null && typeof raw.anchorUserMessageId !== 'string') ||
+          (raw.priorAssistantMessageId !== undefined && raw.priorAssistantMessageId !== null && typeof raw.priorAssistantMessageId !== 'string') ||
+          (raw.promptSha256 !== undefined && raw.promptSha256 !== null && (typeof raw.promptSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(raw.promptSha256.trim()))) ||
+          (raw.invocationAttemptId !== undefined && (typeof raw.invocationAttemptId !== 'string' || !raw.invocationAttemptId.trim() || raw.invocationAttemptId.length > 200)) ||
+          (raw.invocationAttemptIndex !== undefined && (typeof raw.invocationAttemptIndex !== 'number' || !Number.isSafeInteger(raw.invocationAttemptIndex) || raw.invocationAttemptIndex < 1)) ||
+          (raw.invocationLineageCommandId !== undefined && (typeof raw.invocationLineageCommandId !== 'string' || !raw.invocationLineageCommandId.trim() || raw.invocationLineageCommandId.length > 200)))
+        throw new Error('malformed durable prime lease');
       restoredPrimeLeases.push({
         document: doc,
         conversationId: raw.conversationId,
         commandId: raw.commandId,
         chatMode: raw.chatMode,
-        mintedAt: typeof raw.mintedAt === 'number' && Number.isFinite(raw.mintedAt) ? raw.mintedAt : raw.deliveredAt,
+        mintedAt: typeof raw.mintedAt === 'number' ? raw.mintedAt : raw.deliveredAt,
         deliveredAt: raw.deliveredAt,
         ...(typeof raw.sessionId === 'string' ? { sessionId: raw.sessionId } : {}),
-        ...(Array.isArray(raw.lineageConversationIds) ? { lineageConversationIds: raw.lineageConversationIds.filter((v): v is string => typeof v === 'string') } : {}),
-        ...(typeof raw.slotId === 'string' ? { slotId: raw.slotId } : {}),
-        ...(typeof raw.slotGeneration === 'number' && Number.isFinite(raw.slotGeneration) ? { slotGeneration: raw.slotGeneration } : {}),
-        ...(typeof raw.generationSeq === 'number' && Number.isFinite(raw.generationSeq) ? { generationSeq: raw.generationSeq } : {}),
-        ...(typeof raw.anchorUserMessageId === 'string' ? { anchorUserMessageId: raw.anchorUserMessageId } : {}),
-        ...(typeof raw.priorAssistantMessageId === 'string' ? { priorAssistantMessageId: raw.priorAssistantMessageId } : {}),
-        ...(typeof raw.promptSha256 === 'string' ? { promptSha256: raw.promptSha256 } : {}),
-        ...(typeof raw.invocationAttemptId === 'string' && raw.invocationAttemptId.trim() && raw.invocationAttemptId.length <= 200
-          ? { invocationAttemptId: raw.invocationAttemptId.trim() }
-          : {}),
-        ...(typeof raw.invocationAttemptIndex === 'number' && Number.isSafeInteger(raw.invocationAttemptIndex) && raw.invocationAttemptIndex >= 1
-          ? { invocationAttemptIndex: raw.invocationAttemptIndex }
-          : {}),
-        ...(typeof raw.invocationLineageCommandId === 'string' && raw.invocationLineageCommandId.trim() && raw.invocationLineageCommandId.length <= 200
-          ? { invocationLineageCommandId: raw.invocationLineageCommandId.trim() }
-          : {})
+        ...(Array.isArray(raw.lineageConversationIds) ? { lineageConversationIds: [...raw.lineageConversationIds] } : {}),
+        ...(raw.slotId !== undefined ? { slotId: raw.slotId } : {}),
+        ...(raw.slotGeneration !== undefined ? { slotGeneration: raw.slotGeneration } : {}),
+        ...(typeof raw.generationSeq === 'number' ? { generationSeq: raw.generationSeq } : {}),
+        ...(raw.anchorUserMessageId !== undefined ? { anchorUserMessageId: raw.anchorUserMessageId } : {}),
+        ...(raw.priorAssistantMessageId !== undefined ? { priorAssistantMessageId: raw.priorAssistantMessageId } : {}),
+        ...(raw.promptSha256 !== undefined ? { promptSha256: typeof raw.promptSha256 === 'string' ? raw.promptSha256.trim().toLowerCase() : null } : {}),
+        ...(typeof raw.invocationAttemptId === 'string' ? { invocationAttemptId: raw.invocationAttemptId.trim() } : {}),
+        ...(typeof raw.invocationAttemptIndex === 'number' ? { invocationAttemptIndex: raw.invocationAttemptIndex } : {}),
+        ...(typeof raw.invocationLineageCommandId === 'string' ? { invocationLineageCommandId: raw.invocationLineageCommandId.trim() } : {})
       });
     }
   }
@@ -27431,29 +27842,23 @@ export async function restoreCommands(): Promise<void> {
 
   }
 
-  // One explicit durable rewrite from the local plan. No live bridge state participates in this
-  // snapshot, so an overlapping callback/request cannot smuggle a half-restored generation onto
-  // disk. If storage fails after broker reconciliation, the safe old disk row remains and
-  // durable.ts retains this exact newer generation for retry; publishing the already-reconciled
-  // plan in memory is safe because admission is still fenced by bridgeRecovering.
-  let rewriteDurable = true;
-  try {
-    const plannedPrimeLeases = [
-      ...geminiPrimeLeases.values(),
-      ...restoredPrimeLeases.filter(lease => !geminiPrimeLeases.has(lease.conversationId))
-    ];
-    await writeDurableNow(COMMANDS_STATE, restoredCommandSnapshot(plan.commands, plan.receipts, now, plannedPrimeLeases));
-    rewriteDurable = false;
-  } catch (err) {
-    logWarn(`bridge: could not persist reconstructed command state — ${err instanceof Error ? err.message : String(err)}`);
-  }
-
-  // This is the only publication point of restore. Everything above operated on local arrays;
-  // everything below may again use ordinary live command helpers and timers.
-  commands = plan.commands;
+  // Persist the local recovery plan before publishing commands, receipts or leases.
+  // Clear any failed recovery write immediately so no background retry mutates disk after startup fails closed.
+  // Preserve cold Prime leases in the same rewrite; warm in-memory leases retain
+  // the existing precedence and a warm lease revoked during awaits is never resurrected.
+  for (const key of geminiPrimeLeases.keys()) warmPrimeLeaseKeys.add(key);
+  const plannedPrimeLeases = [...new Map([
+    ...restoredPrimeLeases.filter(lease => !warmPrimeLeaseKeys.has(lease.conversationId)).map(lease => [lease.conversationId, lease] as const),
+    ...geminiPrimeLeases
+  ]).values()];
+  await writeDurableNow(COMMANDS_STATE, restoredCommandSnapshot(plan.commands, plan.receipts, now, plannedPrimeLeases), { noBackgroundRetry: true });
   // Fences of the previous run come back for what is left of them, also when ChatGPT already took
   // the Stop and only its stopped end is still to come (CodeRabbit on #1954).
   const fencesBack = await restoreRotationFences();
+
+  // This is the only publication point of restore. Everything above operated on local arrays and awaits;
+  // everything below publishes synchronously with no intervening await.
+  commands = plan.commands;
   if (fencesBack) logInfo(`turn rotation: restored ${fencesBack} fresh-turn fence(s) from the previous run; the continue follows each stopped end`);
   // A fresh-turn Stop that survived the restart is still pending: its fence comes back with it, for
   // what is left of the command's budget (CodeRabbit on #1954).
@@ -27463,7 +27868,7 @@ export async function restoreCommands(): Promise<void> {
   }
   commandReceipts = plan.receipts;
   for (const lease of restoredPrimeLeases) {
-    if (!geminiPrimeLeases.has(lease.conversationId)) {
+    if (!warmPrimeLeaseKeys.has(lease.conversationId) && !geminiPrimeLeases.has(lease.conversationId)) {
       geminiPrimeLeases.set(lease.conversationId, lease);
     }
   }
@@ -27473,7 +27878,6 @@ export async function restoreCommands(): Promise<void> {
     logInfo(`bridge: restored ${plan.restored} chat command(s) from the previous run`);
     changed();
   }
-  if (rewriteDurable) persistCommands();
   // Recovery may have just turned the last expired `waking` worker back into a stopped worker.
   // Do not resurrect the old global active claim merely because no request exists yet to run
   // the usual dispatcher/stale-sweep release hook.
@@ -27532,6 +27936,7 @@ export function resetBridgeForTests(): void {
   deliverDepth = 0;
   commandRedeems.clear();
   bridgeRecovering = false;
+  commandRestoreFailed = false;
   bridgeShutdownRequested = false;
   bridgeError = null;
   clearUnattributedIncident();

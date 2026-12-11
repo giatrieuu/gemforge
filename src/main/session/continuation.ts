@@ -548,8 +548,10 @@ function publishRecord(entry: Continuation, record: ContinuationRecord): void {
 async function transitionNow(
   entry: Continuation,
   derive: (current: ContinuationRecord) => ContinuationRecord,
-  stagedRevisions?: Record<string, number>
+  stagedRevisions?: Record<string, number>,
+  ownerCurrent: () => boolean = () => true
 ): Promise<ContinuationRecord> {
+  if (!ownerCurrent()) throw new Error('active_turn_changed');
   const current = durableRecord(entry);
   const next = derive(current);
   // Any semantic transition is forward progress, so it renews the waiting deadline. Without this
@@ -567,6 +569,12 @@ async function transitionNow(
     // current snapshot before a background retry can publish a transition we never accepted.
     writeDurableSoon(CONTINUATIONS_STATE, snapshotContinuations());
     throw err;
+  }
+  if (!ownerCurrent()) {
+    const accepted = snapshotContinuations();
+    writeDurableSoon(CONTINUATIONS_STATE, accepted);
+    await writeDurableNow(CONTINUATIONS_STATE, accepted).catch(() => writeDurableSoon(CONTINUATIONS_STATE, snapshotContinuations()));
+    throw new Error('active_turn_changed');
   }
   if (stagedRevisions) {
     for (const [sid, rev] of Object.entries(stagedRevisions)) {
@@ -2082,22 +2090,31 @@ function noteAbandoned(entry: Continuation, reason: string): void {
 }
 
 /** Durable abort for user-visible cancellation paths. */
-export async function abortContinuationNow(token: string, reason: string): Promise<boolean> {
+export async function abortContinuationNow(token: string, reason: string, ownerCurrent: () => boolean = () => true): Promise<boolean> {
   return withCheckpointLock(token, async () => {
+    if (!ownerCurrent()) return false;
     const entry = byToken.get(token);
     if (!entry || entry.state === 'committing') return false;
     if (entry.state === 'committed' || entry.state === 'aborted') return false;
     if (entry.automatic) {
       const source = await getSession(entry.sessionId);
+      if (!ownerCurrent()) return false;
       // The dispatched handoff may already be a new turn. Refuse that current
       // source turn before retiring the ticket; later authored work can rearm it.
       if (source?.conversationId === entry.from) {
-        await refuseAutomaticCompactionNow(entry.sessionId, entry.from, source.activeTurnId ?? entry.sourceTurnId);
+        await refuseAutomaticCompactionNow(entry.sessionId, entry.from, source.activeTurnId ?? entry.sourceTurnId, ownerCurrent);
       }
     }
-    await transitionNow(entry, (current) => ({ ...current, state: 'aborted', error: reason }), {
-      [entry.sessionId]: Math.max(sessionIntentRevision(entry.sessionId), entry.intentRevision) + 1
-    });
+    if (!ownerCurrent()) return false;
+    try {
+      await transitionNow(entry, (current) => ({ ...current, state: 'aborted', error: reason }), {
+        [entry.sessionId]: Math.max(sessionIntentRevision(entry.sessionId), entry.intentRevision) + 1
+      }, ownerCurrent);
+    } catch (err) {
+      if (err instanceof Error && err.message === 'active_turn_changed') return false;
+      throw err;
+    }
+    if (!ownerCurrent()) return false;
     cancelPrimeTransfer(entry.from);
     logWarn(`continuation ${entry.token.slice(0, 8)} durably abandoned — ${reason}`);
     noteAbandoned(entry, reason);

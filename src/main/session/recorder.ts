@@ -51,6 +51,7 @@ import {
   GLOBAL_ASSET_QUOTA_EXCEEDED,
   SESSION_ASSET_QUOTA_EXCEEDED,
   appendEvent,
+  appendEventIfActiveTurn,
   recordProcessCall,
   reviseProvisionalCall,
   completeProcessCall,
@@ -3375,31 +3376,35 @@ export async function endTurnStoppedByApp(
   sessionId: string,
   conversationId: string,
   turnId: string,
-  detail: string
+  detail: string,
+  ownerCurrent: () => boolean = () => true
 ): Promise<boolean> {
   if (!sessionId || !conversationId || !turnId || !recordingEnabled()) return false;
   return serializeObservations(conversationId, async () => {
+    if (!ownerCurrent()) return false;
     const summary = await getSession(sessionId);
-    if (!summary || !recordingEnabled() || summary.conversationId !== conversationId || summary.activeTurnId !== turnId) {
+    if (!summary || !recordingEnabled() || !ownerCurrent() || summary.id !== sessionId ||
+        summary.conversationId !== conversationId || summary.activeTurnId !== turnId) {
       return false;
     }
     const now = Date.now();
-    await appendEvent(sessionId, {
+    const appended = await appendEventIfActiveTurn(sessionId, {
       time: now,
       source: 'app',
       kind: 'turn_end',
       turnId,
       outcome: 'stopped',
       detail
-    });
+    }, conversationId, turnId, () => recordingEnabled() && ownerCurrent());
+    if (!appended) return false;
     const live = conversations.get(conversationId);
     if (live && live.sessionId === sessionId) {
       const endedStartedAt = live.turnId === turnId ? live.turnStartedAt : null;
       live.knownTurnEnds.add(turnId);
       live.openTurns.delete(turnId);
-      live.lastTurnOutcome = 'stopped';
-      live.lastTurnStartedAt = endedStartedAt;
       if (live.turnId === turnId) {
+        live.lastTurnOutcome = 'stopped';
+        live.lastTurnStartedAt = endedStartedAt;
         live.recordingLineage = { turnId };
         live.endedTurn = {
           turnId,
@@ -3422,7 +3427,9 @@ export async function endTurnStoppedByApp(
       }
     }
     notifyChanged(sessionId);
-    return true;
+    // The exact append, once invoked, may commit despite later owner loss.
+    // Publish the committed fact above but do not acknowledge stale authority.
+    return ownerCurrent();
   });
 }
 

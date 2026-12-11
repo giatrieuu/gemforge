@@ -77,6 +77,18 @@ export function clearRotationFence(conversationId: string): Promise<boolean> {
   return persist();
 }
 
+/** Reconcile an exact failed Stop. Compare/delete and snapshot synchronously: a newer turn
+ *  or any other chat's fence remains in the authoritative map. Always persist, even when
+ *  the previous clear removed RAM but its disk write failed. Durable writes serialize per key. */
+export function clearRotationFenceForTurn(conversationId: string, turnId: string): Promise<boolean> {
+  const fence = fences.get(conversationId);
+  if (fence?.turnId === turnId) {
+    clearTimeout(fence.timer);
+    fences.delete(conversationId);
+  }
+  return persist();
+}
+
 export function resetRotationFencesForTests(): void {
   for (const fence of fences.values()) clearTimeout(fence.timer);
   fences.clear();

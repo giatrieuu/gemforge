@@ -552,41 +552,185 @@ var CLF_DOM = (() => {
       }
       return out;
     };
-    const cleanAssistantCandidateText = candidate => {
+    const serializeGeminiAssistantMarkdown = candidate => safe(() => {
       const noiseSelector = `${HIDDEN_SPEAKER_LABEL_SELECTOR}, ${ASSISTANT_CITATION_NOISE_SELECTOR}`;
-      if (candidate?.cloneNode && safeQueryAll(candidate, noiseSelector).length > 0) {
-        const clone = candidate.cloneNode(true);
-        let removedAny = false;
-        if (clone?.querySelectorAll) {
-          for (const noise of safeQueryAll(clone, noiseSelector)) {
-            if (typeof noise?.remove === 'function') {
-              noise.remove();
-              removedAny = true;
+      // Keep the previous text-only path for lightweight adapters and unstructured messages.
+      const legacyText = () => {
+        if (candidate?.cloneNode && safeQueryAll(candidate, noiseSelector).length > 0) {
+          const clone = candidate.cloneNode(true);
+          let removedAny = false;
+          if (clone?.querySelectorAll) {
+            for (const noise of safeQueryAll(clone, noiseSelector)) {
+              if (typeof noise?.remove === 'function') {
+                noise.remove();
+                removedAny = true;
+              }
             }
           }
+          const rawClone = typeof clone?.innerText === 'string' ? clone.innerText : clone?.textContent;
+          const staticInnerText = Boolean(clone && Object.prototype.hasOwnProperty.call(clone, 'innerText'));
+          const cloneStrippedHidden = removedAny && !staticInnerText &&
+            safeQueryAll(clone, HIDDEN_SPEAKER_LABEL_SELECTOR).length === 0;
+          const cleaned = cloneStrippedHidden
+            ? String(rawClone ?? '')
+            : stripAssistantHiddenPrefix(candidate, rawClone);
+          if (cleanText(cleaned)) return cleanText(cleaned);
         }
-        const rawClone = typeof clone?.innerText === 'string' ? clone.innerText : clone?.textContent;
-        const staticInnerText = Boolean(clone && Object.prototype.hasOwnProperty.call(clone, 'innerText'));
-        const cloneStrippedHidden = removedAny && !staticInnerText &&
-          safeQueryAll(clone, HIDDEN_SPEAKER_LABEL_SELECTOR).length === 0;
-        const cleaned = cloneStrippedHidden
-          ? String(rawClone ?? '')
-          : stripAssistantHiddenPrefix(candidate, rawClone);
-        if (cleanText(cleaned)) return cleaned;
-      }
-      const raw = typeof candidate?.innerText === 'string' ? candidate.innerText : candidate?.textContent;
-      return stripAssistantHiddenPrefix(candidate, raw);
-    };
+        const raw = typeof candidate?.innerText === 'string' ? candidate.innerText : candidate?.textContent;
+        return cleanText(stripAssistantHiddenPrefix(candidate, raw));
+      };
+      if (!Array.from(candidate?.childNodes || []).some(node => node.nodeType === 1)) return legacyText();
+
+      const ignored = `${noiseSelector}, button, svg, style, script, noscript, template, mat-icon, .code-block-decoration, .buttons`;
+      const tagOf = node => String(node?.tagName || '').toLowerCase();
+      const piece = (kind, text) => text ? [{ kind, text }] : [];
+      const boundary = count => [{ kind: 'break', count }];
+      const indent = (text, spaces) => text.split('\n').map(line => ' '.repeat(spaces) + line).join('\n');
+      const delimiter = (text, minimum) => {
+        let size = minimum;
+        for (const run of text.matchAll(/`+/g)) size = Math.max(size, run[0].length + 1);
+        return '`'.repeat(size);
+      };
+      const languageId = raw => {
+        const name = String(raw || '').trim().toLowerCase();
+        return /^[a-z0-9_+#.-]+$/.test(name) ? name : '';
+      };
+      const classLanguage = code => languageId(Array.from(code?.classList || [])
+        .find(name => name.startsWith('language-'))?.slice('language-'.length));
+      // Separators belong to block boundaries, never to the interior of a code body.
+      const flow = (parts, listItem = false) => {
+        let out = '', gap = 0;
+        for (const part of parts) {
+          if (part.kind === 'break') { gap = Math.min(2, gap + part.count); continue; }
+          let text = part.text;
+          const inline = part.kind === 'inline';
+          if (inline) {
+            if (!out || gap) text = text.trimStart();
+            else if (/[ \t]$/.test(out)) text = text.replace(/^[ \t]+/, '');
+            if (!text) continue;
+          } else if (listItem && part.kind === 'list') {
+            gap = out ? 1 : 0;
+          } else gap = Math.max(2, gap);
+          if (gap && out) out = out.trimEnd() + '\n'.repeat(gap);
+          // Nested code stays in its list. Two extra spaces also keep the
+          // fence outside the raw MCP parser's 0..3-space opening range.
+          // The unchanged DOM code reader still observes that exact code body.
+          if (listItem && part.kind === 'fence') text = indent(text, 2);
+          out += text;
+          gap = inline ? 0 : 2;
+        }
+        return out.trimEnd();
+      };
+      const children = (node, depth) => Array.from(node?.childNodes || []).flatMap(child => render(child, depth + 1));
+      const render = (node, depth) => {
+        if (!node || depth > 64) return [];
+        if (node.nodeType === 3) {
+          const raw = String(node.nodeValue ?? node.textContent ?? '');
+          // Preserve literal fenced text in provider fallback markup as well.
+          if (/^ {0,3}(?:`{3,}|~{3,})/m.test(raw)) return piece('inline', raw);
+          return piece('inline', raw.replace(/[\t\r\n\f \u00a0]+/g, ' '));
+        }
+        if (node.nodeType !== 1 || node.matches?.(ignored)) return [];
+        const tag = tagOf(node);
+        if (tag === 'code-block' || tag === 'pre') {
+          // Use the same code candidate priority and textContent as mcpCodeBlocksInScope.
+          const code = tag === 'code-block'
+            ? [...safeQueryAll(node, 'pre > code, pre code'),
+                ...safeQueryAll(node, 'code.code-container, code.formatted'),
+                ...safeQueryAll(node, 'code')].find(el => el.textContent)
+            : safeQueryAll(node, 'code').find(el => el.textContent);
+          const raw = String(code?.textContent ?? (tag === 'pre' ? node.textContent : '') ?? '');
+          // An empty streaming placeholder was never a complete MCP request.
+          if (!raw.trim()) return [];
+          const label = tag === 'code-block'
+            ? safeQueryAll(node, '.code-block-decoration span, [data-test-id="code-block-language"]')
+                .map(el => cleanText(el.textContent)).find(Boolean)
+            : '';
+          const language = tag === 'code-block' ? languageId(label) : classLanguage(code);
+          const body = raw.replace(/\n$/, '');
+          const fence = delimiter(body, 3);
+          // The raw MCP reader normalizes CRLF and discards oversized bodies.
+          // In those cases its text would not equal the DOM reader's exact body.
+          // Markdown still uses the first info-string token as the language;
+          // the extra token leaves these calls solely with the existing DOM reader.
+          const info = ['json', 'cos-mcp'].includes(language) && (body.includes('\r\n') || body.length >= 64_000)
+            ? language + ' dom-source' : language;
+          return piece('fence', fence + info + '\n' + body + '\n' + fence);
+        }
+        if (tag === 'code') {
+          const body = String(node.textContent ?? '').replace(/\r\n?|\n/g, ' ');
+          if (!body) return [];
+          const ticks = delimiter(body, 1);
+          const pad = /^`|`$/.test(body) || (/^ .* $/.test(body) && /\S/.test(body)) ? ' ' : '';
+          return piece('inline', ticks + pad + body + pad + ticks);
+        }
+        if (tag === 'br') return boundary(1);
+        if (tag === 'hr') return piece('block', '---');
+        if (tag === 'ul' || tag === 'ol') {
+          const marker = tag === 'ol' ? '1. ' : '- ';
+          // CommonMark continuations align with the content column:
+          // two spaces for bullets, three for "1. ".
+          const items = Array.from(node.childNodes || []).filter(li => tagOf(li) === 'li' && !li.matches?.(ignored));
+          return piece('list', items.map(li => {
+            const body = flow(children(li, depth + 1), true);
+            if (!body) return marker.trimEnd();
+            if (body.startsWith('  ')) return marker.trimEnd() + '\n' + indent(body, marker.length);
+            const lines = body.split('\n');
+            return marker + lines[0] + lines.slice(1).map(line => '\n' + (line ? ' '.repeat(marker.length) + line : '')).join('');
+          }).join('\n'));
+        }
+        if (tag === 'table') {
+          const rows = safeQueryAll(node, 'tr').filter(row => row.closest?.('table') === node)
+            .map(row => Array.from(row.childNodes || []).filter(cell => ['td', 'th'].includes(tagOf(cell)))
+              .map(cell => flow(children(cell, depth + 3)).replace(/\|/g, '\\|').replace(/\n+/g, '<br>')));
+          const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
+          if (!width) return [];
+          const line = row => '| ' + Array.from({ length: width }, (_, i) => row[i] || '').join(' | ') + ' |';
+          return piece('block', [line(rows[0]), line(Array(width).fill('---')), ...rows.slice(1).map(line)].join('\n'));
+        }
+        const parts = children(node, depth);
+        if (/^h[1-6]$/.test(tag)) {
+          const text = flow(parts);
+          return text ? piece('block', '#'.repeat(Number(tag[1])) + ' ' + text) : [];
+        }
+        if (tag === 'blockquote') {
+          const text = flow(parts);
+          return piece('block', text ? text.split('\n').map(line => line ? '> ' + line : '>').join('\n') : '');
+        }
+        const marks = { strong: '**', b: '**', em: '*', i: '*', s: '~~', del: '~~' };
+        if (Object.hasOwn(marks, tag) || tag === 'a') {
+          const text = flow(parts);
+          if (!text) return [];
+          let marked = text;
+          if (tag === 'a') {
+            const href = String(node.getAttribute?.('href') || '').trim();
+            const protocol = safe(() => new URL(href).protocol, '');
+            if (['http:', 'https:', 'mailto:'].includes(protocol)) {
+              const destination = href.replace(/[\s<>()\\]/g, c => encodeURIComponent(c).replace(/[()]/g, ch => ch === '(' ? '%28' : '%29'));
+              marked = '[' + text.replace(/[\[\]]/g, '\\$&') + '](' + destination + ')';
+            }
+          } else marked = marks[tag] + text + marks[tag];
+          const raw = String(node.textContent ?? '');
+          return piece('inline', (/^\s/.test(raw) ? ' ' : '') + marked + (/\s$/.test(raw) ? ' ' : ''));
+        }
+        if (['p', 'div', 'section', 'article', 'message-content', 'li'].includes(tag)) {
+          return parts.length ? [...boundary(2), ...parts, ...boundary(2)] : [];
+        }
+        return parts;
+      };
+      return flow(children(candidate, 0));
+    }, '');
     const textIn = (node, selectors) => safe(() => {
       const role = roleOf(node);
       if (role === 'assistant' && selectors === ASSISTANT_TEXT) {
-        const markdownBlocks = safeQueryAll(node, '.markdown');
+        const markdownBlocks = safeQueryAll(node, '.markdown')
+          .filter((md, _, all) => !all.some(parent => parent !== md && isDescendantOf(md, parent)));
         if (markdownBlocks.length > 0) {
-          const allCodeInsideMarkdown = safeQueryAll(node, 'code-block')
+          const allCodeInsideMarkdown = [...safeQueryAll(node, 'code-block'), ...safeQueryAll(node, 'pre')]
             .every(cb => cb.closest?.('.markdown') || markdownBlocks.some(md => isDescendantOf(cb, md)));
           if (allCodeInsideMarkdown) {
             const joined = markdownBlocks
-              .map(md => cleanText(cleanAssistantCandidateText(md)))
+              .map(md => serializeGeminiAssistantMarkdown(md))
               .filter(Boolean)
               .join('\n\n');
             if (joined) return joined.slice(0, MAX_MESSAGE_TEXT);
@@ -625,14 +769,17 @@ var CLF_DOM = (() => {
               return cleanText(rawText).slice(0, MAX_MESSAGE_TEXT);
             }
           }
-          const value = cleanText(role === 'assistant'
-            ? cleanAssistantCandidateText(candidate)
-            : (typeof candidate.innerText === 'string' ? candidate.innerText : candidate.textContent));
+          const value = role === 'assistant'
+            ? serializeGeminiAssistantMarkdown(candidate)
+            : cleanText(typeof candidate.innerText === 'string' ? candidate.innerText : candidate.textContent);
           if (value) return value.slice(0, MAX_MESSAGE_TEXT);
         }
       }
       // The provider's semantic message container is a safe fallback. Do not count its
       // edit/send controls, citation chips, or screen-reader speaker labels as authored text.
+      if (role === 'assistant' && Array.from(node?.childNodes || []).some(child => child.nodeType === 1)) {
+        return serializeGeminiAssistantMarkdown(node).slice(0, MAX_MESSAGE_TEXT);
+      }
       const clone = node?.cloneNode?.(true);
       if (clone?.querySelectorAll) {
         const removeSelector = role === 'assistant'
@@ -648,7 +795,7 @@ var CLF_DOM = (() => {
     const assistantTaskBodyText = node => safe(() => {
       for (const body of safeRuleQueryAll(node, 'taskResultBody')) {
         if (!body || hasForbiddenErrorAncestor(body)) continue;
-        const value = cleanText(typeof body.innerText === 'string' ? body.innerText : body.textContent);
+        const value = serializeGeminiAssistantMarkdown(body);
         if (value) return value.slice(0, MAX_MESSAGE_TEXT);
       }
       return '';
@@ -832,21 +979,25 @@ var CLF_DOM = (() => {
       return ARENA_PREFERENCE_HINT_RE.test(label) || (aria ? ARENA_PREFERENCE_HINT_RE.test(aria) : false);
     };
     const extractArenaCandidateText = subtree => safe(() => {
-      const markdownBlocks = safeQueryAll(subtree, '.markdown');
+      const markdownBlocks = safeQueryAll(subtree, '.markdown')
+        .filter((md, _, all) => !all.some(parent => parent !== md && isDescendantOf(md, parent)));
       if (markdownBlocks.length > 0) {
-        const allCodeInsideMarkdown = safeQueryAll(subtree, 'code-block')
+        const allCodeInsideMarkdown = [...safeQueryAll(subtree, 'code-block'), ...safeQueryAll(subtree, 'pre')]
           .every(cb => cb.closest?.('.markdown') || markdownBlocks.some(md => isDescendantOf(cb, md)));
         if (allCodeInsideMarkdown) {
-          const joined = markdownBlocks.map(md => cleanText(cleanAssistantCandidateText(md))).filter(Boolean).join('\n\n');
+          const joined = markdownBlocks.map(md => serializeGeminiAssistantMarkdown(md)).filter(Boolean).join('\n\n');
           if (joined) return joined.slice(0, MAX_MESSAGE_TEXT);
         }
       }
       for (const sel of ASSISTANT_TEXT.split(', ')) {
         const body = subtree.querySelector?.(sel);
         if (body) {
-          const value = cleanText(cleanAssistantCandidateText(body));
+          const value = serializeGeminiAssistantMarkdown(body);
           if (value) return value.slice(0, MAX_MESSAGE_TEXT);
         }
+      }
+      if (Array.from(subtree?.childNodes || []).some(child => child.nodeType === 1)) {
+        return serializeGeminiAssistantMarkdown(subtree).slice(0, MAX_MESSAGE_TEXT);
       }
       const clone = subtree.cloneNode?.(true);
       if (clone?.querySelectorAll) {

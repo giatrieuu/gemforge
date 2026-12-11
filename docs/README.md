@@ -1,38 +1,35 @@
-# Chat On Steroids documentation
+# Tài liệu GemForge 1.0.0
 
-Start with **[Setup and reference](setup.md)**. It covers installing, connecting ChatGPT, the browser bridge, the Local control API, permissions, notifications and troubleshooting.
+Quay về [README chính thức](../README.md). Nếu mới dùng GemForge, hãy bắt đầu ở nhóm tài liệu người dùng bên dưới. Tên nút tiếng Anh trong các hướng dẫn được đối chiếu với giao diện trong mã nguồn; giao diện đã dịch có thể hiển thị tiếng Việt.
 
-## Guides
+## 1. Tài liệu người dùng GemForge 1.0.0
 
-| Read this | When |
+| Tài liệu | Nội dung |
 | --- | --- |
-| [Setup and reference](setup.md) | First install, connecting, day-to-day settings, fixing problems |
-| [Plugins](plugins.md) | Adding Blender, Playwright, Memory or your own MCP servers |
-| [Tool reference](tool-surface.md) | What ChatGPT can call: files, terminals, workers, steps for you |
-| [Dictation on Windows](windows-dictation.md) | Speaking instead of typing |
-| [Release notes](release-notes/) | What changed in each version, in plain words |
-| [Changelog](../CHANGELOG.md) | The same, in one file |
+| [Hướng dẫn cài đặt từ A–Z](HUONG_DAN_CAI_DAT_GEMFORGE_DAY_DU.md) | Cài đặt Windows, Chrome Profile riêng, Gemini accounts, ChatGPT connector tùy chọn, Project và kiểm tra lần đầu |
+| [Hướng dẫn sử dụng thực chiến](HUONG_DAN_SU_DUNG_GEMFORGE.md) | Composer, Hybrid Swarm, Plan/Goal/Loop, Rotate Prime, Project Lock, Skills, Memory, Scheduled và troubleshooting |
+| [Thiết lập nhiều PC](MULTI_PC_SETUP_3MIN.md) | Chuyển cài đặt bằng Backup/Import, đăng ký máy/profile/tunnel độc lập |
+| [Ghi chú phát hành 1.0.0](release-notes/v1.0.0.md) | Điểm mới, companion và protocol |
 
-## For contributors
+Lộ trình khuyến nghị: cài đặt và đọc thử một Project → học Composer và quyền truy cập → thử worker độc lập với một tác vụ nhỏ → bật Goal/Loop hoặc các chế độ thử nghiệm khi thật sự cần → sao lưu cài đặt trước khi chuyển máy.
 
-- [Contributing](../CONTRIBUTING.md) and the [architecture notes](../AGENTS.md)
-- [Recovery inventory](recovery-inventory.md): every way a stuck chat is brought back, in one place
-- [ChatGPT turn signals](chatgpt-turn-signals.md) and [usage attribution](usage-model-attribution.md)
-- [Linux desktop design](linux-desktop-design.md) and its [live acceptance notes](linux-desktop-gtk-live-acceptance.md)
-- [Pet acceptance checklist](pet/ACCEPTANCE.md) and the [feature parity matrix](parity/FEATURE_PARITY_MATRIX.md)
-- Third-party notices: [plugin licenses](plugin-licenses.md) and the [plugin notice audit](plugin-notice-audit.md)
+## 2. Tài liệu kỹ thuật & lịch sử phát triển
 
-## Pictures
+Những tài liệu bên dưới phục vụ nghiên cứu, bảo trì và truy vết lịch sử. Một số được kế thừa từ kiến trúc ban đầu hoặc ghi lại mốc thử nghiệm; **không coi tên ứng dụng, số phiên bản, cổng, đường dẫn, ảnh chụp, quy trình phát hành hay kết quả nghiệm thu trong các tài liệu đó là hướng dẫn hiện hành cho 1.0.0**. Khi có khác biệt, dùng ba hướng dẫn người dùng và kiểm tra mã nguồn đang triển khai.
 
-The README's screenshots are made from the real app with made-up data, so they can be redone whenever the interface changes:
+| Nhóm | Tài liệu tham khảo |
+| --- | --- |
+| Kiến trúc & phát triển | [Kiến trúc upstream](COS_UPSTREAM_ARCHITECTURE.md), [quy tắc workspace](../AGENTS.md), [roadmap](../GEMFORGE_ROADMAP.md), [đóng góp](../CONTRIBUTING.md) |
+| Công cụ & tích hợp (tham chiếu kỹ thuật kế thừa) | [Setup/reference cũ](setup.md), [tool surface](tool-surface.md), [plugins](plugins.md), [Windows dictation](windows-dictation.md), [Codex desktop bridge](codex-desktop-bridge.md) |
+| Vòng đời chat và recovery | [Recovery inventory](recovery-inventory.md), [ChatGPT turn signals](chatgpt-turn-signals.md), [usage/model attribution](usage-model-attribution.md), [setup/recovery refinement](setup-and-recovery-refinement.md) |
+| Phạm vi nền tảng & kiểm thử | [Feature parity](parity/FEATURE_PARITY_MATRIX.md), [nguồn upstream](parity/UPSTREAM_SOURCES.md), [Linux desktop](linux-desktop-design.md), [Linux acceptance ghi nhận lịch sử](linux-desktop-gtk-live-acceptance.md), [Pet acceptance](pet/ACCEPTANCE.md) |
+| Kế hoạch và bằng chứng phát triển | [Optimization plan 2026-11-30](GF_OPTIMIZATION_PLAN_20261130.md), [G0/G1 closeout](GF_G0_G1_CLOSEOUT_20261130.md), [G1 → G2 handoff](GF_G1_TO_G2_HANDOFF_20261130.md), [archive các worklog/audit](archive/README.md) |
+| Phát hành và giấy phép | [Changelog](../CHANGELOG.md), [lịch sử release notes](release-notes/), [giấy phép](licenses/README.md), [plugin licenses](plugin-licenses.md), [plugin notice audit](plugin-notice-audit.md) |
 
-```
-npm run build
-npx electron scripts/capture-readme-shots.cjs         # workspace, model picker, settings
-node scripts/capture-readme-features.cjs              # step for you, why it is stuck, related folders, phone notifications
-npx electron scripts/capture-readme-demo.cjs          # the demo recording (demo.gif and demo.mp4)
-```
+### Điểm đối chiếu hiện hành trong repository
 
-## Engineering history
+- Phiên bản và giao thức: [`src/main/version.ts`](../src/main/version.ts), [`extension/manifest.json`](../extension/manifest.json).
+- Định danh cổng, connector và UI: [`src/shared/browser-bridge.ts`](../src/shared/browser-bridge.ts), [`src/shared/connector-names.ts`](../src/shared/connector-names.ts), [`src/renderer/index.html`](../src/renderer/index.html).
+- Quyền, lưu trữ và thiết lập: [`src/main/config.ts`](../src/main/config.ts), [`src/main/project-lock.ts`](../src/main/project-lock.ts), [`src/main/project-memory.ts`](../src/main/project-memory.ts), [`src/main/settings-backup.ts`](../src/main/settings-backup.ts).
 
-The dated audits, bug hunts, triage ledgers and worklogs live in [archive/](archive/README.md). They describe the code on the day they were written and are not kept up to date.
+Không chỉnh sửa các bản ghi lịch sử chỉ để đổi tên phiên bản. Nội dung ghi theo ngày phản ánh trạng thái ở thời điểm viết, không tự động chứng minh trạng thái của bản hiện tại.

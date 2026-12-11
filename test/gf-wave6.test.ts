@@ -1350,6 +1350,12 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
           sendMessage: async (message: any) => {
             sent.push(message);
             if (message.type === 'register_document') return { ok: true, tab: 12, documentId: 'doc-temp-1', navigationEpoch: 0 };
+            if (message.type === 'settle_wake') {
+              // Real background wakes are delayed until the requested deadline.
+              // Canary C rejects an early reply; a synchronous stub cannot close a turn.
+              await new Promise(resolve => setTimeout(resolve, message.ms));
+              return { ok: true };
+            }
             if (message.type === 'status') return { connected: true, paired: true, pending: 0 };
             if (message.type === 'desktop_input' && message.requiresAuthorization) {
               return {
@@ -1409,8 +1415,13 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
     expect(answerMsg.lifetime).toBe('temporary-planner');
     expect(answerMsg.response).toContain('Run step 2 now.');
 
-    // clf-close-temporary-planner accepts exact { id, owner } and rejects wrong owner/id
-    expect(await okRun.sendRuntime({ type: 'clf-close-temporary-planner', id: INPUT_ID, owner: OWNER })).toEqual({ safe: true });
+    // Publishing the answer does not bypass the local Gemini quiet lifecycle.
+    // No native action bar is present in this fixture: wait for the real legacy
+    // settle wake, then allow only this exact helper's safe closure.
+    expect(await okRun.sendRuntime({ type: 'clf-close-temporary-planner', id: INPUT_ID, owner: OWNER })).toEqual({ safe: false });
+    await vi.waitFor(async () => {
+      expect(await okRun.sendRuntime({ type: 'clf-close-temporary-planner', id: INPUT_ID, owner: OWNER })).toEqual({ safe: true });
+    }, { timeout: 6000, interval: 50 });
     expect(await okRun.sendRuntime({ type: 'clf-close-temporary-planner', id: INPUT_ID, owner: 'wrong-owner' })).toEqual({ safe: false });
     dom.window.close();
     dom = null;
@@ -1966,8 +1977,8 @@ describe('Wave 6 Domain 6 — Brand Sweep Regression Gate', () => {
     const manifest = JSON.parse(readFileSync(path.join(REPO_ROOT, 'extension', 'manifest.json'), 'utf8'));
     expect(manifest.name).toBe('__MSG_extension_name__');
     expect(manifest.short_name).toBe('GemForge');
-    expect(manifest.version).toBe('2.1.54');
-    expect(manifest.version_name).toBe('2.1.54 (GemForge)');
+    expect(manifest.version).toBe('1.0.0');
+    expect(manifest.version_name).toBe('1.0.0 (GemForge)');
     expect(JSON.stringify(manifest)).not.toMatch(/Chat On Steroids/i);
   });
 

@@ -2613,7 +2613,6 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     // and Goal or Loop that could not be read is not counted as stopped (CodeRabbit on #2066).
     const before = found ? { ...found, conversationId: expectedConversationId ?? found.conversationId }
       : expectedConversationId ? { conversationId: expectedConversationId, automation: 'off' as const } : null;
-    if (before?.conversationId) abortRunningToolWaits(before.conversationId);
     try {
       return await stopSessionTurn(id, expectedTurnId);
     } catch (error) {

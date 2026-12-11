@@ -38,6 +38,22 @@ export const INTERVAL_CENSORED_ROUNDING_ERROR_PCT = 1 as const;
 export const MAX_LATENCY_SAMPLES = 512;
 export const MAX_QUOTA_SLOTS = 32;
 export const MAX_SEEN_INVOCATION_KEYS = 4_000;
+/** Compact monotonic bitmask encoding independently observed invocation evidence dimensions (N4-T6 / A05). */
+export const TELEMETRY_EVIDENCE_BIT = {
+  sendIntent: 1 << 0,
+  localDispatch: 1 << 1,
+  providerAccepted: 1 << 2,
+  uncertainOutcome: 1 << 3,
+  terminalResult: 1 << 4,
+  legacyOrIncomplete: 1 << 5
+} as const;
+const MAX_TELEMETRY_EVIDENCE_MASK =
+  TELEMETRY_EVIDENCE_BIT.sendIntent |
+  TELEMETRY_EVIDENCE_BIT.localDispatch |
+  TELEMETRY_EVIDENCE_BIT.providerAccepted |
+  TELEMETRY_EVIDENCE_BIT.uncertainOutcome |
+  TELEMETRY_EVIDENCE_BIT.terminalResult |
+  TELEMETRY_EVIDENCE_BIT.legacyOrIncomplete;
 const MAX_RESTORE_EVENT_SCAN = MAX_TELEMETRY_EVENTS * 10;
 const MAX_RESTORE_SLOT_SCAN = MAX_QUOTA_SLOTS * 4;
 const MAX_RESTORE_SEEN_KEY_SCAN = MAX_SEEN_INVOCATION_KEYS * 4;
@@ -167,6 +183,18 @@ export interface InvocationObservationInput {
   observedModel?: string | null;
   /** Server/DOM-observed reasoning effort (defaults to `'unknown'`, never populated from config). */
   observedEffort?: string | null;
+  /** Explicitly evidenced pre-click / pre-send intent (independent of final lifecycle outcome). */
+  evidencedSendIntent?: boolean;
+  /** Explicitly evidenced local dispatch (e.g. confirmed OS CLI spawn or browser dispatch). */
+  evidencedLocalDispatch?: boolean;
+  /** Explicitly witnessed provider acceptance (survives transitions to failed/stopped/unknown/terminal). */
+  evidencedAcceptance?: boolean;
+  /** Explicitly evidenced uncertain/ambiguous outcome. */
+  evidencedUncertain?: boolean;
+  /** Explicitly evidenced completed terminal result. */
+  evidencedTerminal?: boolean;
+  /** Marks historical, reconstructed-without-exact-id, or otherwise incomplete evidence. */
+  legacyOrIncomplete?: boolean;
   contextBytes?: number;
   estimatedInputTokens?: number;
   estimatedOutputTokens?: number;
@@ -264,6 +292,8 @@ export interface TelemetryOrchestrationDecisionEvent {
 }
 
 export interface TelemetryDurabilityStatus {
+  /** Whether `restoreTelemetryObserver()` has completed in this process (distinguishes pre-restore from empty store). */
+  restored: boolean;
   /** Normal background debounce target (300ms); NOT a hard crash-loss upper bound. */
   normalFlushTargetMs: number;
   /** Explicitly false: writer backlog, FS latency, or retry failures can widen crash loss beyond `normalFlushTargetMs`. */
@@ -299,10 +329,18 @@ export interface TelemetryInvocationEvent {
   observedEffort?: TelemetryEffort;
   isRetry?: boolean;
   isStatusPolling?: boolean;
+  evidencedSendIntent?: boolean;
+  evidencedLocalDispatch?: boolean;
+  evidencedAcceptance?: boolean;
+  evidencedUncertain?: boolean;
+  evidencedTerminal?: boolean;
+  legacyOrIncomplete?: boolean;
   provider?: TelemetryProvider;
   tier?: TelemetryQuotaTier;
   slotIdHash?: string;
   sessionIdHash?: string;
+  conversationIdHash?: string;
+  scopeIdHash?: string;
   taskIdHash?: string;
   workerIdHash?: string;
   contextBytes?: number;
@@ -320,6 +358,22 @@ export interface TelemetrySeenInvocationKey {
   t: number;
   /** Optional linked primary dedup key (canonicalTurnId alias -> app invocationAttemptId dedup key). */
   p?: string;
+  /** Optional monotonic bitmask of independently observed evidence dimensions (`TELEMETRY_EVIDENCE_BIT`). */
+  e?: number;
+}
+
+export interface TelemetryEvidenceSummary {
+  /** Evidence dimensions overlap for a single attempt and are NOT mutually exclusive additive totals. */
+  nonMutuallyExclusive: true;
+  /** Observed local/DOM/recorder facts only; NOT provider billing units or quota deductions. */
+  notProviderBillingUnits: true;
+  preDispatchCount: number;
+  sendIntentCount: number;
+  localDispatchCount: number;
+  providerAcceptedWitnessedCount: number;
+  uncertainOutcomeCount: number;
+  terminalResultCount: number;
+  legacyOrIncompleteCount: number;
 }
 
 export interface TelemetryDedupStatus {
@@ -343,6 +397,7 @@ export interface TelemetryInvocationLifecycleSummary {
   byConfiguredEffort: Record<string, number>;
   byObservedEffort: Record<string, number>;
   decisionCounts: Record<OrchestrationDecisionKind, number>;
+  evidenceSummary: TelemetryEvidenceSummary;
   dedup: TelemetryDedupStatus;
   durability: TelemetryDurabilityStatus;
 }
@@ -454,7 +509,10 @@ export interface TelemetrySummary {
   queuedCount: number;
   claimedCount: number;
   decisionCounts: Record<OrchestrationDecisionKind, number>;
+  /** Legacy role-aggregate counts (include send_intent/dispatched/unknown/legacy records; NOT verified provider acceptance or billing counts). */
   invocations: TelemetryInvocationCounters;
+  evidenceSummary: TelemetryEvidenceSummary;
+  durability: TelemetryDurabilityStatus;
   localVolume: TelemetryLocalVolumeMetrics;
   lifecycle: TelemetryLifecycleMetrics;
   completionLatencyMs: TelemetryLatencySummary;
@@ -489,6 +547,7 @@ interface InternalSeenKeyEntry {
   state: InvocationLifecycleState;
   lastSeenAt: number;
   primaryKey?: string;
+  evidenceMask?: number;
   bytes: number;
 }
 
@@ -557,11 +616,14 @@ const providerSchema = z.enum(TELEMETRY_PROVIDERS);
 const tierSchema = z.enum(TELEMETRY_QUOTA_TIERS);
 const roleSchema = z.enum(TELEMETRY_INVOCATION_ROLES);
 
+const evidenceMaskSchema = z.number().int().min(0).max(MAX_TELEMETRY_EVIDENCE_MASK);
+
 const persistedSeenInvocationKeySchema = z.object({
   k: dedupKeySchema,
   s: lifecycleStateSchema,
   t: positiveTimestampSchema,
-  p: dedupKeySchema.optional()
+  p: dedupKeySchema.optional(),
+  e: evidenceMaskSchema.optional()
 });
 
 const persistedOrchestrationDecisionSchema = z.object({
@@ -615,10 +677,18 @@ const persistedInvocationEventSchema = z.object({
   observedEffort: effortSchema.optional(),
   isRetry: z.boolean().optional(),
   isStatusPolling: z.boolean().optional(),
+  evidencedSendIntent: z.boolean().optional(),
+  evidencedLocalDispatch: z.boolean().optional(),
+  evidencedAcceptance: z.boolean().optional(),
+  evidencedUncertain: z.boolean().optional(),
+  evidencedTerminal: z.boolean().optional(),
+  legacyOrIncomplete: z.boolean().optional(),
   provider: providerSchema.optional(),
   tier: tierSchema.optional(),
   slotIdHash: hashSchema.optional(),
   sessionIdHash: hashSchema.optional(),
+  conversationIdHash: hashSchema.optional(),
+  scopeIdHash: hashSchema.optional(),
   taskIdHash: hashSchema.optional(),
   workerIdHash: hashSchema.optional(),
   contextBytes: nonNegSafeIntSchema.optional(),
@@ -731,6 +801,13 @@ export function computeManualTurnDedupKey(parts: {
     .slice(0, 32);
 }
 
+export function previewMergedLifecycleState(
+  current: InvocationLifecycleState,
+  incoming: InvocationLifecycleState
+): InvocationLifecycleState {
+  return mergeLifecycleState(current, incoming);
+}
+
 function mergeLifecycleState(
   current: InvocationLifecycleState,
   incoming: InvocationLifecycleState
@@ -742,9 +819,62 @@ function mergeLifecycleState(
     return incoming === 'stopped' || incoming === 'terminal' ? incoming : 'failed';
   }
   if (current === 'unknown') {
-    return LIFECYCLE_RANK[incoming] > LIFECYCLE_RANK.unknown ? incoming : 'unknown';
+    if (incoming === 'accepted' || incoming === 'failed' || incoming === 'stopped' || incoming === 'terminal') {
+      return incoming;
+    }
+    return 'unknown';
   }
   return LIFECYCLE_RANK[incoming] >= LIFECYCLE_RANK[current] ? incoming : current;
+}
+
+function eventEvidenceMask(event: Pick<
+  TelemetryInvocationEvent,
+  | 'evidencedSendIntent'
+  | 'evidencedLocalDispatch'
+  | 'evidencedAcceptance'
+  | 'evidencedUncertain'
+  | 'evidencedTerminal'
+  | 'legacyOrIncomplete'
+>): number {
+  let mask = 0;
+  if (event.evidencedSendIntent === true) mask |= TELEMETRY_EVIDENCE_BIT.sendIntent;
+  if (event.evidencedLocalDispatch === true) mask |= TELEMETRY_EVIDENCE_BIT.localDispatch;
+  if (event.evidencedAcceptance === true) mask |= TELEMETRY_EVIDENCE_BIT.providerAccepted;
+  if (event.evidencedUncertain === true) mask |= TELEMETRY_EVIDENCE_BIT.uncertainOutcome;
+  if (event.evidencedTerminal === true) mask |= TELEMETRY_EVIDENCE_BIT.terminalResult;
+  if (event.legacyOrIncomplete === true) mask |= TELEMETRY_EVIDENCE_BIT.legacyOrIncomplete;
+  return mask;
+}
+
+function applyEvidenceMaskToEvent(target: TelemetryInvocationEvent, mask: number): boolean {
+  const clean = mask & MAX_TELEMETRY_EVIDENCE_MASK;
+  if (clean === 0) return false;
+  let changed = false;
+  if ((clean & TELEMETRY_EVIDENCE_BIT.sendIntent) !== 0 && target.evidencedSendIntent !== true) {
+    target.evidencedSendIntent = true;
+    changed = true;
+  }
+  if ((clean & TELEMETRY_EVIDENCE_BIT.localDispatch) !== 0 && target.evidencedLocalDispatch !== true) {
+    target.evidencedLocalDispatch = true;
+    changed = true;
+  }
+  if ((clean & TELEMETRY_EVIDENCE_BIT.providerAccepted) !== 0 && target.evidencedAcceptance !== true) {
+    target.evidencedAcceptance = true;
+    changed = true;
+  }
+  if ((clean & TELEMETRY_EVIDENCE_BIT.uncertainOutcome) !== 0 && target.evidencedUncertain !== true) {
+    target.evidencedUncertain = true;
+    changed = true;
+  }
+  if ((clean & TELEMETRY_EVIDENCE_BIT.terminalResult) !== 0 && target.evidencedTerminal !== true) {
+    target.evidencedTerminal = true;
+    changed = true;
+  }
+  if ((clean & TELEMETRY_EVIDENCE_BIT.legacyOrIncomplete) !== 0 && target.legacyOrIncomplete !== true) {
+    target.legacyOrIncomplete = true;
+    changed = true;
+  }
+  return changed;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -1057,10 +1187,18 @@ function cloneEvent(event: TelemetryEvent): TelemetryEvent {
     if (event.observedEffort !== undefined) out.observedEffort = event.observedEffort;
     if (event.isRetry !== undefined) out.isRetry = event.isRetry;
     if (event.isStatusPolling !== undefined) out.isStatusPolling = event.isStatusPolling;
+    if (event.evidencedSendIntent !== undefined) out.evidencedSendIntent = event.evidencedSendIntent;
+    if (event.evidencedLocalDispatch !== undefined) out.evidencedLocalDispatch = event.evidencedLocalDispatch;
+    if (event.evidencedAcceptance !== undefined) out.evidencedAcceptance = event.evidencedAcceptance;
+    if (event.evidencedUncertain !== undefined) out.evidencedUncertain = event.evidencedUncertain;
+    if (event.evidencedTerminal !== undefined) out.evidencedTerminal = event.evidencedTerminal;
+    if (event.legacyOrIncomplete !== undefined) out.legacyOrIncomplete = event.legacyOrIncomplete;
     if (event.provider !== undefined) out.provider = event.provider;
     if (event.tier !== undefined) out.tier = event.tier;
     if (event.slotIdHash !== undefined) out.slotIdHash = event.slotIdHash;
     if (event.sessionIdHash !== undefined) out.sessionIdHash = event.sessionIdHash;
+    if (event.conversationIdHash !== undefined) out.conversationIdHash = event.conversationIdHash;
+    if (event.scopeIdHash !== undefined) out.scopeIdHash = event.scopeIdHash;
     if (event.taskIdHash !== undefined) out.taskIdHash = event.taskIdHash;
     if (event.workerIdHash !== undefined) out.workerIdHash = event.workerIdHash;
     if (event.contextBytes !== undefined) out.contextBytes = event.contextBytes;
@@ -1129,40 +1267,60 @@ function measureSeenKeyBytes(
   k: string,
   s: InvocationLifecycleState,
   t: number,
-  p?: string
+  p?: string,
+  e?: number
 ): number {
-  return measureBytes(p ? { k, s, t, p } : { k, s, t });
+  const payload: TelemetrySeenInvocationKey = {
+    k,
+    s,
+    t,
+    ...(p ? { p } : {}),
+    ...(e && e > 0 ? { e } : {})
+  };
+  return measureBytes(payload);
 }
 
 function upsertSeenInvocationKey(
   dedupKey: string,
   state: InvocationLifecycleState,
   observedAt: number,
-  primaryKey?: string
+  primaryKey?: string,
+  evidenceMask = 0
 ): { entry: InternalSeenKeyEntry; changed: boolean } {
   const normalizedPrimary = primaryKey && primaryKey !== dedupKey ? primaryKey : undefined;
+  const cleanMask = evidenceMask & MAX_TELEMETRY_EVIDENCE_MASK;
   const existing = seenInvocationKeys.get(dedupKey);
   if (existing) {
     const nextState = mergeLifecycleState(existing.state, state);
     const nextLastSeenAt = Math.max(existing.lastSeenAt, observedAt);
     const nextPrimary = normalizedPrimary ?? existing.primaryKey;
-    const semanticChanged = nextState !== existing.state || nextPrimary !== existing.primaryKey;
+    const prevMask = existing.evidenceMask ?? 0;
+    const nextMask = (prevMask | cleanMask) & MAX_TELEMETRY_EVIDENCE_MASK;
+    const nextMaskOpt = nextMask > 0 ? nextMask : undefined;
+    const semanticChanged =
+      nextState !== existing.state ||
+      nextPrimary !== existing.primaryKey ||
+      nextMask !== prevMask;
     if (semanticChanged || nextLastSeenAt !== existing.lastSeenAt) {
-      const nextBytes = measureSeenKeyBytes(dedupKey, nextState, nextLastSeenAt, nextPrimary);
+      const nextBytes = measureSeenKeyBytes(dedupKey, nextState, nextLastSeenAt, nextPrimary, nextMaskOpt);
       totalSeenKeysBytes = Math.max(0, totalSeenKeysBytes - (existing.bytes + 1) + (nextBytes + 1));
       existing.state = nextState;
       existing.lastSeenAt = nextLastSeenAt;
       if (nextPrimary !== undefined) existing.primaryKey = nextPrimary;
       else delete existing.primaryKey;
+      if (nextMaskOpt !== undefined) existing.evidenceMask = nextMaskOpt;
+      else delete existing.evidenceMask;
       existing.bytes = nextBytes;
     }
     return { entry: existing, changed: semanticChanged };
   }
-  const bytes = measureSeenKeyBytes(dedupKey, state, observedAt, normalizedPrimary);
+  const initialMaskOpt = cleanMask > 0 ? cleanMask : undefined;
+  const bytes = measureSeenKeyBytes(dedupKey, state, observedAt, normalizedPrimary, initialMaskOpt);
   const created: InternalSeenKeyEntry = {
     state,
     lastSeenAt: observedAt,
     ...(normalizedPrimary !== undefined ? { primaryKey: normalizedPrimary } : {}),
+    ...(initialMaskOpt !== undefined ? { evidenceMask: initialMaskOpt } : {}),
     bytes
   };
   seenInvocationKeys.set(dedupKey, created);
@@ -1208,7 +1366,8 @@ function orderedSeenInvocationKeys(): TelemetrySeenInvocationKey[] {
       k,
       s: entry.state,
       t: entry.lastSeenAt,
-      ...(entry.primaryKey ? { p: entry.primaryKey } : {})
+      ...(entry.primaryKey ? { p: entry.primaryKey } : {}),
+      ...(entry.evidenceMask && entry.evidenceMask > 0 ? { e: entry.evidenceMask } : {})
     }));
 }
 
@@ -1715,7 +1874,7 @@ function upsertInvocationEventInPlace(
   const prevState = target.lifecycleState ?? 'unknown';
   const incomingState = incoming.lifecycleState ?? 'unknown';
   const nextState = mergeLifecycleState(prevState, incomingState);
-  const nonRegressing = LIFECYCLE_RANK[incomingState] >= LIFECYCLE_RANK[prevState];
+  const nonRegressing = nextState === incomingState;
   if (target.lifecycleState !== nextState) {
     target.lifecycleState = nextState;
     changed = true;
@@ -1771,6 +1930,14 @@ function upsertInvocationEventInPlace(
     target.sessionIdHash = incoming.sessionIdHash;
     changed = true;
   }
+  if (!target.conversationIdHash && incoming.conversationIdHash) {
+    target.conversationIdHash = incoming.conversationIdHash;
+    changed = true;
+  }
+  if (!target.scopeIdHash && incoming.scopeIdHash) {
+    target.scopeIdHash = incoming.scopeIdHash;
+    changed = true;
+  }
   if (!target.taskIdHash && incoming.taskIdHash) {
     target.taskIdHash = incoming.taskIdHash;
     changed = true;
@@ -1818,6 +1985,10 @@ function upsertInvocationEventInPlace(
   }
   if (incoming.isStatusPolling && !target.isStatusPolling) {
     target.isStatusPolling = true;
+    changed = true;
+  }
+  const incomingEvidenceMask = eventEvidenceMask(incoming);
+  if (incomingEvidenceMask !== 0 && applyEvidenceMaskToEvent(target, incomingEvidenceMask)) {
     changed = true;
   }
   if (incoming.contextBytes !== undefined) {
@@ -1893,6 +2064,12 @@ function recordInvocationLifecycleInternal(
   const configuredEffort = parseOptionalEffort(own(input, 'configuredEffort'));
   const observedModel = parseOptionalModelToken(own(input, 'observedModel'));
   const observedEffort = parseOptionalEffort(own(input, 'observedEffort'));
+  const evidencedSendIntent = parseOptionalBoolean(own(input, 'evidencedSendIntent'));
+  const evidencedLocalDispatch = parseOptionalBoolean(own(input, 'evidencedLocalDispatch'));
+  const evidencedAcceptance = parseOptionalBoolean(own(input, 'evidencedAcceptance'));
+  const evidencedUncertain = parseOptionalBoolean(own(input, 'evidencedUncertain'));
+  const evidencedTerminal = parseOptionalBoolean(own(input, 'evidencedTerminal'));
+  const legacyOrIncomplete = parseOptionalBoolean(own(input, 'legacyOrIncomplete'));
   const contextBytes = parseOptionalNonNegInt(own(input, 'contextBytes'));
   const estimatedInputTokens = parseOptionalNonNegInt(own(input, 'estimatedInputTokens'));
   const estimatedOutputTokens = parseOptionalNonNegInt(own(input, 'estimatedOutputTokens'));
@@ -1920,6 +2097,12 @@ function recordInvocationLifecycleInternal(
     !configuredEffort.ok ||
     !observedModel.ok ||
     !observedEffort.ok ||
+    !evidencedSendIntent.ok ||
+    !evidencedLocalDispatch.ok ||
+    !evidencedAcceptance.ok ||
+    !evidencedUncertain.ok ||
+    !evidencedTerminal.ok ||
+    !legacyOrIncomplete.ok ||
     !contextBytes.ok ||
     !estimatedInputTokens.ok ||
     !estimatedOutputTokens.ok ||
@@ -2017,10 +2200,39 @@ function recordInvocationLifecycleInternal(
   if (lineageCommandIdHash !== undefined) event.lineageCommandIdHash = lineageCommandIdHash;
   if (isRetry.value !== undefined) event.isRetry = isRetry.value;
   if (isStatusPolling.value !== undefined) event.isStatusPolling = isStatusPolling.value;
+  const resolvedState = event.lifecycleState;
+  const derivedSendIntent =
+    evidencedSendIntent.value === true ||
+    (evidencedSendIntent.value === undefined && resolvedState === 'send_intent');
+  const derivedLocalDispatch =
+    evidencedLocalDispatch.value === true ||
+    (evidencedLocalDispatch.value === undefined && resolvedState === 'dispatched');
+  const derivedAcceptance =
+    evidencedAcceptance.value === true ||
+    (evidencedAcceptance.value === undefined &&
+      (resolvedState === 'accepted' || (resolvedState === 'terminal' && Boolean(rawCanonicalTurnId.value))));
+  const derivedUncertain =
+    evidencedUncertain.value === true ||
+    (evidencedUncertain.value === undefined && resolvedState === 'unknown');
+  const derivedTerminal =
+    evidencedTerminal.value === true ||
+    (evidencedTerminal.value === undefined && resolvedState === 'terminal');
+  const derivedLegacyOrIncomplete =
+    legacyOrIncomplete.value === true ||
+    (legacyOrIncomplete.value === undefined && (!isLifecycleTracked || event.origin === 'legacy'));
+  if (derivedSendIntent) event.evidencedSendIntent = true;
+  if (derivedLocalDispatch) event.evidencedLocalDispatch = true;
+  if (derivedAcceptance) event.evidencedAcceptance = true;
+  if (derivedUncertain) event.evidencedUncertain = true;
+  if (derivedTerminal) event.evidencedTerminal = true;
+  if (derivedLegacyOrIncomplete) event.legacyOrIncomplete = true;
   if (provider.value !== undefined) event.provider = provider.value;
   if (tier.value !== undefined) event.tier = tier.value;
   if (slotIdHash.value !== undefined) event.slotIdHash = slotIdHash.value;
   if (sessionIdHash.value !== undefined) event.sessionIdHash = sessionIdHash.value;
+  if (rawConversationId.value !== undefined) event.conversationIdHash = hashTelemetryId('conversation', rawConversationId.value);
+  if (rawScopeId.value !== undefined) event.scopeIdHash = hashTelemetryId('scope', rawScopeId.value);
+  else if (rawConversationId.value !== undefined) event.scopeIdHash = hashTelemetryId('scope', rawConversationId.value);
   if (taskIdHash.value !== undefined) event.taskIdHash = taskIdHash.value;
   if (workerIdHash.value !== undefined) event.workerIdHash = workerIdHash.value;
   if (contextBytes.value !== undefined) event.contextBytes = contextBytes.value;
@@ -2140,14 +2352,15 @@ function recordInvocationLifecycleInternal(
     if (existingEntry) {
       const { event: updated, changed: eventChanged } = upsertInvocationEventInPlace(existingEntry, event);
       const mergedState = updated.lifecycleState ?? lifecycleState;
-      const seenPrimary = upsertSeenInvocationKey(dedupKey, mergedState, observedAt);
+      const mergedMask = eventEvidenceMask(updated);
+      const seenPrimary = upsertSeenInvocationKey(dedupKey, mergedState, observedAt, undefined, mergedMask);
       let aliasChanged = false;
       if (turnAliasKey && turnAliasKey !== dedupKey) {
-        aliasChanged = upsertSeenInvocationKey(turnAliasKey, mergedState, observedAt, dedupKey).changed || aliasChanged;
+        aliasChanged = upsertSeenInvocationKey(turnAliasKey, mergedState, observedAt, dedupKey, mergedMask).changed || aliasChanged;
       }
       for (const extraKey of extraAliasKeys) {
         if (extraKey !== dedupKey) {
-          aliasChanged = upsertSeenInvocationKey(extraKey, mergedState, observedAt, dedupKey).changed || aliasChanged;
+          aliasChanged = upsertSeenInvocationKey(extraKey, mergedState, observedAt, dedupKey, mergedMask).changed || aliasChanged;
         }
       }
       const changed = coalescedOutOfOrderTurn || eventChanged || seenPrimary.changed || aliasChanged;
@@ -2165,15 +2378,22 @@ function recordInvocationLifecycleInternal(
       extraAliasKeys.map((k) => seenInvocationKeys.get(k)).find((v) => v !== undefined);
     if (existingTombstone) {
       // Previously seen invocation whose event rolled out of the ring while its tombstone
-      // is still retained: advance tombstone monotonically without creating a duplicate count.
-      const mergedPrimary = upsertSeenInvocationKey(dedupKey, mergeLifecycleState(existingTombstone.state, lifecycleState), observedAt);
+      // is still retained: advance tombstone monotonically (state + evidence bitmask) without creating a duplicate count.
+      const combinedMask = ((existingTombstone.evidenceMask ?? 0) | eventEvidenceMask(event)) & MAX_TELEMETRY_EVIDENCE_MASK;
+      const mergedPrimary = upsertSeenInvocationKey(
+        dedupKey,
+        mergeLifecycleState(existingTombstone.state, lifecycleState),
+        observedAt,
+        undefined,
+        combinedMask
+      );
       let aliasChanged = false;
       if (turnAliasKey && turnAliasKey !== dedupKey) {
-        aliasChanged = upsertSeenInvocationKey(turnAliasKey, mergedPrimary.entry.state, observedAt, dedupKey).changed || aliasChanged;
+        aliasChanged = upsertSeenInvocationKey(turnAliasKey, mergedPrimary.entry.state, observedAt, dedupKey, mergedPrimary.entry.evidenceMask ?? 0).changed || aliasChanged;
       }
       for (const extraKey of extraAliasKeys) {
         if (extraKey !== dedupKey) {
-          aliasChanged = upsertSeenInvocationKey(extraKey, mergedPrimary.entry.state, observedAt, dedupKey).changed || aliasChanged;
+          aliasChanged = upsertSeenInvocationKey(extraKey, mergedPrimary.entry.state, observedAt, dedupKey, mergedPrimary.entry.evidenceMask ?? 0).changed || aliasChanged;
         }
       }
       const changed = coalescedOutOfOrderTurn || mergedPrimary.changed || aliasChanged;
@@ -2182,21 +2402,24 @@ function recordInvocationLifecycleInternal(
         currentRevision += 1;
         if (!options?.deferPersist) scheduleBackgroundPersist();
       }
+      const returnedEv = cloneEvent({ ...event, lifecycleState: mergedPrimary.entry.state }) as TelemetryInvocationEvent;
+      applyEvidenceMaskToEvent(returnedEv, mergedPrimary.entry.evidenceMask ?? 0);
       return {
-        event: cloneEvent({ ...event, lifecycleState: mergedPrimary.entry.state }) as TelemetryInvocationEvent,
+        event: returnedEv,
         changed,
         duplicate: !changed
       };
     }
 
+    const initialMask = eventEvidenceMask(event);
     insertEventEntry(event);
-    upsertSeenInvocationKey(dedupKey, lifecycleState, observedAt);
+    upsertSeenInvocationKey(dedupKey, lifecycleState, observedAt, undefined, initialMask);
     if (turnAliasKey && turnAliasKey !== dedupKey) {
-      upsertSeenInvocationKey(turnAliasKey, lifecycleState, observedAt, dedupKey);
+      upsertSeenInvocationKey(turnAliasKey, lifecycleState, observedAt, dedupKey, initialMask);
     }
     for (const extraKey of extraAliasKeys) {
       if (extraKey !== dedupKey) {
-        upsertSeenInvocationKey(extraKey, lifecycleState, observedAt, dedupKey);
+        upsertSeenInvocationKey(extraKey, lifecycleState, observedAt, dedupKey, initialMask);
       }
     }
     pruneAndEnforceBounds(referenceNow);
@@ -2309,40 +2532,50 @@ export function lookupRetainedInvocationState(input: {
   conversationId?: string;
   invocationAttemptId?: string;
   canonicalTurnId?: string;
-}): { seen: boolean; state: InvocationLifecycleState | null; isTerminal: boolean } {
+}): { seen: boolean; state: InvocationLifecycleState | null; isTerminal: boolean; evidenceMask: number } {
   const scope = input.scopeId?.trim() || input.conversationId?.trim() || '';
   const attempt = input.invocationAttemptId?.trim() || '';
   const turn = input.canonicalTurnId?.trim() || '';
+  const providersToCheck: TelemetryProvider[] =
+    input.provider === 'unknown'
+      ? ['unknown', 'gemini', 'chatgpt', 'local']
+      : [input.provider, 'unknown'];
   const candidates: string[] = [];
-  if (attempt && scope) {
-    candidates.push(
-      computeAppInvocationDedupKey({
-        provider: input.provider,
-        role: input.role,
-        scopeId: scope,
-        invocationAttemptId: attempt
-      })
-    );
-  }
-  if (turn && input.conversationId?.trim()) {
-    candidates.push(
-      computeManualTurnDedupKey({
-        provider: input.provider,
-        role: input.role,
-        conversationId: input.conversationId.trim(),
-        canonicalTurnId: turn
-      })
-    );
+  for (const prov of providersToCheck) {
+    if (attempt && scope) {
+      candidates.push(
+        computeAppInvocationDedupKey({
+          provider: prov,
+          role: input.role,
+          scopeId: scope,
+          invocationAttemptId: attempt
+        })
+      );
+    }
+    if (turn && input.conversationId?.trim()) {
+      candidates.push(
+        computeManualTurnDedupKey({
+          provider: prov,
+          role: input.role,
+          conversationId: input.conversationId.trim(),
+          canonicalTurnId: turn
+        })
+      );
+    }
   }
   for (const key of candidates) {
     const seen = seenInvocationKeys.get(key);
     if (seen) {
+      const primaryKey = seen.primaryKey ?? key;
       const primary = seen.primaryKey ? seenInvocationKeys.get(seen.primaryKey) ?? seen : seen;
+      const entry = invocationEntryByDedupKey.get(primaryKey) ?? invocationEntryByDedupKey.get(key);
+      const entryMask = entry && entry.event.kind === 'invocation' ? eventEvidenceMask(entry.event) : 0;
       const state = primary.state;
       return {
         seen: true,
         state,
-        isTerminal: state === 'terminal' || state === 'failed' || state === 'stopped'
+        isTerminal: state === 'terminal' || state === 'failed' || state === 'stopped',
+        evidenceMask: ((primary.evidenceMask ?? 0) | (seen.evidenceMask ?? 0) | entryMask) & MAX_TELEMETRY_EVIDENCE_MASK
       };
     }
     const entry = invocationEntryByDedupKey.get(key);
@@ -2351,11 +2584,266 @@ export function lookupRetainedInvocationState(input: {
       return {
         seen: true,
         state,
-        isTerminal: state === 'terminal' || state === 'failed' || state === 'stopped'
+        isTerminal: state === 'terminal' || state === 'failed' || state === 'stopped',
+        evidenceMask: eventEvidenceMask(entry.event)
       };
     }
   }
-  return { seen: false, state: null, isTerminal: false };
+  return { seen: false, state: null, isTerminal: false, evidenceMask: 0 };
+}
+
+/**
+ * C02: Read-only causal inspection of an existing retained `canonicalTurnId` alias.
+ * Checks across all provider buckets so conflicting `(provider, workerId, scopeId, lineageCommandId, slotId)`
+ * observations NEVER merge into an unrelated retained canonical turn.
+ */
+export function inspectRetainedCanonicalTurnIdentity(input: {
+  role: TelemetryInvocationRole;
+  conversationId: string;
+  canonicalTurnId: string;
+  provider?: TelemetryProvider;
+  workerId?: string;
+  scopeId?: string;
+  lineageCommandId?: string;
+  slotId?: string;
+}):
+  | { status: 'match'; dedupKey: string; provider: TelemetryProvider; state: InvocationLifecycleState | null }
+  | { status: 'conflict' }
+  | { status: 'none' } {
+  const conv = input.conversationId.trim();
+  const turn = input.canonicalTurnId.trim();
+  if (!conv || !turn) return { status: 'none' };
+
+  const workerHash = input.workerId?.trim() ? hashTelemetryId('worker', input.workerId.trim()) : undefined;
+  const scopeHash = input.scopeId?.trim() ? hashTelemetryId('scope', input.scopeId.trim()) : undefined;
+  const cmdHash = input.lineageCommandId?.trim() ? hashTelemetryId('command', input.lineageCommandId.trim()) : undefined;
+  const slotHash = input.slotId?.trim() ? hashTelemetryId('slot', input.slotId.trim()) : undefined;
+  const reqProv: TelemetryProvider = input.provider ?? 'unknown';
+
+  const providersToScan: TelemetryProvider[] = ['gemini', 'chatgpt', 'local', 'unknown'];
+  const matches: Array<{ dedupKey: string; provider: TelemetryProvider; state: InvocationLifecycleState | null }> = [];
+  const seenPrimaryKeys = new Set<string>();
+  let sawConflict = false;
+
+  for (const prov of providersToScan) {
+    const aliasKey = computeManualTurnDedupKey({
+      provider: prov,
+      role: input.role,
+      conversationId: conv,
+      canonicalTurnId: turn
+    });
+    const seen = seenInvocationKeys.get(aliasKey);
+    const primaryKey = seen?.primaryKey ?? aliasKey;
+    const entry = invocationEntryByDedupKey.get(primaryKey) ?? invocationEntryByDedupKey.get(aliasKey);
+    if (!seen && (!entry || entry.event.kind !== 'invocation')) continue;
+    if (seenPrimaryKeys.has(primaryKey)) continue;
+    seenPrimaryKeys.add(primaryKey);
+
+    const ev = entry && entry.event.kind === 'invocation' ? entry.event : null;
+    const evProv: TelemetryProvider = ev?.provider ?? prov;
+    if (reqProv !== 'unknown' && evProv !== 'unknown' && evProv !== reqProv) {
+      sawConflict = true;
+      continue;
+    }
+    if (ev) {
+      if (workerHash && ev.workerIdHash && ev.workerIdHash !== workerHash) {
+        sawConflict = true;
+        continue;
+      }
+      if (scopeHash && ev.scopeIdHash && ev.scopeIdHash !== scopeHash) {
+        sawConflict = true;
+        continue;
+      }
+      if (cmdHash && ev.lineageCommandIdHash && ev.lineageCommandIdHash !== cmdHash) {
+        sawConflict = true;
+        continue;
+      }
+      if (slotHash && ev.slotIdHash && ev.slotIdHash !== slotHash) {
+        sawConflict = true;
+        continue;
+      }
+      if (reqProv === 'gemini' && slotHash && evProv !== 'gemini' && evProv !== 'unknown') {
+        sawConflict = true;
+        continue;
+      }
+      if (ev.slotIdHash && reqProv !== 'gemini' && reqProv !== 'unknown') {
+        sawConflict = true;
+        continue;
+      }
+    }
+    const primarySeen = seen?.primaryKey ? seenInvocationKeys.get(seen.primaryKey) ?? seen : seen;
+    matches.push({
+      dedupKey: primaryKey,
+      provider: evProv,
+      state: ev?.lifecycleState ?? primarySeen?.state ?? null
+    });
+  }
+
+  if (sawConflict || matches.length > 1) return { status: 'conflict' };
+  if (matches.length === 1) return { status: 'match', ...matches[0]! };
+  return { status: 'none' };
+}
+
+/**
+ * R03 / C02: Strict read-only lookup of a unique retained reviewer invocation matching exact
+ * causal identity (`conversationId`/`scopeId`, `workerId`, `lineageCommandId`, compatible `provider` & Gemini `slotId`).
+ * - Never selects the first candidate when multiple plausible matches exist (`status: 'ambiguous'`).
+ * - Rejects concrete scope/conversation, canonical-turn, provider, or Gemini slot conflicts (`status: 'conflict'`).
+ * - Requires positive causal scope/conversation match (never falls back to a unique record from a different scope).
+ */
+export function findUniqueRetainedReviewerByCausalIdentity(input: {
+  provider: TelemetryProvider;
+  workerId: string;
+  lineageCommandId: string;
+  conversationId: string;
+  scopeId?: string;
+  canonicalTurnId?: string;
+  slotId?: string;
+}):
+  | { status: 'unique'; dedupKey: string; provider: TelemetryProvider; state: InvocationLifecycleState | null }
+  | { status: 'ambiguous' }
+  | { status: 'conflict' }
+  | { status: 'none' } {
+  const cleanWorker = input.workerId.trim();
+  const cleanCmd = input.lineageCommandId.trim();
+  const cleanConv = input.conversationId.trim();
+  if (!cleanWorker || !cleanCmd || !cleanConv) return { status: 'none' };
+  const workerHash = hashTelemetryId('worker', cleanWorker);
+  const cmdHash = hashTelemetryId('command', cleanCmd);
+  const convHash = hashTelemetryId('conversation', cleanConv);
+  const scopeHash = hashTelemetryId('scope', input.scopeId?.trim() || cleanConv);
+  const turnHash = input.canonicalTurnId?.trim() ? hashTelemetryId('turn', input.canonicalTurnId.trim()) : undefined;
+  const slotHash = input.slotId?.trim() ? hashTelemetryId('slot', input.slotId.trim()) : undefined;
+
+  const matches: Array<{ dedupKey: string; provider: TelemetryProvider; state: InvocationLifecycleState | null }> = [];
+  let sawConflict = false;
+  for (const entry of eventEntries) {
+    if (entry.event.kind !== 'invocation') continue;
+    const ev = entry.event;
+    if (ev.role !== 'reviewer' || !ev.dedupKey) continue;
+    if (ev.workerIdHash !== workerHash || ev.lineageCommandIdHash !== cmdHash) continue;
+
+    // C02: Require exact causal scope/conversation match; reject wrong or missing scope.
+    if (ev.scopeIdHash && ev.scopeIdHash !== scopeHash) {
+      sawConflict = true;
+      continue;
+    }
+    if (ev.conversationIdHash && ev.conversationIdHash !== convHash) {
+      sawConflict = true;
+      continue;
+    }
+    if (ev.scopeIdHash !== scopeHash && ev.conversationIdHash !== convHash) {
+      sawConflict = true;
+      continue;
+    }
+    if (turnHash && ev.canonicalTurnIdHash && ev.canonicalTurnIdHash !== turnHash) {
+      sawConflict = true;
+      continue;
+    }
+
+    const evProv: TelemetryProvider = ev.provider ?? 'unknown';
+    if (input.provider !== 'unknown' && evProv !== 'unknown' && evProv !== input.provider) {
+      sawConflict = true;
+      continue;
+    }
+    if (slotHash && ev.slotIdHash && ev.slotIdHash !== slotHash) {
+      sawConflict = true;
+      continue;
+    }
+    if (input.provider === 'gemini' && slotHash && evProv !== 'gemini' && evProv !== 'unknown') {
+      sawConflict = true;
+      continue;
+    }
+    matches.push({ dedupKey: ev.dedupKey, provider: evProv, state: ev.lifecycleState ?? null });
+  }
+  if (matches.length > 1) return { status: 'ambiguous' };
+  if (sawConflict && matches.length === 0) return { status: 'conflict' };
+  if (matches.length === 1) {
+    return { status: 'unique', ...matches[0]! };
+  }
+  return { status: 'none' };
+}
+
+/**
+ * R03: Joins an observation (e.g. post-restart canonicalTurnId / observed model) directly onto
+ * an already-retained invocation `dedupKey` without creating a new invocation record.
+ */
+export function joinRetainedInvocationByDedupKey(input: {
+  dedupKey: string;
+  role: TelemetryInvocationRole;
+  provider?: TelemetryProvider;
+  conversationId: string;
+  canonicalTurnId?: string;
+  state?: InvocationLifecycleState;
+  observedModel?: string | null;
+  observedEffort?: string | null;
+  evidencedAcceptance?: boolean;
+  observedAt?: number;
+}): boolean {
+  const key = input.dedupKey.trim();
+  const conv = input.conversationId.trim();
+  if (!key || !conv) return false;
+  const referenceNow = normalizeNow(input.observedAt);
+  const existingEntry = invocationEntryByDedupKey.get(key);
+  const existingSeen = seenInvocationKeys.get(key);
+  if (!existingEntry && !existingSeen) return false;
+
+  const prov: TelemetryProvider =
+    input.provider ??
+    (existingEntry && existingEntry.event.kind === 'invocation' ? (existingEntry.event.provider ?? 'unknown') : 'unknown');
+  const cleanTurnId = input.canonicalTurnId?.trim() || undefined;
+  const turnAliasKey = cleanTurnId
+    ? computeManualTurnDedupKey({ provider: prov, role: input.role, conversationId: conv, canonicalTurnId: cleanTurnId })
+    : undefined;
+
+  let changed = false;
+  let mergedState: InvocationLifecycleState =
+    (existingEntry && existingEntry.event.kind === 'invocation' ? existingEntry.event.lifecycleState : existingSeen?.state) ??
+    input.state ??
+    'accepted';
+  let mergedMask =
+    (existingEntry && existingEntry.event.kind === 'invocation' ? eventEvidenceMask(existingEntry.event) : 0) |
+    (existingSeen?.evidenceMask ?? 0);
+
+  if (input.state) {
+    mergedState = mergeLifecycleState(mergedState, input.state);
+  }
+  if (input.evidencedAcceptance) {
+    mergedMask = (mergedMask | TELEMETRY_EVIDENCE_BIT.providerAccepted) & MAX_TELEMETRY_EVIDENCE_MASK;
+  }
+
+  if (existingEntry && existingEntry.event.kind === 'invocation') {
+    const obsModel = parseOptionalModelToken(input.observedModel);
+    const obsEffort = parseOptionalEffort(input.observedEffort);
+    const patch: TelemetryInvocationEvent = {
+      kind: 'invocation',
+      observedAt: referenceNow,
+      role: input.role,
+      provider: prov,
+      lifecycleState: mergedState,
+      ...(cleanTurnId ? { canonicalTurnIdHash: hashTelemetryId('turn', cleanTurnId) } : {}),
+      ...(obsModel.ok && obsModel.value ? { observedModel: obsModel.value } : {}),
+      ...(obsEffort.ok && obsEffort.value ? { observedEffort: obsEffort.value } : {}),
+      ...(input.evidencedAcceptance ? { evidencedAcceptance: true } : {})
+    };
+    const res = upsertInvocationEventInPlace(existingEntry, patch);
+    changed = res.changed || changed;
+    mergedState = res.event.lifecycleState ?? mergedState;
+    mergedMask = eventEvidenceMask(res.event);
+  }
+
+  const seenRes = upsertSeenInvocationKey(key, mergedState, referenceNow, undefined, mergedMask);
+  changed = seenRes.changed || changed;
+  if (turnAliasKey && turnAliasKey !== key) {
+    const aliasRes = upsertSeenInvocationKey(turnAliasKey, mergedState, referenceNow, key, mergedMask);
+    changed = aliasRes.changed || changed;
+  }
+  pruneAndEnforceBounds(referenceNow);
+  if (changed) {
+    currentRevision += 1;
+    scheduleBackgroundPersist();
+  }
+  return true;
 }
 
 /**
@@ -2681,6 +3169,7 @@ export function getTelemetryDurabilityStatus(): TelemetryDurabilityStatus {
   const pendingUnflushedCount = pendingMutations > 0 ? pendingMutations : (durablePending ? 1 : 0);
 
   const incompleteReasons: string[] = [];
+  if (!restored) incompleteReasons.push('telemetry_not_restored');
   if (persistenceFailureCount > 0) incompleteReasons.push('persistence_failures');
   if (pendingUnflushedCount > 0) incompleteReasons.push('unflushed_pending_writes');
   if (retries > 0) incompleteReasons.push('durable_write_retrying');
@@ -2696,6 +3185,7 @@ export function getTelemetryDurabilityStatus(): TelemetryDurabilityStatus {
   }
 
   return {
+    restored,
     normalFlushTargetMs: TELEMETRY_NORMAL_FLUSH_TARGET_MS,
     normalFlushTargetIsHardCrashBound: false,
     lastPersistedAt,
@@ -2757,6 +3247,54 @@ export function getTelemetryDedupStatus(now?: number): TelemetryDedupStatus {
     maxRetentionMs: MAX_RETENTION_MS,
     estimatedSerializedBytes: bytes
   };
+}
+
+function summarizeEvidence(events: ReadonlyArray<TelemetryEvent>): TelemetryEvidenceSummary {
+  const summary: TelemetryEvidenceSummary = {
+    nonMutuallyExclusive: true,
+    notProviderBillingUnits: true,
+    preDispatchCount: 0,
+    sendIntentCount: 0,
+    localDispatchCount: 0,
+    providerAcceptedWitnessedCount: 0,
+    uncertainOutcomeCount: 0,
+    terminalResultCount: 0,
+    legacyOrIncompleteCount: 0
+  };
+  for (const event of events) {
+    if (event.kind !== 'invocation') continue;
+    const isPreDispatch = event.lifecycleState === 'queued' || event.lifecycleState === 'claimed';
+    if (isPreDispatch) {
+      summary.preDispatchCount += 1;
+    }
+    let hasExplicitNonLegacyEvidence = false;
+    if (event.evidencedSendIntent === true) {
+      summary.sendIntentCount += 1;
+      hasExplicitNonLegacyEvidence = true;
+    }
+    if (event.evidencedLocalDispatch === true) {
+      summary.localDispatchCount += 1;
+      hasExplicitNonLegacyEvidence = true;
+    }
+    if (event.evidencedAcceptance === true) {
+      summary.providerAcceptedWitnessedCount += 1;
+      hasExplicitNonLegacyEvidence = true;
+    }
+    if (event.evidencedUncertain === true) {
+      summary.uncertainOutcomeCount += 1;
+      hasExplicitNonLegacyEvidence = true;
+    }
+    if (event.evidencedTerminal === true) {
+      summary.terminalResultCount += 1;
+      hasExplicitNonLegacyEvidence = true;
+    }
+    // Historical pre-N4 records lacking explicit evidence flags MUST remain classified as
+    // `legacyOrIncomplete` and are NEVER retroactively promoted to `providerAcceptedWitnessedCount`.
+    if (event.legacyOrIncomplete === true || (!isPreDispatch && !hasExplicitNonLegacyEvidence)) {
+      summary.legacyOrIncompleteCount += 1;
+    }
+  }
+  return summary;
 }
 
 /** Returns observation-only breakdown of retained unique invocations by lifecycle state, role, origin, and configured vs observed model/effort. */
@@ -2839,6 +3377,7 @@ export function getInvocationLifecycleSummary(now?: number): TelemetryInvocation
     byConfiguredEffort,
     byObservedEffort,
     decisionCounts: summarizeDecisionCounts(decisions),
+    evidenceSummary: summarizeEvidence(store.events),
     dedup: {
       retainedSeenKeysCount: seenInvocationKeys.size,
       dedupHorizonTruncated,
@@ -2986,6 +3525,8 @@ export function telemetrySummary(now?: number): TelemetrySummary {
     claimedCount,
     decisionCounts: summarizeDecisionCounts(decisions),
     invocations,
+    evidenceSummary: summarizeEvidence(store.events),
+    durability: getTelemetryDurabilityStatus(),
     localVolume,
     lifecycle,
     completionLatencyMs: {
@@ -3105,10 +3646,23 @@ export async function restoreTelemetryObserver(now?: number): Promise<TelemetryS
               const existingEntry = invocationEntryByDedupKey.get(ev.dedupKey);
               if (existingEntry) {
                 upsertInvocationEventInPlace(existingEntry, ev);
-                upsertSeenInvocationKey(ev.dedupKey, existingEntry.event.kind === 'invocation' ? (existingEntry.event.lifecycleState ?? 'unknown') : 'unknown', ev.updatedAt ?? ev.observedAt);
+                const mergedEv = existingEntry.event as TelemetryInvocationEvent;
+                upsertSeenInvocationKey(
+                  ev.dedupKey,
+                  mergedEv.lifecycleState ?? 'unknown',
+                  ev.updatedAt ?? ev.observedAt,
+                  undefined,
+                  eventEvidenceMask(mergedEv)
+                );
               } else {
                 insertEventEntry(ev);
-                upsertSeenInvocationKey(ev.dedupKey, ev.lifecycleState ?? 'unknown', ev.updatedAt ?? ev.observedAt);
+                upsertSeenInvocationKey(
+                  ev.dedupKey,
+                  ev.lifecycleState ?? 'unknown',
+                  ev.updatedAt ?? ev.observedAt,
+                  undefined,
+                  eventEvidenceMask(ev)
+                );
               }
             } else {
               insertEventEntry(ev);
@@ -3169,13 +3723,33 @@ export async function restoreTelemetryObserver(now?: number): Promise<TelemetryS
             }
             const t = clampObservedTimestamp(parsed.data.t, referenceNow);
             if (t < cutoff) continue;
-            upsertSeenInvocationKey(parsed.data.k, parsed.data.s, t, parsed.data.p);
+            const restoredMask = parsed.data.e ?? 0;
+            upsertSeenInvocationKey(parsed.data.k, parsed.data.s, t, parsed.data.p, restoredMask);
+            const primaryTargetKey = parsed.data.p && parsed.data.p !== parsed.data.k ? parsed.data.p : parsed.data.k;
+            const syncedEntry = invocationEntryByDedupKey.get(primaryTargetKey);
+            if (syncedEntry && syncedEntry.event.kind === 'invocation') {
+              if (restoredMask !== 0 && applyEvidenceMaskToEvent(syncedEntry.event, restoredMask)) {
+                const nextBytes = measureBytes(syncedEntry.event);
+                totalEventBytes = Math.max(0, totalEventBytes - syncedEntry.bytes + nextBytes);
+                syncedEntry.bytes = nextBytes;
+              }
+              const unifiedMask = eventEvidenceMask(syncedEntry.event);
+              if (unifiedMask !== 0) {
+                upsertSeenInvocationKey(parsed.data.k, syncedEntry.event.lifecycleState ?? parsed.data.s, t, parsed.data.p, unifiedMask);
+                if (primaryTargetKey !== parsed.data.k) {
+                  upsertSeenInvocationKey(primaryTargetKey, syncedEntry.event.lifecycleState ?? parsed.data.s, t, undefined, unifiedMask);
+                }
+              }
+            }
             if (parsed.data.p && parsed.data.p !== parsed.data.k) {
               const aliasEntry = invocationEntryByDedupKey.get(parsed.data.k);
               const primaryEntry = invocationEntryByDedupKey.get(parsed.data.p);
               if (aliasEntry && primaryEntry && aliasEntry !== primaryEntry) {
                 upsertInvocationEventInPlace(primaryEntry, aliasEntry.event as TelemetryInvocationEvent);
                 removeEventEntry(aliasEntry);
+                const unifiedMask = eventEvidenceMask(primaryEntry.event as TelemetryInvocationEvent);
+                upsertSeenInvocationKey(parsed.data.p, (primaryEntry.event as TelemetryInvocationEvent).lifecycleState ?? parsed.data.s, t, undefined, unifiedMask);
+                upsertSeenInvocationKey(parsed.data.k, (primaryEntry.event as TelemetryInvocationEvent).lifecycleState ?? parsed.data.s, t, parsed.data.p, unifiedMask);
               }
             }
             restoredKeys++;

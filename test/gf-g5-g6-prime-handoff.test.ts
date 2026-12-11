@@ -797,13 +797,26 @@ describe('Stage 2 Step 3.1 (G5 & G6 Multi-Backend / Preset Confirmation & Prime 
         events: [{ kind: 'chat_error', time: Date.now(), text: "You've reached your usage limit.", reason: 'gemini_quota_exhausted', blocking: true, recoverable: false }]
       }
     });
-    await vi.waitFor(() => expect(continuationForSession(session.id)?.automatic).toBe(true), { timeout: 5000 });
+    await vi.waitFor(() => {
+      expect(continuationForSession(session.id)?.automatic).toBe(true);
+      expect(pendingCommands().find(cmd => cmd.what === `resume:${session.id}`)).toBeTruthy();
+    }, { timeout: 5000 });
     const autoCont = continuationForSession(session.id)!;
     const autoCmd = pendingCommands().find(cmd => cmd.what === `resume:${session.id}`)!;
     expect(autoCmd).toBeTruthy();
 
     // Manual switch while auto continuation is STILL UNDISPATCHED supersedes it and increments intentRevision.
-    await switchGeminiAndResume(session.id, slotC);
+    const switchFailure = await vi.waitFor(async () => {
+      try {
+        await switchGeminiAndResume(session.id, slotC);
+        return null;
+      } catch (error) {
+        if (error instanceof Error && error.message === 'gemini_switch_in_progress') throw error;
+        // Return other failures so waitFor cannot retry them.
+        return { error };
+      }
+    }, { timeout: 5000, interval: 25 });
+    if (switchFailure) throw switchFailure.error;
     const manualCont = continuationForSession(session.id)!;
     expect(manualCont.token).not.toBe(autoCont.token);
     expect(manualCont.automatic).toBe(false);

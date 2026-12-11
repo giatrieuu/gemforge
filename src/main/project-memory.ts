@@ -198,8 +198,7 @@ export function formatProjectMemoryPrompt(content: string, exists: boolean): str
   if (!exists || body === '') {
     return [
       `## Project memory (${PROJECT_MEMORY_VIRTUAL_PATH})`,
-      'This project has no memory yet. When you learn a durable repo convention (build/test commands, layout, gotchas) that AGENTS.md does not already say,',
-      `record it with apply_patch (*** Add File: ${PROJECT_MEMORY_VIRTUAL_PATH}). ${rules}`
+      `This project has no memory yet. Record durable repo conventions via apply_patch (*** Add File: ${PROJECT_MEMORY_VIRTUAL_PATH}). Under ${MAX_PROJECT_MEMORY_BYTES / 1024} KB; concise/current, no secrets or AGENTS.md repeats.`
     ].join('\n');
   }
   const clipped = body.length > MAX_PROJECT_MEMORY_PROMPT_CHARS

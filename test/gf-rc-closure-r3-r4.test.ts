@@ -1730,6 +1730,8 @@ describe('R3.3 & R3.4 — Per-Invocation Lifecycle Telemetry & Combined Storage 
           role: 'worker',
           provider: 'chatgpt',
           state: 'starting',
+          assignmentSeq: 1,
+          activeCommandId: 'cmd-rev-w1-1',
           model: model ?? 'gpt-6-thinking',
           reasoningEffort: 'xhigh',
           result: null
@@ -1754,8 +1756,14 @@ describe('R3.3 & R3.4 — Per-Invocation Lifecycle Telemetry & Combined Storage 
     expect(afterSpawn.byState.accepted).toBe(0);
     expect(afterSpawn.byRole.reviewer).toBe(0);
 
-    // Observable active worker progress transitions queued -> accepted:
+    // R03: Bare `state: 'active'` alone MUST NOT certify provider acceptance on polling:
     reviewerInfo = { ...reviewerInfo, state: 'active' };
+    expect(reviewForDraft(conv, 't-gj-1', reviewDeps)).toEqual({ pending: true });
+    expect(getInvocationLifecycleSummary().byState.queued).toBe(1);
+    expect(getInvocationLifecycleSummary().byState.accepted).toBe(0);
+
+    // Positive current-assignment acceptance proof transitions queued -> accepted:
+    reviewerInfo = { ...reviewerInfo, lastRevivalCommandId: 'cmd-rev-w1-1' };
     expect(reviewForDraft(conv, 't-gj-1', reviewDeps)).toEqual({ pending: true });
     const afterAccepted = getInvocationLifecycleSummary();
     expect(afterAccepted.byState.queued).toBe(0);

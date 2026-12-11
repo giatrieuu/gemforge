@@ -945,10 +945,12 @@ describe('Wave 3 Track 3 — CLF_DOM.dispose() & stripAssistantHiddenPrefix with
       </body></html>`,
       { url: 'https://gemini.google.com/app/0123456789abcdef', runScripts: 'outside-only' }
     );
-    const disconnects: number[] = [];
+    const disconnects: SpyObserver[] = [];
+    const observers: SpyObserver[] = [];
     class SpyObserver {
+      constructor() { observers.push(this); }
       observe() { /* noop */ }
-      disconnect() { disconnects.push(1); }
+      disconnect() { disconnects.push(this); }
       takeRecords() { return []; }
     }
     (dom.window as unknown as Record<string, unknown>).MutationObserver = SpyObserver;
@@ -966,13 +968,20 @@ describe('Wave 3 Track 3 — CLF_DOM.dispose() & stripAssistantHiddenPrefix with
     // Even when cloneNode is unavailable (direct stripAssistantHiddenPrefix fallback), hidden.innerText is never read
     const md = dom.window.document.querySelector('.markdown')!;
     Object.defineProperty(md, 'cloneNode', { value: undefined, configurable: true });
+    const initialObservers = [...observers];
+    expect(initialObservers).toHaveLength(2); // Gemini text cache and shared DOM epoch.
     clfDom.dispose();
+    expect(disconnects).toEqual(initialObservers);
     expect(clfDom.messages().map(m => m.text)).toEqual(['Hello world']);
     expect(innerTextSpy).not.toHaveBeenCalled();
 
-    // Dispose disconnects geminiTurnTextObserver once cleanly and is idempotent
+    // A read after disposal can lazily recreate the shared epoch observer, not
+    // the disposed Gemini text observer. Every instance must disconnect once.
+    expect(observers).toHaveLength(3);
     clfDom.dispose();
-    expect(disconnects).toHaveLength(1);
+    clfDom.dispose();
+    expect(disconnects).toEqual(observers);
+    expect(new Set(disconnects).size).toBe(3);
     dom.window.close();
   });
 
@@ -985,10 +994,12 @@ describe('Wave 3 Track 3 — CLF_DOM.dispose() & stripAssistantHiddenPrefix with
       </body></html>`,
       { url: 'https://chatgpt.com/c/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', runScripts: 'outside-only' }
     );
-    const disconnects: number[] = [];
+    const disconnects: SpyObserver[] = [];
+    const observers: SpyObserver[] = [];
     class SpyObserver {
+      constructor() { observers.push(this); }
       observe() { /* noop */ }
-      disconnect() { disconnects.push(1); }
+      disconnect() { disconnects.push(this); }
       takeRecords() { return []; }
     }
     (dom.window as unknown as Record<string, unknown>).MutationObserver = SpyObserver;
@@ -996,16 +1007,18 @@ describe('Wave 3 Track 3 — CLF_DOM.dispose() & stripAssistantHiddenPrefix with
     const clfDom = (dom.window as unknown as { CLF_DOM: { messages: () => Array<{ text: string }>; dispose: () => void } }).CLF_DOM;
 
     expect(clfDom.messages().map(m => m.text)).toEqual(['Hi']);
+    expect(observers).toHaveLength(2); // Section cache and shared DOM epoch.
     clfDom.dispose();
     clfDom.dispose();
-    expect(disconnects).toHaveLength(1);
+    expect(disconnects).toHaveLength(2);
+    expect(new Set(disconnects)).toEqual(new Set(observers));
     dom.window.close();
   });
 
   it('wires content.js status source, Gemini observer skips, hidden-tab guards, and CLF_DOM.dispose cleanup', () => {
     expect(contentSource).toContain("ask({ type: 'status', source: 'content' })");
-    expect(contentSource).toContain('if (!isGeminiProvider()) watchToolRows();');
-    expect(contentSource).toContain('if (!isGeminiProvider()) every(PROJECT_LIST_MS, reportProjectList);');
+    expect(contentSource.includes('if (!isGeminiProvider() && !isGeminiUsagePage()) watchToolRows();')).toBe(true);
+    expect(contentSource.includes('if (!isGeminiProvider() && !isGeminiUsagePage()) every(PROJECT_LIST_MS, reportProjectList);')).toBe(true);
     expect(contentSource).toContain('rememberCleanup(() => { CLF_DOM.dispose?.(); });');
     expect(contentSource).toContain('const THEME_SYNC_MS = 15_000;');
     expect(contentSource).toContain('const HIDDEN_VISUAL_MS = 5_000;');
@@ -1084,25 +1097,32 @@ describe('Wave 3.1 — Gemini perf, attachmentHost, ChatGPT worker receipt & fib
     let sendObserverCount = 0;
     let sendObserverDisconnects = 0;
     const activeCbs = new Set<() => void>();
-    class CountingObserver {
+    const NativeObserver = dom.window.MutationObserver;
+    class CountingObserver extends NativeObserver {
       private cb: () => void;
       private isSend = false;
-      constructor(cb: () => void) { this.cb = cb; }
-      observe(_target: Node, opts: Record<string, unknown>) {
-        observedOpts.push(opts);
-        if (!('attributeFilter' in opts)) {
+      constructor(cb: MutationCallback) {
+        super(cb);
+        this.cb = () => cb([], this);
+      }
+      override observe(target: Node, opts: MutationObserverInit) {
+        observedOpts.push({ ...opts });
+        // The shared DOM epoch observer intentionally watches all attributes.
+        // Let its native records invalidate caches; count only the receipt observer.
+        if (opts.attributes !== true && !('attributeFilter' in opts)) {
           this.isSend = true;
           sendObserverCount++;
           activeCbs.add(this.cb);
         }
+        super.observe(target, opts);
       }
-      disconnect() {
+      override disconnect() {
+        super.disconnect();
         if (this.isSend) {
           sendObserverDisconnects++;
           activeCbs.delete(this.cb);
         }
       }
-      takeRecords() { return []; }
     }
     (dom.window as unknown as Record<string, unknown>).MutationObserver = CountingObserver;
     dom.window.eval(chatgptDomSource);
@@ -1136,7 +1156,9 @@ describe('Wave 3.1 — Gemini perf, attachmentHost, ChatGPT worker receipt & fib
     expect(oldTextSpy).not.toHaveBeenCalled();
     expect(sendObserverCount).toBe(1);
     expect(sendObserverDisconnects).toBe(1);
-    expect(observedOpts.at(-1)?.attributes).toBeUndefined();
+    expect(observedOpts.filter(opts => opts.attributes !== true)).toEqual([
+      { subtree: true, childList: true, characterData: true }
+    ]);
 
     // clf-fiber-ask listener replies before dispose() and is removed on dispose()
     const replies: Array<{ nonce?: string }> = [];

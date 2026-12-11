@@ -2541,8 +2541,11 @@ async function cancelBarrierUnlocked(
   conversationId: string,
   kind: 'cancel_wait' | 'cancel_delivery' | 'compact_handoff' | 'user_interjection' | 'stop',
   reason: string,
-  options?: { allowDismissUnknown?: boolean }
+  options?: { allowDismissUnknown?: boolean; ownerCurrent?: () => boolean }
 ): Promise<{ cancelled: boolean; barrierId?: string; preservedReports: number; blockedByPhase?: DurableBarrierPhase }> {
+  if (options?.ownerCurrent && !options.ownerCurrent()) {
+    return { cancelled: false, preservedReports: 0 };
+  }
   const barrier = activeBarriers.get(key);
   if (!barrier || barrier.conversationId !== conversationId) {
     return { cancelled: false, preservedReports: 0 };
@@ -2740,12 +2743,19 @@ async function cancelBarrierUnlocked(
     }
   }
 
+  if (options?.ownerCurrent && !options.ownerCurrent()) {
+    return { cancelled: false, barrierId: barrier.barrierId, preservedReports };
+  }
   try {
-    await mutateBarrierTransaction('cancellation', (draftMap) => {
+    const deleted = await mutateBarrierTransaction('cancellation', (draftMap) => {
+      if (options?.ownerCurrent && !options.ownerCurrent()) return { write: false, result: false };
       if (!draftMap.has(barrier.key)) return { write: false, result: false };
       draftMap.delete(barrier.key);
       return { write: true, result: true };
     });
+    if (!deleted && options?.ownerCurrent && !options.ownerCurrent()) {
+      return { cancelled: false, barrierId: barrier.barrierId, preservedReports };
+    }
   } catch (err) {
     logWarn(`barrier: cancellation sidecar cleanup deferred for ${barrier.barrierId}: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -2761,8 +2771,9 @@ export async function cancelBarrierForConversationNow(
   conversationId: string,
   kind: 'cancel_wait' | 'cancel_delivery' | 'compact_handoff' | 'user_interjection' | 'stop',
   reason: string,
-  options?: { allowDismissUnknown?: boolean }
+  options?: { allowDismissUnknown?: boolean; ownerCurrent?: () => boolean }
 ): Promise<{ cancelled: boolean; barrierId?: string; preservedReports: number; blockedByPhase?: DurableBarrierPhase }> {
+  if (options?.ownerCurrent && !options.ownerCurrent()) return { cancelled: false, preservedReports: 0 };
   const initial = getBarrierForConversation(conversationId);
   if (!initial) return { cancelled: false, preservedReports: 0 };
   return withBarrierOpFence(initial.key, () =>

@@ -2471,7 +2471,13 @@ describe('Gate FP-C (LC-04 / FP-03): Honest Invocation Lifecycle, Lineage, Dedup
       },
       wake: async () => {
         wokeCount += 1;
-        reviewerInfo = { ...reviewerInfo, state: 'starting', result: null };
+        reviewerInfo = {
+          ...reviewerInfo,
+          state: 'starting',
+          assignmentSeq: 2,
+          activeCommandId: 'cmd-rev-c5-2',
+          result: null
+        };
       },
       cancel: async () => undefined,
       now: () => (nowVal += 500),
@@ -2507,7 +2513,16 @@ describe('Gate FP-C (LC-04 / FP-03): Honest Invocation Lifecycle, Lineage, Dedup
     expect(sum.byState.accepted).toBe(0);
     expect(sum.byRole.reviewer).toBe(1); // still only turn 1!
 
+    // R03: Bare `state: 'active'` alone MUST NOT certify provider acceptance on polling:
     reviewerInfo = { ...reviewerInfo, state: 'active' };
+    expect(reviewForDraft(conv, 't-rev-2', deps)).toEqual({ pending: true });
+    sum = getInvocationLifecycleSummary();
+    expect(sum.byState.queued).toBe(1);
+    expect(sum.byState.accepted).toBe(0);
+    expect(sum.byRole.reviewer).toBe(1);
+
+    // Positive current-assignment acceptance proof (`lastRevivalCommandId === activeCommandId`) transitions queued -> accepted:
+    reviewerInfo = { ...reviewerInfo, lastRevivalCommandId: 'cmd-rev-c5-2' };
     expect(reviewForDraft(conv, 't-rev-2', deps)).toEqual({ pending: true });
     sum = getInvocationLifecycleSummary();
     expect(sum.byState.queued).toBe(0);
@@ -2774,7 +2789,8 @@ describe('Gate FP-C (LC-04 / FP-03): Honest Invocation Lifecycle, Lineage, Dedup
     expect(observeReviewerAccepted(convStop, 'rev-c9')).toBe(true);
     await cancelStepReview(convStop, reviewDeps);
 
-    // 3. `unknown` outcome (and monotonic check: unknown cannot regress to dispatched/accepted)
+    // 3. `unknown` outcome (monotonic check: unknown cannot regress to pre-acceptance `dispatched`;
+    //    N4-T3 / A02 explicitly permits late exact `accepted` to resolve `unknown`, while `stopped`/`failed`/`terminal` never regress)
     recordInvocationLifecycle({
       role: 'prime',
       provider: 'gemini',
@@ -2788,7 +2804,7 @@ describe('Gate FP-C (LC-04 / FP-03): Honest Invocation Lifecycle, Lineage, Dedup
       provider: 'gemini',
       scopeId: 'conv-unk-9',
       invocationAttemptId: 'att-unk-9',
-      state: 'accepted',
+      state: 'dispatched',
       observedAt: t0 + 100
     }, t0 + 100);
     expect(regressed?.lifecycleState).toBe('unknown');
@@ -5146,7 +5162,7 @@ describe('Red-Team Audit Regression Locks (RT-P0-1 .. RT-P3-3)', () => {
       byState: { terminal: 1 }
     });
 
-    // Case B: ChatGPT Goal send (direct legacy ready ack without armed intent, matching `draftMeta.stage === 'ready'`)
+    // Case B: ChatGPT Goal send (positive `sent: true` confirms Send per C01; unarmed omitted-sent ACK no longer fabricates app provenance)
     const convChatGpt = randomUUID();
     const gptGoal = await readyTemplateGoalDraft(convChatGpt, 'chatgpt', 't-p33-c-0', { clientId: '109' });
     resetTelemetryObserverForTests();
@@ -5159,6 +5175,7 @@ describe('Red-Team Audit Regression Locks (RT-P0-1 .. RT-P3-3)', () => {
         token: gptGoal.draft.token,
         clientId: gptGoal.clientId,
         provider: 'chatgpt',
+        sent: true,
         reply: gptGoal.draft.reply
       },
       boot.headers

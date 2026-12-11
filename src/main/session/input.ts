@@ -120,6 +120,8 @@ const entrySchema = inputArgs.extend({
   /** Shared unfinished-response fallback belongs to this question in every mode. */
   /** An automatic Continue the app sent on as an ordinary message (`continueAsOrdinaryMessage`). */
   continuedFrom: z.literal('recovery').optional(),
+  /** Original exact recovery turn survives conversion to an ordinary message. Legacy unbound rows stay unbound. */
+  continuedRecoverySource: z.object({ conversationId: z.string().min(1).max(256), turnId: z.string().min(1).max(256) }).strict().optional(),
   /**
    * A new chat's tab vanished before anything reached it, and a fresh one was opened this often (max 2).
    * A damaged count reads as used up: it must never make the outbox unreadable, nor grant more tabs.
@@ -2384,6 +2386,53 @@ export function withdrawOwnContinuesAfterStop(sessionId: string, turnId: string)
   });
 }
 
+/** STOP cleanup is scoped to one durable source turn. Ambiguous custody remains pending. */
+export function withdrawContinuesAfterStop(sessionId: string, conversationId: string, turnId: string,
+  ownerCurrent: () => boolean, options?: { onWithdrawn?: (count: number) => void }): Promise<boolean> {
+  return serial(async () => {
+    if (!sessionId || !conversationId || !turnId || !ownerCurrent()) return false;
+    const current = await load();
+    if (!ownerCurrent()) return false;
+    let complete = true;
+    let changedCount = 0;
+    const next = current.map(row => {
+      if (row.sessionId !== sessionId ||
+          !(row.silenceBoundary || row.completedTurnId || row.recovery || row.continuedFrom === 'recovery' || row.purpose === 'rotation')) return row;
+      const proof = deliveryProof(row);
+      if (proof === 'sent' || proof === 'not_sent') return row;
+      // These are source identifiers, not delivery receipts. Do not manufacture a turn from
+      // an old recovery's questionId, episode, current chat, or the latest session snapshot.
+      const refs = [row.silenceBoundary, row.queuedTurn, row.continuedRecoverySource,
+        row.completedTurnId ? { conversationId: row.conversationId, turnId: row.completedTurnId } : undefined]
+        .filter(ref => ref !== undefined);
+      const matches = refs.some(ref => ref.conversationId === conversationId && ref.turnId === turnId);
+      if (!matches && refs.length && refs.every(ref => ref.conversationId && ref.turnId &&
+          (ref.conversationId !== conversationId || ref.turnId !== turnId))) return row;
+      if (!matches && !refs.length && row.conversationId && row.conversationId !== conversationId) return row;
+      if (!matches || refs.some(ref => ref.conversationId !== conversationId || ref.turnId !== turnId) ||
+          (row.conversationId !== null && row.conversationId !== conversationId) ||
+          proof !== 'pending' || !neverAuthorized(row) ||
+          !(row.state === 'queued' || row.state === 'browser') ||
+          (row.recovery && row.recovery.phase !== 'ready')) {
+        complete = false;
+        return row;
+      }
+      changedCount += 1;
+      if (row.continuedFrom === 'recovery' || row.purpose === 'rotation') {
+        return { ...row, state: 'cancelled' as const, owner: null, error: 'Automatic Continue cancelled: you pressed Stop.' };
+      }
+      return withoutSilenceClaim(row);
+    });
+    if (!ownerCurrent()) return false;
+    // If authority expires during a started durable write, retain that exact retirement, but
+    // never acknowledge completion until a later authorized retry sees the committed state.
+    if (changedCount > 0) await commit(next);
+    const ok = ownerCurrent() && complete;
+    if (ok) options?.onWithdrawn?.(changedCount);
+    return ok;
+  });
+}
+
 /** New work revokes an unspent ticket. Authorized sends retain custody until their exact receipt/failure. */
 export function revokeSilenceInputs(sessionId: string): Promise<void> {
   return serial(async () => {
@@ -2584,7 +2633,8 @@ export function continueAsOrdinaryMessage(id: string, why: string, minAgeMs = 0,
     const gated = lastGate?.(session.conversationId);
     if (gated) return { refused: gated };
     const { recovery: _recovery, silenceBoundary: _boundary, pickupRecovery: _pickup, requestedMode: _requested, ...rest } = row;
-    const ordinary: InputEntry = { ...rest, mode: 'auto', dueAt: Date.now(), continuedFrom: 'recovery', continuesQuestionId: row.recovery.questionId };
+    const ordinary: InputEntry = { ...rest, mode: 'auto', dueAt: Date.now(), continuedFrom: 'recovery', continuesQuestionId: row.recovery.questionId,
+      ...(row.silenceBoundary ? { continuedRecoverySource: { conversationId: row.silenceBoundary.conversationId, turnId: row.silenceBoundary.turnId } } : {}) };
     await commit(current.map(entry => entry === row ? ordinary : entry));
     logInfo(`input ${id}: no page took the automatic Continue (${why}); sending it as an ordinary message — the chat's latest question is still the one it continues and nothing runs`);
     return { row: ordinary };

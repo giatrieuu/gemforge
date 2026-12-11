@@ -1,6 +1,8 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { JSDOM } from 'jsdom';
+import { marked } from 'marked';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { modelSelectionDiagnostic } from '../src/shared/model-selection-diagnostic.js';
 import { prependUserPrompt } from '../src/shared/user-prompt.js';
@@ -8,6 +10,156 @@ import { prependUserPrompt } from '../src/shared/user-prompt.js';
 let domSource = '';
 beforeAll(async () => {
   domSource = await fs.readFile(path.join(process.cwd(), 'extension', 'chatgpt-dom.js'), 'utf8');
+});
+
+describe('Gemini assistant Markdown serialization (real DOM)', () => {
+  function withAssistant(body: string, check: (dom: any, response: Element, win: any) => void) {
+    const page = new JSDOM(
+      '<user-query><div class="query-text">User <strong>literal</strong> <code>x</code></div></user-query>' +
+      '<model-response><message-content>' + body + '</message-content></model-response>',
+      { url: 'https://gemini.google.com/app/4f8a9b2c1d3e5f60', runScripts: 'outside-only' }
+    );
+    const win = page.window;
+    try {
+      win.eval(domSource);
+      const dom = (win as any).CLF_DOM;
+      try { check(dom, win.document.querySelector('model-response')!, win); }
+      finally { dom.dispose(); }
+    } finally { win.close(); }
+  }
+
+  const assistantText = (dom: any) => dom.messages().find((row: any) => row.role === 'assistant')?.text as string;
+  const nativeCode = (language: string, body: string) =>
+    '<code-block><div class="code-block-decoration"><span>' + language +
+    '</span><button>Copy</button><button>Download</button></div><pre><code class="code-container formatted">' +
+    body + '</code></pre></code-block>';
+
+  it('preserves the native Angular code body in messages and the Fiber timeline without changing user text', () => {
+    const body = 'export function createRng() {\n  let state = 1;\n}';
+    const expected = '```javascript\n' + body + '\n```';
+    withAssistant('<div class="markdown">' + nativeCode('JavaScript', body) + '</div>', (dom, _response, win) => {
+      expect(assistantText(dom)).toBe(expected);
+      expect(dom.messages().find((row: any) => row.role === 'user')?.text).toBe('User literal x');
+      const replies: any[] = [];
+      win.postMessage = (data: unknown) => replies.push(data);
+      win.dispatchEvent(new win.MessageEvent('message', {
+        source: win, origin: win.location.origin, data: { source: 'clf-fiber-ask', nonce: 'markdown-scan' }
+      }));
+      const reply = replies.find(row => row.source === 'clf-fiber-reply');
+      expect(reply?.turns?.flatMap((turn: any) => turn.messages)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ role: 'assistant', rawText: expected }),
+        expect.objectContaining({ role: 'user', rawText: 'User literal x' })
+      ]));
+    });
+  });
+
+  it('uses longer fences and inline delimiters and preserves tabs, NBSP and blank lines inside code', () => {
+    const body = 'const marker = "```";\n\n\n\tlet x = "a\u00a0b";\n';
+    withAssistant('<p>Inline <code>`x`</code></p><pre><code class="language-TypeScript">' + body + '</code></pre>', dom => {
+      expect(assistantText(dom)).toBe('Inline `` `x` ``\n\n````typescript\n' + body.slice(0, -1) + '\n````');
+    });
+    withAssistant(nativeCode('JavaScript', body), dom => {
+      expect(assistantText(dom)).toBe('````javascript\n' + body.slice(0, -1) + '\n````');
+    });
+  });
+
+  it('keeps mixed nested lists, paragraphs, code, emphasis, headings, tables, quotes and safe links as Markdown', () => {
+    withAssistant(
+      '<div class="markdown"><h2>Plan</h2><ul><li><p><strong>First</strong> <code>rng()</code></p>' +
+      '<ol><li>Nested<ul><li><em>deep</em></li></ul></li><li>Next</li></ol>' +
+      '<p>Second paragraph</p>' + nativeCode('JavaScript', 'if (ok) {\n  run();\n}') +
+      '</li><li><s>Old</s> <b>new</b> <i>idea</i> <del>removed</del></li></ul>' +
+      '<blockquote><p>Quote<br>next line</p><p>Another</p></blockquote><hr>' +
+      '<table><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody><tr><td>A | B</td><td><code>x</code></td></tr></tbody></table>' +
+      '<p><a href="https://example.com/docs">Docs</a> <a href="http://example.com/">HTTP</a> ' +
+      '<a href="mailto:team@example.com">Mail</a> <a href="javascript:alert(1)">Unsafe</a></p></div>',
+      dom => {
+        const text = assistantText(dom);
+        expect(text).toContain('## Plan\n\n- **First** `rng()`\n  1. Nested\n     - *deep*\n  1. Next');
+        expect(text).toContain('\n\n  Second paragraph\n\n    ```javascript\n    if (ok) {\n      run();\n    }\n    ```\n- ~~Old~~ **new** *idea* ~~removed~~');
+        expect(text).toContain('> Quote\n> next line\n>\n> Another\n\n---');
+        expect(text).toContain('| Key | Value |\n| --- | --- |\n| A \\| B | `x` |');
+        expect(text).toContain('[Docs](https://example.com/docs) [HTTP](http://example.com/) [Mail](mailto:team@example.com) Unsafe');
+        expect(text).not.toContain('javascript:');
+        expect(text).not.toMatch(/\n{3,}/);
+        const rendered = new JSDOM(marked.parse(text, { async: false }));
+        try {
+          const doc = rendered.window.document;
+          expect(doc.querySelector('ul > li > ol > li > ul > li')?.textContent).toBe('deep');
+          expect(doc.querySelector('ul > li pre code')?.textContent).toBe('if (ok) {\n  run();\n}\n');
+          expect(doc.querySelector('table tbody td')?.textContent).toBe('A | B');
+        } finally { rendered.window.close(); }
+      }
+    );
+  });
+
+  it('omits Gemini speaker, citation and toolbar chrome without deleting visible authored words', () => {
+    withAssistant('<h2 class="cdk-visually-hidden">Gemini said</h2><div class="markdown">' +
+      '<p><span class="sr-only">Gemini said</span>Gemini said <strong>hello</strong>' +
+      '<source-footnote>citation</source-footnote><sup class="citation">1</sup></p>' +
+      '<sources-carousel>sources</sources-carousel><sources-carousel-inline>carousel</sources-carousel-inline>' +
+      '<fact-check-tooltip>fact check</fact-check-tooltip><button>Copy</button><svg><text>icon</text></svg>' +
+      '<style>style noise</style><script>script noise</script><noscript>noscript noise</noscript>' +
+      '<template>template noise</template><mat-icon>download</mat-icon>' +
+      '<div class="buttons">buttons noise</div><div class="code-block-decoration">decoration</div></div>',
+      dom => expect(assistantText(dom)).toBe('Gemini said **hello**'));
+  });
+
+  it('keeps actual MCP code bodies identical and the production text/DOM parser deduplicates them', async () => {
+    const content = await fs.readFile(path.join(process.cwd(), 'extension', 'content.js'), 'utf8');
+    const start = content.indexOf('  function parseGeminiMcpFences(');
+    const end = content.indexOf('  const GEMINI_BOUND_CALL_ID_PREFIX', start);
+    const limit = content.match(/const GEMINI_MCP_MAX_CALLS = \d+;/)?.[0];
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    expect(limit).toBeTruthy();
+    const top = '{\n  "cos_mcp":true,"surface":"core","name":"read","arguments":{}\n}';
+    const nested = '{\n  "cos_mcp":true,"surface":"core","name":"list_files","arguments":{}\n}';
+    withAssistant('<div class="markdown"><div class="markdown">' + nativeCode('JSON', top) +
+      '</div><ul><li>Nested call' + nativeCode('JSON', nested) + '</li></ul>' +
+      '<pre><code class="language-cos-mcp"></code></pre></div>', (dom, response) => {
+      const rawText = assistantText(dom);
+      expect(rawText).toContain('```json\n' + top + '\n```');
+      expect(rawText.split(top)).toHaveLength(2);
+      const domBlocks = dom.mcpCodeBlocks(response);
+      expect(domBlocks.map((row: any) => row.text)).toEqual([top.trim(), nested.trim()]);
+      const parsed = vm.runInNewContext(limit + '\n' + content.slice(start, end) +
+        '\n({ text: parseGeminiMcpFences(rawText), merged: geminiMcpBlocksFromMessage({rawText}, response) })',
+        { CLF_DOM: dom, rawText, response });
+      expect(parsed.text.map((row: any) => row.text)).toEqual([top.trim()]);
+      expect(parsed.merged.map((row: any) => row.text)).toEqual([top.trim(), nested.trim()]);
+    });
+    // Programmatic DOM updates can contain CRLF even though HTML parsing normalizes it.
+    // Keep the original bytes and do not produce a second LF-normalized MCP candidate.
+    const crlf = top.replace(/\n/g, '\r\n');
+    withAssistant(nativeCode('JSON', 'placeholder'), (dom, response) => {
+      response.querySelector('pre code')!.textContent = crlf;
+      const rawText = assistantText(dom);
+      expect(rawText).toContain('\n' + crlf + '\n');
+      expect(dom.mcpCodeBlocks(response)[0].text).toBe(crlf.trim());
+      const merged = vm.runInNewContext(limit + '\n' + content.slice(start, end) +
+        '\ngeminiMcpBlocksFromMessage({rawText}, response)', { CLF_DOM: dom, rawText, response });
+      expect(merged.map((row: any) => row.text)).toEqual([crlf.trim()]);
+      expect(marked.parse(rawText, { async: false })).toContain('class="language-json"');
+    });
+    const oversized = '{"cos_mcp":true,"arguments":{"text":"' + 'x'.repeat(64_001) + '"}}';
+    withAssistant(nativeCode('JSON', oversized), (dom, response) => {
+      const rawText = assistantText(dom);
+      expect(rawText).toContain(oversized);
+      const merged = vm.runInNewContext(limit + '\n' + content.slice(start, end) +
+        '\ngeminiMcpBlocksFromMessage({rawText}, response)', { CLF_DOM: dom, rawText, response });
+      expect(merged).toEqual([expect.objectContaining({ oversized: true, text: '' })]);
+    });
+  });
+
+  it('bounds structured traversal at 64 levels and leaves ordinary text-only Markdown unchanged', () => {
+    withAssistant('<p>Visible</p>' + '<span>'.repeat(70) + 'too deep' + '</span>'.repeat(70), dom => {
+      expect(assistantText(dom)).toBe('Visible');
+    });
+    withAssistant('Plain text\n\n```javascript\n  x();\n```', dom => {
+      expect(assistantText(dom)).toBe('Plain text\n\n```javascript\n  x();\n```');
+    });
+  });
 });
 
 class GeminiNode {
@@ -1252,6 +1404,7 @@ describe('Gemini DOM adapter', () => {
     const answer = modelResponse('A landscape.');
     const thoughts = new GeminiNode('model-thoughts', 'Analyzing the image');
     thoughts.parentElement = answer;
+    answer.children.set('model-thoughts', [thoughts]);
     const { dom, fixture, windowObject } = loadGeminiDom({ turns: [question, answer], thoughts: [thoughts] });
     const nonce = 'test-scan-123';
     for (const listener of fixture.listeners) {
@@ -1556,6 +1709,87 @@ describe('Gemini DOM adapter', () => {
     expect(dom.userPromptText(collapsedPrompt)).toBeNull();
     expect(dom.userPromptText(collapsedPrompt, issued)).toBe(issued.slice(issued.indexOf('\n[[/COS_CONTEXT]]\n\n') + '\n[[/COS_CONTEXT]]\n\n'.length));
     expect(dom.userPromptText('plain hello')).toBeNull();
+  });
+
+  it('Canary C: recognizes the live Vietnamese message-actions proof despite a stale busy attribute', () => {
+    const page = new JSDOM(
+      '<user-query><div class="query-text">Promise?</div></user-query>' +
+      '<model-response><message-content><div aria-busy="true"><p>A Promise represents an eventual result.</p></div></message-content>' +
+      '<message-actions class="hide-on-print ng-star-inserted"><button aria-label="Câu trả lời tốt"></button>' +
+      '<button aria-label="Câu trả lời không tốt"></button><button aria-label="Sao chép"></button></message-actions></model-response>' +
+      '<input-area-v2><rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea></input-area-v2>',
+      { url: 'https://gemini.google.com/app/4f8a9b2c1d3e5f60', runScripts: 'outside-only' }
+    );
+    const win = page.window as any;
+    Object.defineProperty(win.HTMLElement.prototype, 'getClientRects', { value() { return this.hidden ? [] : [{}]; } });
+    let clock = 1_000_000;
+    win.Date.now = () => clock;
+    win.eval(domSource);
+    const dom = win.CLF_DOM, response = win.document.querySelector('model-response');
+    const bar = response.querySelector('message-actions');
+    try {
+      expect(dom.geminiResponseSettled(response)).toBe(true);
+      expect(dom.generating()).toBe(false);
+      bar.remove();
+      expect(dom.geminiResponseSettled()).toBe(false);
+      expect(dom.generating()).toBe(true);
+      clock += 16_999;
+      expect(dom.generating()).toBe(true);
+      clock += 1;
+      expect(dom.generating()).toBe(false);
+      response.append(bar);
+      expect(dom.geminiResponseSettled()).toBe(true);
+      expect(dom.generating()).toBe(false);
+    } finally { dom.dispose(); win.close(); }
+  });
+
+  it.each([
+    'hidden', 'css-hidden', 'disabled-feedback', 'code-toolbar', 'copy-only', 'previous-turn',
+    'new-question', 'stop', 'streaming', 'thinking', 'reconnecting', 'arena', 'readonly',
+    'mcp', 'empty-marked-mcp', 'empty-text', 'native-error'
+  ])('Canary C: refuses fast native completion for %s', shape => {
+    const page = new JSDOM(
+      '<user-query><div class="query-text">Question</div></user-query>' +
+      '<model-response><message-content><div aria-busy="true"><p>Ordinary answer.</p></div></message-content>' +
+      '<message-actions><button aria-label="Câu trả lời tốt"></button><button aria-label="Sao chép"></button></message-actions></model-response>' +
+      '<input-area-v2><rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea></input-area-v2>',
+      { url: 'https://gemini.google.com/app/4f8a9b2c1d3e5f60', runScripts: 'outside-only' }
+    );
+    const win = page.window as any, doc = win.document;
+    Object.defineProperty(win.HTMLElement.prototype, 'getClientRects', { value() { return this.hidden ? [] : [{}]; } });
+    const response = doc.querySelector('model-response'), bar = response.querySelector('message-actions');
+    const body = response.querySelector('message-content');
+    if (shape === 'hidden') bar.hidden = true;
+    if (shape === 'css-hidden') bar.style.visibility = 'hidden';
+    if (shape === 'disabled-feedback') bar.querySelector('button').disabled = true;
+    if (shape === 'code-toolbar') {
+      const code = doc.createElement('code-block');
+      code.append(bar); body.append(code);
+    }
+    if (shape === 'copy-only') bar.querySelector('button').remove();
+    if (shape === 'previous-turn') {
+      response.insertAdjacentHTML('afterend', '<user-query><div class="query-text">New question</div></user-query><model-response><message-content><div aria-busy="true">New answer</div></message-content></model-response>');
+    }
+    if (shape === 'new-question') response.insertAdjacentHTML('afterend', '<user-query><div class="query-text">New question</div></user-query>');
+    if (shape === 'stop') doc.querySelector('input-area-v2').insertAdjacentHTML('beforeend', '<button aria-label="Stop response"></button>');
+    if (shape === 'streaming') body.querySelector('div').classList.add('result-streaming');
+    if (shape === 'thinking') response.insertAdjacentHTML('afterbegin', '<model-thoughts aria-busy="true">Still thinking</model-thoughts>');
+    if (shape === 'reconnecting') doc.body.insertAdjacentHTML('beforeend', '<div role="status">Đang kết nối lại…</div>');
+    if (shape === 'arena') {
+      response.insertAdjacentHTML('beforeend', '<button>Choose this response</button>');
+      response.insertAdjacentHTML('afterend', '<model-response><message-content><div aria-busy="true">Other candidate</div></message-content><button>Choose this response</button></model-response>');
+    }
+    if (shape === 'readonly') doc.querySelector('.ql-editor').setAttribute('contenteditable', 'false');
+    if (shape === 'mcp') body.querySelector('p').textContent = '{"cos_mcp":true,"surface":"core","name":"read"}';
+    if (shape === 'empty-marked-mcp') body.insertAdjacentHTML('beforeend', '<code-block><div class="code-block-decoration"><span>cos-mcp</span></div><pre><code></code></pre></code-block>');
+    if (shape === 'empty-text') body.querySelector('p').textContent = '';
+    if (shape === 'native-error') body.querySelector('p').textContent = 'I encountered an error doing what you asked. Could you try again?';
+    win.eval(domSource);
+    const dom = win.CLF_DOM;
+    try {
+      expect(dom.geminiResponseSettled()).toBe(false);
+      expect(dom.generating()).toBe(true);
+    } finally { dom.dispose(); win.close(); }
   });
 
   it('prefers clean .markdown prose over sibling Google Weather/Search widget chrome and ages out stale aria-busy after 17s', () => {

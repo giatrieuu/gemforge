@@ -6150,9 +6150,9 @@ async function performBrowserRepairs(repairs, policy) {
     let live = [];
     try {
       const repairTabQuery = { url: provider === 'gemini' ? GEMINI_TAB_URLS : CHATGPT_TAB_URLS };
-      live = typeof queryTabsCached === 'function'
-        ? await queryTabsCached(repairTabQuery)
-        : await chrome.tabs.query(repairTabQuery);
+      // The maintenance cache can predate this handout. Repair claims and
+      // browser actions must use a fresh scan, even without a tab event.
+      live = await chrome.tabs.query(repairTabQuery);
     } catch {
       return;
     }

@@ -1,60 +1,52 @@
-# GemForge (`GF`) — Hướng Dẫn Chuyển Máy Thứ 2 Trong 3 Phút / 3-Minute Second-PC Setup Guide
+# GemForge 1.0.0 — Thiết lập trên máy tính thứ hai
 
-Tài liệu rút gọn giúp đồng bộ **GemForge (`GF`)** sang máy tính thứ 2 (Laptop, PC văn phòng, máy mới) trong **3 phút** theo đúng nhãn giao diện Tiếng Anh hiện tại — giữ nguyên cài đặt ưa thích mà **không xung đột** giữa các máy hay với `Chat On Steroids (CoS)`.
+Hướng dẫn nhanh để mang các tùy chọn của GemForge từ Máy 1 sang Máy 2. Thời gian thực tế phụ thuộc vào việc cài đặt, đăng nhập, ghép nối trình duyệt và quyền sử dụng dịch vụ; không có cam kết hoàn tất trong ba phút.
 
-*(Cần xem hướng dẫn cài đặt & sử dụng chi tiết từ A–Z? Xem [HUONG_DAN_CAI_DAT_GEMFORGE_DAY_DU.md](HUONG_DAN_CAI_DAT_GEMFORGE_DAY_DU.md).)*
+Xem [Hướng dẫn cài đặt GemForge đầy đủ](HUONG_DAN_CAI_DAT_GEMFORGE_DAY_DU.md) và [Hướng dẫn sử dụng GemForge 1.0.0](HUONG_DAN_SU_DUNG_GEMFORGE.md). Các tên nút bên dưới là nhãn giao diện tiếng Anh của GemForge.
 
----
+## 1. Máy 1 — Xuất cài đặt
 
-## Phần 1 — Tiếng Việt (3 Phút Hoàn Tất)
+1. Mở **Settings → General → Backup → Export settings → Export…**.
+2. Trong hộp thoại **Export settings**, để trống **Include saved keys** nếu chỉ muốn mang theo cài đặt. Nếu cần chuyển các khóa được hỗ trợ, tích ô này, nhập **Passphrase** và **Passphrase again** giống nhau. Mật khẩu phải có ít nhất 8 ký tự; giao diện giới hạn 1.024 ký tự. GemForge không khôi phục được mật khẩu đã mất.
+3. Bấm **Export**, chọn nơi lưu tệp JSON (tên mặc định dạng `gemforge-settings-YYYY-MM-DD.json`). Chuyển tệp sang Máy 2 qua phương thức tin cậy; giữ mật khẩu riêng với tệp.
 
-### Bước 1 (45 giây) — Xuất `Settings` Backup từ Máy 1
-1. Trên **Máy 1**, mở **GemForge → `Settings` → `General` → `Backup` → `Export settings` → bấm `Export…`**.
-2. Nếu muốn mang theo các key cá nhân (API key, token thông báo…), tích chọn mang theo key và đặt mật khẩu tối thiểu **8 ký tự** (mã hóa `scrypt` + `AES-256-GCM`).
-3. Lưu file `.json` mang sang **Máy 2**.
-   * **Tự động chống xung đột đa máy:** File backup tự loại trừ thông số gắn riêng từng phần cứng (thư mục `Folder`, tên máy `Name for this computer`, `Tunnel ID`, ghép nối Chrome Profile `secrets.bin` mã hóa DPAPI) nên 2 máy không bao giờ giành nhầm lệnh của nhau.
+### Backup mang theo những gì?
 
-### Bước 2 (60 giây) — Cài App, Nhập Backup & Thêm Thư Mục trên Máy 2
-1. Chạy bộ cài **`GemForge-Setup-x64.exe`** trên **Máy 2** *(khuyên chọn **`Only for me`** để cài vào `%LOCALAPPDATA%\Programs\GemForge`, dữ liệu tại `%APPDATA%\gemforge`, cổng loopback riêng `28765–28769` — chạy song song an toàn 100% cùng `CoS` cổng `8765`)*.
-2. Mở **GemForge → `Settings` → `General` → `Backup` → `Import settings` → bấm `Import…`**, chọn file `.json` từ Bước 1 (nhập mật khẩu nếu có), kiểm tra thay đổi và xác nhận.
-3. Đồng bộ mã nguồn dự án sang Máy 2 bằng **Git** (không sync trực tiếp `%APPDATA%\gemforge` qua cloud drive), sau đó bấm **`Projects` → `+`** (hoặc **`Settings` → `Setup` → `Folder` → `Add`**) để chia sẻ thư mục dự án của Máy 2.
+- Các tùy chọn thuộc biểu mẫu Settings, chẳng hạn giao diện, ngôn ngữ, model mặc định, Goal/Loop, quyền và quy tắc lệnh, giới hạn worker, cấu hình ghi phiên và thông báo. Đây là bản sao cài đặt; phần `settings` trong JSON không được mã hóa. Không chia sẻ công khai, vì các tùy chọn có thể chứa nội dung riêng tư.
+- **Include saved keys** chỉ cho phép các khóa đã lưu thuộc danh sách: `openaiApiKey` (Tunnel API key của setup profile mặc định), `openRouterApiKey`, `customProviderApiKey`, `ntfyToken` và khóa plugin có tiền tố `plugin:`. Phần khóa này được bảo vệ bằng scrypt và AES-256-GCM; không xuất nếu không chủ động chọn. Sai mật khẩu hoặc phần dữ liệu khóa mã hóa bị sửa sẽ không giải mã được.
+- Không mang theo thư mục được cấp quyền, cấu hình tunnel (kể cả các Tunnel ID và setup profile), hậu tố tên connector, cổng browser bridge, tùy chọn URL connector cố định, tùy chọn trình duyệt do máy báo cáo (`browserPreferences`), gợi ý khay hệ thống (`cosBrowserTrayHint`), trạng thái đã hỏi tự làm mới plugin (`autoRefreshPluginsAsked`) hay tự khởi chạy cùng hệ điều hành (`startAtLogin`).
+- Không xuất toàn bộ `secrets.bin`: token browser bridge, khóa setup profile bổ sung (`setup:…`), khóa URL cố định (`mcp:path:…`), hồ sơ ghép Gemini (`geminiOwner:…`) và Telegram bot token nằm ngoài danh sách khóa được phép. Cần cấu hình hoặc ghép nối lại khi cần.
+- Không sao chép mã nguồn, tệp dự án, nội dung skill/plugin đã cài, lịch sử chat, bản ghi phiên, hàng đợi, worker đang chạy, cookie, trạng thái đăng nhập hay dữ liệu trình duyệt. Không dùng Backup/Import để chuyển một phiên đang chạy sang máy khác. Riêng tùy chọn tên thư mục Chrome của ChatGPT (`ui.chatGptChromeProfile`) có thể được mang theo, nên phải kiểm tra lại trên Máy 2; nó không phải thông tin ghép nối hay chứng thực.
 
-### Bước 3 (75 giây) — Ghép Chrome Profile Gemini *(và tùy chọn `GPT-6 xhigh`)* trên Máy 2
-1. **Ghép Chrome Profile Gemini (bắt buộc):**
-   * Tạo 1 Chrome Profile sạch riêng cho GemForge Gemini trên Máy 2 (**không dùng `Profile 3` / `Profile 7` của CoS**).
-   * Vào **`Settings` → `Setup` → `Browser`** → bấm **`Open extension folder`** → mở `chrome://extensions` trên profile vừa tạo → bật **Developer mode** → **`Load unpacked`** chọn thư mục `extension` vừa mở → bấm icon GemForge xác nhận **`App reachable · Port 28765`** *(nếu hiện `Disconnected` thì bấm nút **`Connect`** ngay đầu popup)*.
-   * Đăng nhập `https://gemini.google.com/app`, sau đó vào **`Settings` → `Appearance` → `Preferences` → `Gemini accounts and Chrome profiles`** → chọn **`Pro`** hoặc **`Ultra / Carbon`** → bấm **`Pair browser`** chọn đúng thư mục Chrome Profile → nhập mã 16 ký tự trong popup Chrome (`Pair Gemini browser (Pro / Ultra)` → **`Pair this browser`**) → bấm **`Check`** và bấm **`Refresh`** tại **`Available Gemini models`**.
-   * Vào **`Settings` → `Setup` → `Connect`** → bấm **`Connect`** → hoàn tất dùng Gemini Prime ngay trên Máy 2!
-2. ***(Tùy chọn) Nếu Máy 2 cũng dùng Sub-workers `ChatGPT GPT-6 Thinking · xhigh` chung 1 tài khoản ChatGPT với Máy 1:***
-   * Tạo thêm 1 Chrome Profile sạch riêng cho ChatGPT trên Máy 2, **`Load unpacked`** cùng thư mục `extension`, đăng nhập `https://chatgpt.com`.
-   * Vào **`Settings` → `Setup` → `ChatGPT`** → mở dòng **`Several computers, one ChatGPT account (optional)`** → nhập tên riêng cho Máy 2 vào ô **`Name for this computer`** (ví dụ **`Laptop`**). Tên connector của Máy 2 sẽ tự động trở thành **`GemForge Core (Laptop)`**.
-   * Vào **`Settings` → `Setup` → `Tunnel`** → tạo **1 Tunnel ID mới hoàn toàn riêng cho Máy 2** (**tuyệt đối không dùng chung Tunnel ID với Máy 1** để tránh lỗi `UNKNOWN_TOOL`), dán vào **`Tunnel ID — Core plugin`** *(bỏ trống `Desktop plugin` nếu chỉ cần code/terminal)*, nhập **`API key`** nếu chưa kèm trong backup, rồi bấm **`Connect`**.
-   * Trên ChatGPT của Máy 2, bấm **`Add` → `Add custom MCP server`** → dán đúng tên **`GemForge Core (Laptop)`**, mô tả, chọn **`Tunnel`** + Tunnel ID của Máy 2, chọn **`No authentication`**, tick xác nhận → **`Create as a plugin`**.
-   * Vào **`Settings` → `Agents` → `Models`** → bấm **`Refresh`** tại **`Available ChatGPT models`** → đặt **`Default sub-agent model`** = **`GPT-6 Thinking`** và **`Default sub-agent reasoning`** = **`Extra high`**.
+## 2. Máy 2 — Cài đặt, nhập backup và thêm thư mục
 
----
+1. Cài GemForge 1.0.0. Nếu nhận bộ cài được phân phối với tên `GemForge-Setup-1.0.0.exe`, xác minh nguồn gốc trước khi cài. Cấu hình build Windows x64 tạo `GemForge-Setup-x64.exe`. Trình cập nhật tìm bộ cài theo kiến trúc (`GemForge-Setup-x64.exe` hoặc `GemForge-Setup-arm64.exe`), nên bên phân phối phải giữ các tệp theo tên này để phục vụ cập nhật; tên có số phiên bản chỉ dùng cho phân phối cài thủ công. Dữ liệu Windows của GemForge ở `%APPDATA%\gemforge`, riêng với CoS.
+2. Mở **Settings → General → Backup → Import settings → Import…** và chọn tệp JSON từ Máy 1. Việc chọn tệp chỉ tạo bản xem trước, chưa áp dụng.
+3. Đọc tên tệp, ngày lưu (nếu có), số tùy chọn sẽ thay đổi và **Review changes** (số thay đổi theo nhóm cài đặt). Nếu có **More access for ChatGPT**, kiểm tra kỹ những quyền được mở rộng, ví dụ bật khả năng chỉnh sửa/chạy lệnh, tắt chế độ chỉ đọc, thay đổi quy tắc lệnh hoặc tắt giới hạn truy cập. Nếu chưa phù hợp, bấm **Cancel**.
+4. Nếu tệp có khóa được mã hóa, lựa chọn **Also import 1 saved key** hoặc **Also import N saved keys** mặc định không được tích. Chỉ tích khi muốn nhập khóa và điền **Passphrase** đã dùng khi xuất. Các khóa cùng tên có thể thay thế giá trị đang lưu trên Máy 2. Bấm **Import** khi đã kiểm tra xong. Nếu cài đặt đều trùng và không chọn nhập khóa, nút Import không khả dụng.
+5. Đọc thông báo kết quả. Sai mật khẩu hoặc không có kho khóa bảo mật để nhập khóa sẽ bị từ chối trước khi áp dụng. Nếu bản xem trước không còn phù hợp do cài đặt đã thay đổi, hãy chọn lại tệp. Nếu ứng dụng báo đã nhập cài đặt nhưng không lưu được khóa, bổ sung khóa trong Settings theo thông báo; không coi mọi cảnh báo là việc nhập đã hoàn tất đầy đủ.
+6. Chuyển mã nguồn bằng Git hoặc phương thức sao chép tệp dự án phù hợp. Trong **Settings → Setup**, tại bước **Pick a folder to share**, bấm **Add** hoặc **Manage folders** để cấp quyền cho thư mục thực tế trên Máy 2. Xem lại quyền trong bước Access (**Choose what GemForge agents can do** khi dùng Gemini, hoặc **Choose what ChatGPT can do**) hay **Workspace**; chỉ cấp quyền cần thiết. Kiểm tra các cấu hình phụ thuộc máy như đường dẫn và địa chỉ dịch vụ. Không đồng bộ trực tiếp `%APPDATA%\gemforge` hoặc dữ liệu Chrome qua thư mục cloud dùng chung.
 
-## Part 2 — English (3-Minute Second-PC Setup)
+**Nếu không nhập được:** kiểm tra tệp JSON đúng định dạng backup GemForge (phiên bản 1), không vượt 4.000.000 byte hoặc 2.000.000 đơn vị UTF-16. Nếu backup mới hơn khả năng đọc, cập nhật ứng dụng rồi thử lại. Nếu tệp không hợp lệ, xuất lại từ ứng dụng thay vì tự sửa JSON. Tùy chọn vắng mặt giữ giá trị hiện tại; một số tùy chọn có thể được đặt lại về mặc định khi nhập. Các thiết lập riêng của từng máy vẫn được loại trừ.
 
-### Step 1 (45s) — Export Settings on PC #1
-1. On **PC #1**, open **GemForge → `Settings` → `General` → `Backup` → `Export settings` → `Export…`**.
-2. Optionally include saved keys with an **8+ character passphrase** (`scrypt` + `AES-256-GCM`), then transfer the `.json` file to **PC #2**.
-   * Machine-specific bindings (local folders, `Name for this computer`, Tunnel IDs, DPAPI-encrypted `secrets.bin`, and Chrome profile pairings) are automatically excluded so two PCs never collide.
+## 3. Máy 2 — Thiết lập browser bridge và ghép Gemini
 
-### Step 2 (60s) — Install, Import & Add Local Folders on PC #2
-1. Run **`GemForge-Setup-x64.exe`** on **PC #2** *(prefer **`Only for me`** to install into `%LOCALAPPDATA%\Programs\GemForge` with isolated data in `%APPDATA%\gemforge` and bridge ports `28765–28769`, coexisting safely alongside `Chat On Steroids` on `8765–8769`)*.
-2. Open **`Settings` → `General` → `Backup` → `Import settings` → `Import…`**, pick the `.json` backup, review changes, and confirm.
-3. Sync repositories via **Git** and add PC #2's local folder(s) via **`Projects` → `+`** (or **`Settings` → `Setup` → `Folder` → `Add`**).
+1. Tạo Chrome profile riêng đã đăng ký trên Máy 2, dành cho Gemini. Nếu dùng ChatGPT trên Chrome, tạo thêm profile riêng cho ChatGPT; không dùng chung với Gemini hoặc CoS `Profile 3` / `Profile 7`. Đăng nhập đúng tài khoản của từng dịch vụ; không sao chép hồ sơ trình duyệt từ máy cũ.
+2. Trong **Settings → Setup**, bước **Browser**, dùng **Open extension folder**. Trên Chrome profile tương ứng, mở `chrome://extensions`, bật **Developer mode**, chọn **Load unpacked** và nạp thư mục extension do GemForge mở. Kiểm tra popup extension GemForge đã kết nối đúng ứng dụng trên máy này. Nếu hiện **Disconnected**, bấm **Connect** trong popup để thử kết nối lại.
+3. Với Gemini, vào **Settings → Appearance → Preferences → Gemini accounts and Chrome profiles**. Chọn loại tài khoản **Pro**, **Ultra / Carbon** hoặc **Education / Student**, điền **Account name** nếu muốn, rồi bấm **Pair browser**. Chọn đúng thư mục profile Gemini trên Máy 2 và xác nhận trong hộp thoại hệ điều hành bằng **Approve this exact Gemini profile**.
+4. Trong popup của extension ở chính profile đó, mở **Pair Gemini browser (Pro / Ultra / Education)**, nhập mã một lần 16 ký tự từ GemForge (hết hạn sau hai phút), bấm **Pair this browser**. Quay lại GemForge bấm **Check**. Chọn tài khoản đã ghép và bấm **Refresh** ở **Available Gemini models** để xem model thực tế có thể chọn; không mặc định model cụ thể sẽ có trên mọi tài khoản.
+5. Khi dùng Gemini làm Prime, ở **Settings → Setup**, bước **Start the local MCP bridge**, bấm **Connect**. Gemini dùng bridge cục bộ; không cần remote tunnel hoặc plugin ChatGPT chỉ để chạy Gemini. Kiểm tra trạng thái kết nối, hồ sơ đã xác minh và **Pause / Resume** nếu cần trước khi bắt đầu phiên mới.
 
-### Step 3 (75s) — Pair Chrome Gemini Profile *(and Optional Hybrid `GPT-6 xhigh` Workers)* on PC #2
-1. **Chrome Gemini Profile (Prime + Gemini Workers):**
-   * Create a dedicated Chrome profile on PC #2 (never reuse CoS `Profile 3` / `Profile 7`).
-   * In **`Settings` → `Setup` → `Browser`**, click **`Open extension folder`**, open `chrome://extensions` in that profile, turn on **Developer mode**, click **`Load unpacked`**, and verify the toolbar popup reports **`App reachable · Port 28765`** (click the top **`Connect`** button if shown as `Disconnected`).
-   * Sign in at `https://gemini.google.com/app`, then open **`Settings` → `Appearance` → `Preferences` → `Gemini accounts and Chrome profiles`** → click **`Pair browser`** → enter the 16-character one-time code in the extension popup (**`Pair this browser`**) → click **`Check`** and **`Refresh`** under **`Available Gemini models`**.
-   * Open **`Settings` → `Setup` → `Connect`** and click **`Connect`** to start the local MCP bridge.
-2. ***(Optional) Hybrid `GPT-6 Thinking · xhigh` Workers on PC #2 sharing one ChatGPT account:***
-   * Create a separate dedicated Chrome profile for ChatGPT on PC #2, load the same unpacked extension, and sign in at `https://chatgpt.com`.
-   * In **`Settings` → `Setup` → `ChatGPT`**, expand **`Several computers, one ChatGPT account (optional)`** and set **`Name for this computer`** (for example **`Laptop`**) so this PC publishes **`GemForge Core (Laptop)`**.
-   * Provision a **dedicated Secure Tunnel ID for PC #2** (never share a Tunnel ID across PCs), paste it into **`Tunnel ID — Core plugin`**, enter your **`Tunnel API key`** if not imported, and click **`Connect`**.
-   * In ChatGPT Plugins, click **`Add` → `Add custom MCP server`**, enter **`GemForge Core (Laptop)`** + description, choose **`Tunnel`** + PC #2's Tunnel ID, choose **`No authentication`**, check consent, and click **`Create as a plugin`**.
-   * In **`Settings` → `Agents` → `Models`**, click **`Refresh`** under **`Available ChatGPT models`**, and set **`Default sub-agent model`** to **`GPT-6 Thinking`** and **`Default sub-agent reasoning`** to **`Extra high`**.
+Browser bridge của GemForge dùng các cổng loopback `28765–28769`; chế độ **Auto** có thể thử thêm `29765–29769` và `39765–39769` nếu dải chính bận. Hai máy độc lập có thể dùng cùng số cổng loopback; không dùng chung danh tính connector/tunnel. Trên một máy có CoS, giữ nguyên các dải cổng và profile của CoS, không chuyển GemForge sang cổng CoS `8765–8769` hay dùng chung dữ liệu. Chỉ thấy app có thể kết nối ở popup chưa đủ để xác nhận công cụ và model đều hoạt động; kiểm tra bằng phiên thử trên đúng máy.
+
+## 4. Tùy chọn — ChatGPT và worker kết hợp trên hai máy
+
+Nếu dùng chung một tài khoản ChatGPT trên Máy 1 và Máy 2, mỗi máy cần một bộ connector có tên và đích kết nối riêng.
+
+- Trên mỗi máy, vào **Settings → Setup → Add it in ChatGPT**, mở **Several computers, one ChatGPT account**, nhập **Name for this computer**, ví dụ `Office` và `Laptop`. Hậu tố tối đa 32 ký tự, dùng chữ cái, chữ số, khoảng trắng, dấu chấm, gạch ngang hoặc gạch dưới. GemForge tự thêm dấu ngoặc: `GemForge Core (Laptop)`, `GemForge Desktop (Laptop)`, `GemForge Plugins (Laptop)`. Khi đổi hậu tố, đổi tên plugin tương ứng trong **Settings → Plugins** của ChatGPT để khớp chính xác.
+- Với phương thức **OpenAI Secure MCP Tunnel**, tại **Settings → Setup**, bước **Create a tunnel**, tạo Tunnel ID mới của máy này và điền **Tunnel ID — Core plugin**. Không tái sử dụng ID của máy khác. Desktop là connector tùy chọn: nếu muốn dùng qua ChatGPT, tạo ID riêng tại **Tunnel ID — Desktop plugin**. Nếu cấu hình connector Plugins, trường **Plugins tunnel ID** cũng cần ID riêng. Không dùng cùng một ID cho nhiều connector.
+- Tại bước **Create an API key**, kiểm tra **Tunnel API key** có đúng với tổ chức và tunnel của máy này hay chưa; nhập khóa phù hợp nếu chưa có. Khóa setup profile mặc định có thể đã được nhập từ backup nếu đã chọn nhập khóa; các khóa setup profile bổ sung không đi theo. Dùng khóa có quyền phù hợp với tunnel, sau đó bấm **Connect** tại bước **Start the local MCP bridge** khi chọn Gemini Prime, hoặc **Connect the tunnel** khi chọn ChatGPT.
+- Nếu tài khoản/workspace được phép thêm custom app, làm theo **Add it in ChatGPT** và sao chép đúng tên, mô tả, Tunnel ID được GemForge hiển thị. Tạo các plugin cần dùng trên đúng tổ chức. Nếu không có quyền tạo plugin hoặc tunnel, liên hệ quản trị viên workspace để cấp quyền hay thiết lập đúng connector; không bỏ qua chính sách của nhà cung cấp.
+- Trên Máy 2, kiểm tra đăng nhập và Chrome profile ChatGPT đã chọn; nếu chưa xác định được, mở profile dành riêng cho ChatGPT trước. Trong **Settings → Agents → Models**, làm mới danh sách model khả dụng và chọn model/effort được tài khoản hỗ trợ. Khả năng chạy worker phụ thuộc kết nối, quyền, model, quota và quy định của nhà cung cấp.
+
+Trước khi làm việc, mở một chat mới và kiểm tra đúng provider, project, profile trình duyệt, trạng thái kết nối, tên connector và thư mục được cấp quyền. Thử một tác vụ đọc nhỏ trong thư mục của Máy 2 để xác nhận đích truy cập. Máy 1 và Máy 2 có lịch sử, phiên và trạng thái thực thi cục bộ riêng; bản backup cài đặt không tự đồng bộ chúng.

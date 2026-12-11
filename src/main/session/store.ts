@@ -1065,6 +1065,28 @@ function withOpenSessionOperation<T>(
  *
  * The summary is read-only by contract; mutate session state only through store primitives.
  */
+/** Capture existing session ownership, not a second Stop ledger. The returned
+ * check sees current summary replacement and successor start+end, without I/O. */
+export function captureSessionTurnGuard(
+  sessionId: string, conversationId: string, expectedTurnId: string
+): Promise<() => boolean> {
+  return withOpenSessionOperation(sessionId, 'Stop turn ownership', async entry => {
+    const provider = normalizeChatProvider(entry.summary.provider);
+    const boundTurn = responseTurnId(entry.summary.timelineTurns, expectedTurnId);
+    const origin = entry.summary.timelineTurns?.[boundTurn]?.origin;
+    return () => {
+      const summary = entry.summary, turns = summary.timelineTurns;
+      if (open.get(sessionId) !== entry || summary.id !== sessionId ||
+          summary.conversationId !== conversationId || normalizeChatProvider(summary.provider) !== provider ||
+          !expectedTurnId || !Number.isFinite(origin) ||
+          responseTurnId(turns, expectedTurnId) !== boundTurn || turns?.[boundTurn]?.origin !== origin ||
+          (summary.activeTurnId && responseTurnId(turns, summary.activeTurnId) !== boundTurn)) return false;
+      return Object.entries(turns ?? {}).every(([id, row]) =>
+        responseTurnId(turns, id) === boundTurn || (Number.isFinite(row.origin) && row.origin <= origin!));
+    };
+  });
+}
+
 export async function withSessionMutationFence<T>(
   id: string,
   operation: (summary: Readonly<SessionSummary>) => Promise<T>
@@ -2184,10 +2206,10 @@ export function autoCompactionReady(
 }
 
 /** Persist eligibility before retiring the ticket, so a restart cannot refile the refused turn. */
-export async function refuseAutomaticCompactionNow(id: string, conversationId: string, turnId: string | null): Promise<void> {
+export async function refuseAutomaticCompactionNow(id: string, conversationId: string, turnId: string | null, ownerCurrent: () => boolean = () => true): Promise<void> {
   const entry = await ensureOpen(id);
   await enqueueSessionOperation(entry, 'automatic compaction refusal', async () => {
-    if (entry.summary.conversationId !== conversationId ||
+    if (!ownerCurrent() || entry.summary.conversationId !== conversationId ||
         (entry.summary.activeTurnId && entry.summary.activeTurnId !== turnId)) return;
     const staged = { ...entry.summary, autoCompactionRefusal: { conversationId, turnId } };
     entry.lastWrittenMetaJson = await writeSummary(staged, entry.historySeq, entry.lastWrittenMetaJson);
@@ -2205,6 +2227,28 @@ export async function refuseAutomaticCompactionNow(id: string, conversationId: s
  * arrive out of order when the browser batches its observations.
  */
 export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<SessionEvent> {
+  // Without a conditional guard the shared append cannot return null.
+  return appendSessionEvent(sessionId, event) as Promise<SessionEvent>;
+}
+
+/** Stop admission must be checked inside the same session serial as the append. */
+export function appendEventIfActiveTurn(
+  sessionId: string,
+  event: NewSessionEvent,
+  conversationId: string,
+  turnId: string,
+  ownerCurrent: () => boolean
+): Promise<SessionEvent | null> {
+  if (event.kind !== 'turn_end' || event.source !== 'app' || event.outcome !== 'stopped' || event.turnId !== turnId) {
+    return Promise.resolve(null);
+  }
+  return appendSessionEvent(sessionId, event, { conversationId, turnId, ownerCurrent });
+}
+
+function appendSessionEvent(
+  sessionId: string, event: NewSessionEvent,
+  guard?: { conversationId: string; turnId: string; ownerCurrent: () => boolean }
+): Promise<SessionEvent | null> {
   // Sequence assignment, durable append and projection update are one serial operation.
   // The previous implementation incremented nextSeq and mutated the summary *before* the
   // append succeeded. A disk failure therefore created a permanent seq gap and could even
@@ -2215,6 +2259,11 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
     sessionId,
     'append',
     async (entry) => {
+      const admittedOwner = (): boolean => !guard || (
+        entry.summary.id === sessionId && entry.summary.conversationId === guard.conversationId &&
+        entry.summary.activeTurnId === guard.turnId && guard.ownerCurrent()
+      );
+      if (!admittedOwner()) return null;
       let admitted = event;
       if (event.kind === 'tool_call') {
         const denied = deniedAssetIds(sessionId, event.call.assets);
@@ -2242,6 +2291,9 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
       if (admitted.kind === 'turn_end') {
         await flushPendingMessageWritesNow(sessionId, entry);
       }
+      // The flush above can yield while the bridge owner is revoked. There is
+      // no await between this last admission check and journal invocation.
+      if (!admittedOwner()) return null;
       const prevStat: EventsLogStat = entry.journalStatKnown ? entry.journalStat : 'error';
       entry.journalWriting = true;
       entry.journalWriteGen = (entry.journalWriteGen ?? 0) + 1;

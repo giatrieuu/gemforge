@@ -109,10 +109,46 @@ interface CachedProbe {
 /** `AgyToolStep` extended with an optional retry `attempt` index (`> 0` after CLI retry). */
 export type AgyTrackedToolStep = AgyToolStep & { attempt?: number };
 
+export interface AgyAttemptSpawnedInfo {
+  runId: string;
+  attemptIndex: number;
+  isRetry: boolean;
+  retryReason?: 'auto_mode_unavailable' | 'effort_not_supported';
+  model: string | null;
+  /** Requested AGY effort configuration (`request.effort ?? cfg.ui.agyEffort`). */
+  effort: AgyEffort;
+  /** True iff `--effort` was actually passed in this spawned child's CLI argv. */
+  effortArgIncluded: boolean;
+  /** Effective explicit CLI effort argument passed to this child, or null when omitted. */
+  cliEffort: AgyEffort | null;
+  cliMode: AgyMode | 'accept-edits';
+}
+
+export interface AgyAttemptClosedInfo {
+  runId: string;
+  attemptIndex: number;
+  spawned: boolean;
+  spawnError: boolean;
+  sawInit: boolean;
+  sawProviderProgress: boolean;
+  succeeded: boolean;
+  aborted: boolean;
+  timedOut: boolean;
+  containmentViolation: boolean;
+  willRetry: boolean;
+  retryReason?: 'auto_mode_unavailable' | 'effort_not_supported';
+}
+
 export interface AgyStreamCallbacks {
   onInit?: (info: { conversationId: string | null; model: string | null; permissionMode: string | null }) => void;
   onTextDelta?: (delta: string, accumulated: string) => void;
   onToolStep?: (step: AgyTrackedToolStep) => void;
+  /** Observation-only hook: local preflight rejection or synchronous spawn failure (0 OS processes spawned). */
+  onPreDispatchRejected?: (info: { runId: string; reason: AgyFailureReason; model: string | null; effort: AgyEffort }) => void;
+  /** Observation-only hook: confirmed OS child process spawn (local dispatch, distinct from provider acceptance). */
+  onAttemptSpawned?: (info: AgyAttemptSpawnedInfo) => void;
+  /** Observation-only hook: per-attempt child close / retry boundary with exact per-child progress facts. */
+  onAttemptClosed?: (info: AgyAttemptClosedInfo) => void;
 }
 
 export interface AgyInternalRuntimeOptions {
@@ -809,7 +845,18 @@ export async function admitAgyTurn(
     return { runId, replayed: true, state: existingDone.status, result: existingDone, promise: Promise.resolve(existingDone) };
   }
 
+  const emitObs = (fn: () => void): void => {
+    try {
+      fn();
+    } catch {
+      /* observation-only callback failure must never alter AGY execution */
+    }
+  };
+
   const fail = (reason: AgyFailureReason, error: string, model: string | null, effort: AgyEffort, mode?: AgyMode) => {
+    if (runtimeOptions?.callbacks?.onPreDispatchRejected) {
+      emitObs(() => runtimeOptions.callbacks!.onPreDispatchRejected!({ runId, reason, model, effort }));
+    }
     const res = failedResult(runId, reason, error, model, effort, startedAt, mode ? { confirmedPreset: { permissionMode: null, model: null, effort, mode } } : undefined);
     return { runId, replayed: false, state: res.status, result: res, promise: Promise.resolve(res) };
   };
@@ -998,7 +1045,10 @@ export async function admitAgyTurn(
         toolSteps.size === 0 &&
         streamedResponse.length === 0);
 
-    const handleJsonLine = (rawLine: string): void => {
+    const handleJsonLine = (
+      rawLine: string,
+      attemptObs: { sawInit: boolean; sawProviderProgress: boolean }
+    ): void => {
       const trimmed = rawLine.trim();
       if (!trimmed || !trimmed.startsWith('{')) return;
       let parsed: Record<string, unknown>;
@@ -1014,6 +1064,7 @@ export async function admitAgyTurn(
 
       const eventType = parsed.event;
       if (eventType === 'init' && parsed.init && typeof parsed.init === 'object') {
+        attemptObs.sawInit = true;
         const init = parsed.init as Record<string, unknown>;
         if (typeof init.permission_mode === 'string') {
           const pm = init.permission_mode.trim();
@@ -1066,6 +1117,9 @@ export async function admitAgyTurn(
           observedConversationId = step.conversation_id;
         }
         if (step.step_type === 'agent_response' && typeof step.text_delta === 'string') {
+          if (step.text_delta.length > 0) {
+            attemptObs.sawProviderProgress = true;
+          }
           if (streamedResponse.length < MAX_RESPONSE_CHARS) {
             const slice = step.text_delta.slice(0, MAX_RESPONSE_CHARS - streamedResponse.length);
             streamedResponse += slice;
@@ -1076,6 +1130,7 @@ export async function admitAgyTurn(
             }
           }
         } else if (step.step_type === 'tool') {
+          attemptObs.sawProviderProgress = true;
           const stepIndex = typeof step.step_index === 'number' ? step.step_index : toolSteps.size;
           if (!toolSteps.has(stepIndex) && toolSteps.size >= MAX_TOOL_STEPS) return;
           const toolInfo = step.tool_info && typeof step.tool_info === 'object' ? (step.tool_info as Record<string, unknown>) : null;
@@ -1124,6 +1179,12 @@ export async function admitAgyTurn(
         }
         if (typeof res.status === 'string') terminalStatus = res.status;
         if (typeof res.response === 'string') finalResponse = res.response.slice(0, MAX_RESPONSE_CHARS);
+        if (
+          terminalStatus === 'SUCCESS' ||
+          (typeof res.response === 'string' && res.response.trim().length > 0)
+        ) {
+          attemptObs.sawProviderProgress = true;
+        }
         if (typeof res.error === 'string' && res.error) terminalError = res.error;
         if (Array.isArray(res.denied_actions)) {
           deniedActions = res.denied_actions
@@ -1158,17 +1219,79 @@ export async function admitAgyTurn(
     };
     signal?.addEventListener('abort', onSignalAbort, { once: true });
 
-    const wireChild = (proc: ChildProcess): void => {
+    const wireChild = (
+      proc: ChildProcess,
+      procAttemptIndex: number,
+      procOmitEffort: boolean,
+      procCliMode: AgyMode | 'accept-edits',
+      procRetryReason?: 'auto_mode_unavailable' | 'effort_not_supported'
+    ): void => {
+      let procSpawned = false;
+      let procSpawnError = false;
+      let procClosedEmitted = false;
+      const attemptObs = { sawInit: false, sawProviderProgress: false };
+      const procEffortArgIncluded = !procOmitEffort;
+      const procCliEffort: AgyEffort | null = procOmitEffort ? null : effort;
+      const markProcSpawned = (): void => {
+        if (proc !== entry.child || procSpawned || procSpawnError) return;
+        procSpawned = true;
+        if (runtimeOptions?.callbacks?.onAttemptSpawned) {
+          emitObs(() =>
+            runtimeOptions.callbacks!.onAttemptSpawned!({
+              runId,
+              attemptIndex: procAttemptIndex,
+              isRetry: procAttemptIndex > 0,
+              ...(procRetryReason ? { retryReason: procRetryReason } : {}),
+              model: presetCheck.canonicalModel,
+              effort,
+              effortArgIncluded: procEffortArgIncluded,
+              cliEffort: procCliEffort,
+              cliMode: procCliMode
+            })
+          );
+        }
+      };
+      const emitProcClosed = (
+        succeededFlag: boolean,
+        willRetry: boolean,
+        nextRetryReason?: 'auto_mode_unavailable' | 'effort_not_supported'
+      ): void => {
+        if (procClosedEmitted) return;
+        procClosedEmitted = true;
+        if (runtimeOptions?.callbacks?.onAttemptClosed) {
+          emitObs(() =>
+            runtimeOptions.callbacks!.onAttemptClosed!({
+              runId,
+              attemptIndex: procAttemptIndex,
+              spawned: procSpawned,
+              spawnError: procSpawnError,
+              sawInit: attemptObs.sawInit,
+              sawProviderProgress: attemptObs.sawProviderProgress,
+              succeeded: succeededFlag,
+              aborted: entry.stopRequested,
+              timedOut,
+              containmentViolation: Boolean(containmentViolation),
+              willRetry,
+              ...(nextRetryReason ? { retryReason: nextRetryReason } : {})
+            })
+          );
+        }
+      };
+
+      proc.on('spawn', () => {
+        markProcSpawned();
+      });
       proc.stdout?.setEncoding('utf8');
       proc.stderr?.setEncoding('utf8');
       proc.stdout?.on('data', (chunk: string) => {
         if (proc !== entry.child || restartingForAcceptEdits) return;
+        markProcSpawned();
         stdoutBuf += chunk;
         let idx = stdoutBuf.indexOf('\n');
         while (idx >= 0) {
           const line = stdoutBuf.slice(0, idx);
           stdoutBuf = stdoutBuf.slice(idx + 1);
-          handleJsonLine(line);
+          handleJsonLine(line, attemptObs);
           idx = stdoutBuf.indexOf('\n');
         }
         if (stdoutBuf.length > MAX_RESPONSE_CHARS * 2) {
@@ -1177,6 +1300,7 @@ export async function admitAgyTurn(
       });
       proc.stderr?.on('data', (chunk: string) => {
         if (proc !== entry.child) return;
+        markProcSpawned();
         if (stderr.length < MAX_STDERR_CHARS) stderr += chunk.slice(0, MAX_STDERR_CHARS - stderr.length);
         if (mode === 'auto' && !sawAutoModeUnavailable && AUTO_MODE_UNAVAILABLE_RE.test(stderr)) {
           sawAutoModeUnavailable = true;
@@ -1199,11 +1323,15 @@ export async function admitAgyTurn(
       });
       proc.on('error', error => {
         if (proc !== entry.child) return;
+        if (!procSpawned) procSpawnError = true;
         spawnError = error.message;
       });
       proc.on('close', code => {
         if (proc !== entry.child) return;
-        if (!restartingForAcceptEdits && stdoutBuf.trim()) handleJsonLine(stdoutBuf);
+        if (!procSpawnError && !procSpawned && typeof proc.pid === 'number' && proc.pid > 0) {
+          markProcSpawned();
+        }
+        if (!restartingForAcceptEdits && stdoutBuf.trim()) handleJsonLine(stdoutBuf, attemptObs);
         if (mode === 'auto' && AUTO_MODE_UNAVAILABLE_RE.test(stderr)) {
           sawAutoModeUnavailable = true;
           autoModeUnavailable = true;
@@ -1229,6 +1357,7 @@ export async function admitAgyTurn(
           sawAutoModeUnavailable &&
           (restartingForAcceptEdits || (succeeded && textOut.length === 0 && headlessDenied && !hasMutatingSuccess))
         ) {
+          emitProcClosed(false, true, 'auto_mode_unavailable');
           retriedWithAcceptEdits = true;
           restartingForAcceptEdits = false;
           attempt += 1;
@@ -1251,14 +1380,16 @@ export async function admitAgyTurn(
           toolSteps.clear();
           logInfo(`agy: --mode auto unavailable on this OS build; retrying run ${runId} with --mode accept-edits --sandbox`);
           try {
-            const retryProc = spawnChild(binaryPath!, argsFor(currentOmitEffort, currentCliMode, retryConvId), {
+            const retryOmitEffort = currentOmitEffort;
+            const retryCliMode = currentCliMode;
+            const retryProc = spawnChild(binaryPath!, argsFor(retryOmitEffort, retryCliMode, retryConvId), {
               cwd: cwdRes.cwd,
               windowsHide: true,
               stdio: ['ignore', 'pipe', 'pipe'],
               ...(childEnv ? { env: childEnv } : {})
             });
             entry.child = retryProc;
-            wireChild(retryProc);
+            wireChild(retryProc, attempt, retryOmitEffort, retryCliMode, 'auto_mode_unavailable');
             return;
           } catch (error) {
             spawnError = error instanceof Error ? error.message : String(error);
@@ -1281,6 +1412,7 @@ export async function admitAgyTurn(
           textOut.length === 0 &&
           EFFORT_NOT_SUPPORTED_RE.test(diag)
         ) {
+          emitProcClosed(false, true, 'effort_not_supported');
           retriedWithoutEffort = true;
           attempt += 1;
           currentOmitEffort = true;
@@ -1301,19 +1433,23 @@ export async function admitAgyTurn(
           deniedActions = [];
           logInfo(`agy: model ${presetCheck.canonicalModel ?? 'default'} rejected --effort; retrying run ${runId} without --effort`);
           try {
-            const retryProc = spawnChild(binaryPath!, argsFor(currentOmitEffort, currentCliMode, currentConvIdArg), {
+            const retryOmitEffort = currentOmitEffort;
+            const retryCliMode = currentCliMode;
+            const retryProc = spawnChild(binaryPath!, argsFor(retryOmitEffort, retryCliMode, currentConvIdArg), {
               cwd: cwdRes.cwd,
               windowsHide: true,
               stdio: ['ignore', 'pipe', 'pipe'],
               ...(childEnv ? { env: childEnv } : {})
             });
             entry.child = retryProc;
-            wireChild(retryProc);
+            wireChild(retryProc, attempt, retryOmitEffort, retryCliMode, 'effort_not_supported');
             return;
           } catch (error) {
             spawnError = error instanceof Error ? error.message : String(error);
           }
         }
+
+        emitProcClosed(succeeded, false);
 
         clearTimeout(timer);
         signal?.removeEventListener('abort', onSignalAbort);
@@ -1425,7 +1561,7 @@ export async function admitAgyTurn(
         resolve(okResult);
       });
     };
-    wireChild(child);
+    wireChild(child, 0, initialOmitEffort, initialCliMode);
   });
 
   activeRuns.set(runId, entry);

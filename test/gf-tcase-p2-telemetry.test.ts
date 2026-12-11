@@ -631,6 +631,10 @@ describe('Phase 2 — Observation-Only Quota & Task-Yield Telemetry Observer', (
     }, BASE_TIME + 4_000);
 
     const beforeSummary = telemetrySummary(BASE_TIME + 5_000);
+    expect(beforeSummary.durability.restored).toBe(false);
+    expect(beforeSummary.durability.incompleteObservation).toBe(true);
+    expect(beforeSummary.durability.incompleteReasons).toContain('telemetry_not_restored');
+    expect(beforeSummary.durability.incompleteReasons).toContain('unflushed_pending_writes');
     await flushTelemetryObserver(BASE_TIME + 5_000);
 
     // Simulate process restart
@@ -639,17 +643,25 @@ describe('Phase 2 — Observation-Only Quota & Task-Yield Telemetry Observer', (
     expect(emptySummary.retainedEventCount).toBe(0);
     expect(emptySummary.invocations.primeInvocations).toBe(0);
     expect(emptySummary.quotaSlots).toHaveLength(0);
+    expect(emptySummary.durability.restored).toBe(false);
+    expect(emptySummary.durability.incompleteObservation).toBe(true);
+    expect(emptySummary.durability.incompleteReasons).toContain('telemetry_not_restored');
 
     const restoredSnap = await restoreTelemetryObserver(BASE_TIME + 5_000);
     expect(restoredSnap.events).toHaveLength(5);
     expect(restoredSnap.quotaSlots).toHaveLength(1);
 
     const afterSummary = telemetrySummary(BASE_TIME + 5_000);
-    expect(afterSummary).toEqual(beforeSummary);
+    expect(afterSummary.durability.restored).toBe(true);
+    expect(afterSummary.durability.incompleteObservation).toBe(false);
+    expect(afterSummary.durability.incompleteReasons).toEqual([]);
+    const { durability: _beforeDurability, ...beforeRetained } = beforeSummary;
+    const { durability: _afterDurability, ...afterRetained } = afterSummary;
+    expect(afterRetained).toEqual(beforeRetained);
 
-    // Repeat restore must be idempotent (zero double counting)
+    // Repeat restore must be idempotent (zero double counting, exact equality including durability)
     await restoreTelemetryObserver(BASE_TIME + 5_000);
-    expect(telemetrySummary(BASE_TIME + 5_000)).toEqual(beforeSummary);
+    expect(telemetrySummary(BASE_TIME + 5_000)).toEqual(afterSummary);
 
     // Defensive copy verification: mutating returned summary/snapshot cannot corrupt observer state
     afterSummary.invocations.primeInvocations = 999;

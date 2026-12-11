@@ -25,6 +25,11 @@ import { isAdmissionsPaused } from './admission-fence.js';
 import { goalDrivingMode, goalObjectiveFor } from './goal.js';
 import { GEMINI_QUOTA_CRITICAL_PERCENT, resolveAuthoritativeGeminiQuota } from './session/usage.js';
 import {
+  findUniqueRetainedReviewerByCausalIdentity,
+  inspectRetainedCanonicalTurnIdentity,
+  joinRetainedInvocationByDedupKey,
+  lookupRetainedInvocationState,
+  reconcileTelemetryFromDurableEvents,
   recordInvocationLifecycle,
   recordOrchestrationDecision,
   type InvocationLifecycleState,
@@ -133,6 +138,7 @@ export type DraftReview = { text: string } | { timedOut: true } | { unavailable:
 interface ReviewTelemetryContext {
   invocationAttemptId: string;
   lineageCommandId: string;
+  runId?: string;
   commandId?: string;
   generationSeq?: number;
   conversationId: string;
@@ -175,19 +181,105 @@ function nextReviewAttemptSeq(conversationId: string, turnId: string): number {
   return next;
 }
 
+function buildCanonicalDurableReviewerAttemptId(parts: {
+  runId: string;
+  workerId: string;
+  generationSeq: number;
+  commandId: string;
+}): string {
+  return `reviewer:${parts.runId.trim()}:${parts.workerId.trim()}:gen-${parts.generationSeq}:cmd-${parts.commandId.trim()}`;
+}
+
 function buildReviewerAttemptId(parts: {
   conversationId: string;
   turnId: string;
+  runId?: string | null;
   workerId?: string | null;
+  commandId?: string | null;
   attemptSeq: number;
   generationSeq?: number | null;
 }): string {
+  // R03: Unify live and post-restart reviewer invocation identity whenever all four exact
+  // durable causal fields `(runId, workerId, generationSeq, commandId)` are available.
+  if (
+    parts.runId?.trim() &&
+    parts.workerId?.trim() &&
+    parts.commandId?.trim() &&
+    typeof parts.generationSeq === 'number' &&
+    Number.isSafeInteger(parts.generationSeq) &&
+    parts.generationSeq >= 0
+  ) {
+    return buildCanonicalDurableReviewerAttemptId({
+      runId: parts.runId,
+      workerId: parts.workerId,
+      generationSeq: parts.generationSeq,
+      commandId: parts.commandId
+    });
+  }
   const workerPart = parts.workerId?.trim() ? `:${parts.workerId.trim()}` : '';
   const genPart =
     typeof parts.generationSeq === 'number' && Number.isSafeInteger(parts.generationSeq) && parts.generationSeq >= 0
       ? `:gen-${parts.generationSeq}`
       : '';
   return `reviewer:${parts.conversationId}:${parts.turnId}${workerPart}${genPart}:attempt-${parts.attemptSeq}`;
+}
+
+/**
+ * R03: Checks whether `info` causally matches every pinned identity dimension of `ctx`
+ * (`workerId`, `runId`, `generationSeq`, `commandId`, `provider`, Gemini `slotId`).
+ * Prevents late settlement or polling from importing metadata from a later assignment of the same worker.
+ */
+function infoMatchesPinnedReviewerContext(ctx: ReviewTelemetryContext, info: AgentInfo | null | undefined): boolean {
+  if (!info) return false;
+  if (ctx.workerId && info.id !== ctx.workerId) return false;
+  const infoRunId = extractWorkerRunId(info);
+  if (ctx.runId && infoRunId && infoRunId !== ctx.runId) return false;
+  const infoGenSeq = extractWorkerGenerationSeq(info);
+  if (ctx.generationSeq !== undefined && infoGenSeq !== undefined && infoGenSeq !== ctx.generationSeq) return false;
+  const infoCmdId = extractWorkerCommandId(info);
+  if (ctx.commandId && infoCmdId && infoCmdId !== ctx.commandId) return false;
+  const infoProvider = normalizeReviewerTelemetryProvider(info.provider);
+  if (ctx.provider !== 'unknown' && infoProvider && infoProvider !== ctx.provider) return false;
+  const infoSlot = extractWorkerOwnGeminiSlot(info);
+  if (infoSlot) {
+    const effProv = ctx.provider !== 'unknown' ? ctx.provider : (infoProvider ?? 'unknown');
+    if (effProv !== 'gemini' && effProv !== 'unknown') return false;
+    if (ctx.slotId && infoSlot !== ctx.slotId) return false;
+  }
+  return true;
+}
+
+/**
+ * R03: Positive current-assignment acceptance proof for `reviewForDraft()` polling.
+ * Bare `info.state === 'active'`, matching `workerId`, or passage of time MUST NEVER
+ * certify provider acceptance; require exact command-bound durable acceptance evidence.
+ */
+function hasPositivePollingAcceptanceEvidence(ctx: ReviewTelemetryContext, info: AgentInfo): boolean {
+  if (!infoMatchesPinnedReviewerContext(ctx, info)) return false;
+  // 1. Exact revival command acceptance witness (`lastRevivalCommandId` is only stamped once the
+  //    browser confirms provider accepted the revival user message for this exact command).
+  //    C02: Also require exact pinned generation match when `ctx.generationSeq` is pinned.
+  if (
+    ctx.commandId &&
+    info.lastRevivalCommandId &&
+    info.lastRevivalCommandId === ctx.commandId &&
+    (ctx.generationSeq === undefined || extractWorkerGenerationSeq(info) === ctx.generationSeq)
+  ) {
+    return true;
+  }
+  // 2. Exact matching verified_terminal generation receipt for this exact assignment.
+  if (Array.isArray(info.generationReceipts) && ctx.workerId && (ctx.commandId || ctx.generationSeq !== undefined)) {
+    const matchedReceipt = info.generationReceipts.some(
+      (r) =>
+        r.workerId === ctx.workerId &&
+        (!ctx.runId || r.runId === ctx.runId) &&
+        (ctx.generationSeq === undefined || r.assignmentSeq === ctx.generationSeq) &&
+        (!ctx.commandId || r.commandId === ctx.commandId) &&
+        r.outcome === 'verified_terminal'
+    );
+    if (matchedReceipt) return true;
+  }
+  return false;
 }
 
 function normalizeReviewerTelemetryProvider(
@@ -220,6 +312,11 @@ function extractWorkerGenerationSeq(info: AgentInfo | null | undefined): number 
 
 function extractWorkerCommandId(info: AgentInfo | null | undefined): string | undefined {
   const raw = info?.activeCommandId;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
+
+function extractWorkerRunId(info: AgentInfo | null | undefined): string | undefined {
+  const raw = info?.runId;
   return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
 }
 
@@ -258,6 +355,9 @@ function emitReviewerLifecycle(
     canonicalTurnId?: string;
     observedModel?: string | null;
     observedEffort?: string | null;
+    evidencedAcceptance?: boolean;
+    evidencedUncertain?: boolean;
+    evidencedTerminal?: boolean;
   }
 ): void {
   try {
@@ -281,6 +381,9 @@ function emitReviewerLifecycle(
         configuredEffort: ctx.configuredEffort,
         observedModel: extra?.observedModel ?? 'unknown',
         observedEffort: extra?.observedEffort ?? 'unknown',
+        ...(extra?.evidencedAcceptance !== undefined ? { evidencedAcceptance: extra.evidencedAcceptance } : {}),
+        ...(extra?.evidencedUncertain !== undefined ? { evidencedUncertain: extra.evidencedUncertain } : {}),
+        ...(extra?.evidencedTerminal !== undefined ? { evidencedTerminal: extra.evidencedTerminal } : {}),
         observedAt
       },
       observedAt
@@ -329,6 +432,7 @@ export interface ObserveReviewerAcceptedOptions {
   canonicalTurnId?: string;
   observedModel?: string | null;
   observedEffort?: string | null;
+  runId?: string | null;
   slotId?: string | null;
   provider?: TelemetryProvider | ChatProvider | null;
   commandId?: string | null;
@@ -338,7 +442,9 @@ export interface ObserveReviewerAcceptedOptions {
 /**
  * Records genuine provider/worker acceptance for an active queued reviewer attempt ONLY when
  * observable worker execution progress arrives (distinct from local broker queue admission).
- * Applies exact reviewer provider, generation, command, and evidenced Gemini slot attribution.
+ * Enforces strict immutable causal identity across workerId, runId, generationSeq, commandId,
+ * provider, and Gemini slotId (rejects stale, future, or conflicting identity without mutating
+ * already-pinned fields).
  */
 export function observeReviewerAccepted(
   conversationId: string,
@@ -348,48 +454,345 @@ export function observeReviewerAccepted(
   const row = reviews.get(conversationId);
   const ctx = row?.telemetry;
   if (!row || !ctx || !ctx.queued || ctx.settled) return false;
-  if (workerId && row.workerId && row.workerId !== workerId) return false;
+
+  const pinnedWorkerId = ctx.workerId ?? row.workerId ?? undefined;
+  const incomingWorkerId = typeof workerId === 'string' && workerId.trim() ? workerId.trim() : undefined;
+  if (incomingWorkerId && pinnedWorkerId && pinnedWorkerId !== incomingWorkerId) {
+    return false;
+  }
+
+  const incomingRunId =
+    typeof options?.runId === 'string' && options.runId.trim() ? options.runId.trim() : undefined;
+  if (incomingRunId !== undefined && ctx.runId !== undefined && incomingRunId !== ctx.runId) {
+    return false;
+  }
 
   const incomingGen =
     typeof options?.generationSeq === 'number' && Number.isSafeInteger(options.generationSeq) && options.generationSeq >= 0
       ? options.generationSeq
       : undefined;
-  if (incomingGen !== undefined && ctx.generationSeq !== undefined && incomingGen < ctx.generationSeq) {
+  // Reject BOTH stale (<) AND future (>) generations once pinned on this attempt.
+  if (incomingGen !== undefined && ctx.generationSeq !== undefined && incomingGen !== ctx.generationSeq) {
     return false;
   }
-  if (incomingGen !== undefined) {
-    ctx.generationSeq = incomingGen;
+
+  const incomingCommandId =
+    typeof options?.commandId === 'string' && options.commandId.trim() ? options.commandId.trim() : undefined;
+  if (incomingCommandId !== undefined && ctx.commandId !== undefined && incomingCommandId !== ctx.commandId) {
+    return false;
   }
 
   const incomingProvider = normalizeReviewerTelemetryProvider(options?.provider);
-  if (incomingProvider) {
-    ctx.provider = incomingProvider;
+  if (incomingProvider !== undefined && ctx.provider !== 'unknown' && incomingProvider !== ctx.provider) {
+    return false;
   }
 
-  const incomingSlot = typeof options?.slotId === 'string' && options.slotId.trim() ? options.slotId.trim() : undefined;
+  const effectiveProvider: TelemetryProvider =
+    ctx.provider !== 'unknown' ? ctx.provider : (incomingProvider ?? 'unknown');
+  const incomingSlot =
+    typeof options?.slotId === 'string' && options.slotId.trim() ? options.slotId.trim() : undefined;
+  if (incomingSlot !== undefined) {
+    if (effectiveProvider !== 'gemini' && effectiveProvider !== 'unknown') {
+      return false;
+    }
+    if (ctx.slotId !== undefined && incomingSlot !== ctx.slotId) {
+      return false;
+    }
+  }
+
+  // Only enrich previously unset / `'unknown'` metadata after all causal checks pass.
+  if (ctx.runId === undefined && incomingRunId !== undefined) {
+    ctx.runId = incomingRunId;
+  }
+  if (ctx.generationSeq === undefined && incomingGen !== undefined) {
+    ctx.generationSeq = incomingGen;
+  }
+  if (ctx.commandId === undefined && incomingCommandId !== undefined) {
+    ctx.commandId = incomingCommandId;
+  }
+  if (ctx.provider === 'unknown' && incomingProvider !== undefined) {
+    ctx.provider = incomingProvider;
+  }
   if (ctx.provider === 'gemini') {
-    if (incomingSlot) {
+    if (ctx.slotId === undefined && incomingSlot !== undefined) {
       ctx.slotId = incomingSlot;
     }
   } else {
     delete ctx.slotId;
   }
 
-  const incomingCommandId =
-    typeof options?.commandId === 'string' && options.commandId.trim() ? options.commandId.trim() : undefined;
-  if (incomingCommandId) {
-    ctx.commandId = incomingCommandId;
-  }
-
   const observedAt = options?.observedAt ?? Date.now();
   ctx.acceptedObserved = true;
   emitReviewerLifecycle(ctx, 'accepted', observedAt, {
-    workerId: workerId ?? row.workerId ?? undefined,
+    workerId: incomingWorkerId ?? pinnedWorkerId,
     canonicalTurnId: options?.canonicalTurnId,
     observedModel: options?.observedModel ?? 'unknown',
-    observedEffort: options?.observedEffort ?? 'unknown'
+    observedEffort: options?.observedEffort ?? 'unknown',
+    evidencedAcceptance: true
   });
   return true;
+}
+
+/**
+ * Strictly observation-only handler for provider turn-end events on a reviewer worker chat.
+ * - NEVER settles, cancels, wakes, or releases a reviewer, and NEVER advances Goal review completion
+ *   (`reviewForDraft` remains the sole owner of Goal review task settlement).
+ * - Joins active live reviewer attempt when all causal fields match.
+ * - On late/mismatched events while another review row is active: joins an already-retained matching
+ *   canonicalTurnId if present, otherwise leaves unattributed without touching the live row.
+ * - After restart (when RAM `reviews` map is empty): uses exact durable `(runId, workerId, assignmentSeq, activeCommandId)`
+ *   or existing retained `canonicalTurnId` when available; otherwise marks incomplete observation
+ *   without fabricating a retry index from retained counts.
+ */
+export interface ObserveReviewerTurnEndOptions {
+  provider?: TelemetryProvider | ChatProvider | null;
+  slotId?: string | null;
+  /**
+   * R03: Observation-bound causal proof resolved by bridge `/events` from command delivery
+   * receipts / user-message anchors (distinct from mutable current `AgentInfo` owner metadata).
+   */
+  causalEvidence?: {
+    provedCommandId?: string | null;
+    provedGenerationSeq?: number | null;
+    provedOlderAssignment?: boolean;
+    unattributedReason?: string | null;
+  };
+}
+
+export function observeReviewerTurnEnd(
+  primeConversationId: string,
+  workerInfo: AgentInfo,
+  turn: {
+    turnId: string;
+    observedAt: number;
+    sessionId?: string | null;
+    model?: string | null;
+    effort?: string | null;
+  },
+  options?: ObserveReviewerTurnEndOptions
+): boolean {
+  const conv = primeConversationId.trim();
+  const turnId = turn.turnId.trim();
+  if (!conv || !turnId) return false;
+
+  const workerId = workerInfo.id?.trim() || undefined;
+  const runId = extractWorkerRunId(workerInfo);
+  const causal = options?.causalEvidence;
+  const generationSeq =
+    causal?.provedOlderAssignment
+      ? (typeof causal.provedGenerationSeq === 'number' && Number.isSafeInteger(causal.provedGenerationSeq) && causal.provedGenerationSeq >= 0
+          ? causal.provedGenerationSeq
+          : undefined)
+      : (typeof causal?.provedGenerationSeq === 'number' && Number.isSafeInteger(causal.provedGenerationSeq) && causal.provedGenerationSeq >= 0
+          ? causal.provedGenerationSeq
+          : extractWorkerGenerationSeq(workerInfo));
+  const commandId =
+    causal?.provedOlderAssignment
+      ? (typeof causal.provedCommandId === 'string' && causal.provedCommandId.trim() ? causal.provedCommandId.trim() : undefined)
+      : (typeof causal?.provedCommandId === 'string' && causal.provedCommandId.trim()
+          ? causal.provedCommandId.trim()
+          : extractWorkerCommandId(workerInfo));
+  const provider: TelemetryProvider =
+    normalizeReviewerTelemetryProvider(options?.provider ?? workerInfo.provider) ?? 'unknown';
+  const rawSlot =
+    typeof options?.slotId === 'string' && options.slotId.trim()
+      ? options.slotId.trim()
+      : extractWorkerOwnGeminiSlot(workerInfo);
+  const slotId = provider === 'gemini' ? rawSlot : undefined;
+
+  // R03 / C02 Priority 1: Existing exact canonical turn association takes precedence ONLY when
+  // its causal identity `(provider, workerId, scopeId, lineageCommandId, slotId)` does NOT conflict.
+  const retainedTurn = inspectRetainedCanonicalTurnIdentity({
+    role: 'reviewer',
+    conversationId: conv,
+    canonicalTurnId: turnId,
+    provider,
+    ...(workerId ? { workerId } : {}),
+    scopeId: conv,
+    ...(commandId ? { lineageCommandId: commandId } : {}),
+    ...(slotId ? { slotId } : {})
+  });
+  if (retainedTurn.status === 'conflict') {
+    reconcileTelemetryFromDurableEvents([], turn.observedAt, {
+      markIncompleteGap: true,
+      incompleteReason: 'reviewer_canonical_turn_causal_conflict'
+    });
+    return false;
+  }
+  if (retainedTurn.status === 'match') {
+    return joinRetainedInvocationByDedupKey({
+      dedupKey: retainedTurn.dedupKey,
+      role: 'reviewer',
+      provider: provider !== 'unknown' ? provider : retainedTurn.provider,
+      conversationId: conv,
+      canonicalTurnId: turnId,
+      state: 'accepted',
+      observedModel: turn.model ?? 'unknown',
+      observedEffort: turn.effort ?? 'unknown',
+      evidencedAcceptance: true,
+      observedAt: turn.observedAt
+    });
+  }
+
+  // R03 Fail-closed gate: If the caller established that observation-bound assignment causality
+  // is missing or ambiguous (e.g. unanchored late event on a reused worker), DO NOT use current
+  // `AgentInfo` to certify acceptance; leave unattributed and mark incomplete.
+  if (causal?.unattributedReason) {
+    reconcileTelemetryFromDurableEvents([], turn.observedAt, {
+      markIncompleteGap: true,
+      incompleteReason: causal.unattributedReason
+    });
+    return false;
+  }
+
+  const liveRow = reviews.get(conv);
+  if (liveRow && !causal?.provedOlderAssignment) {
+    const matchedLive = observeReviewerAccepted(conv, workerId, {
+      observedAt: turn.observedAt,
+      canonicalTurnId: turnId,
+      observedModel: turn.model ?? 'unknown',
+      observedEffort: turn.effort ?? 'unknown',
+      ...(runId ? { runId } : {}),
+      ...(provider !== 'unknown' ? { provider } : {}),
+      ...(slotId ? { slotId } : {}),
+      ...(commandId ? { commandId } : {}),
+      ...(generationSeq !== undefined ? { generationSeq } : {})
+    });
+    if (matchedLive) return true;
+  }
+
+  // R03: Exact older assignment (while a newer live row is active) OR post-restart path (RAM empty).
+  // Step 1: Check unified canonical durable attempt ID if all four durable fields are present.
+  if (workerId && runId && generationSeq !== undefined && commandId) {
+    const canonicalAttemptId = buildCanonicalDurableReviewerAttemptId({
+      runId,
+      workerId,
+      generationSeq,
+      commandId
+    });
+    const retainedCanonical = lookupRetainedInvocationState({
+      provider,
+      role: 'reviewer',
+      scopeId: conv,
+      conversationId: conv,
+      invocationAttemptId: canonicalAttemptId
+    });
+    if (retainedCanonical.seen) {
+      recordInvocationLifecycle(
+        {
+          role: 'reviewer',
+          provider,
+          origin: 'app_dispatch',
+          state: 'accepted',
+          evidencedAcceptance: true,
+          scopeId: conv,
+          conversationId: conv,
+          ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
+          workerId,
+          ...(slotId ? { slotId } : {}),
+          invocationAttemptId: canonicalAttemptId,
+          lineageCommandId: commandId,
+          canonicalTurnId: turnId,
+          observedModel: turn.model ?? 'unknown',
+          observedEffort: turn.effort ?? 'unknown',
+          observedAt: turn.observedAt
+        },
+        turn.observedAt
+      );
+      return true;
+    }
+  }
+
+  // Step 2: Check whether telemetry already retains a UNIQUE reviewer record matching exact
+  // `(workerId, lineageCommandId)` with compatible provider/slot (covers fallback-format live IDs
+  // persisted without `canonicalTurnId`). Never select the first candidate on ambiguity; reject conflicts.
+  if (workerId && commandId) {
+    const retainedMatch = findUniqueRetainedReviewerByCausalIdentity({
+      provider,
+      workerId,
+      lineageCommandId: commandId,
+      conversationId: conv,
+      scopeId: conv,
+      canonicalTurnId: turnId,
+      ...(slotId ? { slotId } : {})
+    });
+    if (retainedMatch.status === 'unique') {
+      return joinRetainedInvocationByDedupKey({
+        dedupKey: retainedMatch.dedupKey,
+        role: 'reviewer',
+        provider: provider !== 'unknown' ? provider : retainedMatch.provider,
+        conversationId: conv,
+        canonicalTurnId: turnId,
+        state: 'accepted',
+        observedModel: turn.model ?? 'unknown',
+        observedEffort: turn.effort ?? 'unknown',
+        evidencedAcceptance: true,
+        observedAt: turn.observedAt
+      });
+    }
+    if (retainedMatch.status === 'ambiguous') {
+      reconcileTelemetryFromDurableEvents([], turn.observedAt, {
+        markIncompleteGap: true,
+        incompleteReason: 'reviewer_ambiguous_retained_candidate'
+      });
+      return false;
+    }
+    if (retainedMatch.status === 'conflict') {
+      reconcileTelemetryFromDurableEvents([], turn.observedAt, {
+        markIncompleteGap: true,
+        incompleteReason: 'reviewer_causal_provider_or_slot_conflict'
+      });
+      return false;
+    }
+  }
+
+  // If a newer live row is active and this was an unretained late/mismatched event, do NOT create
+  // a new record or contaminate the active live review row.
+  if (liveRow) {
+    return false;
+  }
+
+  // Post-restart with complete durable causal identity and zero conflicting/ambiguous retained matches:
+  // record deterministically under the unified canonical attempt ID.
+  if (workerId && runId && generationSeq !== undefined && commandId) {
+    const canonicalAttemptId = buildCanonicalDurableReviewerAttemptId({
+      runId,
+      workerId,
+      generationSeq,
+      commandId
+    });
+    recordInvocationLifecycle(
+      {
+        role: 'reviewer',
+        provider,
+        origin: 'app_dispatch',
+        state: 'accepted',
+        evidencedAcceptance: true,
+        scopeId: conv,
+        conversationId: conv,
+        ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
+        workerId,
+        ...(slotId ? { slotId } : {}),
+        invocationAttemptId: canonicalAttemptId,
+        lineageCommandId: commandId,
+        canonicalTurnId: turnId,
+        configuredModel: workerInfo.model ?? 'unknown',
+        configuredEffort: workerInfo.reasoningEffort ?? 'unknown',
+        observedModel: turn.model ?? 'unknown',
+        observedEffort: turn.effort ?? 'unknown',
+        observedAt: turn.observedAt
+      },
+      turn.observedAt
+    );
+    return true;
+  }
+
+  // Neither RAM context nor full durable identity exists: mark incomplete honestly (zero fabricated continuity).
+  reconcileTelemetryFromDurableEvents([], turn.observedAt, {
+    markIncompleteGap: true,
+    incompleteReason: 'reviewer_restart_missing_durable_identity'
+  });
+  return false;
 }
 
 function settleRowTelemetry(
@@ -403,6 +806,11 @@ function settleRowTelemetry(
   if (!ctx || !ctx.queued || ctx.settled) return;
   ctx.settled = true;
 
+  // R03: Require full pinned causal identity match (workerId, runId, generationSeq, commandId,
+  // provider, slotId) so late settlement NEVER imports observed model/effort, command, or generation
+  // from a later assignment of the same worker!
+  const matchingAssignmentInfo = infoMatchesPinnedReviewerContext(ctx, info) ? info! : null;
+
   // Counterexample E: A reviewer still strictly queued (never dispatched/accepted AND no terminal
   // result produced) must NEVER emit `'stopped'`/`'failed'`/`'unknown'` on `invocationAttemptId`;
   // record a non-AI orchestration decision so actual AI invocation count remains 0.
@@ -412,7 +820,7 @@ function settleRowTelemetry(
       conversationId: ctx.conversationId,
       sessionId: ctx.sessionId,
       provider: ctx.provider,
-      workerId: info?.id ?? row.workerId ?? undefined,
+      workerId: matchingAssignmentInfo?.id ?? ctx.workerId ?? row.workerId ?? undefined,
       lineageCommandId: ctx.commandId ?? ctx.lineageCommandId,
       invocationAttemptId: ctx.invocationAttemptId,
       reasonCode: preDispatchReasonCode,
@@ -421,18 +829,27 @@ function settleRowTelemetry(
     return;
   }
 
-  // Counterexample F: Update provider/command/slot strictly from reviewer worker's own evidence.
-  const workerProvider = normalizeReviewerTelemetryProvider(info?.provider);
-  if (workerProvider) {
+  // Counterexample F / A04 / R03: Enrich only previously unset / `'unknown'` metadata from the SAME
+  // causally matching assignment; NEVER mutate pinned fields or import from a reassigned generation.
+  const workerProvider = normalizeReviewerTelemetryProvider(matchingAssignmentInfo?.provider);
+  if (ctx.provider === 'unknown' && workerProvider) {
     ctx.provider = workerProvider;
   }
-  const workerCommandId = extractWorkerCommandId(info);
+  const workerRunId = extractWorkerRunId(matchingAssignmentInfo);
+  if (workerRunId && !ctx.runId) {
+    ctx.runId = workerRunId;
+  }
+  const workerGenSeq = extractWorkerGenerationSeq(matchingAssignmentInfo);
+  if (workerGenSeq !== undefined && ctx.generationSeq === undefined) {
+    ctx.generationSeq = workerGenSeq;
+  }
+  const workerCommandId = extractWorkerCommandId(matchingAssignmentInfo);
   if (workerCommandId && !ctx.commandId) {
     ctx.commandId = workerCommandId;
   }
-  const observed = info as AgentInfoWithRuntimeTelemetry | null | undefined;
+  const observed = matchingAssignmentInfo as AgentInfoWithRuntimeTelemetry | null | undefined;
   if (ctx.provider === 'gemini') {
-    const workerSlot = extractWorkerOwnGeminiSlot(info);
+    const workerSlot = extractWorkerOwnGeminiSlot(matchingAssignmentInfo);
     if (workerSlot && !ctx.slotId) {
       ctx.slotId = workerSlot;
     }
@@ -442,9 +859,11 @@ function settleRowTelemetry(
 
   // Never copy configured `info.model` / `info.reasoningEffort` into observedModel / observedEffort.
   emitReviewerLifecycle(ctx, state, observedAt, {
-    workerId: info?.id ?? row.workerId ?? undefined,
+    workerId: matchingAssignmentInfo?.id ?? ctx.workerId ?? row.workerId ?? undefined,
     observedModel: observed?.observedModel ?? 'unknown',
-    observedEffort: observed?.observedEffort ?? 'unknown'
+    observedEffort: observed?.observedEffort ?? 'unknown',
+    ...(state === 'terminal' ? { evidencedAcceptance: true, evidencedTerminal: true } : {}),
+    ...(state === 'unknown' ? { evidencedUncertain: true } : {})
   });
 }
 
@@ -579,37 +998,51 @@ export async function startStepReview(input: { conversationId: string; sessionId
         reviews.delete(conversationId);
         return 'busy';
       }
-      const estimatedProvider = inferReviewerProvider(model, current?.provider, sessionProvider);
+      const reusedSleepingWorker = Boolean(
+        current && current.state === 'sleeping' && current.revivable !== false && (current.model ?? null) === model
+      );
+      const estimatedProvider = inferReviewerProvider(
+        model,
+        reusedSleepingWorker ? current?.provider : undefined,
+        undefined
+      );
       try {
-        if (current && current.state === 'sleeping' && current.revivable !== false && (current.model ?? null) === model) {
-          await resolvedDeps.wake(caller, current.id, brief);
-          row.workerId = current.id;
+        if (reusedSleepingWorker) {
+          await resolvedDeps.wake(caller, current!.id, brief);
+          row.workerId = current!.id;
         } else {
           row.workerId = await resolvedDeps.spawn(caller, brief, model);
         }
         const postStartInfo = resolvedDeps.reviewer(conversationId);
         const freshWorkerInfo = postStartInfo && postStartInfo.id === row.workerId ? postStartInfo : null;
+        // N4-T5 / A04: A newly spawned reviewer MUST NEVER inherit an old reviewer's
+        // provider, runId, generationSeq, commandId, model, effort, or slotId.
+        // Missing fresh metadata remains `'unknown'` / unset.
+        const ownWorkerInfo = freshWorkerInfo ?? (reusedSleepingWorker && current?.id === row.workerId ? current : null);
         const resolvedProvider = inferReviewerProvider(
           model,
-          freshWorkerInfo?.provider ?? current?.provider,
-          sessionProvider
+          ownWorkerInfo?.provider,
+          undefined
         );
-        const workerGenSeq = extractWorkerGenerationSeq(freshWorkerInfo ?? current);
-        const workerCommandId = extractWorkerCommandId(freshWorkerInfo ?? current);
-        // Counterexample F: NEVER copy Prime's Gemini slot onto a reviewer. Only attach a slot
-        // when provider === 'gemini' AND evidenced on the reviewer worker itself.
+        const workerRunId = extractWorkerRunId(ownWorkerInfo);
+        const workerGenSeq = extractWorkerGenerationSeq(freshWorkerInfo);
+        const workerCommandId = extractWorkerCommandId(freshWorkerInfo);
+        // Counterexample F / A04: NEVER copy Prime's or an old worker's Gemini slot onto a reviewer.
         const workerOwnSlotId =
-          resolvedProvider === 'gemini' ? extractWorkerOwnGeminiSlot(freshWorkerInfo ?? current) : undefined;
+          resolvedProvider === 'gemini' ? extractWorkerOwnGeminiSlot(ownWorkerInfo) : undefined;
         const attemptSeq = nextReviewAttemptSeq(conversationId, turnId);
         const attemptCtx: ReviewTelemetryContext = {
           invocationAttemptId: buildReviewerAttemptId({
             conversationId,
             turnId,
+            runId: workerRunId,
             workerId: row.workerId,
+            commandId: workerCommandId,
             attemptSeq,
             generationSeq: workerGenSeq
           }),
           lineageCommandId,
+          ...(workerRunId ? { runId: workerRunId } : {}),
           ...(workerCommandId ? { commandId: workerCommandId } : {}),
           ...(workerGenSeq !== undefined ? { generationSeq: workerGenSeq } : {}),
           conversationId,
@@ -618,8 +1051,8 @@ export async function startStepReview(input: { conversationId: string; sessionId
           ...(workerOwnSlotId ? { slotId: workerOwnSlotId } : {}),
           workerId: row.workerId ?? undefined,
           isRetry: attemptSeq > 1,
-          configuredModel: model ?? freshWorkerInfo?.model ?? current?.model ?? 'unknown',
-          configuredEffort: freshWorkerInfo?.reasoningEffort ?? current?.reasoningEffort ?? 'unknown',
+          configuredModel: model ?? ownWorkerInfo?.model ?? 'unknown',
+          configuredEffort: ownWorkerInfo?.reasoningEffort ?? 'unknown',
           queued: true,
           acceptedObserved: false,
           settled: false
@@ -745,18 +1178,30 @@ export function reviewForDraft(conversationId: string, turnId: string, deps: Pic
     settleRowTelemetry(row, 'failed', deps.now(), info, 'reviewer_unavailable_while_queued');
     return { unavailable: true };
   }
-  // Observable worker execution progress: transition queued -> accepted once the worker actually activates.
-  if (fresh && info.state === 'active' && row.telemetry && row.telemetry.queued && !row.telemetry.settled && !row.telemetry.acceptedObserved) {
+  // R03: Polling MUST NOT certify provider acceptance merely from `info.state === 'active'`,
+  // matching `workerId`, or elapsed time. Require positive current-assignment acceptance proof
+  // matching the pinned causal identity (e.g. exact `lastRevivalCommandId === ctx.commandId`).
+  if (
+    fresh &&
+    info.state === 'active' &&
+    row.telemetry &&
+    row.telemetry.queued &&
+    !row.telemetry.settled &&
+    !row.telemetry.acceptedObserved &&
+    hasPositivePollingAcceptanceEvidence(row.telemetry, info)
+  ) {
     const observed = info as AgentInfoWithRuntimeTelemetry;
     const workerProvider = normalizeReviewerTelemetryProvider(info.provider);
     const effectiveProvider = workerProvider ?? row.telemetry.provider;
     const workerSlot = effectiveProvider === 'gemini' ? extractWorkerOwnGeminiSlot(info) : undefined;
     const workerCommandId = extractWorkerCommandId(info);
     const workerGenSeq = extractWorkerGenerationSeq(info);
+    const workerRunId = extractWorkerRunId(info);
     observeReviewerAccepted(conversationId, info.id, {
       observedAt: deps.now(),
       observedModel: observed.observedModel ?? 'unknown',
       observedEffort: observed.observedEffort ?? 'unknown',
+      ...(workerRunId ? { runId: workerRunId } : {}),
       ...(workerProvider ? { provider: workerProvider } : {}),
       ...(workerSlot ? { slotId: workerSlot } : {}),
       ...(workerCommandId ? { commandId: workerCommandId } : {}),

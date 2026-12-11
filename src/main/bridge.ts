@@ -34,7 +34,7 @@ import { resumeModelSelection, wakeModelSelection } from './resume-model.js';
 import { isDeliberateEffort, isProModel, resolveChatModel } from '../shared/chat-models.js';
 import { supportsFinishAutomation } from '../shared/finish.js';
 import { injectedUserMessage, recordedRequestTurn, responseTurnId, type TimelineTurns } from '../shared/chronology.js';
-import type { GeminiChatMode, GeminiModelFallbackReason, SessionSummary } from '../shared/session.js';
+import type { AgentInfo, GeminiChatMode, GeminiModelFallbackReason, SessionSummary } from '../shared/session.js';
 import { browserInputModel } from '../shared/input.js';
 import { CHAT_PROVIDERS, isBrowserProvider, normalizeChatProvider, normalizePrimeRotationOrder, providerDisplayName, conversationUrl, newChatUrl, type ChatProvider } from '../shared/chat-provider.js';
 import {
@@ -149,12 +149,16 @@ import {
   getTelemetryDurabilityStatus,
   lookupRetainedInvocationState,
   maxRetainedAttemptIndexForLineage,
+  previewMergedLifecycleState,
   reconcileTelemetryFromDurableEvents,
   recordInvocationLifecycle,
   recordOrchestrationDecision,
   recordPassiveQuotaObservation,
+  TELEMETRY_EVIDENCE_BIT,
   type InvocationLifecycleOrigin,
-  type InvocationObservationInput
+  type InvocationLifecycleState,
+  type InvocationObservationInput,
+  type TelemetryProvider
 } from './session/telemetry-observer.js';
 import { geminiForegroundPermitted } from '../shared/gemini-foreground-policy.js';
 import { GEMINI_SLOT_PATTERN, mainGeminiBrowserOwner, type GeminiSlotInfo } from './gemini-main-browser-owner.js';
@@ -428,7 +432,7 @@ import { ownCoreHint,
   workerRevivalNativeSendIntent,
   type WorkerRevival
 } from './agents.js';
-import { observeReviewerAccepted, reviewWaitUntil } from './goal-reviewer.js';
+import { observeReviewerAccepted, observeReviewerTurnEnd, reviewWaitUntil } from './goal-reviewer.js';
 import { lookupWorkerWorkspace, validateWorkerWorkspaceLease } from './worktrees/index.js';
 import {
   abortContinuation,
@@ -728,6 +732,10 @@ interface Command {
   claimedAt: number | null;
   /** Transient uncollected placement, owned by this command and removed on handout. */
   placement?: { conversationId: string | null; background: boolean; provider: ChatProvider; targetSlotId?: string };
+  /** Memory-only observation anchor captured when a revival command ACK commits while awaiting worker liveness (R03). */
+  acceptedUserMessageId?: string | null;
+  /** Memory-only worker assignment generation captured at revival ACK (R03). */
+  revivalGenerationSeq?: number;
   /** A current browser build rejected the older source companion at capture. Memory only. */
   sourceBuildWithheldAtCapture?: boolean;
   /**
@@ -899,9 +907,11 @@ interface GeminiBridgePrimeLease {
   priorAssistantMessageId?: string | null;
   /** SHA-256 hex of normalized app-authored send text (for exact generation verification). */
   promptSha256?: string | null;
-  /** Additive causal telemetry attempt correlation preserved across restart (PR-05). */
+  /** Additive causal telemetry attempt correlation preserved across restart (PR-05 / R01). */
   invocationAttemptId?: string;
   invocationAttemptIndex?: number;
+  /** Additive bounded telemetry lineage correlation (R01); never influences lease validity or authority. */
+  invocationLineageCommandId?: string;
 }
 
 type GeminiBridgeAuthority =
@@ -2064,7 +2074,7 @@ interface ActiveAppInvocationAttempt {
   conversationId: string | null;
   scopeId: string;
   role: 'prime' | 'gemini_worker' | 'gpt_worker';
-  provider: 'gemini' | 'chatgpt' | 'local';
+  provider: TelemetryProvider;
   sessionId?: string;
   workerId?: string;
   configuredModel?: string | null;
@@ -2101,8 +2111,9 @@ const unsettledAppAttemptsByConv = new Map<string, ActiveAppInvocationAttempt[]>
 const appAttemptByUserMessageId = new Map<string, ActiveAppInvocationAttempt>();
 const appAttemptByCanonicalTurn = new Map<string, ActiveAppInvocationAttempt>();
 const observedTurnUserMessageId = new Map<string, string>();
+const observedTurnPromptSha256 = new Map<string, string>();
 const manualUserMessageIds = new Set<string>();
-const lastObservedUserByConv = new Map<string, { messageId: string; isManual: boolean }>();
+const lastObservedUserByConv = new Map<string, { messageId: string; isManual: boolean; promptSha256?: string | null }>();
 const appAttemptIndexByLineage = new Map<string, number>();
 const durableAppUserMessageIdsByConv = new Map<string, Set<string>>();
 const durableAppPromptHashesByConv = new Map<string, Set<string>>();
@@ -2219,6 +2230,11 @@ function pruneTrackedAppAttempts(): void {
     if (!oldestObsTurn) break;
     observedTurnUserMessageId.delete(oldestObsTurn);
   }
+  while (observedTurnPromptSha256.size > MAX_TRACKED_APP_ATTEMPTS * 2) {
+    const oldestObsPrompt = observedTurnPromptSha256.keys().next().value;
+    if (!oldestObsPrompt) break;
+    observedTurnPromptSha256.delete(oldestObsPrompt);
+  }
   while (manualUserMessageIds.size > MAX_TRACKED_APP_ATTEMPTS * 2) {
     const oldestManual = manualUserMessageIds.values().next().value;
     if (!oldestManual) break;
@@ -2243,6 +2259,7 @@ function resetAppInvocationAttemptTracking(): void {
   appAttemptByUserMessageId.clear();
   appAttemptByCanonicalTurn.clear();
   observedTurnUserMessageId.clear();
+  observedTurnPromptSha256.clear();
   manualUserMessageIds.clear();
   lastObservedUserByConv.clear();
   appAttemptIndexByLineage.clear();
@@ -2258,18 +2275,23 @@ function noteAppInvocationDispatched(params: {
   commandId?: string;
   ownerTag?: string;
   role: 'prime' | 'gemini_worker' | 'gpt_worker';
-  provider: 'gemini' | 'chatgpt' | 'local';
+  provider: TelemetryProvider;
   sessionId?: string;
   workerId?: string;
   configuredModel?: string | null;
   configuredEffort?: string | null;
   slotId?: string;
   tier?: 'pro' | 'ultra' | 'education' | 'chatgpt_plus' | 'chatgpt_pro' | 'unknown';
-  state?: 'claimed' | 'send_intent' | 'dispatched' | 'accepted';
+  state?: 'claimed' | 'send_intent' | 'dispatched' | 'accepted' | 'unknown';
+  evidencedSendIntent?: boolean;
+  evidencedLocalDispatch?: boolean;
+  evidencedAcceptance?: boolean;
+  evidencedUncertain?: boolean;
   invocationAttemptId?: string;
   minAttemptIndex?: number;
   acceptedUserMessageId?: string | null;
   promptSha256?: string | null;
+  crossedSendBoundary?: boolean;
 }): ActiveAppInvocationAttempt {
   const conv = typeof params.conversationId === 'string' && params.conversationId.trim()
     ? params.conversationId.trim()
@@ -2305,7 +2327,8 @@ function noteAppInvocationDispatched(params: {
     }
     if (params.ownerTag && !attempt.ownerTag) attempt.ownerTag = params.ownerTag;
     if (params.sessionId && !attempt.sessionId) attempt.sessionId = params.sessionId;
-    if (params.slotId && !attempt.slotId) attempt.slotId = params.slotId;
+    if (attempt.provider === 'unknown' && params.provider !== 'unknown') attempt.provider = params.provider;
+    if (params.slotId && !attempt.slotId && attempt.provider === 'gemini') attempt.slotId = params.slotId;
     if (params.tier && (!attempt.tier || attempt.tier === 'unknown')) attempt.tier = params.tier;
     if (params.configuredModel && !attempt.configuredModel) attempt.configuredModel = params.configuredModel;
     if (params.configuredEffort && !attempt.configuredEffort) attempt.configuredEffort = params.configuredEffort;
@@ -2315,7 +2338,8 @@ function noteAppInvocationDispatched(params: {
     if (cleanPromptSha256 && !attempt.promptSha256) {
       attempt.promptSha256 = cleanPromptSha256;
     }
-    if (state !== 'claimed') {
+    const nextCrossed = params.crossedSendBoundary ?? state !== 'claimed';
+    if (nextCrossed) {
       attempt.crossedSendBoundary = true;
     }
   } else {
@@ -2356,7 +2380,7 @@ function noteAppInvocationDispatched(params: {
       isRetry: attemptIndex > 1,
       ...(cleanAcceptedUserMessageId ? { acceptedUserMessageId: cleanAcceptedUserMessageId } : {}),
       ...(cleanPromptSha256 ? { promptSha256: cleanPromptSha256 } : {}),
-      crossedSendBoundary: state !== 'claimed',
+      crossedSendBoundary: params.crossedSendBoundary ?? state !== 'claimed',
       dispatchedAt: Date.now(),
       settled: false
     };
@@ -2373,18 +2397,54 @@ function noteAppInvocationDispatched(params: {
     if (attempt.crossedSendBoundary) {
       recordDurableAppAuthoredProvenance(attempt.conversationId, attempt.acceptedUserMessageId, attempt.promptSha256);
     }
-    if (attempt.role === 'prime') {
+    if (attempt.role === 'prime' && attempt.provider === 'gemini' && (state === 'accepted' || params.evidencedAcceptance === true)) {
       const primeLease = geminiPrimeLeases.get(attempt.conversationId);
-      if (
-        primeLease &&
-        ((attempt.commandId && primeLease.commandId === attempt.commandId) ||
-          (attempt.acceptedUserMessageId && primeLease.anchorUserMessageId === attempt.acceptedUserMessageId) ||
-          (attempt.promptSha256 && primeLease.promptSha256 === attempt.promptSha256))
-      ) {
-        if (primeLease.invocationAttemptId !== attempt.invocationAttemptId || primeLease.invocationAttemptIndex !== attempt.attemptIndex) {
-          primeLease.invocationAttemptId = attempt.invocationAttemptId;
-          primeLease.invocationAttemptIndex = attempt.attemptIndex;
-          persistCommands();
+      if (primeLease) {
+        // C03: NEVER correlate or overwrite Prime lease telemetry identity by promptSha256 alone,
+        // from unconfirmed/unknown attempts, or across conflicting command/message/session/slot witnesses.
+        const cmdMatches = Boolean(attempt.commandId && primeLease.commandId === attempt.commandId);
+        const msgMatches = Boolean(
+          attempt.acceptedUserMessageId &&
+            primeLease.anchorUserMessageId &&
+            primeLease.anchorUserMessageId === attempt.acceptedUserMessageId
+        );
+        const cmdConflicts = Boolean(attempt.commandId && primeLease.commandId !== attempt.commandId);
+        const msgConflicts = Boolean(
+          attempt.acceptedUserMessageId &&
+            primeLease.anchorUserMessageId &&
+            primeLease.anchorUserMessageId !== attempt.acceptedUserMessageId
+        );
+        const sessionConflicts = Boolean(
+          attempt.sessionId && primeLease.sessionId && primeLease.sessionId !== attempt.sessionId
+        );
+        const slotConflicts = Boolean(
+          attempt.slotId && primeLease.slotId && primeLease.slotId !== attempt.slotId
+        );
+        const existingAttemptConflicts = Boolean(
+          primeLease.invocationAttemptId && primeLease.invocationAttemptId !== attempt.invocationAttemptId
+        );
+        const existingLineageConflicts = Boolean(
+          primeLease.invocationLineageCommandId && primeLease.invocationLineageCommandId !== attempt.lineageCommandId
+        );
+        if (
+          (cmdMatches || msgMatches) &&
+          !cmdConflicts &&
+          !msgConflicts &&
+          !sessionConflicts &&
+          !slotConflicts &&
+          !existingAttemptConflicts &&
+          !existingLineageConflicts
+        ) {
+          if (
+            primeLease.invocationAttemptId !== attempt.invocationAttemptId ||
+            primeLease.invocationAttemptIndex !== attempt.attemptIndex ||
+            primeLease.invocationLineageCommandId !== attempt.lineageCommandId
+          ) {
+            primeLease.invocationAttemptId = attempt.invocationAttemptId;
+            primeLease.invocationAttemptIndex = attempt.attemptIndex;
+            primeLease.invocationLineageCommandId = attempt.lineageCommandId;
+            persistCommands();
+          }
         }
       }
     }
@@ -2403,8 +2463,12 @@ function noteAppInvocationDispatched(params: {
     ...(attempt.isRetry ? { isRetry: true } : {}),
     configuredModel: attempt.configuredModel ?? 'unknown',
     configuredEffort: attempt.configuredEffort ?? 'unknown',
-    ...(attempt.slotId ? { slotId: attempt.slotId } : {}),
-    tier: attempt.tier ?? 'unknown'
+    ...(attempt.provider === 'gemini' && attempt.slotId ? { slotId: attempt.slotId } : {}),
+    tier: attempt.tier ?? 'unknown',
+    ...(params.evidencedSendIntent !== undefined ? { evidencedSendIntent: params.evidencedSendIntent } : {}),
+    ...(params.evidencedLocalDispatch !== undefined ? { evidencedLocalDispatch: params.evidencedLocalDispatch } : {}),
+    ...(params.evidencedAcceptance !== undefined ? { evidencedAcceptance: params.evidencedAcceptance } : {}),
+    ...(params.evidencedUncertain !== undefined ? { evidencedUncertain: params.evidencedUncertain } : {})
   });
   return attempt;
 }
@@ -2453,6 +2517,13 @@ function noteAppInvocationFailed(
     ...(attempt.slotId ? { slotId: attempt.slotId } : {}),
     tier: attempt.tier ?? 'unknown'
   });
+}
+
+function hasHistoricalTelemetryCoverageGap(): boolean {
+  const { incompleteReasons } = getTelemetryDurabilityStatus();
+  return incompleteReasons.some(
+    (reason) => reason !== 'unflushed_pending_writes' && reason !== 'telemetry_not_restored'
+  );
 }
 
 function clearUnsettledAppAttemptOnManualUserTurn(conversationId: string): void {
@@ -2565,14 +2636,14 @@ function matchActiveAppAttemptForTurnEnd(
       !byMsg.settled &&
       (!byMsg.canonicalTurnId || byMsg.canonicalTurnId === turn.turnId) &&
       byMsg.role === role &&
-      byMsg.provider === provider
+      (byMsg.provider === provider || byMsg.provider === 'unknown')
     ) {
       return { attempt: byMsg, origin: 'app_dispatch' };
     }
     const matchingUnsettled = allUnsettled.filter(
       (attempt) =>
         attempt.role === role &&
-        attempt.provider === provider &&
+        (attempt.provider === provider || attempt.provider === 'unknown') &&
         (attempt.acceptedUserMessageId === resolvedUserMsgId || attempt.matchedUserMessageId === resolvedUserMsgId)
     );
     if (matchingUnsettled.length === 1) {
@@ -2588,7 +2659,7 @@ function matchActiveAppAttemptForTurnEnd(
       durableAppOwnedConversations.has(conversationId) ||
       geminiPrimeLeases.has(conversationId) ||
       agentInfoForOwnedConversation(conversationId)?.role === 'worker' ||
-      getTelemetryDurabilityStatus().incompleteObservation === true;
+      hasHistoricalTelemetryCoverageGap();
     return { attempt: null, origin: potentiallyAppOwned ? 'unknown' : 'manual_turn' };
   }
 
@@ -2598,7 +2669,7 @@ function matchActiveAppAttemptForTurnEnd(
       durableAppOwnedConversations.has(conversationId) ||
       geminiPrimeLeases.has(conversationId) ||
       agentInfoForOwnedConversation(conversationId)?.role === 'worker' ||
-      getTelemetryDurabilityStatus().incompleteObservation === true;
+      hasHistoricalTelemetryCoverageGap();
     if (lastUser?.isManual === true && !potentiallyAppOwned) {
       return { attempt: null, origin: 'manual_turn' };
     }
@@ -2606,7 +2677,7 @@ function matchActiveAppAttemptForTurnEnd(
   }
   if (allUnsettled.length === 1 && lastUser?.isManual !== true) {
     const only = allUnsettled[0]!;
-    if (only.role === role && only.provider === provider && Boolean(only.matchedUserMessageId)) {
+    if (only.role === role && (only.provider === provider || only.provider === 'unknown') && Boolean(only.matchedUserMessageId)) {
       return { attempt: only, origin: 'app_dispatch' };
     }
   }
@@ -2614,9 +2685,9 @@ function matchActiveAppAttemptForTurnEnd(
 }
 
 /**
- * PR-05 / FA-04: Restart causal-correlation hydration + passive read-only telemetry reconciliation
- * strictly from existing durable evidence (`commandReceipts`, `geminiPrimeLeases`, `goalSendIntents`,
- * and loaded `telemetry-observer` keys — zero new journal, zero extra fsync).
+ * PR-05 / FA-04 / N4-T1 / N4-T3: Restart causal-correlation hydration + truthful passive read-only
+ * telemetry reconciliation strictly from existing durable evidence (`commandReceipts`, `geminiPrimeLeases`,
+ * `goalSendIntents`, `session-input` rows, and loaded `telemetry-observer` keys — zero new journal, zero extra fsync).
  */
 function hydrateRestartAppAttempt(params: {
   conversationId: string;
@@ -2624,17 +2695,26 @@ function hydrateRestartAppAttempt(params: {
   lineageCommandId: string;
   commandId?: string;
   role: 'prime' | 'gemini_worker' | 'gpt_worker';
-  provider: 'gemini' | 'chatgpt' | 'local';
+  provider: TelemetryProvider;
+  state: InvocationLifecycleState;
   sessionId?: string;
   workerId?: string;
   slotId?: string;
+  configuredModel?: string | null;
+  configuredEffort?: string | null;
   invocationAttemptId: string;
   attemptIndex: number;
   acceptedUserMessageId?: string | null;
   promptSha256?: string | null;
+  evidencedSendIntent?: boolean;
+  evidencedLocalDispatch?: boolean;
+  evidencedAcceptance?: boolean;
+  evidencedUncertain?: boolean;
+  legacyOrIncomplete?: boolean;
+  crossedSendBoundary?: boolean;
+  hydrateUnsettled?: boolean;
   observedAt: number;
   passiveEvents: InvocationObservationInput[];
-  emitPassive: boolean;
 }): void {
   const conv = params.conversationId.trim();
   if (!conv) return;
@@ -2646,21 +2726,35 @@ function hydrateRestartAppAttempt(params: {
     typeof params.promptSha256 === 'string' && /^[0-9a-f]{64}$/i.test(params.promptSha256.trim())
       ? params.promptSha256.trim().toLowerCase()
       : null;
-  recordDurableAppAuthoredProvenance(conv, cleanMsgId, cleanPromptSha);
+  const crossedSendBoundary = params.crossedSendBoundary ?? params.state !== 'claimed';
+  if (crossedSendBoundary) {
+    recordDurableAppAuthoredProvenance(conv, cleanMsgId, cleanPromptSha);
+  }
 
-  const retainedMax = maxRetainedAttemptIndexForLineage({
-    provider: params.provider,
-    role: params.role,
-    scopeId: params.scopeId,
-    lineageCommandId: params.lineageCommandId
-  });
+  // N4-T1 / A02: Never fabricate attemptIndex from retained-event counts; use only explicit persisted index.
   const effectiveIndex = Math.max(
     params.attemptIndex,
-    parseAttemptIndexFromId(params.invocationAttemptId) ?? 1,
-    retainedMax
+    parseAttemptIndexFromId(params.invocationAttemptId) ?? 1
   );
   if (effectiveIndex > (appAttemptIndexByLineage.get(params.lineageCommandId) ?? 0)) {
     appAttemptIndexByLineage.set(params.lineageCommandId, effectiveIndex);
+  }
+
+  let expectedEvidenceMask = 0;
+  if (params.evidencedSendIntent === true || (params.evidencedSendIntent === undefined && params.state === 'send_intent')) {
+    expectedEvidenceMask |= TELEMETRY_EVIDENCE_BIT.sendIntent;
+  }
+  if (params.evidencedLocalDispatch === true || (params.evidencedLocalDispatch === undefined && params.state === 'dispatched')) {
+    expectedEvidenceMask |= TELEMETRY_EVIDENCE_BIT.localDispatch;
+  }
+  if (params.evidencedAcceptance === true || (params.evidencedAcceptance === undefined && params.state === 'accepted')) {
+    expectedEvidenceMask |= TELEMETRY_EVIDENCE_BIT.providerAccepted;
+  }
+  if (params.evidencedUncertain === true || (params.evidencedUncertain === undefined && params.state === 'unknown')) {
+    expectedEvidenceMask |= TELEMETRY_EVIDENCE_BIT.uncertainOutcome;
+  }
+  if (params.legacyOrIncomplete === true) {
+    expectedEvidenceMask |= TELEMETRY_EVIDENCE_BIT.legacyOrIncomplete;
   }
 
   const retainedState = lookupRetainedInvocationState({
@@ -2670,31 +2764,93 @@ function hydrateRestartAppAttempt(params: {
     conversationId: conv,
     invocationAttemptId: params.invocationAttemptId
   });
-  if (params.emitPassive && !retainedState.seen) {
+  const stateWouldAdvance =
+    !retainedState.seen ||
+    (retainedState.state !== null &&
+      previewMergedLifecycleState(retainedState.state, params.state) !== retainedState.state);
+  const evidenceWouldAdvance =
+    !retainedState.seen ||
+    (retainedState.evidenceMask & expectedEvidenceMask) !== expectedEvidenceMask;
+
+  // N4-T3 / A02: Reconcile BOTH missing events AND missing lifecycle transitions / evidence upgrades,
+  // even when persisted telemetry JSON is schema-valid but stale (crash inside debounce window).
+  if (stateWouldAdvance || evidenceWouldAdvance) {
     params.passiveEvents.push({
       role: params.role,
       provider: params.provider,
-      state: 'accepted',
+      state: params.state,
       scopeId: params.scopeId,
       conversationId: conv,
       ...(params.sessionId ? { sessionId: params.sessionId } : {}),
       ...(params.workerId ? { workerId: params.workerId } : {}),
-      ...(params.slotId ? { slotId: params.slotId } : {}),
+      ...(params.provider === 'gemini' && params.slotId ? { slotId: params.slotId } : {}),
       invocationAttemptId: params.invocationAttemptId,
       lineageCommandId: params.lineageCommandId,
       ...(effectiveIndex > 1 ? { isRetry: true } : {}),
+      ...(params.configuredModel ? { configuredModel: params.configuredModel } : {}),
+      ...(params.configuredEffort ? { configuredEffort: params.configuredEffort } : {}),
+      ...(params.evidencedSendIntent !== undefined ? { evidencedSendIntent: params.evidencedSendIntent } : {}),
+      ...(params.evidencedLocalDispatch !== undefined ? { evidencedLocalDispatch: params.evidencedLocalDispatch } : {}),
+      ...(params.evidencedAcceptance !== undefined ? { evidencedAcceptance: params.evidencedAcceptance } : {}),
+      ...(params.evidencedUncertain !== undefined ? { evidencedUncertain: params.evidencedUncertain } : {}),
+      ...(params.legacyOrIncomplete !== undefined ? { legacyOrIncomplete: params.legacyOrIncomplete } : {}),
       observedAt: params.observedAt
     });
   }
-  if (retainedState.isTerminal) {
+  if (retainedState.isTerminal || params.hydrateUnsettled === false) {
     return;
   }
 
   const attemptKey = `${conv}\0${params.lineageCommandId}`;
-  const existing =
-    (params.commandId ? activeAppAttemptByCommandId.get(params.commandId) : undefined) ??
-    activeAppAttemptsByKey.get(attemptKey);
+  const existingCandidates: Array<ActiveAppInvocationAttempt | undefined> = [
+    ...(unsettledAppAttemptsByConv.get(conv) ?? []).filter(
+      (a) => !a.settled && a.invocationAttemptId === params.invocationAttemptId
+    ),
+    params.commandId ? activeAppAttemptByCommandId.get(params.commandId) : undefined,
+    activeAppAttemptsByKey.get(attemptKey)
+  ];
+  const existing = existingCandidates.find((candidate) => {
+    if (!candidate || candidate.settled) return false;
+    if (candidate.conversationId !== conv) return false;
+    if (candidate.invocationAttemptId !== params.invocationAttemptId) return false;
+    if (candidate.scopeId !== params.scopeId || candidate.role !== params.role) return false;
+    if (candidate.provider !== 'unknown' && params.provider !== 'unknown' && candidate.provider !== params.provider) {
+      return false;
+    }
+    // C03: Reject conflicting message anchor, session, slot, or prompt witnesses before merging RAM state.
+    if (candidate.acceptedUserMessageId && cleanMsgId && candidate.acceptedUserMessageId !== cleanMsgId) {
+      return false;
+    }
+    if (candidate.sessionId && params.sessionId && candidate.sessionId !== params.sessionId) {
+      return false;
+    }
+    if (candidate.slotId && params.slotId && candidate.slotId !== params.slotId) {
+      return false;
+    }
+    const lineageCompatible =
+      candidate.lineageCommandId === params.lineageCommandId ||
+      candidate.lineageCommandId === candidate.invocationAttemptId ||
+      params.lineageCommandId === params.invocationAttemptId;
+    return lineageCompatible;
+  });
   if (existing && !existing.settled) {
+    if (existing.provider === 'unknown' && params.provider !== 'unknown') {
+      existing.provider = params.provider;
+    }
+    if (existing.lineageCommandId === existing.invocationAttemptId && params.lineageCommandId !== params.invocationAttemptId) {
+      existing.lineageCommandId = params.lineageCommandId;
+      activeAppAttemptsByKey.set(`${conv}\0${params.lineageCommandId}`, existing);
+    }
+    if (params.commandId && !existing.commandId) {
+      existing.commandId = params.commandId;
+      activeAppAttemptByCommandId.set(params.commandId, existing);
+    }
+    if (params.configuredModel && !existing.configuredModel) {
+      existing.configuredModel = params.configuredModel;
+    }
+    if (params.configuredEffort && !existing.configuredEffort) {
+      existing.configuredEffort = params.configuredEffort;
+    }
     if (cleanMsgId && !existing.acceptedUserMessageId) {
       existing.acceptedUserMessageId = cleanMsgId;
       appAttemptByUserMessageId.set(`${conv}\0${cleanMsgId}`, existing);
@@ -2716,14 +2872,14 @@ function hydrateRestartAppAttempt(params: {
     provider: params.provider,
     ...(params.sessionId ? { sessionId: params.sessionId } : {}),
     ...(params.workerId ? { workerId: params.workerId } : {}),
-    configuredModel: null,
-    configuredEffort: null,
-    ...(params.slotId ? { slotId: params.slotId } : {}),
+    configuredModel: params.configuredModel ?? null,
+    configuredEffort: params.configuredEffort ?? null,
+    ...(params.provider === 'gemini' && params.slotId ? { slotId: params.slotId } : {}),
     tier: 'unknown',
     isRetry: effectiveIndex > 1,
     ...(cleanMsgId ? { acceptedUserMessageId: cleanMsgId } : {}),
     ...(cleanPromptSha ? { promptSha256: cleanPromptSha } : {}),
-    crossedSendBoundary: true,
+    crossedSendBoundary,
     dispatchedAt: params.observedAt,
     settled: false
   };
@@ -2737,74 +2893,525 @@ function hydrateRestartAppAttempt(params: {
   }
 }
 
-function reconcileTelemetryPassivelyFromDurableBridgeEvidence(): void {
-  try {
-    const durability = getTelemetryDurabilityStatus();
-    const emitPassive = durability.incompleteObservation === true;
-    const events: InvocationObservationInput[] = [];
-    let reconstructedWithoutExactAttemptId = false;
+function sessionProviderToTelemetryProvider(provider: string | null | undefined): TelemetryProvider {
+  if (provider === 'gemini' || provider === 'chatgpt') return provider;
+  if (provider === 'agy') return 'local';
+  return 'unknown';
+}
 
+async function reconcileTelemetryPassivelyFromDurableBridgeEvidence(): Promise<void> {
+  try {
+    const events: InvocationObservationInput[] = [];
+    const incompleteReasons = new Set<string>();
+
+    // Index durable Goal Send records AND Prime leases upfront so C03 cross-witness validation
+    // resolves all compatible/conflicting witnesses BEFORE emitting acceptance or mutating tracking.
+    const recentGoalIntents = listGoalSendIntentsForTelemetryRecovery().slice(-64);
+    const goalIntentByConvAndAttempt = new Map<string, (typeof recentGoalIntents)[number]>();
+    for (const intent of recentGoalIntents) {
+      if (intent.conversationId && intent.sendAttemptId) {
+        goalIntentByConvAndAttempt.set(`${intent.conversationId}\0${intent.sendAttemptId}`, intent);
+      }
+    }
+    const primeLeaseByConvAndAttempt = new Map<string, GeminiBridgePrimeLease>();
+    for (const lease of geminiPrimeLeases.values()) {
+      const leaseAttemptId = lease.invocationAttemptId?.trim() || '';
+      if (lease.conversationId && leaseAttemptId) {
+        primeLeaseByConvAndAttempt.set(`${lease.conversationId}\0${leaseAttemptId}`, lease);
+      }
+    }
+    const conflictingGoalLeaseKeys = new Set<string>();
+    const rejectedGoalAttemptKeys = new Set<string>();
+
+    const isLeaseValidIndependentPositiveSend = async (
+      lease: GeminiBridgePrimeLease
+    ): Promise<{ ok: boolean; sessionMismatch: boolean; slotMismatch: boolean; providerMismatch: boolean }> => {
+      const hasDeliveredAt =
+        typeof lease.deliveredAt === 'number' && Number.isSafeInteger(lease.deliveredAt) && lease.deliveredAt > 0;
+      const hasAnchorMsg =
+        typeof lease.anchorUserMessageId === 'string' && lease.anchorUserMessageId.trim().length > 0;
+      const hasValidDoc = Boolean(
+        lease.document &&
+          typeof lease.document.browserId === 'string' &&
+          lease.document.browserId.trim().length > 0 &&
+          typeof lease.document.documentId === 'string' &&
+          lease.document.documentId.trim().length > 0 &&
+          typeof lease.document.tab === 'number' &&
+          Number.isSafeInteger(lease.document.tab) &&
+          lease.document.tab >= 0 &&
+          typeof lease.document.navigationEpoch === 'number' &&
+          Number.isSafeInteger(lease.document.navigationEpoch) &&
+          lease.document.navigationEpoch >= 0
+      );
+      let sessionMismatch = false;
+      let slotMismatch = false;
+      let providerMismatch = false;
+      // M02: When `lease.sessionId` is present, resolve ONLY that exact session (never fall back to
+      // an unrelated session if missing/pruned). When absent, use unique-conversation lookup.
+      // Reject any known non-Gemini provider contradiction while keeping pruned/missing sessions distinct.
+      const leaseSession = lease.sessionId
+        ? await getSession(lease.sessionId).catch(() => null)
+        : await findSessionByConversation(lease.conversationId, { requireUnique: true }).catch(() => null);
+      if (leaseSession) {
+        const boundToConv =
+          leaseSession.conversationId === lease.conversationId ||
+          Boolean(
+            leaseSession.geminiConversationSlots &&
+              Object.hasOwn(leaseSession.geminiConversationSlots, lease.conversationId)
+          );
+        if (!boundToConv) {
+          sessionMismatch = true;
+        } else {
+          if (sessionProviderToTelemetryProvider(leaseSession.provider) !== 'gemini') {
+            providerMismatch = true;
+          }
+          const histSlot = leaseSession.geminiConversationSlots?.[lease.conversationId] ?? null;
+          if (histSlot && lease.slotId && lease.slotId !== histSlot) {
+            slotMismatch = true;
+          }
+        }
+      }
+      return {
+        ok: hasDeliveredAt && hasAnchorMsg && hasValidDoc && !sessionMismatch && !slotMismatch && !providerMismatch,
+        sessionMismatch,
+        slotMismatch,
+        providerMismatch
+      };
+    };
+
+    // 1. Goal Send records (R04: provider-specific positive confirmation evidence; zero fabricated
+    //    acceptance from retirementReason alone; zero fabricated send_intent/provenance on unarmed ack_without_send).
+    for (const intent of recentGoalIntents) {
+      if (intent.state !== 'send_intent' && intent.state !== 'draft_retired' && intent.state !== 'unknown_outcome') continue;
+      const conv = intent.conversationId;
+      if (!conv || agentInfoForOwnedConversation(conv)?.reviewer === true) continue;
+
+      let resolvedProvider: TelemetryProvider = 'unknown';
+      let configuredModel: string | null = null;
+      let configuredEffort: string | null = null;
+      let sessionConvMismatch = false;
+      let exactSession = intent.sessionId ? await getSession(intent.sessionId).catch(() => null) : null;
+      if (exactSession) {
+        const boundToConv =
+          exactSession.conversationId === conv ||
+          Boolean(exactSession.geminiConversationSlots && Object.hasOwn(exactSession.geminiConversationSlots, conv));
+        if (!boundToConv) {
+          sessionConvMismatch = true;
+          exactSession = null;
+        }
+      } else if (!intent.sessionId) {
+        exactSession = await findSessionByConversation(conv, { requireUnique: true }).catch(() => null);
+      }
+      if (exactSession && (!intent.sessionId || exactSession.id === intent.sessionId)) {
+        resolvedProvider = sessionProviderToTelemetryProvider(exactSession.provider);
+        configuredModel = exactSession.selectedModel?.model ?? null;
+        configuredEffort = exactSession.selectedModel?.reasoningEffort ?? null;
+      }
+
+      const attemptId = `goal-send:${intent.sendAttemptId}`;
+      const lineage = intent.sourceTurnId ? `goal:${intent.sourceTurnId}` : attemptId;
+      const cleanMsgId =
+        typeof intent.acceptedUserMessageId === 'string' && intent.acceptedUserMessageId.trim().length > 0
+          ? intent.acceptedUserMessageId.trim()
+          : null;
+      const retainedGoal = lookupRetainedInvocationState({
+        provider: resolvedProvider,
+        role: 'prime',
+        scopeId: conv,
+        conversationId: conv,
+        invocationAttemptId: attemptId
+      });
+      const retainedHasSendIntent = (retainedGoal.evidenceMask & TELEMETRY_EVIDENCE_BIT.sendIntent) !== 0;
+      const hasArmedIntentEvidence = Boolean(
+        intent.state === 'send_intent' ||
+        (intent.state === 'unknown_outcome' &&
+          (intent.unknownReason === 'process_restarted_with_inflight_send_intent' ||
+            intent.slotGeneration !== null ||
+            intent.priorRowAnchorId !== null ||
+            retainedHasSendIntent)) ||
+        intent.slotGeneration !== null ||
+        intent.priorRowAnchorId !== null ||
+        retainedHasSendIntent
+      );
+
+      // Historical witness validation (never uses mutable active account or mutable session.geminiSlotId).
+      const slotSourceMismatch = Boolean(
+        intent.slotId !== null && intent.sourceSlotId !== null && intent.slotId !== intent.sourceSlotId
+      );
+      const historicalConvBoundSlot = exactSession?.geminiConversationSlots?.[conv] ?? null;
+      const historicalSlotMismatch = Boolean(
+        resolvedProvider === 'gemini' &&
+        historicalConvBoundSlot !== null &&
+        ((intent.slotId !== null && intent.slotId !== historicalConvBoundSlot) ||
+          (intent.sourceSlotId !== null && intent.sourceSlotId !== historicalConvBoundSlot))
+      );
+      const validSourceFields = Boolean(
+        intent.hasSourceBinding &&
+        typeof intent.sourceBrowserId === 'string' &&
+        intent.sourceBrowserId.trim().length > 0 &&
+        typeof intent.sourceDocumentId === 'string' &&
+        intent.sourceDocumentId.trim().length > 0 &&
+        typeof intent.sourceTab === 'number' &&
+        Number.isSafeInteger(intent.sourceTab) &&
+        intent.sourceTab >= 0 &&
+        typeof intent.sourceNavigationEpoch === 'number' &&
+        Number.isSafeInteger(intent.sourceNavigationEpoch) &&
+        intent.sourceNavigationEpoch >= 0
+      );
+      const chatgptGeminiContradiction = Boolean(
+        resolvedProvider === 'chatgpt' &&
+        (intent.slotId !== null ||
+          intent.sourceSlotId !== null ||
+          intent.slotGeneration !== null ||
+          intent.authorityOutcome === 'granted')
+      );
+      const matchingLease = primeLeaseByConvAndAttempt.get(`${conv}\0${attemptId}`);
+      const goalLeaseConflict = Boolean(
+        matchingLease &&
+          ((intent.sessionId && matchingLease.sessionId && intent.sessionId !== matchingLease.sessionId) ||
+            (intent.slotId && matchingLease.slotId && intent.slotId !== matchingLease.slotId) ||
+            (intent.sourceSlotId && matchingLease.slotId && intent.sourceSlotId !== matchingLease.slotId) ||
+            (cleanMsgId &&
+              matchingLease.anchorUserMessageId &&
+              cleanMsgId !== matchingLease.anchorUserMessageId) ||
+            (matchingLease.invocationLineageCommandId &&
+              intent.sourceTurnId &&
+              matchingLease.invocationLineageCommandId.startsWith('goal:') &&
+              matchingLease.invocationLineageCommandId !== `goal:${intent.sourceTurnId}`) ||
+            resolvedProvider === 'chatgpt')
+      );
+      if (goalLeaseConflict) {
+        conflictingGoalLeaseKeys.add(`${conv}\0${attemptId}`);
+        incompleteReasons.add('conflicting_goal_and_lease_witnesses');
+      }
+      const hasContradiction =
+        sessionConvMismatch ||
+        slotSourceMismatch ||
+        historicalSlotMismatch ||
+        chatgptGeminiContradiction ||
+        goalLeaseConflict;
+      const confirmedAtValid = Boolean(
+        typeof intent.confirmedAt === 'number' &&
+        Number.isSafeInteger(intent.confirmedAt) &&
+        intent.confirmedAt > 0 &&
+        intent.confirmedAt >= intent.createdAt - 60_000 &&
+        intent.confirmedAt <= intent.updatedAt + 60_000
+      );
+      const distinctFromPriorAnchor =
+        !intent.priorRowAnchorId || (cleanMsgId !== null && cleanMsgId !== intent.priorRowAnchorId);
+
+      let hydratedState: InvocationLifecycleState;
+      let evidencedSendIntent = hasArmedIntentEvidence;
+      let evidencedAcceptance = false;
+      let evidencedUncertain = false;
+      let legacyOrIncomplete = false;
+      let hydrateUnsettled = true;
+      let crossedSendBoundary = true;
+      let acceptedMsgId: string | null = null;
+
+      if (intent.state === 'send_intent') {
+        hydratedState = 'send_intent';
+        evidencedSendIntent = true;
+      } else if (intent.state === 'unknown_outcome') {
+        hydratedState = 'unknown';
+        evidencedUncertain = true;
+      } else {
+        // `draft_retired`: require positive provider-specific confirmation evidence; never rely on
+        // `retirementReason` or `authorityOutcome: 'granted'` alone!
+        if (intent.retirementReason === 'send_confirmed') {
+          const positiveSendConfirmed =
+            confirmedAtValid &&
+            !hasContradiction &&
+            (resolvedProvider === 'gemini'
+              ? Boolean(cleanMsgId && validSourceFields && distinctFromPriorAnchor)
+              : resolvedProvider === 'chatgpt'
+                ? true
+                : Boolean(cleanMsgId && validSourceFields && distinctFromPriorAnchor));
+          if (positiveSendConfirmed) {
+            hydratedState = 'accepted';
+            evidencedAcceptance = true;
+            acceptedMsgId = cleanMsgId;
+          } else {
+            hydratedState = 'unknown';
+            evidencedAcceptance = false;
+            evidencedUncertain = true;
+            legacyOrIncomplete = true;
+            hydrateUnsettled = false;
+            crossedSendBoundary = false;
+            incompleteReasons.add('goal_retired_insufficient_confirmation_evidence');
+          }
+        } else if (intent.retirementReason === 'reconciled') {
+          const positiveReconciled =
+            confirmedAtValid &&
+            !hasContradiction &&
+            Boolean(cleanMsgId && intent.priorRowAnchorId && cleanMsgId !== intent.priorRowAnchorId) &&
+            (resolvedProvider === 'chatgpt' ? true : validSourceFields);
+          if (positiveReconciled) {
+            hydratedState = 'accepted';
+            evidencedAcceptance = true;
+            acceptedMsgId = cleanMsgId;
+          } else {
+            hydratedState = 'unknown';
+            evidencedAcceptance = false;
+            evidencedUncertain = true;
+            legacyOrIncomplete = true;
+            hydrateUnsettled = false;
+            crossedSendBoundary = false;
+            incompleteReasons.add('goal_retired_insufficient_confirmation_evidence');
+          }
+        } else if (intent.retirementReason === 'ack_without_send') {
+          // R04 / M01: Unarmed `ack_without_send` has zero Send intent, zero acceptance, zero dispatch,
+          // zero app-authored provenance, and zero active RAM invocation correlation.
+          // Register in `rejectedGoalAttemptKeys` BEFORE continuing so a contradictory persisted Prime
+          // lease with the same `invocationAttemptId` cannot bypass the non-confirmed Goal gate.
+          if (!hasArmedIntentEvidence) {
+            rejectedGoalAttemptKeys.add(`${conv}\0${attemptId}`);
+            continue;
+          }
+          hydratedState = 'unknown';
+          evidencedSendIntent = true;
+          evidencedAcceptance = false;
+          evidencedUncertain = true;
+          hydrateUnsettled = false;
+          crossedSendBoundary = false;
+        } else if (
+          intent.retirementReason === 'user_dismissed' ||
+          intent.retirementReason === 'user_retried_with_warning'
+        ) {
+          hydratedState = 'stopped';
+          evidencedUncertain = true;
+          hydrateUnsettled = false;
+          crossedSendBoundary = hasArmedIntentEvidence;
+        } else {
+          hydratedState = 'unknown';
+          evidencedUncertain = true;
+          evidencedSendIntent = false;
+          legacyOrIncomplete = true;
+          hydrateUnsettled = false;
+          crossedSendBoundary = false;
+        }
+      }
+
+      if (!evidencedAcceptance) {
+        rejectedGoalAttemptKeys.add(`${conv}\0${attemptId}`);
+      }
+
+      hydrateRestartAppAttempt({
+        conversationId: conv,
+        scopeId: conv,
+        lineageCommandId: lineage,
+        role: 'prime',
+        provider: resolvedProvider,
+        state: hydratedState,
+        ...(intent.sessionId && !sessionConvMismatch ? { sessionId: intent.sessionId } : {}),
+        ...(resolvedProvider === 'gemini' && intent.slotId && !hasContradiction ? { slotId: intent.slotId } : {}),
+        configuredModel,
+        configuredEffort,
+        invocationAttemptId: attemptId,
+        attemptIndex: 1,
+        acceptedUserMessageId: acceptedMsgId,
+        promptSha256: crossedSendBoundary ? (intent.normalizedPromptHash ?? null) : null,
+        evidencedSendIntent,
+        evidencedAcceptance,
+        ...(evidencedUncertain ? { evidencedUncertain: true } : {}),
+        ...(legacyOrIncomplete ? { legacyOrIncomplete: true } : {}),
+        crossedSendBoundary,
+        hydrateUnsettled,
+        observedAt: intent.updatedAt,
+        passiveEvents: events
+      });
+    }
+
+    // 2. Durable CommandReceipts (R02: NEVER fabricate attempt-1 when exact invocationAttemptId
+    //    is absent or conflicting; preserve genuine app-authored provenance & surface incomplete gap).
     for (const receipt of commandReceipts.slice(-64)) {
       if (!receipt.committed || !receipt.conversationId || receipt.geminiStopDocument) continue;
       const conv = receipt.conversationId;
       if (agentInfoForOwnedConversation(conv)?.reviewer === true) continue;
-      const lineage = `cmd:${receipt.id}`;
       const isWorker = Boolean(receipt.geminiLease);
       const isPrime = Boolean(receipt.geminiPrimeDocument);
       if (!isWorker && !isPrime) continue;
       const role: 'prime' | 'gemini_worker' = isWorker ? 'gemini_worker' : 'prime';
-      const scopeId = lineage;
-      const retainedMax = maxRetainedAttemptIndexForLineage({
-        provider: 'gemini',
-        role,
-        scopeId,
-        lineageCommandId: lineage
-      });
+      const lineage = `cmd:${receipt.id}`;
+      const explicitAttemptId = receipt.invocationAttemptId?.trim() || '';
+      if (!explicitAttemptId) {
+        if (receipt.acceptedUserMessageId || receipt.promptSha256) {
+          recordDurableAppAuthoredProvenance(conv, receipt.acceptedUserMessageId ?? null, receipt.promptSha256 ?? null);
+        }
+        incompleteReasons.add('unattributed_durable_receipt_missing_attempt_id');
+        continue;
+      }
+      const parsedIdx = parseAttemptIndexFromId(explicitAttemptId);
+      const indexConflict =
+        parsedIdx !== null &&
+        typeof receipt.invocationAttemptIndex === 'number' &&
+        Number.isSafeInteger(receipt.invocationAttemptIndex) &&
+        parsedIdx !== receipt.invocationAttemptIndex;
+      const scopeConflict =
+        explicitAttemptId.startsWith('cmd:') &&
+        explicitAttemptId !== lineage &&
+        !explicitAttemptId.startsWith(`${lineage}:attempt-`);
+      if (indexConflict || scopeConflict) {
+        if (receipt.acceptedUserMessageId || receipt.promptSha256) {
+          recordDurableAppAuthoredProvenance(conv, receipt.acceptedUserMessageId ?? null, receipt.promptSha256 ?? null);
+        }
+        incompleteReasons.add('conflicting_durable_attempt_identity');
+        continue;
+      }
       const attemptIndex =
         typeof receipt.invocationAttemptIndex === 'number' && receipt.invocationAttemptIndex >= 1
           ? receipt.invocationAttemptIndex
-          : (parseAttemptIndexFromId(receipt.invocationAttemptId) ?? Math.max(1, retainedMax));
-      const attemptId = receipt.invocationAttemptId?.trim() || `${lineage}:attempt-${attemptIndex}`;
-      if (!receipt.invocationAttemptId && emitPassive) {
-        reconstructedWithoutExactAttemptId = true;
-      }
+          : (parsedIdx ?? 1);
       hydrateRestartAppAttempt({
         conversationId: conv,
-        scopeId,
+        scopeId: lineage,
         lineageCommandId: lineage,
         commandId: receipt.id,
         role,
         provider: 'gemini',
+        state: 'accepted',
         ...(receipt.geminiPrimeSessionId ? { sessionId: receipt.geminiPrimeSessionId } : {}),
         ...(receipt.geminiLease?.agent ? { workerId: receipt.geminiLease.agent } : {}),
-        invocationAttemptId: attemptId,
+        invocationAttemptId: explicitAttemptId,
         attemptIndex,
         acceptedUserMessageId: receipt.acceptedUserMessageId ?? null,
         promptSha256: receipt.promptSha256 ?? null,
+        evidencedAcceptance: true,
         observedAt: receipt.completedAt,
-        passiveEvents: events,
-        emitPassive
+        passiveEvents: events
       });
     }
 
+    // 3. Durable GeminiPrimeLeases (R01 canonical scope/lineage + R02 no fabricated identity).
     for (const lease of geminiPrimeLeases.values()) {
       const conv = lease.conversationId;
       if (!conv || agentInfoForOwnedConversation(conv)?.reviewer === true) continue;
-      const lineage = lease.invocationAttemptId?.includes(':attempt-')
-        ? lease.invocationAttemptId.replace(/:attempt-\d+$/, '')
-        : `cmd:${lease.commandId}`;
-      const scopeId = lineage.startsWith('input:') || lineage.startsWith('goal-send:') ? conv : lineage;
-      const retainedMax = maxRetainedAttemptIndexForLineage({
-        provider: 'gemini',
-        role: 'prime',
-        scopeId,
-        lineageCommandId: lineage
-      });
+      const explicitAttemptId = lease.invocationAttemptId?.trim() || '';
+      if (!explicitAttemptId) {
+        if (lease.anchorUserMessageId || lease.promptSha256) {
+          recordDurableAppAuthoredProvenance(conv, lease.anchorUserMessageId ?? null, lease.promptSha256 ?? null);
+        }
+        incompleteReasons.add('unattributed_durable_lease_missing_attempt_id');
+        continue;
+      }
+      const parsedIdx = parseAttemptIndexFromId(explicitAttemptId);
+      const indexConflict =
+        parsedIdx !== null &&
+        typeof lease.invocationAttemptIndex === 'number' &&
+        Number.isSafeInteger(lease.invocationAttemptIndex) &&
+        parsedIdx !== lease.invocationAttemptIndex;
+      const cmdScopeConflict =
+        explicitAttemptId.startsWith('cmd:') &&
+        explicitAttemptId !== `cmd:${lease.commandId}` &&
+        !explicitAttemptId.startsWith(`cmd:${lease.commandId}:attempt-`);
+      if (indexConflict || cmdScopeConflict) {
+        if (lease.anchorUserMessageId || lease.promptSha256) {
+          recordDurableAppAuthoredProvenance(conv, lease.anchorUserMessageId ?? null, lease.promptSha256 ?? null);
+        }
+        incompleteReasons.add('conflicting_durable_attempt_identity');
+        continue;
+      }
+
+      const explicitLineage = lease.invocationLineageCommandId?.trim() || '';
+      const leaseAttemptKey = `${conv}\0${explicitAttemptId}`;
+      if (conflictingGoalLeaseKeys.has(leaseAttemptKey)) {
+        continue;
+      }
+
+      const leaseValidity = await isLeaseValidIndependentPositiveSend(lease);
+      if (leaseValidity.sessionMismatch || leaseValidity.slotMismatch || leaseValidity.providerMismatch) {
+        incompleteReasons.add('conflicting_goal_and_lease_witnesses');
+        continue;
+      }
+
+      let scopeId: string;
+      let lineage: string;
+      if (explicitAttemptId.startsWith('goal-send:')) {
+        // R01 / C03: Canonical Goal Send scope is ALWAYS the bound conversation, NEVER `cmd:goal:<hash>`.
+        scopeId = conv;
+        const sendAttemptToken = explicitAttemptId.slice('goal-send:'.length);
+        const matchingGoal = goalIntentByConvAndAttempt.get(`${conv}\0${sendAttemptToken}`);
+        if (matchingGoal) {
+          const matchingGoalMsg =
+            typeof matchingGoal.acceptedUserMessageId === 'string' && matchingGoal.acceptedUserMessageId.trim().length > 0
+              ? matchingGoal.acceptedUserMessageId.trim()
+              : null;
+          const crossConflict = Boolean(
+            (matchingGoal.sessionId && lease.sessionId && matchingGoal.sessionId !== lease.sessionId) ||
+              (matchingGoal.slotId && lease.slotId && matchingGoal.slotId !== lease.slotId) ||
+              (matchingGoal.sourceSlotId && lease.slotId && matchingGoal.sourceSlotId !== lease.slotId) ||
+              (matchingGoalMsg && lease.anchorUserMessageId && matchingGoalMsg !== lease.anchorUserMessageId) ||
+              (matchingGoal.sourceTurnId &&
+                explicitLineage.startsWith('goal:') &&
+                explicitLineage !== `goal:${matchingGoal.sourceTurnId}`)
+          );
+          if (crossConflict) {
+            incompleteReasons.add('conflicting_goal_and_lease_witnesses');
+            continue;
+          }
+          // C03 / M01: Evaluate explicitly non-confirmed Goal state directly for every paired Goal
+          // record (independently of `rejectedGoalAttemptKeys` membership) AND reject any rejected Goal
+          // paired with a lease lacking independent positive Send evidence.
+          const goalNonConfirmedState =
+            matchingGoal.state !== 'draft_retired' ||
+            matchingGoal.retirementReason === 'ack_without_send' ||
+            matchingGoal.retirementReason === 'user_dismissed' ||
+            matchingGoal.retirementReason === 'user_retried_with_warning';
+          if (goalNonConfirmedState || (rejectedGoalAttemptKeys.has(leaseAttemptKey) && !leaseValidity.ok)) {
+            incompleteReasons.add('goal_lease_insufficient_positive_send_evidence');
+            continue;
+          }
+        }
+        if (!leaseValidity.ok) {
+          incompleteReasons.add('lease_insufficient_positive_send_evidence');
+          continue;
+        }
+        if (explicitLineage && (explicitLineage.startsWith('goal:') || explicitLineage === explicitAttemptId)) {
+          if (
+            matchingGoal?.sourceTurnId &&
+            explicitLineage.startsWith('goal:') &&
+            explicitLineage !== `goal:${matchingGoal.sourceTurnId}`
+          ) {
+            incompleteReasons.add('conflicting_durable_attempt_identity');
+            continue;
+          }
+          lineage = explicitLineage;
+        } else if (matchingGoal) {
+          lineage = matchingGoal.sourceTurnId ? `goal:${matchingGoal.sourceTurnId}` : explicitAttemptId;
+        } else {
+          // Legacy Goal lease missing `invocationLineageCommandId` and no matching Goal witness on disk:
+          // retain provable `goal-send:<id>` identity under `scopeId = conv` and mark missing lineage incomplete.
+          lineage = explicitAttemptId;
+          incompleteReasons.add('legacy_goal_lease_missing_lineage');
+        }
+      } else if (explicitAttemptId.startsWith('input:')) {
+        if (!leaseValidity.ok) {
+          incompleteReasons.add('lease_insufficient_positive_send_evidence');
+          continue;
+        }
+        scopeId = conv;
+        lineage =
+          explicitLineage ||
+          (explicitAttemptId.includes(':attempt-')
+            ? explicitAttemptId.replace(/:attempt-\d+$/, '')
+            : explicitAttemptId);
+      } else {
+        if (!leaseValidity.ok) {
+          incompleteReasons.add('lease_insufficient_positive_send_evidence');
+          continue;
+        }
+        lineage =
+          explicitLineage ||
+          (explicitAttemptId.includes(':attempt-')
+            ? explicitAttemptId.replace(/:attempt-\d+$/, '')
+            : `cmd:${lease.commandId}`);
+        scopeId = lineage;
+      }
+
       const attemptIndex =
         typeof lease.invocationAttemptIndex === 'number' && lease.invocationAttemptIndex >= 1
           ? lease.invocationAttemptIndex
-          : (parseAttemptIndexFromId(lease.invocationAttemptId) ?? Math.max(1, retainedMax));
-      const attemptId = lease.invocationAttemptId?.trim() || `${lineage}:attempt-${attemptIndex}`;
+          : (parsedIdx ?? 1);
       hydrateRestartAppAttempt({
         conversationId: conv,
         scopeId,
@@ -2812,81 +3419,191 @@ function reconcileTelemetryPassivelyFromDurableBridgeEvidence(): void {
         commandId: lease.commandId,
         role: 'prime',
         provider: 'gemini',
+        state: 'accepted',
         ...(lease.sessionId ? { sessionId: lease.sessionId } : {}),
         ...(lease.slotId ? { slotId: lease.slotId } : {}),
-        invocationAttemptId: attemptId,
+        invocationAttemptId: explicitAttemptId,
         attemptIndex,
         acceptedUserMessageId: lease.anchorUserMessageId ?? null,
         promptSha256: lease.promptSha256 ?? null,
+        evidencedAcceptance: true,
         observedAt: lease.deliveredAt,
-        passiveEvents: events,
-        emitPassive
-      });
-    }
-
-    for (const intent of listGoalSendIntentsForTelemetryRecovery()) {
-      if (intent.state !== 'send_intent' && intent.state !== 'draft_retired' && intent.state !== 'unknown_outcome') continue;
-      const conv = intent.conversationId;
-      if (!conv || agentInfoForOwnedConversation(conv)?.reviewer === true) continue;
-      const attemptId = `goal-send:${intent.sendAttemptId}`;
-      hydrateRestartAppAttempt({
-        conversationId: conv,
-        scopeId: conv,
-        lineageCommandId: attemptId,
-        role: 'prime',
-        provider: 'gemini',
-        ...(intent.sessionId ? { sessionId: intent.sessionId } : {}),
-        ...(intent.slotId ? { slotId: intent.slotId } : {}),
-        invocationAttemptId: attemptId,
-        attemptIndex: 1,
-        acceptedUserMessageId: intent.acceptedUserMessageId ?? null,
-        promptSha256: intent.normalizedPromptHash ?? null,
-        observedAt: intent.updatedAt,
-        passiveEvents: events,
-        emitPassive
+        passiveEvents: events
       });
     }
 
     pruneTrackedAppAttempts();
-    if (events.length > 0 || reconstructedWithoutExactAttemptId) {
-      reconcileTelemetryFromDurableEvents(
-        events,
-        undefined,
-        reconstructedWithoutExactAttemptId
-          ? { markIncompleteGap: true, incompleteReason: 'reconstructed_attempt_without_exact_id' }
-          : undefined
-      );
+    let reconciledAny = false;
+    if (events.length > 0) {
+      const recRes = reconcileTelemetryFromDurableEvents(events);
+      reconciledAny = recRes.reconciled > 0;
+    }
+    for (const reason of incompleteReasons) {
+      reconcileTelemetryFromDurableEvents([], undefined, {
+        markIncompleteGap: true,
+        incompleteReason: reason
+      });
+    }
+    if (reconciledAny && incompleteReasons.size === 0) {
+      reconcileTelemetryFromDurableEvents([], undefined, {
+        markIncompleteGap: true,
+        incompleteReason: 'reconciled_missing_telemetry_from_durable_evidence'
+      });
     }
   } catch {
     /* strictly passive telemetry never disrupts bridge restore */
   }
 }
 
+/**
+ * R03: Observation-bound assignment causality resolver for reviewer worker `/events` observations.
+ * Distinguishes current `AgentInfo` owner metadata from actual command delivery / user-message anchor proof.
+ */
+function resolveReviewerObservationCausality(
+  workerConv: string,
+  ownerInfo: AgentInfo,
+  opts: {
+    causalUserMsgId?: string | null;
+    promptSha256?: string | null;
+    forWorkingActivity?: boolean;
+  }
+): {
+  provedCommandId?: string | null;
+  provedGenerationSeq?: number | null;
+  provedOlderAssignment?: boolean;
+  unattributedReason?: string | null;
+} {
+  interface ReviewerCommandAnchor {
+    id: string;
+    acceptedUserMessageId?: string | null;
+    promptSha256?: string | null;
+    generationSeq?: number;
+  }
+  const convAnchorsById = new Map<string, ReviewerCommandAnchor>();
+  for (const r of commandReceipts) {
+    if (r.conversationId === workerConv && r.committed && !r.geminiStopDocument) {
+      convAnchorsById.set(r.id, {
+        id: r.id,
+        acceptedUserMessageId: r.acceptedUserMessageId ?? null,
+        promptSha256: r.promptSha256 ?? null,
+        generationSeq: r.generationSeq
+      });
+    }
+  }
+  // Include live delivered `revive` commands still held in `commands` awaiting attributed worker activity
+  // (e.g. ChatGPT revivals before `finalizeCommand` moves them into `commandReceipts`).
+  for (const cmd of commands) {
+    if (
+      cmd.spec.type === 'revive' &&
+      cmd.spec.conversationId === workerConv &&
+      (cmd.acceptedUserMessageId || cmd.dispatchedPromptSha256) &&
+      !convAnchorsById.has(cmd.id)
+    ) {
+      convAnchorsById.set(cmd.id, {
+        id: cmd.id,
+        acceptedUserMessageId: cmd.acceptedUserMessageId ?? null,
+        promptSha256: cmd.dispatchedPromptSha256 ?? null,
+        generationSeq: cmd.revivalGenerationSeq
+      });
+    }
+  }
+  const convReceipts = [...convAnchorsById.values()];
+  const currentCmdId = typeof ownerInfo.activeCommandId === 'string' && ownerInfo.activeCommandId.trim()
+    ? ownerInfo.activeCommandId.trim()
+    : null;
+  const isReusedWorker =
+    (typeof ownerInfo.assignmentSeq === 'number' && ownerInfo.assignmentSeq > 1) ||
+    (Array.isArray(ownerInfo.generationReceipts) && ownerInfo.generationReceipts.length > 0) ||
+    convReceipts.length > 1;
+
+  const anchorMsgId = opts.causalUserMsgId?.trim() || null;
+  const anchorPromptSha = opts.promptSha256?.trim().toLowerCase() || null;
+
+  // C02: Conversation-level `activity.working` carries no per-event assignment anchor in the
+  // frozen recorder wire protocol. NEVER use `lastObservedUserByConv` or current owner metadata
+  // to infer assignment acceptance for an unanchored working activity event.
+  if (opts.forWorkingActivity && !anchorMsgId && !anchorPromptSha) {
+    return { unattributedReason: 'reviewer_working_activity_unanchored' };
+  }
+
+  let matchedReceipts: ReviewerCommandAnchor[] = [];
+  if (anchorMsgId) {
+    matchedReceipts = convReceipts.filter((r) => r.acceptedUserMessageId === anchorMsgId);
+    if (matchedReceipts.length === 0) {
+      // C02: Never let prompt hash override an explicit contradictory stronger user-message anchor!
+      if (convReceipts.some((r) => Boolean(r.acceptedUserMessageId && r.acceptedUserMessageId !== anchorMsgId))) {
+        return { unattributedReason: 'reviewer_observation_anchor_mismatch' };
+      }
+    }
+  }
+  if (matchedReceipts.length === 0 && !anchorMsgId && anchorPromptSha) {
+    matchedReceipts = convReceipts.filter((r) => r.promptSha256 === anchorPromptSha);
+  }
+
+  if (matchedReceipts.length > 1) {
+    return { unattributedReason: 'reviewer_ambiguous_command_anchor' };
+  }
+  if (matchedReceipts.length === 1) {
+    const matched = matchedReceipts[0]!;
+    if (currentCmdId && matched.id !== currentCmdId) {
+      return {
+        provedOlderAssignment: true,
+        provedCommandId: matched.id,
+        provedGenerationSeq: typeof matched.generationSeq === 'number' ? matched.generationSeq : null
+      };
+    }
+    return {
+      provedCommandId: matched.id,
+      provedGenerationSeq:
+        typeof matched.generationSeq === 'number'
+          ? matched.generationSeq
+          : (typeof ownerInfo.assignmentSeq === 'number' ? ownerInfo.assignmentSeq : null)
+    };
+  }
+
+  // No command receipt positively matched this observation's anchor.
+  if (isReusedWorker) {
+    return { unattributedReason: 'reviewer_observation_missing_assignment_causality' };
+  }
+
+  // Single-assignment fresh worker (assignmentSeq <= 1, at most 1 committed command receipt):
+  // still reject an explicit anchor contradiction against the delivered command's acceptedUserMessageId!
+  const currentReceipt = currentCmdId ? convReceipts.find((r) => r.id === currentCmdId) : convReceipts[0];
+  if (currentReceipt?.acceptedUserMessageId && anchorMsgId && currentReceipt.acceptedUserMessageId !== anchorMsgId) {
+    return { unattributedReason: 'reviewer_observation_anchor_mismatch' };
+  }
+  return {
+    provedCommandId: currentCmdId ?? currentReceipt?.id ?? null,
+    provedGenerationSeq: typeof ownerInfo.assignmentSeq === 'number' ? ownerInfo.assignmentSeq : null
+  };
+}
+
 async function hydrateRestartAppInputTracking(): Promise<void> {
   try {
-    const durability = getTelemetryDurabilityStatus();
-    const emitPassive = durability.incompleteObservation === true;
     const events: InvocationObservationInput[] = [];
     const rows = await listInputs().catch(() => []);
     for (const row of rows.slice(-64)) {
       if (row.purpose === 'decision') continue;
       const conv = row.conversationId ?? null;
       if (!conv) continue;
-      if (row.state !== 'sent' && !(row.state === 'browser' && typeof row.sendAuthorizedAt === 'number')) continue;
+      const isSent = row.state === 'sent';
+      const isAuthorizedSendIntent = row.state === 'browser' && typeof row.sendAuthorizedAt === 'number';
+      if (!isSent && !isAuthorizedSendIntent) continue;
       const roleOwner = agentInfoForOwnedConversation(conv);
       if (roleOwner?.reviewer === true) continue;
-      const prov: 'gemini' | 'chatgpt' = normalizeChatProvider(row.provider) === 'gemini' ? 'gemini' : 'chatgpt';
+
+      let prov: TelemetryProvider = sessionProviderToTelemetryProvider(row.provider);
+      if (prov === 'unknown') {
+        const sess = row.sessionId
+          ? await getSession(row.sessionId).catch(() => null)
+          : await findSessionByConversation(conv, { requireUnique: true }).catch(() => null);
+        if (sess) prov = sessionProviderToTelemetryProvider(sess.provider);
+      }
       const role: 'prime' | 'gemini_worker' | 'gpt_worker' =
         roleOwner?.role === 'worker' ? (prov === 'gemini' ? 'gemini_worker' : 'gpt_worker') : 'prime';
       const lineage = `input:${row.id}`;
-      const minIndex = (row.pickupRetryCount ?? 0) + (row.notTakenRetries ?? 0) + 1;
-      const retainedMax = maxRetainedAttemptIndexForLineage({
-        provider: prov,
-        role,
-        scopeId: conv,
-        lineageCommandId: lineage
-      });
-      const attemptIndex = Math.max(minIndex, retainedMax);
+      // N4-T1 / A02: Use exact durable retry counts on `row`; never fabricate from retained counts.
+      const attemptIndex = (row.pickupRetryCount ?? 0) + (row.notTakenRetries ?? 0) + 1;
       const attemptId = `${lineage}:attempt-${attemptIndex}`;
       hydrateRestartAppAttempt({
         conversationId: conv,
@@ -2894,20 +3611,30 @@ async function hydrateRestartAppInputTracking(): Promise<void> {
         lineageCommandId: lineage,
         role,
         provider: prov,
+        state: isSent ? 'accepted' : 'send_intent',
         ...(row.sessionId ? { sessionId: row.sessionId } : {}),
         ...(roleOwner?.role === 'worker' ? { workerId: roleOwner.id } : {}),
+        configuredModel: row.model ?? null,
+        configuredEffort: row.reasoningEffort ?? null,
         invocationAttemptId: attemptId,
         attemptIndex,
-        acceptedUserMessageId: row.messageId ?? null,
+        acceptedUserMessageId: isSent ? (row.messageId ?? null) : null,
         promptSha256: normalizeAppPromptSha256(row.text),
+        ...(isSent ? { evidencedAcceptance: true } : { evidencedSendIntent: true, evidencedAcceptance: false }),
+        crossedSendBoundary: true,
         observedAt: row.deliveredAt ?? row.sendAuthorizedAt ?? row.createdAt ?? Date.now(),
-        passiveEvents: events,
-        emitPassive
+        passiveEvents: events
       });
     }
     pruneTrackedAppAttempts();
     if (events.length > 0) {
-      reconcileTelemetryFromDurableEvents(events);
+      const recRes = reconcileTelemetryFromDurableEvents(events);
+      if (recRes.reconciled > 0) {
+        reconcileTelemetryFromDurableEvents([], undefined, {
+          markIncompleteGap: true,
+          incompleteReason: 'reconciled_missing_telemetry_from_durable_evidence'
+        });
+      }
     }
   } catch {
     /* strictly passive telemetry never disrupts bridge restore */
@@ -4103,7 +4830,7 @@ export async function ensureMcpBridgeLedger(): Promise<void> {
             throw reconcileErr;
           }
           setParentLedgerStoreHealth('absent_empty', null);
-          reconcileTelemetryPassivelyFromDurableBridgeEvidence();
+          await reconcileTelemetryPassivelyFromDurableBridgeEvidence();
           await hydrateRestartAppInputTracking();
           return;
         }
@@ -4256,7 +4983,7 @@ export async function ensureMcpBridgeLedger(): Promise<void> {
           setMcpBridgeCallRecord(row);
         }
         setParentLedgerStoreHealth('loaded_valid', null);
-        reconcileTelemetryPassivelyFromDurableBridgeEvidence();
+        await reconcileTelemetryPassivelyFromDurableBridgeEvidence();
         await hydrateRestartAppInputTracking();
         // FC-03 / FP-A: Reconcile strictly committed pending parent deliveryWitness report consumption BEFORE
         // watchers start or ordinary report peeking runs!
@@ -13501,20 +14228,25 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
               }
             }
             if (obsMsgId) {
-              lastObservedUserByConv.set(id, { messageId: obsMsgId, isManual: isManualUser });
+              const obsPromptSha = typeof obs.text === 'string' ? normalizeAppPromptSha256(obs.text) : null;
+              lastObservedUserByConv.set(id, { messageId: obsMsgId, isManual: isManualUser, promptSha256: obsPromptSha });
               if (obsTurnId) {
                 observedTurnUserMessageId.set(`${id}\0${obsTurnId}`, obsMsgId);
+                if (obsPromptSha) observedTurnPromptSha256.set(`${id}\0${obsTurnId}`, obsPromptSha);
               }
             }
             continue;
           }
           if (obs.kind === 'turn_start' && typeof obs.turnId === 'string' && obs.turnId.trim()) {
             const turnKey = `${id}\0${obs.turnId.trim()}`;
+            const lastUser = lastObservedUserByConv.get(id);
             if (!observedTurnUserMessageId.has(turnKey)) {
-              const lastUser = lastObservedUserByConv.get(id);
               if (lastUser?.messageId) {
                 observedTurnUserMessageId.set(turnKey, lastUser.messageId);
               }
+            }
+            if (!observedTurnPromptSha256.has(turnKey) && lastUser?.promptSha256) {
+              observedTurnPromptSha256.set(turnKey, lastUser.promptSha256);
             }
           }
         }
@@ -13591,16 +14323,40 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           if (eventRoleOwner?.reviewer === true) {
             if (reviewerPrimeConv) {
               for (const turn of result.acceptedTurnEnds) {
-                observeReviewerAccepted(reviewerPrimeConv, eventRoleOwner.id, {
-                  observedAt: turn.observedAt,
-                  canonicalTurnId: turn.turnId,
-                  observedModel: turn.model ?? 'unknown',
-                  observedEffort: turn.effort ?? 'unknown',
-                  ...(reviewerProviderResolved ? { provider: reviewerProviderResolved } : {}),
-                  ...(reviewerSlotIdResolved ? { slotId: reviewerSlotIdResolved } : {}),
-                  ...(eventRoleOwner.activeCommandId ? { commandId: eventRoleOwner.activeCommandId } : {}),
-                  ...(typeof eventRoleOwner.assignmentSeq === 'number' ? { generationSeq: eventRoleOwner.assignmentSeq } : {})
+                const turnWithUser = turn as typeof turn & { userMessageId?: string | null };
+                let revCausalUserMsgId =
+                  (typeof turnWithUser.userMessageId === 'string' && turnWithUser.userMessageId.trim()
+                    ? turnWithUser.userMessageId.trim()
+                    : null) ??
+                  observedTurnUserMessageId.get(`${id}\0${turn.turnId}`) ??
+                  null;
+                if (!revCausalUserMsgId && turn.sessionId) {
+                  revCausalUserMsgId = (await stopUserAnchor(turn.sessionId, turn.turnId).catch(() => undefined)) ?? null;
+                  if (revCausalUserMsgId) {
+                    observedTurnUserMessageId.set(`${id}\0${turn.turnId}`, revCausalUserMsgId);
+                  }
+                }
+                const revPromptSha = observedTurnPromptSha256.get(`${id}\0${turn.turnId}`) ?? null;
+                const causalEvidence = resolveReviewerObservationCausality(id, eventRoleOwner, {
+                  causalUserMsgId: revCausalUserMsgId,
+                  promptSha256: revPromptSha
                 });
+                observeReviewerTurnEnd(
+                  reviewerPrimeConv,
+                  eventRoleOwner,
+                  {
+                    turnId: turn.turnId,
+                    observedAt: turn.observedAt,
+                    sessionId: turn.sessionId,
+                    model: turn.model ?? null,
+                    effort: turn.effort ?? null
+                  },
+                  {
+                    ...(reviewerProviderResolved ? { provider: reviewerProviderResolved } : {}),
+                    ...(reviewerSlotIdResolved ? { slotId: reviewerSlotIdResolved } : {}),
+                    causalEvidence
+                  }
+                );
               }
             }
           } else {
@@ -13683,13 +14439,26 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         }
         if (!superseded && !isChatBlocked(id) && result.activity.working && result.activity.at) {
           if (eventRoleOwner?.reviewer === true && reviewerPrimeConv) {
-            observeReviewerAccepted(reviewerPrimeConv, eventRoleOwner.id, {
-              observedAt: result.activity.at,
-              ...(reviewerProviderResolved ? { provider: reviewerProviderResolved } : {}),
-              ...(reviewerSlotIdResolved ? { slotId: reviewerSlotIdResolved } : {}),
-              ...(eventRoleOwner.activeCommandId ? { commandId: eventRoleOwner.activeCommandId } : {}),
-              ...(typeof eventRoleOwner.assignmentSeq === 'number' ? { generationSeq: eventRoleOwner.assignmentSeq } : {})
+            const workingCausality = resolveReviewerObservationCausality(id, eventRoleOwner, {
+              forWorkingActivity: true
             });
+            if (workingCausality.unattributedReason) {
+              reconcileTelemetryFromDurableEvents([], result.activity.at, {
+                markIncompleteGap: true,
+                incompleteReason: workingCausality.unattributedReason
+              });
+            } else if (!workingCausality.provedOlderAssignment) {
+              observeReviewerAccepted(reviewerPrimeConv, eventRoleOwner.id, {
+                observedAt: result.activity.at,
+                ...(eventRoleOwner.runId ? { runId: eventRoleOwner.runId } : {}),
+                ...(reviewerProviderResolved ? { provider: reviewerProviderResolved } : {}),
+                ...(reviewerSlotIdResolved ? { slotId: reviewerSlotIdResolved } : {}),
+                ...(workingCausality.provedCommandId ? { commandId: workingCausality.provedCommandId } : {}),
+                ...(typeof workingCausality.provedGenerationSeq === 'number'
+                  ? { generationSeq: workingCausality.provedGenerationSeq }
+                  : {})
+              });
+            }
           }
           const woke = result.activity.startedAt !== undefined
             ? noteAgentAlive(id, 'turn', result.activity.startedAt)
@@ -15519,6 +16288,36 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       ambiguousManualDuplicate: body['ambiguousManualDuplicate'] === true,
       generationTurnId: typeof body['generationTurnId'] === 'string' ? body['generationTurnId'].slice(0, 200) : null
     });
+    if (result.reconciled) {
+      const reconciledRec = goalSendRecordFor(id);
+      if (reconciledRec) {
+        const recSession = reconciledRec.sessionId
+          ? await getSession(reconciledRec.sessionId).catch(() => null)
+          : session;
+        const recProvider: TelemetryProvider = recSession
+          ? sessionProviderToTelemetryProvider(recSession.provider)
+          : (body['provider'] === 'gemini' || body['provider'] === 'chatgpt' ? body['provider'] : 'unknown');
+        noteAppInvocationDispatched({
+          conversationId: id,
+          lineageCommandId: reconciledRec.turnId ? `goal:${reconciledRec.turnId}` : `goal-send:${reconciledRec.sendAttemptId}`,
+          invocationAttemptId: `goal-send:${reconciledRec.sendAttemptId}`,
+          role: 'prime',
+          provider: recProvider,
+          sessionId: recSession?.id ?? reconciledRec.sessionId ?? undefined,
+          configuredModel: recSession?.selectedModel?.model ?? null,
+          configuredEffort: recSession?.selectedModel?.reasoningEffort ?? null,
+          ...(recProvider === 'gemini' && (authSlot?.slotId ?? reconciledRec.slotId)
+            ? { slotId: (authSlot?.slotId ?? reconciledRec.slotId) ?? undefined }
+            : {}),
+          tier: recProvider === 'gemini' ? (authSlot?.tier ?? 'unknown') : 'unknown',
+          acceptedUserMessageId: reconciledRec.observedMessageId ?? null,
+          promptSha256: reconciledRec.normalizedPromptHash ?? null,
+          state: 'accepted',
+          evidencedSendIntent: true,
+          evidencedAcceptance: true
+        });
+      }
+    }
     return goalJson(res, 200, result, origin);
   }
 
@@ -15843,10 +16642,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             } else {
               logInfo(`bridge: geminiPrime lease minted from goal ack for ${id} (${goalCommandId})`);
             }
-            const goalAckAttemptToken = rawSendAttemptId || draftMeta?.sendAttemptId || armedIntentMeta?.sendAttemptId;
+            const goalAckAttemptToken = ack.sendAttemptId || rawSendAttemptId || draftMeta?.sendAttemptId || armedIntentMeta?.sendAttemptId;
             noteAppInvocationDispatched({
               conversationId: id,
-              lineageCommandId: `goal:${armedIntentMeta?.turnId || draftMeta?.turnId || token}`,
+              lineageCommandId: `goal:${ack.turnId || armedIntentMeta?.turnId || draftMeta?.turnId || token}`,
+              ...(minted ? { commandId: goalCommandId } : {}),
               ...(goalAckAttemptToken ? { invocationAttemptId: `goal-send:${goalAckAttemptToken}` } : {}),
               role: 'prime',
               provider: 'gemini',
@@ -15857,7 +16657,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
               tier: freshAuthSlot?.tier ?? 'unknown',
               acceptedUserMessageId: rawMessageId || null,
               promptSha256: goalPromptSha256,
-              state: 'accepted'
+              state: 'accepted',
+              evidencedSendIntent: true,
+              evidencedAcceptance: true
             });
             return goalJson(res, 200, {
               acknowledged: true,
@@ -15877,36 +16679,94 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           logWarn(`bridge: failed to reconcile denied Goal authorityOutcome for ${id} — ${err instanceof Error ? err.message : String(err)}`);
         });
       }
-      // P0-2 & P3-3: Track accepted app-dispatched Goal prompts for BOTH ChatGPT and Gemini
-      // (including Gemini Goal sends whose Prime lease was denied/not minted) so `/events` joins them cleanly.
-      const goalPromptWasSent =
+      // P0-2 / P3-3 / N4-T2: Require positive, causally bound Send confirmation before emitting `'accepted'`.
+      // Missing fields, bare Gemini `sent: true` without valid Send proof, or `ack_without_send` MUST NEVER
+      // fabricate `'accepted'`; unconfirmed/unknown outcomes emit explicit `'unknown'` on the exact attempt identity.
+      const resolvedGoalProvider: TelemetryProvider = (() => {
+        if (targetSession) {
+          const sessProv = sessionProviderToTelemetryProvider(targetSession.provider);
+          if (sessProv !== 'unknown') return sessProv;
+        }
+        if (body['provider'] === 'gemini' || body['provider'] === 'chatgpt') return body['provider'];
+        return isGeminiConversation ? 'gemini' : 'unknown';
+      })();
+      const goalAckAttemptToken =
+        ack.sendAttemptId || rawSendAttemptId || draftMeta?.sendAttemptId || armedIntentMeta?.sendAttemptId;
+      const goalAckLineage = `goal:${ack.turnId || armedIntentMeta?.turnId || draftMeta?.turnId || token}`;
+      const goalPromptConfirmedSent =
         ack.acknowledged &&
-        (body['sent'] === true ||
-          (draftMeta?.stage === 'ready' &&
-            body['sent'] !== false &&
-            body['clicked'] !== false &&
-            ack.outcome !== 'unknown_outcome' &&
-            ack.outcome !== 'rejected'));
-      if (goalPromptWasSent) {
-        const goalProvider: 'gemini' | 'chatgpt' =
-          body['provider'] === 'gemini' || (body['provider'] !== 'chatgpt' && isGeminiConversation)
-            ? 'gemini'
-            : 'chatgpt';
-        const goalAckAttemptToken = rawSendAttemptId || draftMeta?.sendAttemptId || armedIntentMeta?.sendAttemptId;
+        ack.outcome === 'draft_retired' &&
+        ack.sendConfirmed === true;
+      const isHistoricalReplayWithoutConfirm =
+        armedIntentMeta?.state === 'draft_retired' &&
+        armedIntentMeta.token === token &&
+        !draftMeta &&
+        ack.sendConfirmed !== true;
+      const wasLiveArmedIntent = armedIntentMeta?.state === 'send_intent';
+      // C01: Only legitimately armed intents (or explicit `unknown_outcome`) may create/track an
+      // app-owned `unknown` invocation; unarmed live ACKs with missing/false Send evidence MUST NOT
+      // create an ActiveAppInvocationAttempt, mark `crossedSendBoundary`, or fabricate app provenance.
+      const goalPromptUncertainOutcome =
+        ack.outcome === 'unknown_outcome' ||
+        (!isHistoricalReplayWithoutConfirm &&
+          ack.acknowledged &&
+          ack.outcome === 'draft_retired' &&
+          ack.sendConfirmed !== true &&
+          wasLiveArmedIntent);
+      const unarmedAckWithoutSendEvidence =
+        !isHistoricalReplayWithoutConfirm &&
+        ack.acknowledged &&
+        ack.outcome === 'draft_retired' &&
+        ack.sendConfirmed !== true &&
+        !wasLiveArmedIntent;
+      if (goalPromptConfirmedSent) {
         noteAppInvocationDispatched({
           conversationId: id,
-          lineageCommandId: `goal:${armedIntentMeta?.turnId || draftMeta?.turnId || token}`,
+          lineageCommandId: goalAckLineage,
           ...(goalAckAttemptToken ? { invocationAttemptId: `goal-send:${goalAckAttemptToken}` } : {}),
           role: 'prime',
-          provider: goalProvider,
+          provider: resolvedGoalProvider,
           sessionId: targetSession?.id ?? ack.sessionId ?? draftMeta?.sessionId ?? undefined,
           configuredModel: targetSession?.selectedModel?.model ?? null,
           configuredEffort: targetSession?.selectedModel?.reasoningEffort ?? null,
-          ...(goalProvider === 'gemini' && authSlot?.slotId ? { slotId: authSlot.slotId } : {}),
-          tier: goalProvider === 'gemini' ? (authSlot?.tier ?? 'unknown') : 'unknown',
+          ...(resolvedGoalProvider === 'gemini' && authSlot?.slotId ? { slotId: authSlot.slotId } : {}),
+          tier: resolvedGoalProvider === 'gemini' ? (authSlot?.tier ?? 'unknown') : 'unknown',
           acceptedUserMessageId: rawMessageId || null,
           promptSha256: goalPromptSha256,
-          state: 'accepted'
+          state: 'accepted',
+          ...(wasLiveArmedIntent ? { evidencedSendIntent: true } : {}),
+          evidencedAcceptance: true
+        });
+      } else if (goalPromptUncertainOutcome) {
+        noteAppInvocationDispatched({
+          conversationId: id,
+          lineageCommandId: goalAckLineage,
+          ...(goalAckAttemptToken ? { invocationAttemptId: `goal-send:${goalAckAttemptToken}` } : {}),
+          role: 'prime',
+          provider: resolvedGoalProvider,
+          sessionId: targetSession?.id ?? ack.sessionId ?? draftMeta?.sessionId ?? undefined,
+          configuredModel: targetSession?.selectedModel?.model ?? null,
+          configuredEffort: targetSession?.selectedModel?.reasoningEffort ?? null,
+          ...(resolvedGoalProvider === 'gemini' && authSlot?.slotId ? { slotId: authSlot.slotId } : {}),
+          tier: resolvedGoalProvider === 'gemini' ? (authSlot?.tier ?? 'unknown') : 'unknown',
+          acceptedUserMessageId: null,
+          promptSha256: goalPromptSha256,
+          state: 'unknown',
+          ...(wasLiveArmedIntent ? { evidencedSendIntent: true } : {}),
+          evidencedAcceptance: false,
+          evidencedUncertain: true
+        });
+      } else if (unarmedAckWithoutSendEvidence) {
+        const decisionSessionId = targetSession?.id ?? ack.sessionId ?? draftMeta?.sessionId ?? undefined;
+        recordOrchestrationDecision({
+          kind: 'claimed_without_send',
+          role: 'prime',
+          provider: resolvedGoalProvider,
+          conversationId: id,
+          ...(decisionSessionId ? { sessionId: decisionSessionId } : {}),
+          lineageCommandId: goalAckLineage,
+          ...(goalAckAttemptToken ? { invocationAttemptId: `goal-send:${goalAckAttemptToken}` } : {}),
+          reasonCode: 'unarmed_goal_ack_without_send_evidence'
         });
       }
       return goalJson(res, 200, {
@@ -17503,15 +18363,32 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
       {
         const reviveOwnerNow = agentInfoForOwnedConversation(spec.conversationId);
-        if (reviveOwnerNow?.reviewer !== true) {
+        const reviveMsgId = typeof body['messageId'] === 'string' && body['messageId'].trim() ? body['messageId'].trim() : null;
+        const revivePromptSha =
+          command.dispatchedPromptSha256 ??
+          (typeof body['promptSha256'] === 'string' && /^[0-9a-f]{64}$/i.test(body['promptSha256'].trim())
+            ? body['promptSha256'].trim().toLowerCase()
+            : null);
+        if (reviveOwnerNow?.reviewer === true) {
+          // R03: Retain observation-bound delivery anchor on both the receipt AND live `command`
+          // (ChatGPT revivals remain in `commands` until attributed worker activity arrives)
+          // without emitting a duplicate `gpt_worker`/`gemini_worker` telemetry row.
+          if (reviveMsgId) {
+            receipt.acceptedUserMessageId = reviveMsgId;
+            command.acceptedUserMessageId = reviveMsgId;
+          }
+          if (revivePromptSha) {
+            receipt.promptSha256 = revivePromptSha;
+            command.dispatchedPromptSha256 = revivePromptSha;
+          }
+          if (typeof reviveOwnerNow.assignmentSeq === 'number') {
+            if (receipt.generationSeq === undefined) receipt.generationSeq = reviveOwnerNow.assignmentSeq;
+            command.revivalGenerationSeq = reviveOwnerNow.assignmentSeq;
+          }
+          persistCommands();
+        } else {
           const reviveSlot = mainGeminiRequestSlot(req);
           const isGeminiWorker = geminiRevivalAck || normalizeChatProvider(reviveOwnerNow?.provider ?? session?.provider) === 'gemini';
-          const reviveMsgId = typeof body['messageId'] === 'string' && body['messageId'].trim() ? body['messageId'].trim() : null;
-          const revivePromptSha =
-            command.dispatchedPromptSha256 ??
-            (typeof body['promptSha256'] === 'string' && /^[0-9a-f]{64}$/i.test(body['promptSha256'].trim())
-              ? body['promptSha256'].trim().toLowerCase()
-              : null);
           const recordedReviveAttempt = noteAppInvocationDispatched({
             conversationId: spec.conversationId,
             scopeId: `cmd:${command.id}`,
@@ -17597,7 +18474,27 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
              swarmState(cmdSpec.runId).agents.find(a => a.id === cmdSpec.agent) ??
              null)
           : null;
-      if (workerInfo?.reviewer !== true) {
+      if (workerInfo?.reviewer === true) {
+        if (receipt.committed && ackConv) {
+          // R03: Retain observation-bound delivery anchor on committed reviewer bootstrap/revival receipt
+          // without creating a duplicate `gpt_worker`/`gemini_worker` invocation.
+          const ackMsgId = typeof body['messageId'] === 'string' && body['messageId'].trim() ? body['messageId'].trim() : null;
+          const ackPromptSha =
+            command.dispatchedPromptSha256 ??
+            (typeof body['promptSha256'] === 'string' && /^[0-9a-f]{64}$/i.test(body['promptSha256'].trim())
+              ? body['promptSha256'].trim().toLowerCase()
+              : null);
+          const savedReceipt = receiptFor(command.id);
+          if (savedReceipt) {
+            if (ackMsgId) savedReceipt.acceptedUserMessageId = ackMsgId;
+            if (ackPromptSha) savedReceipt.promptSha256 = ackPromptSha;
+            if (typeof workerInfo.assignmentSeq === 'number' && savedReceipt.generationSeq === undefined) {
+              savedReceipt.generationSeq = workerInfo.assignmentSeq;
+            }
+            persistCommands();
+          }
+        }
+      } else {
         const isGeminiCmd = command.spec.type === 'worker'
           ? command.spec.provider === 'gemini'
           : command.spec.type === 'resume'
@@ -26484,6 +27381,9 @@ export async function restoreCommands(): Promise<void> {
           : {}),
         ...(typeof raw.invocationAttemptIndex === 'number' && Number.isSafeInteger(raw.invocationAttemptIndex) && raw.invocationAttemptIndex >= 1
           ? { invocationAttemptIndex: raw.invocationAttemptIndex }
+          : {}),
+        ...(typeof raw.invocationLineageCommandId === 'string' && raw.invocationLineageCommandId.trim() && raw.invocationLineageCommandId.length <= 200
+          ? { invocationLineageCommandId: raw.invocationLineageCommandId.trim() }
           : {})
       });
     }
@@ -26582,7 +27482,7 @@ export async function restoreCommands(): Promise<void> {
       logWarn(`bridge: failed to persist quiescent run parking during restore — ${err instanceof Error ? err.message : String(err)}`)
     );
   }
-  reconcileTelemetryPassivelyFromDurableBridgeEvidence();
+  await reconcileTelemetryPassivelyFromDurableBridgeEvidence();
   await hydrateRestartAppInputTracking();
 }
 

@@ -47,6 +47,7 @@ import {
   recordInvocationLifecycle,
   recordOrchestrationDecision,
   type InvocationLifecycleState,
+  type TelemetryEffort,
   type TelemetryProvider
 } from './session/telemetry-observer.js';
 import {
@@ -1678,6 +1679,10 @@ export interface AckGoalDraftForSendResult {
   sendAttemptId: string | null;
   armedSlotGeneration?: number | null;
   armedPriorRowAnchorId?: string | null;
+  /** Positive causally validated Send confirmation (distinct from retirement without send proof). */
+  sendConfirmed?: boolean;
+  /** Exact durable retirement reason when `outcome === 'draft_retired'`. */
+  retirementReason?: GoalSendRetirementReason | null;
 }
 
 export interface InvalidateGoalSendDocumentInput {
@@ -1816,16 +1821,29 @@ function serialGoalSendIntent<T>(work: () => Promise<T>): Promise<T> {
   return result;
 }
 
-/** Read-only snapshot of all retained durable Goal Send intents for restart invocation correlation (PR-05). */
+/** Read-only snapshot of all retained durable Goal Send intents for restart invocation correlation (PR-05 / N4-T1). */
 export function listGoalSendIntentsForTelemetryRecovery(): Array<{
   conversationId: string;
   sessionId: string;
   state: GoalSendState;
   sendAttemptId: string;
   slotId: string | null;
+  slotGeneration: number | null;
+  priorRowAnchorId: string | null;
   acceptedUserMessageId: string | null;
   normalizedPromptHash: string;
   sourceTurnId: string | null;
+  retirementReason: GoalSendRetirementReason | null;
+  authorityOutcome: GoalSendAuthorityOutcome | null;
+  confirmedAt: number | null;
+  unknownReason: string | null;
+  hasSourceBinding: boolean;
+  sourceSlotId: string | null;
+  sourceBrowserId: string | null;
+  sourceDocumentId: string | null;
+  sourceTab: number | null;
+  sourceNavigationEpoch: number | null;
+  createdAt: number;
   updatedAt: number;
 }> {
   const out: Array<{
@@ -1834,9 +1852,22 @@ export function listGoalSendIntentsForTelemetryRecovery(): Array<{
     state: GoalSendState;
     sendAttemptId: string;
     slotId: string | null;
+    slotGeneration: number | null;
+    priorRowAnchorId: string | null;
     acceptedUserMessageId: string | null;
     normalizedPromptHash: string;
     sourceTurnId: string | null;
+    retirementReason: GoalSendRetirementReason | null;
+    authorityOutcome: GoalSendAuthorityOutcome | null;
+    confirmedAt: number | null;
+    unknownReason: string | null;
+    hasSourceBinding: boolean;
+    sourceSlotId: string | null;
+    sourceBrowserId: string | null;
+    sourceDocumentId: string | null;
+    sourceTab: number | null;
+    sourceNavigationEpoch: number | null;
+    createdAt: number;
     updatedAt: number;
   }> = [];
   for (const rec of goalSendIntents.values()) {
@@ -1846,9 +1877,22 @@ export function listGoalSendIntentsForTelemetryRecovery(): Array<{
       state: rec.state,
       sendAttemptId: rec.sendAttemptId,
       slotId: rec.slotId ?? null,
+      slotGeneration: rec.slotGeneration ?? null,
+      priorRowAnchorId: rec.priorRowAnchorId ?? null,
       acceptedUserMessageId: rec.observedMessageId ?? null,
       normalizedPromptHash: rec.normalizedPromptHash,
       sourceTurnId: rec.turnId ?? null,
+      retirementReason: rec.retirementReason ?? null,
+      authorityOutcome: rec.authorityOutcome ?? null,
+      confirmedAt: rec.confirmedAt ?? null,
+      unknownReason: rec.unknownReason ?? null,
+      hasSourceBinding: rec.source !== null,
+      sourceSlotId: rec.source?.slotId ?? null,
+      sourceBrowserId: rec.source?.browserId ?? null,
+      sourceDocumentId: rec.source?.documentId ?? null,
+      sourceTab: rec.source?.tab ?? null,
+      sourceNavigationEpoch: rec.source?.navigationEpoch ?? null,
+      createdAt: rec.createdAt,
       updatedAt: rec.updatedAt
     });
   }
@@ -3258,6 +3302,8 @@ export function ackGoalDraftForSendNow(
 
     const effectiveAttemptId = armedIntent?.sendAttemptId ?? (suppliedAttemptId || draft?.sendAttemptId || null);
     let wroteIntentState = false;
+    let retiredSendConfirmed = false;
+    let retiredReason: GoalSendRetirementReason | null = null;
 
     // Persist retired state BEFORE mutating live in-memory draft/intents so a failed fsync
     // never leaves memory retired while disk still holds `send_intent`.
@@ -3265,6 +3311,8 @@ export function ackGoalDraftForSendNow(
       const sendConfirmed = isGemini
         ? hasValidSentProof
         : Boolean(hasValidSentProof || options?.sent === true);
+      retiredSendConfirmed = sendConfirmed;
+      retiredReason = sendConfirmed ? 'send_confirmed' : 'ack_without_send';
       const retiredRecord: GoalSendRecord = armedIntent
         ? {
             ...cloneGoalSendRecord(armedIntent),
@@ -3327,6 +3375,53 @@ export function ackGoalDraftForSendNow(
       existingRecord.token === token
       ? (existingRecord.authorityOutcome ?? authorityOutcome)
       : authorityOutcome;
+    const replayRetirementReason: GoalSendRetirementReason | null = !wroteIntentState &&
+      acknowledged &&
+      existingRecord?.state === 'draft_retired' &&
+      existingRecord.token === token
+      ? (existingRecord.retirementReason ?? null)
+      : retiredReason;
+    const replaySendConfirmed = !wroteIntentState &&
+      acknowledged &&
+      existingRecord?.state === 'draft_retired' &&
+      existingRecord.token === token
+      ? (() => {
+          const reason = existingRecord.retirementReason ?? null;
+          if (reason !== 'send_confirmed' && reason !== 'reconciled') return false;
+          const cAt = existingRecord.confirmedAt ?? null;
+          if (
+            typeof cAt !== 'number' ||
+            !Number.isSafeInteger(cAt) ||
+            cAt <= 0 ||
+            cAt < existingRecord.createdAt - 60_000 ||
+            cAt > existingRecord.updatedAt + 60_000
+          ) {
+            return false;
+          }
+          if (
+            existingRecord.slotId !== null &&
+            existingRecord.source?.slotId != null &&
+            existingRecord.slotId !== existingRecord.source.slotId
+          ) {
+            return false;
+          }
+          const msgId = typeof existingRecord.observedMessageId === 'string' ? existingRecord.observedMessageId.trim() : '';
+          const validSource = existingRecord.source !== null && isValidGoalDraftSource(existingRecord.source);
+          if (reason === 'reconciled') {
+            if (!msgId || !existingRecord.priorRowAnchorId || msgId === existingRecord.priorRowAnchorId) return false;
+            if (isGemini) return validSource;
+            return existingRecord.authorityOutcome !== 'granted' && existingRecord.slotId === null && existingRecord.source?.slotId == null;
+          }
+          if (isGemini) {
+            return Boolean(
+              msgId &&
+              validSource &&
+              (!existingRecord.priorRowAnchorId || msgId !== existingRecord.priorRowAnchorId)
+            );
+          }
+          return existingRecord.authorityOutcome !== 'granted' && existingRecord.slotId === null && existingRecord.source?.slotId == null;
+        })()
+      : retiredSendConfirmed;
 
     return {
       acknowledged,
@@ -3339,7 +3434,9 @@ export function ackGoalDraftForSendNow(
       deliveredAt,
       sendAttemptId: effectiveAttemptId ?? (existingRecord?.token === token ? existingRecord.sendAttemptId : null),
       armedSlotGeneration: armedIntent?.slotGeneration ?? null,
-      armedPriorRowAnchorId: armedIntent?.priorRowAnchorId ?? null
+      armedPriorRowAnchorId: armedIntent?.priorRowAnchorId ?? null,
+      sendConfirmed: replaySendConfirmed,
+      retirementReason: replayRetirementReason
     };
   });
 }
@@ -3795,7 +3892,15 @@ interface GoalJudgeAttemptTelemetry {
 
 function emitGoalJudgeAttempt(
   attempt: GoalJudgeAttemptTelemetry,
-  state: InvocationLifecycleState
+  state: InvocationLifecycleState,
+  extra?: {
+    observedModel?: string | null;
+    observedEffort?: string | null;
+    evidencedLocalDispatch?: boolean;
+    evidencedAcceptance?: boolean;
+    evidencedUncertain?: boolean;
+    evidencedTerminal?: boolean;
+  }
 ): void {
   try {
     recordInvocationLifecycle({
@@ -3811,8 +3916,12 @@ function emitGoalJudgeAttempt(
       state,
       configuredModel: attempt.configuredModel,
       configuredEffort: attempt.configuredEffort,
-      observedModel: 'unknown',
-      observedEffort: 'unknown'
+      observedModel: extra?.observedModel ?? 'unknown',
+      observedEffort: extra?.observedEffort ?? 'unknown',
+      ...(extra?.evidencedLocalDispatch !== undefined ? { evidencedLocalDispatch: extra.evidencedLocalDispatch } : {}),
+      ...(extra?.evidencedAcceptance !== undefined ? { evidencedAcceptance: extra.evidencedAcceptance } : {}),
+      ...(extra?.evidencedUncertain !== undefined ? { evidencedUncertain: extra.evidencedUncertain } : {}),
+      ...(extra?.evidencedTerminal !== undefined ? { evidencedTerminal: extra.evidencedTerminal } : {})
     });
   } catch {
     /* observation-only telemetry never disrupts Goal */
@@ -4061,52 +4170,199 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
       activeGeminiQuotaPressure(sourceSession)?.high === true;
     let agyAttempted = false;
     if (helperProvider === 'agy' || highGeminiQuota) {
-      let agyAttempt: GoalJudgeAttemptTelemetry | null = null;
+      type SpawnedAgyAttemptState = {
+        attempt: GoalJudgeAttemptTelemetry;
+        observedModel: string | null;
+        sawProgress: boolean;
+        settled: boolean;
+      };
+      const spawnedAttempts = new Map<number, SpawnedAgyAttemptState>();
+      let activeAttemptIndex: number | null = null;
+      let anyAttemptSpawned = false;
+      let preDispatchRejectedRecorded = false;
+      const agyDefaultModel = cfg.ui.agyModel?.trim() || 'agy-plan';
+      const buildAgyAttempt = (
+        idx: number,
+        model: string | null,
+        effectiveEffort: TelemetryEffort
+      ): GoalJudgeAttemptTelemetry => ({
+        provider: 'local',
+        scopeId: telemetry.scopeId,
+        invocationAttemptId: idx === 0 ? `${baseAttemptId}:agy` : `${baseAttemptId}:agy:retry-${idx}`,
+        lineageCommandId: telemetry.lineageCommandId,
+        sessionId: telemetry.sessionId,
+        conversationId: telemetry.conversationId,
+        isRetry: baseIsRetry || idx > 0,
+        configuredModel: model?.trim() || agyDefaultModel,
+        configuredEffort: effectiveEffort
+      });
+      const noteAgyPreDispatchRejected = (reasonCode: string): void => {
+        if (anyAttemptSpawned || preDispatchRejectedRecorded) return;
+        preDispatchRejectedRecorded = true;
+        recordGoalOrchestrationDecision('goal_pre_dispatch_rejected', {
+          sessionId: telemetry.sessionId,
+          conversationId: telemetry.conversationId,
+          lineageCommandId: telemetry.lineageCommandId,
+          reasonCode
+        });
+      };
+      const markActiveAgyProgress = (): void => {
+        if (activeAttemptIndex === null) return;
+        const rec = spawnedAttempts.get(activeAttemptIndex);
+        if (!rec || rec.settled || rec.sawProgress) return;
+        rec.sawProgress = true;
+        emitGoalJudgeAttempt(rec.attempt, 'accepted', {
+          observedModel: rec.observedModel,
+          evidencedLocalDispatch: true,
+          evidencedAcceptance: true
+        });
+      };
       try {
         const agyStatus = await probeAgyStatus({ includeUsage: false });
         request.signal.throwIfAborted();
         if (agyStatus.state === 'ready' && agyStatus.authenticated === true) {
           agyAttempted = true;
-          agyAttempt = {
-            provider: 'local',
-            scopeId: telemetry.scopeId,
-            invocationAttemptId: `${baseAttemptId}:agy`,
-            lineageCommandId: telemetry.lineageCommandId,
-            sessionId: telemetry.sessionId,
-            conversationId: telemetry.conversationId,
-            isRetry: baseIsRetry,
-            configuredModel: 'agy-plan',
-            configuredEffort: normalizeGoalTelemetryEffort(request.reasoning)
-          };
-          emitGoalJudgeAttempt(agyAttempt, 'dispatched');
           const admitted = await admitAgyTurn(
             { mode: 'plan', prompt, projectId: sourceSession?.projectId ?? null, timeoutMs: 90_000 },
-            { signal: request.signal }
+            {
+              signal: request.signal,
+              callbacks: {
+                onPreDispatchRejected: (info) => {
+                  noteAgyPreDispatchRejected(`agy_${info.reason}`);
+                },
+                onAttemptSpawned: (info) => {
+                  anyAttemptSpawned = true;
+                  activeAttemptIndex = info.attemptIndex;
+                  // R05: Derive configured AGY execution effort from immutable per-child spawn metadata,
+                  // NEVER from parent Goal `request.reasoning`. `'auto'` explicitly means CLI `--effort`
+                  // was omitted on this child argv (and is NOT provider-observed effort).
+                  const effectiveEffort: TelemetryEffort =
+                    info.effortArgIncluded && info.cliEffort ? info.cliEffort : 'auto';
+                  const attempt = buildAgyAttempt(info.attemptIndex, info.model, effectiveEffort);
+                  spawnedAttempts.set(info.attemptIndex, {
+                    attempt,
+                    observedModel: null,
+                    sawProgress: false,
+                    settled: false
+                  });
+                  // Confirmed OS CLI spawn = local dispatch ONLY (never provider acceptance).
+                  emitGoalJudgeAttempt(attempt, 'dispatched', {
+                    evidencedLocalDispatch: true,
+                    evidencedAcceptance: false
+                  });
+                },
+                onInit: (info) => {
+                  // CLI init reports local CLI/model metadata only; does NOT witness provider acceptance.
+                  if (activeAttemptIndex === null) return;
+                  const rec = spawnedAttempts.get(activeAttemptIndex);
+                  if (rec && !rec.settled && info.model) {
+                    rec.observedModel = info.model;
+                  }
+                },
+                onTextDelta: () => {
+                  markActiveAgyProgress();
+                },
+                onToolStep: () => {
+                  markActiveAgyProgress();
+                },
+                onAttemptClosed: (info) => {
+                  if (!info.spawned) {
+                    noteAgyPreDispatchRejected(info.spawnError ? 'agy_spawn_error' : 'agy_not_spawned');
+                    return;
+                  }
+                  const rec = spawnedAttempts.get(info.attemptIndex);
+                  if (!rec || rec.settled) return;
+                  if (info.sawProviderProgress && !rec.sawProgress) {
+                    rec.sawProgress = true;
+                    emitGoalJudgeAttempt(rec.attempt, 'accepted', {
+                      observedModel: rec.observedModel,
+                      evidencedLocalDispatch: true,
+                      evidencedAcceptance: true
+                    });
+                  }
+                  if (info.willRetry) {
+                    rec.settled = true;
+                    emitGoalJudgeAttempt(rec.attempt, rec.sawProgress ? 'failed' : 'unknown', {
+                      observedModel: rec.observedModel,
+                      evidencedLocalDispatch: true,
+                      evidencedAcceptance: rec.sawProgress,
+                      ...(!rec.sawProgress ? { evidencedUncertain: true } : {})
+                    });
+                  }
+                }
+              }
+            }
           );
           const agyRes = await admitted.promise;
+          const lastSpawned = activeAttemptIndex !== null ? spawnedAttempts.get(activeAttemptIndex) ?? null : null;
           if (request.signal.aborted) {
-            emitGoalJudgeAttempt(agyAttempt, goalAbortedLifecycleState(request.signal));
+            if (lastSpawned && !lastSpawned.settled) {
+              lastSpawned.settled = true;
+              emitGoalJudgeAttempt(lastSpawned.attempt, goalAbortedLifecycleState(request.signal), {
+                observedModel: lastSpawned.observedModel,
+                evidencedLocalDispatch: true,
+                evidencedAcceptance: lastSpawned.sawProgress
+              });
+            }
             request.signal.throwIfAborted();
           }
           if (agyRes.ok && agyRes.response.trim()) {
             const agyDecision = normalizeGoalDecision(agyRes.response, false);
+            if (lastSpawned && !lastSpawned.settled) {
+              lastSpawned.sawProgress = true;
+              lastSpawned.settled = true;
+              const obsModel = lastSpawned.observedModel ?? agyRes.confirmedPreset?.model ?? null;
+              if (agyDecision.action === 'continue' || agyDecision.action === 'stop') {
+                emitGoalJudgeAttempt(lastSpawned.attempt, 'terminal', {
+                  observedModel: obsModel,
+                  evidencedLocalDispatch: true,
+                  evidencedAcceptance: true,
+                  evidencedTerminal: true
+                });
+              } else {
+                emitGoalJudgeAttempt(lastSpawned.attempt, 'failed', {
+                  observedModel: obsModel,
+                  evidencedLocalDispatch: true,
+                  evidencedAcceptance: true
+                });
+              }
+            }
             if (agyDecision.action === 'continue' || agyDecision.action === 'stop') {
-              emitGoalJudgeAttempt(agyAttempt, 'terminal');
               return agyDecision;
             }
-            emitGoalJudgeAttempt(agyAttempt, 'failed');
             logWarn('goal: AGY local Goal Judge returned malformed decision; falling back to browser Temporary Chat');
           } else {
-            emitGoalJudgeAttempt(agyAttempt, 'failed');
+            if (lastSpawned && !lastSpawned.settled) {
+              lastSpawned.settled = true;
+              const obsModel = lastSpawned.observedModel ?? agyRes.confirmedPreset?.model ?? null;
+              const isAmbiguousTimeout = agyRes.reason === 'timeout' && !lastSpawned.sawProgress;
+              emitGoalJudgeAttempt(lastSpawned.attempt, isAmbiguousTimeout ? 'unknown' : 'failed', {
+                observedModel: obsModel,
+                evidencedLocalDispatch: true,
+                evidencedAcceptance: lastSpawned.sawProgress,
+                ...(isAmbiguousTimeout ? { evidencedUncertain: true } : {})
+              });
+            } else if (!anyAttemptSpawned) {
+              noteAgyPreDispatchRejected(`agy_${agyRes.reason ?? 'pre_dispatch_rejected'}`);
+            }
             logWarn(`goal: AGY local Goal Judge failed (${agyRes.reason ?? 'error'}); falling back to browser Temporary Chat`);
           }
         }
       } catch (error) {
-        if (agyAttempt) {
+        const lastSpawned = activeAttemptIndex !== null ? spawnedAttempts.get(activeAttemptIndex) ?? null : null;
+        if (lastSpawned && !lastSpawned.settled) {
+          lastSpawned.settled = true;
           emitGoalJudgeAttempt(
-            agyAttempt,
-            request.signal.aborted ? goalAbortedLifecycleState(request.signal) : 'failed'
+            lastSpawned.attempt,
+            request.signal.aborted ? goalAbortedLifecycleState(request.signal) : 'failed',
+            {
+              observedModel: lastSpawned.observedModel,
+              evidencedLocalDispatch: true,
+              evidencedAcceptance: lastSpawned.sawProgress
+            }
           );
+        } else if (!anyAttemptSpawned && !request.signal.aborted) {
+          noteAgyPreDispatchRejected('agy_unavailable');
         }
         request.signal.throwIfAborted();
         logWarn(`goal: AGY local Goal Judge unavailable (${error instanceof Error ? error.message : String(error)}); falling back to browser Temporary Chat`);

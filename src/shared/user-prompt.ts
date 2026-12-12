@@ -39,10 +39,37 @@ function readFrame(text: string): string | null {
   return text.startsWith(boundary, end) ? identity + text.slice(end + boundary.length) : null;
 }
 
+/** Recognize a complete Gemini tool catalog only as a candidate suffix. The
+ * caller must independently verify the entire preceding outbox frame. */
+export function geminiCatalogStart(text: string): number {
+  const header = '## Local CoS MCP tools (cos-mcp v1)';
+  const start = text.lastIndexOf(header);
+  if (start < 0 || !text.endsWith(']')) return -1;
+  const suffix = text.slice(start + header.length);
+  const match = /^\s*(?:Use only the listed local tools when useful\.\s*)?Available tools \(JSON\):\s*/.exec(suffix);
+  if (!match) return -1;
+  try {
+    const tools = JSON.parse(suffix.slice(match[0].length));
+    if (Array.isArray(tools) && tools.length && tools.every(t =>
+      typeof t?.surface === 'string' && typeof t?.name === 'string')) return start;
+  } catch { /* arbitrary pasted text */ }
+  return -1;
+}
+
 /** knownSource is the complete app-issued payload from its outbox/receipt, never
  * a frame reconstructed from native text. Ambiguous collapsed markers alone prove nothing. */
 export function userPromptText(text: string, knownSource?: string): string | null {
   text = text.replace(/\r\n?/g, '\n');
+  if (knownSource !== undefined) {
+    const start = geminiCatalogStart(text);
+    if (start >= 0) {
+      const source = knownSource.replace(/\r\n?/g, '\n');
+      const prefix = text.slice(0, start).trimEnd();
+      if (prefix === source.trimEnd() || prefix === source.replace(/\n/g, '').trimEnd() ||
+          prefix === source.replace(/\n+/g, '  ').trimEnd()) return readFrame(source);
+      return null;
+    }
+  }
   // Exact first: authored text that happens to contain a backslash keeps it, and only a frame
   // that cannot be read as sent is read as one the page escaped.
   const exact = readFrame(text);
@@ -80,6 +107,16 @@ export function isInternalMcpResultPrompt(text: string): boolean {
   const candidate = normalized.replace(/\s*\[truncated\]$/i, '').trim();
   if (!/^`{3,}[ \t]*cos-mcp-result\b/i.test(candidate)) return false;
   if (!/"callId"\s*:/.test(candidate) || !/"ok"\s*:/.test(candidate)) return false;
+  // Gemini can join every paragraph of a result. Only a complete envelope
+  // qualifies for accounting; this alone never hides a message in the UI.
+  if (!candidate.includes('\n')) {
+    const flat = /^(`{3,})[ \t]*cos-mcp-result[ \t]*(\{.*\})[ \t]*\1$/i.exec(candidate);
+    if (!flat) return false;
+    try {
+      const record = JSON.parse(flat[2]!);
+      return typeof record?.callId === 'string' && !!record.callId.trim() && typeof record.ok === 'boolean';
+    } catch { return false; }
+  }
   let pos = 0;
   const len = candidate.length;
   while (pos < len) {

@@ -1977,8 +1977,10 @@ describe('Wave 6 Domain 6 — Brand Sweep Regression Gate', () => {
     const manifest = JSON.parse(readFileSync(path.join(REPO_ROOT, 'extension', 'manifest.json'), 'utf8'));
     expect(manifest.name).toBe('__MSG_extension_name__');
     expect(manifest.short_name).toBe('GemForge');
-    expect(manifest.version).toBe('1.0.0');
-    expect(manifest.version_name).toBe('1.0.0 (GemForge)');
+    expect(manifest.version).toBe('1.0.1');
+    expect(manifest.version_name).toBe('1.0.1 (GemForge)');
+    expect(manifest.version).toBe(APP_VERSION);
+    expect(manifest.version).toBe(JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).version);
     expect(JSON.stringify(manifest)).not.toMatch(/Chat On Steroids/i);
   });
 

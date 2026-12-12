@@ -32,6 +32,8 @@ it('requires the exact app-issued source for collapsed frames and recognizes 49 
   const literal = '[[COS_CONTEXT:600000]]literal user wording[[/COS_CONTEXT]]keep the suffix';
   expect(userPromptText(literal)).toBeNull();
   expect(userPromptText(literal, literal)).toBeNull();
+  expect(isInternalMcpResultPrompt('```cos-mcp-result{"callId":"a","ok":true}``` explain this')).toBe(false);
+  expect(isInternalMcpResultPrompt('```cos-mcp-result{"callId":"a","ok":"true"}```')).toBe(false);
   for (let index = 0; index < 49; index++) {
     const raw = '```cos-mcp-result\n' + JSON.stringify({ callId: `fixture-${index}`, ok: true, result: 'tool output' }) + '\n```';
     const text = index < 9 ? raw : raw.replace(/\n/g, '') + '[truncated]';

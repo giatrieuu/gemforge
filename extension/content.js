@@ -1925,13 +1925,27 @@
    * whole batch with whatever is current then files A's messages into B's history —
    * silently, permanently, and with no way to tell afterwards which entries were real.
    */
-  function emit(observation) {
+  function emit(observation, nativeResultRow = null) {
     if (temporaryPlannerPage()) return;
     if (isGeminiProvider() && (observation.kind === 'user_message' || observation.kind === 'assistant_message') && observation.messageId) {
       const role = observation.kind === 'user_message' ? 'user' : 'assistant';
       if (!observation.authoredNow && geminiHistorical(role, observation.messageId, observation.text)) return;
       if (role === 'user' || observation.final === true) {
         geminiPublishedRows.set(geminiHistoryKey(role, observation.messageId), geminiHistoryText(observation.text));
+        // Presentation-only dedupe: the caller has verified this exact native
+        // result row. Its collapsed DOM text is not a second authored message,
+        // even when the server ACK is lost and no successor turn is armed.
+        if (observation.mcpResult === true && nativeResultRow?.role === 'user' &&
+            nativeResultRow.id === observation.messageId && nativeResultRow.node?.isConnected &&
+            sendText(nativeResultRow.text) === sendText(observation.text)) {
+          const source = userMessageSource(nativeResultRow);
+          if (source && sendText(source.text) === sendText(observation.text)) {
+            const model = sendModels.get(nativeResultRow.id);
+            markSeen(occurrenceKey(nativeResultRow.id, source.text + (model ? `\u0000${model}` : '')),
+              CLF_DOM.userMessageReaction(nativeResultRow));
+            geminiPublishedRows.set(geminiHistoryKey(role, observation.messageId), geminiHistoryText(nativeResultRow.text));
+          }
+        }
         while (geminiPublishedRows.size > 320) geminiPublishedRows.delete(geminiPublishedRows.keys().next().value);
       }
     }
@@ -7107,6 +7121,26 @@
     };
   }
 
+  // Private wait witness. No ids (Angular recreates them), no whitespace folding,
+  // no partial transcript, and no answer based on a matching last sentence.
+  function geminiBarrierSnapshot(sourceId) {
+    const rows = CLF_DOM.messages();
+    const last = rows.at(-1);
+    if (!last || last.role !== 'assistant' || last.id !== sourceId || rows[0].role !== 'user' ||
+        rows.length > 80 || rows.length % 2 || rows.some((row, i) =>
+          row.role !== (i % 2 ? 'assistant' : 'user') || !row.node?.isConnected || !row.text?.trim())) return null;
+    const text = JSON.stringify(rows.map(row => [row.role, row.text]));
+    return text.length <= 256000 ? text : null;
+  }
+
+  async function geminiBarrierHash(snapshot) {
+    if (!snapshot || !globalThis.crypto?.subtle || typeof TextEncoder !== 'function') return null;
+    try {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(snapshot));
+      return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+    } catch { return null; }
+  }
+
   async function dispatchGeminiMcpBlocks(proof, owner, found) {
     const { conversationId: ownerConversation, commandId, resultTurn } = proof;
     const { blocks } = found;
@@ -7175,6 +7209,8 @@
     // Phase 1.6 / III.5: Pre-validate mixed batch BEFORE running block [0].
     // An explicit suspending wait MUST be the final block in the turn (reject before mutation; never silently downgrade).
     const parsedBatchPreview = capped.map(b => parseGeminiMcpCall(b));
+    const transcriptSha256 = primeScope && parsedBatchPreview.some(isExplicitSuspendingWaitCall) &&
+      typeof geminiBarrierSnapshot === 'function' ? await geminiBarrierHash(geminiBarrierSnapshot(owner.messageId)) : null;
     const resolvedBlockCallIds = await Promise.all(
       capped.map((b, idx) => resolveCallId(parsedBatchPreview[idx].callId, b.index))
     );
@@ -7199,7 +7235,7 @@
         agentCommandId: commandId,
         ...(suppressInbox ? { suppressInbox: true } : {}),
         ...(Array.isArray(priorCallIds) && priorCallIds.length > 0 ? { priorBatchCallIds: priorCallIds } : {}),
-        ...(isExplicitSuspendingWaitCall(call) ? { sourceAssistantTurn } : {})
+        ...(isExplicitSuspendingWaitCall(call) ? { sourceAssistantTurn, ...(transcriptSha256 ? { transcriptSha256 } : {}) } : {})
       }, ready);
     };
     const appendSkippedRemainingBlocks = fromIndex => {
@@ -10517,11 +10553,10 @@
       // history Retry (#2076): an app that cannot be reached leaves the page's own rule.
       if (CLF_DOM.conversationId() === forId) appHistoryAnsweredFor = forId;
       if (!reply || reply.ok !== true || !reply.data) {
-        // Keep waiting only for failures that can genuinely mean "the local app/worker is
-        // not reachable yet". A structured application refusal is an answer to the identity
-        // question, so it must release the gate rather than freezing this page forever.
+        // A structured refusal releases ChatGPT's identity gate. Gemini has
+        // document-local IDs and still needs a successful history snapshot.
         if (current()) { operationProgress = null; injectStage(); }
-        if (resumeIdentityPending && appAnswered(reply)) resumeIdentityPending = false;
+        if (current() && resumeIdentityPending && appAnswered(reply) && !isGeminiProvider()) resumeIdentityPending = false;
         return;
       }
       if (!current()) return;
@@ -10889,7 +10924,10 @@
       CLF_DOM.composerVisible() && CLF_DOM.composerWritable() &&
       !CLF_DOM.hasComposerAttachments();
 
-    if (!pageReady() || CLF_DOM.composerAuthoredText().trim()) return false;
+    if (!pageReady() || CLF_DOM.composerAuthoredText().trim()) {
+      reportGeminiMcpDiag('barrier-wait-page', `busy=${Number(Boolean(CLF_DOM.generating()))} tools=${pendingTools} draft=${Number(Boolean(CLF_DOM.composerAuthoredText().trim()))}`, target);
+      return false;
+    }
 
     deliveringBarrierIds.add(barrierId);
     let deliveryIntentArmed = false;
@@ -10908,11 +10946,29 @@
       }).catch(() => undefined);
     };
     try {
-      const claimReply = await ask({
+      const claimRequest = {
         type: 'mcp_barrier_claim',
         barrierId,
         conversationId: target
-      });
+      };
+      let claimReply = await ask(claimRequest);
+      if (claimReply?.data?.error === 'document_provenance_mismatch' && barrier.agentCommandId &&
+          pageReady() && !CLF_DOM.composerAuthoredText().trim()) {
+        const last = CLF_DOM.messages().at(-1);
+        const snapshot = last && geminiBarrierSnapshot(last.id);
+        const transcriptSha256 = await geminiBarrierHash(snapshot);
+        const current = () => pageReady() && !CLF_DOM.composerAuthoredText().trim() &&
+          geminiBarrierSnapshot(last.id) === snapshot;
+        if (transcriptSha256 && current()) {
+          const proof = await ask({
+            type: 'mcp_barrier_reprove', conversationId: target, commandId: barrier.agentCommandId,
+            barrierId, transcriptSha256, sourceAssistantId: last.id, sourceTurnId: last.turnId,
+            geminiChatMode: CLF_DOM.geminiChatMode?.()
+          }, current);
+          if (proof?.ok && proof.data?.ok === true && proof.data.barrierId === barrierId &&
+              proof.data.commandId === barrier.agentCommandId && current()) claimReply = await ask(claimRequest, current);
+        }
+      }
       if (!claimReply?.ok || claimReply.data?.ok !== true || !claimReply.data?.result) {
         reportGeminiMcpDiag('barrier-claim-refused', `barrierId=${barrierId} err=${claimReply?.data?.error || claimReply?.error || 'claim_failed'}`, target);
         return false;
@@ -11056,8 +11112,8 @@
         if (expectedSourceAssistantId) {
           const sourceIdx = connected.findIndex(row => row.role === 'assistant' && row.id === expectedSourceAssistantId);
           if (sourceIdx < 0) {
-            // Source assistant row missing or replaced (manual interjection or remount without reproof).
-            superseded = true;
+            // Missing during hydration does not prove a manual interjection.
+            return { connected, latestUser, latestAssistant, missing: true, superseded: false };
           } else {
             // Any user message (or newer assistant turn) after sourceIdx means the thread moved on.
             const hasLaterRow = connected.slice(sourceIdx + 1).some(row => row.role === 'user' || row.role === 'assistant');
@@ -11071,6 +11127,10 @@
       };
 
       const initialTurnCheck = checkLocalSourceTurn();
+      if (initialTurnCheck.missing) {
+        reportGeminiMcpDiag('barrier-source-missing', 'waiting_for_source', target);
+        return false;
+      }
       if (initialTurnCheck.superseded) {
         reportGeminiMcpDiag('barrier-superseded-locally', `barrierId=${barrierId} expected=${expectedSourceAssistantId || 'none'}`, target);
         await ask({
@@ -11289,12 +11349,24 @@
         return failPostSendUnknown(preHashCheck.reason);
       }
 
-      const observedPayloadSha256 = await sha256Normalized(preHashCheck.verifiedNewUserRow.text);
+      // Gemini's textContent joins <p> elements. Recover only witnessed DOM line
+      // boundaries, never substitute a hash of the outbound draft for a receipt.
+      const receiptText = row => {
+        const lines = row.node?.querySelectorAll?.('.query-text > p.query-text-line');
+        if (lines?.length > 1) {
+          const parts = Array.from(lines, line => line.textContent);
+          if (parts.join('').trim() === row.text.trim()) return parts.join('\n');
+        }
+        return row.text;
+      };
+      const observedText = receiptText(preHashCheck.verifiedNewUserRow);
+      const observedPayloadSha256 = await sha256Normalized(observedText);
       const postHashCheck = verifyPostSendDomReceipt();
       if (!postHashCheck.ok) {
         return failPostSendUnknown(postHashCheck.reason);
       }
       if (
+        receiptText(postHashCheck.verifiedNewUserRow) !== observedText ||
         postHashCheck.verifiedNewUserRow.id !== preHashCheck.verifiedNewUserRow.id ||
         postHashCheck.observedPriorAnchorRow.id !== preHashCheck.observedPriorAnchorRow.id ||
         (postHashCheck.observedPrecedingAssistantRow?.id ?? null) !== (preHashCheck.observedPrecedingAssistantRow?.id ?? null)
@@ -11332,14 +11404,21 @@
         ambiguousManualDuplicate: false
       }).catch(() => undefined);
 
+      const deliveryConfirmed = ackReply?.ok === true && ackReply.data?.ok === true && ackReply.data?.phase === 'completed';
+      // A native send receipt proves the DOM observation, not server consumption.
+      // Never journal it into a different conversation after the ACK await.
+      if (!onDocument()) return false;
       emit({
         kind: 'user_message',
         messageId: acceptedResultUser.id,
         text: payloadText,
         authoredNow: true,
         mcpResult: true
-      });
+      }, verifiedNewUserRow);
       acceptedResultUser.emittedMcpResult = true;
+      if (!deliveryConfirmed) {
+        emit({ kind: 'chat_error', text: 'Gemini worker result delivery was not confirmed by GemForge. Do not resend the result or rerun the workers; inspect the recorded delivery state.' });
+      }
 
       const commandId = typeof claim.agentCommandId === 'string' && claim.agentCommandId
         ? claim.agentCommandId
@@ -11347,7 +11426,7 @@
       // FC-05: Privileged Prime rearm requires verified ACK ok + verified expected source assistant turn
       // (never rearming merely because a message ID changed or onto an unrelated manual turn).
       const sourceTurnVerifiedForRearm = !expectedSourceAssistantId || priorAssistantId === expectedSourceAssistantId;
-      if (commandId && onDocument() && ackReply?.ok === true && sourceTurnVerifiedForRearm) {
+      if (commandId && onDocument() && deliveryConfirmed && sourceTurnVerifiedForRearm) {
         if (!agent) {
           clearGeminiPrimeArmTimer();
           geminiMcpRole = 'prime';
@@ -11406,9 +11485,11 @@
           }
         }
       }
-      reportGeminiMcpDiag('barrier-delivered', `barrierId=${barrierId} chars=${payloadText.length} ack=${ackReply?.ok ? 1 : 0}`, target);
-      return true;
+      reportGeminiMcpDiag(deliveryConfirmed ? 'barrier-delivered' : 'barrier-ack-unconfirmed',
+        `barrierId=${barrierId} chars=${payloadText.length} ack=${deliveryConfirmed ? 1 : 0}`, target);
+      return deliveryConfirmed;
     } catch {
+      reportGeminiMcpDiag('barrier-delivery-exception', `armed=${Number(deliveryIntentArmed)} attempted=${Number(sendAttempted)}`, target);
       if (deliveryIntentArmed && !ackSent) {
         if (!sendAttempted) {
           await abortPreClick();

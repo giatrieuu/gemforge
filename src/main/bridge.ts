@@ -862,6 +862,17 @@ const COMMAND_STEP_TEXT: Record<CommandStep, string> = {
 type CommandPhase = 'queued' | 'leased';
 type CommandReceiptOutcome = 'committed' | 'terminal-failure';
 
+// Bound the final diagnostic, not just the browser-supplied fragment. This is
+// the durable receipt format's existing UTF-16 code-unit budget.
+const COMMAND_RECEIPT_ERROR_LIMIT = 200;
+function boundedCommandDiagnostic(text: string): string {
+  if (text.length <= COMMAND_RECEIPT_ERROR_LIMIT) return text;
+  let end = COMMAND_RECEIPT_ERROR_LIMIT;
+  const left = text.charCodeAt(end - 1), right = text.charCodeAt(end);
+  if (left >= 0xd800 && left <= 0xdbff && right >= 0xdc00 && right <= 0xdfff) end--;
+  return text.slice(0, end);
+}
+
 interface GeminiBridgeDocument {
   browserId: string;
   tab: number;
@@ -1159,6 +1170,7 @@ interface McpBridgeCallInput {
   durableWaitFastPathMs?: number;
   priorBatchCallIds?: string[];
   sourceAssistantTurn?: BarrierSourceAssistantTurn;
+  transcriptSha256?: string;
   slotId?: string | null;
   slotGeneration?: number | null;
 }
@@ -4688,7 +4700,7 @@ function ensureBarrierHostHooks(): void {
   });
   setBarrierHostHooks({
     inFlightBridgeCallsForConversation: inFlightToolsForConversation,
-    wakeBrowser: () => wakeBrowserWork(),
+    wakeBrowser: id => notifyBrowserActivity(id),
     hasAdmittedParentRecord: (key: string) =>
       mcpBridgeCallRecords.get(key)?.state === 'admitted' &&
       !mcpBridgePendingCompletions.has(key) &&
@@ -7118,6 +7130,7 @@ async function performMcpBridgeCall(
         slotGeneration: input.slotGeneration ?? (authority?.kind === 'prime' ? authority.lease.slotGeneration ?? null : null),
         document: input.source,
         sourceAssistantTurn: input.sourceAssistantTurn ?? { messageId: null, turnId: null, blocksSignature: null },
+        ...(input.transcriptSha256 ? { transcriptSha256: input.transcriptSha256 } : {}),
         mode: barrierDirective.mode,
         targets: barrierDirective.targets,
         urgentPreempt: barrierDirective.urgentPreempt,
@@ -12353,6 +12366,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         ...(rawFastPathMs !== undefined ? { durableWaitFastPathMs: rawFastPathMs } : {}),
         ...(priorBatchCallIds && priorBatchCallIds.length > 0 ? { priorBatchCallIds } : {}),
         ...(sourceAssistantTurn ? { sourceAssistantTurn } : {}),
+        ...(provider === 'gemini' && durableWaitBarrierCapable && typeof input['transcriptSha256'] === 'string' &&
+          /^[a-f0-9]{64}$/.test(input['transcriptSha256']) ? { transcriptSha256: input['transcriptSha256'] } : {}),
         ...(reqAuthSlot ? { slotId: reqAuthSlot.slotId, slotGeneration: reqAuthSlot.slotGeneration } : {}),
         ...(provider === 'gemini' ? { provider: 'gemini', source: source!, ...(input['geminiChatMode'] === 'task' ? { geminiChatMode: 'task' as const } : {}) } : {})
       });
@@ -16420,6 +16435,37 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return json(res, 403, { ok: false, error: 'gemini_slot_revoked' }, origin);
       }
     }
+    // A reload replaces every DOM id. Only the original tab with the entire ordered
+    // transcript witnessed at wait admission can recover an unclicked delivery.
+    // This is independent of the presentation-only aliases in the recorder.
+    if (body['barrierId'] !== undefined) {
+      const wait = getBarrierForConversation(id);
+      const messageId = body['sourceAssistantId'];
+      const turn = body['sourceTurnId'];
+      if (!wait || wait.barrierId !== body['barrierId'] || wait.phase !== 'result_ready' ||
+          wait.agentCommandId !== lease.commandId || wait.sessionId !== session.id ||
+          wait.tabDeliberatelyClosed || wait.cancelAmbiguous || wait.deliveryReceipt ||
+          !wait.sourceAssistantTurn.messageId || !wait.transcriptSha256 ||
+          wait.transcriptSha256 !== body['transcriptSha256'] ||
+          typeof turn !== 'string' || !/^gemini-turn-[a-z0-9]{1,16}-\d{1,10}$/.test(turn) ||
+          messageId !== turn + ':message' || source.tab !== wait.document.tab ||
+          source.browserId !== wait.document.browserId || source.documentId === wait.document.documentId ||
+          !sameGeminiBridgeDocument(lease.document, wait.document) || geminiPrimeLeases.get(id) !== lease ||
+          !isBarrierDeliveryAuthorityCurrent(wait).ok) {
+        return json(res, 409, { ok: false, error: 'barrier_reproof_mismatch' }, origin);
+      }
+      const rebound = await reproveBarrierDocumentNow({
+        barrierId: wait.barrierId, conversationId: id, document: source, expectedDocument: wait.document,
+        slotId: authSlot?.slotId ?? null, slotGeneration: authSlot?.slotGeneration ?? null,
+        sourceAssistantTurn: { ...wait.sourceAssistantTurn, messageId, turnId: turn }
+      });
+      if (!rebound.ok || geminiPrimeLeases.get(id) !== lease || !sameGeminiBridgeDocument(lease.document, wait.document)) {
+        return json(res, 409, { ok: false, error: 'barrier_reproof_stale' }, origin);
+      }
+      lease.document = source;
+      persistCommands();
+      return json(res, 200, { ok: true, commandId, barrierId: wait.barrierId }, origin);
+    }
     const anchorUserId = typeof body['anchorUserMessageId'] === 'string' ? body['anchorUserMessageId'].trim() : '';
     const promptSha = typeof body['promptSha256'] === 'string' ? body['promptSha256'].trim().toLowerCase() : '';
     const suppliedPriorAssistantId = typeof body['priorAssistantMessageId'] === 'string' ? body['priorAssistantMessageId'].trim() : '';
@@ -17764,7 +17810,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // a missing status still means "sent".
     const raw = typeof body['status'] === 'string' ? body['status'] : 'sent';
     const status: AckStatus = raw === 'failed' ? 'failed' : 'sent';
-    const error = typeof body['error'] === 'string' ? body['error'].slice(0, 200) : null;
+    // Preserve the exact historical wire prefix for ordinary Stop ACK identity.
+    // Composed, non-authority diagnostics are bounded again at receipt creation.
+    const error = typeof body['error'] === 'string' ? body['error'].slice(0, COMMAND_RECEIPT_ERROR_LIMIT) : null;
     const rawDetail = typeof body['detail'] === 'string' ? body['detail'] : '';
     // The page loaded the chat, redeemed the command and failed before Send (#1086).
     const transientFailure = rawDetail === 'transient';
@@ -18045,7 +18093,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             conversationId: conversation,
             outcome: 'terminal-failure',
             committed: false,
-            error: why,
+            error: boundedCommandDiagnostic(why),
             completedAt: Date.now()
           };
         }
@@ -18147,7 +18195,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             conversationId: null,
             outcome: 'terminal-failure',
             committed: false,
-            error: why,
+            error: boundedCommandDiagnostic(why),
             completedAt: Date.now()
           };
           if (!(await finalizeCommand(command, receipt))) {
@@ -18192,7 +18240,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             conversationId: conversation,
             outcome: 'terminal-failure',
             committed: false,
-            error: why,
+            error: boundedCommandDiagnostic(why),
             completedAt: Date.now()
           };
         } else {
@@ -18258,7 +18306,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           conversationId: conversation,
           outcome: 'terminal-failure',
           committed: false,
-          error: why,
+          error: boundedCommandDiagnostic(why),
           completedAt: Date.now()
         };
       }
@@ -18274,7 +18322,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         conversationId: conversation,
         outcome: 'terminal-failure',
         committed: false,
-        error: why,
+        error: boundedCommandDiagnostic(why),
         completedAt: Date.now()
       };
     } else {
@@ -18286,7 +18334,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         conversationId: conversation,
         outcome: 'terminal-failure',
         committed: false,
-        error: why,
+        error: boundedCommandDiagnostic(why),
         completedAt: Date.now()
       };
     }
@@ -20262,11 +20310,11 @@ async function settleGeminiWorkerAck(
       if (intent) return [409, { error: 'gemini_worker_native_send_uncertain' }];
       if (!sameGeminiBridgeDocument(original, source) || conversation !== undefined)
         return [409, { error: 'invalid_gemini_document_lease' }];
-      const error = typeof body['error'] === 'string' ? body['error'].slice(0, 200) : '';
+      const error = typeof body['error'] === 'string' ? boundedCommandDiagnostic(body['error']) : '';
       const why = error ? `the browser could not start the chat — ${error}` : 'the browser could not start the chat';
       failAgent(spec.agent, why, undefined, {}, spec.runId);
       receipt = { id: command.id, client, conversationId: null, outcome: 'terminal-failure',
-        committed: false, error: why, completedAt: Date.now() };
+        committed: false, error: boundedCommandDiagnostic(why), completedAt: Date.now() };
     } else {
       if (getConfig().sessions.record === false && process.env.COS_GEMINI_STAGING !== '1') {
         return [403, { error: 'durable_ownership_required_recording_disabled' }];
@@ -27185,7 +27233,7 @@ function settleLateStart(id: string, late: LateStartCandidate, conversation: str
       conversationId: conversation,
       outcome: adopted ? 'committed' : 'terminal-failure',
       committed: adopted,
-      error: adopted ? null : `the worker's chat started after the app had given up on it, and ${result.outcome === 'stray' ? result.why : ''}`,
+      error: adopted ? null : boundedCommandDiagnostic(`the worker's chat started after the app had given up on it, and ${result.outcome === 'stray' ? result.why : ''}`),
       completedAt: Date.now()
     };
     try {
@@ -27315,13 +27363,18 @@ function restoredReceipt(raw: Partial<CommandReceipt>, now: number, retainExpire
       typeof raw.client !== 'string' || !raw.client || !conversationId(raw.conversationId) ||
       typeof failure.sessionId !== 'string' || !/^[a-z0-9-]{8,64}$/i.test(failure.sessionId) ||
       (failure.provider !== 'chatgpt' && failure.provider !== 'gemini') ||
-      typeof raw.error !== 'string' || !raw.error || raw.error.length > 200 ||
+      typeof raw.error !== 'string' || !raw.error || raw.error.length > COMMAND_RECEIPT_ERROR_LIMIT ||
       (failure.provider === 'gemini' ? !stopDocument : raw.geminiStopDocument !== undefined) ||
       failure.rotation !== false || typeof failure.pending !== 'boolean')) ||
     (raw.geminiStopDocument !== undefined && !stopDocument) ||
     typeof raw.committed !== 'boolean' ||
     !Number.isFinite(raw.completedAt) || Number(raw.completedAt) < 0 ||
-    (raw.error !== undefined && raw.error !== null && (typeof raw.error !== 'string' || raw.error.length > 200)) ||
+    // Old producers prefixed the already-bounded browser error. Repair only
+    // a terminal, non-Stop diagnostic; no authority field (including the Stop
+    // ACK's error identity) is relaxed. All remaining validation still runs.
+    (raw.error !== undefined && raw.error !== null && (typeof raw.error !== 'string' ||
+      (raw.error.length > COMMAND_RECEIPT_ERROR_LIMIT && (raw.outcome !== 'terminal-failure' ||
+        raw.committed !== false || raw.ackKind !== undefined || failure !== undefined || raw.geminiStopDocument !== undefined)))) ||
     (!retainExpired && now - Number(raw.completedAt) > COMMAND_TTL_MS && failure?.pending !== true && !liveGeminiReceipt(raw as CommandReceipt)) ||
     (raw.outcome === 'committed') !== raw.committed ||
     (raw.geminiPrimeDocument !== undefined && (!primeDocument || !raw.committed || !geminiNativeConversation(raw.conversationId) ||
@@ -27353,7 +27406,7 @@ function restoredReceipt(raw: Partial<CommandReceipt>, now: number, retainExpire
     conversationId: typeof raw.conversationId === 'string' ? raw.conversationId : null,
     outcome: raw.outcome,
     committed: raw.committed,
-    error: typeof raw.error === 'string' ? raw.error.slice(0, 200) : null,
+    error: typeof raw.error === 'string' ? boundedCommandDiagnostic(raw.error) : null,
     completedAt: Number(raw.completedAt),
     ...(raw.ackKind ? {ackKind:raw.ackKind, ...(raw.ackKind === 'stop' ? {stopTurnId:raw.stopTurnId} : {})} : {}),
     ...(failure ? { stopFailure: { ...failure } } : {}),

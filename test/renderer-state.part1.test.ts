@@ -1326,9 +1326,13 @@ it('commits a project summary click before an immediate state repaint replaces i
   expect(group().open).toBe(true);
 });
 
-it("copies a chat's ChatGPT link from its row menu (#1107)", async () => {
+it.each([
+  { provider: undefined, conversationId: 'linked-chat-0001', expected: 'https://chatgpt.com/c/linked-chat-0001' },
+  { provider: 'chatgpt', conversationId: 'linked-chat-0001', expected: 'https://chatgpt.com/c/linked-chat-0001' },
+  { provider: 'gemini', conversationId: '51e48eac894e0ecb', expected: 'https://gemini.google.com/app/51e48eac894e0ecb' }
+] as const)("copies a chat's provider-specific link from its row menu ($provider)", async ({ provider, conversationId, expected }) => {
   const session = {
-    id: 'linked-session', title: 'Linked chat', conversationId: 'linked-chat-0001', chatIds: ['linked-chat-0001'],
+    id: 'linked-session', title: 'Linked chat', provider, conversationId, chatIds: [conversationId],
     startedAt: 1, updatedAt: 2, endedAt: null, events: 0, userMessages: 0, toolCalls: 0,
     lastToolCallAt: null, processExitNonzero: 0, toolRejected: 0, toolInternalErrors: 0, errors: 0,
     estimatedTokens: 0, contextTokens: 0, lastHandoffId: null, lastHandoffAt: null,
@@ -1348,7 +1352,7 @@ it("copies a chat's ChatGPT link from its row menu (#1107)", async () => {
   // It sits right after Open in browser.
   expect(item.previousElementSibling?.getAttribute('data-row-action')).toBe('open');
   item.click();
-  await waitFor(() => expect(writeClipboard).toHaveBeenCalledWith('https://chatgpt.com/c/linked-chat-0001'));
+  await waitFor(() => expect(writeClipboard).toHaveBeenCalledWith(expected));
   await waitFor(() => expect(doc.querySelector('.toast')?.textContent).toBe('Link copied'));
 });
 

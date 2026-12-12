@@ -520,21 +520,24 @@ describe('getGeminiDomRules validation, overrides, size cap, and symlink/junctio
     );
   });
 
-  it('strips Gemini space-collapsed COS_CONTEXT frames and MCP tool bootstrap suffixes via userPromptText', async () => {
-    const { userPromptText } = await import('../src/shared/user-prompt.js');
+  it('strips a Gemini catalog only when the original outbox frame matches', async () => {
+    const { userPromptText, prependUserPrompt } = await import('../src/shared/user-prompt.js');
     const instructions = '# Gemini Prime in GemForge  You are the prime orchestrator of this local session.';
     const collapsed =
       `[[COS_CONTEXT:${instructions.length}]]  ${instructions}  [[/COS_CONTEXT]]  hello  ` +
       '## Local CoS MCP tools (cos-mcp v1)  Use only the listed local tools when useful.  ' +
       'Available tools (JSON):  [{"surface":"core","name":"agents"}]';
-    expect(userPromptText(collapsed)).toBe('hello');
+    expect(userPromptText(collapsed)).toBeNull();
+    expect(userPromptText(collapsed, prependUserPrompt('hello', instructions))).toBe('hello');
+    expect(userPromptText(collapsed, prependUserPrompt('different', instructions))).toBeNull();
     expect(userPromptText('hello')).toBeNull();
 
     const exactWithBootstrap =
       `[[COS_CONTEXT:5]]\n12345\n[[/COS_CONTEXT]]\n\ncheck repo\n\n` +
       '## Local CoS MCP tools (cos-mcp v1)\nUse only the listed local tools when useful.\n' +
       'Available tools (JSON):\n[{"surface":"core","name":"read"}]';
-    expect(userPromptText(exactWithBootstrap)).toBe('check repo');
+    expect(userPromptText(exactWithBootstrap)).toContain('Available tools (JSON)');
+    expect(userPromptText(exactWithBootstrap, prependUserPrompt('check repo', '12345'))).toBe('check repo');
   });
 
   it('resolves gemini-flagship to Ultra 4 Carbon modeId when activeTier is ultra', () => {

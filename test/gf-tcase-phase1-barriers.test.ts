@@ -665,7 +665,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
     dir = null;
   });
 
-  it('1. End-to-End HTTP 202 Suspend -> Wake -> Claim -> Delivery Intent -> Delivery Confirmed -> Report Consumption & 120s Pin Protection', async () => {
+  it.each([false, true])('1. End-to-End HTTP 202 Suspend -> Wake -> Claim -> Delivery Intent -> Delivery Confirmed -> Report Consumption & 120s Pin Protection (reload=%s)', async reload => {
     dir = await initTempRuntime('gf-p1-at05-e2e-');
     const workspaceDir = path.join(dir, 'ws');
     await fs.mkdir(workspaceDir, { recursive: true });
@@ -716,6 +716,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
         capabilities: { durableWaitBarrier: 1 },
         fastPathMs: 25,
         priorBatchCallIds: ['call-prior-1'],
+        ...(reload ? { transcriptSha256: 'a'.repeat(64) } : {}),
         sourceAssistantTurn
       },
       headers
@@ -787,6 +788,24 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
       sourceAssistantTurn
     });
 
+    if (reload) {
+      const source = { ...prime.source, documentId: 'reloaded' };
+      const proof = { barrierId, conversationId: primeConv, commandId: prime.inputId, source,
+        transcriptSha256: 'a'.repeat(64), sourceTurnId: 'gemini-turn-newdoc-2',
+        sourceAssistantId: 'gemini-turn-newdoc-2:message', geminiChatMode: 'chat' };
+      const reprove = (extra = {}) => httpJson(base + '/gemini/reprove-turn', 'POST', { ...proof, ...extra }, headers);
+      expect(JSON.stringify(activityRes.body)).not.toContain(proof.transcriptSha256);
+      expect((await reprove({ transcriptSha256: 'b'.repeat(64) })).status).toBe(409);
+      expect((await reprove({ source: { ...source, tab: source.tab + 1 } })).status).toBe(409);
+      expect((await reprove({ geminiChatMode: 'task' })).status).toBe(409);
+      expect((await reprove()).body).toMatchObject({ ok: true, barrierId });
+      const claim = (document: typeof source) => httpJson(base + '/mcp-bridge/barrier/claim', 'POST',
+        { barrierId, conversationId: primeConv, source: document }, headers);
+      expect((await claim(prime.source)).status).toBe(409);
+      expect((await claim(source)).body).toMatchObject({ ok: true, sourceAssistantTurn: { messageId: proof.sourceAssistantId } });
+      expect(peekOfferableAgentMessages(primeCaller)).toHaveLength(2);
+      return;
+    }
     // `POST /mcp-bridge/barrier/claim` returns BOTH uncompacted `priorOutputs` and `result`.
     const claimRes = await httpJson(
       `${base}/mcp-bridge/barrier/claim`,
@@ -3022,6 +3041,7 @@ describe('AT-07: Mixed Batch Pre-Validation & HTTP 202 Suspend in Real extension
         callId: 'gemini-wait-bg-1',
         agentCommandId: '0123456789abcdef',
         priorBatchCallIds: ['gemini-prior-bg-0'],
+        transcriptSha256: 'a'.repeat(64),
         sourceAssistantTurn: { messageId: 'a-1', turnId: 't-1', blocksSignature: 'sig-bg' }
       },
       null,
@@ -3030,6 +3050,7 @@ describe('AT-07: Mixed Batch Pre-Validation & HTTP 202 Suspend in Real extension
 
     expect(reply).toMatchObject({ ok: true, status: 202, data: { suspended: true, barrierId: 'bg-barrier-1' } });
     expect(capturedRoute).toBe('/mcp-bridge/call');
+    expect(capturedBody.transcriptSha256).toBe('a'.repeat(64));
     expect(capturedBody.capabilities).toEqual({ durableWaitBarrier: 1 });
     expect(capturedBody.priorBatchCallIds).toEqual(['gemini-prior-bg-0']);
     expect(capturedBody.sourceAssistantTurn).toEqual({ messageId: 'a-1', turnId: 't-1', blocksSignature: 'sig-bg' });

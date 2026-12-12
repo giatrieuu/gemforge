@@ -39,6 +39,8 @@ function startContentPage(pathname: string, markup: string, options: {
   geminiChatMode?: 'chat' | 'task';
   geminiAccountTier?: 'pro' | 'ultra' | 'education';
   activityData?: Record<string, unknown>;
+  activityFailure?: () => boolean;
+  barrierReply?: (message: any) => any;
   historyDigest?: (algorithm: any, data: any) => Promise<ArrayBuffer>;
   stopRedeem?: (message: any) => any;
   stopAck?: (message: any) => any;
@@ -99,6 +101,8 @@ function startContentPage(pathname: string, markup: string, options: {
         if (message.type === 'redeem' && options.command) return { ok: true, command: {
           ...options.command, expiresAt: Date.now() + 60_000
         } };
+        if (message.type.startsWith('mcp_barrier_') && options.barrierReply) return options.barrierReply(message);
+        if (message.type === 'activity' && options.activityFailure?.()) return { ok: false, status: 503, error: 'startup_pending' };
         if (message.type === 'activity') return { ok: true, data: { entries: [], stream: [], pendingTools: 0, ...options.activityData } };
         if (message.type === 'correlate') return { ok: true, data: { conversationId: CONVERSATION, confirmed: [] } };
         if (message.type === 'gemini_worker_visibility') {
@@ -183,6 +187,81 @@ function startContentPage(pathname: string, markup: string, options: {
 
 const canaryCActionBar = '<message-actions><button aria-label="Câu trả lời tốt"></button>' +
   '<button aria-label="Câu trả lời không tốt"></button><button aria-label="Sao chép"></button></message-actions>';
+
+it.each(['same-document', 'reload', 'refused', 'hydrating', 'draft', 'ack-refused', 'ack-lost'] as const)('delivers a settled worker barrier through Gemini activity (%s)', async mode => {
+  const data: any = {};
+  let reproved = false;
+  const payload = '```cos-mcp-result\n{"ok":true,"result":"worker done"}\n```';
+  const fixture = startContentPage('/app/' + CONVERSATION,
+    '<user-query><div class="query-text">Inspect</div></user-query>' +
+    '<model-response><message-content>Waiting for workers</message-content>' + canaryCActionBar + '</model-response>' +
+    '<input-area-v2><rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>' +
+    '<button class="send-button" aria-label="Send"></button></input-area-v2>', {
+      activityData: data,
+      barrierReply: message => {
+        if (message.type === 'mcp_barrier_claim' && ['reload', 'refused'].includes(mode) && !reproved)
+          return { ok: false, data: { error: 'document_provenance_mismatch' } };
+        if (message.type === 'mcp_barrier_reprove') reproved = mode === 'reload';
+        if (message.type === 'mcp_barrier_delivery_ack') {
+          delete data.pendingMcpBarrier;
+          if (mode === 'ack-lost') return undefined;
+          if (mode === 'ack-refused') return { ok: true, status: 200, data: { ok: false, outcome: 'delivery_unknown' } };
+          return { ok: true, status: 200, data: { ok: true, phase: 'completed', consumedMessages: 1 } };
+        }
+        return { ok: true, data: { ...data.pendingMcpBarrier, ok: mode !== 'refused', result: { ok: true },
+          authorized: true, canonicalDeliveryText: payload } };
+      }
+    });
+  await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+  const doc = fixture.win.document;
+  const editor = doc.querySelector('.ql-editor');
+  doc.querySelector('.send-button').onclick = () => {
+    editor.textContent = '';
+    doc.querySelector('model-response').insertAdjacentHTML('afterend', '<user-query><div class="query-text"></div></user-query>');
+    for (const line of payload.split('\n')) {
+      const p = doc.createElement('p');
+      p.className = 'query-text-line';
+      p.textContent = line;
+      doc.querySelectorAll('.query-text')[1].append(p);
+    }
+  };
+  data.pendingMcpBarrier = { barrierId: 'worker-1', agentCommandId: INPUT_ID, phase: 'result_ready',
+    sourceAssistantTurn: { messageId: mode === 'hydrating' ? 'missing' : fixture.win.CLF_DOM.messages().at(-1).id } };
+  if (mode === 'draft') {
+    editor.textContent = 'My unfinished question';
+    await fixture.hook().pullActivity();
+    await fixture.hook().pullActivity();
+    expect(fixture.sent.some(m => m.type.startsWith('mcp_barrier_'))).toBe(false);
+    expect(editor.textContent).toBe('My unfinished question');
+    return;
+  }
+  await vi.waitFor(async () => {
+    await fixture.hook().pullActivity();
+    expect(fixture.sent.some(m => m.type === 'mcp_barrier_claim')).toBe(true);
+  });
+  if (mode === 'refused' || mode === 'hydrating') {
+    expect(fixture.sent.some(m => ['mcp_barrier_delivery_intent', 'mcp_barrier_cancel'].includes(m.type))).toBe(false);
+    expect(editor.textContent).toBe('');
+    return;
+  }
+  await vi.waitFor(() => expect(data.pendingMcpBarrier).toBeUndefined());
+  await fixture.hook().pullActivity();
+  const calls = fixture.sent.filter(m => m.type.startsWith('mcp_barrier_'));
+  expect(calls.map(m => m.type)).toEqual([...(mode === 'reload' ? ['mcp_barrier_claim', 'mcp_barrier_reprove'] : []),
+    'mcp_barrier_claim', 'mcp_barrier_delivery_intent', 'mcp_barrier_delivery_ack']);
+  expect(calls.at(-1)).toMatchObject({ clicked: true, sent: true,
+    observedPayloadSha256: createHash('sha256').update(payload).digest('hex') });
+  expect(doc.querySelectorAll('user-query')).toHaveLength(2);
+  fixture.hook().observe();
+  await fixture.hook().flush();
+  const resultRows = fixture.events().filter(e => e.kind === 'user_message' && e.text?.includes('worker done'));
+  expect(resultRows).toHaveLength(1);
+  expect(resultRows[0]).toMatchObject({ mcpResult: true, text: payload });
+  if (mode === 'ack-refused' || mode === 'ack-lost') {
+    expect(fixture.events()).toContainEqual(expect.objectContaining({ kind: 'chat_error',
+      text: expect.stringContaining('worker result delivery was not confirmed') }));
+  }
+});
 
 async function canaryCLiveTurn() {
   const wakes: Array<{ ms: number; resolve: (reply: any) => void }> = [];
@@ -1122,6 +1201,32 @@ it('does not journal a settled Gemini transcript again after document reload, bu
     expect(fixture.events().filter((event: any) => event.kind === 'assistant_message' && event.final)).toHaveLength(1);
   });
   fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});
+
+it('does not publish Gemini history as new messages when the first activity response fails', async () => {
+  let unavailable = true;
+  const text = '```cos-mcp-result\n{"callId":"one","ok":true}\n```';
+  const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+  const fixture = startContentPage('/app/' + CONVERSATION,
+    '<user-query><div class="query-text">' + text.replace(/\n/g, '') + '</div></user-query>' +
+    '<model-response><message-content>Done</message-content></model-response>' +
+    '<rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>', {
+      activityFailure: () => unavailable,
+      activityData: { geminiTranscriptAnchors: [
+        { role: 'user', digest: digest(text), renderDigest: digest(text.replace(/\s/g, '')) },
+        { role: 'assistant', digest: digest('Done') }
+      ] }
+    });
+  await vi.waitFor(() => expect(fixture.sent.some(m => m.type === 'activity')).toBe(true));
+  for (const failed of [true, false]) {
+    unavailable = failed;
+    await fixture.hook().pullActivity();
+    fixture.hook().observe();
+    await fixture.hook().refreshFiber();
+    await fixture.hook().flush();
+    expect(fixture.events().filter((e: any) => ['user_message', 'assistant_message', 'turn_start'].includes(e.kind))).toEqual([]);
+  }
+  expect(fixture.bridgeCalls).toHaveLength(0);
 });
 
 it('restores Gemini reload history with collapsed authenticated results and a legacy duplicate without phantom turns', async () => {
@@ -6285,6 +6390,22 @@ async function startParallelPureReadBatchFixture(options: {
 }
 
 const parallelOkReply = (text: string) => ({ ok: true, status: 200, data: { ok: true, content: [{ type: 'text', text }] } });
+
+it('binds a suspended Prime worker wait to the ordered Gemini transcript without another Send', async () => {
+  const run = await startParallelPureReadBatchFixture({
+    blocks: [{ surface: 'core', name: 'agents', arguments: { action: 'wait', mode: 'all_terminal' } }],
+    mcpReply: () => ({ ok: true, status: 202, data: { suspended: true, barrierId: 'wait-proof' } })
+  });
+  await vi.waitFor(() => expect(run.fixture.bridgeCalls).toHaveLength(1), { timeout: 3000 });
+  const rows = run.fixture.win.CLF_DOM.messages();
+  const transcript = JSON.stringify(rows.map((r: any) => [r.role, r.text]));
+  expect(run.fixture.bridgeCalls[0]).toMatchObject({
+    transcriptSha256: createHash('sha256').update(transcript).digest('hex'),
+    sourceAssistantTurn: { messageId: rows.at(-1).id }
+  });
+  expect(run.sends()).toBe(0);
+  run.stop();
+});
 
 it('dispatches 4 contiguous Prime core pure reads concurrently and preserves strict fence order on out-of-order resolution', async () => {
   const resolvers: Array<() => void> = [];

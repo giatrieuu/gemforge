@@ -7336,6 +7336,7 @@ const HANDLERS = {
       capabilities: { durableWaitBarrier: 1 },
       ...(Array.isArray(message.priorBatchCallIds) && message.priorBatchCallIds.length > 0 ? { priorBatchCallIds: message.priorBatchCallIds } : {}),
       ...(message.sourceAssistantTurn && typeof message.sourceAssistantTurn === 'object' ? { sourceAssistantTurn: message.sourceAssistantTurn } : {}),
+      ...(/^[a-f0-9]{64}$/.test(message.transcriptSha256) ? { transcriptSha256: message.transcriptSha256 } : {}),
       source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch } });
     const result = await call('/mcp-bridge/call', {
       method: 'POST', body, timeoutMs: GEMINI_MCP_REQUEST_TIMEOUT_MS
@@ -7356,6 +7357,25 @@ const HANDLERS = {
   },
   gemini_context_delivery_check(message, _sender, source) {
     return checkGeminiContextDelivery(message, source);
+  },
+  async mcp_barrier_reprove(message, _sender, source) {
+    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+    const tab = await chrome.tabs.get(source.tab).catch(() => null);
+    if (!ownsDocument(source) || !tab || tab.pendingUrl || !isGeminiUrl(tab.url) ||
+        !message.conversationId || conversationFromUrl(tab.url) !== message.conversationId) {
+      return { ok: false, error: 'stale_document' };
+    }
+    const result = await call('/gemini/reprove-turn', {
+      method: 'POST',
+      body: JSON.stringify({
+        barrierId: String(message.barrierId || ''), conversationId: message.conversationId,
+        commandId: message.commandId, geminiChatMode: message.geminiChatMode,
+        transcriptSha256: message.transcriptSha256,
+        sourceAssistantId: message.sourceAssistantId, sourceTurnId: message.sourceTurnId,
+        source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch }
+      })
+    });
+    return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
   },
   async mcp_barrier_claim(message, _sender, source) {
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
@@ -8728,6 +8748,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     'goal_send_intent_abort',
     'goal_ack',
     'mcp_barrier_claim',
+    'mcp_barrier_reprove',
     'mcp_barrier_delivery_intent',
     'mcp_barrier_delivery_abort',
     'mcp_barrier_delivery_ack',

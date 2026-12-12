@@ -27,7 +27,7 @@ import {
   onGeminiUsageChange,
   refreshGeminiUsageSummary
 } from './gemini-models.js';
-import { normalizeChatProvider, providerDisplayName, type ChatProvider } from '../shared/chat-provider.js';
+import { conversationUrl, normalizeChatProvider, providerDisplayName, type ChatProvider } from '../shared/chat-provider.js';
 import { agyModelRequiredEffort, normalizeAgyEffort, normalizeAgyMode, type AgyEffort, type PrimeRotationRequest } from '../shared/agy.js';
 import { getLastAgyStatus, onAgyStatusUpdated, paintAgyComposerMenu, paintAgySettingsStatus, paintRotatePrimeMenu, populateAgyModelSelect, setLastAgyStatus, type GeminiSlotChoice } from './agy-ui.js';
 import { marked, Marked, type TokenizerAndRendererExtension } from 'marked';
@@ -43,6 +43,7 @@ import { renderAgentPlan } from './agent-plan.js';
 import { keepStepFocus, renderUserRequestsDock, userRequestCard, type UserRequestActions } from './user-requests.js';
 import { USER_REQUEST_ID, type UserRequestView } from '../shared/user-request-types.js';
 import { authoredUserMessageText, isInternalMcpResultMessage, stripDisplayedMcpToolBlocks, userPromptText } from '../shared/user-prompt.js';
+import { geminiTimelineEchoes } from '../shared/gemini-timeline.js';
 import { messageReaction, withoutMessageReaction } from '../shared/message-reaction.js';
 import { goalErrorMessage } from '../shared/goal-errors.js';
 import type { GoalModel } from '../shared/goal-reasoning.js';
@@ -1560,10 +1561,17 @@ function buildSessionMenuItems(id: string, fallback: SessionSummary): RowMenuIte
     }
     items.push(
       { action: 'rename', icon: 'i-pencil', label: () => t('Rename'), title: () => t("Rename this chat in the app. Its title in ChatGPT stays the same."), run: () => startRename(summary) },
-      { action: 'open', icon: 'i-out', label: () => t('Open in browser'), title: () => t("Open this chat in your browser"), run: () => void run(api.openSessionChat(summary.id)) },
-      // ChatGPT opens /c/<id> wherever the chat lives, a project included (#1107).
-      { action: 'copy-link', icon: 'i-copy', label: () => t('Copy link'), title: () => t("Copy this chat's ChatGPT link"),
-        run: async () => { if (await run(api.writeClipboard(`https://chatgpt.com/c/${summary.conversationId}`))) toast(t('Link copied')); } },
+      { action: 'open', icon: 'i-out', label: () => t('Open in browser'), title: () => t("Open this chat in your browser"), run: () => void run(api.openSessionChat(summary.id)) }
+    );
+    // Use the durable session's provider, just as Open in browser does. Local
+    // CLI sessions do not have a provider browser link.
+    const provider = normalizeChatProvider(summary.provider);
+    if (provider !== 'agy' && /^[0-9a-z-]{8,64}$/i.test(summary.conversationId)) {
+      const link = conversationUrl(provider, summary.conversationId);
+      items.push({ action: 'copy-link', icon: 'i-copy', label: () => t('Copy link'), title: () => t('Copy link'),
+        run: async () => { if (await run(api.writeClipboard(link))) toast(t('Link copied')); } });
+    }
+    items.push(
       { action: 'share', icon: 'i-globe', label: () => t('Share as web page'),
         title: () => t('Save this chat as one web page file to send to anyone. You see the page before it is saved.'), run: () => openSharePage(summary.id) }
     );
@@ -7563,6 +7571,7 @@ function continuationMarker(event: SessionEvent): { kind: 'HANDOFF' | 'RESUME'; 
  */
 function timelineItems(source: SessionEvent[]): TimelineItem[] {
   const items: TimelineItem[] = [];
+  const echoes = geminiTimelineEchoes(source);
   const folds = earlierVersions(source);
   const blocks = new Map<string, CompactionBlock>();
   let open: CompactionBlock | null = null;
@@ -7588,7 +7597,7 @@ function timelineItems(source: SessionEvent[]): TimelineItem[] {
   };
   for (const event of source) {
     if (folds.hidden.has(event.seq)) continue;
-    if (isInternalMcpResultMessage(event)) continue;
+    if (isInternalMcpResultMessage(event) || echoes.has(event.seq)) continue;
     const marker = continuationMarker(event);
     if (marker && event.kind === 'user_message') {
       const block = blockFor(marker.token, event);
@@ -12215,9 +12224,10 @@ export function initChat(next: Deps): void {
     agent: worker => [...(swarm?.agents ?? []), ...(swarm?.retainedWorkers ?? [])].find(entry => entry.role === 'worker' && entry.id === worker.origin?.agentId &&
       !!entry.conversationId && entry.conversationId === worker.conversationId) ?? null,
     render: (source, id, current, outlines) => {
+      const echoes = geminiTimelineEchoes(source);
       const rows = foldAgentCommunication(source).flatMap(event => {
         if (!['user_message', 'assistant_message', 'native_image', 'tool_call', 'page_tool', 'agent_message', 'chat_error'].includes(event.kind)) return [];
-        if (isInternalMcpResultMessage(event)) return [];
+        if (isInternalMcpResultMessage(event) || echoes.has(event.seq)) return [];
         const row = el('div', `ev ev-${event.kind}`); const body = el('div', 'ev-body');
         tagImageRow(row, event);
         row.dataset.timelineKey = `pane:${id}:event:${event.seq}`; rowEvents.set(row, event);

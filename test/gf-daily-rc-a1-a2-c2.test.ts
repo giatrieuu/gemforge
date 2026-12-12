@@ -385,6 +385,89 @@ describe('A2: actual ordinary HTTP Stop failure receipt', () => {
   });
 });
 
+describe('RC2 P0-A: bounded command diagnostics and legacy recovery', () => {
+  it('normalizes only valid legacy failure diagnostics before publication, survives two cold bridge restarts, and never requeues a receipt', async () => {
+    const failed = (id: string, error: string, completedAt = Date.now()) => ({
+      ...receipt(id), outcome: 'terminal-failure', committed: false, error, completedAt
+    });
+    const rows = [failed('len199', 'a'.repeat(199)), failed('len200', 'b'.repeat(200)),
+      failed('len201', 'c'.repeat(201)), failed('legacy239', 'd'.repeat(239)),
+      failed('unicode', 'Việt Nam '.repeat(30)), failed('emoji-boundary', 'x'.repeat(199) + '😀tail'),
+      failed('emoji-exact', '😀'.repeat(100) + 'tail'), receipt('committed'),
+      failed('expired', 'e'.repeat(239), Date.now() - 31 * 60_000)];
+    const expected = rows.slice(0, -1).map(row => ({ ...row,
+      error: row.id === 'emoji-boundary' ? 'x'.repeat(199) : row.error?.slice(0, 200) ?? null }));
+    await put(ledger({ receipts: rows }));
+    const opener = vi.fn(async () => { throw new Error('Unexpected replay'); });
+    for (let boot = 0; boot < 3; boot++) {
+      bridge.setBrowserOpener(opener);
+      await start();
+      const saved = await durable.readDurable<any>(state);
+      expect(saved.commands).toEqual([]);
+      expect(saved.receipts).toEqual(expected);
+      expect(bridge.pendingCommands()).toEqual([]);
+      const row = rows[3]!;
+      const wire = { id: row.id, client: row.client, conversationId: row.conversationId, status: 'failed' };
+      const ack = await request('/commands/ack', wire);
+      expect(ack).toMatchObject({ status: 200, body: { final: true, committed: false, outcome: 'terminal-failure', error: 'd'.repeat(200) } });
+      expect(await request('/commands/ack', wire)).toEqual(ack);
+      expect((await request('/commands/ack', { ...wire, client: 'foreign' })).status).toBe(409);
+      expect((await request('/commands/ack', { ...wire, conversationId: randomUUID() })).status).toBe(409);
+      expect(opener).not.toHaveBeenCalled();
+      await bridge.stopBridge(); port = null;
+      await durable.flushDurable();
+      bridge.resetBridgeForTests();
+    }
+  });
+
+  it('bounds the final composed worker failure at the real HTTP producer, keeping ACK and WAL identical across restart', async () => {
+    agents.onSwarmPersistNow(snapshot => durable.writeDurableNow('swarm', snapshot));
+    const opener = vi.fn(async () => {});
+    bridge.setBrowserOpener(opener);
+    try {
+      await start();
+      const prime = randomUUID(), client = 'receipt-worker-page';
+      agents.spawn({ caller: { conversationId: prime }, workers: [{ task: 'inert failure fixture', provider: 'chatgpt' }] });
+      await vi.waitFor(() => expect(bridge.pendingCommands()).toHaveLength(1));
+      const { id } = bridge.pendingCommands()[0]!;
+      expect((await request('/commands/redeem', { id, client })).status).toBe(200);
+      const prefix = 'the browser could not start the chat — ';
+      const error = 'z'.repeat(199 - prefix.length) + '😀' + 'z'.repeat(40);
+      const wire = { id, client, status: 'failed', error };
+      const ack = await request('/commands/ack', wire);
+      const bounded = prefix + 'z'.repeat(199 - prefix.length);
+      expect(ack).toMatchObject({ status: 200, body: { final: true, committed: false, error: bounded } });
+      const stored = (await durable.readDurable<any>(state)).receipts.find((r: any) => r.id === id);
+      expect(stored.error).toBe(bounded);
+      expect(await request('/commands/ack', wire)).toEqual(ack);
+      const opened = opener.mock.calls.length;
+      await bridge.stopBridge(); port = null;
+      await start();
+      expect(await request('/commands/ack', wire)).toEqual(ack);
+      expect(bridge.pendingCommands()).toEqual([]);
+      expect(opener.mock.calls.length).toBe(opened);
+    } finally { agents.onSwarmPersistNow(null); }
+  });
+
+  it.each([
+    ['empty identity', { id: '' }], ['invalid committed/outcome', { committed: true }],
+    ['invalid invocation identity', { invocationAttemptId: '' }],
+    ['invalid document epoch', { geminiStopDocument: { ...document, navigationEpoch: -1 } }],
+    ['invalid worker lease', { geminiLease: { agent: 'worker-1', runId: 'run', document } }],
+    ['invalid error type', { error: { text: 'not a diagnostic' } }],
+    ['invalid stop authority', { ackKind: 'stop', stopTurnId: 'turn', stopCleanupScope: 'ordinary',
+      stopFailure: { sessionId: randomUUID(), provider: 'chatgpt', rotation: true, pending: true } }]
+  ])('does not let overlong diagnostics excuse %s', async (_label, patch) => {
+    await assertRefused(JSON.stringify(ledger({ receipts: [{ ...receipt(), outcome: 'terminal-failure', committed: false,
+      error: 'x'.repeat(239), ...patch }] })));
+  });
+
+  it('rejects duplicate legacy receipts before truncation or TTL filtering', async () => {
+    const failed = { ...receipt('dup'), outcome: 'terminal-failure', committed: false, error: 'x'.repeat(239) };
+    await assertRefused(JSON.stringify(ledger({ receipts: [failed, { ...failed, error: 'x'.repeat(238) + 'y' }] })));
+  });
+});
+
 describe('C2: fail-closed command ledger and publication', () => {
   it('durably enriches a worker ACK receipt before an immediate warm bridge restart (N4 x C2)', async () => {
     agents.onSwarmPersistNow(snapshot => durable.writeDurableNow('swarm', snapshot));

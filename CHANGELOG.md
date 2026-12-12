@@ -9,6 +9,15 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [1.0.1] — Bridge recovery, Gemini timeline and chat links
+
+- Bound command-failure diagnostics before persistence and recover eligible older overlong diagnostics without relaxing receipt identity or Stop authority.
+- Wake the correct Gemini Prime for settled worker results; require confirmed delivery before rearming the turn and report an unconfirmed ACK without replaying the result.
+- Suppress proven Gemini reload echoes and duplicate result observations in the timeline, preserving authored user text and existing history.
+- Copy conversation links using the recorded provider (Gemini or ChatGPT).
+- Keep bridge protocol 15. For updates, use the existing stable extension folder opened from Settings, not a new version-specific unpacked folder. Reload the companion when idle; pairing may be required if its identity changed.
+- Native worker delivery and recovery acceptance remain incomplete. This maintenance build does not certify those paths as production-ready.
+
 ## [1.0.0] — Official GemForge version
 
 - Gemini and ChatGPT orchestration with local MCP tools and optional Dual-Brain review.

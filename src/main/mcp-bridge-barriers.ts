@@ -201,6 +201,8 @@ export interface DurableWaitBarrierRecord {
   slotGeneration: number | null;
   document: BarrierDocumentProvenance;
   sourceAssistantTurn: BarrierSourceAssistantTurn;
+  /** Private witness from the wait admission. Never project this onto /activity. */
+  transcriptSha256?: string;
   workerGenerations: Record<string, BarrierWorkerGenerationRef>;
   mode: BarrierMode;
   targets: string[];
@@ -261,7 +263,7 @@ export interface BarrierHostHooks {
   /** Returns count of active/admitted in-flight MCP bridge calls for a worker conversation. */
   inFlightBridgeCallsForConversation: (conversationId: string) => number;
   /** Notification-only wake hint (WebSocket /wake); NEVER grants delivery authority. */
-  wakeBrowser: () => void;
+  wakeBrowser: (conversationId: string) => void;
   /** Checks whether a conversation's durable parent record is still `admitted`. */
   hasAdmittedParentRecord: (key: string) => boolean;
   /** Commits parent `mcp-bridge-calls.json` `completed` BEFORE sidecar cleanup (Addendum 1 + FC-02). */
@@ -1278,7 +1280,7 @@ async function transitionBarrierToResultReady(
       hostHooks?.onBarrierChanged?.(updated.conversationId);
       // Notification-only wake hint — NEVER grants delivery authority.
       if (!updated.tabDeliberatelyClosed) {
-        hostHooks?.wakeBrowser();
+        hostHooks?.wakeBrowser(updated.conversationId);
       }
     }
     return true;
@@ -1475,6 +1477,7 @@ export async function persistSuspendedBarrier(
       slotGeneration: input.slotGeneration,
       document: structuredClone(input.document),
       sourceAssistantTurn: structuredClone(input.sourceAssistantTurn),
+      ...(input.transcriptSha256 ? { transcriptSha256: input.transcriptSha256 } : {}),
       workerGenerations,
       mode: input.mode,
       targets: [...input.targets],
@@ -1615,6 +1618,7 @@ export async function reproveBarrierDocumentNow(input: {
   slotGeneration: number | null;
   document: BarrierDocumentProvenance;
   sourceAssistantTurn?: BarrierSourceAssistantTurn;
+  expectedDocument?: BarrierDocumentProvenance;
   now?: number;
 }): Promise<{ ok: true; barrier: DurableWaitBarrierRecord } | { ok: false; reason: string }> {
   const initial = getBarrierById(input.barrierId);
@@ -1631,6 +1635,9 @@ export async function reproveBarrierDocumentNow(input: {
     }
     if (barrier.slotGeneration !== null && input.slotGeneration !== barrier.slotGeneration) {
       return { ok: false, reason: 'gemini_slot_revoked' };
+    }
+    if (input.expectedDocument && !documentsMatchExact(input.expectedDocument, barrier.document)) {
+      return { ok: false, reason: 'document_provenance_mismatch' };
     }
     if (input.document.browserId !== barrier.document.browserId) {
       return { ok: false, reason: 'browser_provenance_mismatch' };

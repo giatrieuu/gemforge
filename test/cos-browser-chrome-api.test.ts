@@ -75,7 +75,7 @@ it('answers missing tabs and windows with Chrome messages the companion recognis
   await expect(call('windows.get', 3)).rejects.toThrow('No window with id: 3.');
   await expect(call('debugger.attach', { tabId: 7 }, '1.3')).rejects.toThrow('No tab with given id 7.');
   await expect(call('tabs.get', 'x')).rejects.toThrow('Error in invocation: tabId must be an integer.');
-  await expect(call('tabs.discard', 1)).rejects.toThrow('tabs.discard is not available in the CoS browser.');
+  await expect(call('tabs.discard', 1)).rejects.toThrow('tabs.discard is not available in the GemForge browser.');
 });
 
 it('updates by explicit id, by an undefined id, and on the active tab when the id is omitted', async () => {

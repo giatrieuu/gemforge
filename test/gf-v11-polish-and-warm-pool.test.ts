@@ -149,7 +149,7 @@ describe('GemForge candidate-v11 fixes (B1–B5)', () => {
 
     const legacyBootstrap = gemBootstrap.replace(
       'Continuing a GemForge session that was compacted.',
-      'Continuing a Chat On Steroids session that was compacted.'
+      'Continuing a GemForge session that was compacted.'
     );
     expect(resumeBootstrapMatches(legacyBootstrap, summary)).toBe(true);
     expect(resumeBootstrapMatches(gemBootstrap + ' tampered', summary)).toBe(false);

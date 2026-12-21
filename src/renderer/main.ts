@@ -2607,7 +2607,7 @@ function apply(next: AppState): void {
         ? t("The plugin is in your ChatGPT. It runs the first time a chat asks for it.")
         : ''
       : ranAt === null
-        ? t("ChatGPT connected {0} but has never run a tool. Check that the CoS app is enabled in ChatGPT → Plugins.", [ago(reachedAt)])
+        ? t("ChatGPT connected {0} but has never run a tool. Check that the GemForge app is enabled in ChatGPT → Plugins.", [ago(reachedAt)])
         : unverified.length > 0
           ? // One connector working is not the whole setup. Naming the missing one is the
             // difference between "something is off" and knowing what to go and create.

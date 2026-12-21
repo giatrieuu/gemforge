@@ -230,7 +230,7 @@ export function initSkillsLibrary(api: AppApi): () => void {
     const close = el('button', 'btn', () => t('Close')) as HTMLButtonElement;
     close.type = 'button'; close.addEventListener('click', () => dialog.close()); head.append(title, close);
     const body = el('div', 'plugin-dialog-body');
-    body.append(el('p', '', () => t('Check this GitHub source for changes. If it changed, CoS can replace the whole skill folder and move the previous version to Trash. Updates are blocked when local files or resource folders have changed.')));
+    body.append(el('p', '', () => t('Check this GitHub source for changes. If it changed, GemForge can replace the whole skill folder and move the previous version to Trash. Updates are blocked when local files or resource folders have changed.')));
     body.append(el('p', 'skill-source-url', skill.origin.url));
     body.append(el('p', 'skill-source-revision', installedRevision(skill)));
     const review = el('pre', 'muted');
@@ -364,7 +364,7 @@ export function initSkillsLibrary(api: AppApi): () => void {
     ui($('skillGithubTitle'), 'textContent', () => t(target ? 'Link {0} to GitHub' : 'Import from GitHub', target ? [target.name] : []));
     ui($('skillGithubDescription'), 'textContent', () => t(target
       ? 'Review the pinned source, repository license and SKILL.md before linking. Only matching local files can be linked. Your files stay in place.'
-      : 'Paste a public GitHub folder link or a link to its SKILL.md. The complete skill folder will be copied to your CoS library.'));
+      : 'Paste a public GitHub folder link or a link to its SKILL.md. The complete skill folder will be copied to your GemForge library.'));
     if (!target) $('skillGithubDescription').textContent = 'Review the pinned source, detected repository license, file list and SKILL.md before importing. This does not certify package safety.';
     paintGithubButton();
     $('skillsImportGithub').closest('details')?.removeAttribute('open');

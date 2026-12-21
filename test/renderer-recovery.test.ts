@@ -152,7 +152,7 @@ it('shows a stopped pickup persistently with its attempt count and recovery reas
   expect(host.hidden).toBe(false);
   expect(host.textContent).toContain('Recovery slowed · next: Queued message');
   expect(host.textContent).toContain('Retrying slowly · 3 reloads');
-  expect(host.querySelector('.recovery-notice')?.getAttribute('title')).toContain('stays saved, and CoS keeps trying every 15 to 60 minutes');
+  expect(host.querySelector('.recovery-notice')?.getAttribute('title')).toContain('stays saved, and GemForge keeps trying every 15 to 60 minutes');
   expect(host.querySelector('[role="timer"]')?.getAttribute('aria-live')).toBe('off');
 });
 

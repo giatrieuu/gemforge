@@ -403,7 +403,7 @@ const configSchema = z.object({
     chatBrowser: z.enum(CHAT_BROWSERS).optional().default('chrome'),
     chatGptChromeProfile: z.string().regex(/^(?:Default|Profile [1-9][0-9]*)$/).refine(
       v => v !== 'Profile 3' && v !== 'Profile 7',
-      'Profile 3 and Profile 7 are reserved for Chat On Steroids coexistence'
+      'Profile 3 and Profile 7 are reserved profiles'
     ).optional().catch(undefined),
     /** Where a minimized built-in browser window goes. */
     cosBrowserMinimize: z.enum(['taskbar', 'tray']).optional().default('taskbar'),

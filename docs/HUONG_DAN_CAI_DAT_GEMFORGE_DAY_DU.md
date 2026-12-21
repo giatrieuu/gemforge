@@ -94,7 +94,7 @@ Thực hiện cho từng tài khoản:
 2. Mở đúng cửa sổ profile, truy cập `https://gemini.google.com/app` và đăng nhập Google được phép dùng cho slot đó. Với GPT, truy cập `https://chatgpt.com/` và đăng nhập ChatGPT. Hoàn tất xác minh trực tiếp trên trang nhà cung cấp.
 3. Kiểm tra đúng tài khoản và gói. Không chọn Ultra trong GemForge nếu tài khoản thật không có quyền.
 4. Trong cửa sổ Gemini đó, mở `chrome://version`, ghi lại **Profile Path**. Thông thường Windows dùng `%LOCALAPPDATA%\Google\Chrome\User Data\Profile N` hoặc `Default`. Tên hiển thị tự đặt không phải tên thư mục.
-5. Chọn profile Chrome thật đã đăng ký, không chọn thư mục cha `User Data`, thư mục tự tạo, profile cá nhân hay profile chép từ máy khác. **Profile 3 và Profile 7 của Chat On Steroids (CoS) bị loại trừ.** Không đổi tên thư mục để né kiểm tra. Nếu Chrome cấp tên bị loại trừ, dùng profile mới hợp lệ khác.
+5. Chọn profile Chrome thật đã đăng ký, không chọn thư mục cha `User Data`, thư mục tự tạo, profile cá nhân hay profile chép từ máy khác. **Các profile dành riêng (`Profile 3` và `Profile 7`) bị loại trừ.** Không đổi tên thư mục để né kiểm tra. Nếu Chrome cấp tên bị loại trừ, dùng profile mới hợp lệ khác.
 
 Giữ riêng các phiên, không trộn GPT vào profile Gemini đã enroll. Google/ChatGPT có thể yêu cầu đăng nhập lại khi phiên hết hạn; GemForge không cung cấp tài khoản và không cần bạn đưa mật khẩu cho AI.
 
@@ -105,7 +105,7 @@ Giữ riêng các phiên, không trộn GPT vào profile Gemini đã enroll. Goo
 ### 5.1. Lấy thư mục chính xác
 
 1. Mở **Settings → Setup → Browser**, chọn **Chrome**. Tại **Install the extension**, nhấn **Open extension folder**.
-2. File Explorer mở thư mục được app chọn. Nếu cần xem đường dẫn, mở **Need help?** (có đường dẫn và **Download extension ZIP**). Ưu tiên thư mục app mở cho bản hiện tại, không dùng bản CoS/ZIP cũ hoặc không rõ nguồn.
+2. File Explorer mở thư mục được app chọn. Nếu cần xem đường dẫn, mở **Need help?** (có đường dẫn và **Download extension ZIP**). Ưu tiên thư mục app mở cho bản hiện tại, không dùng bản ZIP cũ hoặc không rõ nguồn.
 3. Với cài đặt Windows thông thường của source này, thư mục ổn định là **`%APPDATA%\gemforge\extension`**; app materialize từ `resources\extension` của gói cài. Luôn lấy đường dẫn thực tế từ nút mở. Thư mục phải trực tiếp chứa `manifest.json`, version `1.0.2` (build stamp `2ffe281eda74`), manifest v3. Nếu không thấy manifest, kiểm tra cài đặt, đừng chọn thư mục cha.
 4. Gói đóng có cơ chế ghi `build-stamp.txt` để so build. Không tự tạo/sửa stamp hoặc manifest để làm mất cảnh báo.
 
@@ -114,7 +114,7 @@ Giữ riêng các phiên, không trộn GPT vào profile Gemini đã enroll. Goo
 1. Mở đúng Chrome profile, nhập `chrome://extensions`.
 2. Bật **Developer mode**, chọn **Load unpacked**.
 3. Chọn thư mục trực tiếp chứa manifest ở mục 5.1, không chọn EXE, ZIP, `resources` hay thư mục cha.
-4. Kiểm tra có một extension **GemForge browser extension** (tên rút gọn GemForge) `1.0.2`, đang bật. Nếu đã cài bản GemForge cũ, ưu tiên cập nhật/reload extension hiện có từ đúng thư mục khi không có công việc đang chạy, tránh cài trùng. Không sửa extension CoS hoặc profile khác.
+4. Kiểm tra có một extension **GemForge browser extension** (tên rút gọn GemForge) `1.0.2`, đang bật. Nếu đã cài bản GemForge cũ, ưu tiên cập nhật/reload extension hiện có từ đúng thư mục khi không có công việc đang chạy, tránh cài trùng. Không sửa extension của profile khác.
 5. Nếu cần, ghim biểu tượng GemForge từ menu extensions (mảnh ghép). Mở trang Gemini/ChatGPT tương ứng; reload trang nhàn rỗi sau cài. Kiểm tra Site access cho đúng website. Lặp các bước ở từng profile được phép.
 
 ### 5.3. Kiểm tra chấm trạng thái, version, stamp
@@ -139,7 +139,7 @@ Vào **Settings → Agents → Browser → Browser & history → Browser bridge 
 
 - Dải chính: 28765–28769.
 - Fallback Auto: 29765–29769, sau đó 39765–39769.
-- Chế độ fixed port trong UI chỉ có 28765–28769; không sửa file để ép fallback/cổng staging/CoS.
+- Chế độ fixed port trong UI chỉ có 28765–28769; không sửa file để ép fallback hoặc cổng staging.
 
 Extension và bridge dùng loopback `127.0.0.1`; Windows đôi khi dành trước cả dải cổng. Không cần mở port ra Internet, port-forward router, tắt firewall hay sửa manifest. Nếu fixed port bị chiếm, chọn Auto hoặc cổng chính còn trống. Khi Setup báo **Browser bridge could not start**, xem lý do cụ thể. Sau đổi cổng, kiểm tra lại popup/enrollment; không đảm bảo kết nối cũ luôn tự phục hồi.
 
@@ -217,7 +217,7 @@ Bỏ qua mục này nếu chỉ dùng Gemini với tool cục bộ. Main có bri
 
 Dùng Chrome GPT riêng ở mục 4, load extension theo mục 5, đăng nhập ChatGPT. Khi chọn provider GPT, **Settings → Setup → Browser** có **Install the extension** và **Where should ChatGPT run?**; chọn **In your browser**, dùng **Sign in to ChatGPT** nếu cần. Có lựa chọn **In GemForge** (browser tích hợp dành cho ChatGPT); luồng này ưu tiên Chrome riêng.
 
-Trong **Settings → Agents → Browser → ChatGPT browser**, chọn **Google Chrome / Chromium** nếu muốn app mở bằng Chrome. Kiểm tra đúng profile GPT/tài khoản trước khi bắt đầu; không dùng profile Gemini đã enroll hoặc CoS.
+Trong **Settings → Agents → Browser → ChatGPT browser**, chọn **Google Chrome / Chromium** nếu muốn app mở bằng Chrome. Kiểm tra đúng profile GPT/tài khoản trước khi bắt đầu; không dùng chung với profile Gemini đã enroll.
 
 ### 8.2. Core qua OpenAI Secure MCP Tunnel
 
@@ -319,7 +319,7 @@ Nếu muốn thử worker: bật Sub-agents, vào **Settings → Agents → Work
 | Chưa có EXE đúng hoặc app không mở | Xác minh nguồn, kiến trúc, bản phát hành; không tải tệp giả hoặc tắt bảo vệ Windows |
 | App not reachable / Version mismatch | App đang chạy? Auto port? đúng profile và thư mục extension? Reload nhàn rỗi, Try again; mục 5 |
 | Local bridge ready nhưng GPT không gọi tool | Kiểm tra remote tunnel, workspace, key, tên Core và quyền theo mục 8 |
-| Pair bị từ chối/hết mã | Đúng profile đã đăng ký, không CoS 3/7, không trùng slot, đúng tài khoản; tạo mã mới mục 6 |
+| Pair bị từ chối/hết mã | Đúng profile đã đăng ký (tránh Profile 3/7 dành riêng), không trùng slot, đúng tài khoản; tạo mã mới mục 6 |
 | Paired nhưng chưa ready | Check read-only, xem stamp, paused, cửa sổ sạch unminimized và fresh poll |
 | Thiếu model/usage unknown | Refresh đúng account, kiểm tra native picker/quota nhà cung cấp; không ép model |
 | Tool bị từ chối | Kiểm tra approved folder, project, Read-only, capability và trust chat; không bật Full access/Allow unattributed calls tùy tiện |

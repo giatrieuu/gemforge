@@ -460,7 +460,7 @@ describe('external plugin authority', () => {
     expect(timedOut.isError).toBe(true);
     expect(JSON.stringify(timedOut)).toContain('PLUGIN_CALL_TIMEOUT');
     expect(JSON.stringify(timedOut)).toContain('may have completed');
-    expect(JSON.stringify(timedOut)).toContain('CoS did not retry');
+    expect(JSON.stringify(timedOut)).toContain('GemForge did not retry');
     expect(outcome).toHaveBeenCalledExactlyOnceWith('tool_execution_error');
     expect(manager.snapshot().plugins[0]?.status).toBe('ready');
     expect((await manager.call('Echo.Mixed', { value: 'after cancellation' })).structuredContent).toEqual({ value: 'after cancellation' });

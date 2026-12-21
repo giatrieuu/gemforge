@@ -23,11 +23,10 @@ BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF
 CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH
 GEMFORGE OR THE USE OR OTHER DEALINGS IN GEMFORGE.
 
-THIRD-PARTY AND UPSTREAM NOTICES
+THIRD-PARTY OPEN-SOURCE NOTICES
 
-GemForge incorporates third-party open-source components and derives architectural
-elements from the upstream Chat On Steroids project (MIT License). All required
-upstream and third-party copyright notices, license texts, and attributions are
-preserved in full in THIRD-PARTY-NOTICES.txt. The inclusion of those components
-does not grant any license to GemForge's proprietary code, branding, assets, or
+GemForge incorporates third-party open-source components. All required
+third-party copyright notices, license texts, and attributions are preserved
+in full in THIRD-PARTY-NOTICES.txt. The inclusion of those components does
+not grant any license to GemForge's proprietary code, branding, assets, or
 modifications.

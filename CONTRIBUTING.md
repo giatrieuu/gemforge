@@ -120,6 +120,6 @@ What reviews look for, beyond the checks:
 
 Contributors retain credit when their patches are adapted, rewritten or consolidated into release snapshots. Merge the original PR when appropriate and preserve its author. For adapted work, link the original PR, explain what was incorporated, and include the original contributor in the integration commit's `Co-authored-by` trailers using their public GitHub noreply identity. Verify the resulting commit resolves to the intended GitHub account.
 
-Record incorporated work in [CONTRIBUTORS.md](CONTRIBUTORS.md). Credit bug reports, designs and review explicitly, distinguishing them from incorporated code. Closing a PR as incorporated or superseded must explain that distinction and link the integration; it must not erase attribution. AI-assisted integration does not transfer the original contributor's credit to the maintainer or the model.
+Record incorporated work explicitly, distinguishing bug reports, designs and review from incorporated code. Closing a PR as incorporated or superseded must explain that distinction and link the integration; it must not erase attribution. AI-assisted integration does not transfer the original contributor's credit to the maintainer or the model.
 
 This repository is proprietary software with all rights reserved under [`LICENSE`](LICENSE); unauthorized copying or redistribution is prohibited. Any invited contributions are subject to [`LICENSE`](LICENSE).

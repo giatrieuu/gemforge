@@ -2,7 +2,7 @@
 
 The **Plugins** page in the app's sidebar manages external MCP integrations. Core and Desktop keep their existing
 connectors, permissions and tool registration. Plugins uses a third, separately tokenized
-endpoint and the shared **Chat On Steroids Plugins** connector.
+endpoint and the shared **GemForge Plugins** connector.
 
 The [responsible-use notice](../README.md#responsible-use-and-provider-rules) applies to plugins too. Each external service retains its own terms, permissions and usage limits. Installing or enabling a plugin does not authorize routing a provider-blocked action through it or bypassing an account restriction.
 
@@ -14,23 +14,23 @@ The [responsible-use notice](../README.md#responsible-use-and-provider-rules) ap
    Cloudflare/manual transports publish the Plugins endpoint at its separate path.
    Plugins is optional: **Turn off Plugins connection** in the same dialog clears the saved Plugins tunnel ID
    again. Core, Desktop and your installed plugins stay as they are.
-2. Create the **Chat On Steroids Plugins** connector in ChatGPT under **Plugins → Add → Add custom MCP server**,
-   using the displayed name and description and the Plugins tunnel (or MCP URL). Keep the CoS connection running.
+2. Create the **GemForge Plugins** connector in ChatGPT under **Plugins → Add → Add custom MCP server**,
+   using the displayed name and description and the Plugins tunnel (or MCP URL). Keep the GemForge connection running.
 3. On the app's **Plugins** page, click **+**. Choose a reviewed catalog recipe or a custom server. Review
    installation instructions and supply credentials in the secure fields.
 4. A plugin becomes **Ready** only after connection and discovery succeed. Blender also
    requires its addon to answer a read-only scene probe. Local readiness does not prove
    that ChatGPT has enrolled the connector or refreshed its tools.
 5. A persistent reminder and **Open ChatGPT plugins** action stay visible above the installed list.
-   Successful installation, configuration and tool-policy changes also display a reminder to refresh the **Chat On Steroids Plugins** connector in ChatGPT. Refresh the connector in ChatGPT after changing enabled tools, or enable CoS's existing
+   Successful installation, configuration and tool-policy changes also display a reminder to refresh the **GemForge Plugins** connector in ChatGPT. Refresh the connector in ChatGPT after changing enabled tools, or enable GemForge's existing
    automatic connector refresh. Existing conversations can retain cached declarations;
    disabled tools refuse stale calls immediately.
 
-For ordinary user prompts sent by CoS, **Settings → General →
-Prefer Plugins on app-sent messages** optionally mentions the installed **Chat On Steroids Plugins**
-app instead of Core. This is off by default; only one app is mentioned per CoS-managed
+For ordinary user prompts sent by GemForge, **Settings → General →
+Prefer Plugins on app-sent messages** optionally mentions the installed **GemForge Plugins**
+app instead of Core. This is off by default; only one app is mentioned per GemForge-managed
 message. Goal, Loop, worker and recovery messages always use Core, and messages typed directly in ChatGPT
-are untouched. CoS selects only the Plugins app whose exact name and ID ChatGPT lists
+are untouched. GemForge selects only the Plugins app whose exact name and ID ChatGPT lists
 for this installation; when that app is missing or ambiguous, the message mentions Core instead. The setting does not
 refresh a stale ChatGPT tool catalog or guarantee that ChatGPT exposes the MCP tools.
 
@@ -41,11 +41,11 @@ refresh manually; the Plugins endpoint itself always serves the complete current
 ## Supported sources
 
 - Pinned npm and Python recipes: Blender MCP, Knowledge Memory, Playwright Browser, Web Fetch and Unity Editor.
-  Node.js/npm or Python/uv must be installed where the recipe requires them. CoS installs
+  Node.js/npm or Python/uv must be installed where the recipe requires them. GemForge installs
   packages into private per-plugin directories and does not install missing system runtimes.
   On Windows, the standard per-user uv directory (`%USERPROFILE%\.local\bin`) is also
-  searched, so installing uv there does not require restarting an already-running CoS.
-  For custom runtime locations, add the directory to PATH and restart CoS.
+  searched, so installing uv there does not require restarting an already-running GemForge.
+  For custom runtime locations, add the directory to PATH and restart GemForge.
 - An executable with explicit arguments (no shell interpolation).
 - Remote Streamable HTTP MCP URLs, with HTTPS or loopback HTTP. Credentials use encrypted
   storage; do not embed them in URLs or arguments. HeyGen and Recraft use explicit browser OAuth
@@ -57,7 +57,7 @@ refresh manually; the Plugins endpoint itself always serves the complete current
 
 Blender needs the community addon installed and enabled in Blender, with its MCP server started
 from the viewport sidebar. The catalog includes the upstream addon installation steps. Blender
-is a third-party integration, not an official Blender feature supplied by CoS.
+is a third-party integration, not an official Blender feature supplied by GemForge.
 
 ## Authority and lifetime
 
@@ -67,7 +67,7 @@ and bounded archive extraction. The manager stores metadata through `durable.ts`
 through `secrets.ts`, and preserves upstream package license files in installation directories.
 
 External processes run with the current user's operating-system permissions. They do not inherit
-CoS's approved-folder sandbox. CoS read-only mode refuses external plugin calls because upstream
+GemForge's approved-folder sandbox. GemForge read-only mode refuses external plugin calls because upstream
 annotations cannot prove that an external process is unable to mutate. Tool annotations are
 otherwise relayed without making them more permissive.
 
@@ -89,7 +89,7 @@ from the server's environment variables and restored after app restart. Changing
 does not reconnect the plugin or interrupt a tool already running; that call keeps its previously
 chosen deadline. Calls with or without progress are bounded by the same total deadline. MCP
 progress extends the SDK's idle timer, while a separate abort signal enforces the overall maximum.
-On timeout the SDK sends cancellation for just that request; CoS neither disconnects an otherwise
+On timeout the SDK sends cancellation for just that request; GemForge neither disconnects an otherwise
 healthy plugin nor automatically retries a potentially completed operation. ChatGPT may have its
 own shorter waiting limit: changing Longest call locally does not guarantee ChatGPT will wait for
 the full 30 minutes or show a late result in the original conversation.
@@ -100,10 +100,10 @@ Knowledge Memory retains its data across updates in a stable per-plugin data dir
 
 ## Legal notices
 
-CoS remains MIT licensed. Settings provides the bundled Third-party Notices, generated from
+GemForge remains MIT licensed. Settings provides the bundled Third-party Notices, generated from
 production npm dependencies by `scripts/generate-third-party-notices.mjs`. Platform binary
 notices remain alongside their binaries. See [catalog artwork attribution](plugin-licenses.md).
-External plugin licenses are shown per installation and remain separate from CoS's own license.
+External plugin licenses are shown per installation and remain separate from GemForge's own license.
 Reviewed labels apply only to the exact catalog distribution. Knowledge Memory's reviewed
 MIT/Apache transition supersedes its incomplete manifest label; a custom version must supply
 its own license information. `npm run verify:notices` checks installed production versions,

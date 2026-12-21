@@ -11,10 +11,10 @@ Desktop Ask UI or a human-accepted permission dialog.
 - Installed `agent-desktop` version **1.0.2**, the only reviewed Linux backend
   version admitted by the adapter.
 - Run the opt-in test file `test/linux-desktop-mcp-live.test.ts`. It starts
-  independent, loopback-only MCP HTTP with fresh temporary CoS configuration
+  independent, loopback-only MCP HTTP with fresh temporary GemForge configuration
   and session stores; it does not connect to or reconfigure the running app.
 - The test creates exactly two temporary, explicitly named GTK fixture windows:
-  `CoS Linux Desktop E2E Fixture` and `CoS Linux Desktop E2E Decoy`. Input
+  `GemForge Linux Desktop E2E Fixture` and `GemForge Linux Desktop E2E Decoy`. Input
   targets only the first fixture. Both windows and the ephemeral MCP server
   are stopped after testing. No screenshots are requested or persisted.
 - The fixture starts with live `screen` and `control` capabilities and the
@@ -62,18 +62,18 @@ where required. The delayed approval/refusal above deliberately uses an
 in-process test gate, not a human click. The standalone GNOME screenshot
 portal prompt was not exercised and is out of scope for PR #2061.
 
-The test never installs/restarts production CoS, changes its persistent
+The test never installs/restarts production GemForge, changes its persistent
 configuration, or targets the person's other running application windows.
 
 ## Maintainer-review security follow-up
 
 The stage-3 own-window exclusion (added after this manual GTK fixture session)
-rejects native semantic snapshots of Chat On Steroids's own Electron windows
+rejects native semantic snapshots of GemForge's own Electron windows
 using the main process PID and the application's recognized IDs, including
 `com.chatonsteroids.app.desktop`. Unit tests assert that no native snapshot
 is invoked for either kind of own window and that post-Ask owner changes to
-the CoS process never deliver input. These are **unit regression tests**,
-not additional live observations of the person's own CoS window.
+the GemForge process never deliver input. These are **unit regression tests**,
+not additional live observations of the person's own GemForge window.
 
 Unknown Linux/Wayland system-idle data already resolves to
 `{ lastInputAt: null, locked: false }`. In `active` Desktop Ask mode,

@@ -272,7 +272,7 @@ function showUninstall(plugin: PluginView): void {
   const uninstall = button(() => t("Uninstall plugin"), async () => { if (await mutate(window.api.pluginsUninstall(plugin.id))) box.close(); });
   uninstall.classList.add('plugin-destructive', 'pet-delete-confirm');
   actions.append(cancel, uninstall);
-  body.append(el('p', '', () => t("This stops its connection and deletes the installation, its CoS-managed local data and stored credentials. Back up any plugin data you need first. External application data is not removed.")), actions);
+  body.append(el('p', '', () => t("This stops its connection and deletes the installation, its GemForge-managed local data and stored credentials. Back up any plugin data you need first. External application data is not removed.")), actions);
   cancel.focus();
 }
 function showConfigure(plugin: PluginView): void {
@@ -313,7 +313,7 @@ function showCatalog(): void {
   const grid = el('div', 'plugin-catalog'); grid.dataset.pluginCatalog = ''; renderCatalog(grid);
   body.append(grid, el('h3', '', () => t("Bring your own server"))); const custom = el('div', 'plugin-actions');
   custom.append(button(() => t("Import MCPB bundle"), async () => { const path = await run(window.api.pluginsImportBundle()); if (path) showCustom('mcpb', path); }), button(() => t("npm / Python / executable"), () => showCustom('npm')), button(() => t("Remote MCP URL"), () => showCustom('remote')), button(() => t("GitHub repository"), () => showCustom('github')));
-  body.append(custom, el('p', 'hint', () => t("Local plugins run as your OS user and do not inherit CoS approved-folder restrictions. Install only code you trust.")));
+  body.append(custom, el('p', 'hint', () => t("Local plugins run as your OS user and do not inherit GemForge approved-folder restrictions. Install only code you trust.")));
 }
 function showRecipe(recipe: PluginCatalogEntry): void {
   const { box, body } = dialog(() => t("Set up {0}", [recipe.name])); const header = el('div', 'plugin-card-head'); header.append(art(recipe.icon), el('p', '', () => t(recipe.description))); body.append(header);
@@ -356,7 +356,7 @@ function showCustom(kind: PluginSource['kind'], path = ''): void {
   const oauth = () => select.value === 'remote' && auth.value === 'oauth';
   const sync = () => { authLabel.hidden = select.value !== 'remote'; key.parentElement!.hidden = credential.parentElement!.hidden = oauth(); };
   select.addEventListener('change', sync); auth.addEventListener('change', sync); sync();
-  body.append(el('p', 'hint', () => t("Remote servers must support MCP Streamable HTTP. GitHub links require a known recipe or supported manifest. Local servers run outside the CoS folder sandbox.")), button(() => t("Install and connect"), async () => {
+  body.append(el('p', 'hint', () => t("Remote servers must support MCP Streamable HTTP. GitHub links require a known recipe or supported manifest. Local servers run outside the GemForge folder sandbox.")), button(() => t("Install and connect"), async () => {
     const selected = select.value as PluginSource['kind']; const value = location.value.trim(); if (!value) throw new Error(t("Enter the server location first."));
     const parsed: unknown = JSON.parse(args.value); if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) throw new Error(t("Arguments must be a JSON array of strings."));
     const source: PluginSource = { kind: selected, args: parsed };

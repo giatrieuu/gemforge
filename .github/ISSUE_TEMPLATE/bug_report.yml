@@ -135,8 +135,8 @@ body:
         Required. In the app, open Activity and click Diagnostics report, then drag the saved file into this box.
         Your user name, folder and file names, chat titles, tasks, email addresses and keys are already
         replaced in it. Please read it before you attach it. If the app does not open at all, attach its app.log
-        instead (macOS: ~/Library/Application Support/chat-on-steroids, Windows: %APPDATA%\chat-on-steroids,
-        Linux: ~/.config/chat-on-steroids). Reports without either are closed until one is added.
+        instead (macOS: ~/Library/Application Support/gemforge, Windows: %APPDATA%\gemforge,
+        Linux: ~/.config/gemforge). Reports without either are closed until one is added.
     validations:
       required: true
 

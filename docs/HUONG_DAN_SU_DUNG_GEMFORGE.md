@@ -41,7 +41,7 @@ Nếu không tìm thấy một thiết lập, dùng ô **Search settings…**. K
 2. Với Gemini, vào **Settings → Appearance → Preferences → Gemini accounts and Chrome profiles**, dùng **Pair browser**, hoàn tất ghép nối trong popup rồi **Check** và **Refresh** danh sách model. Với ChatGPT, hoàn tất kết nối connector trong **Setup**.
 3. Trước khi giao việc có quyền ghi, thử một yêu cầu đọc file nhỏ trong project. Dùng Chrome profile riêng cho Gemini và ChatGPT.
 
-**Nếu dùng cùng Chat On Steroids (CoS):** GemForge có dữ liệu và bridge riêng; không chọn CoS Profile 3 hoặc Profile 7 để ghép Gemini, không dùng chung profile ChatGPT/Gemini, không lấy lại dữ liệu hoặc token ghép nối của CoS. Trên Windows, dữ liệu mặc định của GemForge là `%APPDATA%\gemforge`. Bridge GemForge dùng nhóm cổng riêng (xem bảng xử lý sự cố).
+**Tách biệt dữ liệu & trình duyệt:** Luôn dùng Chrome profile riêng cho từng tài khoản Gemini và ChatGPT (tránh các profile đã dành riêng `Profile 3` và `Profile 7`). Trên Windows, dữ liệu mặc định của GemForge là `%APPDATA%\gemforge` và bridge cục bộ dùng dải cổng `28765–28769` (Auto fallback `29765–29769`, `39765–39769`).
 
 ### 2.2. Tạo project và giới hạn quyền
 
@@ -320,9 +320,9 @@ Thực hiện theo [hướng dẫn thiết lập nhiều máy](MULTI_PC_SETUP_3M
 
 | Triệu chứng | Việc nên làm |
 | --- | --- |
-| Extension chưa kết nối | Kiểm tra GemForge đang mở, đúng Chrome profile và extension GemForge. Trong Setup xem **Connect your browser** / **Review extension**. Với Chrome, dùng đúng thư mục được mở qua **Open extension folder**. Kiểm tra bridge port; không cài CoS extension nhầm cho GemForge. |
+| Extension chưa kết nối | Kiểm tra GemForge đang mở, đúng Chrome profile và extension GemForge. Trong Setup xem **Connect your browser** / **Review extension**. Với Chrome, dùng đúng thư mục được mở qua **Open extension folder**. Kiểm tra bridge port và reload extension khi nhàn rỗi. |
 | App báo extension cũ hoặc có **Update extension** | Build stamp phân biệt nội dung extension ngay cả khi phiên bản hiển thị giống nhau; app đóng gói có thể so stamp và đưa ra cập nhật. Chờ trạng thái công việc an toàn, dùng **Update extension** nếu có, hoặc reload extension đúng profile tại `chrome://extensions` sau khi app đã cập nhật thư mục extension; kiểm tra lại pairing/status. Không tự chạy script tạo stamp để che lệch bản cài, không chép đè file vào Chrome profile đang chạy. |
-| Cổng bridge bị chiếm | **Settings → Agents → Browser → Browser bridge port** chọn **Auto**. Nhóm cổng chính: 28765–28769; Auto thử thêm 29765–29769 rồi 39765–39769. Chọn cố định trong UI chỉ có nhóm chính và cần cổng trống. Không chuyển sang cổng 8765–8769 của CoS. Đây là cổng bridge cục bộ, không phải cổng tunnel/API provider. |
+| Cổng bridge bị chiếm | **Settings → Agents → Browser → Browser bridge port** chọn **Auto**. Nhóm cổng chính: 28765–28769; Auto thử thêm 29765–29769 rồi 39765–39769. Chọn cố định trong UI chỉ có nhóm chính và cần cổng trống. Đây là cổng bridge cục bộ, không phải cổng tunnel/API provider. |
 | Không thấy model/effort, lệch picker hoặc Gemini quota | Đăng nhập đúng account/profile, kiểm tra **Active Gemini account**, **Available Gemini models → Refresh**, hoặc reload model ở Composer. Với AGY bấm **Check** trong Models. Nếu provider báo lỗi, đọc thông báo; nếu tin nhắn đã xuất hiện trên trang, đừng gửi lại. Chọn đích Rotate Prime khả dụng hoặc chờ quota reset. |
 | Temporary Chat chưa được xác nhận | Mở đúng tab helper, hoàn tất Temporary Chat introduction. Kiểm tra helper đã ở chế độ Temporary Chat thực sự trước khi retry. Không gửi quyết định helper sang chat thường; không gửi trùng khi chưa xác nhận. |
 | File/terminal bị từ chối khi bật Project Lock | Xem `PROJECT_LOCK_ACTIVE` hoặc `PROJECT_LOCK_BLOCKED`. Kiểm tra chat gắn đúng project, workdir và đường dẫn nằm trong phạm vi. Related folders chỉ đọc khi Lock bật. Không đổi quyền hoặc tắt Lock để vượt guard một cách máy móc. |
@@ -337,7 +337,7 @@ Thực hiện theo [hướng dẫn thiết lập nhiều máy](MULTI_PC_SETUP_3M
 
 Mở **Settings → Insight → Activity**; lọc **Problems** để xem lỗi hoặc **All** cho cả log. Có nút **JSON**, **Text** để sao chép và **Diagnostics report** để lưu một bản báo cáo gồm version, setting, kết nối và log đã được xử lý thông tin riêng tư. Kiểm tra lại nội dung trước khi gửi cho người khác. **Settings → General → For developers → Developer mode** hiển thị thêm ranh giới turn và recovery event trong chat.
 
-Trên Windows, log chính được khởi tạo tại `%APPDATA%\gemforge\app.log`, có file rotation `app.log.1` khi được tạo. Đây là dữ liệu của GemForge, không phải CoS. Ưu tiên báo cáo chẩn đoán từ UI, không chia sẻ file token, secrets, cookie hoặc log chứa dữ liệu của dự án chưa được phép.
+Trên Windows, log chính được khởi tạo tại `%APPDATA%\gemforge\app.log`, có file rotation `app.log.1` khi được tạo. Ưu tiên báo cáo chẩn đoán từ UI, không chia sẻ file token, secrets, cookie hoặc log chứa dữ liệu của dự án chưa được phép.
 
 Báo lỗi hữu ích gồm: thời điểm, phiên bản, provider và model được chọn, thao tác gây lỗi, thông báo chính xác, trạng thái nhận tin nhắn, log/diagnostics đã xem lại. Không chỉ ghi «AI bị treo».
 

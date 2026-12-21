@@ -1,6 +1,6 @@
 # Optional plugin recipe license references
 
-These exact upstream texts support the reviewed catalog. They are not the complete dependency notices for an installed plugin: CoS downloads those packages only when the user installs them, and retains their dependency directories and bundled code notices. They do not change the MIT license of CoS. The original CoS SVG illustrations are MIT artwork, not upstream logos.
+These exact upstream texts support the reviewed catalog. They are not the complete dependency notices for an installed plugin: GemForge downloads those packages only when the user installs them, and retains their dependency directories and bundled code notices. They do not change the proprietary license of GemForge in LICENSE. The original GemForge SVG illustrations are All Rights Reserved artwork, not upstream logos.
 
 `inventory.json` maps every local recipe to its pinned distribution, archive integrity and SHA-256 of the preserved license text. Hosted HeyGen and Recraft have no invented package/version or open-source grant: their small SERVICE-NOTICE files identify the official endpoint, setup documentation and provider terms. These references were checked on 2026-09-08.
 
@@ -8,4 +8,4 @@ Knowledge Memory 2026.8.31 references LICENSE in its npm manifest but omits that
 
 Playwright MCP's pinned tarball supplies Apache-2.0 LICENSE and no standalone NOTICE. Blender, Fetch and Unity's pinned Python wheels supply MIT license files and no standalone NOTICE. These observations describe the inspected direct server distributions, not an exhaustive transitive dependency audit. The rejected Context7, Exa, Firecrawl and Tavily recipes and their direct-package license snapshots were removed from the current inventory.
 
-The app's `scripts/generate-third-party-notices.mjs` inventories production dependencies bundled with CoS and separately includes these optional catalog references for review before connection or installation. It must not represent optional packages as bundled dependencies or replace their complete installed notices with these direct-package references.
+The app's `scripts/generate-third-party-notices.mjs` inventories production dependencies bundled with GemForge and separately includes these optional catalog references for review before connection or installation. It must not represent optional packages as bundled dependencies or replace their complete installed notices with these direct-package references.

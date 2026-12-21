@@ -153,7 +153,7 @@ export function resumeBootstrapMatches(recorded: string, summary: string): boole
   const expected = canonical(resumeBootstrapText(summary));
   const legacyExpected = expected.replace(
     'Continuing a GemForge session that was compacted.',
-    'Continuing a Chat On Steroids session that was compacted.'
+    'Continuing a GemForge session that was compacted.'
   );
   const normalized = canonical(recorded);
   const direct = strip(normalized);

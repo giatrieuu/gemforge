@@ -206,7 +206,7 @@ function featureDecision(issue, { opened, reopened = false }) {
   return Date.parse(issue.created_at) >= Date.parse(FEATURE_SINCE) ? { decision: 'feature', missing: [] } : none;
 }
 
-export const FEATURE_COMMENT = `Thanks for the idea! New features come to this project as **pull requests**, not issues: [CONTRIBUTING.md](https://github.com/totec448-spec/chat-on-steroids/blob/main/CONTRIBUTING.md#new-features) explains how to start one, and the issue form only offers bug reports for that reason. Ideas are kept on the [roadmap](https://github.com/totec448-spec/chat-on-steroids/issues/482); a maintainer may add this one there.
+export const FEATURE_COMMENT = `Thanks for the idea! New features come to this project as **pull requests**, not issues: [CONTRIBUTING.md](https://github.com/giatrieuu/gemforge/blob/main/CONTRIBUTING.md#new-features) explains how to start one, and the issue form only offers bug reports for that reason. Ideas are kept on the [roadmap](https://github.com/giatrieuu/gemforge/issues/482); a maintainer may add this one there.
 
 If this is a bug in something the app already does, please open it with the **Bug report** form (Issues → New issue) instead. This issue is closed.`;
 

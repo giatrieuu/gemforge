@@ -13,12 +13,12 @@ automation.
 That materially shrinks the original blocker: background **send to a known existing Desktop thread**
 is now proven through a supported Codex surface. The remaining integration question is narrower:
 which supported list/read/wait primitives provide bounded identity and transcript/status evidence
-for those same Desktop threads, and what host-instance guarantees should Chat On Steroids require
+for those same Desktop threads, and what host-instance guarantees should GemForge require
 before it exposes them to the model.
 
 ## Problem
 
-Chat On Steroids can inspect local recordings and can control the desktop, but neither is the right
+GemForge can inspect local recordings and can control the desktop, but neither is the right
 default for supervising an existing Codex Desktop task:
 
 - GUI automation steals focus and competes with the user's foreground work;
@@ -31,7 +31,7 @@ The desired workflow is background-first:
 
 ```text
 ChatGPT
-  -> Chat On Steroids Core
+  -> GemForge Core
   -> supported Codex local thread surface
   -> one explicitly identified Codex Desktop thread
   -> that thread may use its own control-chrome integration
@@ -83,7 +83,7 @@ A successful `send` is not complete merely because a process exits zero. The bri
 6. return acknowledgement and observed thread identity together.
 
 The live `codex queue --thread <UUID>` test proves steps 1–3 can reach the exact Desktop-visible
-thread. Steps 4–6 are still the important product boundary for a model-facing CoS integration.
+thread. Steps 4–6 are still the important product boundary for a model-facing GemForge integration.
 
 ## Binding and identity requirement
 
@@ -114,7 +114,7 @@ There was no GUI focus/click/type path and no separately created replacement thr
 
 Therefore we should not build or bypass a private Desktop pipe merely to obtain background send.
 The remaining work is to verify the supported enumeration/read/wait surface and its identity/staleness
-semantics, then wrap only the subset CoS actually needs.
+semantics, then wrap only the subset GemForge actually needs.
 
 A separately launched generic app-server remains useful as a protocol test fixture, but production
 code should not silently fall back to it when the user asked to supervise an existing Desktop task.
@@ -210,14 +210,14 @@ From ChatGPT, without focusing Codex Desktop:
 5. wait for its next assistant update;
 6. verify the task can use its existing `control-chrome` browser state.
 
-The direct `codex queue` experiment has already proven step 3 outside CoS. The full slice closes the
+The direct `codex queue` experiment has already proven step 3 outside GemForge. The full slice closes the
 loop only when the read/list identity path is equally explicit.
 
 ## Questions for review
 
 1. Is a Codex Desktop bridge within this project's scope, or should it remain an external plugin?
 2. Is wrapping the shipped exact-thread CLI/app-server surface acceptable, or does the maintainer
-   prefer CoS to target a lower-level first-party contract once its read/list guarantees are clear?
+   prefer GemForge to target a lower-level first-party contract once its read/list guarantees are clear?
 3. Does the one-schema/two-permission contract fit the current Core surface?
 4. Should the first slice stop at existing-thread `list/read/send`, leaving `wait`/`create` for
    follow-ups if their supported contracts are less mature?

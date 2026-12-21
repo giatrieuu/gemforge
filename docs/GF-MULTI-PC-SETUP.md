@@ -85,7 +85,7 @@ Dựa trực tiếp vào implementation trong `src/shared/connector-names.ts`, `
 
 Quy trình cho **Gemini Web** (`gemini.google.com`) hoàn toàn độc lập với OpenAI tunnel và chạy qua loopback bridge nội bộ của máy đó:
 
-1. **Tạo Chrome profile độc lập** trên máy mới (không hardcode `Profile 8` hay `Profile 2`, tuyệt đối không dùng chung `Profile 3` / `Profile 7` của CoS).
+1. **Tạo Chrome profile độc lập** trên máy mới (không hardcode tên profile cũ và tránh các profile đã dành riêng `Profile 3` / `Profile 7`).
 2. Nạp extension từ `%APPDATA%\gemforge\extension` vào Chrome profile đó (`chrome://extensions` → Developer mode → Load unpacked).
 3. Mở `https://gemini.google.com` trong profile đó và đăng nhập tài khoản Google muốn dùng cho máy này.
 4. Vào **GemForge → Settings → Appearance → Preferences → Gemini accounts and Chrome profiles**:

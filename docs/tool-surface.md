@@ -6,15 +6,15 @@ authoritative; `src/main/mcp/surfaces.ts`, `src/main/mcp/tools-core.ts`,
 
 ## Connectors
 
-Chat On Steroids publishes three connectors. They are separate discovery and permission boundaries
+GemForge publishes three connectors. They are separate discovery and permission boundaries
 and use separate secret tokenized local paths. Each one also offers `exec`, a JavaScript runtime that
 composes that connector's own tools.
 
 | Connector | Purpose | Possible tools |
 | --- | --- | --- |
-| **Chat On Steroids Core** | Approved files, patches, terminal, generated images, task plans, workers | `read`, `view_image`, `find`, `apply_patch`, `save_image`, `exec_command`, `write_stdin`, `ask_user_to_run`, `user_request_status`, `update_plan`, `agents`, `session_finish`, `exec` |
-| **Chat On Steroids Desktop** | Browser tabs through the companion (all platforms); screen, windows, mouse/keyboard and clipboard (Windows/macOS); opt-in GNOME Wayland read-only display screenshots (Linux) | `browser_tabs`, `browser_snapshot`, `browser_screenshot`, `browser_navigate`, `browser_action`, `browser_evaluate`, `browser_console`, `browser_network`; Windows: `list_windows`, `get_window`, `list_apps`, `get_window_state`, `launch_app`, `click`, `press_key`, `type_text`, `scroll`, `set_value`, `drag`, `perform_secondary_action`, `activate_window`, `read_clipboard`, `write_clipboard`; macOS: `observe`, `computer`; Linux opt-in: `linux_observe` (screenshot only); `exec` |
-| **Chat On Steroids Plugins** | External MCP tools the user enabled in Settings | Each enabled tool under its own schema, plus `exec` |
+| **GemForge Core** | Approved files, patches, terminal, generated images, task plans, workers | `read`, `view_image`, `find`, `apply_patch`, `save_image`, `exec_command`, `write_stdin`, `ask_user_to_run`, `user_request_status`, `update_plan`, `agents`, `session_finish`, `exec` |
+| **GemForge Desktop** | Browser tabs through the companion (all platforms); screen, windows, mouse/keyboard and clipboard (Windows/macOS); opt-in GNOME Wayland read-only display screenshots (Linux) | `browser_tabs`, `browser_snapshot`, `browser_screenshot`, `browser_navigate`, `browser_action`, `browser_evaluate`, `browser_console`, `browser_network`; Windows: `list_windows`, `get_window`, `list_apps`, `get_window_state`, `launch_app`, `click`, `press_key`, `type_text`, `scroll`, `set_value`, `drag`, `perform_secondary_action`, `activate_window`, `read_clipboard`, `write_clipboard`; macOS: `observe`, `computer`; Linux opt-in: `linux_observe` (screenshot only); `exec` |
+| **GemForge Plugins** | External MCP tools the user enabled in Settings | Each enabled tool under its own schema, plus `exec` |
 
 Core is the main connector everywhere; Desktop and Plugins are optional.
 
@@ -189,7 +189,7 @@ For Chromium network inspection, `browser_network` accepts `requestId` with `str
 to retain an in-flight `text/event-stream` response. Retention is bounded to 4 MiB per tab
 and 4096 nonempty chunks per request; exceeding either bound marks overflow.
 `browser_network` refuses ChatGPT pages (`chatgpt.com` and `chat.openai.com`) and
-tabs protected by CoS orchestration, including previously attached tabs that navigate
+tabs protected by GemForge orchestration, including previously attached tabs that navigate
 into those pages. ChatGPT request traffic is excluded from retained listings even
 when encountered from another tab. This covers stream capture and legacy body reads.
 Captured response bytes remain only in extension memory while their attached tab
@@ -292,7 +292,7 @@ can keep observation available while disabling state-changing desktop actions.
 - Read-only mode removes effective file-write, command, control and clipboard-write permissions
   without pretending the underlying configuration was changed.
 - Approved filesystem roots do not sandbox command execution or desktop control.
-- CoS's own windows are never listed, inspected, focused or targeted by window id, on Windows or
+- GemForge's own windows are never listed, inspected, focused or targeted by window id, on Windows or
   macOS. This is not a sandbox: desktop-level coordinates still reach whatever is on screen.
 - Tool results and validation errors are bounded; large structured or binary payloads must not
   grow without an explicit cap.

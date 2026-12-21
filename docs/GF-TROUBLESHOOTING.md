@@ -9,7 +9,7 @@ Các tình huống và cách khắc phục dưới đây bám sát thiết kế 
 **Nguyên nhân thường gặp:**
 - GemForge chưa chạy (hoặc đã đóng hẳn khỏi khay hệ thống).
 - Windows / Hyper-V / WSL2 / Docker chiếm một dải cổng loopback.
-- Extension nạp từ sai đường dẫn (hoặc đang nạp extension của **Chat On Steroids** cổng `8765` thay vì GemForge cổng `28765`).
+- Extension nạp từ sai đường dẫn (không đúng `%APPDATA%\gemforge\extension` cổng `28765`).
 
 **Cách xử lý:**
 1. Xác nhận **GemForge** đang chạy (kiểm tra biểu tượng trên taskbar hoặc khay hệ thống).
@@ -44,7 +44,7 @@ Các tình huống và cách khắc phục dưới đây bám sát thiết kế 
 ## 3. Lỗi Pairing / Re-pair Gemini hoặc ChatGPT
 
 ### 3.1. Gemini không pair được hoặc báo lỗi proof
-1. Xác nhận Chrome profile đang dùng cho Gemini **không phải** `Profile 3` hay `Profile 7` (hai profile này bị chặn cứng để tránh đụng `Chat On Steroids`).
+1. Xác nhận Chrome profile đang dùng cho Gemini **không phải** `Profile 3` hay `Profile 7` (hai profile dành riêng bị loại trừ mặc định).
 2. Đảm bảo đã đăng nhập tài khoản Google tại `https://gemini.google.com` trong đúng Chrome profile đó và thấy biểu tượng tài khoản Google ở góc trên phải.
 3. Trong **GemForge → Settings → Appearance → Preferences → Gemini accounts and Chrome profiles**:
    - Nếu tài khoản đã có slot nhưng mới gỡ/cài lại extension: bấm **Pause** → đợi rảnh → bấm **Re-pair** (thay proof mà không mất slot).
@@ -93,10 +93,10 @@ Các tình huống và cách khắc phục dưới đây bám sát thiết kế 
 
 ---
 
-## 8. Đụng độ với Chat On Steroids (CoS)
+## 8. Cô lập cổng, dữ liệu và profile
 
-GemForge 1.0.2 Unified được cô lập hoàn toàn để chạy song song với CoS:
-- `userData`: `%APPDATA%\gemforge` (CoS dùng `%APPDATA%\chat-on-steroids`).
-- Cổng bridge: `28765–28769` (CoS dùng `8765–8769`).
-- Tên connector: `GemForge Core/Desktop/Plugins` (CoS dùng tên khác).
-- **Quy tắc duy nhất người dùng cần giữ:** Không nạp extension GemForge vào Chrome `Profile 3` hoặc `Profile 7` của CoS — luôn dùng Chrome profile riêng cho GemForge.
+GemForge 1.0.2 Unified sử dụng không gian lưu trữ và cổng riêng biệt:
+- `userData`: `%APPDATA%\gemforge`.
+- Cổng bridge: `28765–28769` (Auto fallback `29765–29769`, `39765–39769`).
+- Tên connector: `GemForge Core/Desktop/Plugins`.
+- **Lưu ý Chrome profile:** Luôn dùng Chrome profile riêng cho GemForge và tránh các profile đã dành riêng (`Profile 3` và `Profile 7`).

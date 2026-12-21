@@ -32,6 +32,6 @@ Chuyển bằng `git clone` hoặc copy sạch thư mục gốc `E:\Project\gemf
 | **Lockfile & cấu hình build** | `package.json`, `package-lock.json`, `tsconfig.json`, `electron.vite.config.ts`, `electron-builder.yml`, `vitest.config.ts`, `.gitignore` | Cài lại dependency chuẩn bằng `npm ci` (không dùng symlink `node_modules`) |
 | **Build, stamp & smoke scripts** | `scripts/` (`package.mjs`, `write-extension-stamp.mjs`, `smoke-packaged-runtime.mjs`, `make-icon.mjs`, ...) | Build NSIS Windows x64 và kiểm chứng runtime |
 | **Unit & Acceptance tests** | `test/` + `tests/` (`13` bộ regression Unified/1.0.2 tự chứa, không phụ thuộc `outputs/`) | Kiểm thử hồi quy đầy đủ bằng Vitest |
-| **Assets & tài liệu kiến trúc** | `pets/`, `artwork/`, `native/`, `AGENTS.md`, `GEMFORGE_ROADMAP.md`, `docs/COS_UPSTREAM_ARCHITECTURE.md` | Quy tắc kiến trúc, CoS coexistence, assets đóng gói |
+| **Assets & tài liệu kiến trúc** | `pets/`, `artwork/`, `native/`, `AGENTS.md`, `GEMFORGE_ROADMAP.md` | Quy tắc kiến trúc và assets đóng gói |
 | **Tài liệu thiết lập Dev & khôi phục** | `docs/GF-DEVELOPMENT-SETUP.md`, `docs/GF-BACKUP-RESTORE.md`, `archive/RESTORE.md`, `archive/ARCHIVE-MANIFEST.json` | Hướng dẫn `npm ci` → `tsc` → `vitest` → `electron-vite build` → `package.mjs` |
 | *(Tùy chọn lưu trữ offline)* | `archive/GF-1.0.2-source-history.7z` (`8,19 MiB`), `GF-1.0.2-evidence.7z` (`6,02 MiB`), `GF-1.0.2-benchmarks.7z` (`22,04 MiB`) | Tổng cộng chỉ `36,24 MiB` cho toàn bộ lịch sử & bằng chứng M0–M10 |

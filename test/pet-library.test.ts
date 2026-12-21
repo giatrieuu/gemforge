@@ -94,7 +94,7 @@ describe('simple compatible pet library', () => {
     expect(() => importPet(packagePet('short', {}, { width: 1280, height: 1760 }))).toThrow('1280×1920');
     const legacy = packagePet('legacy');
     fs.writeFileSync(path.join(legacy, 'pet.json'), JSON.stringify({ id: 'legacy', displayName: 'Legacy', description: '', spriteVersionNumber: 2, spritesheetPath: 'spritesheet.webp' }));
-    expect(() => importPet(legacy)).toThrow('valid CoS Pets pet.json');
+    expect(() => importPet(legacy)).toThrow('valid GemForge Pets pet.json');
     expect(() => importPet(packagePet('hands', {}, undefined, manifest => { delete manifest.hands['69']; }))).toThrow('frame 69');
     expect(() => importPet(packagePet(BUILTIN_PET_ID))).toThrow('reserved');
   });

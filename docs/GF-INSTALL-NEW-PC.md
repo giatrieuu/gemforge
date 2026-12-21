@@ -13,7 +13,7 @@ Tài liệu chi tiết dành cho người dùng cài đặt **GemForge (`GF`) 1.
 | Dung lượng đĩa | Tối thiểu ~1,5 GiB trống (bộ cài `170,93 MiB`, chương trình giải nén ~`500 MiB`, không gian lưu lịch sử session) |
 | Quyền hạn | Không cần quyền Administrator (`perMachine: false`, cài vào `%LOCALAPPDATA%\Programs\GemForge`) |
 | Mạng & cổng nội bộ | Cho phép loopback `127.0.0.1` trên dải cổng chính `28765–28769` (tự dự phòng sang `29765–29769` và `39765–39769` khi ở chế độ `auto`) |
-| Tương thích CoS | Chạy song song hoàn toàn độc lập với `Chat On Steroids` (khác `userData`, khác cổng `28765` vs `8765`, khác tên connector `GemForge *`) |
+| Cách ly cục bộ | Dữ liệu riêng `%APPDATA%\gemforge`, cổng loopback `28765–28769`, bộ connector `GemForge *` |
 
 ---
 
@@ -57,7 +57,7 @@ if ($h -eq '36e479816fa97b09b2a1f5e7957a4be0ef82e96bf4f43ce6ffa3913f9c0fcd31') {
 
 ## 4. Tạo Chrome Profile riêng & nạp Extension đúng đường dẫn runtime
 
-> **Tuyệt đối không hardcode Profile 8 hay Profile 2 trên máy mới**, và **không sao chép Chrome Profile hay `secrets.bin` từ máy cũ**. Mỗi máy tạo profile sạch riêng trên Chrome của máy đó. Nếu máy có cài `Chat On Steroids`, tuyệt đối tránh Chrome `Profile 3` và `Profile 7`.
+> **Tuyệt đối không hardcode tên profile cũ trên máy mới**, và **không sao chép Chrome Profile hay `secrets.bin` từ máy cũ**. Mỗi máy tạo profile sạch riêng trên Chrome của máy đó (tránh các profile đã dành riêng `Profile 3` và `Profile 7`).
 
 1. Mở Google Chrome → tạo 1 hoặc 2 Chrome profile mới dành riêng cho GemForge (ví dụ: `GemForge Gemini` và `GemForge ChatGPT`).
 2. Trên mỗi Chrome profile dành cho GemForge, truy cập `chrome://extensions`:

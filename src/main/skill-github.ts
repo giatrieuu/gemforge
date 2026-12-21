@@ -167,7 +167,7 @@ async function inspectGitHubSkill(requested: GitHubSkillLocation, signal: AbortS
     }
   }
   if (!files.some(file => file.relative === 'SKILL.md')) throw new Error('GitHub skill folder needs SKILL.md');
-  if (files.some(file => file.relative === '.cos-github.json')) throw new Error('GitHub skill uses a reserved CoS metadata filename');
+  if (files.some(file => file.relative === '.cos-github.json')) throw new Error('GitHub skill uses a reserved GemForge metadata filename');
   const revision = skillPackageRevision(files);
   return { location, commit, revision, files };
 }
@@ -197,7 +197,7 @@ function filesFromTree(entries: TreeEntry[], directory: string): File[] {
     files.push({ relative, sha: entry.sha, size: entry.size! });
   }
   if (!files.some(file => file.relative === 'SKILL.md')) throw new Error('GitHub skill folder needs SKILL.md');
-  if (files.some(file => file.relative === '.cos-github.json')) throw new Error('GitHub skill uses a reserved CoS metadata filename');
+  if (files.some(file => file.relative === '.cos-github.json')) throw new Error('GitHub skill uses a reserved GemForge metadata filename');
   return files;
 }
 

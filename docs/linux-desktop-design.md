@@ -8,7 +8,7 @@ semantic-control extension in the three-PR split requested on #2022.
 1. In Linux Settings, choose **Allow native Linux Desktop access**. The switch
    is off for new and upgraded installations. Enable **Screen** permission
    separately; ordinary browser permission is not equivalent.
-2. With the CoS window focused, choose **Request screenshot permission**.
+2. With the GemForge window focused, choose **Request screenshot permission**.
    GNOME Wayland may present a portal confirmation. The diagnostic returns
    only success/failure and PNG byte length; screen pixels are discarded.
 3. In part 2, the Desktop connector exposed `linux_observe` with only

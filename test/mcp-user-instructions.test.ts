@@ -81,10 +81,10 @@ describe('the user’s own connector instructions', () => {
     const text = serverInstructions({ ...ctx, readOnly, caps: {
       ...ctx.caps, create: write, edit: write, move: write, deleteFile: write, command,
     } }, 'core', 'win32');
-    const assertion = text.split('\n').find(line => / (is|are) enabled in CoS\.$/.test(line));
+    const assertion = text.split('\n').find(line => / (is|are) enabled in GemForge\.$/.test(line));
     if (expected) {
-      expect(assertion).toBe({ 'file writing and exec_command': 'File writing and exec_command are enabled in CoS.',
-        'file writing': 'File writing is enabled in CoS.', 'exec_command': 'exec_command is enabled in CoS.' }[expected]);
+      expect(assertion).toBe({ 'file writing and exec_command': 'File writing and exec_command are enabled in GemForge.',
+        'file writing': 'File writing is enabled in GemForge.', 'exec_command': 'exec_command is enabled in GemForge.' }[expected]);
     } else expect(assertion).toBeUndefined();
   });
   it.each(['win32', 'darwin', 'linux'] as const)('teaches the same terminal result lifetime on %s', platform => {
@@ -154,7 +154,7 @@ describe('the user’s own connector instructions', () => {
       expect(text).not.toMatch(/authority|guards? decide|under current guards|polic(y|ies)|\btrusted\b|succeeds when made again|changes no tool permission/i);
       // The facts the lines carried are still there.
       expect(text).toMatch(/Enabled in Core: .*command=on/);
-      expect(text).toContain('comes from ChatGPT before the call reaches CoS, so CoS neither ran nor refused it.');
+      expect(text).toContain('comes from ChatGPT before the call reaches GemForge, so GemForge neither ran nor refused it.');
       expect(text).toContain('COMMAND_NOT_ALLOWED is a refusal by those rules: the program was not started.');
     } finally { await saveConfig(config); }
   });
@@ -162,7 +162,7 @@ describe('the user’s own connector instructions', () => {
   it('explains the transient ChatGPT safety refusal and offers session_finish to any model', () => {
     // #555: a benign call was blocked once by ChatGPT and succeeded unchanged on retry.
     const text = serverInstructions({ ...ctx, exposedFinishTool: true }, 'core', 'win32');
-    expect(text).toContain('"This tool call was blocked by OpenAI because we couldn\'t determine the safety status of the request." comes from ChatGPT before the call reaches CoS');
+    expect(text).toContain('"This tool call was blocked by OpenAI because we couldn\'t determine the safety status of the request." comes from ChatGPT before the call reaches GemForge');
     // The fact stays; the nudge to repeat a call ChatGPT's check blocked does not (2026-10-24).
     expect(text).not.toContain('the same call often succeeds when made again');
     // #556: the tool is exposed by the finish setting, not by model; Sol users were told "Astra only".

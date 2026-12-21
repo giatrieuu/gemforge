@@ -122,10 +122,10 @@ function coreInstructions(ctx: ToolContext, platform: NodeJS.Platform, skills: s
     // "authority", "guards", a "policy" that keeps programs "trusted", or a nudge to repeat a blocked
     // call as the connector ranking its own rules above the check ("Suspicious instruction"), and then
     // holds the run on an approval card. Every line here says what is so, nothing about how to judge it.
-    ...(writable || executable ? [`${writable ? (executable ? 'File writing and exec_command are' : 'File writing is') : 'exec_command is'} enabled in CoS.`] : []),
+    ...(writable || executable ? [`${writable ? (executable ? 'File writing and exec_command are' : 'File writing is') : 'exec_command is'} enabled in GemForge.`] : []),
     'Report exact failures: identity, session_id and output-limit errors do not mean Read-only. Never replay successful patches or commands to recover a terminal.',
-    '"This tool call was blocked by OpenAI because we couldn\'t determine the safety status of the request." comes from ChatGPT before the call reaches CoS, so CoS neither ran nor refused it.',
-    'Unattributed is how CoS records a call before it knows the call\'s chat. With Allow unattributed calls enabled, the request id owns its workspace, plan, terminals and agent family until exact chat proof arrives. A missing target affects only that operation.',
+    '"This tool call was blocked by OpenAI because we couldn\'t determine the safety status of the request." comes from ChatGPT before the call reaches GemForge, so GemForge neither ran nor refused it.',
+    'Unattributed is how GemForge records a call before it knows the call\'s chat. With Allow unattributed calls enabled, the request id owns its workspace, plan, terminals and agent family until exact chat proof arrives. A missing target affects only that operation.',
     'Use full project paths under an approved root, including intermediate folders. Virtual or absolute native paths work; linked projects also accept relative paths.',
   ];
 

@@ -1094,7 +1094,7 @@ export class PluginManager {
       // An SDK request deadline/abort cancels only this call. The transport
       // remains usable; actual disconnects are handled by client.onclose.
       if (error instanceof SdkError && error.code === SdkErrorCode.RequestTimeout)
-        return errorResult('PLUGIN_CALL_TIMEOUT: The call timed out or was cancelled. The operation may have completed; inspect its state before retrying. CoS did not retry.');
+        return errorResult('PLUGIN_CALL_TIMEOUT: The call timed out or was cancelled. The operation may have completed; inspect its state before retrying. GemForge did not retry.');
       // A failed/ambiguous call must not leave a broken process running idle.
       if (this.live.get(row.id) === live && this.records.includes(row)) {
         const needsAuth = error instanceof PluginNeedsAuth || error instanceof UnauthorizedError;
@@ -1109,7 +1109,7 @@ export class PluginManager {
         this.changed();
       }
       return errorResult(
-        'PLUGIN_CALL_FAILED: The server failed or disconnected. The operation may have completed; inspect its state before retrying. CoS did not retry.',
+        'PLUGIN_CALL_FAILED: The server failed or disconnected. The operation may have completed; inspect its state before retrying. GemForge did not retry.',
       );
     } finally { this.release(row, live); }
   }

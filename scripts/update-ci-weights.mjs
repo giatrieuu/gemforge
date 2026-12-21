@@ -12,7 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const repo = process.env.COS_REPO ?? 'totec448-spec/chat-on-steroids';
+const repo = process.env.COS_REPO ?? 'giatrieuu/gemforge';
 const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
 
 const runId = process.argv[2] ?? gh('run', 'list', '-R', repo, '--workflow', 'ci.yml', '--branch', 'main', '--status', 'success',

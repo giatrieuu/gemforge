@@ -101,7 +101,7 @@ node scripts/smoke-packaged-runtime.mjs --platform win32 --arch x64 --root <path
 ### Quy tắc tránh làm hỏng Extension / App đang chạy
 1. **KHÔNG BAO GIỜ** ghi vào `%APPDATA%\gemforge\extension` hoặc chạy installer đè khi Chrome hoặc GemForge production đang mở.
 2. Khi chạy thử nghiệm tự động bằng Electron, luôn dùng cờ cách ly chuẩn trong `src/main/gemini-staging.ts` (`COS_GEMINI_STAGING=1`, `COS_GEMINI_STAGING_DATA` có basename bắt đầu bằng `gemini-staging-runtime`, `CLF_BRIDGE_PORTS=48765`) để không bao giờ đụng `config.json`, `secrets.bin`, hay lịch sử chat thật trong `%APPDATA%\gemforge`.
-3. **KHÔNG** dùng chung Chrome `Profile 3` hoặc `Profile 7` (dành riêng cho `Chat On Steroids`).
+3. Dùng Chrome profile riêng cho từng tài khoản GemForge (tránh các profile đã dành riêng `Profile 3` và `Profile 7`).
 
 ---
 

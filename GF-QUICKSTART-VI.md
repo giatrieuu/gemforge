@@ -4,7 +4,7 @@ Tài liệu này giúp bạn tự cài **GemForge 1.0.2 Unified** lên một má
 
 > **Lưu ý quan trọng trước khi bắt đầu:**
 > - **KHÔNG** copy thư mục `AppData`, `secrets.bin`, cookie hay Chrome profile từ máy cũ sang máy mới. Mỗi máy tự đăng nhập và ghép nối (Pair) riêng để tránh xung đột.
-> - Nếu máy này cũng cài **Chat On Steroids (CoS)**, hãy tạo **Chrome profile riêng** cho GemForge — tuyệt đối không dùng chung Chrome Profile 3 hoặc Profile 7 của CoS.
+> - Luôn tạo **Chrome profile riêng** cho GemForge (tránh các profile đã dành riêng `Profile 3` và `Profile 7`).
 
 ---
 

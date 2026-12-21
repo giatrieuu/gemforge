@@ -11,7 +11,7 @@ import { codeModeSchema } from './code-mode-runtime.js';
 
 /** Shared by direct and nested plugin calls; the manager remains schema/admission authority. */
 async function runPluginTool(name: string, args: unknown): Promise<ToolResult> {
-  if (getConfig().readOnly) return pluginManager.redactResult(fail('TOOL_DISABLED: external plugins are unavailable while CoS read-only mode is on.')) as ToolResult;
+  if (getConfig().readOnly) return pluginManager.redactResult(fail('TOOL_DISABLED: external plugins are unavailable while GemForge read-only mode is on.')) as ToolResult;
   // The Goal step reviewer only reads (#1832): a plugin tool its plugin did not mark read-only is refused.
   const refused = reviewerRefusal(name, pluginManager.tools().find(tool => tool.name === name)?.annotations?.readOnlyHint === true);
   if (refused) return refused;

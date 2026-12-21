@@ -295,7 +295,7 @@ const settingsPatch = z.object({
     chatGptChromeProfile: z.union([
       z.literal(''),
       z.string().trim().refine(value => isAllowedChromeProfileDirectory(value),
-        'Use a Chrome profile folder name such as Default or Profile N (Profile 3 and Profile 7 are reserved for Chat On Steroids)')
+        'Use a Chrome profile folder name such as Default or Profile N (Profile 3 and Profile 7 are reserved)')
     ]).optional(),
     cosBrowserMinimize: z.enum(['taskbar', 'tray']).optional(),
     desktopAsk: z.enum(['off', 'active', 'always']).optional(),
@@ -1035,7 +1035,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       type: 'warning',
       title: mainText('Approve the Gemini browser profile?'),
       message: mainText('Connect a Gemini {0} browser').replace('{0}', tier === 'education' ? 'Education / Student' : tier === 'ultra' ? 'Ultra / Carbon' : 'Pro / Neon & Hydrogen'),
-      detail: mainText('Choose a registered Chrome profile. GemForge checks metadata and extension proof. CoS Profiles 3 and 7 are excluded. Pairing lasts until unpair or a Google account change.'),
+      detail: mainText('Choose a registered Chrome profile. GemForge checks metadata and extension proof. Reserved profiles (Profile 3 and Profile 7) are excluded. Pairing lasts until unpair or a Google account change.'),
       buttons: [mainText('Cancel'), mainText('Approve this exact Gemini profile')],
       defaultId: 0,
       cancelId: 0,
@@ -1720,7 +1720,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return setPetOverlayVisible(visible);
   });
   handle('pets:import', async () => {
-    const options: Electron.OpenDialogOptions = { ...dialogLabel('Import CoS Pet folder'), properties: ['openDirectory'] };
+    const options: Electron.OpenDialogOptions = { ...dialogLabel('Import GemForge Pet folder'), properties: ['openDirectory'] };
     const owner = getWindow();
     const selected = owner && !owner.isDestroyed()
       ? await dialog.showOpenDialog(owner, options)
@@ -2564,7 +2564,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
 
   // Setup's first step: the CoS browser on screen, on ChatGPT's login when signed out.
   handle('cosBrowser:show', async () => {
-    if (getConfig().ui.chatBrowser !== 'cos') throw new Error('The CoS browser is not the selected ChatGPT browser');
+    if (getConfig().ui.chatBrowser !== 'cos') throw new Error('The GemForge browser is not the selected ChatGPT browser');
     await (await loadCosBrowser()).showSignIn();
     return true;
   });

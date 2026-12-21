@@ -133,7 +133,7 @@ skips); production build passed. The new cross-platform live-plugin checks are t
 PR's GitHub CI run. Source privacy and staged-file scope checks passed before publication.
 
 CI also runs the opt-in published-package tests on Windows x64, macOS arm64 and Linux x64:
-Memory writes/reads through the real CoS HTTP proxy and rejects a disabled cached call;
+Memory writes/reads through the real GemForge HTTP proxy and rejects a disabled cached call;
 Fetch retrieves a loopback fixture; Playwright launches isolated headless Chromium and
 navigates to a loopback page; Blender and Unity establish stdio connections and expose their
 documented tools. Python 3.12 and uv 0.12.5 are provisioned explicitly. OAuth protocol tests

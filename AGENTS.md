@@ -8,7 +8,7 @@ Read this file first before modifying **GemForge** (`E:\Project\gemforge`). For 
 
 ## 1. Product Vision — What GemForge Does
 
-**GemForge (`GF`)** is an independent, multi-PC Electron desktop workspace (Windows/macOS/Linux, distributed as standalone installer `GemForge-Setup-2.1.54.exe`) that **reverses the CoS polarity**:
+**GemForge (`GF`)** is an independent, multi-PC Electron desktop workspace (Windows/macOS/Linux, distributed as standalone installer `GemForge-Setup-1.0.2.exe`) that **reverses the CoS polarity**:
 
 - **Prime Orchestrator (Commander):** **Gemini Web** (`gemini.google.com` — `Neon`, `Hydrogen`, `Carbon`, and future dynamically discovered models such as `Oxygen`) runs the main session, owns long-running **Goal / Loop / Plan** work, drives local MCP tools (`Core` read/edit/create/move/delete/`exec_command`/`update_plan`/`agents.spawn`, `Desktop`, `Plugins`) via the authenticated **Local DOM-to-MCP Bridge (`127.0.0.1:28765`)**, and coordinates subordinate swarms.
 - **Hybrid Sub-Agent Swarm (Workers):** Under Gemini Prime, `agents.spawn` launches both:

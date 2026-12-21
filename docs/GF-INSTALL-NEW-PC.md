@@ -76,7 +76,7 @@ if ($h -eq '36e479816fa97b09b2a1f5e7957a4be0ef82e96bf4f43ce6ffa3913f9c0fcd31') {
 ### 5.1. Pair Gemini (chạy cục bộ qua DOM-to-MCP Bridge, không cần OpenAI tunnel)
 
 1. Đăng nhập tài khoản Google (Pro, Ultra hoặc Education/Student) tại `https://gemini.google.com` trong Chrome profile dành riêng cho Gemini.
-2. Trong **GemForge → Settings → Preferences → Gemini accounts and Chrome profiles**:
+2. Trong **GemForge → Settings → Appearance → Preferences → Gemini accounts and Chrome profiles**:
    - Chọn tier phù hợp ở menu chọn (`Pro`, `Ultra / Carbon`, hoặc `Education / Student`).
    - Đặt tên slot ở ô **New Gemini account name** (ví dụ `Pro Laptop`).
    - Nhấn **Pair browser** để thực hiện quy trình enrollment chính thức (lưu mã hóa DPAPI cục bộ trong `secrets.bin` của máy này).
@@ -136,6 +136,6 @@ if ($h -eq '36e479816fa97b09b2a1f5e7957a4be0ef82e96bf4f43ce6ffa3913f9c0fcd31') {
    - **Unified Context & Memory Engine** vẫn giữ trạng thái **ON**.
    - **Project Lock** vẫn giữ trạng thái **ON**.
    - **Smart Model Routing** giữ đúng lựa chọn của bạn.
-3. Mở **Settings → Preferences → Gemini accounts and Chrome profiles** → nhấn **Check**: xác nhận tài khoản Gemini vẫn ở trạng thái paired vĩnh viễn mà không cần pair lại.
+3. Mở **Settings → Appearance → Preferences → Gemini accounts and Chrome profiles** → nhấn **Check**: xác nhận tài khoản Gemini vẫn ở trạng thái paired vĩnh viễn mà không cần pair lại.
 4. Tạo 1 cuộc trò chuyện mới trong thư mục dự án thử nghiệm, yêu cầu Gemini đọc 1 file nhỏ 2 lần liên tiếp:
    - Xác nhận trả về đúng **1 Final** sạch, không lộ payload nội bộ, composer chuyển từ **Stop** về **Send**, và không phát sinh cảnh báo `picker_drift` giả.

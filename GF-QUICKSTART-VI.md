@@ -59,7 +59,7 @@ Khớp đúng dãy `36e47981...9c0fcd31` là file chuẩn.
 ## Bước 4: Kết nối Gemini (Prime)
 
 1. Trong Chrome profile dành cho Gemini, mở `https://gemini.google.com` và đăng nhập tài khoản Google (Pro, Ultra hoặc Education/Student).
-2. Mở ứng dụng **GemForge** → vào **Settings → Appearance / Preferences** → mục **Gemini accounts and Chrome profiles**:
+2. Mở ứng dụng **GemForge** → vào **Settings → Appearance → Preferences** → mục **Gemini accounts and Chrome profiles**:
    - Chọn đúng gói tài khoản (**Pro**, **Ultra / Carbon**, hoặc **Education / Student**).
    - Nhập tên gợi nhớ (ví dụ: `Pro Laptop`).
    - Bấm **Pair browser** và làm theo hướng dẫn trên màn hình để ghép nối đúng Chrome profile vừa tạo.

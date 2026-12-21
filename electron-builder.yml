@@ -1,6 +1,6 @@
 appId: com.gemforge.app
 productName: GemForge
-copyright: MIT licensed
+copyright: Copyright (c) 2026 giatrieuu (GemForge). All rights reserved.
 
 directories:
   output: release

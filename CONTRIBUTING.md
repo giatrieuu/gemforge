@@ -1,6 +1,6 @@
 # Contributing
 
-Chat On Steroids is a Windows/macOS/Linux beta maintained by one person. Bug reports, focused fixes and concrete improvements are welcome.
+GemForge is a proprietary Windows/macOS/Linux desktop application maintained by giatrieuu. Bug reports, focused fixes and concrete improvements are welcome.
 
 ## Before a pull request
 
@@ -10,7 +10,7 @@ Keep changes narrow. Preserve existing permission, identity and recovery behavio
 
 ## Responsible-use expectations
 
-Contributions and examples should follow the [responsible-use notice](README.md#responsible-use-and-provider-rules). Do not propose or promote bypassing provider safety decisions, usage limits or account restrictions. Describe browser automation and recording accurately; do not market CoS as a way to avoid quota. Claims about usage allowances or OpenAI approval require evidence. Keep account notices, appeals and private conversation evidence out of public issues, PRs and documentation. These expectations do not alter the MIT license or replace any provider's terms.
+Contributions and examples should follow the [responsible-use notice](README.md). Do not propose or promote bypassing provider safety decisions, usage limits or account restrictions. Describe browser automation and recording accurately; do not market GemForge as a way to avoid quota. Claims about usage allowances or OpenAI approval require evidence. Keep account notices, appeals and private conversation evidence out of public issues, PRs and documentation. These expectations do not alter the proprietary license in LICENSE or replace any provider's terms.
 
 ## Development setup
 
@@ -71,7 +71,7 @@ New features and changes of behavior come as pull requests, not as issues. Open 
 
 ## Issues
 
-A bug report needs the exact app version, for example `2.1.32` (Settings → Activity in the app). "latest" is not enough: it changes with every release. A report without a version number is closed with the `needs-version` label and reopens by itself when the number is edited in.
+A bug report needs the exact app version, for example `1.0.2` (Settings → Activity in the app). "latest" is not enough: it changes with every release. A report without a version number is closed with the `needs-version` label and reopens by itself when the number is edited in.
 
 Bug reports opened from October 15, 2026 on also need:
 
@@ -122,4 +122,4 @@ Contributors retain credit when their patches are adapted, rewritten or consolid
 
 Record incorporated work in [CONTRIBUTORS.md](CONTRIBUTORS.md). Credit bug reports, designs and review explicitly, distinguishing them from incorporated code. Closing a PR as incorporated or superseded must explain that distinction and link the integration; it must not erase attribution. AI-assisted integration does not transfer the original contributor's credit to the maintainer or the model.
 
-Contributions are accepted under the MIT licence in [`LICENSE`](LICENSE).
+This repository is proprietary software with all rights reserved under [`LICENSE`](LICENSE); unauthorized copying or redistribution is prohibited. Any invited contributions are subject to [`LICENSE`](LICENSE).

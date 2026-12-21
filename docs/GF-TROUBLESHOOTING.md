@@ -46,7 +46,7 @@ Các tình huống và cách khắc phục dưới đây bám sát thiết kế 
 ### 3.1. Gemini không pair được hoặc báo lỗi proof
 1. Xác nhận Chrome profile đang dùng cho Gemini **không phải** `Profile 3` hay `Profile 7` (hai profile này bị chặn cứng để tránh đụng `Chat On Steroids`).
 2. Đảm bảo đã đăng nhập tài khoản Google tại `https://gemini.google.com` trong đúng Chrome profile đó và thấy biểu tượng tài khoản Google ở góc trên phải.
-3. Trong **GemForge → Settings → Preferences → Gemini accounts and Chrome profiles**:
+3. Trong **GemForge → Settings → Appearance → Preferences → Gemini accounts and Chrome profiles**:
    - Nếu tài khoản đã có slot nhưng mới gỡ/cài lại extension: bấm **Pause** → đợi rảnh → bấm **Re-pair** (thay proof mà không mất slot).
    - Nếu đổi hẳn Chrome profile hoặc tài khoản: bấm **Unpair**, sau đó chọn đúng tier (`Pro`, `Ultra / Carbon`, `Education / Student`) và bấm **Pair browser** lại từ đầu.
 
@@ -58,7 +58,7 @@ Các tình huống và cách khắc phục dưới đây bám sát thiết kế 
 ## 4. Không thấy model Gemini (`4 Hydrogen High`) hoặc sai tier
 
 1. Mở tab `https://gemini.google.com/app` trong Chrome profile đã pair, mở thử nút chọn model trên web để chắc chắn tài khoản đó thực sự được Google cấp **4 Hydrogen** (hoặc **4 Neon** / **4 Carbon**).
-2. Trong **GemForge → Settings → Preferences → Available Gemini models**, bấm **Refresh**.
+2. Trong **GemForge → Settings → Appearance → Preferences → Available Gemini models**, bấm **Refresh**.
 3. Kiểm tra đúng **tier** của slot (`Pro`, `Ultra / Carbon`, `Education / Student`): GemForge không tự trộn model giữa tài khoản Pro và Ultra khác tier.
 4. Với bản 1.0.2 Unified (`2ffe281eda74`), nhãn tiếng Việt ghép liền như `HydrogenCao` đã được chuẩn hóa đúng thành `hydrogen / high` (không còn `picker_drift` giả). Nếu vẫn thấy `picker_drift` thật (ví dụ Gemini tự hạ từ `Hydrogen High` xuống `Hydrogen Thấp` hoặc `Neon`), đó là cảnh báo thật từ provider — hãy kiểm tra hạn mức tài khoản hoặc mở picker chọn lại `High`.
 

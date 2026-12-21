@@ -47,7 +47,7 @@ Trong `src/shared/connector-names.ts`:
 | Bật/tắt quyền công cụ trong **Setup / Permissions**, thêm/xóa plugin ngoài trong tab **Plugins**, hoặc nâng cấp GemForge có thay đổi danh sách tool | **Refresh plugin** trong ChatGPT (`Settings → Plugins` → chọn `GemForge Core (<SUFFIX>)` / `GemForge Plugins (<SUFFIX>)` → **Refresh**). *(Lưu ý: GemForge có tùy chọn tự refresh, nhưng nếu ChatGPT chưa thấy tool mới thì bấm Refresh thủ công.)* |
 | Thêm **máy tính mới**, thêm **surface mới** (ví dụ bật thêm Desktop hoặc Plugins), hoặc tạo **Tunnel ID mới** | **Tạo connector mới** trong ChatGPT với tên có suffix riêng của máy đó. |
 | Đổi tên suffix của máy hiện tại | Đổi tên connector tương ứng trong ChatGPT **Settings → Plugins** (không cần tạo tunnel mới nếu vẫn giữ Tunnel ID cũ). |
-| Gỡ & cài lại extension trên Chrome, đổi Chrome profile, hoặc xuất hiện lỗi proof mismatch | **Pair lại:** với ChatGPT dùng **Settings → Browser extension → Unpair** rồi kết nối lại; với Gemini dùng **Settings → Preferences → Gemini accounts and Chrome profiles → Re-pair** (hoặc **Unpair** → **Pair browser**). |
+| Gỡ & cài lại extension trên Chrome, đổi Chrome profile, hoặc xuất hiện lỗi proof mismatch | **Pair lại:** với ChatGPT dùng **Settings → Browser extension → Unpair** rồi kết nối lại; với Gemini dùng **Settings → Appearance → Preferences → Gemini accounts and Chrome profiles → Re-pair** (hoặc **Unpair** → **Pair browser**). |
 | Nâng cấp GemForge cùng máy (ví dụ 1.0.2 → 1.0.2 Unified) | **KHÔNG cần tạo connector mới**, **KHÔNG cần Pair lại** (chỉ cần đóng Chrome trước khi cài đè để extension cập nhật sạch). |
 
 ---
@@ -77,7 +77,7 @@ Dựa trực tiếp vào implementation trong `src/shared/connector-names.ts`, `
 ### Cách thu hồi quyền máy cũ (khi thanh lý, đổi máy hoặc không dùng nữa)
 1. Trên **ChatGPT Web** (`https://chatgpt.com/plugins` → **Settings → Plugins**): xóa các plugin `GemForge Core (<OLD>)`, `GemForge Desktop (<OLD>)`, `GemForge Plugins (<OLD>)`.
 2. Trên **OpenAI Platform** (`https://platform.openai.com/settings/organization/api-keys` & mục Tunnels): **Revoke** API key và xóa Tunnel ID của máy cũ.
-3. Trên máy cũ (nếu còn truy cập): vào **GemForge → Setup** bấm **Remove stored API key**, vào **Settings → Preferences** bấm **Unpair** các tài khoản Gemini, và **Unpair** Browser extension.
+3. Trên máy cũ (nếu còn truy cập): vào **GemForge → Setup** bấm **Remove stored API key**, vào **Settings → Appearance → Preferences** bấm **Unpair** các tài khoản Gemini, và **Unpair** Browser extension.
 
 ---
 
@@ -88,7 +88,7 @@ Quy trình cho **Gemini Web** (`gemini.google.com`) hoàn toàn độc lập v�
 1. **Tạo Chrome profile độc lập** trên máy mới (không hardcode `Profile 8` hay `Profile 2`, tuyệt đối không dùng chung `Profile 3` / `Profile 7` của CoS).
 2. Nạp extension từ `%APPDATA%\gemforge\extension` vào Chrome profile đó (`chrome://extensions` → Developer mode → Load unpacked).
 3. Mở `https://gemini.google.com` trong profile đó và đăng nhập tài khoản Google muốn dùng cho máy này.
-4. Vào **GemForge → Settings → Preferences → Gemini accounts and Chrome profiles**:
+4. Vào **GemForge → Settings → Appearance → Preferences → Gemini accounts and Chrome profiles**:
    - Chọn đúng tier tài khoản (**Pro**, **Ultra / Carbon**, hoặc **Education / Student**).
    - Đặt tên gợi nhớ (ví dụ `Pro Laptop` hoặc `Ultra Laptop`).
    - Bấm **Pair browser** → hoàn tất xác thực profile challenge chính thức.

@@ -1,8 +1,8 @@
-# GemForge 1.0.0 — Hướng dẫn cài đặt từ A đến Z (Windows)
+# GemForge 1.0.2 — Hướng dẫn cài đặt từ A đến Z (Windows)
 
 Dành cho người mới: từ bộ cài Windows, tạo Chrome profile riêng, ghép Gemini, tới lần kiểm tra đọc tệp đầu tiên. ChatGPT và tunnel là phần mở rộng tùy chọn nếu dùng Gemini làm Prime (AI chính).
 
-Hướng dẫn đối chiếu mã nguồn 1.0.0 trên nhánh `release/daily-rc-v6`, mốc `80afc5f8913c4e63919faefe6118b6e44fc7c373`. Tên nút GemForge tiếng Anh là nhãn trong source, không phải kết quả thử bộ cài thực tế. Các thao tác Windows, Chrome và trang Google/OpenAI là hướng dẫn theo giao diện thông thường hoặc ảnh Setup có sẵn, chưa kiểm chứng trực tiếp trên dịch vụ. Tên và vị trí nút có thể khác theo ngôn ngữ, phiên bản hoặc tài khoản. Không cần đọc source để làm theo.
+Hướng dẫn đối chiếu mã nguồn trên nhánh `main` (GemForge 1.0.2 Unified). Tên nút GemForge tiếng Anh là nhãn trong source; các thao tác Windows, Chrome và trang Google/OpenAI có thể khác nhẹ theo ngôn ngữ, phiên bản hoặc tài khoản. Không cần đọc source để làm theo.
 
 ## 1. Hiểu trước khi cài
 
@@ -24,17 +24,17 @@ GemForge là ứng dụng desktop độc lập, điều phối chat, project, qu
 - Internet, quyền cài đặt phù hợp, tài khoản Google đã đăng nhập được vào Gemini. Nếu dùng GPT, cần thêm ChatGPT và quyền custom MCP apps/plugins, OpenAI Platform theo workspace.
 - Thư mục thử nghiệm không có dữ liệu mật hay khóa API.
 
-## 2. Chuyển từ bản thử nghiệm 2.1.54 sang 1.0.0
+## 2. Chuyển từ bản thử nghiệm 2.1.54 hoặc bản 1.0.x cũ sang 1.0.2
 
-Nếu chưa từng cài, chuyển đến mục 3. Số phiên bản chính thức 1.0.0 nhỏ hơn 2.1.54; không coi đây là một lần tự động update thông thường. **Sao lưu trước, gỡ chương trình cũ sau.**
+Nếu chưa từng cài, chuyển đến mục 3. Số phiên bản chính thức 1.0.2 nhỏ hơn 2.1.54; nếu nâng từ 2.1.54, không coi đây là một lần tự động update thông thường. **Sao lưu trước, gỡ chương trình cũ sau.** (Khi nâng từ 1.0.0/1.0.1 lên 1.0.2 Unified, vẫn khuyến nghị sao lưu trước và đóng Chrome để cập nhật extension sạch.)
 
-Trước cả hai lớp sao lưu bên dưới, ngừng giao việc mới và xác minh công việc đang chạy đã kết thúc an toàn. Nếu bản đang dùng có Operator Recovery Panel (trong 1.0.0 nằm ở **Settings → Agents → Browser → Browser & history**), chọn **Pause new admissions**, sau đó **Refresh**. Chỉ tiếp tục chuyển phiên bản khi thấy **Rollback Quiescence: QUIESCENT (verified current · admissions paused durably)**, các store có thẩm quyền khỏe, không còn công việc chưa giải quyết hoặc kết quả chưa xác định (Unknown). Nếu trạng thái stale/unavailable, draining/blocked, còn pending hoặc Unknown, dừng chuyển phiên bản; đối chiếu tác dụng thực tế của thao tác và giải quyết có chủ đích, không tự gửi lại, xóa ledger hay reset để làm mất cảnh báo. Không giả định bản 2.1.54 có panel này. Nếu không có panel, kiểm tra chat, worker, lịch chạy và thao tác còn dang dở thủ công; nếu không xác minh được trạng thái an toàn, chưa gỡ/cài. Panel không tự backup, restore hay đổi phiên bản.
+Trước cả hai lớp sao lưu bên dưới, ngừng giao việc mới và xác minh công việc đang chạy đã kết thúc an toàn. Nếu bản đang dùng có Operator Recovery Panel (trong 1.0.2 nằm ở **Settings → Agents → Browser → Browser & history**), chọn **Pause new admissions**, sau đó **Refresh**. Chỉ tiếp tục chuyển phiên bản khi thấy **Rollback Quiescence: QUIESCENT (verified current · admissions paused durably)**, các store có thẩm quyền khỏe, không còn công việc chưa giải quyết hoặc kết quả chưa xác định (Unknown). Nếu trạng thái stale/unavailable, draining/blocked, còn pending hoặc Unknown, dừng chuyển phiên bản; đối chiếu tác dụng thực tế của thao tác và giải quyết có chủ đích, không tự gửi lại, xóa ledger hay reset để làm mất cảnh báo. Không giả định bản 2.1.54 có panel này. Nếu không có panel, kiểm tra chat, worker, lịch chạy và thao tác còn dang dở thủ công; nếu không xác minh được trạng thái an toàn, chưa gỡ/cài. Panel không tự backup, restore hay đổi phiên bản.
 
 ### 2.1. Sao lưu hai lớp
 
 **A. Export cài đặt:** trong bản đang dùng, nếu có chức năng này, vào **Settings → General → Backup → Export settings → Export…**. Hộp thoại **Export settings** có **Include saved keys**. Chỉ bật nếu cần các khóa được phép xuất. Nhập **Passphrase**, **Passphrase again** (tối thiểu 8 ký tự; nên dài và mạnh), rồi **Export**, lưu JSON ở nơi an toàn.
 
-Ở 1.0.0, JSON backup không mang các approved folders, lịch sử chat đầy đủ, tunnel/connector ID, suffix máy, cổng bridge, bridge token hoặc Gemini enrollment. Các khóa API/plugin thuộc danh sách cho phép mới được xuất tùy chọn, mã hóa bằng passphrase. Mất passphrase thì không thể khôi phục phần khóa. Export cài đặt **không thay thế** sao lưu dữ liệu đầy đủ.
+Ở 1.0.2, JSON backup không mang các approved folders, lịch sử chat đầy đủ, tunnel/connector ID, suffix máy, cổng bridge, bridge token hoặc Gemini enrollment. Các khóa API/plugin thuộc danh sách cho phép mới được xuất tùy chọn, mã hóa bằng passphrase. Mất passphrase thì không thể khôi phục phần khóa. Export cài đặt **không thay thế** sao lưu dữ liệu đầy đủ.
 
 **B. Sao lưu nguyên thư mục dữ liệu:**
 
@@ -43,37 +43,37 @@ Trước cả hai lớp sao lưu bên dưới, ngừng giao việc mới và xá
 3. Sao chép cả thư mục sang nơi riêng có ngày tháng, không nằm trong thư mục nguồn hoặc thư mục chương trình sắp gỡ. Kiểm tra bản sao tồn tại, đọc được và có dữ liệu dự kiến. Không di chuyển/xóa bản gốc. Nếu chưa có bản sao hợp lệ, dừng chuyển phiên bản.
 4. Sao lưu riêng các project thực tế bằng Git hoặc phương pháp sao lưu phù hợp. Giữ nguyên Chrome profile riêng; không sao chép cookie/profile của người khác.
 
-Source 1.0.0 đặt `userData` là `appData/gemforge`; `config.json` chứa cài đặt không bí mật, `secrets.bin` chứa dữ liệu được OS bảo vệ. Bản sao toàn thư mục có thể chứa lịch sử và thông tin nhạy cảm; không gửi lên chat, repo hoặc nơi công cộng. Bí mật mã hóa có thể không đọc được ở máy/Windows user khác hoặc khi khóa hệ điều hành thay đổi.
+Source 1.0.2 đặt `userData` là `appData/gemforge`; `config.json` chứa cài đặt không bí mật, `secrets.bin` chứa dữ liệu được OS bảo vệ. Bản sao toàn thư mục có thể chứa lịch sử và thông tin nhạy cảm; không gửi lên chat, repo hoặc nơi công cộng. Bí mật mã hóa có thể không đọc được ở máy/Windows user khác hoặc khi khóa hệ điều hành thay đổi.
 
 ### 2.2. Gỡ chương trình cũ
 
 1. Sau khi sao lưu, mở quản lý ứng dụng của Windows (Settings → Apps; tên Installed apps / Apps & features tùy phiên bản). Tìm đúng GemForge bản thử nghiệm, chọn Uninstall.
 2. Chỉ gỡ chương trình. Nếu trình gỡ đưa ra tùy chọn xóa dữ liệu người dùng, không chọn. Không xóa thủ công `%APPDATA%\gemforge`, không xóa Chrome profile.
-3. Kiểm tra dữ liệu và bản sao vẫn còn rồi mới cài 1.0.0.
+3. Kiểm tra dữ liệu và bản sao vẫn còn rồi mới cài 1.0.2.
 
-Cấu hình NSIS 1.0.0 có `deleteAppDataOnUninstall: false`. Đây không phải bằng chứng trình gỡ của mọi bản thử nghiệm cũ giữ nguyên dữ liệu; cũng không bảo đảm tương thích khi hạ số phiên bản. Nếu app mới không đọc được dữ liệu, thoát app, giữ riêng cả backup trước chuyển phiên bản và dữ liệu mới, hỏi người phát hành cách phục hồi. Không ghi đè backup khi app mở hoặc bấm `Start fresh…` khi chưa hiểu hậu quả.
+Cấu hình NSIS 1.0.2 có `deleteAppDataOnUninstall: false`. Đây không phải bằng chứng trình gỡ của mọi bản thử nghiệm cũ giữ nguyên dữ liệu; cũng không bảo đảm tương thích khi hạ số phiên bản. Nếu app mới không đọc được dữ liệu, thoát app, giữ riêng cả backup trước chuyển phiên bản và dữ liệu mới, hỏi người phát hành cách phục hồi. Không ghi đè backup khi app mở hoặc bấm `Start fresh…` khi chưa hiểu hậu quả.
 
 *Nguồn:* [electron-builder.yml](../electron-builder.yml), [src/main/index.ts](../src/main/index.ts) (`app.setPath('userData', …)`), [config.ts](../src/main/config.ts) (`initConfigPath`), [secrets.ts](../src/main/secrets.ts), [settings-backup.ts](../src/main/settings-backup.ts), [index.html](../src/renderer/index.html) (Backup và nơi gắn recovery panel), [operator-recovery-panel.ts](../src/renderer/operator-recovery-panel.ts) (safe version-change checklist, verified current quiescence).
 
-## 3. Cài GemForge 1.0.0
+## 3. Cài GemForge 1.0.2
 
 ### 3.1. Bộ cài đúng
 
-Tên phân phối chính thức dự kiến là **`GemForge-Setup-1.0.0.exe`**. Chỉ dùng tệp từ người phát hành, đã xác minh là 1.0.0 đúng kiến trúc. Tên tệp không tự chứng minh phiên bản hay nguồn gốc.
+Tên phân phối thủ công là **`GemForge-Setup-1.0.2.exe`**. Chỉ dùng tệp từ nguồn đáng tin cậy, đã xác minh SHA-256 là 1.0.2 đúng kiến trúc. Tên tệp không tự chứng minh phiên bản hay nguồn gốc.
 
-**Phân biệt tên phân phối và tên đầu ra build:** tại mốc source này, `electron-builder.yml` đặt `GemForge-Setup-${arch}.${ext}`. Đầu ra Windows x64 theo cấu hình là `GemForge-Setup-x64.exe` (ARM64: `GemForge-Setup-arm64.exe`). Tên có 1.0.0 chỉ dùng nếu người phát hành đặt tên đó cho đúng bộ cài đã xác minh. Hướng dẫn này không xác nhận EXE đã được build, ký, tải lên hay tồn tại và không đưa link tải giả. Nếu chưa có tệp đáng tin cậy, xin bộ cài từ người phát hành.
+**Phân biệt tên phân phối và tên đầu ra build:** `electron-builder.yml` đặt `GemForge-Setup-${arch}.${ext}`. Đầu ra Windows x64 theo cấu hình là `GemForge-Setup-x64.exe` (ARM64: `GemForge-Setup-arm64.exe`). Tên có `1.0.2` chỉ dùng nếu người phát hành đặt tên đó cho đúng bộ cài đã xác minh. Nếu chưa có tệp đáng tin cậy, xin bộ cài từ người phát hành.
 
 ### 3.2. Cài và mở app
 
 1. Đóng GemForge cũ nếu còn chạy. Mở EXE đã xác minh. Nếu Windows cảnh báo bảo mật, kiểm tra nguồn, chữ ký/hash nếu người phát hành cung cấp; không vô hiệu hóa bảo vệ Windows cho tệp không rõ nguồn.
 2. Theo trình cài NSIS, chọn vị trí chương trình phù hợp và xác nhận. Cấu hình cho phép chọn thư mục cài, cài theo user (không mặc định per-machine), tạo shortcut Desktop và Start Menu tên GemForge.
-3. Mở **GemForge** từ shortcut. Giữ app chạy trong quá trình thiết lập, kiểm tra thông tin phiên bản khi có hiển thị phải là 1.0.0.
+3. Mở **GemForge** từ shortcut. Giữ app chạy trong quá trình thiết lập, kiểm tra thông tin phiên bản khi có hiển thị phải là 1.0.2.
 4. Nhấn **Settings** ở cuối sidebar. Nếu muốn tiếng Việt: **Appearance → Preferences → Language → Tiếng Việt**. Có thể tìm các mục theo nhãn tiếng Anh bằng **Search settings…** khi giao diện English.
 5. Vào **Settings → Agents → Models → New-chat provider**, chọn **Gemini** cho luồng chính. ChatGPT và AGY là các lựa chọn khác khi đã thiết lập tương ứng.
 
 Các trang Setup có thể tự chuyển khi bước hoàn thành; một số nút chỉ xuất hiện theo provider/quyền. Với Gemini, remote tunnel không bắt buộc cho bridge cục bộ.
 
-*Nguồn:* [package.json](../package.json), [version.ts](../src/main/version.ts) (APP_VERSION 1.0.0, BRIDGE_PROTOCOL 15), [electron-builder.yml](../electron-builder.yml), [index.html](../src/renderer/index.html).
+*Nguồn:* [package.json](../package.json), [version.ts](../src/main/version.ts) (APP_VERSION 1.0.2, BRIDGE_PROTOCOL 15), [electron-builder.yml](../electron-builder.yml), [index.html](../src/renderer/index.html).
 
 ## 4. Tạo Chrome profile riêng cho từng tài khoản
 
@@ -106,7 +106,7 @@ Giữ riêng các phiên, không trộn GPT vào profile Gemini đã enroll. Goo
 
 1. Mở **Settings → Setup → Browser**, chọn **Chrome**. Tại **Install the extension**, nhấn **Open extension folder**.
 2. File Explorer mở thư mục được app chọn. Nếu cần xem đường dẫn, mở **Need help?** (có đường dẫn và **Download extension ZIP**). Ưu tiên thư mục app mở cho bản hiện tại, không dùng bản CoS/ZIP cũ hoặc không rõ nguồn.
-3. Với cài đặt Windows thông thường của source này, thư mục ổn định là **`%APPDATA%\gemforge\extension`**; app materialize từ `resources\extension` của gói cài. Luôn lấy đường dẫn thực tế từ nút mở. Thư mục phải trực tiếp chứa `manifest.json`, version 1.0.0, manifest v3. Nếu không thấy manifest, kiểm tra cài đặt, đừng chọn thư mục cha.
+3. Với cài đặt Windows thông thường của source này, thư mục ổn định là **`%APPDATA%\gemforge\extension`**; app materialize từ `resources\extension` của gói cài. Luôn lấy đường dẫn thực tế từ nút mở. Thư mục phải trực tiếp chứa `manifest.json`, version `1.0.2` (build stamp `2ffe281eda74`), manifest v3. Nếu không thấy manifest, kiểm tra cài đặt, đừng chọn thư mục cha.
 4. Gói đóng có cơ chế ghi `build-stamp.txt` để so build. Không tự tạo/sửa stamp hoặc manifest để làm mất cảnh báo.
 
 ### 5.2. Load unpacked trong từng profile
@@ -114,7 +114,7 @@ Giữ riêng các phiên, không trộn GPT vào profile Gemini đã enroll. Goo
 1. Mở đúng Chrome profile, nhập `chrome://extensions`.
 2. Bật **Developer mode**, chọn **Load unpacked**.
 3. Chọn thư mục trực tiếp chứa manifest ở mục 5.1, không chọn EXE, ZIP, `resources` hay thư mục cha.
-4. Kiểm tra có một extension **GemForge browser extension** (tên rút gọn GemForge) 1.0.0, đang bật. Nếu đã cài bản GemForge cũ, ưu tiên cập nhật/reload extension hiện có từ đúng thư mục khi không có công việc đang chạy, tránh cài trùng. Không sửa extension CoS hoặc profile khác.
+4. Kiểm tra có một extension **GemForge browser extension** (tên rút gọn GemForge) `1.0.2`, đang bật. Nếu đã cài bản GemForge cũ, ưu tiên cập nhật/reload extension hiện có từ đúng thư mục khi không có công việc đang chạy, tránh cài trùng. Không sửa extension CoS hoặc profile khác.
 5. Nếu cần, ghim biểu tượng GemForge từ menu extensions (mảnh ghép). Mở trang Gemini/ChatGPT tương ứng; reload trang nhàn rỗi sau cài. Kiểm tra Site access cho đúng website. Lặp các bước ở từng profile được phép.
 
 ### 5.3. Kiểm tra chấm trạng thái, version, stamp
@@ -129,7 +129,7 @@ Mở popup GemForge trong Chrome:
 | **Disconnected** | Đã ngắt; dùng **Connect** khi muốn nối lại đúng app/profile |
 | **Version mismatch** | Cập nhật/reload extension nhàn rỗi từ đúng thư mục, không bỏ qua mismatch |
 
-Setup hiển thị **Extension connected and up to date** hoặc **Extension installed and up to date** khi extension được nhận diện. Nếu **Update your extension** / **Extension version could not be verified**, dùng lại thư mục app và reload khi nhàn rỗi. Mục Gemini readiness (mục 6) còn báo **Extension build …, MAIN expects …** nếu có stamp; hai giá trị phải khớp. `unknown` không phải bằng chứng khớp. Protocol nội bộ là 15; chỉ trùng 1.0.0 hoặc chấm xanh không chứng minh mọi hoạt động đã sẵn sàng.
+Setup hiển thị **Extension connected and up to date** hoặc **Extension installed and up to date** khi extension được nhận diện. Nếu **Update your extension** / **Extension version could not be verified**, dùng lại thư mục app và reload khi nhàn rỗi. Mục Gemini readiness (mục 6) còn báo **Extension build …, MAIN expects …** nếu có stamp; hai giá trị phải khớp (`2ffe281eda74` trên bản 1.0.2 Unified). `unknown` không phải bằng chứng khớp. Protocol nội bộ là 15; chỉ trùng `1.0.2` hoặc chấm xanh không chứng minh mọi hoạt động đã sẵn sàng.
 
 Mở **Advanced** trong popup nếu cần xem chẩn đoán. Không công khai thông tin nhạy cảm.
 
@@ -257,7 +257,7 @@ Xem thêm [MULTI_PC_SETUP_3MIN.md](MULTI_PC_SETUP_3MIN.md) cho nhiều máy.
 
 ### 9.1. Tạo thư mục demo
 
-Dùng File Explorer tạo thư mục riêng, ví dụ `Documents\GemForge-demo`. Dùng Notepad tạo tệp UTF-8 `hello.txt` có đúng một dòng: `Xin chao GemForge 1.0.0`. Lưu đúng đuôi .txt, không có dữ liệu thật.
+Dùng File Explorer tạo thư mục riêng, ví dụ `Documents\GemForge-demo`. Dùng Notepad tạo tệp UTF-8 `hello.txt` có đúng một dòng: `Xin chao GemForge 1.0.2`. Lưu đúng đuôi .txt, không có dữ liệu thật.
 
 - **Approved folder:** vào **Setup → Folder / Pick a folder to share → Add**, hoặc **Settings → Workspace → Folders → Add**. Chọn đúng thư mục demo, không chọn ổ C:, toàn bộ thư mục user hoặc thư mục chứa secret. Xem bí danh đường dẫn ngắn thực tế mà app gán.
 - **Project:** quay về chat, tại sidebar **Projects** nhấn dấu + (**Add a project folder**) → **Folder on this computer…**; chọn thư mục demo. Có thể dùng **Share a folder** ở composer. Project cục bộ không nhất thiết là ChatGPT Project; nếu được đề nghị liên kết ChatGPT Project, không cần cho bài thử Gemini. Kiểm tra project và approved folder đúng chỗ. Chọn **New chat in this project** (dấu + hoặc New chat trong menu project).
@@ -294,14 +294,14 @@ Nếu muốn thử worker: bật Sub-agents, vào **Settings → Agents → Work
 
    > Chỉ dùng công cụ đọc tệp của GemForge trong project hiện tại. Hãy mở hello.txt, trả lời chính xác nội dung một dòng của tệp và nói tệp nào bạn đã đọc. Không sửa/tạo/xóa tệp, không chạy lệnh, không dùng worker.
 
-4. Xem tool call trong chat và mục **Activity** (ở trang Workspace hoặc trang Activity trong Settings). Phải có thao tác đọc thật trong đúng project, nội dung `Xin chao GemForge 1.0.0`, không có thao tác ghi/chạy lệnh. Kiểm tra tệp không đổi bằng Notepad nếu cần. Nếu AI chỉ đoán, không có bằng chứng đọc, bài thử chưa đạt.
+4. Xem tool call trong chat và mục **Activity** (ở trang Workspace hoặc trang Activity trong Settings). Phải có thao tác đọc thật trong đúng project, nội dung `Xin chao GemForge 1.0.2`, không có thao tác ghi/chạy lệnh. Kiểm tra tệp không đổi bằng Notepad nếu cần. Nếu AI chỉ đoán, không có bằng chứng đọc, bài thử chưa đạt.
 5. Nếu dùng GPT sau mục 8, mở chat mới đúng project, chọn **GPT**, model có quyền và Core connector đúng máy, gửi cùng prompt; xác nhận Core nhận call thật. Gemini thành công không chứng minh GPT/tunnel hoạt động.
 
 **Thử worker tùy chọn:** bật Sub-agents và giữ worker read-only theo mục 9.3; yêu cầu một worker đọc hello.txt, báo về Prime bằng chứng, không ghi/chạy lệnh. Xác nhận worker thật được tạo và báo lại. Nếu không đủ quyền/provider/quota, dừng; không ép gửi lặp hoặc đổi account để né lỗi.
 
 ### Checklist tự nghiệm thu
 
-- [ ] Đúng GemForge 1.0.0 và extension từ thư mục app.
+- [ ] Đúng GemForge 1.0.2 và extension từ thư mục app (stamp `2ffe281eda74`).
 - [ ] Popup bridge xanh, cổng đúng; stamp không mismatch.
 - [ ] Mỗi Gemini profile verified và readiness đạt; account/model đúng.
 - [ ] Project demo đúng thư mục; Read-only và quyền đọc phù hợp.
@@ -333,7 +333,10 @@ Khi báo lỗi, dùng mục **Activity** trong Workspace hoặc trang Activity c
 
 ## 12. Bước tiếp theo
 
+- [Cài đặt nhanh trên máy mới](GF-INSTALL-NEW-PC.md) (kèm hướng dẫn bật Unified Context Engine & Project Lock).
+- [Thiết lập nhiều máy & Connector Suffix](GF-MULTI-PC-SETUP.md).
+- [Sao lưu & khôi phục dữ liệu](GF-BACKUP-RESTORE.md).
 - [Hướng dẫn sử dụng GemForge](HUONG_DAN_SU_DUNG_GEMFORGE.md): chat, project, model, Prime/worker, quyền và điều phối công việc.
-- [Hướng dẫn nhiều máy](MULTI_PC_SETUP_3MIN.md).
+- [Hướng dẫn nhiều máy (tổng quan ngắn)](MULTI_PC_SETUP_3MIN.md).
 
 Bắt đầu từng chat nhỏ, cấp quyền vừa đủ, kiểm tra kết quả tool thật và lưu backup. GemForge hỗ trợ điều phối; bạn vẫn quyết định quyền truy cập, xác nhận thay đổi quan trọng và tuân thủ giới hạn nhà cung cấp.

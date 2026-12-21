@@ -9,14 +9,14 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
-## [1.0.2] — Gemini durable worker delivery recovery
+## [1.0.2] — Unified Context & Memory Engine, durable worker recovery & picker reliability
 
-- Preserve renderer protection for an open, authenticated Gemini Prime with an outstanding durable worker wait, independently of ordinary activity expiry or worker parking. Release protection when delivery is terminal, unknown, cancelled, blocked, or no longer owned.
-- Recover ready worker results after companion reconnect and report exact tab visibility. Keep the previous document fenced when a tab is still loading or its ownership has changed.
-- Accept the actual native Gemini turn/assistant ID pair during full-transcript reproof, and recover an unclicked wait when the source node is remounted in the same document. Reproof and delivery remain subject to the original authority, exact transcript and fresh source identity checks.
-- Resolve the GPT-6.2 dotted model alias only when its observed canonical option is unique; keep unknown or ambiguous selections fail-closed.
-- Record bounded activity and claim diagnostics. Preserve durable delivery intent, confirmed ACK, report custody and no automatic resend of an unknown delivery.
-- App and companion version 1.0.2; bridge protocol 15 unchanged. Use the existing stable extension folder, not a version-specific unpacked folder. Native provider acceptance and official release remain gated; source integration tests alone do not certify them.
+- **Unified Context & Memory Engine (opt-in `ui.unifiedContextEngine`):** Share `ConversationReadLedger` (SHA-256 freshness validation, unchanged receipts, compact diffs), Adaptive Context Compiler, Project Intelligence M9c, `selectContextFastPath`, and scoped Project/Session Memory across Gemini and ChatGPT Prime/Worker roles. Turn-1 conversation correlation enables repeated-read deduplication once ownership is verified.
+- **Smart Model Routing (opt-in `ui.smartModelRouting`, default OFF):** Recommend models based on actual MCP/tool requirements without silently changing models, downgrading reasoning, or resending prompts.
+- **Context vs Quota UI separation:** Distinguish local Context estimates from provider-reported account quota in the composer meter UI (`context-meter.ts`).
+- **Durable worker delivery & ownership safety:** Preserve renderer protection during durable worker waits, protect historical `result_ready` barriers from accidental cancellation (`user_interjection`, `stop`, `compact_handoff`), fix `agents.finish` ownership/attribution, recover ready delivery work after reconnect/visibility changes, and preserve full-transcript reproof safety checks without replaying unknown deliveries.
+- **Model picker & Gemini lifecycle fixes:** Strictly distinguish GPT-6.2 Sol (`Instant`, `medium`, `high`, `xhigh`), normalize Vietnamese/English Gemini picker labels (eliminating false `picker_drift` such as `HydrogenCao`), and verify Gemini `turn_end` tool-continuation transitions so each user turn shows one clean Final without leaking internal MCP payloads.
+- App and companion version `1.0.2` (build stamp `2ffe281eda74`); bridge protocol `15` unchanged. Use the existing stable extension folder (`%APPDATA%\gemforge\extension`).
 
 ## [1.0.1] — Bridge recovery, Gemini timeline and chat links
 

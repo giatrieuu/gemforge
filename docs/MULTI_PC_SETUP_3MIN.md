@@ -1,8 +1,8 @@
-# GemForge 1.0.0 — Thiết lập trên máy tính thứ hai
+# GemForge 1.0.2 — Thiết lập trên máy tính thứ hai
 
 Hướng dẫn nhanh để mang các tùy chọn của GemForge từ Máy 1 sang Máy 2. Thời gian thực tế phụ thuộc vào việc cài đặt, đăng nhập, ghép nối trình duyệt và quyền sử dụng dịch vụ; không có cam kết hoàn tất trong ba phút.
 
-Xem [Hướng dẫn cài đặt GemForge đầy đủ](HUONG_DAN_CAI_DAT_GEMFORGE_DAY_DU.md) và [Hướng dẫn sử dụng GemForge 1.0.0](HUONG_DAN_SU_DUNG_GEMFORGE.md). Các tên nút bên dưới là nhãn giao diện tiếng Anh của GemForge.
+Xem [Hướng dẫn cài đặt GemForge đầy đủ](HUONG_DAN_CAI_DAT_GEMFORGE_DAY_DU.md), [Hướng dẫn sử dụng GemForge 1.0.2](HUONG_DAN_SU_DUNG_GEMFORGE.md), [Thiết lập Multi-PC & Suffix](GF-MULTI-PC-SETUP.md) và [Sao lưu & khôi phục](GF-BACKUP-RESTORE.md). Các tên nút bên dưới là nhãn giao diện tiếng Anh của GemForge.
 
 ## 1. Máy 1 — Xuất cài đặt
 
@@ -20,7 +20,7 @@ Xem [Hướng dẫn cài đặt GemForge đầy đủ](HUONG_DAN_CAI_DAT_GEMFORG
 
 ## 2. Máy 2 — Cài đặt, nhập backup và thêm thư mục
 
-1. Cài GemForge 1.0.0. Nếu nhận bộ cài được phân phối với tên `GemForge-Setup-1.0.0.exe`, xác minh nguồn gốc trước khi cài. Cấu hình build Windows x64 tạo `GemForge-Setup-x64.exe`. Trình cập nhật tìm bộ cài theo kiến trúc (`GemForge-Setup-x64.exe` hoặc `GemForge-Setup-arm64.exe`), nên bên phân phối phải giữ các tệp theo tên này để phục vụ cập nhật; tên có số phiên bản chỉ dùng cho phân phối cài thủ công. Dữ liệu Windows của GemForge ở `%APPDATA%\gemforge`, riêng với CoS.
+1. Cài GemForge 1.0.2. Nếu nhận bộ cài được phân phối với tên `GemForge-Setup-1.0.2.exe`, xác minh nguồn gốc và SHA-256 trước khi cài. Cấu hình build Windows x64 tạo `GemForge-Setup-x64.exe`. Trình cập nhật tìm bộ cài theo kiến trúc (`GemForge-Setup-x64.exe` hoặc `GemForge-Setup-arm64.exe`), nên bên phân phối phải giữ các tệp theo tên này để phục vụ cập nhật; tên có số phiên bản chỉ dùng cho phân phối cài thủ công. Dữ liệu Windows của GemForge ở `%APPDATA%\gemforge`, riêng với CoS.
 2. Mở **Settings → General → Backup → Import settings → Import…** và chọn tệp JSON từ Máy 1. Việc chọn tệp chỉ tạo bản xem trước, chưa áp dụng.
 3. Đọc tên tệp, ngày lưu (nếu có), số tùy chọn sẽ thay đổi và **Review changes** (số thay đổi theo nhóm cài đặt). Nếu có **More access for ChatGPT**, kiểm tra kỹ những quyền được mở rộng, ví dụ bật khả năng chỉnh sửa/chạy lệnh, tắt chế độ chỉ đọc, thay đổi quy tắc lệnh hoặc tắt giới hạn truy cập. Nếu chưa phù hợp, bấm **Cancel**.
 4. Nếu tệp có khóa được mã hóa, lựa chọn **Also import 1 saved key** hoặc **Also import N saved keys** mặc định không được tích. Chỉ tích khi muốn nhập khóa và điền **Passphrase** đã dùng khi xuất. Các khóa cùng tên có thể thay thế giá trị đang lưu trên Máy 2. Bấm **Import** khi đã kiểm tra xong. Nếu cài đặt đều trùng và không chọn nhập khóa, nút Import không khả dụng.

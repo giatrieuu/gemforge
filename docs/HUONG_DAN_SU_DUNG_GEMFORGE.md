@@ -1,8 +1,8 @@
-# Hướng dẫn sử dụng GemForge v1.0.0 — từ lần đầu mở app đến làm việc dài hạn
+# Hướng dẫn sử dụng GemForge v1.0.2 — từ lần đầu mở app đến làm việc dài hạn
 
 Tài liệu này dành cho người mới, ưu tiên thao tác thật trên giao diện tiếng Anh của GemForge. Bạn có thể dùng tiếng Việt khi đặt câu hỏi và đổi ngôn ngữ tại **Settings → Appearance → Preferences → Language → Tiếng Việt**. Tên nút tiếng Anh được giữ lại để dễ tìm khi đọc hướng dẫn.
 
-Phạm vi: mã nguồn của nhánh `release/daily-rc-v6` tại commit `80afc5f8913c4e63919faefe6118b6e44fc7c373`. Đây là hướng dẫn dựa trên mã nguồn và nhãn giao diện của bản 1.0.0, không phải biên bản chạy thử tài khoản thật hay bộ cài. Những mục phụ thuộc đăng nhập, quyền, hệ điều hành, model, quota hoặc trạng thái extension có thể không xuất hiện trên máy của bạn.
+Phạm vi: mã nguồn của nhánh `main` (GemForge 1.0.2 Unified), bao gồm **Unified Context & Memory Engine** (`Settings → Agents → Models → Unified Context Engine`, mặc định tắt để tương thích ngược) và **Smart Model Routing** (`Settings → Agents → Models → Smart Model Routing`, mặc định tắt, chỉ gợi ý và không tự đổi model). Những mục phụ thuộc đăng nhập, quyền, hệ điều hành, model, quota hoặc trạng thái extension có thể không xuất hiện trên máy của bạn.
 
 Nếu chưa cài hoặc chưa kết nối trình duyệt, xem [Hướng dẫn cài đặt đầy đủ](HUONG_DAN_CAI_DAT_GEMFORGE_DAY_DU.md). Nếu chuyển sang máy thứ hai, xem [Hướng dẫn thiết lập nhiều máy](MULTI_PC_SETUP_3MIN.md).
 

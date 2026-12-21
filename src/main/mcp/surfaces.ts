@@ -109,7 +109,7 @@ const CORE: SurfaceDefinition = {
     'enabled it — spawns and coordinates worker agents, subagents or a parallel swarm across several ChatGPT conversations.',
   cardSummary: 'Files, patches and terminal.',
   required: true,
-  tools: ['read', 'read_session_document', 'inspect_session_document', 'view_image', 'find', 'apply_patch', 'save_image', 'exec_command', 'write_stdin', 'ask_user_to_run', 'user_request_status', 'update_plan', 'agents', 'session_finish', 'usage', 'exec']
+  tools: ['read', 'read_session_document', 'inspect_session_document', 'view_image', 'find', 'project_evidence', 'apply_patch', 'save_image', 'exec_command', 'write_stdin', 'ask_user_to_run', 'user_request_status', 'update_plan', 'agents', 'session_finish', 'usage', 'exec']
 };
 
 /**

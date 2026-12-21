@@ -25,7 +25,7 @@ import type { SessionControlsView } from './bridge.js';
 import { getConfig } from './config.js';
 import { projectInput, projectLive, RequestError } from './control-reads.js';
 import { logInfo } from './logger.js';
-import { deliveryProof, listInputs, sessionInputPolicy } from './session/input.js';
+import { deliveryProof, isUnofferedOpeningCancellable, listInputs, sessionInputPolicy } from './session/input.js';
 import type { InputArgs, InputEntry } from './session/input.js';
 import { getProject } from './projects.js';
 import { readSession } from './session/read-model.js';
@@ -331,19 +331,34 @@ async function cancel(id: string, rawBody: unknown): Promise<ActionReply> {
   // would free its chat for a second copy. Nothing is reported as cancelled unless the row is
   // provably not sent afterwards.
   if (row.state === 'sent' || row.state === 'tool') return notCancellable(row, 'already handed to ChatGPT');
+  if (row.state === 'unconfirmed') return notCancellable(row, 'Send was authorized; delivery is unconfirmed and cannot be cancelled as unsent');
   if (row.state === 'cancelled' || row.state === 'failed') {
     const already: ControlApiCancelResult = { input: projectInput(row), cancelled: false };
     return { status: 200, body: already };
   }
   if (deliveryProof(row) !== 'pending') return notCancellable(row, 'Send was authorized; it may already be in ChatGPT');
-  // A new chat's first message owns a reserved local chat that cancelling deletes, and a pair of
-  // rows is cancelled together. Both are decisions for the person at the app.
-  if (row.opening) return notCancellable(row, 'a new chat is opening; cancel it in the app');
-  if (row.companionInputId || (await listInputs()).some((other) => other.companionInputId === row.id)) {
+  const allRows = await listInputs();
+  if (row.companionInputId || allRows.some((other) => other.companionInputId === row.id)) {
     return notCancellable(row, 'it is paired with another message; cancel it in the app');
   }
+  // An opening request that has NEVER been offered, claimed, authorized, bound to a provider
+  // conversation, or populated with session events may be cancelled safely through the official
+  // cancellation lifecycle while preserving its durable cancelled audit tombstone.
+  let unofferedOpening = false;
+  if (row.opening) {
+    const reservedSession = row.sessionId ? await getSession(row.sessionId) : null;
+    const reservedEmpty = !reservedSession || (
+      reservedSession.conversationId === null &&
+      (reservedSession.chatIds?.length ?? 0) === 0 &&
+      reservedSession.events === 0
+    );
+    if (!isUnofferedOpeningCancellable(row, allRows) || !reservedEmpty) {
+      return notCancellable(row, 'a new chat is opening; cancel it in the app');
+    }
+    unofferedOpening = true;
+  }
 
-  await cancelDesktopInput(id);
+  await cancelDesktopInput(id, unofferedOpening ? { reason: 'control_api_unoffered_opening_cancel' } : undefined);
   const after = await find(id);
   if (!after) throw new RequestError(409, 'not_cancellable', 'the message left the outbox while it was being cancelled');
   if (after.state !== 'cancelled') return notCancellable(after);

@@ -40,7 +40,7 @@ function harness(hostname = 'chatgpt.com') {
   };
   window.dispatchEvent = (event: { type: string }) => { dispatch(event.type, event); return true; };
   class MessageEvent { constructor(readonly type: string, init: Record<string, unknown>) { Object.assign(this, init); } }
-  const evaluate = (source = script) => runInNewContext(source, { window, document, location: { origin: `https://${hostname}`, hostname }, URL, crypto, Date: Clock, TextDecoder, MessageEvent,
+  const evaluate = (source = script) => runInNewContext(source, { window, document, location: { origin: `https://${hostname}`, hostname }, URL, Request, crypto, Date: Clock, TextDecoder, MessageEvent,
     setTimeout: (run: () => void, ms: number) => { timers.set(++timerId, { at: now + ms, run }); return timerId; },
     clearTimeout: (id: number) => timers.delete(id) });
   evaluate();
@@ -97,6 +97,10 @@ function harness(hostname = 'chatgpt.com') {
     socketConstructor: () => window.WebSocket,
     feed,
     feedSse,
+    nativeSend: async (request: Request, init?: RequestInit) => {
+      response = { url: request.url, status: 200, ok: true, headers: { get: () => null } };
+      expect(await window.fetch(request, init)).toBe(response);
+    },
     resume: async (status = 404, conversationId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
       endpoint = 'https://chatgpt.com/backend-api/f/conversation/resume', method = 'POST', mime = 'application/json') => {
       response = { url: endpoint, status, ok: status === 200, clone: () => { throw new Error('Do not read error bodies'); },
@@ -262,6 +266,39 @@ describe('MAIN-world usage projection', () => {
     await h.feedSse([], { method: 'POST', body: JSON.stringify({ model: 'gpt 6 <b>', messages: [{ id: messageId, author: { role: 'user' } }] }) });
     await h.feedSse([], { method: 'POST', body: JSON.stringify({ model: 'gpt-6', messages: [{ id: messageId, author: { role: 'assistant' } }] }) });
     expect(h.posts.filter(row => row.type === 'cos-send-model')).toHaveLength(1);
+  });
+
+  it('observes a native Request Send without consuming its body and replays the original timestamp', async () => {
+    const h = harness(), messageId = '2bd27eea-290d-444c-bc46-1487f143d603';
+    const body = JSON.stringify({ model: 'gpt-6', messages: [{ id: messageId, author: { role: 'user' }, content: 'private worker task' }] });
+    const request = new Request('https://chatgpt.com/backend-api/f/conversation', { method: 'POST', body });
+    await h.nativeSend(request);
+    expect(request.bodyUsed).toBe(false);
+    expect(await request.text()).toBe(body);
+    await vi.waitFor(() => expect(h.posts.filter(row => row.type === 'cos-send-request')).toHaveLength(1));
+    const receipt = h.posts.find(row => row.type === 'cos-send-request');
+    expect(receipt).toMatchObject({ messageIds: [messageId], observedAt: expect.any(Number) });
+    expect(JSON.stringify(h.posts)).not.toContain('private worker task');
+    h.advance(1000);
+    h.request();
+    expect(h.posts.filter(row => row.type === 'cos-send-request')).toEqual([receipt, receipt]);
+    await h.nativeSend(new Request('https://example.com/backend-api/f/conversation', { method: 'POST', body }));
+    expect(h.posts.filter(row => row.type === 'cos-send-request')).toHaveLength(2);
+    h.advance(45_000);
+    h.request();
+    expect(h.posts.filter(row => row.type === 'cos-send-request')).toHaveLength(2);
+  });
+
+  it('refreshes request observation after a late provider wrapper replacement', async () => {
+    const h = harness();
+    h.ready();
+    h.replaceFetch();
+    expect(h.observer().current()).toBe(false);
+    h.request();
+    expect(h.observer().current()).toBe(true);
+    const conversationId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    await h.feedSse([`data: ${JSON.stringify({ conversation_id: conversationId, metadata: { request_id: 'wfr_worker_after_hydration' } })}\n\n`]);
+    expect(h.posts).toContainEqual({ type: 'cos-request-origin', conversationId, requestIds: ['wfr_worker_after_hydration'], observedAt: expect.any(Number) });
   });
 
   it('joins a request id in input_message to the conversation the same response named', async () => {

@@ -16,6 +16,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { Caller } from '../src/main/agents.js';
 import type { ToolContext } from '../src/main/mcp/kernel.js';
 import * as chatModels from '../src/main/chat-models.js';
+import { GPT_WORKER_FINAL_INSTRUCTION } from '../src/shared/worker-brief.js';
 
 vi.mock('electron', () => ({
   safeStorage: {
@@ -649,6 +650,15 @@ describe('a worker wake ChatGPT restored as the chat draft (#882)', () => {
     expect(left.box.textContent).toBe('');
     left.dom.window.close();
 
+    // Both the old closing sentence and the new exact GPT final suffix are owned.
+    const legacy = domWithDraft(wake.replace(` ${GPT_WORKER_FINAL_INSTRUCTION}`, ''));
+    expect(legacy.api.clearRevivalResidue()).toBe(true);
+    expect(legacy.box.textContent).toBe('');
+    legacy.dom.window.close();
+    const changedSuffix = domWithDraft(wake.replace('report again.', 'report again later.'));
+    expect(changedSuffix.api.clearRevivalResidue()).toBe(false);
+    changedSuffix.dom.window.close();
+
     // Something a person added after the wake keeps the whole draft.
     const edited = domWithDraft(`${wake} Also check the totals.`);
     expect(edited.api.clearRevivalResidue()).toBe(false);
@@ -765,6 +775,70 @@ describe('account-observed worker admission', () => {
     expect(result.created.map(worker => [worker.model, worker.reasoningEffort])).toEqual([
       ['5.6', 'high'], ['gpt-5-6-pro', null]
     ]);
+  });
+
+  describe('GPT-6.2 display id compatibility', () => {
+    const canonical = { id: 'gpt-6-2', label: 'GPT-6.2', efforts: ['xhigh' as const] };
+    const offer = (models: ReturnType<typeof chatModels.getChatModels>['models']) =>
+      vi.mocked(chatModels.getChatModels).mockReturnValue({ state: 'ready', requestedAt: null, observedAt: 1, models });
+
+    it('canonicalizes the explicit dotted id to the observed execution id and retains xhigh', () => {
+      offer([canonical]);
+      const opened = vi.fn();
+      onSpawnRequest(opened);
+      const result = spawn({ caller: prime, workers: [{ task: 'Read fixture', model: 'gpt-6.2', reasoning_effort: 'xhigh' }] });
+      expect(result.created[0]).toMatchObject({ model: 'gpt-6-2', reasoningEffort: 'xhigh' });
+      expect(pendingWorkerSpawns()).toEqual([expect.objectContaining({ model: 'gpt-6-2', reasoningEffort: 'xhigh' })]);
+      expect(opened).toHaveBeenCalledWith([expect.objectContaining({ model: 'gpt-6-2', reasoningEffort: 'xhigh' })]);
+      expect(result.defaultNotes ?? []).toEqual([]);
+    });
+
+    it('retains an offered default effort with the normalized explicit model', async () => {
+      offer([canonical]);
+      const base = defaultConfig();
+      await saveConfig({ ...base, multiAgent: { ...base.multiAgent, enabled: true, defaultReasoning: 'xhigh' } });
+      try {
+        const result = spawn({ caller: prime, workers: [{ task: 'Read fixture', model: 'gpt-6.2' }] });
+        expect(result.created[0]).toMatchObject({ model: 'gpt-6-2', reasoningEffort: 'xhigh' });
+        expect(result.defaultNotes ?? []).toEqual([]);
+      } finally { await setEnabled(true); }
+    });
+
+    it.each([
+      { id: 'gpt-6.2', label: 'Exact dotted id', efforts: ['xhigh' as const] },
+      { id: 'lane', label: 'Exact dotted alias', efforts: ['xhigh' as const], aliases: ['gpt-6.2'] }
+    ])('preserves exact observed id or lane alias $id', (exact) => {
+      offer([canonical, exact]);
+      const result = spawn({ caller: prime, workers: [{ task: 'Read fixture', model: 'gpt-6.2', reasoning_effort: 'xhigh' }] });
+      expect(result.created[0]).toMatchObject({ model: 'gpt-6.2', reasoningEffort: 'xhigh' });
+    });
+
+    it('rejects unknown lookalikes, ambiguous identities and unobserved effort before any worker opens', () => {
+      const opened = vi.fn();
+      onSpawnRequest(opened);
+      const request = (model: string, reasoning_effort: 'high' | 'xhigh' = 'xhigh') =>
+        spawn({ caller: prime, workers: [{ task: 'Read fixture', model, reasoning_effort }] });
+      offer([{ id: 'gpt-6-2-thinking', label: 'GPT-6.2', efforts: ['xhigh'] }]);
+      expect(() => request('gpt-6.2')).toThrow(/not observed/);
+      offer([canonical, { id: 'other', label: 'Other', efforts: ['xhigh'], aliases: ['gpt-6-2'] }]);
+      expect(() => request('gpt-6.2')).toThrow(/not observed|ambiguous/);
+      offer([canonical, { id: 'gpt-6.2', label: 'Exact', efforts: ['xhigh'] },
+        { id: 'other', label: 'Other', efforts: ['xhigh'], aliases: ['gpt-6.2'] }]);
+      expect(() => request('gpt-6.2')).toThrow(/ambiguous/);
+      offer([canonical]);
+      expect(() => request('GPT-6.2')).toThrow(/not observed/);
+      expect(() => request('gpt-6.20')).toThrow(/not observed/);
+      expect(() => request('gpt-6.2', 'high')).toThrow(/reasoning_effort "high" is not observed for model "gpt-6-2"/);
+      expect(currentRunId()).toBeNull();
+      expect(pendingWorkerSpawns()).toEqual([]);
+      expect(opened).not.toHaveBeenCalled();
+    });
+
+    it('preserves the request for native confirmation when no catalog exists', () => {
+      vi.mocked(chatModels.getChatModels).mockReturnValue({ state: 'unknown', requestedAt: null, observedAt: null, models: [] });
+      const result = spawn({ caller: prime, workers: [{ task: 'Read fixture', model: 'gpt-6.2', reasoning_effort: 'xhigh' }] });
+      expect(result.created[0]).toMatchObject({ model: 'gpt-6.2', reasoningEffort: 'xhigh' });
+    });
   });
 
   it('rejects unsupported effort for the observed family', () => {
@@ -5256,7 +5330,24 @@ describe('through the MCP endpoint', () => {
 
     const finished = await asChat('c-worker-1', 'finish', { result: 'fixed the parser' });
     expect(finished).toMatch(/reported and is now asleep/i);
+    expect(finished).toContain('write your actual answer for the user as a normal final assistant message');
+    expect(finished).toContain('Do not call any more tools or report again.');
     expect(swarmRunning()).toBe(false);
+    expect(swarmStateForCaller(prime).agents.find((agent) => agent.id === 'worker-1')?.state).toBe('sleeping');
+    const session = await findSessionByConversation('c-worker-1', { requireUnique: true });
+    expect(session).toBeTruthy();
+    const before = await readRecentEvents(session!.id, 50, { kinds: ['assistant_message', 'agent_message'] });
+    expect(before.filter(event => event.kind === 'assistant_message' && event.final)).toHaveLength(0);
+    expect(before.filter(event => event.kind === 'agent_message' && event.message.text.includes('fixed the parser'))).toHaveLength(1);
+    const turnId = `t-${evidenceSeq}`;
+    await recordChatObservations('c-worker-1', [{ kind: 'assistant_message', time: Date.now(), turnId,
+      messageId: 'rc12-public-final', text: 'Actual assistant answer: fixed the parser.', final: true, state: 'final' },
+      { kind: 'turn_end', time: Date.now() + 1, turnId, outcome: 'completed' }]);
+    const after = await readRecentEvents(session!.id, 50, { kinds: ['assistant_message', 'agent_message'] });
+    expect(after.filter(event => event.kind === 'assistant_message' && event.final)).toMatchObject([
+      { messageId: 'rc12-public-final', message: { text: 'Actual assistant answer: fixed the parser.' } }
+    ]);
+    expect(after.filter(event => event.kind === 'agent_message' && event.message.text.includes('fixed the parser'))).toHaveLength(1);
     expect(swarmStateForCaller(prime).agents.find((agent) => agent.id === 'worker-1')?.state).toBe('sleeping');
   });
 
@@ -6842,6 +6933,195 @@ describe('Phase 1.1 / 1.3 / 1.5 — Atomic Generation Closure, Barrier Evaluatio
     expect(pendingCount(PRIME_ID)).toBe(0);
   });
 
+  it('GF-02b: complete pinned results retain canonical bytes; incomplete ones expose only valid continuation hints', async () => {
+    const { formatCanonicalBarrierDeliveryText: render } = await import('../src/main/mcp-bridge-barriers.js');
+    const attachmentId = '11111111-2222-4333-8444-555555555555';
+    const pinned = (body: Record<string, unknown>) => render([{
+      key: 'before', callId: 'before', surface: 'core', name: 'read', status: 200, body
+    }], 'after', 'finished');
+    const body = { ok: true, content: [{ type: 'text', text: 'OK' }] };
+    const prefix = '```cos-mcp-result\n';
+    const suffix = '\n```';
+    const expected = prefix + '{"callId":"before","surface":"core","name":"read","ok":true,"result":"OK"}' +
+      suffix + '\n\n' + prefix + '{"callId":"after","surface":"core","name":"agents","ok":true,"result":"finished"}' + suffix;
+    expect(pinned(body)).toBe(expected);
+    const row = (input: Record<string, unknown>) => {
+      const output = pinned(input);
+      return JSON.parse(output.slice(prefix.length, output.indexOf(suffix)));
+    };
+    const fromArchive = row({ data: { result: { ...body, overflowDocument: { attachmentId, totalChars: 1_250_000 } } } });
+    expect(fromArchive).toMatchObject({ ok: true, resultIncomplete: true, includedChars: 2,
+      overflowAttachmentId: attachmentId, totalChars: 1_250_000, result: 'OK' });
+    expect(fromArchive.guidance).toContain('core.read_session_document');
+    expect(fromArchive.guidance).toContain('"offset":2');
+    for (const extra of [
+      {}, { overflowDocument: { attachmentId: 'not-an-id', totalChars: 5 } },
+      { overflowDocument: { attachmentId, totalChars: 2 } },
+      { overflowDocument: { attachmentId, totalChars: 5.5 } },
+      { contextMode: true, overflowDocument: { attachmentId, totalChars: 5 } }
+    ]) {
+      const partial = row({ ...body, resultIncomplete: true, isError: true, ...extra });
+      expect(partial).toMatchObject({ ok: false, error: 'tool_error', resultIncomplete: true, includedChars: 2, result: 'OK' });
+      expect(partial).not.toHaveProperty('overflowAttachmentId');
+      expect(partial.guidance).toContain('Do not rerun');
+      expect(partial.guidance).not.toContain('read_session_document');
+    }
+  });
+
+  it('GF-02b: canonical pinned prefixes flag item and UTF-16 limits without splitting a pair', async () => {
+    const { formatCanonicalBarrierDeliveryText: render } = await import('../src/main/mcp-bridge-barriers.js');
+    const large = 'x'.repeat(511_999) + '\u{1F422}more';
+    const make = (content: string[]) => {
+      const output = render([{ key: 'before', callId: 'before', surface: 'core', name: 'read', status: 200,
+        body: { ok: true, content: content.map(text => ({ type: 'text', text })) }
+      }], 'after', 'finished');
+      return JSON.parse(output.split('\n')[1]!);
+    };
+    const clipped = make([large]);
+    expect(clipped).toMatchObject({ resultIncomplete: true, includedChars: 511_999 });
+    expect(clipped.result).toBe(large.slice(0, 511_999));
+    const items = Array.from({ length: 101 }, (_, i) => String(i));
+    expect(make(items)).toMatchObject({ resultIncomplete: true, result: items.slice(0, 100).join('\n') });
+    expect(make(items.slice(0, 100))).not.toHaveProperty('resultIncomplete');
+  });
+
+  it('GF-05: missing targets wake without success or consuming a valid report', async () => {
+    await setEnabled(true);
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    const targets = ['worker-1', ' worker-99 ', 'worker-99'];
+    const options = { mode: 'all_targets' as const, targets };
+    expect(await waitForCallerWorkerEvent(prime, 0, undefined, options)).toMatchObject({
+      reason: 'invalid_targets', waitedMs: 0,
+      barrier: { ready: false, missingTargets: ['worker-99'], pendingWorkers: ['worker-1'] }
+    });
+    finishAgent(worker.caller, 'retained report');
+    await persistCriticalSwarmNow();
+    const reports = peekOfferableAgentMessages(prime).map(m => m.id);
+    expect(reports).toHaveLength(1);
+    for (const mode of ['all_targets', 'all_terminal', 'any'] as const) {
+      expect(evaluateCallerBarrierStatus(prime, { mode, targets })).toMatchObject({
+        ready: false, reason: 'invalid_targets', missingTargets: ['worker-99'], settledWorkers: ['worker-1']
+      });
+    }
+    expect(evaluateCallerBarrierStatus(prime, { mode: 'all_targets', targets: ['worker-99'] })).toMatchObject({
+      ready: false, reason: 'invalid_targets', missingTargets: ['worker-99']
+    });
+    expect(evaluateCallerBarrierStatus(prime, { mode: 'all_targets', targets: [' worker-1 ', 'worker-1'] })).toMatchObject({
+      ready: true, reason: 'all_targets_settled', missingTargets: []
+    });
+    expect(peekOfferableAgentMessages(prime).map(m => m.id)).toEqual(reports);
+  });
+
+  it('GF-05: a persisted wait never projects a missing worker as settled', async () => {
+    const barriers = await import('../src/main/mcp-bridge-barriers.js');
+    barriers.resetBarriersForTests();
+    try {
+      await setEnabled(true);
+      startSwarm(1);
+      const worker = startWorker('worker-1');
+      const runId = currentRunId(PRIME_CHAT)!;
+      finishAgent(worker.caller, 'other worker finished');
+      await persistCriticalSwarmNow();
+      const key = 'gf05-wait';
+      const result = await barriers.persistSuspendedBarrier({
+        key, callId: key, agentCommandId: key, primeRunId: runId, sessionId: 's-gf05',
+        conversationId: PRIME_CHAT, slotId: null, slotGeneration: null,
+        document: { browserId: 'test', tab: 1, documentId: 'test', navigationEpoch: 0 },
+        sourceAssistantTurn: { messageId: null, turnId: null, blocksSignature: null },
+        mode: 'all_targets', targets: ['worker-1', 'worker-99'], urgentPreempt: true,
+        coalesceMs: 0, deadlineAt: Date.now() + 60_000, pinnedPriorBatchKeys: []
+      });
+      expect(result).toMatchObject({ ok: true });
+      await vi.waitFor(() => expect(barriers.getBarrierByKey(key)?.phase).toBe('result_ready'));
+      const payload = barriers.getBarrierByKey(key)?.resultPayload;
+      expect(payload).toMatchObject({
+        wakeReason: 'invalid_targets',
+        structuredContent: { ready: false, reason: 'invalid_targets', missing_targets: ['worker-99'] }
+      });
+      expect(payload?.canonicalDeliveryText).toContain('Unknown target(s): worker-99');
+      expect(payload?.canonicalDeliveryText).not.toContain('completed with settled worker state');
+      expect(pendingCount(PRIME_ID)).toBe(1);
+    } finally {
+      barriers.resetBarriersForTests();
+    }
+  });
+
+  it('GF-09: expired result writes back off, preserve the exact report, and stop on cancellation', async () => {
+    const barriers = await import('../src/main/mcp-bridge-barriers.js');
+    barriers.resetBarriersForTests();
+    await setEnabled(true);
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    const runId = currentRunId(PRIME_CHAT)!;
+    finishAgent(worker.caller, 'preserve this report through disk failures');
+    await persistCriticalSwarmNow();
+    const [report] = peekOfferableAgentMessages(prime);
+    expect(report).toBeDefined();
+    const key = 'gf09-wait';
+    const drain = () => barriers.withBarrierOpFence(key, async () => undefined);
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      const attempts: number[] = [];
+      const revisions: Array<string | undefined> = [];
+      let fail = true;
+      barriers.setBarrierWriteFaultHookForTests((stage, snapshot) => {
+        if (stage !== 'result_ready') return;
+        attempts.push(Date.now());
+        revisions.push(snapshot.barriers.find(item => item.key === key)?.resultPayload?.resultRevision);
+        if (fail) throw new Error('simulated write fault');
+      });
+      const admit = () => barriers.persistSuspendedBarrier({
+        key, callId: key, agentCommandId: key, primeRunId: runId, sessionId: 's-gf09',
+        conversationId: PRIME_CHAT, slotId: null, slotGeneration: null,
+        document: { browserId: 'test', tab: 1, documentId: 'test', navigationEpoch: 0 },
+        sourceAssistantTurn: { messageId: null, turnId: null, blocksSignature: null },
+        mode: 'all_targets', targets: ['worker-1'], urgentPreempt: true,
+        coalesceMs: 0, deadlineAt: Date.now() + 100, pinnedPriorBatchKeys: []
+      });
+      const start = Date.now();
+      expect(await admit()).toMatchObject({ ok: true });
+      await drain();
+      expect(attempts).toEqual([start]);
+      barriers.recheckSuspendedBarriers();
+      await drain();
+      expect(attempts).toEqual([start]);
+      for (const delay of [250, 500]) {
+        const count = attempts.length;
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        await drain();
+        expect(attempts).toHaveLength(count);
+        await vi.advanceTimersByTimeAsync(1);
+        await drain();
+        expect(attempts).toHaveLength(count + 1);
+        expect(barriers.getBarrierByKey(key)?.phase).toBe('suspended');
+      }
+      fail = false;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await drain();
+      expect(attempts).toEqual([start, start + 250, start + 750, start + 1750]);
+      expect(revisions[0]).toBeTruthy();
+      expect(new Set(revisions).size).toBe(1);
+      expect(barriers.getBarrierByKey(key)?.resultPayload).toMatchObject({
+        wakeReason: 'all_targets_settled', peekedMessageIds: [report!.id]
+      });
+      expect(pendingCount(PRIME_ID)).toBe(1);
+      expect((await barriers.cancelBarrierForConversationNow(PRIME_CHAT, 'stop', 'test')).cancelled).toBe(true);
+      fail = true;
+      expect(await admit()).toMatchObject({ ok: true });
+      await drain();
+      expect(attempts).toHaveLength(5);
+      expect((await barriers.cancelBarrierForConversationNow(PRIME_CHAT, 'stop', 'test')).cancelled).toBe(true);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await drain();
+      expect(attempts).toHaveLength(5);
+      expect(barriers.getBarrierByKey(key)).toBeNull();
+    } finally {
+      barriers.resetBarriersForTests();
+      vi.useRealTimers();
+    }
+  });
+
   it('evaluates barriers across any, all_targets, all_terminal, in-flight tools, silence parking, urgent messages, and approval waits', async () => {
     await setEnabled(true, 3);
     startSwarm(3);
@@ -7022,6 +7302,15 @@ describe('Phase 1.1 / 1.3 / 1.5 — Atomic Generation Closure, Barrier Evaluatio
       ...opts
     });
 
+    // GF-05: an absent family is different from a wait on non-existent explicit targets.
+    const noFamily = await invokeAgents(makeCtx('c-prime-p15'), { action: 'wait', targets: ['worker-99'] });
+    expect(noFamily.structuredContent).toMatchObject({
+      ready: false, reason: 'invalid_targets', missing_targets: ['worker-99']
+    });
+    expect((await invokeAgents(makeCtx('c-prime-p15'), { action: 'wait' })).structuredContent)
+      .toMatchObject({ ready: true, reason: 'no_targets' });
+    expect((await agentsSchema!.safeParseAsync({ action: 'wait', targets: ['  '] })).success).toBe(false);
+
     // 1. Spawn-With-Terminal-Coalesce exceeding fast-path populates durableBarrierDirective for HTTP 202.
     const spawnCtx = makeCtx('c-prime-p15', { durableWaitBarrierCapable: true, durableWaitFastPathMs: 25 });
     const spawnReply = await invokeAgents(spawnCtx, {
@@ -7044,6 +7333,34 @@ describe('Phase 1.1 / 1.3 / 1.5 — Atomic Generation Closure, Barrier Evaluatio
 
     const runId = spawnCtx.durableBarrierDirective!.runId;
     expect(bindConversation('worker-1', 'c-worker-p15-1', runId)).toBe(true);
+
+    // GF-05: mixed target selection must not enter durable suspension, even with a busy worker.
+    const invalidCtx = makeCtx('c-prime-p15', { durableWaitBarrierCapable: true, durableWaitFastPathMs: 0 });
+    const incomplete = await invokeAgents(invalidCtx, {
+      action: 'wait', targets: ['worker-1', 'worker-99'], mode: 'all_targets'
+    });
+    expect(incomplete.structuredContent).toMatchObject({
+      ready: false, reason: 'invalid_targets', missing_targets: ['worker-99']
+    });
+    expect(incomplete.content[0].text).toContain('Worker wait incomplete');
+    expect(invalidCtx.durableBarrierDirective).toBeUndefined();
+
+    // GF-09: zero and fully spent fast-path budgets must not buy a second timeout.
+    for (const timeout_ms of [0, 3]) {
+      const short = makeCtx('c-prime-p15', { durableWaitBarrierCapable: true });
+      const reply = await invokeAgents(short, { action: 'wait', targets: ['worker-1'], timeout_ms });
+      expect(short.durableBarrierDirective).toBeUndefined();
+      expect(reply.structuredContent).toMatchObject({ ready: false, reason: 'waiting' });
+    }
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const timed = makeCtx('c-prime-p15', { durableWaitBarrierCapable: true, durableWaitFastPathMs: 5 });
+      const deadlineAt = Date.now() + 6_000;
+      await invokeAgents(timed, { action: 'wait', targets: ['worker-1'], timeout_ms: 6_000 });
+      expect(timed.durableBarrierDirective).toMatchObject({ timeoutMs: 6_000, deadlineAt });
+    } finally {
+      vi.useRealTimers();
+    }
 
     // 2. Explicit action=wait exceeding fast-path populates durableBarrierDirective.
     const waitCtx = makeCtx('c-prime-p15', { durableWaitBarrierCapable: true, durableWaitFastPathMs: 25 });

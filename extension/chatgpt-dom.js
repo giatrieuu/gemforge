@@ -449,9 +449,9 @@ var CLF_DOM = (() => {
       if (isTaskTurnNode(node) && !insideStandardTurn(node)) return 'assistant';
       return null;
     };
-    const turnNodes = () => {
+    const turnNodes = (complete = false) => {
       const epoch = currentDomEpoch();
-      if (domEpochObserver && geminiTurnNodesCacheEpoch === epoch && geminiTurnNodesCache !== null) {
+      if (!complete && domEpochObserver && geminiTurnNodesCacheEpoch === epoch && geminiTurnNodesCache !== null) {
         return geminiTurnNodesCache.slice();
       }
       const seen = new Set();
@@ -466,12 +466,16 @@ var CLF_DOM = (() => {
         if (!role || seen.has(node) || insideStandardTurn(node)) return false;
         seen.add(node);
         return true;
-      }).slice(-MAX_TURNS);
+      });
+      // Historical Edit must see the entire rendered branch, never the
+      // ordinary transcript's capped tail. Do not change that scan's cache.
+      if (complete) return result;
+      const bounded = result.slice(-MAX_TURNS);
       if (domEpochObserver) {
-        geminiTurnNodesCache = result;
+        geminiTurnNodesCache = bounded;
         geminiTurnNodesCacheEpoch = epoch;
       }
-      return result.slice();
+      return bounded.slice();
     };
     const ensureTurnId = (node, index) => {
       let id = String(node?.getAttribute?.('data-turn-key') || '').trim();
@@ -552,7 +556,9 @@ var CLF_DOM = (() => {
       }
       return out;
     };
-    const serializeGeminiAssistantMarkdown = candidate => safe(() => {
+    // The old serialization is available only for matching pre-fidelity
+    // durable history anchors. Never publish it as a new message.
+    const serializeGeminiAssistantMarkdown = (candidate, legacy = false) => safe(() => {
       const noiseSelector = `${HIDDEN_SPEAKER_LABEL_SELECTOR}, ${ASSISTANT_CITATION_NOISE_SELECTOR}`;
       // Keep the previous text-only path for lightweight adapters and unstructured messages.
       const legacyText = () => {
@@ -622,13 +628,45 @@ var CLF_DOM = (() => {
         return out.trimEnd();
       };
       const children = (node, depth) => Array.from(node?.childNodes || []).flatMap(child => render(child, depth + 1));
+      const textParts = (node, raw) => {
+        const collapse = value => value.replace(/[\t\r\n\f \u00a0]+/g, ' ');
+        if (legacy || !/[\r\n]/.test(raw)) return piece('inline', collapse(raw));
+        // Browser-authored line breaks can be literal LF in a pre-line /
+        // pre-wrap container rather than <br>. Do not promote HTML indentation
+        // or a normal CSS soft space into a visible line break.
+        const whiteSpace = safe(() => window.getComputedStyle(node.parentElement).whiteSpace, '');
+        if (!/^(?:pre|pre-wrap|pre-line|break-spaces|preserve(?:-breaks)?)(?: |$)/.test(whiteSpace)) {
+          return piece('inline', collapse(raw));
+        }
+        const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+        return lines.flatMap((line, i) => [
+          ...(i ? boundary(1) : []), ...piece('inline', collapse(line))
+        ]);
+      };
+      const mathParts = node => {
+        // KaTeX renders the same expression as MathML, a TeX annotation and
+        // visual HTML. Treat only the outer recognized math wrapper as one
+        // atomic value. Prefer its original TeX (the desktop already renders
+        // these delimiters); never concatenate the accessibility and visual trees.
+        const display = node.matches?.('.katex-display, math[display="block"]') === true;
+        const annotations = safeQueryAll(node, 'math annotation[encoding="application/x-tex"]');
+        const tex = annotations.length === 1 ? String(annotations[0].textContent || '').trim() : '';
+        if (tex) return piece(display ? 'block' : 'inline',
+          (display ? '\\[' : '\\(') + tex + (display ? '\\]' : '\\)'));
+        const visual = safeQueryAll(node, '.katex-html')[0];
+        const mathNode = tagOf(node) === 'math' ? node : safeQueryAll(node, 'math')[0];
+        const presentation = mathNode?.cloneNode?.(true);
+        for (const annotation of safeQueryAll(presentation, 'annotation, annotation-xml')) annotation.remove?.();
+        const fallback = cleanText(visual?.textContent) || cleanText(presentation?.textContent);
+        return piece(display ? 'block' : 'inline', fallback);
+      };
       const render = (node, depth) => {
         if (!node || depth > 64) return [];
         if (node.nodeType === 3) {
           const raw = String(node.nodeValue ?? node.textContent ?? '');
           // Preserve literal fenced text in provider fallback markup as well.
           if (/^ {0,3}(?:`{3,}|~{3,})/m.test(raw)) return piece('inline', raw);
-          return piece('inline', raw.replace(/[\t\r\n\f \u00a0]+/g, ' '));
+          return textParts(node, raw);
         }
         if (node.nodeType !== 1 || node.matches?.(ignored)) return [];
         const tag = tagOf(node);
@@ -664,6 +702,7 @@ var CLF_DOM = (() => {
           const pad = /^`|`$/.test(body) || (/^ .* $/.test(body) && /\S/.test(body)) ? ' ' : '';
           return piece('inline', ticks + pad + body + pad + ticks);
         }
+        if (!legacy && node.matches?.('.katex-display, .katex, math')) return mathParts(node);
         if (tag === 'br') return boundary(1);
         if (tag === 'hr') return piece('block', '---');
         if (tag === 'ul' || tag === 'ol') {
@@ -720,7 +759,7 @@ var CLF_DOM = (() => {
       };
       return flow(children(candidate, 0));
     }, '');
-    const textIn = (node, selectors) => safe(() => {
+    const textIn = (node, selectors, legacy = false) => safe(() => {
       const role = roleOf(node);
       if (role === 'assistant' && selectors === ASSISTANT_TEXT) {
         const markdownBlocks = safeQueryAll(node, '.markdown')
@@ -730,7 +769,7 @@ var CLF_DOM = (() => {
             .every(cb => cb.closest?.('.markdown') || markdownBlocks.some(md => isDescendantOf(cb, md)));
           if (allCodeInsideMarkdown) {
             const joined = markdownBlocks
-              .map(md => serializeGeminiAssistantMarkdown(md))
+              .map(md => serializeGeminiAssistantMarkdown(md, legacy))
               .filter(Boolean)
               .join('\n\n');
             if (joined) return joined.slice(0, MAX_MESSAGE_TEXT);
@@ -770,7 +809,7 @@ var CLF_DOM = (() => {
             }
           }
           const value = role === 'assistant'
-            ? serializeGeminiAssistantMarkdown(candidate)
+            ? serializeGeminiAssistantMarkdown(candidate, legacy)
             : cleanText(typeof candidate.innerText === 'string' ? candidate.innerText : candidate.textContent);
           if (value) return value.slice(0, MAX_MESSAGE_TEXT);
         }
@@ -778,7 +817,7 @@ var CLF_DOM = (() => {
       // The provider's semantic message container is a safe fallback. Do not count its
       // edit/send controls, citation chips, or screen-reader speaker labels as authored text.
       if (role === 'assistant' && Array.from(node?.childNodes || []).some(child => child.nodeType === 1)) {
-        return serializeGeminiAssistantMarkdown(node).slice(0, MAX_MESSAGE_TEXT);
+        return serializeGeminiAssistantMarkdown(node, legacy).slice(0, MAX_MESSAGE_TEXT);
       }
       const clone = node?.cloneNode?.(true);
       if (clone?.querySelectorAll) {
@@ -792,10 +831,10 @@ var CLF_DOM = (() => {
       const stripped = role === 'assistant' ? stripAssistantHiddenPrefix(node, rawFallback) : rawFallback;
       return cleanText(stripped).slice(0, MAX_MESSAGE_TEXT);
     }, '');
-    const assistantTaskBodyText = node => safe(() => {
+    const assistantTaskBodyText = (node, legacy = false) => safe(() => {
       for (const body of safeRuleQueryAll(node, 'taskResultBody')) {
         if (!body || hasForbiddenErrorAncestor(body)) continue;
-        const value = serializeGeminiAssistantMarkdown(body);
+        const value = serializeGeminiAssistantMarkdown(body, legacy);
         if (value) return value.slice(0, MAX_MESSAGE_TEXT);
       }
       return '';
@@ -822,7 +861,7 @@ var CLF_DOM = (() => {
                 }
               }
             });
-            obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'style', 'class', 'aria-hidden'] });
+            obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'style', 'class', 'aria-hidden', 'encoding', 'display'] });
             return obs;
           } catch {
             return null;
@@ -852,12 +891,12 @@ var CLF_DOM = (() => {
         }
       }
     };
-    const computeMessageText = node => {
+    const computeMessageText = (node, legacy = false) => {
       if (roleOf(node) === 'user') return textIn(node, USER_TEXT);
       const arena = geminiArenaState();
       if (arena?.active && arena.path === 'split-cards' && arena.container === node) return '';
-      const taskBody = assistantTaskBodyText(node);
-      return taskBody || textIn(node, ASSISTANT_TEXT);
+      const taskBody = assistantTaskBodyText(node, legacy);
+      return taskBody || textIn(node, ASSISTANT_TEXT, legacy);
     };
     const messageText = node => {
       if (!node || !geminiTurnTextObserver || node.isConnected === false) return computeMessageText(node);
@@ -1269,12 +1308,17 @@ var CLF_DOM = (() => {
           ? 'gemini_native_request_unfulfilled' : null;
       return code ? { code, reason: code, messageId: messageIdOf(node), conversationId: conversationFromPath(location.pathname) } : null;
     }, null);
+    // The inline editor is also a rich-textarea. It is not the chat composer.
+    const INLINE_EDIT_SELECTOR = 'user-query .edit-container, [data-test-id="user-query"] .edit-container';
+    const inlineEditOpen = () => safeQueryAll(document, INLINE_EDIT_SELECTOR).some(node =>
+      node.isConnected && !node.closest('[hidden], [aria-hidden="true"], [inert]'));
     const composer = () => safe(() => {
       const epoch = currentDomEpoch();
       if (domEpochObserver && geminiComposerCacheEpoch === epoch) {
         if (!geminiComposerCache || geminiComposerCache.isConnected) return geminiComposerCache;
       }
-      const found = document.querySelector(COMPOSER_SELECTOR);
+      const found = safeQueryAll(document, COMPOSER_SELECTOR).find(node =>
+        !node.closest('user-query, [data-test-id="user-query"], .edit-container, .edit-rich-textarea, .ql-clipboard')) || null;
       if (domEpochObserver) {
         geminiComposerCache = found;
         geminiComposerCacheEpoch = epoch;
@@ -1288,10 +1332,82 @@ var CLF_DOM = (() => {
     const composerVisible = () => visible(composer());
     const composerWritable = () => {
       const box = composer();
-      return Boolean(box && box.getAttribute?.('aria-disabled') !== 'true' && box.getAttribute?.('contenteditable') !== 'false' && composerVisible());
+      return Boolean(box && !inlineEditOpen() && box.getAttribute?.('aria-disabled') !== 'true' && box.getAttribute?.('contenteditable') !== 'false' && composerVisible());
     };
+    const SEND_PRIORITY_SELECTORS = [
+      'button[aria-label="Gửi tin nhắn"]',
+      'button[aria-label="Send message"]',
+      'button[aria-label="Gửi"]',
+      'button.send-button',
+      'button[aria-label*="Send" i]',
+      'button[aria-label*="Gửi" i]',
+      'button[aria-label*="Enviar" i]',
+      '.send-button-container button:not([disabled])'
+    ];
+    // Avoid ASCII \b around accented Vietnamese tokens (e.g. "Sử dụng micrô", "Mở rộng").
+    const NON_SEND_CONTROL_RE = /(?:micr[ôo]|microphone|\bmic\b|voice|dictat|speech|\blive\b|feedback|phản hồi|thoại|ghi âm|giọng nói|mở rộng|thu gọn|expand|collapse|công cụ|tải lên|đính kèm|attach|upload|\bstop\b|dừng)/i;
+    const EXPLICIT_SEND_LABEL_RE = /(?:^|[\s,.:;(-])(?:send|gửi|enviar)(?:$|[\s,.:;)-])/i;
+    const NON_SEND_ICON_RE = /^(?:mic|mic_none|keyboard_voice|graphic_eq|stop|stop_circle|open_in_full|close_fullscreen|add|tune|attach_file|upload|image|photo|more_vert|expand_more|expand_less)$/i;
+    const SEND_ICON_RE = /^(?:send|arrow_upward|north|navigation)$/i;
+    const buttonIconName = button => safe(() => {
+      const icon = button?.querySelector?.('mat-icon, [fonticon], [data-mat-icon-name]');
+      return cleanText(icon?.getAttribute?.('fonticon') || icon?.getAttribute?.('data-mat-icon-name') || '').toLowerCase();
+    }, '');
+    const isLikelySendControl = (button, stop, requirePositiveSignal = false) => {
+      if (!button || button === stop || !visible(button)) return false;
+      const aria = cleanText(button.getAttribute?.('aria-label') || '');
+      const cls = String(button.className || '');
+      const icon = buttonIconName(button);
+      if (/\b(?:stop|speech-dictation-mic-button|mic-button)\b/i.test(cls)) return false;
+      if (icon && NON_SEND_ICON_RE.test(icon)) return false;
+      if (/feedback|phản hồi/i.test(aria)) return false;
+      if (aria && NON_SEND_CONTROL_RE.test(aria) && !EXPLICIT_SEND_LABEL_RE.test(aria)) return false;
+      if (requirePositiveSignal) {
+        const hasSendClass = /\bsend-button\b/i.test(cls);
+        const hasSendAria = Boolean(aria && EXPLICIT_SEND_LABEL_RE.test(aria));
+        const hasSendIcon = Boolean(icon && SEND_ICON_RE.test(icon));
+        if (!hasSendClass && !hasSendAria && !hasSendIcon) return false;
+      }
+      return true;
+    };
+    const describeSendControl = button => safe(() => {
+      if (!button) return 'none';
+      const cls = String(button.className || '');
+      const aria = cleanText(button.getAttribute?.('aria-label') || '').toLowerCase();
+      const icon = buttonIconName(button);
+      const hasCls = /\bsend-button\b/i.test(cls) ? 'cls' : 'nocls';
+      const ariaKind = aria === 'gửi tin nhắn' ? 'vi-full'
+        : aria === 'gửi' ? 'vi-short'
+        : aria === 'send message' ? 'en-full'
+        : EXPLICIT_SEND_LABEL_RE.test(aria) ? 'send-aria'
+        : aria ? 'other-aria' : 'no-aria';
+      return `${hasCls}:${ariaKind}${icon ? ':' + icon.slice(0, 12) : ''}`;
+    }, 'err');
+    const composerHostForSend = () => safe(() => {
+      const box = composer();
+      return box?.closest?.('input-area-v2, input-area, [data-test-id="input-area"], form') || null;
+    }, null);
     const stopButton = () => safe(() => safeQueryAll(document, STOP_SELECTOR).find(visible) || null, null);
-    const sendButton = () => safe(() => safeQueryAll(document, SEND_SELECTOR).find(button => visible(button) && button !== stopButton()) || null, null);
+    const sendButton = () => safe(() => {
+      const stop = stopButton();
+      const scope = composerHostForSend() || document;
+      const lastFallbackIdx = SEND_PRIORITY_SELECTORS.length - 1;
+      for (let i = 0; i < SEND_PRIORITY_SELECTORS.length; i++) {
+        const selector = SEND_PRIORITY_SELECTORS[i];
+        const strict = i === lastFallbackIdx;
+        const match = safeQueryAll(scope, selector).find(button => isLikelySendControl(button, stop, strict));
+        if (match) return match;
+      }
+      if (scope !== document) {
+        for (let i = 0; i < SEND_PRIORITY_SELECTORS.length; i++) {
+          const selector = SEND_PRIORITY_SELECTORS[i];
+          const strict = i === lastFallbackIdx;
+          const match = safeQueryAll(document, selector).find(button => isLikelySendControl(button, stop, strict));
+          if (match) return match;
+        }
+      }
+      return null;
+    }, null);
     // Only a native attachment control scoped to this exact composer may be used.
     // Unknown Gemini layouts must fail closed; never use a page-global file picker.
     const attachmentHostInfo = () => safe(() => {
@@ -1531,7 +1647,6 @@ var CLF_DOM = (() => {
       if (typeof DataTransfer !== 'function') return failGeminiUpload('no-data-transfer');
       const candidates = safeQueryAll(host, 'input[type="file"]').filter(input => !input.disabled &&
         (!input.accept || input.accept.split(',').some(value => ['.txt', 'text/plain', 'text/*', '*/*'].includes(value.trim().toLowerCase()))));
-      if (candidates.length > 1) return failGeminiUpload(`ambiguous-file-input:${candidates.length}`);
       const text = composerAuthoredText();
       const current = () => stillCurrent() && attachmentHost() === host && composer() === box && composerAuthoredText() === text;
       const readyTile = () => {
@@ -1573,7 +1688,9 @@ var CLF_DOM = (() => {
         }
         return finishWithTile(tile);
       }
-      // Live Gemini input-area-v2 mounts zero <input type="file"> nodes until interaction.
+      // Live Gemini may mount zero or multiple compatible file inputs. Never
+      // select an ambiguous input; use the existing composer-scoped transfer
+      // and require the same exact attachment tile proof before Send.
       // Try composer-scoped file paste FIRST (synchronous preventDefault gate), then
       // composer-scoped drop LAST (final fallback — zero subsequent transfer can race
       // or trigger a duplicate upload). Both require exact native tile + filename proof.
@@ -1705,9 +1822,13 @@ var CLF_DOM = (() => {
     // The live Vietnamese Gemini capture contains a visible MESSAGE-ACTIONS
     // component with "Sao chép" and both feedback buttons. Require that native
     // structure, not a volatile Angular class or a generic Copy button.
-    const geminiResponseSettled = (expectedNode = null) => safe(() => {
-      if (stopButton() || taskBusyActive() || !composerVisible() || !composerWritable() ||
-          geminiArenaState()?.active) return false;
+    const geminiResponseSettled = (expectedNode = null) => settledResponse(expectedNode, false);
+    // An unreadable editor must not grant generation, Send, or tool authority.
+    // This additional proof is only a candidate for the same-ACK transcript reader.
+    const geminiBlockedEditorProse = expectedNode => Boolean(expectedNode) && settledResponse(expectedNode, true);
+    const settledResponse = (expectedNode, readOnly) => safe(() => {
+      if (stopButton() || taskBusyActive() || geminiArenaState()?.active) return false;
+      if (readOnly ? (composerWritable() || inlineEditOpen()) : (!composerVisible() || !composerWritable())) return false;
       const nodes = turnNodes(), latest = nodes.at(-1);
       if (!latest || latest !== latestAssistant() || (expectedNode && latest !== expectedNode) ||
           !latest.isConnected || String(latest.tagName || '').toLowerCase() !== 'model-response' ||
@@ -1723,9 +1844,17 @@ var CLF_DOM = (() => {
         cleanText(button.getAttribute('aria-label')).toLowerCase()));
       if (!(labels.has('sao chép') || labels.has('copy') || labels.has('copy response')) ||
           !['câu trả lời tốt', 'câu trả lời không tốt', 'good response', 'bad response'].some(label => labels.has(label))) return false;
+      if (readOnly) {
+        const good = labels.has('good response') || labels.has('câu trả lời tốt');
+        const bad = labels.has('bad response') || labels.has('câu trả lời không tốt');
+        const busy = safeQueryAll(latest, '[aria-busy="true"]').filter(visible);
+        if (!good || !bad || !busy.length || busy.some(node => !node.closest(ASSISTANT_TEXT)) ||
+            bars[0].closest(ASSISTANT_TEXT) || !settledControlVisible(latest) ||
+            latest.matches('[aria-busy="true"]') || latest.querySelector('model-thoughts [aria-busy="true"], thought-summary [aria-busy="true"]')) return false;
+      }
       const text = messageText(latest);
       if (!text || !safeQueryAll(latest, ASSISTANT_TEXT).some(settledControlVisible) ||
-          !settledControlVisible(composer()) || geminiResponseReconnecting([latest], text) ||
+          (!readOnly && !settledControlVisible(composer())) || geminiResponseReconnecting([latest], text) ||
           geminiErrors().length > 0 || matchesUnfulfilledPhrase(text) ||
           text === 'I encountered an error doing what you asked. Could you try again?' ||
           text === "I'm having a hard time fulfilling your request. Can I help you with something else instead?") return false;
@@ -1771,32 +1900,85 @@ var CLF_DOM = (() => {
       // Hold past the 15s stale-busy finish stability fence (17s), then age it out cleanly.
       return now - staleBusyState.since < 17_000;
     }, false);
-    const sendButtonEnabled = button => Boolean(button && visible(button) && !button.disabled &&
-      button.getAttribute?.('aria-disabled') !== 'true');
+    const sendButtonEnabled = button => Boolean(
+      button &&
+      visible(button) &&
+      !button.disabled &&
+      button.getAttribute?.('aria-disabled') !== 'true' &&
+      !button.classList?.contains?.('disabled') &&
+      !button.classList?.contains?.('mat-mdc-button-disabled') &&
+      !button.classList?.contains?.('gem-button-disabled') &&
+      !button.closest?.('[disabled], [aria-disabled="true"], [inert], .mat-mdc-button-disabled, .gem-button-disabled')
+    );
     const dispatchInput = (box, value, inputType = 'insertText') => {
       try {
-        if (typeof InputEvent === 'function') box.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType, data: value }));
-        else if (typeof Event === 'function') box.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+        if (typeof InputEvent === 'function') {
+          box.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType, data: value }));
+          box.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, composed: true, inputType, data: value }));
+        } else if (typeof Event === 'function') {
+          box.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+        }
+        if (typeof Event === 'function') {
+          box.dispatchEvent(new Event('change', { bubbles: true, cancelable: false }));
+        }
       } catch { /* The DOM edit already happened; an unavailable event constructor is not fatal. */ }
     };
+    let lastWriteUsedFallback = false;
     const writeEditor = (box, value) => {
-      box.focus?.();
+      const textValue = String(value ?? '');
+      const expectedCompact = compact(textValue);
+      lastWriteUsedFallback = false;
+      try { box.focus?.({ preventScroll: true }); } catch { box.focus?.(); }
+      try {
+        const selection = document.getSelection?.();
+        if (selection) {
+          if (typeof document.createRange === 'function') {
+            const range = document.createRange();
+            range.selectNodeContents(box);
+            selection.removeAllRanges?.();
+            selection.addRange?.(range);
+          } else {
+            selection.selectAllChildren?.(box);
+          }
+        }
+      } catch { /* Selection API unavailable in minimal test DOMs */ }
       let inserted = false;
       try {
         if (typeof document.execCommand === 'function') {
           document.execCommand('selectAll', false);
-          inserted = document.execCommand('insertText', false, value) === true;
+          inserted = document.execCommand('insertText', false, textValue) === true;
         }
       } catch { inserted = false; }
-      if (!inserted) {
-        box.textContent = value;
-        try { box.innerText = value; } catch { /* contenteditable may expose a read-only innerText */ }
+      let matched = inserted && compact(composerAuthoredText()) === expectedCompact;
+      if (!matched) {
+        lastWriteUsedFallback = true;
+        if (box.classList?.contains?.('ql-editor') && typeof document.createElement === 'function') {
+          // Preserve Quill paragraph structure so Angular rich-textarea FormControl stays synced.
+          box.textContent = '';
+          const lines = textValue.split('\n');
+          for (const line of lines) {
+            const p = document.createElement('p');
+            if (line) p.textContent = line;
+            else p.appendChild(document.createElement('br'));
+            box.appendChild(p);
+          }
+        } else {
+          box.textContent = textValue;
+          try { box.innerText = textValue; } catch { /* contenteditable may expose a read-only innerText */ }
+        }
+        if (textValue.trim()) box.classList?.remove?.('ql-blank');
+        else box.classList?.add?.('ql-blank');
+        dispatchInput(box, textValue);
+        matched = compact(composerAuthoredText()) === expectedCompact;
+      } else {
+        if (textValue.trim()) box.classList?.remove?.('ql-blank');
+        else box.classList?.add?.('ql-blank');
+        dispatchInput(box, textValue);
       }
-      dispatchInput(box, value);
-      return compact(composerAuthoredText()) === compact(value);
+      return matched;
     };
     const clearEditor = (box, value) => {
-      if (!box || compact(composerAuthoredText()) !== compact(value)) return false;
+      if (!box || inlineEditOpen() || compact(composerAuthoredText()) !== compact(value)) return false;
       box.focus?.();
       let deleted = false;
       try {
@@ -1816,6 +1998,7 @@ var CLF_DOM = (() => {
       const box = composer();
       const reject = reason => { safe(() => failure(reason), undefined); return false; };
       if (!box) return reject('composer_missing');
+      if (inlineEditOpen()) return reject('inline_edit_open');
       const existing = composerAuthoredText();
       if (value === '' && mode !== true) return false;
       const same = compact(existing) === compact(value);
@@ -1842,6 +2025,7 @@ var CLF_DOM = (() => {
       }
       const failureReason = () => {
         if (!stillCurrent()) return 'draft-route-changed';
+        if (inlineEditOpen()) return 'draft-inline-edit-open';
         if (touched) return 'draft-user-edited';
         const live = composer();
         if (!live) return 'draft-editor-missing';
@@ -1882,10 +2066,167 @@ var CLF_DOM = (() => {
       button.click?.();
       return true;
     };
-    const send = async ({ acceptanceTimeoutMs = 30000, receiptTimeoutMs = null, stillCurrent = () => true,
+    /**
+     * Native Gemini inline Edit, observed on the actual Vietnamese page (RC11).
+     * Legacy calls are limited to the last completed plain-text question.
+     * RC12 admits a historical cut only with the complete ordered native path. No
+     * position-only lookup, global editor, Enter, composer Send or retry.
+     * The caller owns the route/authorization and durable receipt protocol;
+     * this handle supplies only document-local replacement evidence.
+     */
+    const openQuestionEdit = async (messageId, stillCurrent = () => true, expectedAssistantId = null, branchPath = undefined) => {
+      const unavailable = () => ({ failure: 'edit_unavailable' });
+      const conversation = conversationFromPath(location.pathname);
+      const routeCurrent = () => Boolean(conversation && stillCurrent() && conversationFromPath(location.pathname) === conversation);
+      if (!routeCurrent() || generating() || inlineEditOpen()) return unavailable();
+      const branch = branchPath !== undefined;
+      if (branch && (!Array.isArray(branchPath) || branchPath.length < 2 || branchPath.length > 512 ||
+          !branchPath.every(id => typeof id === 'string' && id.length > 0 && id.length <= 200) ||
+          new Set(branchPath).size !== branchPath.length || typeof expectedAssistantId !== 'string')) return unavailable();
+      const path = branch ? [...branchPath] : null;
+      const readRows = () => {
+        if (!branch) return messages();
+        const nodes = turnNodes(true);
+        if (!nodes.length || nodes.length > 512 || nodes.some(node => !visible(node) || isTaskTurnNode(node))) return [];
+        // Do not use messages(): its deduplication could conceal a duplicate
+        // native identity and its tail cap could conceal a missing prefix.
+        const rows = nodes.map((node, i) => ({ node, role: roleOf(node), turnId: ensureTurnId(node, i),
+          id: messageIdFor(node), text: messageText(node) }));
+        if (new Set(rows.map(row => row.id)).size !== rows.length ||
+            rows.some(row => row.text.length >= MAX_MESSAGE_TEXT)) return [];
+        return rows;
+      };
+      const before = readRows();
+      if (branch && (before.length !== path.length || before.some((row,i) => row.id !== path[i] || !row.text))) return unavailable();
+      const index = before.findIndex(row => row.role === 'user' && row.id === messageId);
+      if (index < 0) return { failure: 'edit_message_missing' };
+      const original = before[index], previousAnswer = before[index + 1];
+      if ((!branch && (index !== before.length - 2 || before.length !== turnNodes().length)) || previousAnswer?.role !== 'assistant' ||
+          (expectedAssistantId !== null && previousAnswer.id !== expectedAssistantId) ||
+          !original.node?.isConnected || !previousAnswer.node?.isConnected || !original.text || !previousAnswer.text ||
+          attachmentTiles(original.node).length || !geminiResponseSettled(branch ? before.at(-1).node : previousAnswer.node)) return unavailable();
+      const turn = original.node;
+      const originalTextNode = turn.querySelector('.query-text');
+      const originalTextBytes = originalTextNode?.textContent;
+      const sourceTextNodes = () => safeQueryAll(turn,'.query-text').filter(node => !node.closest('.edit-container'));
+      if (branch && (!originalTextNode || sourceTextNodes().length !== 1 || sourceTextNodes()[0] !== originalTextNode)) return unavailable();
+      const sourceTextMatches = () => {
+        if (!branch) return !originalTextNode?.isConnected || originalTextNode.textContent === originalTextBytes;
+        const sources = sourceTextNodes();
+        // Native Edit may remove the source bubble when opening its editor,
+        // but a newly rendered source bubble is not the one we selected.
+        return originalTextNode.isConnected ? sources.length === 1 && sources[0] === originalTextNode &&
+          originalTextNode.textContent === originalTextBytes && messageText(turn) === original.text
+          : sources.length === 0 && Boolean(turn.querySelector('.edit-container'));
+      };
+      const sameRow = (a, b) => a?.id === b.id && a.node === b.node && a.role === b.role && a.text === b.text && a.node.isConnected &&
+        (!branch || a.turnId === b.turnId);
+      const prefixMatches = rows => before.slice(0,index).every((row,i) => sameRow(rows[i],row));
+      const oldPairPresent = () => {
+        const rows = readRows();
+        return rows.length === before.length && (branch || turnNodes().length === before.length) && prefixMatches(rows) &&
+          rows[index]?.node === turn && rows[index]?.id === original.id && rows[index]?.role === 'user' && turn.isConnected &&
+          (!branch || rows[index].turnId === original.turnId) && sourceTextMatches() &&
+          (branch ? before.slice(index+1).every((row,i) => sameRow(rows[index+1+i],row)) : sameRow(rows[index+1],previousAnswer));
+      };
+      const controls = safeQueryAll(turn,'gem-icon-button[data-test-id="prompt-edit-button"] button')
+        .filter(button => button.closest('user-query, [data-test-id="user-query"]') === turn && visible(button));
+      if (controls.length !== 1 || !routeCurrent() || !oldPairPresent() || messageText(turn) !== original.text) return unavailable();
+      // An actual human interaction can change the editor and then restore the
+      // same bytes while authorization is in flight. Text equality is not
+      // custody. Ignore only synchronous events from our own native insertion.
+      let touched = false, writing = false, disposed = false;
+      const events = ['pointerdown','keydown','beforeinput','input','paste','drop','click'];
+      const interaction = event => {
+        if (event.isTrusted && !writing) touched = true;
+      };
+      for (const name of events) document.addEventListener(name, interaction, true);
+      const dispose = () => { if (disposed) return; disposed = true; for (const name of events) document.removeEventListener(name, interaction, true); };
+      const refuseOpen = () => { dispose(); return unavailable(); };
+      try { controls[0].click(); } catch { return refuseOpen(); }
+      const readEditor = () => {
+        const containers = safeQueryAll(turn,'.edit-container').filter(node => node.isConnected &&
+          node.closest('user-query, [data-test-id="user-query"]') === turn);
+        if (containers.length !== 1 || safeQueryAll(document, INLINE_EDIT_SELECTOR).length !== 1) return null;
+        const container = containers[0];
+        const editors = safeQueryAll(container,'rich-textarea.edit-rich-textarea .ql-editor[contenteditable="true"][role="textbox"]').filter(visible);
+        const updates = safeQueryAll(container,'.edit-button-area gem-button.update-button button');
+        const cancels = safeQueryAll(container,'.edit-button-area gem-button.cancel-button button');
+        if (editors.length !== 1 || updates.length !== 1 || cancels.length !== 1 || !visible(cancels[0])) return null;
+        return {container,editor:editors[0],update:updates[0],cancel:cancels[0]};
+      };
+      let opened = null;
+      for (const deadline = Date.now()+3000; Date.now() <= deadline; await new Promise(resolve=>setTimeout(resolve,50))) {
+        if (touched || !routeCurrent() || generating() || !oldPairPresent()) return refuseOpen();
+        opened = readEditor(); if (opened) break;
+      }
+      if (!opened) return refuseOpen();
+      const editorText = () => cleanText(opened.editor.innerText ?? opened.editor.textContent);
+      const initial = editorText();
+      // A different editor draft is not proof of the selected question.
+      if (initial !== cleanText(original.text)) return refuseOpen();
+      let expected = initial, written = false, submitted = false, clicked = false, cancelled = false;
+      const ownsEditor = () => {
+        if (disposed || touched || submitted || cancelled || !routeCurrent() || generating() || !oldPairPresent()) return false;
+        const live = readEditor();
+        return Boolean(live && live.container === opened.container && live.editor === opened.editor &&
+          live.update === opened.update && live.cancel === opened.cancel && editorText() === expected);
+      };
+      return {
+        editor: opened.editor,
+        previousAssistantId: previousAnswer.id,
+        dispose,
+        current: ownsEditor,
+        write(value, failure = () => undefined) {
+          const reject = reason => { safe(()=>failure(reason),undefined); return false; };
+          if (written || !ownsEditor() || typeof value !== 'string' || !value.trim()) return reject('edit_not_current');
+          const wanted = cleanText(value);
+          if (wanted === initial) return reject('edit_unchanged');
+          try {
+            const box = opened.editor;
+            box.focus();
+            const selection = document.getSelection();
+            if (!selection || document.activeElement !== box || !ownsEditor()) return reject('edit_not_focused');
+            selection.selectAllChildren(box);
+            if (!selection.rangeCount || !box.contains(selection.anchorNode) || !box.contains(selection.focusNode) || !ownsEditor()) return reject('edit_selection_changed');
+            // No direct textContent or clipboard fallback in the inline editor.
+            let inserted = false;
+            writing = true;
+            try { inserted = document.execCommand('insertText', false, value); } finally { writing = false; }
+            if (!inserted) return reject('native_edit_rejected');
+            expected = wanted;
+            if (!ownsEditor()) return reject('edit_text_mismatch');
+            written = true; return true;
+          } catch { return reject('native_edit_rejected'); }
+        },
+        submit() {
+          if (!written || !ownsEditor() || !visible(opened.update) || opened.update.closest('.gem-button-disabled,[disabled],[aria-disabled="true"],[inert]')) return false;
+          // Authority to Update is single-use even if the click throws or the
+          // response is later unobservable. Never retry by sending a copy.
+          submitted = true;
+          try { opened.update.click(); clicked = true; return true; } catch { return false; }
+        },
+        cancel() {
+          if (!ownsEditor() || !visible(opened.cancel)) return false;
+          cancelled = true; opened.cancel.click(); return true;
+        },
+        receipt() {
+          if (!clicked || touched || !routeCurrent() || inlineEditOpen() || turn.isConnected || previousAnswer.node.isConnected ||
+              (branch && (disposed || before.slice(index).some(row => row.node.isConnected)))) return null;
+          const rows = readRows(), next = rows[index], answer = rows[index+1];
+          if (rows.length !== (branch ? index+2 : before.length) || (!branch && turnNodes().length !== before.length) || !prefixMatches(rows) ||
+              next?.role !== 'user' || answer?.role !== 'assistant' || !next.node.isConnected || !answer.node.isConnected ||
+              before.some(row=>row.id===next.id || row.id===answer.id) || next.id === answer.id || cleanText(next.text)!==expected) return null;
+          return {messageId:next.id,replaces:original.id,assistantMessageId:answer.id,previousAssistantId:previousAnswer.id,turnId:next.turnId,
+            ...(branch ? {branchPath:[...path]} : {})};
+        }
+      };
+    };
+    const send = async ({ acceptanceTimeoutMs = 30000, receiptTimeoutMs = null, lateReceiptGraceMs = 0, stillCurrent = () => true,
       stillCurrentAfterClick = null, matchesUser = null,
       acceptUserReceipt = null, beforeSend = null, explain = null, whileGenerating = false, onSendClick = null,
-      onReceiptProbe = null, onEarlyReceiptProbe = null } = {}) => {
+      onReceiptProbe = null, onEarlyReceiptProbe = null, beforeNativeClick = null, onNativeClickNotStarted = null,
+      allowNotSubmittedRecovery = false, notSubmittedCheckMs = 1200 } = {}) => {
       const refuse = reason => { safe(() => explain?.(reason), undefined); return false; };
       const box = composer();
       if (!box || !composerWritable()) return refuse('editor-missing');
@@ -1902,12 +2243,16 @@ var CLF_DOM = (() => {
         if (id) previous.add(id);
       }
       // Gemini's Angular composer can render the newly inserted Quill draft
-      // before enabling its native Send control. Never fall back to Enter or
-      // treat the editor text as Send authority: wait briefly for this exact
-      // still-owned draft and the provider's enabled button to agree.
+      // before enabling its native Send control or clearing ql-blank. Never
+      // fall back to Enter or treat editor text as Send authority: wait briefly
+      // for this exact still-owned draft and the provider's enabled button to agree.
+      const composerSyncedForSend = () => {
+        const live = composer();
+        return Boolean(live && live === box && !live.classList?.contains?.('ql-blank'));
+      };
       let button = sendButton();
       const readyBy = Date.now() + 2500;
-      if (!sendButtonEnabled(button)) {
+      if (!sendButtonEnabled(button) || !composerSyncedForSend()) {
         const scopeRoot = (button || box)?.closest?.('form, input-area-v2, input-area, .input-area, rich-textarea')?.parentElement || document.documentElement;
         let readyWake = null;
         let readyObserver = null;
@@ -1921,7 +2266,7 @@ var CLF_DOM = (() => {
           }
         } catch { readyObserver?.disconnect(); readyObserver = null; }
         try {
-          while (!sendButtonEnabled(button) && Date.now() < readyBy) {
+          while ((!sendButtonEnabled(button) || !composerSyncedForSend()) && Date.now() < readyBy) {
             if (!stillCurrent() || composer() !== box || !composerWritable() ||
                 compact(composerAuthoredText()) !== compact(submitted)) return refuse('draft-changed');
             const remaining = Math.max(1, readyBy - Date.now());
@@ -1945,24 +2290,72 @@ var CLF_DOM = (() => {
           try { readyObserver?.disconnect(); } catch { /* ignore detached teardown */ }
         }
       }
-      if (!sendButtonEnabled(button)) return refuse('send-not-ready');
-      try { if (beforeSend && await beforeSend(() => stillCurrent()) !== true) return refuse('send-not-authorized'); }
-      catch { return refuse('send-not-authorized'); }
-      if (!stillCurrent() || composer() !== box || compact(composerAuthoredText()) !== compact(submitted)) return refuse('draft-changed');
-      // Native controls may be re-rendered by the authorization await; use a
-      // fresh enabled control from the same unchanged page, never a stale node.
-      button = sendButton();
-      if (!sendButtonEnabled(button)) return refuse('send-not-ready');
-      try { button.click(); } catch { return refuse('send-click-failed'); }
+      if (!sendButtonEnabled(button) || !composerSyncedForSend()) return refuse('send-not-ready');
+      const refuseUnclicked = reason => {
+        safe(() => onNativeClickNotStarted?.(), undefined);
+        return refuse(reason);
+      };
+      try { if (beforeSend && await beforeSend(() => stillCurrent()) !== true) return refuseUnclicked('send-not-authorized'); }
+      catch { return refuseUnclicked('send-not-authorized'); }
+      const privateModeCurrent = () => !beforeNativeClick || safe(() => beforeNativeClick() === true, false);
+      try {
+        if (!privateModeCurrent()) return refuseUnclicked('gemini-temporary-mode-lost');
+        if (!stillCurrent() || composer() !== box || !composerWritable() || compact(composerAuthoredText()) !== compact(submitted)) return refuseUnclicked('draft-changed');
+        // The native composer may remount during the authorization await.
+        button = sendButton();
+        if (!sendButtonEnabled(button) || !composerSyncedForSend()) return refuseUnclicked('send-not-ready');
+        if (!privateModeCurrent()) return refuseUnclicked('gemini-temporary-mode-lost');
+      } catch (error) {
+        if (!beforeNativeClick && !onNativeClickNotStarted) throw error;
+        return refuseUnclicked('gemini-temporary-preclick-unverified');
+      }
+      const dispatchNativeButtonClick = target => {
+        try { target.focus?.({ preventScroll: true }); } catch { try { target.focus?.(); } catch {} }
+        try {
+          if (typeof PointerEvent === 'function') {
+            target.dispatchEvent?.(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, isPrimary: true, button: 0 }));
+          }
+          if (typeof MouseEvent === 'function') {
+            target.dispatchEvent?.(new MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, button: 0 }));
+          }
+          if (typeof PointerEvent === 'function') {
+            target.dispatchEvent?.(new PointerEvent('pointerup', { bubbles: true, cancelable: true, composed: true, isPrimary: true, button: 0 }));
+          }
+          if (typeof MouseEvent === 'function') {
+            target.dispatchEvent?.(new MouseEvent('mouseup', { bubbles: true, cancelable: true, composed: true, button: 0 }));
+          }
+        } catch { /* fallback directly to native click() */ }
+        target.click();
+      };
+      const dispatchComposerEnter = target => {
+        try { target.focus?.({ preventScroll: true }); } catch { try { target.focus?.(); } catch {} }
+        const KeyEvent = target?.ownerDocument?.defaultView?.KeyboardEvent ||
+          (typeof KeyboardEvent === 'function' ? KeyboardEvent : null);
+        if (!KeyEvent) return false;
+        const init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
+        target.dispatchEvent?.(new KeyEvent('keydown', init));
+        target.dispatchEvent?.(new KeyEvent('keypress', init));
+        target.dispatchEvent?.(new KeyEvent('keyup', init));
+        return true;
+      };
+      const initialSendControl = describeSendControl(button);
+      try { dispatchNativeButtonClick(button); } catch { return refuse('send-click-failed'); }
       try { onSendClick?.(); } catch { /* Send authority was already exercised; diagnostics stay non-fatal. */ }
       // A provider-native bubble is not a durable server conversation. Capture
       // bounded evidence for the *single* native click, never its full prompt,
-      // account information or untrusted message text. This diagnostic cannot
-      // authorize a receipt and is not a retry trigger.
+      // account information or untrusted message text.
+      // Explicit 4-state delivery classification:
+      //   A. 'not_submitted'         — exact unmodified draft remains in composer, no generation, no new rows
+      //   B. 'submitted_unconfirmed' — composer cleared, generation/stop seen, or user row unmatched/rejected (NEVER retry!)
+      //   C. 'accepted'              — exact fresh native user row verified and accepted by owner
+      //   D. 'definite_error'        — Stop / F5 / route or document ownership lost
       const expectedNorm = compact(submitted);
       const evidence = { newUser: false, exactVisible: false, contentMatched: false,
         receiptRejected: false, expectedLength: expectedNorm.length, observedLength: 0,
-        commonPrefix: 0, commonSuffix: 0 };
+        commonPrefix: 0, commonSuffix: 0, deliveryState: 'submitted_unconfirmed',
+        recoveryAttempted: false, recoveryMode: 'none', sendControl: initialSendControl };
+      let submissionObserved = false;
+      let recoveryChecked = false;
       const compareShape = value => {
         const actual = compact(value);
         let start = 0, end = 0;
@@ -1971,25 +2364,26 @@ var CLF_DOM = (() => {
           expectedNorm[expectedNorm.length - 1 - end] === actual[actual.length - 1 - end]) end++;
         return { actual, start, end };
       };
-      const probe = (state) => {
+      const probe = (state, deliveryState = evidence.deliveryState) => {
+        evidence.deliveryState = deliveryState;
         try { onReceiptProbe?.({ state, ...evidence, conversationBound: Boolean(conversationId()) }); }
         catch { /* Telemetry must not alter the already-clicked Send. */ }
       };
-      const earlyProbe = state => {
+      const earlyProbe = (state, deliveryState = evidence.deliveryState) => {
+        evidence.deliveryState = deliveryState;
         try { onEarlyReceiptProbe?.({ state, ...evidence, conversationBound: Boolean(conversationId()) }); }
         catch { /* Never let diagnostics block an authorized Send. */ }
       };
       const timeout = Number.isFinite(receiptTimeoutMs) && receiptTimeoutMs > 0 ? receiptTimeoutMs : acceptanceTimeoutMs;
-      const deadline = Date.now() + Math.max(0, Math.min(timeout, 30000));
+      const receiptStartedAt = Date.now();
+      const primaryBudget = Math.max(0, Math.min(timeout, 30000));
+      const graceBudget = Number.isFinite(lateReceiptGraceMs)
+        ? Math.max(0, Math.min(lateReceiptGraceMs, 30000 - primaryBudget)) : 0;
+      const primaryDeadline = receiptStartedAt + primaryBudget;
+      const deadline = primaryDeadline + graceBudget;
+      const notSubmittedDeadline = receiptStartedAt + Math.max(80, Math.min(notSubmittedCheckMs, Math.max(80, primaryBudget - 80)));
+      let waitingForLateReceipt = false;
       let observedUserId = null;
-      // A newly opened worker tab is normally hidden. Chrome throttles a hidden
-      // document's 25ms polling timers, sometimes for longer than the broker's
-      // entire 120-second admission window. A native user row is a DOM event;
-      // use a one-shot MutationObserver to wake receipt inspection immediately,
-      // with a bounded timer fallback for pages where observers are unavailable.
-      // This is only a wakeup, never evidence of user text or Send ownership.
-      // Reuse one MutationObserver across the entire receipt wait instead of allocating
-      // and disconnecting a new observer on every iteration; drop unfiltered attributes.
       let wakeResolve = null;
       let sharedObserver = null;
       try {
@@ -2001,7 +2395,7 @@ var CLF_DOM = (() => {
           sharedObserver.observe(document.documentElement, { subtree: true, childList: true, characterData: true });
         }
       } catch { sharedObserver?.disconnect(); sharedObserver = null; }
-      const nativeChange = () => new Promise(resolve => {
+      const nativeChange = (maxWait = 50) => new Promise(resolve => {
         let settled = false, timer = null;
         const finish = () => {
           if (settled) return;
@@ -2011,7 +2405,7 @@ var CLF_DOM = (() => {
           resolve();
         };
         wakeResolve = finish;
-        timer = setTimeout(finish, 250);
+        timer = setTimeout(finish, Math.max(10, Math.min(250, maxWait)));
       });
       const findLatestFreshUser = () => {
         const nodes = turnNodes();
@@ -2025,22 +2419,95 @@ var CLF_DOM = (() => {
         }
         return null;
       };
+      const isProvablyNotSubmitted = () => {
+        if (submissionObserved || evidence.newUser) return false;
+        if (generating() || Boolean(stopButton())) { submissionObserved = true; return false; }
+        if (turnNodes().length !== initialTurnNodes.length) { submissionObserved = true; return false; }
+        const liveText = compact(composerAuthoredText());
+        if (liveText !== expectedNorm) { submissionObserved = true; return false; }
+        return true;
+      };
       // The click itself can start generation before the authored row mounts.
       // Receipt ownership follows the submitted document, not composer readiness.
       const ownsReceipt = stillCurrentAfterClick ?? stillCurrent;
       try {
         while (Date.now() <= deadline) {
-          if (!ownsReceipt()) { earlyProbe('chat-changed'); return refuse('chat-changed'); }
+          if (!ownsReceipt()) { earlyProbe('chat-changed', 'definite_error'); return refuse('chat-changed'); }
+          // Track any ambiguity immediately: once composer clears, generation starts,
+          // or rows change, lock State B (submitted_unconfirmed) so recovery can NEVER duplicate Send.
+          if (!submissionObserved) {
+            if (generating() || Boolean(stopButton()) || turnNodes().length !== initialTurnNodes.length ||
+                compact(composerAuthoredText()) !== expectedNorm) {
+              submissionObserved = true;
+            }
+          }
+          // Bounded single recovery ONLY for provable State A (not_submitted) when caller opted in.
+          if (allowNotSubmittedRecovery === true && !recoveryChecked && Date.now() >= notSubmittedDeadline) {
+            recoveryChecked = true;
+            if (ownsReceipt() && isProvablyNotSubmitted()) {
+              const liveBox = composer();
+              if (liveBox && composerWritable() && ownsReceipt() && isProvablyNotSubmitted()) {
+                let freshBtn = sendButton();
+                const remountedButton = Boolean(freshBtn && freshBtn !== button && sendButtonEnabled(freshBtn));
+                const needsEditorResync = !remountedButton && (
+                  lastWriteUsedFallback ||
+                  !sendButtonEnabled(freshBtn) ||
+                  liveBox.classList?.contains?.('ql-blank')
+                );
+                if (remountedButton) {
+                  // Send button remounted after click #1 -> click the fresh verified Send control ONCE.
+                  evidence.recoveryAttempted = true;
+                  evidence.recoveryMode = 'click-remounted';
+                  evidence.sendControl = describeSendControl(freshBtn);
+                  earlyProbe('state-a-recovery-click', 'not_submitted');
+                  try { dispatchNativeButtonClick(freshBtn); } catch { /* bounded diagnostic only */ }
+                } else if (needsEditorResync) {
+                  // Fallback DOM write or unsynced editor -> re-sync Quill with the EXACT same submitted text,
+                  // wait for verified Send button readiness, then click ONCE.
+                  writeEditor(liveBox, submitted);
+                  const recoverReadyBy = Math.min(deadline, Date.now() + 1500);
+                  freshBtn = sendButton();
+                  while ((!sendButtonEnabled(freshBtn) || liveBox.classList?.contains?.('ql-blank')) && Date.now() < recoverReadyBy) {
+                    if (!ownsReceipt() || !isProvablyNotSubmitted()) break;
+                    await nativeChange(40);
+                    freshBtn = sendButton();
+                  }
+                  if (ownsReceipt() && isProvablyNotSubmitted() && sendButtonEnabled(freshBtn)) {
+                    evidence.recoveryAttempted = true;
+                    evidence.recoveryMode = 'click-resync';
+                    evidence.sendControl = describeSendControl(freshBtn);
+                    earlyProbe('state-a-recovery-click', 'not_submitted');
+                    try { dispatchNativeButtonClick(freshBtn); } catch { /* bounded diagnostic only */ }
+                  }
+                } else if (ownsReceipt() && isProvablyNotSubmitted() && sendButtonEnabled(freshBtn)) {
+                  // Native Quill insert succeeded AND the exact same enabled Send button already ignored
+                  // dispatchNativeButtonClick for notSubmittedCheckMs -> do NOT wipe valid synced draft;
+                  // submit ONCE via focused Enter keydown on the verified composer.
+                  evidence.recoveryAttempted = true;
+                  evidence.recoveryMode = 'enter';
+                  evidence.sendControl = describeSendControl(freshBtn);
+                  earlyProbe('state-a-recovery-enter', 'not_submitted');
+                  try { dispatchComposerEnter(liveBox); } catch { /* bounded diagnostic only */ }
+                }
+              }
+            }
+          }
+          // Result delivery may outlive the first DOM receipt window. Only
+          // continue observing the SAME already-clicked Send: no extra click,
+          // fresh intent, or relaxed text/ownership proof is allowed.
+          if (!waitingForLateReceipt && graceBudget > 0 && Date.now() > primaryDeadline) {
+            waitingForLateReceipt = true;
+            earlyProbe('receipt-wait-extended', isProvablyNotSubmitted() ? 'not_submitted' : 'submitted_unconfirmed');
+          }
           const freshUser = findLatestFreshUser();
           if (freshUser) {
             evidence.newUser = true;
+            submissionObserved = true;
             const shape = compareShape(freshUser.text);
             evidence.observedLength = shape.actual.length;
             evidence.commonPrefix = shape.start;
             evidence.commonSuffix = shape.end;
             if (shape.actual !== expectedNorm) {
-              // Compare native innerText/textContent without retaining their bytes;
-              // a mismatch can be provider rendering rather than an authored edit.
               const nativeShape = nativeUserTextShape(freshUser.node);
               if (nativeShape) evidence.nativeTextShape = nativeShape;
             }
@@ -2048,16 +2515,14 @@ var CLF_DOM = (() => {
             evidence.exactVisible ||= exactVisible;
             if (freshUser.id !== observedUserId) {
               observedUserId = freshUser.id;
-              earlyProbe('native-user-observed');
+              earlyProbe('native-user-observed', 'submitted_unconfirmed');
             }
-            // The caller's ownership/source checks are authoritative. Even when
-            // the rendered text is identical, never accept a rejected native row.
             let allowed = false;
             try { allowed = matchesUser ? matchesUser(freshUser, submitted) === true : exactVisible; }
             catch { allowed = false; }
             if (!allowed) { if (observedUserId === freshUser.id && !evidence.reportedMismatch) {
               evidence.reportedMismatch = true;
-              earlyProbe('native-user-mismatch');
+              earlyProbe('native-user-mismatch', 'submitted_unconfirmed');
             }
               await nativeChange(); continue; }
             evidence.contentMatched = true;
@@ -2066,18 +2531,26 @@ var CLF_DOM = (() => {
               await nativeChange();
               continue;
             }
-            probe('native-user-matched');
+            probe('native-user-matched', 'accepted');
             return true;
           }
-          await nativeChange();
+          const stepWait = (allowNotSubmittedRecovery && !recoveryChecked)
+            ? Math.min(50, Math.max(15, notSubmittedDeadline - Date.now()))
+            : 50;
+          await nativeChange(stepWait);
         }
       } finally {
         wakeResolve = null;
         try { sharedObserver?.disconnect(); } catch { /* ignore detached teardown */ }
         sharedObserver = null;
       }
+      const finalDeliveryState = !ownsReceipt()
+        ? 'definite_error'
+        : isProvablyNotSubmitted()
+          ? 'not_submitted'
+          : 'submitted_unconfirmed';
       probe(!evidence.newUser ? 'no-fresh-user-row' : evidence.receiptRejected ? 'owner-rejected' :
-        evidence.exactVisible ? 'visible-exact-source-rejected' : 'native-text-mismatch');
+        evidence.exactVisible ? 'visible-exact-source-rejected' : 'native-text-mismatch', finalDeliveryState);
       return refuse('not-accepted');
     };
     const conversationFromPath = pathname => safe(() => {
@@ -2501,7 +2974,10 @@ var CLF_DOM = (() => {
       low: ['low', 'thấp'], medium: ['medium', 'trung bình'], high: ['high', 'cao']
     };
     const KNOWN_GEMINI_SLUGS = new Set(['neon', 'hydrogen', 'carbon', 'argon']);
-    const GEMINI_PICKER_ACTION_WORDS = new Set(['open', 'mode', 'picker', 'selector', 'menu', 'switch', 'choose', 'select', 'model', 'gemini']);
+    const GEMINI_PICKER_ACTION_WORDS = new Set([
+      'open', 'mode', 'picker', 'selector', 'menu', 'switch', 'choose', 'select', 'model', 'gemini',
+      'mở', 'trình', 'chọn', 'chế', 'độ', 'mô', 'hình'
+    ]);
     const extractGeminiEffortToken = rawText => {
       const normalized = cleanText(rawText).normalize('NFKC').replace(/\s+/g, ' ').trim();
       if (!normalized) return { effort: null, rest: '' };
@@ -2523,6 +2999,28 @@ var CLF_DOM = (() => {
           return { effort, rest };
         }
       }
+      // Adjacent inline/flex spans in Gemini's closed picker button can render without a space
+      // between the model name and capitalized localized thinking badge (e.g. "HydrogenCao",
+      // "4 HydrogenHigh", "HydrogenTrung bình", "HydrogenThấp"). Match ONLY a case-sensitive
+      // capitalized effort suffix directly after [a-z0-9] so lowercase model names ("cacao",
+      // "shallow", "highway") are never split.
+      const gluedPatterns = [
+        ['medium', 'Trung bình'],
+        ['medium', 'Trung Bình'],
+        ['low', 'Thấp'],
+        ['high', 'Cao'],
+        ['medium', 'Medium'],
+        ['low', 'Low'],
+        ['high', 'High']
+      ];
+      for (const [effort, token] of gluedPatterns) {
+        const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(`([a-z0-9])${escaped}(?=$|[\\s,·•:()/|-])`, 'u');
+        if (re.test(normalized)) {
+          const rest = normalized.replace(re, '$1').replace(/[\s,·•:()/|-]+$/g, '').replace(/\s+/g, ' ').trim();
+          return { effort, rest };
+        }
+      }
       return { effort: null, rest: normalized };
     };
     const isValidClosedGeminiParsed = parsed => {
@@ -2538,7 +3036,7 @@ var CLF_DOM = (() => {
       if (!normalized || normalized.length > 200) return null;
       const { effort, rest } = extractGeminiEffortToken(normalized);
       const candidates = [];
-      const currentClause = /(?:hiện tại là|currently|current mode\s*:|selected\s*:)\s*(.+)$/i.exec(rest);
+      const currentClause = /(?:hiện tại là|chế độ hiện tại\s*:|đang dùng\s*:?|currently|current mode\s*:|selected\s*:)\s*(.+)$/i.exec(rest);
       if (currentClause?.[1]) {
         const clause = currentClause[1].replace(/^gemini\s+/i, '').replace(/[.!?,;:]+$/g, '').trim();
         if (clause) candidates.push(clause);
@@ -2570,16 +3068,52 @@ var CLF_DOM = (() => {
       }
       return null;
     };
+    const isClosedPickerIconElement = node => {
+      if (!node || node.nodeType !== 1) return false;
+      const tag = String(node.tagName || '').toLowerCase();
+      if (tag === 'svg' || tag === 'script' || tag === 'style' || tag === 'mat-icon') return true;
+      if (node.getAttribute?.('aria-hidden') === 'true') return true;
+      const cls = String(node.className || '');
+      return /\b(?:google-symbols|material-icons|material-symbols(?:-outlined|-rounded|-sharp)?)\b/i.test(cls);
+    };
+    const collectClosedPickerText = root => {
+      const parts = [];
+      const walk = node => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const text = cleanText(node.nodeValue || '');
+          if (text) parts.push(text);
+          return;
+        }
+        if (node.nodeType === 1) {
+          if (node !== root && (isClosedPickerIconElement(node) || !visible(node))) return;
+          if (node.childNodes && node.childNodes.length > 0) {
+            for (const child of node.childNodes) walk(child);
+          }
+        }
+      };
+      if (root?.childNodes && root.childNodes.length > 0) walk(root);
+      if (parts.length > 0) return cleanText(parts.join(' '));
+      return cleanText(typeof root?.innerText === 'string' ? root.innerText : root?.textContent);
+    };
+    const isSpecificGeminiObserved = parsed => Boolean(
+      parsed && (KNOWN_GEMINI_SLUGS.has(parsed.slug) || /^g\d+-/.test(String(parsed.model || '')))
+    );
     const geminiClosedPickerSelection = () => safe(() => {
       const picker = modePicker();
       if (!picker || picker.isConnected === false || !visible(picker)) return null;
-      const visibleText = cleanText(typeof picker.innerText === 'string' ? picker.innerText : picker.textContent);
+      const visibleText = collectClosedPickerText(picker);
       const ariaLabel = cleanText(picker.getAttribute?.('aria-label') || '');
       const fromVisible = visibleText ? parseClosedGeminiPickerText(visibleText, false) : null;
       const fromAria = ariaLabel ? parseClosedGeminiPickerText(ariaLabel, true) : null;
-      const chosen = fromVisible || fromAria;
+      let chosen = fromVisible || fromAria;
+      if (fromVisible && fromAria && !isSpecificGeminiObserved(fromVisible) && isSpecificGeminiObserved(fromAria) &&
+          typeof fromVisible.slug === 'string' && fromVisible.slug.startsWith(fromAria.slug)) {
+        chosen = fromAria;
+      }
       if (!chosen) return null;
-      const effort = chosen.reasoningEffort || extractGeminiEffortToken(visibleText).effort || extractGeminiEffortToken(ariaLabel).effort || null;
+      const effort = chosen.reasoningEffort || fromVisible?.reasoningEffort || fromAria?.reasoningEffort ||
+        extractGeminiEffortToken(visibleText).effort || extractGeminiEffortToken(ariaLabel).effort || null;
       return {
         model: chosen.model,
         slug: chosen.slug,
@@ -2663,7 +3197,7 @@ var CLF_DOM = (() => {
       // Angular can commit a state update after a menu re-render without a
       // matching mutation on the currently observed subtree. Bounded polling
       // is a *read-only* verification fallback, not permission to Send.
-      poll = setInterval(check, 75);
+      poll = setInterval(check, 30);
       check();
     });
     const isModePillConfirmed = node => Boolean(
@@ -2734,8 +3268,10 @@ var CLF_DOM = (() => {
       if (!isModeOverlayOpen() || isOverlayDialogOpen()) return false;
       const backdrops = safeQueryAll(document, '.cdk-overlay-container .cdk-overlay-backdrop')
         .filter(node => visible(node) && node.isConnected !== false);
-      if (backdrops.length !== 1) return false;
-      backdrops[0].click();
+      // Angular Material CDK mounts 1 backdrop for the Mode menu and up to 2 when the
+      // nested Thinking submenu is open. Click the topmost overlay backdrop safely.
+      if (backdrops.length < 1 || backdrops.length > 2) return false;
+      backdrops[backdrops.length - 1].click();
       return true;
     }, false);
     const dispatchEscapeDismiss = ({ preferRootMenu = false } = {}) => safe(() => {
@@ -2847,7 +3383,24 @@ var CLF_DOM = (() => {
         geminiNativeModeRadios().length === 0 &&
         !thinkingRoot();
       if (expectAutoClose && !closed()) {
-        await awaitNative(() => closed() ? true : null, current, 650);
+        await awaitNative(() => closed() ? true : null, current, 250);
+      }
+      if (!current()) return false;
+      // In Angular Material CDK overlays with a nested Thinking submenu open,
+      // clicking modePicker() underneath the overlay backdrop stalls for the full
+      // timeout. Dismiss via unique backdrop or non-destructive Escape FIRST
+      // (never clicking any model or effort radio), then fall back to modePicker().
+      if (!closed() && clickUniqueModeBackdrop()) {
+        await awaitNative(() => closed() ? true : null, current, 350);
+      }
+      for (let esc = 0; esc < 2 && current() && !closed(); esc++) {
+        const hadThinking = Boolean(thinkingRoot());
+        dispatchEscapeDismiss({ preferRootMenu: esc > 0 });
+        await awaitNative(
+          () => (closed() || (esc === 0 && hadThinking && !thinkingRoot())) ? true : null,
+          current, 300
+        );
+        if (closed()) break;
       }
       if (!current()) return false;
       if (!closed()) {
@@ -2856,25 +3409,8 @@ var CLF_DOM = (() => {
         // dismissed by its own button. No model or effort radio is clicked.
         if (button && visible(button) && nativeModeMenuState() === 'open') {
           button.click();
-          await awaitNative(() => closed() ? true : null, current, 1000);
+          await awaitNative(() => closed() ? true : null, current, 400);
         }
-      }
-      // In Angular Material CDK overlays with a nested Thinking submenu open,
-      // clicking modePicker() underneath the overlay backdrop can be ignored or
-      // close only the submenu. Send up to two non-destructive Escape keydowns
-      // (never clicking any model or effort radio), then check for a real close.
-      for (let esc = 0; esc < 2 && current() && !closed(); esc++) {
-        const hadThinking = Boolean(thinkingRoot());
-        dispatchEscapeDismiss({ preferRootMenu: esc > 0 });
-        await awaitNative(
-          () => (closed() || (esc === 0 && hadThinking && !thinkingRoot())) ? true : null,
-          current, 900
-        );
-        if (closed()) break;
-      }
-      if (!current()) return false;
-      if (!closed() && clickUniqueModeBackdrop()) {
-        await awaitNative(() => closed() ? true : null, current, 900);
       }
       if (!current() || !closed()) return false;
       return !!(await openNativeThinkingMenu(current));
@@ -2884,25 +3420,27 @@ var CLF_DOM = (() => {
         if (!isModeOverlayOpen()) return;
         const startPath = String(location.pathname || '');
         const stillHere = () => String(location.pathname || '') === startPath;
+        // Clicking the unique CDK overlay backdrop dismisses nested Thinking + Mode
+        // menus in a single Angular Material tick without multi-Escape round-trips.
+        if (clickUniqueModeBackdrop()) {
+          await awaitNative(() => !isModeOverlayOpen() ? true : null, stillHere, 200);
+          if (!stillHere() || !isModeOverlayOpen()) return;
+        }
         for (let esc = 0; esc < 2 && stillHere() && isModeOverlayOpen(); esc++) {
           const hadThinking = Boolean(thinkingRoot());
           dispatchEscapeDismiss({ preferRootMenu: esc > 0 });
           if (!isModeOverlayOpen()) return;
           await awaitNative(
             () => (!isModeOverlayOpen() || (esc === 0 && hadThinking && !thinkingRoot())) ? true : null,
-            stillHere, 120
+            stillHere, 100
           );
         }
         if (!stillHere() || !isModeOverlayOpen()) return;
-        if (clickUniqueModeBackdrop()) {
-          await awaitNative(() => !isModeOverlayOpen() ? true : null, stillHere, 300);
-          return;
-        }
         if (!isOverlayDialogOpen() && nativeModeMenuState() === 'open') {
           const btn = modePicker();
           if (btn && visible(btn) && btn.isConnected !== false) {
             btn.click();
-            await awaitNative(() => !isModeOverlayOpen() ? true : null, stillHere, 250);
+            await awaitNative(() => !isModeOverlayOpen() ? true : null, stillHere, 200);
           }
         }
       } catch { /* Non-destructive cleanup must never mask selection outcome. */ }
@@ -2916,7 +3454,7 @@ var CLF_DOM = (() => {
       const safePairModel = String(model || options?.targetModeId || 'gemini').replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 80) || 'gemini';
       const safeRequestedModel = model === null || model === undefined ? null : String(model).slice(0, 80);
       const requireThinking = options?.requireThinking !== false;
-      const report = phase => {
+      const report = (phase, extra = null) => {
         if (typeof diagnostic !== 'function') return;
         const picker = modePicker();
         const inventory = geminiModelInventory();
@@ -2926,6 +3464,7 @@ var CLF_DOM = (() => {
         // Surface state only: never emit prompt, identity, raw URL, or user text.
         const snapshot = {
           provider: 'gemini', phase, model, effort,
+          ...(extra && typeof extra === 'object' ? extra : {}),
           sameRoute: String(location.pathname || '') === initialDiagnosticPath,
           ownerCurrent: Boolean(stillCurrent()),
           menuMounted: Boolean(picker?.isConnected),
@@ -3005,40 +3544,67 @@ var CLF_DOM = (() => {
       const current = () => stillCurrent() && String(location.pathname || '') === initialPath &&
         modePicker()?.isConnected !== false;
       try {
+        // Live closed-picker verification (opt-in via allowClosedPickerFastPath):
+        // confirm in 0 clicks ONLY when the live visible picker button ITSELF proves BOTH
+        // the exact requested model AND the exact requested effort (e.g. "Hydrogen Cao"),
+        // with no high-demand fallback banner. If either model or effort is absent or
+        // ambiguous on the closed pill, fall straight through to full open-menu verification.
+        if (options?.allowClosedPickerFastPath === true && !isModeOverlayOpen() &&
+            nativeModeMenuState() === 'closed' && !geminiHighDemandFallback()) {
+          const closed = geminiClosedPickerSelection();
+          const closedParsed = closed?.label ? parseGeminiNativeModelLabel(closed.label) : null;
+          const modelMatches = Boolean(
+            closed && target.slug && closed.slug === target.slug &&
+            (target.generation === null || KNOWN_GEMINI_SLUGS.has(target.slug) || closedParsed?.generation === target.generation) &&
+            (!options?.targetModeId || KNOWN_GEMINI_SLUGS.has(target.slug))
+          );
+          const effortMatches = !effort || closed?.reasoningEffort === effort;
+          if (modelMatches && effortMatches && current() && composerWritable() && !composerAuthoredText().trim()) {
+            report('verified', { closedFastPath: true });
+            return true;
+          }
+        }
         report('model-opening');
         if (!await openNativeModeMenu(current)) return refuse('mode_menu_unavailable');
         const mode = await awaitNative(() => findTargetMode(), current);
         if (!mode || mode.getAttribute('aria-disabled') === 'true' || !current()) return refuse('native_mode_unavailable');
+        let modeClicked = false;
+        let provenMode = null;
         if (mode.getAttribute('aria-checked') !== 'true') {
+          modeClicked = true;
           mode.click();
           await awaitNative(() => {
             if (findTargetMode()?.getAttribute('aria-checked') === 'true') return true;
             return !findTargetMode() ? true : null;
           }, current, 1200);
-        }
-        // A click often closes and re-renders the Angular menu. Re-fetch nodes.
-        report('model-reopening');
-        if (!await openNativeModeMenu(current)) return refuse('mode_menu_reopen_failed');
-        let provenMode = await awaitNative(() => {
-          const selected = findTargetMode();
-          return selected?.getAttribute('aria-checked') === 'true' ? selected : null;
-        }, current, 1500);
-        if (!provenMode && current()) {
-          // Cold-hydrated Angular mode menus occasionally drop the first radio click; retry once while open.
-          const retryMode = findTargetMode();
-          if (retryMode && retryMode.getAttribute('aria-disabled') !== 'true' && retryMode.getAttribute('aria-checked') !== 'true') {
-            retryMode.click();
-            await awaitNative(() => {
-              if (findTargetMode()?.getAttribute('aria-checked') === 'true') return true;
-              return !findTargetMode() ? true : null;
-            }, current, 1200);
-            if (await openNativeModeMenu(current)) {
-              provenMode = await awaitNative(() => {
-                const selected = findTargetMode();
-                return selected?.getAttribute('aria-checked') === 'true' ? selected : null;
-              }, current, 2000);
+          // A click often closes and re-renders the Angular menu. Re-fetch nodes.
+          report('model-reopening');
+          if (!await openNativeModeMenu(current)) return refuse('mode_menu_reopen_failed');
+          provenMode = await awaitNative(() => {
+            const selected = findTargetMode();
+            return selected?.getAttribute('aria-checked') === 'true' ? selected : null;
+          }, current, 1500);
+          if (!provenMode && current()) {
+            // Cold-hydrated Angular mode menus occasionally drop the first radio click; retry once while open.
+            const retryMode = findTargetMode();
+            if (retryMode && retryMode.getAttribute('aria-disabled') !== 'true' && retryMode.getAttribute('aria-checked') !== 'true') {
+              retryMode.click();
+              await awaitNative(() => {
+                if (findTargetMode()?.getAttribute('aria-checked') === 'true') return true;
+                return !findTargetMode() ? true : null;
+              }, current, 1200);
+              if (await openNativeModeMenu(current)) {
+                provenMode = await awaitNative(() => {
+                  const selected = findTargetMode();
+                  return selected?.getAttribute('aria-checked') === 'true' ? selected : null;
+                }, current, 2000);
+              }
             }
           }
+        } else {
+          // Mode radio is already aria-checked="true" in the live open menu: verify directly
+          // without forcing an extra menu reopen round-trip.
+          provenMode = findTargetMode()?.getAttribute('aria-checked') === 'true' ? findTargetMode() : null;
         }
         if (!provenMode) return refuse('native_mode_not_selected');
         if (effort) {
@@ -3055,19 +3621,25 @@ var CLF_DOM = (() => {
               if (nativeThinking(effort)?.getAttribute('aria-checked') === 'true') return true;
               return !findTargetMode() ? true : null;
             }, current, 1200);
+            report('thinking-reopening');
+            if (!await reopenNativeThinkingMenu(current, { expectAutoClose: true })) return refuse('thinking_menu_reopen_failed');
+            const provenLevel = await awaitNative(() => {
+              const level = nativeThinking(effort);
+              return level?.getAttribute('aria-checked') === 'true' ? level : null;
+            }, current, 3000);
+            if (!provenLevel) return refuse('native_thinking_not_selected');
+            if (!findTargetMode() || findTargetMode().getAttribute('aria-checked') !== 'true' || !current()) return refuse('mode_or_destination_changed_after_thinking');
+          } else {
+            // Desired effort is already aria-checked="true" in the live open Thinking menu:
+            // re-read live checked state for both effort and mode directly instead of executing
+            // a redundant close + backdrop stall + reopen verification cycle.
+            const liveLevel = nativeThinking(effort);
+            if (!liveLevel || liveLevel.getAttribute('aria-checked') !== 'true') return refuse('native_thinking_not_selected');
+            if (!findTargetMode() || findTargetMode().getAttribute('aria-checked') !== 'true' || !current()) return refuse('mode_or_destination_changed_after_thinking');
           }
-          report('thinking-reopening');
-          if (!await reopenNativeThinkingMenu(current, { expectAutoClose: thinkingClicked })) return refuse('thinking_menu_reopen_failed');
-          const provenLevel = await awaitNative(() => {
-            const level = nativeThinking(effort);
-            return level?.getAttribute('aria-checked') === 'true' ? level : null;
-          }, current, 3000);
-          if (!provenLevel) return refuse('native_thinking_not_selected');
-          if (!findTargetMode() || findTargetMode().getAttribute('aria-checked') !== 'true' || !current()) return refuse('mode_or_destination_changed_after_thinking');
         }
-        const editorDeadline = Date.now() + 3000;
-        while (current() && !composerWritable() && Date.now() < editorDeadline) {
-          await new Promise(resolve => setTimeout(resolve, 75));
+        if (current() && !composerWritable()) {
+          await awaitNative(() => composerWritable() ? true : null, current, 3000);
         }
         if (!current()) return refuse('destination_changed');
         if (!composerWritable() || composerAuthoredText().trim()) return refuse('composer_changed_after_selection');
@@ -3509,148 +4081,104 @@ var CLF_DOM = (() => {
     }, null);
 
     // ── Gemini Native Temporary Chat ("Cuộc trò chuyện tạm thời") ─────────────
-    const TEMP_CHAT_BUTTON_SELECTOR =
-      '[data-test-id="temp-chat-button"], [data-test-id*="temp-chat" i], [data-test-id*="temporary-chat" i], ' +
-      'button[aria-label*="Temporary chat" i], button[aria-label*="Cuộc trò chuyện tạm thời" i], ' +
-      'a[aria-label*="Temporary chat" i], a[aria-label*="Cuộc trò chuyện tạm thời" i], ' +
-      '[role="button"][aria-label*="Temporary chat" i], [role="button"][aria-label*="Cuộc trò chuyện tạm thời" i], ' +
-      'button[mattooltip*="Temporary chat" i], button[mattooltip*="Cuộc trò chuyện tạm thời" i]';
-    const SIDE_NAV_TOGGLE_SELECTOR =
-      '[data-test-id="side-nav-menu-button"], button[aria-label*="Main menu" i], ' +
-      'button[aria-label*="Trình đơn chính" i], button[aria-label*="Expand menu" i], ' +
-      'button[aria-label*="Mở rộng trình đơn" i]';
-    const TEMP_CHAT_BANNER_SELECTOR =
-      '[data-test-id="temp-chat-banner"], [data-test-id="temp-chat-header"], ' +
-      '[data-test-id="temp-chat-close-button"], [data-test-id="exit-temp-chat-button"], ' +
-      'temp-chat-banner, ' +
-      'button[aria-label*="Exit temporary" i], button[aria-label*="Turn off temporary" i], ' +
-      'button[aria-label*="Thoát cuộc trò chuyện tạm thời" i], button[aria-label*="Tắt cuộc trò chuyện tạm thời" i]';
-    const TEMP_CHAT_ACTIVE_CLASS_RE = /\b(?:active|selected|is-active|temp-chat-active|temporary-active|mdc-icon-button--on)\b/i;
-    const TEMP_CHAT_HEADING_EXACT_RE = /^(?:Temporary chat|Cuộc trò chuyện tạm thời|Trò chuyện tạm thời)$/i;
-    const TEMP_CHAT_CONTROL_SELECTOR = 'button, a, [role="button"], [role="menuitem"], mat-list-item';
-    const TEMP_CHAT_CONTROL_LABEL_RE = /^(?:Temporary chat|Cuộc trò chuyện tạm thời|Trò chuyện tạm thời)$/i;
-    const TEMP_CHAT_BANNER_COPY_RE = /Temporary chats won['’]t appear|Các cuộc trò chuyện tạm thời sẽ không xuất hiện|Cuộc trò chuyện tạm thời không xuất hiện|won['’]t appear in Recent Chats/i;
-    const TEMP_CHAT_EXCLUDED_BASE = 'user-query, [data-test-id="user-query"], model-response, [data-test-id="model-response"], .markdown, code-block, pre, code, rich-textarea';
-    const TEMP_CHAT_EXCLUDED_MAIN = `${TEMP_CHAT_EXCLUDED_BASE}, input-area-v2, nav, aside`;
-    const isTempChatControlMatch = node => {
-      if (!node) return false;
-      const candidates = [
-        nodeText(node).replace(/\s+/g, ' ').trim(),
-        String(node.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim(),
-        String(node.getAttribute?.('mattooltip') || '').replace(/\s+/g, ' ').trim(),
-        String(node.getAttribute?.('title') || '').replace(/\s+/g, ' ').trim()
-      ];
-      return candidates.some(value => Boolean(value) && TEMP_CHAT_CONTROL_LABEL_RE.test(value));
+    // Gemini can leave ?temporary-chat=true on an ordinary page. The caller
+    // proves helper ownership; only native controls can prove the mode.
+    const TEMP_CONTROL = 'button, [role="button"], [role="switch"], [role="menuitem"], mat-list-item';
+    const TEMP_DIALOG = '[role="dialog"], [role="alertdialog"], mat-dialog-container, dialog[open]';
+    const TEMP_CONTENT = 'user-query, [data-test-id="user-query"], model-response, [data-test-id="model-response"], ' +
+      '.markdown, code-block, pre, code, rich-textarea, [contenteditable="true"], [data-clf-composer], [data-clf-stage], ' +
+      'input-area-v2, [role="log"], article, [role="article"], [inert], conversations-list, conversation-item, ' +
+      '[data-test-id="conversation-item"], [data-test-id="conversation-list"]';
+    const TEMP_EXCLUDED = TEMP_CONTENT + ', [role="tooltip"]';
+    const TEMP_LABEL = /^(?:temporary chat|(?:cuộc )?trò chuyện tạm thời)$/i;
+    const TEMP_ENABLE = /^(?:(?:turn on|enable|start|open|switch to) (?:a |a new )?temporary chat|(?:bật|mở|bắt đầu|chuyển sang) (?:chế độ |tính năng )?(?:cuộc )?trò chuyện tạm thời)$/i;
+    const TEMP_DISABLE = /^(?:(?:turn off|disable|exit|close|leave) temporary chat|(?:tắt|thoát|đóng|rời khỏi) (?:chế độ |tính năng )?(?:cuộc )?trò chuyện tạm thời)$/i;
+    const tempLabel = text => cleanText(text).normalize('NFC').replace(/\s+/g, ' ');
+    const visibleNative = el => isVisibleElement(el) && !el.closest(TEMP_EXCLUDED);
+    const visibleDialogs = () => safeQueryAll(document, TEMP_DIALOG).filter(visibleNative);
+    const tempControlState = el => {
+      const id = el.getAttribute('data-test-id') || el.getAttribute('data-testid') || '';
+      const labels = ['aria-label', 'title', 'mattooltip', 'data-tooltip'].map(key => tempLabel(el.getAttribute(key)));
+      labels.push(tempLabel(nodeText(el)));
+      for (const attr of ['aria-labelledby', 'aria-describedby']) {
+        const ref = el.getAttribute(attr);
+        if (!ref) continue;
+        const label = document.getElementById(ref);
+        if (label && !label.closest(TEMP_CONTENT)) labels.push(tempLabel(nodeText(label)));
+      }
+      const exit = /^(?:temp-chat-close-button|exit-temp-chat-button|exit-temporary-chat-button)$/i.test(id) ||
+        labels.some(t => TEMP_DISABLE.test(t));
+      const enter = labels.some(t => TEMP_ENABLE.test(t));
+      if (!exit && !enter && !labels.some(t => TEMP_LABEL.test(t)) &&
+          !/^(?:temp|temporary)-chat-(?:button|toggle(?:-button)?|switch)$/i.test(id)) return null;
+      const states = ['aria-pressed', 'aria-checked', 'aria-selected', 'data-active'].map(key => el.getAttribute(key));
+      const on = exit || states.includes('true') || el.matches('.temp-chat-active, .temporary-active, .mdc-icon-button--on');
+      const off = enter || states.includes('false');
+      // A neutral label, "not-active" class, and conflicting signals are not proof either way.
+      if ((on && off) || states.some(v => v !== null && v !== 'true' && v !== 'false')) return 'conflict';
+      if (!on && !off) return 'unknown';
+      return on ? 'on' : 'off';
     };
-    const isEnabledTempControl = node =>
-      isVisibleElement(node) && !node.disabled && node.getAttribute?.('aria-disabled') !== 'true';
-    const hasTempChatForbiddenAncestor = (node, includeChrome = false) => {
-      for (let cur = node; cur; cur = cur.parentElement) {
-        const tag = String(cur.tagName || '').toLowerCase();
-        const testId = String(cur.getAttribute?.('data-test-id') || '').toLowerCase();
-        const cls = cur.classList || [];
-        const hasMarkdownClass = typeof cls.contains === 'function' ? cls.contains('markdown') : Boolean(cls.includes?.('markdown'));
-        if (tag === 'user-query' || testId === 'user-query' ||
-            tag === 'model-response' || testId === 'model-response' ||
-            tag === 'code-block' || tag === 'pre' || tag === 'code' || tag === 'rich-textarea' ||
-            hasMarkdownClass || cur.hasAttribute?.('data-clf-composer') || cur.hasAttribute?.('data-clf-stage')) {
-          return true;
-        }
-        if (includeChrome && (tag === 'input-area-v2' || tag === 'nav' || tag === 'aside')) return true;
+    const nativeTemporaryControl = el => el.matches("button, [role=button], [role=switch]") &&
+      (Boolean(el.closest("temp-chat-button")) ||
+        /^(?:(?:temp|temporary)-chat-(?:button|toggle(?:-button)?|switch|close-button)|exit-(?:temp|temporary)-chat-button)$/i
+          .test(el.getAttribute("data-test-id") || el.getAttribute("data-testid") || ""));
+    const inspectTempMode = () => {
+      const controls = [];
+      for (const el of safeQueryAll(document, TEMP_CONTROL)) {
+        if (el.closest(TEMP_DIALOG) || el.closest(TEMP_EXCLUDED) || !isVisibleElement(el) || !nativeTemporaryControl(el)) continue;
+        const state = tempControlState(el);
+        if (state) controls.push({ el, state });
       }
-      if (typeof node?.closest === 'function') {
-        try {
-          if (node.closest(includeChrome ? TEMP_CHAT_EXCLUDED_MAIN : TEMP_CHAT_EXCLUDED_BASE)) return true;
-        } catch { /* Mock closest already covered by parentElement walk. */ }
-      }
-      return false;
+      // A banner, generic heading, URL marker or CSS/tooltip alone does not prove a private helper.
+      if (!controls.length) return { status: "toggle-missing" };
+      if (controls.length !== 1) return { status: "toggle-ambiguous" };
+      const { el, state } = controls[0];
+      if (state === "off") return { status: "off", button: el };
+      const yes = TEMP_DISABLE.test(tempLabel(el.getAttribute("aria-label"))) ||
+        el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-checked") === "true";
+      return { status: state === "on" && yes ? "mode-confirmed" : "toggle-ambiguous" };
     };
-    const isActiveTempChatControl = btn => {
-      const cls = Array.isArray(btn.classList)
-        ? btn.classList.join(' ')
-        : (typeof btn.className === 'string' ? btn.className : String(btn.getAttribute?.('class') || ''));
-      return btn.getAttribute?.('aria-pressed') === 'true' ||
-        btn.getAttribute?.('aria-checked') === 'true' ||
-        btn.getAttribute?.('aria-selected') === 'true' ||
-        btn.getAttribute?.('data-active') === 'true' ||
-        TEMP_CHAT_ACTIVE_CLASS_RE.test(cls);
-    };
-    const temporaryChatReady = () => safe(() => {
-      // 1. Visible native Temporary Chat toggle with active state outside transcript/composer.
-      for (const btn of safeQueryAll(document, TEMP_CHAT_BUTTON_SELECTOR)) {
-        if (!isVisibleElement(btn) || hasTempChatForbiddenAncestor(btn, false)) continue;
-        if (isActiveTempChatControl(btn)) return true;
+    const temporaryChatReady = () => safe(() =>
+      !visibleDialogs().length && inspectTempMode().status === 'mode-confirmed', false);
+
+    // One toggle per helper document, not per timer tick or element instance.
+    // Remounting an Angular button must not cause a second click to undo the first.
+    let tempToggleAttempted = false;
+    let tempIntroAttempted = false;
+    const confirmTemporaryChatIntroduction = options => safe(() => {
+      if (options?.ownedHelper !== true || !/^\/app\/?$/i.test(location.pathname)) return 'not-owned';
+      if (turnNodes(true).length || composerAuthoredText() || hasComposerAttachments()) return 'toggle-ambiguous';
+      const dialogs = visibleDialogs();
+      if (dialogs.length) {
+        if (tempIntroAttempted) return 'toggle-pending';
+        // A Material container can wrap the same role=dialog. Only accept one
+        // named introduction and one exact affirmative button, never a generic modal.
+        const leaves = dialogs.filter(el => !dialogs.some(other => el !== other && el.contains(other)));
+        if (leaves.length !== 1) return 'toggle-ambiguous';
+        const dialog = leaves[0];
+        const titled = TEMP_LABEL.test(tempLabel(dialog.getAttribute('aria-label'))) ||
+          safeQueryAll(dialog, 'h1,h2,h3,[role="heading"]').some(el => visibleNative(el) && TEMP_LABEL.test(tempLabel(nodeText(el))));
+        if (!titled) return 'toggle-ambiguous';
+        const buttons = safeQueryAll(dialog, 'button, [role="button"]').filter(btn =>
+          visibleNative(btn) && visible(btn) && /^(?:Got it|Đã hiểu|OK|Okay|Continue|Tiếp tục)$/i.test(tempLabel(nodeText(btn))));
+        if (buttons.length !== 1) return 'toggle-ambiguous';
+        tempIntroAttempted = true;
+        buttons[0].click();
+        return 'intro-confirmed';
       }
-      for (const btn of safeQueryAll(document, TEMP_CHAT_CONTROL_SELECTOR)) {
-        if (!isVisibleElement(btn) || hasTempChatForbiddenAncestor(btn, false) || !isTempChatControlMatch(btn)) continue;
-        if (isActiveTempChatControl(btn)) return true;
+      const mode = inspectTempMode();
+      if (mode.status === 'mode-confirmed') {
+        tempToggleAttempted = true;
+        return mode.status;
       }
-      // 2. Visible native Temporary Chat banner / exit control outside transcript/composer.
-      for (const banner of safeQueryAll(document, TEMP_CHAT_BANNER_SELECTOR)) {
-        if (!isVisibleElement(banner) || hasTempChatForbiddenAncestor(banner, false)) continue;
-        return true;
-      }
-      // 3. Visible heading or banner copy inside <main>, strictly excluding transcript/composer/nav/aside.
-      const mainNodes = safeQueryAll(document, 'main h1, main h2, main h3, main [role="heading"], main p, main span, main div');
-      for (const el of mainNodes) {
-        if (!isVisibleElement(el) || hasTempChatForbiddenAncestor(el, true)) continue;
-        if (safeQueryAll(el, TEMP_CHAT_EXCLUDED_MAIN).length > 0) continue;
-        const t = nodeText(el).replace(/\s+/g, ' ').trim();
-        if (!t || t.length > 400) continue;
-        if (TEMP_CHAT_HEADING_EXACT_RE.test(t) || TEMP_CHAT_BANNER_COPY_RE.test(t)) return true;
-      }
-      return false;
-    }, false);
-    let lastTempChatClickAt = 0;
-    let lastTempChatNavToggleAt = 0;
-    const confirmTemporaryChatIntroduction = () => safe(() => {
-      // 1. Dismiss visible Temporary Chat intro dialog if shown.
-      const dialogs = safeQueryAll(document, '[role="dialog"], mat-dialog-container').filter(node =>
-        isVisibleElement(node) && !hasTempChatForbiddenAncestor(node, false));
-      const introDialog = dialogs.find(node => /Temporary chat|Cuộc trò chuyện tạm thời|Trò chuyện tạm thời/i.test(nodeText(node)));
-      if (introDialog) {
-        const confirmRe = /^(?:Got it|Đã hiểu|OK|Okay|Continue|Tiếp tục)$/i;
-        const dismissRe = /^(?:Cancel|Close|Hủy|Hủy bỏ|Đóng)$/i;
-        const buttons = safeQueryAll(introDialog, 'button, [role="button"]').filter(isEnabledTempControl);
-        const target = buttons.find(btn => confirmRe.test(nodeText(btn).replace(/\s+/g, ' ').trim())) ||
-          buttons.find(btn => {
-            const tid = String(btn.getAttribute?.('data-test-id') || '');
-            const label = nodeText(btn).replace(/\s+/g, ' ').trim();
-            return /confirm/i.test(tid) && !dismissRe.test(label);
-          });
-        if (target) {
-          target.click();
-          return;
-        }
-      }
-      // 2. When booted for Temporary Chat and not yet active on an empty page, toggle Gemini's native control.
-      const wantTemp = (() => {
-        try {
-          if (new URL(location.href).searchParams.get('temporary-chat') === 'true') return true;
-        } catch { /* ignore invalid URL */ }
-        return document.documentElement?.getAttribute?.('data-clf-want-temporary') === '1';
-      })();
-      if (!wantTemp || temporaryChatReady() || turnNodes().length > 0) return;
-      const now = Date.now();
-      const tempButton =
-        safeQueryAll(document, TEMP_CHAT_BUTTON_SELECTOR).find(btn =>
-          isEnabledTempControl(btn) && !hasTempChatForbiddenAncestor(btn, false)) ||
-        safeQueryAll(document, TEMP_CHAT_CONTROL_SELECTOR).find(btn =>
-          isEnabledTempControl(btn) && !hasTempChatForbiddenAncestor(btn, false) && isTempChatControlMatch(btn));
-      if (tempButton) {
-        if (now - lastTempChatClickAt >= 700) {
-          lastTempChatClickAt = now;
-          tempButton.click();
-        }
-        return;
-      }
-      const navToggle = safeQueryAll(document, SIDE_NAV_TOGGLE_SELECTOR).find(btn =>
-        isEnabledTempControl(btn) && !hasTempChatForbiddenAncestor(btn, false));
-      if (navToggle && now - lastTempChatNavToggleAt >= 1200) {
-        lastTempChatNavToggleAt = now;
-        navToggle.click();
-      }
-    }, undefined);
+      if (tempToggleAttempted || tempIntroAttempted) return 'toggle-pending';
+      if (mode.status !== 'off') return mode.status;
+      if (!visible(mode.button) || mode.button.closest('a[href], [disabled], [aria-disabled="true"]')) return 'toggle-ambiguous';
+      tempToggleAttempted = true;
+      mode.button.click();
+      return 'toggle-clicked';
+    }, 'toggle-ambiguous');
 
     // The request nonce and same-document checks mirror fiber.js. This reply is a bounded
     // DOM observation only; it never fabricates connector calls, request ids or tool authority.
@@ -3692,6 +4220,8 @@ var CLF_DOM = (() => {
       prepareChatModelSurface: async stillCurrent => Boolean(stillCurrent?.() !== false && composerVisible()),
       modelPickerReadable: async () => false,
       newChatControl: async stillCurrent => stillCurrent?.() === false ? null : safe(() => safeQueryAll(document, NEW_CHAT_SELECTOR).find(visible) || null, null),
+      openQuestionEdit,
+      inlineEditOpen,
       projectCreateControl: none,
       projectCreateForm: none,
       revealSidebar: () => true,
@@ -3741,6 +4271,8 @@ var CLF_DOM = (() => {
       messages,
       nativeResponseFailure,
       messagesIn,
+      // Exact RC7 serialization for historical digest matching, assistant only.
+      legacyAssistantHistoryText: node => roleOf(node) === 'assistant' ? computeMessageText(node, true) : '',
       mcpCodeBlocks,
       sectionSignature: node => {
         const text = messageText(node);
@@ -3748,6 +4280,7 @@ var CLF_DOM = (() => {
       },
       generating,
       geminiResponseSettled,
+      geminiBlockedEditorProse,
       geminiResponseReconnecting,
       approvalWaiting: no,
       approvalCard: none,
@@ -3827,11 +4360,26 @@ var CLF_DOM = (() => {
     const blocks = [...clone.children].some(child => /^(P|DIV|LI|PRE|BLOCKQUOTE|H[1-6])$/.test(child.tagName));
     return blocks ? [...clone.childNodes].map(child => child.textContent ?? '').join('\n') : clone.textContent ?? '';
   };
+  // Only a real BR in the captured user bubble stands for a line break. In particular,
+  // retaining it lets the existing Markdown decoder handle a literal backslash + BR.
+  // Never infer text from a folded preview, or mutate the page to reveal the rest.
+  function readUserBreaks(clone) {
+    for (const br of clone.querySelectorAll('br')) br.replaceWith('\n');
+    return text(clone);
+  }
+  const USER_DISCLOSURE = 'button[aria-expanded], [role="button"][aria-expanded]';
   const authoredText = (node) => {
-    if (!node?.querySelector?.(APP_MENTION_CHIP) || typeof node.cloneNode !== 'function') return text(node);
+    if (!node?.querySelector?.(APP_MENTION_CHIP + ', br, ' + USER_DISCLOSURE) ||
+        typeof node.cloneNode !== 'function') return text(node);
     const clone = node.cloneNode(true);
     for (const chip of clone.querySelectorAll(APP_MENTION_CHIP)) chip.remove();
-    return text(clone);
+    // Native folding controls can be INSIDE the pre-wrap block. Keep literal labels,
+    // ordinary buttons and unrelated disclosures as evidence, never trim a text suffix.
+    for (const control of clone.querySelectorAll(USER_DISCLOSURE)) {
+      if (/^(?:true|false)$/.test(control.getAttribute('aria-expanded')) &&
+          /^(?:show more|show less|xem th\u00eam|thu g\u1ecdn)$/iu.test(control.textContent.trim())) control.remove();
+    }
+    return readUserBreaks(clone);
   };
   /**
    * The composer's raw text without app mention chips (#900). A send receipt is compared with the
@@ -3864,10 +4412,10 @@ var CLF_DOM = (() => {
   function promptAsTyped(value) { return value.replace(/\\\n/g, '\n').replace(/\\([!-/:-@[-`{-~])/g, '$1').replace(/(^|\n)&#x20;/g, '$1 '); }
   function readPromptFrame(value) {
     const identity = promptContinuation(value);
-    const header = /^\[\[COS_CONTEXT:(\d{1,6})\]\]\n/.exec(value.slice(identity.length));
+    const header = /^\[\[(GF|COS)_CONTEXT:(\d{1,6})\]\]\n/.exec(value.slice(identity.length));
     if (!header) return null;
-    const end = identity.length + header[0].length + Number(header[1]);
-    const boundary = '\n[[/COS_CONTEXT]]\n\n';
+    const end = identity.length + header[0].length + Number(header[2]);
+    const boundary = '\n[[/' + header[1] + '_CONTEXT]]\n\n';
     return value.startsWith(boundary, end) ? identity + value.slice(end + boundary.length) : null;
   }
   // Shared by Gemini and ChatGPT, even though the Gemini shim returns earlier.
@@ -4058,7 +4606,7 @@ var CLF_DOM = (() => {
         for (const row of clone.querySelectorAll(TOOL)) row.remove();
         for (const commentary of clone.querySelectorAll('[data-interrupted]')) commentary.remove();
       }
-      return text(clone);
+      return role === 'user' ? readUserBreaks(clone) : text(clone);
     }, '');
   }
 
@@ -4252,6 +4800,8 @@ var CLF_DOM = (() => {
   let cacheObserver = null;
   let cacheObserverFailed = false;
   const CACHE_ATTRIBUTES = [
+    // Re-project authored text if a disclosure or app chip hydrates or loses its role in place.
+    'aria-expanded', 'role', 'app-mention-path', 'data-prompt-link-href',
     'class',
     'data-interrupted',
     'data-message-id',
@@ -4626,6 +5176,38 @@ var CLF_DOM = (() => {
 
   const turnNodes = (turn) =>
     turn && Array.isArray(turn.nodes) && turn.nodes.length > 0 ? turn.nodes : turn && turn.node ? [turn.node] : [];
+
+  /** Narrow public-answer recovery for a completed GPT worker with an empty
+   * page-model scan. Requires the actual native message id and its copy action;
+   * synthetic ids, tool cards, extension surfaces and ambiguous rows fail closed. */
+  function completedWorkerAnswer(turn) {
+    return safe(() => {
+      const sections = turnNodes(turn);
+      if (!sections.length || !sections.includes(lastTurnNode()) || interrupted(turn)) return null;
+      const visible = node => node?.isConnected && composerCssVisible(node) && displayed(node) &&
+        !node.closest('[hidden], [aria-hidden="true"], [inert], [data-interrupted="true"]') &&
+        !node.closest(OWN_SURFACES) && !node.closest(TOOL);
+      const holders = sections.flatMap(section => [...section.querySelectorAll('[data-message-author-role="assistant"][data-message-id]')])
+        .filter(visible);
+      if (holders.length !== 1) return null;
+      const holder = holders[0];
+      const id = holder.getAttribute('data-message-id');
+      const section = sections.find(node => node.contains(holder));
+      if (!id || !section || section.hasAttribute('data-clf-fiber-turn') ||
+          [...document.querySelectorAll('[data-message-id]')].filter(node => node.getAttribute('data-message-id') === id).length !== 1) return null;
+      const markdown = [...holder.querySelectorAll('.markdown, [data-markdown-text-style="assistant-message"]')];
+      if (markdown.length !== 1 || !visible(markdown[0]) ||
+          markdown[0].closest('[data-message-id]') !== holder ||
+          markdown[0].querySelector(OWN_SURFACES)) return null;
+      const copy = [...section.querySelectorAll('button[data-testid="copy-turn-action-button"], button[aria-label="Copy message"]')]
+        .filter(node => visible(node) && !node.closest('.markdown, pre, code, [data-message-author-role="user"]') &&
+          !node.disabled && node.getAttribute('aria-disabled') !== 'true');
+      if (copy.length !== 1) return null;
+      const value = messageText(holder, 'assistant');
+      if (!value || !value.trim() || value.length >= 256000 || transportFailure(value)) return null;
+      return { id, text: value, node: section };
+    }, null);
+  }
 
   /**
    * Visible messages, newest last.
@@ -6026,7 +6608,9 @@ var CLF_DOM = (() => {
     'andthisistheprimeagenttalkingtoyouagaininthechatyoualreadyknow\\.' +
     'Pickupfromwhatyoudidherebeforeratherthanstartingover\\.' +
     // With a connector suffix the sentence names this computer's Core: "the agents tool of … (Windows): ".
-    'Reportwith(?:agents|theagentstoolof[^:]{1,160}:)action=messageto="prime"asyougoandaction=finishwhenthispieceisdone\\.\\)$');
+    'Reportwith(?:agents|theagentstoolof[^:]{1,160}:)action=messageto="prime"asyougoandaction=finishwhenthispieceisdone\\.' +
+    // GPT_WORKER_FINAL_INSTRUCTION in src/shared/worker-brief.ts; retain the exact legacy ending too.
+    '(?:Afterthefinishreportisacknowledged,writeyouractualanswerfortheuserasanormalfinalassistantmessageinthischat\\.Donotcallanymoretoolsorreportagain\\.)?\\)$');
 
   /**
    * Empties an editor that holds only an earlier worker wake (#882).
@@ -6051,7 +6635,7 @@ var CLF_DOM = (() => {
    * this one on a Project home too after it was sent from there, with the connector mention's label
    * after it (2026-11-12): the app's own text, recognised like a brief.
    */
-  const FIRST_MESSAGE_RESIDUE = /^\[\[COS_CONTEXT:\d{1,9}\]\]/;
+  const FIRST_MESSAGE_RESIDUE = /^\[\[(?:GF|COS)_CONTEXT:\d{1,9}\]\]/;
   /**
    * How the app's handoff request begins (its marker, then the instruction). ChatGPT puts the text of a message it
    * just sent back into that chat's composer as a draft too (2026-11-14: the source chat of a second Compact &
@@ -7461,7 +8045,12 @@ var CLF_DOM = (() => {
     const control = [...turn.querySelectorAll('button')].filter(button => button.getAttribute('data-clf-edit') === nonce);
     if (marked !== 1 || control.length !== 1 || !isCurrent()) return { failure: 'edit_unavailable' };
     control[0].removeAttribute('data-clf-edit');
-    control[0].click();
+    let touched = false, writing = false, disposed = false;
+    const interactions = ['pointerdown','keydown','beforeinput','input','paste','drop','click'];
+    const interaction = event => { if (event.isTrusted && !writing) touched = true; };
+    for (const name of interactions) document.addEventListener(name, interaction, true);
+    const dispose = () => { if (disposed) return; disposed = true; for (const name of interactions) document.removeEventListener(name, interaction, true); };
+    try { control[0].click(); } catch { dispose(); return { failure: 'edit_unavailable' }; }
     const opened = await until(() => {
       const editors = [...turn.querySelectorAll('.ProseMirror[contenteditable="true"]')].filter(node => shown(node) && node.closest('form'));
       if (editors.length !== 1) return null;
@@ -7470,20 +8059,36 @@ var CLF_DOM = (() => {
       const cancels = [...form.querySelectorAll('button[type="button"]')].filter(shown);
       return submits.length === 1 && cancels.length === 1 ? { editor: editors[0], form, submit: submits[0], cancel: cancels[0] } : null;
     });
-    if (!opened) return { failure: 'edit_unavailable' };
+    if (!opened || touched || !isCurrent()) { dispose(); return { failure: 'edit_unavailable' }; }
+    let expected = editorText(opened.editor), written = false, spent = false;
+    const current = () => !disposed && !touched && !spent && isCurrent() && turnOf() === turn &&
+      opened.editor.isConnected && turn.isConnected && opened.form.contains(opened.editor) &&
+      opened.form.contains(opened.submit) && opened.form.contains(opened.cancel) && editorText(opened.editor) === expected;
     return {
       editor: opened.editor,
+      dispose,
       /** The editor is still the one opened here, in the same turn. */
-      current: () => opened.editor.isConnected && turn.isConnected && opened.form.contains(opened.editor) && isCurrent(),
-      write: (value, failure = () => undefined) => insertIntoEditor(opened.editor, value, true, failure,
-        box => box === opened.editor && opened.form.contains(box)),
-      submit: () => { if (!opened.submit.isConnected || opened.submit.disabled) return false; opened.submit.click(); return true; },
+      current,
+      write(value, failure = () => undefined) {
+        if (written || !current()) return false;
+        let inserted = false;
+        writing = true;
+        try { inserted = insertIntoEditor(opened.editor, value, true, failure,
+          box => !touched && isCurrent() && turnOf() === turn && box === opened.editor && opened.form.contains(box)); }
+        finally { writing = false; }
+        if (!inserted) return false;
+        expected = editorText(opened.editor); written = true; return current();
+      },
+      submit() {
+        if (!written || !current() || !shown(opened.submit) || opened.submit.disabled || opened.submit.getAttribute('aria-disabled') === 'true') return false;
+        spent = true; try { opened.submit.click(); return true; } catch { return false; } finally { dispose(); }
+      },
       // Closing without sending restores the question as it was; a closed editor needs nothing.
-      cancel: () => { if (opened.cancel.isConnected) opened.cancel.click(); }
+      cancel() { if (!current() || !shown(opened.cancel) || opened.cancel.disabled) { dispose(); return false; } spent = true; try { opened.cancel.click(); return true; } finally { dispose(); } }
     };
   }
 
-  const normalizeModelLabel = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}.]/gu, '');
+  const normalizeModelLabel = value => String(value || '').normalize('NFKC').toLowerCase().replace(/(\d)-(\d)/g, '$1.$2').replace(/[^\p{L}\p{N}.]/gu, '');
   /** One bounded read through the existing MAIN-world helper; no provider API or setters. */
   function readPickerState() {
     return new Promise(resolve => {
@@ -7557,12 +8162,12 @@ var CLF_DOM = (() => {
     }
     return false;
   }
-  function modelPickerAccess(stillCurrent, observe = () => {}, progress = () => {}) {
+  function modelPickerAccess(stillCurrent, observe = () => {}, progress = () => {}, warmTarget = () => false) {
     const read = async () => { const value = await readPickerState(); observe(value); return value; };
     const shown = node => node && !node.closest('[hidden],[aria-hidden="true"],[inert]') && node.getClientRects().length > 0;
     const picker = () => document.querySelector(PICKER);
     const trigger = modelPickerTrigger;
-    let motion = null, openingRefusal = null;
+    let motion = null, openingRefusal = null, openingDrift = null;
     const openPicker = () => {
       const panel = picker();
       return panel && panel.closest('[role="menu"],[role="dialog"]')?.getAttribute('data-state') !== 'closed' ? panel : null;
@@ -7588,13 +8193,14 @@ var CLF_DOM = (() => {
     const state = predicate => wait(async () => { const value = await read(); return value && (!predicate || predicate(value)) ? value : null; }, 3000, 250);
     // The shell trigger needs MAIN ownership proof. A cold account can hydrate
     // after the first reply, so DOM readiness must refresh that proof as well.
-    const readyTrigger = () => wait(async () => { await read(); return trigger(); }, 15000);
+    const readyTrigger = () => wait(async () => { await read(); return trigger(); }, 15000, 250);
     const key = (node, value) => { if (!node || !stillCurrent()) return false; node.focus(); node.dispatchEvent(new KeyboardEvent('keydown', { key: value, code: value, bubbles: true, cancelable: true })); return true; };
     return {
       state,
       openingRefusal: () => openingRefusal,
+      openingDrift: () => openingDrift,
       async open() {
-        openingRefusal = null;
+        openingRefusal = openingDrift = null;
         if (!stillCurrent()) return null;
         // Native Presence waits for the menu's exit animation. Chrome can suspend
         // that animation in a hidden window, retaining a closed picker and its
@@ -7620,8 +8226,15 @@ var CLF_DOM = (() => {
           const beforeEnter = await read();
           const selectedBefore = beforeEnter?.choices.find(choice => choice.bucket === beforeEnter.currentBucket);
           const nativeBefore = button?.getAttribute('data-selected-reasoning-effort');
-          if (!key(button, 'Enter')) return null;
-          if (!await wait(openPicker, 1500)) {
+          if (!stillCurrent()) return null;
+          // The account can hydrate between the initial passive read and this
+          // last read. Do not toggle a now-exact, owned New Chat choice away.
+          if (!openPicker() && button && trigger() === button && warmTarget(selectedBefore, nativeBefore)) {
+            openingDrift = { button, snapshot: beforeEnter };
+            openingRefusal = 'changed'; return null;
+          }
+          if (!openPicker() && (trigger() !== button || !key(button, 'Enter'))) return null;
+          if (!openPicker() && !await wait(openPicker, 1500)) {
             if (!stillCurrent()) return null;
             // A cold or background button may remount during hydration or ignore synthetic Enter
             // without window focus; re-acquire the trigger and fall back once before failing.
@@ -7635,9 +8248,11 @@ var CLF_DOM = (() => {
               (beforeEnter.version !== afterEnter.version || selectedBefore.id !== selectedAfter.id ||
                 selectedBefore.effort !== selectedAfter.effort);
             if (changedSelection || nativeBefore !== retryButton.getAttribute('data-selected-reasoning-effort')) {
+              openingDrift = { button: retryButton, snapshot: afterEnter, prior: beforeEnter, nativeBefore };
               openingRefusal = 'changed'; return null;
             }
             if (!openPicker()) {
+              if (trigger() !== retryButton) return null;
               const reopened = retryButton !== button && key(retryButton, 'Enter') && await wait(openPicker, 1000);
               if (!stillCurrent()) return null;
               if (!reopened && !openPicker()) {
@@ -7650,10 +8265,15 @@ var CLF_DOM = (() => {
                   (afterEnter.version !== afterRetry.version || selectedAfter.id !== selectedRetry.id ||
                     selectedAfter.effort !== selectedRetry.effort);
                 if (retryChanged || nativeBefore !== retryButton.getAttribute('data-selected-reasoning-effort')) {
+                  openingDrift = { button: retryButton, snapshot: afterRetry, prior: afterEnter, nativeBefore };
                   openingRefusal = 'changed'; return null;
                 }
-                retryButton.click();
-                if (!await wait(openPicker, 1500)) return null;
+                // The menu/trigger can change while MAIN was answering the last read.
+                if (!openPicker()) {
+                  if (trigger() !== retryButton) return null;
+                  retryButton.click();
+                  if (!await wait(openPicker, 1500)) return null;
+                }
               }
             }
           }
@@ -7665,6 +8285,8 @@ var CLF_DOM = (() => {
         if (!stillCurrent()) return false;
         const panel = picker();
         if (!panel) return true;
+        // A late portal after drift is not ours to dismiss. No further input.
+        if (openingDrift) return false;
         const dialog = panel.closest('[role="dialog"]'), active = document.activeElement;
         if (!shown(panel) && !shown(dialog)) return true;
         // Escape belongs inside the picker focus trap, not to its outside trigger.
@@ -7678,10 +8300,35 @@ var CLF_DOM = (() => {
         return closed && stillCurrent();
         } finally { motion?.remove(); motion = null; }
       },
-      async version(version) {
+      async version(version, options = {}) {
+        const allowSubmenu = options.allowSubmenu !== false;
         const before = await state(); if (!before) return null;
         const versionRows = () => [...(picker()?.querySelectorAll('[role="menuitemradio"]') || [])].filter(shown);
-        if (before.version === version && !versionRows().length) return before;
+        const submenuTriggers = () => [...(picker()?.querySelectorAll('[role="menuitem"][aria-haspopup="menu"], [role="menuitem"][aria-expanded]') || [])]
+          .filter(node => shown(node) && !node.hasAttribute('data-model-picker-view-toggle') && node.getAttribute('aria-disabled') !== 'true');
+        const submenuRows = () => {
+          const panel = picker();
+          if (!panel) return [];
+          const menus = new Set();
+          for (const trig of submenuTriggers()) {
+            const ctrl = trig.getAttribute('aria-controls');
+            if (ctrl) {
+              const target = document.getElementById(ctrl);
+              if (target && shown(target) && target.getAttribute('data-state') !== 'closed') menus.add(target);
+            }
+          }
+          for (const menu of document.querySelectorAll('[role="menu"]')) {
+            if (menu === panel || panel.contains(menu) || menu.closest(OWN_SURFACES)) continue;
+            if (shown(menu) && menu.getAttribute('data-state') !== 'closed' && menu.querySelector('[role="menuitemradio"]')) menus.add(menu);
+          }
+          return [...menus].flatMap(menu => [...menu.querySelectorAll('[role="menuitemradio"]')].filter(shown));
+        };
+        const allVersionRows = () => [...versionRows(), ...submenuRows()];
+        const matchRow = rows => {
+          const found = rows.filter(node => pickerVersionNamed(node, label) && node.getAttribute('aria-disabled') !== 'true');
+          return found.length === 1 ? found[0] : null;
+        };
+        if (before.version === version && !allVersionRows().length) return before;
         const label = before.versions.find(v => v.id === version)?.label;
         if (!label) return null;
         // The picker may already show the version list (including a checked row).
@@ -7690,13 +8337,38 @@ var CLF_DOM = (() => {
           const toggle = [...picker().querySelectorAll('[role="menuitem"][aria-expanded], [role="menuitem"][data-model-picker-view-toggle]')].filter(shown);
           if (toggle.length !== 1) return null;
           toggle[0].click();
+          if (!await wait(() => versionRows().length > 0, 1800)) return null;
         }
-        const option = await wait(() => {
-          const rows = versionRows().filter(node => pickerVersionNamed(node, label) && node.getAttribute('aria-disabled') !== 'true');
-          return rows.length === 1 ? rows[0] : null;
-        });
+        // Check visible top-level version rows first (and already-open submenu if allowed).
+        let option = matchRow(versionRows()) || (allowSubmenu ? matchRow(submenuRows()) : null);
+        if (!option && !allowSubmenu) {
+          // Top-level list is already mounted; version lives in a nested submenu (e.g. "Older models >")
+          // or is disabled at top level. Defer cleanly without a 3-second stall.
+          return null;
+        }
+        if (!option && allowSubmenu) {
+          for (const subTrigger of submenuTriggers()) {
+            if (!stillCurrent() || !openPicker()) return null;
+            subTrigger.focus();
+            try {
+              subTrigger.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true, pointerType: 'mouse' }));
+              subTrigger.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse' }));
+            } catch {}
+            subTrigger.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+            subTrigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true, cancelable: true }));
+            option = await wait(() => matchRow(submenuRows()), 600);
+            if (!option && !submenuRows().length) {
+              subTrigger.click();
+              option = await wait(() => matchRow(submenuRows()), 900);
+            }
+            if (option) break;
+          }
+        }
+        if (!option) {
+          option = await wait(() => matchRow(allVersionRows()), 400);
+        }
         if (!key(option, 'Enter')) return null;
-        return state(next => next.version === version && !versionRows().length);
+        return state(next => next.version === version && !allVersionRows().length);
       },
       async bucket(bucket) {
         let current = await state();
@@ -7842,11 +8514,22 @@ var CLF_DOM = (() => {
     try {
       // One observation per version, not one mutation per effort. Computed choices
       // include account/workspace denials which the raw global preset list does not prove.
-      for (const version of original.versions) {
-        const state = await ui.version(version.id);
-        if (!state) throw new Error('model_unconfirmed');
+      // Pass 1 reads visible top-level versions without stalling on nested submenus ("Older models >");
+      // Pass 2 visits deferred submenu versions and tolerates individual disabled/leaving rows.
+      const ordered = [original.versions.find(v => v.id === original.version), ...original.versions.filter(v => v.id !== original.version)].filter(Boolean);
+      const deferred = [];
+      for (const version of ordered) {
+        const state = await ui.version(version.id, { allowSubmenu: false });
+        if (!state) { deferred.push(version); continue; }
         collectModelChoices(result, state);
       }
+      for (const version of deferred) {
+        if (!stillCurrent()) break;
+        const state = await ui.version(version.id, { allowSubmenu: true });
+        if (!state) continue;
+        collectModelChoices(result, state);
+      }
+      if (!result.size) throw new Error('model_unconfirmed');
     } catch { failure('model_unconfirmed'); result.clear(); }
     finally {
       if (stillCurrent() && await ui.version(original.version)) {
@@ -7878,6 +8561,7 @@ var CLF_DOM = (() => {
   }, '');
   async function selectModelSettings(model, effort, stillCurrent = () => true, diagnostic) {
     modelSelectionWhy = '';
+    const openingUrl = location.href;
     const started = Date.now(), pair = choice => choice ? { model: choice.id, effort: choice.effort } : null;
     const trace = { attempt: 1, phase: 'passive', outcome: 'pending', failure: null, failedPhase: null, failedVersion: null,
       requested: { model: model || null, effort: effort || null }, resolved: null,
@@ -7915,6 +8599,9 @@ var CLF_DOM = (() => {
       return trigger?.getAttribute('data-composer-navigation-target') === 'reasoning' &&
         trigger.getAttribute('data-clf-picker-route') === location.pathname;
     };
+    const nativeReasoningMatches = (effort, nativeOwned) => !nativeOwned ||
+      !['none', 'low', 'medium', 'high'].includes(effort) ||
+      (nativeReasoningOwned() && modelPickerTrigger()?.getAttribute('data-selected-reasoning-effort') === effort);
     const confirmAfterClose = async (expected, version, nativeOwned) => {
       if (!stillCurrent()) return selectionFailed('the chat changed meanwhile', 'owner-lost');
       const after = await readPickerState(); observe(after);
@@ -7922,15 +8609,129 @@ var CLF_DOM = (() => {
       if (!stillCurrent()) return selectionFailed('the chat changed meanwhile', 'owner-lost');
       // Fiber can retain High after the separate native trigger says Medium or
       // disappears. Preserve the old layout and non-standard effort mappings.
-      const native = nativeOwned ? modelPickerTrigger() : null;
-      const nativeMatches = !nativeOwned || !['none', 'low', 'medium', 'high'].includes(current?.effort) ||
-        (native?.getAttribute('data-composer-navigation-target') === 'reasoning' &&
-          native.getAttribute('data-clf-picker-route') === location.pathname &&
-          native.getAttribute('data-selected-reasoning-effort') === current.effort);
+      const nativeMatches = nativeReasoningMatches(current?.effort, nativeOwned);
       return after?.version === version && current?.available === true &&
         current.id === expected.id && current.familyId === expected.familyId &&
         current.effort === expected.effort && nativeMatches ||
         selectionFailed('the model or reasoning effort changed after closing the picker', 'changed');
+    };
+    // During a desktop New Chat the trigger can settle on precisely the requested
+    // pair while opening, without ever mounting a portal. Never toggle it again.
+    // Require two stable readings, then fresh native + account proof after close.
+    // Return null before close to keep the original open:changed refusal.
+    let proofGap = 'scope';
+    const markedOpening = () => {
+      const url = new URL(openingUrl);
+      const [marker, ...duplicates] = url.searchParams.getAll('cos-input');
+      return model && effort && url.origin === 'https://chatgpt.com' && url.pathname === '/' &&
+        !url.searchParams.has('temporary-chat') && !duplicates.length && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(marker) &&
+        url.hash === '#cos-input=' + marker;
+    };
+    const nativeExact = value => value === effort || (effort === 'xhigh' && value === 'max');
+    const warmTarget = (selected, native) => selected?.available && selected.id === model && selected.effort === effort &&
+      nativeExact(native) && nativeReasoningOwned() && markedOpening();
+    const confirmOpeningChoice = async ({ button, snapshot, prior, nativeBefore }, ui) => {
+      if (!markedOpening()) return null;
+      const editor = composer(), readNative = () => button.getAttribute('data-selected-reasoning-effort');
+      const sameSurface = () => {
+        if (!editor || !stillCurrent() || location.href !== openingUrl ||
+            document.querySelector(PICKER) || conversationId() || turns().length ||
+            editor !== composer() || !composerVisible() || !composerSubmitReady() || hasComposerAttachments() ||
+            !button.isConnected || button !== modelPickerTrigger() || !nativeReasoningOwned() ||
+            !editor.closest('form')?.contains(button) || button.disabled || button.getAttribute('aria-disabled') === 'true' ||
+            button.getAttribute('aria-expanded') === 'true' || button.getAttribute('data-state') === 'open') return false;
+        const modes = [...document.querySelectorAll('[role="radio"][data-tpp-toggle-value]')]
+          .filter(node => !node.closest(OWN_SURFACES) && node.getClientRects().length > 0);
+        if (modes.length && (modes.length !== 2 ||
+            !modes.some(node => node.matches('[data-tpp-toggle-value="chatgpt"][aria-checked="true"]')) ||
+            !modes.some(node => node.matches('[data-tpp-toggle-value="work"][aria-checked="false"]')))) return false;
+        return true;
+      };
+      const offer = state => {
+        if (!state || state.committed === false) return null;
+        const exact = state.choices.filter(c => c.id === model && c.effort === effort);
+        return exact.length === 1 && exact[0].available ? exact[0] : null;
+      };
+      proofGap = 'surface';
+      if (!sameSurface()) return null;
+      proofGap = 'offer';
+      const wanted = offer(snapshot);
+      if (!wanted) return null;
+      // On a cold shell one of the two reads can trail the other. Wait one
+      // render only if the lagging half still equals the proven prior lane.
+      // A third selection, missing lane or entitlement change is not a lag.
+      const nativeReady = nativeExact(readNative()), accountReady = wanted.bucket === snapshot.currentBucket;
+      if (!nativeReady || !accountReady) {
+        proofGap = nativeReady ? 'account' : 'native';
+        const previous = prior?.choices.find(c => c.bucket === prior.currentBucket);
+        const oldLane = snapshot.choices.find(c => c.bucket === prior?.currentBucket);
+        const priorOffer = offer(prior);
+        if (nativeReady === accountReady || prior?.version !== snapshot.version || !previous?.available ||
+            previous.id !== model || previous.effort === effort || nativeBefore !== previous.effort ||
+            !oldLane?.available || oldLane.id !== previous.id || oldLane.effort !== previous.effort ||
+            oldLane.familyId !== previous.familyId || priorOffer?.bucket !== wanted.bucket ||
+            priorOffer.familyId !== wanted.familyId ||
+            (nativeReady ? snapshot.currentBucket !== previous.bucket : readNative() !== nativeBefore)) return null;
+        // The native half may make at most one transition from its prior
+        // value. Reject a transient third value even if it flips back.
+        let transitioned = nativeReady, unstable = false;
+        const track = records => {
+          for (const { oldValue } of records) {
+            if (oldValue === readNative()) continue;
+            if (transitioned || oldValue !== nativeBefore) unstable = true;
+            transitioned = true;
+          }
+        };
+        const pending = new MutationObserver(track);
+        pending.observe(button, { attributeOldValue: true, attributeFilter: ['data-selected-reasoning-effort'] });
+        try {
+          await new Promise(resolve => setTimeout(resolve, 150));
+          if (unstable || !sameSurface() || !nativeExact(readNative())) return null;
+          const refreshed = await readPickerState(); observe(refreshed);
+          track(pending.takeRecords());
+          const choice = offer(refreshed);
+          if (unstable || !transitioned || !choice || choice.bucket !== wanted.bucket || choice.familyId !== wanted.familyId ||
+              refreshed.version !== snapshot.version || refreshed.currentBucket !== wanted.bucket) return null;
+          snapshot = refreshed;
+        } finally { pending.disconnect(); }
+      }
+      const native = readNative();
+      const matches = state => {
+        if (!sameSurface() || !nativeExact(native) || readNative() !== native) return null;
+        const visible = visibleModelSelection(), exact = offer(state);
+        return visible?.model === model && visible.reasoningEffort === effort &&
+          exact && exact.bucket === state.currentBucket ? exact : null;
+      };
+      proofGap = 'corroboration';
+      const first = matches(snapshot);
+      if (!first) return null;
+      proofGap = 'unstable';
+      // Reject a transient native change even if it flips back between the two reads.
+      let moved = false;
+      const changes = new MutationObserver(() => { moved = true; });
+      changes.observe(button, { attributes: true, attributeFilter: ['data-selected-reasoning-effort',
+        'data-clf-selected-model', 'data-clf-selected-effort', 'data-clf-selected-route', 'data-clf-picker-route',
+        'aria-expanded', 'aria-disabled', 'disabled', 'data-state'] });
+      try {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        if (moved || !matches(snapshot)) return null;
+        const after = await readPickerState(); observe(after);
+        const consistent = state => {
+          const current = matches(state);
+          return !moved && !changes.takeRecords().length && current && current.bucket === first.bucket &&
+            current.familyId === first.familyId && state.version === snapshot.version ? current : null;
+        };
+        if (!consistent(after)) return null;
+        phase('close'); trace.closed = await ui.close();
+        // Even with no visible menu, availability or the active account bucket
+        // can change across close without mutating the native trigger.
+        if (!trace.closed || !consistent(after))
+          return selectionFailed('the selection changed during confirmation', 'changed');
+        const final = await readPickerState(); observe(final);
+        const choice = consistent(final);
+        if (!choice) return selectionFailed('the selection changed during confirmation', 'changed');
+        trace.resolved = pair(choice); trace.selected = pair(choice); return true;
+      } finally { changes.disconnect(); }
     };
     let result = false;
     const choose = async () => {
@@ -7942,16 +8743,25 @@ var CLF_DOM = (() => {
       if (!document.querySelector(PICKER)) {
         const passive = await readPickerState(); observe(passive);
         const now = passive?.choices.find(choice => choice.bucket === passive.currentBucket);
-        if (now?.available && (!model || now.id === model || now.familyId === model) && (!effort || now.effort === effort)) {
+        if (!document.querySelector(PICKER) && now?.available && (!model || now.id === model || now.familyId === model) && (!effort || now.effort === effort)) {
+          if (!nativeReasoningMatches(now.effort, nativeReasoningOwned()))
+            return selectionFailed('the visible reasoning control disagrees with the selected level', 'changed');
           trace.resolved = pair(now); trace.selected = pair(now); return stillCurrent();
         }
       }
       phase('open');
-      const ui = modelPickerAccess(stillCurrent, observe, phase), original = await ui.open();
+      const ui = modelPickerAccess(stillCurrent, observe, phase, warmTarget), original = await ui.open();
       if (!original) {
+        const drift = ui.openingDrift();
+        if (drift) {
+          const confirmed = await confirmOpeningChoice(drift, ui);
+          if (confirmed !== null) return confirmed;
+        }
         // Keep the existing user-visible failure wording; the structured log
         // distinguishes a guarded selection drift from an unreadable picker.
-        selectionFailed('the picker did not open or could not be read', ui.openingRefusal() || 'unreadable');
+        // Fixed categories only. No route, model id, account state or DOM content.
+        selectionFailed('the picker did not open or could not be read' + (drift ? ' [proof:' + proofGap + ']' : ''),
+          ui.openingRefusal() || 'unreadable');
         phase('close'); trace.closed = await ui.close(); return false;
       }
       // Account-evaluated exact selection is already proof; visiting unrelated
@@ -7970,25 +8780,69 @@ var CLF_DOM = (() => {
       // even if provider transitions remove its ownership marker in the meantime.
       let selected = false, closed = false, expectedChoice = null, expectedVersion = null, nativeOwned = nativeReasoningOwned();
       try {
-        // Exact provider slug is preferred. Existing saved display slugs may resolve
-        // only to an actually observed, available pair; never to an account default.
+        // Exact provider slug is preferred over family id, which is preferred over display label.
+        // Existing saved display slugs may resolve only to an actually observed, available pair;
+        // never to an account default.
         const name = normalizeModelLabel(model);
         // Effort only keeps the current model: its efforts, never another model's (CodeRabbit on #1972).
         // An unreadable current model offers nothing, so the request stays unconfirmed.
         const modelRank = choice => !model ? (current?.familyId && choice.familyId === current.familyId ? 2 : 0)
-          : choice.familyId === model || choice.id === model ? 2
+          : choice.id === model ? 3
+          : choice.familyId === model ? 2
           : name && normalizeModelLabel(choice.familyLabel) === name ? 1 : 0;
-        // Every available choice of the requested model, read once across versions, so the effort
-        // can be resolved against what the account actually offers before anything is moved.
+        const versionHintScore = v => {
+          if (!model || !v) return 0;
+          const vId = normalizeModelLabel(v.id), vLabel = normalizeModelLabel(v.label);
+          if (name && (vLabel === name || vId === name || vLabel === `gpt${vId}` && name === vLabel)) return 3;
+          const reqVer = name.match(/\d+(?:\.\d+)?/)?.[0];
+          const vVer = (vId.match(/\d+(?:\.\d+)?/) || vLabel.match(/\d+(?:\.\d+)?/))?.[0];
+          return reqVer && vVer === reqVer ? 1 : 0;
+        };
+        // Every available choice of the requested model, read across top-level versions first so
+        // nested submenus ("Older models >") are only opened when top-level choices do not already
+        // satisfy the requested model and effort.
         const offered = [], seen = [];
-        for (const version of [original.versions.find(v => v.id === original.version), ...original.versions.filter(v => v.id !== original.version)]) {
-          phase('enumerate-version', version.id);
-          const state = await ui.version(version.id); if (!state) return selectionFailed('a model version could not be read', 'unreadable');
+        const restVersions = original.versions
+          .filter(v => v.id !== original.version)
+          .sort((a, b) => versionHintScore(b) - versionHintScore(a));
+        const orderedVersions = [original.versions.find(v => v.id === original.version), ...restVersions].filter(Boolean);
+        const deferredVersions = [];
+        const recordVersionChoices = (versionId, state) => {
           for (const choice of state.choices) {
             seen.push(choice);
             const rank = choice.available ? modelRank(choice) : 0;
-            if (rank) offered.push({ version: version.id, choice, rank });
+            if (rank) offered.push({ version: versionId, choice, rank });
           }
+        };
+        for (const version of orderedVersions) {
+          phase('enumerate-version', version.id);
+          const state = await ui.version(version.id, { allowSubmenu: false });
+          if (!state) {
+            if (!stillCurrent() || !document.querySelector(PICKER)) return selectionFailed('a model version could not be read', 'unreadable');
+            deferredVersions.push(version);
+            continue;
+          }
+          recordVersionChoices(version.id, state);
+        }
+        const topLevelSatisfied = offered.some(entry =>
+          entry.rank >= (model ? 1 : 2) && (!effort || entry.choice.effort === effort)
+        );
+        let firstUnreadableVersion = null;
+        if (!topLevelSatisfied && deferredVersions.length) {
+          for (const version of deferredVersions) {
+            phase('enumerate-version', version.id);
+            const state = await ui.version(version.id, { allowSubmenu: true });
+            if (!state) {
+              if (!stillCurrent() || !document.querySelector(PICKER)) return selectionFailed('a model version could not be read', 'unreadable');
+              if (firstUnreadableVersion === null) firstUnreadableVersion = version.id;
+              continue;
+            }
+            recordVersionChoices(version.id, state);
+          }
+        }
+        if (!offered.length && firstUnreadableVersion !== null) {
+          phase('enumerate-version', firstUnreadableVersion);
+          return selectionFailed('a model version could not be read', 'unreadable');
         }
         /*
          * An effort the account no longer offers resolves to the nearest one it does.
@@ -8007,15 +8861,16 @@ var CLF_DOM = (() => {
          */
         phase('resolve');
         let wantedEffort = effort;
-        if (effort && offered.length && !offered.some(entry => entry.choice.effort === effort)) {
+        // Never silently round Instant (`none`) upward to Light (`low`) or Medium (`medium`) when a model lacks `none`.
+        if (effort && effort !== 'none' && offered.length && !offered.some(entry => entry.choice.effort === effort)) {
           const ladder = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
           const target = ladder.indexOf(effort);
-          const efforts = [...new Set(offered.map(entry => entry.choice.effort))].filter(value => ladder.includes(value));
+          // Never silently downgrade an explicit reasoning effort (e.g. xhigh -> high/medium).
+          // Only honour upward/equivalent ladder renames such as xhigh -> max.
+          const efforts = [...new Set(offered.map(entry => entry.choice.effort))]
+            .filter(value => ladder.includes(value) && ladder.indexOf(value) >= target);
           if (target >= 0 && efforts.length) {
-            efforts.sort((a, b) => {
-              const da = Math.abs(ladder.indexOf(a) - target), db = Math.abs(ladder.indexOf(b) - target);
-              return da - db || ladder.indexOf(b) - ladder.indexOf(a);
-            });
+            efforts.sort((a, b) => ladder.indexOf(a) - ladder.indexOf(b));
             wantedEffort = efforts[0];
           }
         }
@@ -8494,6 +9349,7 @@ var CLF_DOM = (() => {
     messages,
     firstQuestionPending,
     messagesIn,
+    completedWorkerAnswer,
     sectionSignature,
     generating,
     approvalWaiting,

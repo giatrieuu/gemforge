@@ -73,6 +73,86 @@ beforeEach(async () => {
   await saveConfig({ ...defaultConfig(), ui: { ...defaultConfig().ui, autoContinue: false }, goal: { ...defaultConfig().goal, enabled: false } });
 });
 
+it.each([false, true])('RC10: Gemini copy is a browser-only new message, idle or busy (%s)', async busy => {
+  const store = await import('../src/main/session/store.js');
+  const conversationId = randomUUID().replaceAll('-', '').slice(0, 16);
+  const session = await createSession({ title: 'RC10 copy', conversationId, provider: 'gemini' });
+  const messageId = 'gemini-turn-rc10test-1:message';
+  const original = 'First question';
+  const time = Date.now() - 10000;
+  await store.upsertMessageEvent(session.id, { kind: 'user_message', source: 'app', time,
+    messageId, inputId: randomUUID(), inputDelivery: 'confirmed', authoredText: original,
+    message: { text: original, truncated: false, chars: original.length } });
+  const otherId = 'gemini-turn-rc10test-other:message';
+  await store.upsertMessageEvent(session.id, { kind: 'user_message', source: 'app', time: time + 1,
+    messageId: otherId, inputId: randomUUID(), inputDelivery: 'confirmed', authoredText: 'Other original',
+    message: { text: 'Other original', truncated: false, chars: 14 } });
+  await store.appendEvent(session.id, { kind: 'turn_start', source: 'extension', time: time + 1, turnId: 'rc10-old-turn' });
+  if (!busy) await store.appendEvent(session.id, { kind: 'turn_end', source: 'extension', time: time + 2, turnId: 'rc10-old-turn', outcome: 'completed' });
+  const payload = { ...message(session.id, 'off'), provider: 'gemini' as const, text: 'Revised question', mode: 'auto' as const,
+    model: null, reasoningEffort: null, geminiEditCopy: { conversationId, messageId } };
+  const row = await input.enqueueInput(payload);
+  expect(row).toMatchObject({ mode: 'auto', transportIntent: 'browser', geminiEditCopy: payload.geminiEditCopy });
+  expect(row.directTurn).toBeUndefined();
+  expect((await input.offerToolInput(session.id, conversationId, 'rc10-tool-request', Date.now())).messages).toEqual([]);
+  if (busy) {
+    expect((await input.pendingBrowserInputs()).some(item => item.id === row.id)).toBe(false);
+    expect(await input.claimBrowserInput(row.id, 'rc10-page', conversationId, true)).toBeNull();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_000);
+    try {
+      expect((await input.listInputs()).find(item => item.id === row.id)?.state).toBe('queued');
+      expect((await input.pendingBrowserInputs()).some(item => item.id === row.id)).toBe(false);
+    } finally { clock.mockRestore(); }
+    await store.appendEvent(session.id, { kind: 'turn_end', source: 'extension', time: Date.now(), turnId: 'rc10-old-turn', outcome: 'completed' });
+  }
+  expect((await input.pendingBrowserInputs()).find(item => item.id === row.id)).toMatchObject({ conversationId, provider: 'gemini' });
+  const claimed = await input.claimBrowserInput(row.id, 'rc10-page', conversationId, true);
+  expect(claimed).not.toBeNull();
+  expect(await input.acknowledgeBrowserInput(row.id, 'rc10-page', conversationId, 'unearned')).toBe(false);
+  expect(await input.authorizeBrowserInput(row.id, 'rc10-page', conversationId)).toBe(true);
+  expect(await input.authorizeBrowserInput(row.id, 'rc10-page', conversationId)).toBe(false);
+  expect(await input.claimBrowserInput(row.id, 'foreign-page', conversationId, true)).toBeNull();
+  expect(await input.acknowledgeBrowserInput(row.id, 'rc10-page', conversationId, messageId)).toBe(false);
+  expect(await input.acknowledgeBrowserInput(row.id, 'rc10-page', conversationId, otherId)).toBe(false);
+  const newId = 'gemini-turn-rc10test-2:message';
+  if (busy) await store.upsertMessageEvent(session.id, { kind: 'user_message', source: 'extension', time: Date.now() + 1,
+    conversationId, messageId: newId, message: { text: claimed!.text, chars: claimed!.text.length, truncated: false } });
+  expect(await input.acknowledgeBrowserInput(row.id, 'rc10-page', conversationId, newId)).toBe(true);
+  expect(await input.acknowledgeBrowserInput(row.id, 'rc10-page', conversationId, newId)).toBe(true);
+  expect(await input.acknowledgeBrowserInput(row.id, 'rc10-page', conversationId, 'wrong-new-id')).toBe(false);
+  const questions = (await store.readEvents(session.id, { kinds: ['user_message'] })).filter(e => e.kind === 'user_message');
+  expect(questions.map(e => e.messageId)).toEqual([messageId, otherId, newId]);
+  expect(questions[0]?.authoredText).toBe(original);
+  expect(questions[1]?.authoredText).toBe('Other original');
+  expect(questions[2]).toMatchObject({ conversationId, authoredText: payload.text, inputDelivery: 'confirmed' });
+  expect(questions[2]?.replaces).toBeUndefined();
+  expect((await input.pendingBrowserInputs()).some(item => item.id === row.id)).toBe(false);
+});
+
+it.each(['cancel', 'rebind', 'new-turn'] as const)('RC10: Gemini copy cannot cross a %s boundary after browser claim', async boundary => {
+  const store = await import('../src/main/session/store.js');
+  const conversationId = randomUUID().replaceAll('-', '').slice(0, 16);
+  const session = await createSession({ title: 'RC10 copy fence', conversationId, provider: 'gemini' });
+  const originalId = 'user:rc10-copy-source';
+  await store.upsertMessageEvent(session.id, { kind: 'user_message', source: 'app', time: Date.now() - 10000,
+    messageId: originalId, inputId: randomUUID(), inputDelivery: 'confirmed', authoredText: 'Original',
+    message: { text: 'Original', truncated: false, chars: 8 } });
+  const args = { ...message(session.id, 'off'), provider: 'gemini' as const, model: null, reasoningEffort: null,
+    geminiEditCopy: { conversationId, messageId: originalId }, mode: 'auto' as const };
+  await expect(input.enqueueInput({ ...args, geminiEditCopy: { conversationId, messageId: 'unknown' } })).rejects.toThrow('confirmed');
+  await expect(input.enqueueInput({ ...args, geminiEditCopy: { conversationId: 'wrong-chat', messageId: originalId } })).rejects.toThrow('original chat');
+  const row = await input.enqueueInput(args);
+  expect(await input.claimBrowserInput(row.id, 'copy-fence-page', conversationId, true)).not.toBeNull();
+  if (boundary === 'cancel') expect(await input.cancelInput(row.id)).toBe(true);
+  else if (boundary === 'rebind') expect(await rebindSession(session.id, conversationId, randomUUID().replaceAll('-', '').slice(0, 16))).toBe(true);
+  else await store.appendEvent(session.id, { kind: 'turn_start', source: 'extension', time: Date.now(), turnId: 'new-turn' });
+  expect(await input.authorizeBrowserInput(row.id, 'copy-fence-page', conversationId)).toBe(false);
+  expect(await input.acknowledgeBrowserInput(row.id, 'copy-fence-page', conversationId, 'unearned-copy')).toBe(false);
+  expect((await input.pendingBrowserInputs()).some(item => item.id === row.id)).toBe(false);
+  expect((await input.offerToolInput(session.id, conversationId, 'copy-fence-tool', Date.now())).messages).toEqual([]);
+  expect((await store.readEvents(session.id, { kinds: ['user_message'] })).filter(e => e.kind === 'user_message')).toHaveLength(1);
+});
+
 it.each([false, true])('pauses completed queued input at manual close through the final Send fence (claimed: %s)', async claimed => {
   let now = Date.now(); const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
   try {
@@ -2084,7 +2164,7 @@ it('delivers only the selected project AGENTS.md, freezes claims across restart,
   const followup = await input.enqueueInput({ ...message(session.id, 'off'), mode: 'auto' });
   const tool = await input.offerToolInput(session.id, session.conversationId, 'project-tool-call', Date.now());
   expect(tool.messages).toHaveLength(1);
-  expect(tool.messages[0]!.text).not.toMatch(/PROJECT_CHANGED|COS_CONTEXT/);
+  expect(tool.messages[0]!.text).not.toMatch(/PROJECT_CHANGED|(?:COS|GF)_CONTEXT/);
   expect((await input.listInputs()).find(row => row.id === followup.id)!.deliveryText).toBe(followup.text);
 });
 it.each(['finish', 'after-turn'] as const)('wakes browser delivery after a committed final makes %s input eligible', async mode => {

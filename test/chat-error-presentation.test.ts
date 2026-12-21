@@ -177,3 +177,19 @@ it('labels AGY and Gemini errors with their own provider instead of ChatGPT', ()
   expect(gemErr.title).toBe('Gemini reported a problem');
   expect(gemErr.next).toContain('Gemini');
 });
+
+it('does not mark a stalled Gemini task recovered from a late tool-only final or completed technical boundary', () => {
+  const question: SessionEvent = { seq: 100, time: 1000, source: 'extension', kind: 'user_message', messageId: 'gemini-result-question', message: { text: 'Review a project', chars: 16, truncated: false } };
+  const failed = error('No visible progress for ten minutes. The app could not confirm that this turn finished.', { seq: 109, time: 2000, recoverable: true });
+  const stalled: SessionEvent = { seq: 110, time: 2001, source: 'extension', kind: 'turn_end', turnId: 'turn-a', outcome: 'stalled' };
+  const text = '```json\n{"cos_mcp":true,"surface":"core","name":"update_plan","arguments":{}}\n```';
+  const toolOnly: SessionEvent = { seq: 111, contentSeq: 111, finalContentSeq: 111, time: 1500, source: 'extension', kind: 'assistant_message', turnId: 'turn-a', messageId: 'late-mcp', final: true, message: { text, chars: text.length, truncated: false } };
+  expect(chatErrorPresentation(failed, [question, failed, stalled, toolOnly], 'gemini')).toMatchObject({ resolved: false, title: 'Response stalled' });
+  const technicalEnd: SessionEvent = { ...stalled, seq: 112, outcome: 'completed' };
+  expect(chatErrorPresentation(failed, [question, failed, toolOnly, technicalEnd], 'gemini').resolved).toBe(false);
+  const mixed = 'I will check the plan.\n' + text;
+  expect(chatErrorPresentation(failed, [question, failed, { ...toolOnly, message: { text: mixed, chars: mixed.length, truncated: false } }], 'gemini').resolved).toBe(false);
+  const answer = 'The review is complete. Here is the recommended change.';
+  const final: SessionEvent = { ...toolOnly, seq: 113, finalContentSeq: 113, contentSeq: 113, time: 3000, messageId: 'real-gemini-answer', message: { text: answer, chars: answer.length, truncated: false } };
+  expect(chatErrorPresentation(failed, [question, failed, stalled, toolOnly, final], 'gemini')).toMatchObject({ resolved: true, title: 'Recovered after interruption' });
+});

@@ -1,6 +1,7 @@
 import { currentLanguage, ui, t, tn } from './i18n.js';
 import { $, el, run, toast } from './dom.js';
 import { syncGeminiUsageLimits } from './gemini-models.js';
+import { syncContextMeterUsageLimits } from './context-meter.js';
 import { DEFAULT_USAGE_FORMULA, usageDateKey as dateKey, usageEstimate, usageMessageTotals, usageModelGroups, usageRate, usageWeekStart, type UsageFormula, type UsageOverview } from '../shared/usage.js';
 import type { ProviderUsage } from '../shared/provider-usage.js';
 let snapshot: UsageOverview | null = null;
@@ -83,6 +84,7 @@ export async function refreshUsage(fresh = false): Promise<void> {
     if (!value) { ui(status, 'textContent', () => t("Usage could not be loaded. Try Refresh.")); return; }
     snapshot = value;
     syncGeminiUsageLimits(value.limits);
+    syncContextMeterUsageLimits(value.limits);
     paintMessages();
     const summary = $('usageSummary'); summary.replaceChildren();
     for (const [label, number] of [['Processed tokens · est.', value.tokens], ['Peak daily tokens', Math.max(0, ...value.days.map((day) => day.tokens))], ['Conversations', value.sessions], ['Active days', value.days.filter((day) => day.tokens > 0).length]] as const) {
@@ -91,6 +93,32 @@ export async function refreshUsage(fresh = false): Promise<void> {
     const limits = $('usageLimits'); limits.replaceChildren();
     // Gemini plan limits first, then ChatGPT model limits, feature quotas, and Codex's windows.
     const order = { gemini: 0, model: 1, feature: 2, codex: 3 } as const;
+    const hasChatGptModelLimit = value.limits.some(entry => entry.scope === 'model');
+    if (!hasChatGptModelLimit) {
+      limits.append(limitRow(
+        () => t('ChatGPT Web & Desktop'),
+        () => t('Shared OpenAI account pool · not inferred from bytes or double-counted'),
+        () => t('Unknown'),
+        () => t('Waiting for ChatGPT page to report limits'),
+        null
+      ));
+    }
+    const ce = value.contextEngine;
+    if (ce && (ce.toolRounds > 0 || ce.contextBytesBefore > 0 || ce.cacheHits > 0)) {
+      const savedPct = ce.contextBytesBefore > 0
+        ? Math.round(((ce.contextBytesBefore - ce.contextBytesAfter) / ce.contextBytesBefore) * 100)
+        : 0;
+      const activeLabel = ce.lastProvider || ce.lastModel
+        ? `${ce.lastProvider ?? 'Unknown'} · ${ce.lastModel ?? 'Unknown'}${ce.lastEffort ? ` (${ce.lastEffort})` : ''}`
+        : t('Unknown');
+      limits.append(limitRow(
+        () => t('Context Engine (Estimated)'),
+        () => t('Local metrics (not provider quota) · {0}{1}', [activeLabel, ce.updatedAt ? ` · Updated ${when(ce.updatedAt)}` : '']),
+        () => t('{0} → {1} B ({2}%)', [ce.contextBytesBefore.toLocaleString(currentLanguage()), ce.contextBytesAfter.toLocaleString(currentLanguage()), savedPct]),
+        () => t('Est. {0} tok · {1} rounds · {2} cache hits · {3} recoveries', [ce.estimatedTokensAfter.toLocaleString(currentLanguage()), ce.toolRounds, ce.cacheHits, ce.recoveryCount]),
+        null
+      ));
+    }
     for (const entry of [...value.limits].sort((a, b) => order[a.scope] - order[b.scope])) {
       const staleAfter = entry.scope === 'gemini' ? 30 * 60000 : 10 * 60000;
       const stale = Date.now() - entry.observedAt > staleAfter || (entry.resetAt !== null && entry.resetAt <= Date.now());
@@ -101,15 +129,15 @@ export async function refreshUsage(fresh = false): Promise<void> {
       const codexName = () => `${entry.model} · ${entry.windowSeconds === 604800 ? t("Weekly limit") : entry.windowSeconds ? t("{0}-hour limit", [Math.round(entry.windowSeconds / 3600)]) : t("Limit")}`;
       const displayName = () => entry.scope === 'gemini' ? geminiName() : entry.scope === 'feature' && featureLabel ? t(featureLabel) : entry.scope === 'codex' ? codexName() : entry.model;
       const name = el('div'); name.append(el('strong', '', displayName));
-      if (entry.scope !== 'model') {
-        name.append(el('small', 'muted', () =>
-          entry.scope === 'gemini'
-            ? t("Gemini plan quota · gemini.google.com/usage")
-            : entry.scope === 'codex'
-              ? t("Codex usage, not your ChatGPT chats")
-              : t("Feature quota")
-        ));
-      }
+      name.append(el('small', 'muted', () =>
+        entry.scope === 'gemini'
+          ? t("Gemini plan quota · gemini.google.com/usage · Updated {0}", [when(entry.observedAt)])
+          : entry.scope === 'codex'
+            ? t("Codex usage, not your ChatGPT chats · Updated {0}", [when(entry.observedAt)])
+            : entry.scope === 'model'
+              ? t("ChatGPT Web & Desktop shared pool · Updated {0}", [when(entry.observedAt)])
+              : t("Feature quota · Updated {0}", [when(entry.observedAt)])
+      ));
       const detail = el('div');
       const remainingPct = entry.remainingPercent;
       detail.append(el('b', '', () =>

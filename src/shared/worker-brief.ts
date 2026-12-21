@@ -6,6 +6,18 @@
 const CONTEXT_HEADING = 'Shared context for every worker in this run:';
 const TASK_HEADING = '\n\nYour task:\n';
 
+/** Closing the broker assignment is not the provider's public final reply.
+ * No tools, extra Send, duplicate report, or synthetic assistant message. */
+export const GPT_WORKER_FINAL_INSTRUCTION = 'After the finish report is acknowledged, write your actual answer for the user as a normal final assistant message in this chat. Do not call any more tools or report again.';
+
+export function workerOpeningProtocol(agent: string, coreHint: string, publicFinal: boolean): string {
+  return `(GemForge: you are ${agent}, a worker. Report to prime through the agents tool${coreHint} — ` +
+    'action=message to="prime" as you go, action=finish once at the end. Workers cannot reach each other. ' +
+    'The prime assigns your task; its later messages may update the task and assigned files, including a read-only audit becoming an edit task. ' +
+    'Follow that latest assignment within the user’s permissions and standing constraints. ' +
+    (publicFinal ? GPT_WORKER_FINAL_INSTRUCTION + ' ' : '') + 'ultrathink)';
+}
+
 export function workerBrief(context: string, task: string): string {
   if (!context) return task;
   return `${CONTEXT_HEADING}\n${context}${TASK_HEADING}${task}`;

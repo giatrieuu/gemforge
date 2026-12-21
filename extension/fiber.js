@@ -2048,7 +2048,26 @@
       }
       reference.metadataId = reference.id;
     }
-    for (const id of new Set([...ids, ...invocationIds, ...shellCurrentPath(live, entry)])) {
+    const candidateIds = new Set([...ids, ...invocationIds, ...shellCurrentPath(live, entry)]);
+    // Walk bounded same-turn descendants in mapping so -wm tool/assistant nodes sitting
+    // outside entry.turn.messageIds still contribute their server metadata.request_id.
+    const queue = [...candidateIds];
+    let walked = 0;
+    while (queue.length && walked < 256 && candidateIds.size < 512) {
+      const curId = queue.shift();
+      if (typeof curId !== 'string' || !curId || !own.call(mapping, curId)) continue;
+      const curNode = Object.getOwnPropertyDescriptor(mapping, curId)?.value;
+      if (!curNode || !Array.isArray(curNode.children)) continue;
+      for (const childId of curNode.children.slice(0, 16)) {
+        if (typeof childId !== 'string' || !childId || candidateIds.has(childId) || !own.call(mapping, childId)) continue;
+        const childNode = Object.getOwnPropertyDescriptor(mapping, childId)?.value;
+        if (childNode?.message?.author?.role === 'user') continue;
+        candidateIds.add(childId);
+        queue.push(childId);
+        if (++walked >= 256) break;
+      }
+    }
+    for (const id of candidateIds) {
       if (typeof id !== 'string' || !id || id.length > MAX_TEXT || !own.call(mapping, id)) continue;
       const node = Object.getOwnPropertyDescriptor(mapping, id)?.value, message = node?.message;
       if (node?.id !== id || message?.id !== id) continue;
@@ -2384,12 +2403,19 @@
     return false;
   }
 
-  function shellTurnSource(fiber, section, turnId, keys = {}) {
+  function validAliasId(id) {
+    return typeof id === 'string' && id.length > 0 && id.length <= MAX_TEXT && !/\s/.test(id) && nonFallbackTurnKey(id) === id;
+  }
+  function mountedShellEntry(fiber) {
     let entry = null, entryFiber = null;
     for (let at = fiber, up = 0; at && up < MAX_CLIMB; up++, at = at.return) {
       if (Array.isArray(at.memoizedProps?.entry?.turn?.items)) { entry = at.memoizedProps.entry; entryFiber = at; break; }
       if (Array.isArray(at.memoizedProps?.entries)) break;
     }
+    return { entry, entryFiber };
+  }
+  function shellTurnSource(fiber, section, turnId, keys = {}) {
+    const { entry, entryFiber } = keys.mounted || mountedShellEntry(fiber);
     if (!entry) return null;
     if (keys.status) keys.status.foundEntry = true;
     const reject = (flag = 'rejected') => {
@@ -2402,7 +2428,23 @@
     const rawTurnKey = keys.rawTurnKey ?? null;
     const rawSearchTurnKey = keys.rawSearchTurnKey ?? null;
     const otherExplicitKeys = keys.otherExplicitKeys ?? null;
-    if (searchTurnKey) {
+    // The shell can key BOTH the native exchange and its search index by
+    // the opening user message rather than the provider's canonical turn.
+    // A later user, a call, arbitrary member ID or positional key is not proof.
+    const firstItem = entry.turn.items[0];
+    const openingId = firstItem?.type === 'user-message' ? firstItem.messageId || firstItem.serverMessageId : null;
+    const byOpening = Boolean(turnKey && turnKey !== entry.id && turnKey === openingId &&
+      (!searchTurnKey || searchTurnKey === turnKey));
+    if (byOpening) {
+      const exactKeys = [...section.querySelectorAll('[data-content-search-turn-key]')].filter(node =>
+        node.closest('[data-turn-key]') === section);
+      if (!validAliasId(entry.id) || !validAliasId(openingId) || keys.repeatedClaims.has(entry.id) || keys.repeatedClaims.has(openingId) ||
+          section.getAttribute('data-turn-key') !== turnKey || keys.ambiguousOpening ||
+          exactKeys.length > 1 || (rawSearchTurnKey && exactKeys[0]?.getAttribute('data-content-search-turn-key') !== rawSearchTurnKey) ||
+          (firstItem.messageId && firstItem.serverMessageId && firstItem.messageId !== firstItem.serverMessageId)) {
+        return reject('keyMismatch');
+      }
+    } else if (searchTurnKey) {
       if (entry.id !== searchTurnKey) return reject('keyMismatch');
     } else if (turnKey) {
       if (!entryProvesTurnKey(entry, turnKey, entryFiber)) return reject('keyMismatch');
@@ -2470,7 +2512,8 @@
     // running answer, or an answer a retry replaced, keeps only a time of its own.
     const opening = entry.turn.items.findIndex(item => item?.type === 'user-message');
     const hasExplicitFinal = entry.turn.items.some(isFinalPhase);
-    const fallbackFinalIndex = !hasExplicitFinal && entry.turn.status === 'complete'
+    // Opening-key recognition must not promote commentary or an unknown phase.
+    const fallbackFinalIndex = !byOpening && !hasExplicitFinal && entry.turn.status === 'complete'
       ? entry.turn.items.findLastIndex(item => item?.type === 'assistant-message' && item.completed === true && Boolean(assistantItemId(item)))
       : -1;
     const closing = hasExplicitFinal ? entry.turn.items.findLastIndex(isFinalPhase) : fallbackFinalIndex;
@@ -2478,6 +2521,12 @@
       if (item?.type === 'user-message' || item?.type === 'assistant-message') {
         const user = item.type === 'user-message';
         const id = user ? (str(item.messageId) || str(item.serverMessageId)) : assistantItemId(item);
+        if (byOpening && !user) {
+          if (!isFinalPhase(item) && item.phase !== 'commentary') continue;
+          if (!validAliasId(id) || id !== (item.messageId || item.serverMessageId || item.id) ||
+              keys.repeatedClaims.has(id) || id === entry.id ||
+              (item.messageId && item.serverMessageId && item.messageId !== item.serverMessageId)) return reject();
+        }
         if (!id) continue;
         if (!remember(id) || (user && item.serverMessageId && item.messageId && item.serverMessageId !== item.messageId)) return reject();
         const role = user ? 'user' : 'assistant', text = user ? item.message : shellItemText(item);
@@ -2596,7 +2645,7 @@
       images.has(lastAnswer) && generatedImages.length > 0 && generatedImages.every(item =>
         images.has(item) && item.status === 'completed' && item.isPreview !== true)
       ? lastAnswer.chatGptMessageId : null;
-    return { entry, place, messages, calls, slots, callSources, executionIds, images,
+    return { entry, byOpening, place, messages, calls, slots, callSources, executionIds, images,
       messagesComplete,
       hasGeneratedImage: generatedImages.length > 0 || anyImageSkipped,
       endMessageId: imageAnswer ? imageEnd : turnEndMessageId(messages) };
@@ -2895,10 +2944,37 @@
     }
     for (let at = groups.length - 1; at >= 0 && selected.size < MAX_TURNS; at--) selected.add(at);
     const responseBudget = { remaining: MAX_RESPONSE_TEXT };
-    const allExplicitKeys = new Set();
+    const allExplicitKeys = new Set(), repeatedKeys = new Set();
     for (const g of groups) {
-      if (g.turnKey) allExplicitKeys.add(g.turnKey);
-      if (g.searchTurnKey) allExplicitKeys.add(g.searchTurnKey);
+      for (const key of new Set([g.turnKey, g.searchTurnKey])) {
+        if (!key) continue;
+        if (allExplicitKeys.has(key)) repeatedKeys.add(key);
+        allExplicitKeys.add(key);
+      }
+    }
+    // Validate cross-exchange uniqueness before publishing either side.
+    // Only the bounded set of exchanges read in this scan participates.
+    const mounted = new Map(), claims = new Set(), repeatedClaims = new Set();
+    for (const at of selected) {
+      const group = groups[at];
+      if (!group.shell) continue;
+      try {
+        const source = mountedShellEntry(fiberOf(group.fiberSection));
+        mounted.set(group, source);
+        const entry = source.entry;
+        if (!entry || entry.turn.items.length > MAX_TURN_ITEMS) continue;
+        const local = new Set([entry.id]);
+        for (const item of entry.turn.items) {
+          if (item?.type === 'user-message' || item?.type === 'assistant-message') {
+            local.add(item.messageId || item.serverMessageId || item.id);
+          }
+        }
+        for (const id of local) {
+          if (!validAliasId(id)) continue;
+          if (claims.has(id)) repeatedClaims.add(id);
+          claims.add(id);
+        }
+      } catch { mounted.set(group, { entry: null, entryFiber: null }); }
     }
     for (const at of [...selected].sort((a, b) => a - b)) {
       const group = groups[at];
@@ -2916,6 +2992,8 @@
         const shell = isShellSection
           ? shellTurnSource(fiber, section, group.turnId, {
             turnKey: group.turnKey ?? null,
+            mounted: mounted.get(group), repeatedClaims,
+            ambiguousOpening: repeatedKeys.has(group.turnKey),
             searchTurnKey: group.searchTurnKey ?? null,
             rawTurnKey: group.rawTurnKey ?? null,
             rawSearchTurnKey: group.rawSearchTurnKey ?? null,
@@ -2959,6 +3037,13 @@
         const calls = legacyCalls.length ? legacyCalls : (group.search || viewTurn) ? viewCallsOf(viewFiber) : legacyCalls;
         const queries = shell ? shellQueries(fiber) : [];
         const conversation = shell ? shellConversation(queries, shell.entry.conversationId, conversationEvidenceOf(fiber)) : conversationEvidenceOf(fiber);
+        if (shell?.byOpening) {
+          // Only an exact bound native chat can use the new alias. An
+          // unrelated or provisional conversation cannot supply a final.
+          const route = /\/c\/([^/]+)\/?$/.exec(location.pathname)?.[1];
+          if (!route || conversation.conflict || route !== conversation.conversationId ||
+              allExplicitKeys.has(shell.entry.id)) continue;
+        }
         const shellSightings = [];
         const metadata = shell ? shellRequestMetadata(fiber, queries, shell, conversation, shellSightings) : messages;
         const requests = requestIdsOf(metadata);
@@ -2976,7 +3061,7 @@
         const before = turnBudget.remaining;
         const renderedMessages = renderedMessagesOf(group.sections, messages, turnBudget, exactAnchors, conversation.conversationId);
         let endMessageId = shell ? shell.endMessageId : turnEndMessageId(messages);
-        if (isShellSection && !shellStatus.keyMismatch && !shellStatus.rejected &&
+        if (isShellSection && !shell?.byOpening && !shellStatus.keyMismatch && !shellStatus.rejected &&
             !renderedMessages.some(message => message.role === 'assistant')) {
           const domAssistant = domShellAssistantFallback(section, group.turnId, at, turnBudget, conversation.conversationId, renderedMessages, exactAnchors);
           if (domAssistant) {
@@ -3021,7 +3106,7 @@
         const index = out.length;
         entry = {
           index,
-          turnId: group.turnId,
+          turnId: shell?.byOpening ? shell.entry.id : group.turnId,
           conversationId: conversation.conversationId,
           conversationConflict: conversation.conflict,
           ...(shell && !conversation.conversationId ? { requestOwnerRequired: true } : {}),
@@ -3547,10 +3632,21 @@
       // The shell names older models by number alone ("5.6"); the September picker's own rule
       // names them in full, so the list reads GPT-6, GPT-5.6, GPT-5.5 alike.
       const modelName = value => { const name = label(value); return name && /^\d/.test(name) ? `GPT-${name}` : name; };
-      const choices = p.powerSelections.map(c => ({ bucket: c?.powerSettingIndex, id: id(c?.model),
-        label: modelName(c?.modelLabel), familyId: id(c?.model), familyLabel: modelName(c?.modelLabel), effort: laneEffort(c),
-        available: p.modelSelectionDisabled !== true && c?.disabled !== true &&
-          (!c?.availability || c.availability.status === 'available') && !p.modelSwitcherDenialsBySlug?.[c?.model] }))
+      // When the selected picker version carries a more specific named label than an abbreviated lane label
+      // (e.g. version "GPT-6.2 Sol" over lane "6.2" -> "GPT-6.2", or "GPT-6.2 Sol Work" over "6.2 Sol"),
+      // retain the exact observed version label so distinct observed versions never collide or drop "Sol"/"Work".
+      const versionLabel = modelName(current[0].label);
+      const refinedLabel = laneName => {
+        if (!laneName || !versionLabel || /^(?:default|auto|latest|chatgpt)$/i.test(versionLabel)) return laneName;
+        return versionLabel.toLowerCase().startsWith(laneName.toLowerCase() + ' ') ? versionLabel : laneName;
+      };
+      const choices = p.powerSelections.map(c => {
+        const resolvedLabel = refinedLabel(modelName(c?.modelLabel));
+        return { bucket: c?.powerSettingIndex, id: id(c?.model),
+          label: resolvedLabel, familyId: id(c?.model), familyLabel: resolvedLabel, effort: laneEffort(c),
+          available: p.modelSelectionDisabled !== true && c?.disabled !== true &&
+            (!c?.availability || c.availability.status === 'available') && !p.modelSwitcherDenialsBySlug?.[c?.model] };
+      })
         .filter(c => Number.isInteger(c.bucket) && c.id && c.label && c.effort);
       if (!version || !versions.length || !choices.length ||
           new Set(versions.map(v => v.id)).size !== versions.length || new Set(choices.map(c => c.bucket)).size !== choices.length || !versions.some(v => v.id === version)) return null;
@@ -3562,10 +3658,21 @@
       // thinking lane; the fixed `gpt-6-instant` exists but no native view offers it (2026-10-08).
       for (const name of new Set(choices.map(c => c.label))) {
         const lanes = choices.filter(c => c.label === name);
-        if (lanes.length < 2 || new Set(lanes.map(c => c.effort)).size !== lanes.length) continue;
+        if (lanes.length < 2) continue;
         const shared = lanes.map(c => c.id).reduce((a, b) => { let i = 0; while (i < a.length && a[i] === b[i]) i++; return a.slice(0, i); })
           .replace(/[-._]+$/, '');
-        const family = id(shared) && /\d/.test(shared) ? shared : lanes[0].id;
+        const distinctEfforts = new Set(lanes.map(c => c.effort)).size === lanes.length;
+        // Modern named models (e.g. GPT-6.2 Sol: gpt-6-2 Auto + gpt-6-2-instant + gpt-6-2-thinking-wm
+        // medium/high/xhigh) expose two `none` lanes alongside unique thinking efforts under one shared
+        // versioned base slug (`gpt-6-2`). Allow merging only when every lane starts with that shared
+        // versioned slug and no thinking effort (`effort !== 'none'`) is duplicated across lanes.
+        const thinkingLanes = lanes.filter(c => c.effort !== 'none');
+        const uniqueThinkingEfforts = new Set(thinkingLanes.map(c => c.effort)).size === thinkingLanes.length;
+        const sharedVersionedBase = Boolean(id(shared) && /\d/.test(shared) &&
+          lanes.every(c => c.id === shared || /^[-._]/.test(c.id.slice(shared.length))) &&
+          (lanes.some(c => c.id === shared) || !/^gpt[-._]?\d+(?:[-._]\d+)?$/i.test(shared)));
+        if (!distinctEfforts && !(sharedVersionedBase && uniqueThinkingEfforts)) continue;
+        const family = sharedVersionedBase ? shared : lanes[0].id;
         for (const lane of lanes) lane.familyId = family;
       }
       const matches = choices.filter(c => c.id === id(selected.model) && c.effort === laneEffort(selected));

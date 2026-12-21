@@ -1,192 +1,28 @@
-import { readFileSync } from 'node:fs';
 import { createHash, webcrypto } from 'node:crypto';
-import { JSDOM } from 'jsdom';
 import { afterEach, expect, it, vi } from 'vitest';
 
-const domSource = readFileSync(new URL('../extension/chatgpt-dom.js', import.meta.url), 'utf8');
-const contentSource = readFileSync(new URL('../extension/content.js', import.meta.url), 'utf8');
+import { startContentPage, closeGeminiContentPage, contentSource } from './gemini-content-fixture.js';
 const CONVERSATION = '4f8a9b2c1d3e5f60';
 const INPUT_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
-let page: JSDOM;
-
-afterEach(() => page?.window.close());
-
-function startContentPage(pathname: string, markup: string, options: {
-  opening?: boolean;
-  toolRows?: any[];
-  toolCatalog?: (message: any, callNumber: number) => any;
-  deferFirstBridgeCall?: boolean;
-  unavailableToolsFirst?: boolean;
-  mcpReply?: (message: any) => any;
-  settleWake?: (ms: number) => any;
-  resultIntent?: (message: any) => any;
-  contextDelivery?: (message: any) => any;
-  signedOut?: boolean;
-  hiddenWorker?: boolean;
-  grantVisibility?: boolean;
-  renderingReady?: boolean;
-  keepHiddenAfterGrant?: boolean;
-  visibilityError?: string;
-  ackReplies?: any[];
-  inputAckReply?: any;
-  inputAckReplies?: any[];
-  longText?: { file: any; bytes: Buffer; instruction: string };
-  inputText?: string;
-  revivalIntentReplies?: any[];
-  workerIntentReplies?: any[];
-  holdStatus?: boolean;
-  geminiDomRules?: any;
-  geminiChatMode?: 'chat' | 'task';
-  geminiAccountTier?: 'pro' | 'ultra' | 'education';
-  activityData?: Record<string, unknown>;
-  activityFailure?: () => boolean;
-  barrierReply?: (message: any) => any;
-  historyDigest?: (algorithm: any, data: any) => Promise<ArrayBuffer>;
-  stopRedeem?: (message: any) => any;
-  stopAck?: (message: any) => any;
-  command?: { id: string; type: 'worker' | 'revive' | 'resume'; provider: 'gemini'; model?: string | null;
-    reasoningEffort?: string | null; text: string; agent?: string; conversationId?: string | null };
-} = {}) {
-  const account = options.signedOut
-    ? '<nav><button type="button">Sign in</button></nav>'
-    : '<nav><a aria-label="Google Account: Gemini staging fixture" href="#account"></a></nav>';
-  page = new JSDOM(`<!doctype html><title>Gemini</title>${account}<main>${markup}</main>`, {
-    url: `https://gemini.google.com${pathname}`,
-    runScripts: 'outside-only',
-    pretendToBeVisual: true
-  });
-  const win = page.window as any;
-  if (options.activityData || options.longText || options.stopRedeem) {
-    Object.defineProperty(win.crypto, 'subtle', { value: options.historyDigest ? { digest: options.historyDigest } : webcrypto.subtle });
-    win.TextEncoder = TextEncoder;
-  }
-  let nativeVisibility = options.hiddenWorker ? 'hidden' : 'visible';
-  Object.defineProperty(win.document, 'visibilityState', { configurable: true, get: () => nativeVisibility });
-  const sent: any[] = [];
-  const bridgeCalls: any[] = [];
-  let toolCatalogCalls = 0;
-  let releaseFirstBridgeCall: (() => void) | null = null;
-  let releaseStatus: (() => void) | null = null;
-  let hook: any;
-  let runtimeListener: any;
-  Object.defineProperty(win.HTMLElement.prototype, 'getClientRects', { value() { return this.hidden ? [] : [{}]; } });
-  win.postMessage = (data: unknown, targetOrigin: string) => queueMicrotask(() => {
-    win.dispatchEvent(new win.MessageEvent('message', { data, source: win, origin: targetOrigin === '*' ? win.location.origin : targetOrigin }));
-  });
-  win.CLF_TEST_HOOK = (value: unknown) => { hook = value; };
-  win.setInterval = () => 0;
-  win.chrome = {
-    runtime: {
-      id: 'gemini-fixture',
-      getManifest: () => ({ name: 'CoS Gemini Staging (isolated test)' }),
-      onMessage: { addListener(listener: unknown) { runtimeListener = listener; }, removeListener() {} },
-      sendMessage: async (message: any) => {
-        sent.push(message);
-        if (message.type === 'ack' && options.ackReplies?.length) {
-          return options.ackReplies.shift();
-        }
-        if (message.type === 'command_step' && message.step === 'gemini-revival-send-intent') {
-          return options.revivalIntentReplies?.length ? options.revivalIntentReplies.shift() : { ok: true, authorized: true };
-        }
-        if (message.type === 'command_step' && message.step === 'gemini-worker-send-intent') {
-          return options.workerIntentReplies?.length ? options.workerIntentReplies.shift() : { ok: true, authorized: true };
-        }
-        if (message.type === 'status') {
-          if (options.holdStatus) return await new Promise(resolve => {
-            releaseStatus = () => resolve({ connected: true, paired: true, pending: 0, ...(options.geminiDomRules !== undefined ? { geminiDomRules: options.geminiDomRules } : {}) });
-          });
-          return { connected: true, paired: true, pending: 0, ...(options.geminiDomRules !== undefined ? { geminiDomRules: options.geminiDomRules } : {}) };
-        }
-        if (message.type === 'defer_revival') return { ok: true, deferred: true };
-        if (message.type === 'redeem' && options.command) return { ok: true, command: {
-          ...options.command, expiresAt: Date.now() + 60_000
-        } };
-        if (message.type.startsWith('mcp_barrier_') && options.barrierReply) return options.barrierReply(message);
-        if (message.type === 'activity' && options.activityFailure?.()) return { ok: false, status: 503, error: 'startup_pending' };
-        if (message.type === 'activity') return { ok: true, data: { entries: [], stream: [], pendingTools: 0, ...options.activityData } };
-        if (message.type === 'correlate') return { ok: true, data: { conversationId: CONVERSATION, confirmed: [] } };
-        if (message.type === 'gemini_worker_visibility') {
-          if (options.grantVisibility && !options.keepHiddenAfterGrant) nativeVisibility = 'visible';
-          return options.grantVisibility ? { ok: true, active: true, ...(options.renderingReady ? { renderingReady: true } : {}) } :
-            { ok: false, error: options.visibilityError ?? 'visibility_window_in_use' };
-        }
-        if (message.type === 'desktop_input' && message.requiresAuthorization) return { ok: true, data: { input: {
-          id: message.id, owner: 'gemini-input-fixture', text: options.longText?.instruction ?? options.inputText ?? 'Summarize this page', model: null,
-          sessionId: 'session-gemini-opening-0001', reasoningEffort: null, attachments: options.longText ? [options.longText.file] : [], images: [], lifetime: 'chat',
-          provider: 'gemini',
-          ...(options.geminiChatMode ? { geminiChatMode: options.geminiChatMode } : {}),
-          ...(options.geminiAccountTier ? { geminiAccountTier: options.geminiAccountTier } : {}),
-          ...(options.opening ? { opening: true } : {})
-        } } };
-        if (message.type === 'desktop_input' && message.attachmentId === options.longText?.file.id && options.longText)
-          return { ok: true, data: { chunk: options.longText.bytes.subarray(message.offset, message.offset + 524288).toString('base64') } };
-        if (message.type === 'desktop_input' && message.ack) return options.inputAckReplies?.shift() ?? options.inputAckReply ?? { ok: true, data: { ok: true, geminiPrime: true } };
-        if (message.type === 'desktop_input' && message.authorize) return { ok: true, data: { ok: true } };
-        if (message.type === 'compact' && (message.destinationAttempt || message.destinationDispatch)) {
-          return { ok: true, data: { allowed: true, armed: true } };
-        }
-        if (message.type === 'mcp_bridge_tools') {
-          toolCatalogCalls++;
-          if (options.unavailableToolsFirst && toolCatalogCalls === 1) return { ok: false, error: 'mcp_unavailable' };
-          if (options.toolCatalog) return options.toolCatalog(message, toolCatalogCalls);
-          return { ok: true, status: 200, data: {
-          surfaces: [{ surface: 'core', tools: options.toolRows || [] }],
-          tools: (options.toolRows || []).map(tool => ({ surface: 'core', tool }))
-          } };
-        }
-        if (message.type === 'gemini_mcp_result_intent')
-          return options.resultIntent ? options.resultIntent(message) : { ok: true, authorized: true };
-        if (message.type === 'gemini_context_delivery_check')
-          return options.contextDelivery ? options.contextDelivery(message) : { ok: false, error: 'context_delivery_unconfigured' };
-        if (message.type === 'mcp_bridge_call') {
-          bridgeCalls.push(message);
-          if (options.mcpReply) return options.mcpReply(message);
-          if (options.deferFirstBridgeCall && bridgeCalls.length === 1) {
-            return await new Promise(resolve => {
-              releaseFirstBridgeCall = () => resolve({ ok: true, status: 200,
-                data: { ok: true, content: [{ type: 'text', text: 'mock tool output' }] } });
-            });
-          }
-          return { ok: true, status: 200, data: {
-            ok: message.name !== 'read_file',
-            ...(message.name === 'read_file' ? { isError: true } : {}),
-            content: [{ type: 'text', text: message.name === 'read_file' ? 'read failed safely' : `result for ${message.name}` }]
-          } };
-        }
-        if (message.type === 'settle_wake' && options.settleWake) {
-          return await options.settleWake(message.ms);
-        }
-        if (message.type === 'stop_redeem' && options.stopRedeem) {
-          return await options.stopRedeem(message);
-        }
-        if (message.type === 'stop_ack' && options.stopAck) {
-          return await options.stopAck(message);
-        }
-        return { ok: true, pending: 0, durable: true };
-      }
-    },
-    storage: { onChanged: { addListener() {}, removeListener() {} } }
-  };
-  win.eval(domSource);
-  win.eval(contentSource);
-  return {
-    win,
-    sent,
-    bridgeCalls,
-    releaseFirstBridgeCall: () => releaseFirstBridgeCall?.(),
-    releaseStatus: () => releaseStatus?.(),
-    hook: () => hook,
-    events: () => sent.filter(message => message.type === 'events').flatMap(message => message.entries.map((entry: any) => entry.event)),
-    runtime: (message: any) => new Promise<any>(resolve => {
-      if (typeof runtimeListener !== 'function') return resolve(undefined);
-      const asynchronous = runtimeListener(message, {}, resolve);
-      if (asynchronous !== true) resolve(asynchronous);
-    })
-  };
-}
+afterEach(closeGeminiContentPage);
 
 const canaryCActionBar = '<message-actions><button aria-label="Câu trả lời tốt"></button>' +
   '<button aria-label="Câu trả lời không tốt"></button><button aria-label="Sao chép"></button></message-actions>';
+
+it('reports native Gemini visibility through scheduled activity when a hidden chat is brought back', async () => {
+  const fixture = startContentPage('/app/' + CONVERSATION, '<user-query><div class="query-text">Waiting.</div></user-query>',
+    { hiddenWorker: true, activityData: {} });
+  try {
+    const activity = () => fixture.sent.filter(message => message.type === 'activity');
+    await vi.waitFor(() => expect(activity().length).toBeGreaterThan(0), { timeout: 5000 });
+    expect(activity().at(-1)).toMatchObject({ conversationId: CONVERSATION, visible: false });
+    const before = activity().length;
+    Object.defineProperty(fixture.win.document, 'visibilityState', { configurable: true, get: () => 'visible' });
+    fixture.win.document.dispatchEvent(new fixture.win.Event('visibilitychange'));
+    await vi.waitFor(() => expect(activity().length).toBeGreaterThan(before), { timeout: 5000 });
+    expect(activity().at(-1)).toMatchObject({ conversationId: CONVERSATION, visible: true });
+  } finally { fixture.win.__CLF_CONTENT_RECORDER__?.stop(); }
+});
 
 it.each(['same-document', 'reload', 'refused', 'hydrating', 'draft', 'ack-refused', 'ack-lost'] as const)('delivers a settled worker barrier through Gemini activity (%s)', async mode => {
   const data: any = {};
@@ -201,7 +37,11 @@ it.each(['same-document', 'reload', 'refused', 'hydrating', 'draft', 'ack-refuse
       barrierReply: message => {
         if (message.type === 'mcp_barrier_claim' && ['reload', 'refused'].includes(mode) && !reproved)
           return { ok: false, data: { error: 'document_provenance_mismatch' } };
-        if (message.type === 'mcp_barrier_reprove') reproved = mode === 'reload';
+        if (message.type === 'mcp_barrier_reprove') {
+          reproved = mode === 'reload';
+          if (reproved) data.pendingMcpBarrier.sourceAssistantTurn = { messageId: message.sourceAssistantId, turnId: message.sourceTurnId };
+          return { ok: reproved, data: { ok: reproved, barrierId: message.barrierId, commandId: message.commandId } };
+        }
         if (message.type === 'mcp_barrier_delivery_ack') {
           delete data.pendingMcpBarrier;
           if (mode === 'ack-lost') return undefined;
@@ -225,8 +65,9 @@ it.each(['same-document', 'reload', 'refused', 'hydrating', 'draft', 'ack-refuse
       doc.querySelectorAll('.query-text')[1].append(p);
     }
   };
+  const sourceRow = fixture.win.CLF_DOM.messages().at(-1);
   data.pendingMcpBarrier = { barrierId: 'worker-1', agentCommandId: INPUT_ID, phase: 'result_ready',
-    sourceAssistantTurn: { messageId: mode === 'hydrating' ? 'missing' : fixture.win.CLF_DOM.messages().at(-1).id } };
+    sourceAssistantTurn: { messageId: mode === 'hydrating' ? 'missing' : sourceRow.id, turnId: sourceRow.turnId } };
   if (mode === 'draft') {
     editor.textContent = 'My unfinished question';
     await fixture.hook().pullActivity();
@@ -263,12 +104,12 @@ it.each(['same-document', 'reload', 'refused', 'hydrating', 'draft', 'ack-refuse
   }
 });
 
-async function canaryCLiveTurn() {
+async function canaryCLiveTurn(options: Parameters<typeof startContentPage>[2] = {}) {
   const wakes: Array<{ ms: number; resolve: (reply: any) => void }> = [];
   const fixture = startContentPage('/app/' + CONVERSATION, '<div id="canary-thread"></div>' +
     '<input-area-v2><rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>' +
     '<button class="send-button" aria-label="Send"></button></input-area-v2>', {
-    settleWake: ms => new Promise(resolve => wakes.push({ ms, resolve }))
+    ...options, settleWake: ms => new Promise(resolve => wakes.push({ ms, resolve }))
   });
   await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
   await fixture.hook().pullActivity();
@@ -311,6 +152,150 @@ async function canaryCLiveTurn() {
   };
   return { fixture, doc, wakes, turnId, response, body, answer, setTime, setStop, ends, finals, observe, snapshot };
 }
+
+const workerFinal = 'WORKER_RESULT: 391 PRIME_VERIFIED: YES GF_102_OK';
+const resultBubble = (text: string) => '<user-query><div class="query-text">' + text.replace(/\n/g, '') + '</div></user-query>';
+const finalBubble = '<model-response><message-content>' + workerFinal + '</message-content>' + canaryCActionBar + '</model-response>';
+
+it('GF102 follows two accepted Gemini result receipts without ending on the previous assistant section', async () => {
+  const t = await canaryCLiveTurn();
+  t.body.innerHTML = '<p>Dispatching</p>';
+  for (const result of ['spawn', 'barrier']) {
+    const payload = '```cos-mcp-result\n{"result":"' + result + '"}\n```';
+    const prior = t.fixture.win.CLF_DOM.messages().at(-1);
+    prior.node.insertAdjacentHTML('afterend', resultBubble(payload));
+    const user = t.fixture.win.CLF_DOM.messages().at(-1);
+    expect(t.fixture.hook().armGeminiMcpAfterAcceptedResultSendForTest(
+      { conversationId: CONVERSATION, epoch: 0, messageId: prior.id }, INPUT_ID, {
+        id: user.id, node: user.node, at: t.fixture.win.Date.now(), conversationId: CONVERSATION,
+        priorAssistantId: prior.id, text: payload.replace(/\s+/g, ''), emittedMcpResult: true
+      }, payload)).toBe(true);
+    user.node.insertAdjacentHTML('afterend', result === 'spawn'
+      ? '<model-response><message-content>{"cos_mcp":true,"name":"agents"}</message-content></model-response>' : finalBubble);
+    await t.snapshot();
+    if (result === 'spawn') {
+      t.setStop(false);
+      await t.snapshot();
+      t.setTime(4500);
+      await t.snapshot();
+      expect(t.ends()).toHaveLength(0);
+    }
+  }
+  t.setStop(false);
+  await t.snapshot();
+  expect(t.ends()).toHaveLength(0);
+  t.setTime(4500);
+  await t.snapshot();
+  await t.snapshot();
+  expect(t.ends()).toMatchObject([{ outcome: 'completed' }]);
+  expect(t.finals()).toMatchObject([{ text: workerFinal }]);
+});
+
+it('closes the exact active Gemini turn as failed after an unconfirmed tool result without waiting for the stall watchdog', async () => {
+  const t = await canaryCLiveTurn({
+    toolRows: [{ name: 'read', inputSchema: { type: 'object' } }],
+    mcpReply: () => ({ ok: true, status: 200, data: { ok: true, content: [{ type: 'text', text: 'Read completed' }] } }),
+    resultIntent: () => ({ ok: true, authorized: true })
+  });
+  const { fixture, doc } = t;
+  try {
+    const user = fixture.win.CLF_DOM.messages().find((row: any) => row.role === 'user');
+    expect(fixture.hook().armGeminiPrimeMcpTurnForTest(CONVERSATION, INPUT_ID, user.id)).toBe(true);
+    const pre = doc.createElement('pre');
+    const code = doc.createElement('code');
+    code.className = 'language-cos-mcp';
+    code.textContent = JSON.stringify({ cos_mcp: true, surface: 'core', name: 'read', arguments: {} });
+    pre.append(code);
+    t.body.replaceChildren(pre);
+    t.response.insertAdjacentHTML('beforeend', canaryCActionBar);
+    let clicks = 0;
+    doc.querySelector('.send-button').onclick = () => {
+      clicks++;
+      doc.querySelector('.ql-editor').textContent = '';
+    };
+    t.setStop(false);
+    await t.snapshot();
+    t.setTime(1500);
+    const dispatched = fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
+    await vi.waitFor(() => expect(clicks).toBe(1));
+    t.setTime(31_000);
+    await dispatched;
+    await vi.waitFor(async () => {
+      await fixture.hook().flush();
+      expect(fixture.events()).toContainEqual(expect.objectContaining({ kind: 'chat_error', turnId: t.turnId,
+        recoverable: false, text: expect.stringContaining('native result Send could not be confirmed') }));
+    });
+    await t.snapshot();
+    t.setTime(4500);
+    await t.snapshot();
+    expect(t.ends()).toMatchObject([{ outcome: 'failed' }]);
+    // A native-final MCP request may still be recorded as evidence; it is
+    // not a user-facing final answer or a completed local turn.
+    expect(t.finals().every((event: any) => /"cos_mcp"\s*:\s*true/.test(event.text))).toBe(true);
+    expect(fixture.bridgeCalls).toHaveLength(1);
+    expect(clicks).toBe(1);
+  } finally { fixture.win.__CLF_CONTENT_RECORDER__?.stop(); }
+});
+
+it.each(['settled', 'hydrating', 'expired', 'cold-start', 'retired', 'replaced', 'changed-question',
+  'conflict', 'different', 'untrusted', 'other-turn', 'waiting', 'lost-actions', 'duplicate', 'wrong-question'] as const)(
+  'GF102 reload after the last worker result (%s)', async mode => {
+    const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+    const turn = 'g-test-391';
+    const question = 'Catalog + compute 17 x 23';
+    const results = ['spawn', 'barrier'].map(s => '```cos-mcp-result\n{"result":"' + s + '"}\n```');
+    const delayed = mode === 'hydrating' || mode === 'cold-start';
+    const expired = ['expired', 'cold-start', 'retired', 'replaced', 'changed-question'].includes(mode);
+    const data = { activeTurnId: expired ? null : mode === 'conflict' ? 'another' : turn,
+      recordedTurnId: turn as string | null, recordedQuestionId: 'old-id',
+      recordedQuestionDigest: hash(mode === 'wrong-question' ? 'different question' : question),
+      ...(mode === 'waiting' ? { pendingTools: 1 } : {}), geminiTranscriptAnchors: [
+        { role: 'user', digest: hash('compute 17 x 23') },
+        { role: 'user', digest: hash(question) },
+        ...results.map((text, i) => ({ role: 'user', digest: hash(text), renderDigest: hash(text.replace(/\s+/g, '')),
+          ...(i === 1 && mode !== 'untrusted' ? { resultForTurn: mode === 'other-turn' ? 'other' : turn } : {}) }))
+      ] };
+    const body = resultBubble(question) + '<model-response><message-content>Spawn</message-content></model-response>' +
+      resultBubble(results[mode === 'duplicate' ? 1 : 0]!) + '<model-response><message-content>Wait</message-content></model-response>' +
+      resultBubble(results[1]! + (mode === 'different' ? 'changed' : '')) + finalBubble;
+    const fixture = startContentPage('/app/' + CONVERSATION, '<div id="thread">' + (delayed ? '' : body) +
+      '</div><input-area-v2><rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>' +
+      '<button class="send-button" aria-label="Send"></button></input-area-v2>', { activityData: data });
+    await vi.waitFor(() => expect(fixture.sent.some(m => m.type === 'activity')).toBe(true));
+    await fixture.hook().pullActivity();
+    let now = fixture.win.Date.now();
+    fixture.win.Date.now = () => now;
+    if (delayed) fixture.win.document.querySelector('#thread').innerHTML = body;
+    for (let i = 0; i < 4; i++) {
+      if (i === 1 && ['retired', 'replaced', 'changed-question'].includes(mode)) {
+        if (mode === 'changed-question') data.recordedQuestionDigest = hash('replacement');
+        else data.recordedTurnId = mode === 'retired' ? null : 'other';
+        await fixture.hook().pullActivity();
+      }
+      if (mode === 'lost-actions' && i === 1) fixture.win.document.querySelector('message-actions').remove();
+      fixture.hook().observe();
+      await fixture.hook().refreshFiber();
+      await fixture.hook().flush();
+      now += 4500;
+    }
+    const events = fixture.events();
+    expect(events.filter(e => ['turn_start', 'user_message'].includes(e.kind))).toHaveLength(0);
+    const ok = mode === 'settled' || delayed || mode === 'expired';
+    const trace: string[] = fixture.win.__CLF_CONTENT_RECORDER__.geminiSyncTrace();
+    expect(trace.length).toBeLessThanOrEqual(24);
+    expect(trace.join(' ')).not.toMatch(/391|GF_102_OK|Catalog|cos-mcp|old-id/);
+    expect(trace.some(line => line.startsWith('activity '))).toBe(true);
+    if (ok) {
+      expect(trace).toContain('decision hold=none recovered=1');
+      expect(trace).toContain('emit kind=assistant_message owned=1 alias=0');
+      expect(trace.some(line => line.startsWith('events ') && line.includes('final=1'))).toBe(true);
+    }
+    if (mode === 'waiting') expect(trace).toContain('decision hold=pending recovered=1');
+    if (ok) expect(fixture.win.CLF_DOM.geminiResponseSettled()).toBe(true);
+    expect(events.filter(e => e.kind === 'turn_end')).toMatchObject(ok ? [{ turnId: turn, outcome: 'completed' }] : []);
+    expect(events.filter(e => e.kind === 'assistant_message')).toMatchObject(ok ? [{ turnId: turn, text: workerFinal, final: true }] : []);
+    expect(fixture.sent.some(m => m.type === 'mcp_call' || m.type.startsWith('mcp_barrier_'))).toBe(false);
+  });
 
 it('Canary C: flushes final prose immediately, supersedes the stale 17s wake, then ends only after 700ms', async () => {
   const t = await canaryCLiveTurn();
@@ -1651,7 +1636,7 @@ it('bootstraps an app-owned Gemini opening once without replacing its original p
     originalPrompt, 'session:session-gemini-opening-0001', () => true
   );
   expect(duplicateBootstrap).toContain(originalPrompt);
-  expect(duplicateBootstrap.match(/## Local CoS MCP tools/g)).toHaveLength(1);
+  expect(duplicateBootstrap.match(/## Local GemForge MCP tools/g)).toHaveLength(1);
   expect(duplicateBootstrap).toContain('Plain JSON, an unmarked code block');
   expect(duplicateBootstrap).toContain('"cos_mcp":true');
   expect(duplicateBootstrap).toContain('END your assistant response immediately');
@@ -1661,10 +1646,10 @@ it('bootstraps an app-owned Gemini opening once without replacing its original p
   expect(await pageFixture.runtime({ type: 'clf-desktop-input', id: INPUT_ID, provider: 'gemini', conversationId: null })).toEqual({ ok: true });
   expect(sendClicks).toBe(1);
   expect(submitted).toContain('Summarize this page');
-  expect(submitted).toContain('## Local CoS MCP tools (cos-mcp v1)');
+  expect(submitted).toContain('## Local GemForge MCP tools (cos-mcp v1)');
   expect(submitted).toContain('read_file');
   expect(submitted).toContain('"surface":"core"');
-  expect(submitted.match(/## Local CoS MCP tools/g)).toHaveLength(1);
+  expect(submitted.match(/## Local GemForge MCP tools/g)).toHaveLength(1);
   expect(pageFixture.sent.filter(message => message.type === 'mcp_bridge_tools')).toHaveLength(1);
   pageFixture.win.__CLF_CONTENT_RECORDER__?.stop();
 });
@@ -1997,6 +1982,7 @@ it.each(['unknown outcome', 'malformed result', 'denied storage', 'implicit gran
 
 it('arms a distinct successor from the native Gemini result receipt and sends the completed finish result', async () => {
   const commandId = 'c0ffee1122334455';
+  const finishDeliveryToken = '12345678-1234-1234-1234-123456789abc';
   const fixture = startContentPage(`/app/${CONVERSATION}`, `
     <user-query><div class="query-text">Read a fixture</div></user-query>
     <model-response><message-content><pre><code class="language-cos-mcp"></code></pre></message-content></model-response>
@@ -2004,6 +1990,7 @@ it('arms a distinct successor from the native Gemini result receipt and sends th
     <button class="send-button" aria-label="Send"></button>`, {
     toolRows: ['read', 'agents'].map(name => ({ name, inputSchema: { type: 'object' } })),
     mcpReply: message => ({ ok: true, status: 200, data: { ok: true,
+      ...(message.name === 'agents' ? { finishDeliveryToken } : {}),
       content: [{ type: 'text', text: message.name === 'agents' ? 'The worker finish call completed.' : 'read completed' }]
     } })
   });
@@ -2052,9 +2039,11 @@ it('arms a distinct successor from the native Gemini result receipt and sends th
   }
   expect(nativeResults[0]).toContain('read completed');
   expect(nativeResults[1]).toContain('The worker finish call completed.');
+  expect(nativeResults[1]).not.toContain(finishDeliveryToken);
   expect(fixture.bridgeCalls.map(message => message.name)).toEqual(['read', 'agents']);
   expect(fixture.sent.filter(message => message.type === 'gemini_mcp_result_intent')).toEqual([0, 1].map(resultTurn =>
-    expect.objectContaining({ conversationId: CONVERSATION, agentCommandId: commandId, resultTurn })));
+    expect.objectContaining({ conversationId: CONVERSATION, agentCommandId: commandId, resultTurn,
+      ...(resultTurn === 1 ? { finishDeliveryToken } : {}) })));
   fixture.win.__CLF_CONTENT_RECORDER__.stop();
 });
 
@@ -4366,6 +4355,51 @@ it.each([true, false])('requires exact attachment node through Angular remount (
   win.__CLF_CONTENT_RECORDER__?.stop();
 });
 
+it('M10b RED: an opening Send from an old SPA chat ACKs the adopted epoch used by its delayed MCP call', async () => {
+  const old = 'aabbccddeeff0011';
+  const fixture = startContentPage('/app/' + old, `
+    <div id="thread"><user-query><div class="query-text">Old conversation</div></user-query><model-response><message-content>Previous completed answer</message-content>${canaryCActionBar}</model-response></div>
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+    <button class="send-button" aria-label="Send"></button>`, {
+      opening: true, toolRows: [{ name: 'read', inputSchema: { type: 'object' } }]
+    });
+  await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+  await fixture.hook().pullActivity();
+  fixture.hook().observe();
+  await fixture.hook().flush();
+  const win = fixture.win, doc = win.document;
+  win.history.replaceState({}, '', '/app');
+  doc.querySelector('#thread').innerHTML = '';
+  fixture.hook().observe();
+  await fixture.hook().flush();
+  const editor = doc.querySelector('.ql-editor');
+  doc.querySelector('.send-button').addEventListener('click', () => {
+    const submitted = editor.textContent;
+    win.history.replaceState({}, '', '/app/' + CONVERSATION);
+    const user = doc.createElement('user-query');
+    const query = doc.createElement('div');
+    query.className = 'query-text';
+    query.textContent = submitted;
+    user.append(query);
+    doc.querySelector('#thread').append(user);
+    editor.textContent = '';
+    editor.innerText = '';
+  });
+  await vi.waitFor(async () => expect(await fixture.runtime({ type: 'clf-prepare-desktop-input', id: INPUT_ID, provider: 'gemini' })).toMatchObject({ ready: true }));
+  expect(await fixture.runtime({ type: 'clf-desktop-input', id: INPUT_ID, provider: 'gemini', conversationId: null })).toEqual({ ok: true });
+  const receipt = fixture.sent.find(message => message.type === 'desktop_input' && message.ack);
+  expect(receipt).toBeTruthy();
+  const assistant = doc.createElement('model-response');
+  assistant.innerHTML = '<message-content><code-block><code></code></code-block></message-content>' + canaryCActionBar;
+  assistant.querySelector('code').textContent = JSON.stringify({ cos_mcp: true, surface: 'core', name: 'read', arguments: { paths: ['README.md'] } });
+  doc.querySelector('#thread').append(assistant);
+  fixture.hook().observe();
+  await vi.waitFor(() => expect(fixture.bridgeCalls).toHaveLength(1), { timeout: 5000 });
+  expect(receipt.navigationEpoch).toBe(1);
+  expect(fixture.bridgeCalls[0]).toMatchObject({ conversationId: CONVERSATION, agentCommandId: INPUT_ID, navigationEpoch: receipt.navigationEpoch });
+  fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+});
+
 it('dedupes an opening /app -> /app/<id> Angular user-query remount and strips Weather widget chrome + citations in real DOM', async () => {
   const fixture = startContentPage('/app', `
     <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
@@ -4773,7 +4807,7 @@ it('re-proves a Gemini Prime opening turn after double Angular user-query remoun
   fixture.win.__CLF_CONTENT_RECORDER__?.stop();
 });
 
-it('uploads large (>10k) Gemini Prime cos-mcp-result as a .txt attachment with compact inline bubble and arms successor turn', async () => {
+it.each([false, true])('Gemini large result upload respects Main retirement (revoked=%s)', async revoked => {
   const bigPayload = 'FILE_SECTION_START\n' + '0123456789abcdef\n'.repeat(1600) + 'FILE_SECTION_END';
   expect(bigPayload.length).toBeGreaterThan(25_000);
   const fixture = startContentPage(`/app/${CONVERSATION}`, `
@@ -4789,6 +4823,7 @@ it('uploads large (>10k) Gemini Prime cos-mcp-result as a .txt attachment with c
       { name: 'read', inputSchema: { type: 'object', properties: { paths: { type: 'array' } }, required: ['paths'] } },
       { name: 'update_plan', inputSchema: { type: 'object', properties: { plan: { type: 'array' } } } }
     ],
+    resultAuthority: () => revoked ? { ok: false, error: 'gemini_result_authority_revoked' } : { ok: true, authorized: true },
     mcpReply: (message: any) => ({
       ok: true, status: 200,
       data: {
@@ -4852,6 +4887,16 @@ it('uploads large (>10k) Gemini Prime cos-mcp-result as a .txt attachment with c
   doc.querySelector('main')!.append(firstAssistant);
   fixture.hook().observe();
 
+  if (revoked) {
+    await vi.waitFor(() => expect(fixture.sent).toContainEqual(expect.objectContaining({
+      type: 'gemini_result_authority_check', conversationId: CONVERSATION, agentCommandId: INPUT_ID
+    })), { timeout: 5000 });
+    expect(capturedFile).toBeNull();
+    expect(submittedText).toBe('');
+    expect(fixture.sent.filter(message => message.type === 'gemini_mcp_result_intent')).toHaveLength(0);
+    fixture.win.__CLF_CONTENT_RECORDER__?.stop();
+    return;
+  }
   await vi.waitFor(() => {
     expect(submittedText).toContain('cos-mcp-result');
     expect(fixture.win.__CLF_CONTENT_RECORDER__?.geminiMcpDiagnostic?.()).toMatchObject({ armed: true, dispatched: false, userRows: 2 });
@@ -5384,6 +5429,7 @@ async function startG2ContextDeliveryFixture(options: {
   overrideReply?: (message: any) => any;
   toolCatalog?: (message: any, callNumber: number) => any;
   onToolCall?: (message: any) => void;
+  receiptMode?: 'exact' | 'missing' | 'foreign-successor';
 }) {
   const order: string[] = [];
   const fixture = startContentPage('/app/' + CONVERSATION,
@@ -5461,7 +5507,12 @@ async function startG2ContextDeliveryFixture(options: {
         attachment.setAttribute('data-file-name', fileName);
         user.append(attachment);
       }
-      doc.querySelector('main')!.append(user);
+      if (options.receiptMode === 'foreign-successor') {
+        const foreign = doc.createElement('user-query');
+        foreign.innerHTML = '<div class="query-text">Unrelated manual question</div>';
+        doc.querySelector('main')!.append(foreign);
+      }
+      if (options.receiptMode !== 'missing') doc.querySelector('main')!.append(user);
       host.querySelector('file-preview')?.remove();
       editor.textContent = '';
       editor.innerText = '';
@@ -5550,6 +5601,79 @@ it('G2.2 delivers every scoped excerpt and later user/worker report in one real 
         contextCallIds: [fixture.fixture.bridgeCalls[0].callId], resultTurn: 0
       })]);
   } finally { fixture.stop(); }
+});
+
+it('routes a four-call 4-6 KiB Context Mode result through exact native TXT before a single Send and accepts the final answer', async () => {
+  const values = ['A'.repeat(1400), 'B'.repeat(1450), 'Worker report: preserve the full review. ' + 'C'.repeat(700), 'Plan updated'];
+  const names = ['read', 'search', 'agents', 'update_plan'];
+  const fixture = await startG2ContextDeliveryFixture({ upload: true,
+    results: names.map((name, index) => ({ name, content: [values[index]!], contextMode: true, contextDocument: index === 0 })) });
+  try {
+    await vi.waitFor(() => expect(fixture.fixture.events().some((event: any) => event.kind === 'user_message' && event.mcpResult === true)).toBe(true), { timeout: 5000 });
+    const file = fixture.file();
+    expect(file.size).toBeGreaterThan(4096);
+    expect(file.size).toBeLessThan(6144);
+    expect(fixture.sends()).toBe(1);
+    expect(fixture.order.filter(item => item === 'send-grant' || item === 'upload' || item === 'send')).toEqual(['upload', 'send-grant', 'send']);
+    const full = await new Promise<string>((resolve, reject) => {
+      const reader = new fixture.fixture.win.FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(file);
+    });
+    const decoded = full.split('```cos-mcp-result\n').slice(1).map(part => JSON.parse(part.split('\n```')[0]!));
+    expect(decoded.map(row => row.name)).toEqual(names);
+    expect(decoded.map(row => row.result)).toEqual(values);
+    const doc = fixture.fixture.win.document;
+    const button = doc.querySelector('.send-button')!;
+    // Native generation must actually be witnessed before an idle row can
+    // count as an answer. Exercise the same Stop/action-bar lifecycle as live.
+    button.classList.add('stop');
+    button.setAttribute('aria-label', 'Stop response');
+    const answer = doc.createElement('model-response');
+    answer.innerHTML = '<message-content><div aria-busy="true" class="markdown">Review complete. Recommended implementation: improve feedback without changing simulation.</div></message-content>';
+    doc.querySelector('main')!.append(answer);
+    fixture.fixture.hook().observe();
+    await fixture.fixture.hook().flush();
+    button.classList.remove('stop');
+    button.setAttribute('aria-label', 'Send');
+    answer.querySelector('[aria-busy]')!.removeAttribute('aria-busy');
+    answer.insertAdjacentHTML('beforeend', canaryCActionBar);
+    fixture.fixture.hook().observe();
+    const realNow = Date.now.bind(Date);
+    const advance = vi.spyOn(fixture.fixture.win.Date, 'now').mockImplementation(() => realNow() + 4_500);
+    try {
+      await vi.waitFor(async () => {
+        fixture.fixture.hook().observe();
+        await fixture.fixture.hook().refreshFiber();
+        await fixture.fixture.hook().flush();
+        expect(fixture.fixture.events().some((event: any) => event.kind === 'assistant_message' && event.final === true && event.text?.includes('Recommended implementation'))).toBe(true);
+        expect(fixture.fixture.events().some((event: any) => event.kind === 'turn_end' && event.outcome === 'completed')).toBe(true);
+      }, { timeout: 5000 });
+    } finally { advance.mockRestore(); }
+    expect(fixture.fixture.bridgeCalls).toHaveLength(4);
+    expect(fixture.sends()).toBe(1);
+  } finally { fixture.stop(); }
+});
+
+it.each(['missing', 'foreign-successor'] as const)('reports unconfirmed Gemini MCP result delivery without replay or false acceptance (%s)', async receiptMode => {
+  const fixture = await startG2ContextDeliveryFixture({ receiptMode,
+    results: [{ name: 'read', content: ['exact recorded result'], contextMode: true }] });
+  let advance: any;
+  try {
+    await vi.waitFor(() => expect(fixture.sends()).toBe(1), { timeout: 5000 });
+    const now = Date.now.bind(Date);
+    advance = vi.spyOn(fixture.fixture.win.Date, 'now').mockImplementation(() => now() + 31_000);
+    await vi.waitFor(async () => {
+      await fixture.fixture.hook().flush();
+      expect(fixture.fixture.events()).toContainEqual(expect.objectContaining({ kind: 'chat_error', recoverable: false,
+        text: expect.stringContaining('native result Send could not be confirmed') }));
+    }, { timeout: 5000 });
+    expect(fixture.fixture.events().some((event: any) => event.kind === 'user_message' && event.mcpResult === true)).toBe(false);
+    await fixture.fixture.hook().dispatchGeminiNativeMcpIfSettledForTest();
+    expect(fixture.fixture.bridgeCalls).toHaveLength(1);
+    expect(fixture.sends()).toBe(1);
+  } finally { advance?.mockRestore(); fixture.stop(); }
 });
 
 it('G2.2 denies scoped delivery before attachment creation and never replays completed tools', async () => {
@@ -5993,9 +6117,9 @@ it('G2.2 drops a refreshed Prime tool catalog if the Gemini document changes bef
   } finally { fixture.stop(); }
 });
 
-it.each(['drop', 'paste'] as const)(
-  'LIVE-B1 uploads a long-text .txt attachment via composer-scoped %s when input-area-v2 mounts zero file inputs',
-  async method => {
+it.each([['drop', 0], ['paste', 0], ['drop', 2], ['paste', 2]] as const)(
+  'LIVE-B1 uploads a long-text .txt attachment via composer-scoped %s with %i compatible file inputs',
+  async (method, inputCount) => {
     const instruction = 'Read the attached long document.';
     const bytes = Buffer.from('Gemini live drop/paste UTF-8 🌱 Tiếng Việt\r\n'.repeat(400));
     const file = {
@@ -6012,6 +6136,7 @@ it.each(['drop', 'paste'] as const)(
       </main>
       <input-area-v2>
         <uploader xapfileselectordropzone></uploader>
+        ${'<input type="file" accept="text/plain">'.repeat(inputCount)}
         <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
         <button class="send-button" aria-label="Send"></button>
       </input-area-v2>`, {
@@ -6035,7 +6160,8 @@ it.each(['drop', 'paste'] as const)(
       clipboardData: any;
       constructor(type: string, init: any = {}) { super(type, init); this.clipboardData = init.clipboardData ?? null; }
     };
-    let receivedName = '', sends = 0;
+    let receivedName = '', sends = 0, inputChanges = 0;
+    host.querySelectorAll('input[type=file]').forEach((input: any) => input.addEventListener('change', () => { inputChanges++; }));
     const mountPreview = (attached: any) => {
       receivedName = attached.name;
       const tile = doc.createElement('uploader-file-preview');
@@ -6086,6 +6212,7 @@ it.each(['drop', 'paste'] as const)(
       expect(res).toEqual({ ok: true });
       expect(receivedName).toBe(file.name);
       expect(sends).toBe(1);
+      expect(inputChanges).toBe(0);
       expect(win.CLF_DOM.uploadFailureReason()).toBeNull();
     } finally { win.__CLF_CONTENT_RECORDER__?.stop(); }
   });
@@ -6325,6 +6452,8 @@ async function startParallelPureReadBatchFixture(options: {
   catalog?: Array<{ surface: string; name: string }>;
   role?: 'prime' | 'worker';
   mcpReply: (message: any, index: number) => any;
+  activityData?: Record<string, unknown>;
+  barrierReply?: (message: any) => any;
 }) {
   let callIndex = 0;
   const catalog = options.catalog ?? Array.from(
@@ -6340,11 +6469,13 @@ async function startParallelPureReadBatchFixture(options: {
         data: { tools: catalog.map(entry => ({ surface: entry.surface, tool: { name: entry.name, inputSchema: { type: 'object' } } })) }
       }),
       mcpReply: (message: any) => options.mcpReply(message, callIndex++),
+      activityData: options.activityData,
+      barrierReply: options.barrierReply,
       resultIntent: async () => ({ ok: true, authorized: true })
     });
   const { win } = fixture;
   win.TextEncoder = TextEncoder;
-  Object.defineProperty(win.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
+  if (!win.crypto.subtle) Object.defineProperty(win.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
   const doc = win.document;
   const host = doc.querySelector('input-area-v2')!;
   const editor = doc.querySelector('.ql-editor')!;
@@ -6406,6 +6537,45 @@ it('binds a suspended Prime worker wait to the ordered Gemini transcript without
   expect(run.sends()).toBe(0);
   run.stop();
 });
+
+it.each(['wake', 'poll'] as const)('delivers the completed native agents wait through the regular activity %s after suspension', async (path) => {
+  const data: Record<string, any> = {};
+  const payload = '```cos-mcp-result\n{"ok":true,"result":"worker done"}\n```';
+  const run = await startParallelPureReadBatchFixture({
+    blocks: [{ surface: 'core', name: 'agents', arguments: { action: 'wait', mode: 'all_terminal' } }],
+    mcpReply: () => ({ ok: true, status: 202, data: { suspended: true, barrierId: 'wait-proof' } }),
+    activityData: data,
+    barrierReply: message => {
+      if (message.type === 'mcp_barrier_delivery_ack') {
+        delete data.pendingMcpBarrier;
+        return { ok: true, status: 200, data: { ok: true, phase: 'completed', consumedMessages: 1 } };
+      }
+      return { ok: true, status: 200, data: { ...data.pendingMcpBarrier, ok: true,
+        result: { ok: true }, authorized: true, canonicalDeliveryText: payload } };
+    }
+  });
+  try {
+    await vi.waitFor(() => expect(run.fixture.bridgeCalls).toHaveLength(1), { timeout: 3000 });
+    expect(run.sends()).toBe(0);
+    run.fixture.hook().setActivityWakeForTest(true);
+    const call = run.fixture.bridgeCalls[0];
+    const before = run.fixture.sent.filter(m => m.type === 'activity').length;
+    data.pendingMcpBarrier = { barrierId: 'wait-proof', agentCommandId: INPUT_ID,
+      phase: 'result_ready', sourceAssistantTurn: call.sourceAssistantTurn };
+    if (path === 'wake') {
+      expect(await run.fixture.runtime({ type: 'clf-activity-wake', conversationId: CONVERSATION })).toEqual({ ok: true });
+    }
+    await vi.waitFor(() => expect(data.pendingMcpBarrier).toBeUndefined(), { timeout: 12000 });
+    expect(run.fixture.sent.filter(m => m.type === 'activity').length).toBeGreaterThan(before);
+    const calls = run.fixture.sent.filter(m => m.type.startsWith('mcp_barrier_'));
+    expect(calls.map(m => m.type)).toEqual(['mcp_barrier_claim', 'mcp_barrier_delivery_intent', 'mcp_barrier_delivery_ack']);
+    expect(calls.at(-1)).toMatchObject({ clicked: true, sent: true,
+      observedPayloadSha256: createHash('sha256').update(payload).digest('hex') });
+    expect(run.sends()).toBe(1);
+    expect(run.text()).toBe(payload);
+    expect(run.fixture.bridgeCalls).toHaveLength(1);
+  } finally { run.stop(); }
+}, 16_000);
 
 it('dispatches 4 contiguous Prime core pure reads concurrently and preserves strict fence order on out-of-order resolution', async () => {
   const resolvers: Array<() => void> = [];

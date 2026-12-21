@@ -5312,6 +5312,7 @@ describe('Red-Team Audit Regression Locks (RT-P0-1 .. RT-P3-3)', () => {
     const intentPath = stateFilePath(rt.dir, GOAL_SEND_INTENTS_STATE);
 
     // 1. `not_loaded` fails closed on `startGoalDraft`, `beginGoalDraft`, and `armGoalSendIntentNow`:
+    expect(await restoreGoalSendIntentsNow()).toMatchObject({ status: 'absent_empty', healthy: true });
     const convGate = 'a102000000000001';
     const sessGate = await createSession({ conversationId: convGate, provider: 'gemini', title: 'P1-2 Gate' });
     await saveConfig({ ...getConfig(), goal: { ...getConfig().goal, enabled: true, mode: 'goal', backend: 'templates' } });

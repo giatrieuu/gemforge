@@ -34,7 +34,7 @@ import type { PluginSnapshot, PluginInstallRequest, PluginConfigPatch } from '..
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { TurnFileChange } from '../main/session/turn-changes.js';
-import type { AppState, Capabilities, CommitFlow, CompanionDiagnostics, Config, Diagnosis, GhostBrowserStatus, LogEntry, OperatorConsumptionReconciliationResult, OperatorRecoverySnapshot, ProjectMemoryView, SessionShiftBriefing, SettingsBackupChoice, SystemQuiescenceStatus, UsageLimitsIpcResponse } from '../shared/types.js';
+import type { AppState, Capabilities, CommitFlow, CompanionDiagnostics, Config, Diagnosis, GhostBrowserStatus, LogEntry, ModelRoutingRecommendation, OperatorConsumptionReconciliationResult, OperatorRecoverySnapshot, ProjectMemoryView, SessionShiftBriefing, SettingsBackupChoice, SystemQuiescenceStatus, TaskRoutingKind, UsageLimitsIpcResponse } from '../shared/types.js';
 import type { SoundCue } from '../shared/sound-cues.js';
 import type { CommitState } from '../shared/project-git.js';
 import type { ScheduledRun } from '../main/scheduled-runs.js';
@@ -304,6 +304,17 @@ const api = {
   attachText: (text: string) => call<InputAttachment>('sessions:attachText', { text }),
   stageLongText: (text: string) => call<InputAttachment>('sessions:stageLongText', { text }),
   getUsage: (fresh = false) => call<UsageOverview>('usage:get', fresh ? { fresh: true } : undefined),
+  recommendModel: (input: {
+    draftText?: string;
+    taskKind?: TaskRoutingKind;
+    role?: 'prime' | 'worker';
+    localSolvable?: boolean;
+    requiresMcpTools?: boolean;
+    hasProject?: boolean;
+    workerDelegation?: boolean;
+    userSelectedModel?: string | null;
+    userSelectedEffort?: string | null;
+  }) => call<ModelRoutingRecommendation>('context:recommendModel', input),
   getUsageLimits: (options?: { fresh?: boolean; slotId?: string | null }) =>
     call<UsageLimitsIpcResponse>('usage:limits', options ?? undefined),
   getRecoverySnapshot: () => call<OperatorRecoverySnapshot>('recovery:snapshot'),
@@ -374,6 +385,8 @@ const api = {
   openSetupBrowser: (browser: 'chrome' | 'edge' | 'brave' | 'firefox', page: 'extensions' | 'chatgpt' | 'gemini') => call<boolean>('browser:setupOpen', { browser, page }),
   startGeminiEnrollment: (tier: GeminiAccountTier, name?: string) =>
     call<{ state: 'cancelled' | 'awaiting-extension'; tier?: GeminiAccountTier; slotId?: string }>('gemini:enrollmentStart', { tier, ...(name ? { name } : {}) }),
+  repairGeminiEnrollment: (slotId: string) =>
+    call<{ state: 'cancelled' | 'awaiting-extension'; tier?: GeminiAccountTier; slotId?: string }>('gemini:enrollmentRepair', { slotId }),
   geminiEnrollmentStatus: () => call<GeminiEnrollmentStatus>('gemini:enrollmentStatus'),
   selectGeminiEnrollment: (slotId: string) => call<GeminiEnrollmentStatus>('gemini:enrollmentSelect', { slotId }),
   setGeminiWorkersPaused: (paused: boolean) =>

@@ -5368,6 +5368,9 @@ select optgroup::legend { padding: 4px 10px 2px; }
 .context-data dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 .context-progress { height: 5px; margin: 16px 8px 10px; overflow: hidden; border-radius: 3px; background: var(--edge); }
 .context-progress span { display: block; width: var(--context-used, 0%); height: 100%; background: var(--accent); }
+.context-section-head { margin: 0 8px 8px; font-size: calc(11px * var(--text-scale, 1)); font-weight: 600; color: var(--soft); letter-spacing: .02em; }
+.context-quota-block { margin: 10px 0 8px; padding-top: 10px; border-top: 1px solid var(--edge); }
+.context-quota-note { margin: 6px 8px 0; font-size: calc(10.5px * var(--text-scale, 1)); line-height: 1.4; }
 .context-action { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 36px; padding: 8px; border: 0; border-radius: 8px; background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
 .context-action:disabled { opacity: .45; cursor: default; }
 .context-action:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

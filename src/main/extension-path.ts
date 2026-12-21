@@ -7,8 +7,7 @@
  * build first mirrors `resources/extension` into the app's stable per-user data directory.
  * That extra hop matters on Linux AppImage: `process.resourcesPath` lives in a temporary
  * mount which disappears when the app exits, while Chrome remembers the exact folder used
- * for Load unpacked. Custom Windows MAIN instead serves the dedicated Gemini companion
- * from its permanent install and leaves the existing shared profile copy alone.
+ * for Load unpacked. Existing copies change only through the companion update gate.
  */
 
 import { createHash } from 'node:crypto';
@@ -19,6 +18,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readdirSync,
   renameSync,
@@ -38,6 +38,7 @@ function extensionFingerprint(root: string): string {
     const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       const relative = relativeDir ? path.posix.join(relativeDir, entry.name) : entry.name;
+      if (!relativeDir && entry.name === MATERIALIZED_FINGERPRINT && entry.isFile()) continue;
       const absolute = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         hash.update(`d\0${relative}\0`);
@@ -85,7 +86,8 @@ function entryKind(target: string): EntryKind {
     if (stat.isDirectory()) return 'directory';
     if (stat.isFile()) return 'file';
     return 'other';
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return 'missing';
   }
 }
@@ -152,136 +154,144 @@ function syncTreeInPlace(source: string, target: string, root = true): void {
   for (const entry of final) publish(entry);
 }
 
-function recoverInterruptedMaterialization(stable: string, stage: string, backup: string): void {
-  // The backup is authoritative over staging: it is the previously published Chrome tree.
-  // Restore its *contents* into the extant root so a document-portal grant to that directory
-  // survives recovery too. Older releases may have moved the directory itself to `.old`; if no
-  // stable directory remains there is no inode left to preserve, so recreating it is unavoidable.
-  if (validExtension(backup)) {
-    if (entryKind(stable) === 'directory') syncTreeInPlace(backup, stable);
-    else {
-      rmSync(stable, { recursive: true, force: true });
-      cpSync(backup, stable, { recursive: true, force: true });
-    }
-    if (validExtension(stable)) {
-      rmSync(backup, { recursive: true, force: true });
-      rmSync(stage, { recursive: true, force: true });
-    }
-    return;
-  }
-
-  // A staged tree is recoverable only after its fingerprint marker was written, which happens
-  // after the recursive copy and manifest validation complete. If a root already exists, keep
-  // its inode and finish publishing into it; a first install has no root/portal grant yet and can
-  // promote the staged directory directly.
-  if (validExtension(stage) && materializedFingerprint(stage) !== null) {
-    if (entryKind(stable) === 'directory') {
-      syncTreeInPlace(stage, stable);
-      if (validExtension(stable)) rmSync(stage, { recursive: true, force: true });
-    } else {
-      rmSync(stable, { recursive: true, force: true });
-      renameSync(stage, stable);
-    }
-    return;
-  }
-
-  if (validExtension(stable)) {
-    rmSync(stage, { recursive: true, force: true });
-    rmSync(backup, { recursive: true, force: true });
-  }
+/** Existing .gemforge-source files hash the whole tree except the root marker itself. */
+function verifiedTree(dir: string): string | null {
+  if (entryKind(dir) !== 'directory' || !validExtension(dir) ||
+      entryKind(path.join(dir, MATERIALIZED_FINGERPRINT)) !== 'file') return null;
+  const marker = materializedFingerprint(dir);
+  return marker && /^[a-f0-9]{64}$/.test(marker) && extensionFingerprint(dir) === marker ? marker : null;
 }
 
 /**
- * Refreshes the Chrome-visible copy transactionally while keeping its pathname stable.
- *
- * Copying package files directly into a folder Chrome already remembers makes an update
- * destructive before it is known-good: a stale destination shape, disk error, or interrupted
- * copy can leave a mixture of two extension versions. Stage and fingerprint the complete source
- * first, and keep a complete rollback copy while synchronizing the published folder in place.
- * Preserving that directory inode is load-bearing for sandboxed Chromium: its document-portal
- * grant can otherwise keep pointing at the renamed/deleted old directory even though the visible
- * pathname is unchanged.
+ * Never inherit a source's completion marker mid-copy. A manifest can be copied
+ * before the scripts. Seal the destination only after both byte inventories
+ * match and the source has not changed during the copy.
+ */
+function copySealedTree(source: string, destination: string, fingerprint: string): void {
+  if (entryKind(destination) !== 'missing') throw new Error('A pending extension tree already exists');
+  const marker = path.join(source, MATERIALIZED_FINGERPRINT);
+  mkdirSync(destination);
+  cpSync(source, destination, {
+    recursive: true, force: false, errorOnExist: true,
+    filter: from => from !== marker
+  });
+  if (!validExtension(destination) || extensionFingerprint(destination) !== fingerprint ||
+      extensionFingerprint(source) !== fingerprint) throw new Error('Extension copy was incomplete or changed');
+  writeFileSync(path.join(destination, MATERIALIZED_FINGERPRINT), fingerprint, { flag: 'wx', encoding: 'utf8', mode: 0o600 });
+}
+
+/** Do not copy, prune, or discard an unsealed or damaged legacy predecessor. */
+function restoreVerifiedBackup(stable: string, backup: string): void {
+  const digest = verifiedTree(backup);
+  if (!digest) throw new Error('Cannot verify the previous extension. Keep all copies for recovery.');
+  const kind = entryKind(stable);
+  if (kind !== 'directory' && kind !== 'missing') throw new Error('Unexpected extension destination');
+  syncTreeInPlace(backup, stable);
+  if (verifiedTree(stable) !== digest) throw new Error('Extension rollback could not be verified');
+}
+
+/**
+ * Only the idle update gate calls this function. Keep the Chrome-visible root
+ * inode for sandboxed Chromium, and retain rollback evidence until the entire
+ * published copy is verified. Ambiguity stops the update rather than choosing
+ * a tree based on timestamps, version labels or manifest presence alone.
  */
 function materializePackagedExtension(bundled: string, stable: string): string | null {
   const stage = `${stable}.new`;
   const backup = `${stable}.old`;
   mkdirSync(path.dirname(stable), { recursive: true });
-  recoverInterruptedMaterialization(stable, stage, backup);
 
-  // The package is the update source, not the only usable copy. If an installed resource is
-  // damaged after a successful earlier materialization, keep exposing the last-known-good stable
-  // folder so Chrome and Finder do not lose a working extension merely because refresh is broken.
-  if (!validExtension(bundled)) return validExtension(stable) ? stable : null;
+  if (entryKind(backup) !== 'missing') {
+    restoreVerifiedBackup(stable, backup);
+    rmSync(stage, { recursive: true, force: true });
+    rmSync(backup, { recursive: true, force: true });
+  }
+  if (!validExtension(bundled)) return null;
   const fingerprint = extensionFingerprint(bundled);
-  if (validExtension(stable) && materializedFingerprint(stable) === fingerprint) return stable;
-  rmSync(stage, { recursive: true, force: true });
-
-  try {
-    cpSync(bundled, stage, { recursive: true, force: true });
-    if (!validExtension(stage)) throw new Error('Staged extension is missing manifest.json');
-    writeFileSync(path.join(stage, MATERIALIZED_FINGERPRINT), fingerprint, { encoding: 'utf8', mode: 0o600 });
-
-    // Only now is the replacement complete. A valid published copy becomes the rollback
-    // authority before any of its children change. Copying rather than renaming is deliberate:
-    // Chrome's document-portal grant must keep referring to the published root inode.
-    rmSync(backup, { recursive: true, force: true });
-    const hadPublishedDirectory = entryKind(stable) === 'directory';
-    const hadValidPublishedCopy = validExtension(stable);
-    if (hadValidPublishedCopy) cpSync(stable, backup, { recursive: true, force: true });
-
-    if (hadPublishedDirectory) {
-      syncTreeInPlace(stage, stable);
-      if (!validExtension(stable) || materializedFingerprint(stable) !== fingerprint)
-        throw new Error('Published extension did not match staged source');
-      rmSync(stage, { recursive: true, force: true });
-    } else {
-      rmSync(stable, { recursive: true, force: true });
-      renameSync(stage, stable);
-    }
-    rmSync(backup, { recursive: true, force: true });
+  const staged = entryKind(stage) !== 'missing';
+  if (staged && verifiedTree(stage) !== fingerprint) return null;
+  if (verifiedTree(stable) === fingerprint) {
+    if (staged) rmSync(stage, { recursive: true, force: true });
     return stable;
+  }
+
+  const live = entryKind(stable);
+  if (live !== 'missing' && (live !== 'directory' || !validExtension(stable))) return null;
+  if (!staged) copySealedTree(bundled, stage, fingerprint);
+  if (live === 'missing') {
+    renameSync(stage, stable);
+    return verifiedTree(stable) === fingerprint ? stable : null;
+  }
+
+  // No rollback on a failed backup copy: the published tree has not been
+  // touched. Preserve the incomplete copy and stop until it can be inspected.
+  const previous = extensionFingerprint(stable);
+  copySealedTree(stable, backup, previous);
+  if (verifiedTree(backup) !== previous || verifiedTree(stage) !== fingerprint) return null;
+  try {
+    syncTreeInPlace(stage, stable);
+    if (verifiedTree(stable) !== fingerprint) throw new Error('Published extension did not match staged source');
   } catch {
-    // Restore a known-good old copy in place when possible. If rollback itself cannot complete,
-    // keep both backup and staged trees for recoverInterruptedMaterialization() on the next start.
-    if (validExtension(backup)) {
-      try {
-        if (entryKind(stable) === 'directory') syncTreeInPlace(backup, stable);
-        else {
-          rmSync(stable, { recursive: true, force: true });
-          cpSync(backup, stable, { recursive: true, force: true });
-        }
-      } catch {
-        return validExtension(stable) ? stable : null;
-      }
+    restoreVerifiedBackup(stable, backup);
+    // Leave both recovery trees in place; the next idle attempt verifies again.
+    return null;
+  }
+  rmSync(stage, { recursive: true, force: true });
+  rmSync(backup, { recursive: true, force: true });
+  return stable;
+}
+
+/** Only a real ENOENT means "first install"; access failures are not a setup grant. */
+function pristineExtensionPath(stable: string): boolean {
+  return [stable, stable + '.new', stable + '.old'].every(target => {
+    try {
+      lstatSync(target);
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT';
     }
-    if (validExtension(stable)) {
-      rmSync(stage, { recursive: true, force: true });
-      rmSync(backup, { recursive: true, force: true });
-    }
-    return validExtension(stable) ? stable : null;
+  });
+}
+
+/**
+ * First run has no extension worker to request /extension/update. Bootstrap on
+ * the explicit Open action only. Never use the updater's destructive recovery
+ * path here, even if an older installation or pending tree appears mid-copy.
+ */
+function bootstrapExtension(bundled: string, stable: string): string {
+  const pending = 'The extension has an unfinished update. Wait for it to finish and retry. Do not load a second copy.';
+  if (!pristineExtensionPath(stable)) throw new Error(pending);
+  const sourceHash = extensionFingerprint(bundled);
+  mkdirSync(path.dirname(stable), { recursive: true });
+  const staging = mkdtempSync(path.join(path.dirname(stable), '.extension-setup-'));
+  try {
+    cpSync(bundled, staging, { recursive: true });
+    if (!validExtension(staging) || extensionFingerprint(staging) !== sourceHash)
+      throw new Error('Could not verify the extension copy. Retry opening the folder.');
+    writeFileSync(path.join(staging, MATERIALIZED_FINGERPRINT), sourceHash, { encoding: 'utf8', mode: 0o600 });
+    if (!pristineExtensionPath(stable)) throw new Error(pending);
+    renameSync(staging, stable);
+    return stable;
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    throw error;
   }
 }
 
 /**
- * The folder to open for chrome://extensions → Load unpacked, or null if it is missing.
- *
- * Packaged first: in an installed build the source tree is not present at all, and in a
- * dev run process.resourcesPath points into Electron's own resources, where there is no
- * extension folder — so the checkout path is what answers there.
+ * Settings reads this on paint. Return the published path, or the intended
+ * first-install path so the Open button can stay enabled, without publishing,
+ * recovering, or deleting anything. Only explicit setup may bootstrap a
+ * pristine destination. An existing copy is refreshed by the idle gate only.
  */
-export function extensionDir(): string | null {
+export function extensionDir(request: 'inspect' | 'setup' = 'inspect'): string | null {
   if (app.isPackaged) {
     const bundled = path.join(process.resourcesPath, 'extension');
     if (preservesSharedExtension()) return validExtension(bundled) ? bundled : null;
     const stable = path.join(app.getPath('userData'), 'extension');
-    try {
-      return materializePackagedExtension(bundled, stable);
-    } catch {
-      // Fingerprinting itself can fail if the packaged resource is damaged. A previously
-      // materialized extension remains useful and must not be hidden merely because the update
-      // source is unreadable.
-      return validExtension(stable) ? stable : null;
-    }
+    if (validExtension(stable)) return stable;
+    if (!validExtension(bundled)) return null;
+    return request === 'setup' ? bootstrapExtension(bundled, stable) : stable;
   }
 
   const candidates = [
@@ -298,8 +308,7 @@ export function extensionDir(): string | null {
 /**
  * The folder this app shipped the extension in, without materializing anything.
  *
- * `extensionDir()` cannot answer this: in a packaged app it materializes the folder as a side
- * effect, which is right for "where should Chrome load it from" and wrong for "what did I ship".
+ * A published folder can be older than the bundle while a worker is busy. Read the package first.
  * Each root is read where it is used, because `process.resourcesPath` is undefined outside
  * Electron and must not stop the other candidates from answering.
  */
@@ -391,6 +400,12 @@ export function extensionUpdateOffer(running: string | null): { build: string } 
 export function prepareExtensionUpdate(running: string | null): { build: string; ready: boolean } | null {
   const offer = extensionUpdateOffer(running);
   if (!offer) return null;
-  try { extensionDir(); } catch { /* reported as not ready below */ }
+  try {
+    const bundled = path.join(process.resourcesPath, 'extension');
+    const stable = path.join(app.getPath('userData'), 'extension');
+    if (materializePackagedExtension(bundled, stable) !== stable) return { build: offer.build, ready: false };
+  } catch {
+    return { build: offer.build, ready: false };
+  }
   return { build: offer.build, ready: materializedExtensionBuild() === offer.build };
 }

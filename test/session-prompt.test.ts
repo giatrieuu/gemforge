@@ -30,7 +30,7 @@ it('reads a frame the page escaped, and keeps an authored backslash literal', ()
 
   // Exactly what the composer does: every ASCII punctuation mark and every newline.
   const escaped = framed.replace(/([!-/:-@[-`{-~])/g, '\\$1').replace(/\n/g, '\\\n');
-  expect(escaped).toContain('\\[\\[COS\\_CONTEXT\\:');
+  expect(escaped).toContain('\\[\\[GF\\_CONTEXT\\:');
   expect(userPromptText(escaped)).toBe('write me a plugin\n\nsecond line');
 
   // The tolerant read is a second attempt, never the first: a prompt that really contains a

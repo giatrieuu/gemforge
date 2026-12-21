@@ -5,11 +5,13 @@ import { registerPlanTool } from './plan-tool.js';
 import { registerUserRequestTools } from './user-request-tools.js';
 import { currentGeminiDocumentChildAuthorized, currentGeminiDocumentRead, currentGeminiDocumentRequest, goalWorkerChat, imageExportCapable } from '../bridge.js';
 import { getGeminiPrimeExecGuard } from './gemini-prime-exec-guard.js';
-import { inboundIsLocalBridge } from './inbound.js';
+import { inboundIsLocalBridge, inboundProviderRequest } from './inbound.js';
 import { exportImage, ImageExportError } from '../image-export.js';
 import { awaitRequestCorrelation } from '../session/correlation.js';
 import { announceSessionFinish, sessionFinishDeadline } from '../session/finish.js';
-import { getConfig } from '../config.js';
+import { getConfig, effectiveCapabilities } from '../config.js';
+import { retrieveProjectEvidence } from '../project-evidence.js';
+import { restoreRangeWire } from '../project-evidence-codec.js';
 import { isAdmissionsPaused } from '../admission-fence.js';
 import { createHash } from 'node:crypto';
 import { checkAutomaticSend } from '../send-check.js';
@@ -55,7 +57,8 @@ import { commandHasSameArguments, evaluateCommandAllowlist } from '../../shared/
 import type { AgentInfo, FileChange, SessionSummary } from '../../shared/session.js';
 import { REASONING_EFFORTS } from '../../shared/session.js';
 import { normalizeChatProvider } from '../../shared/chat-provider.js';
-import { DEFAULT_EXCLUDES, MAX_CONTENT_FILE_BYTES, globToRegExp, search, searchOneFile } from '../search.js';
+import { GPT_WORKER_FINAL_INSTRUCTION } from '../../shared/worker-brief.js';
+import { DEFAULT_EXCLUDES, MAX_CONTENT_FILE_BYTES, globToRegExp, search, searchOneFile, searchLineDigest, type SearchHit } from '../search.js';
 import {
   ApplyPatchError,
   PatchParseError,
@@ -174,12 +177,32 @@ import {
 } from './call-context.js';
 import {
   awaitFreshCallOrigin,
-  recordAgentMessage
+  captureRecordingContext,
+  noteProvenChatgptWorkerFinish,
+  recordAgentMessage,
+  REQUEST_ID_GRACE_MS,
+  resolveProvenChatgptWorkerCaller
 } from '../session/recorder.js';
 import { findSessionByConversation, getSession, peekCachedSessionSummary, readRecentEvents } from '../session/store.js';
-import { currentToolContextReference, EXPANDED_LONG_TEXT_CHUNK_CHARS, recordedLongTextChunk, recordedToolContextOriginal } from '../session/input-history.js';
+import { currentToolContextReference, EXPANDED_LONG_TEXT_CHUNK_CHARS, GEMINI_CONTEXT_PAGE_ENVELOPE_LIMIT, recordedLongTextChunk, recordedToolContextOriginal } from '../session/input-history.js';
 import { inspectContextOriginal } from '../session/context-inspection.js';
-import { conversationReadLedger } from '../session/local-intelligence.js';
+import { conversationReadLedger, summarizeExecCommandOutput } from '../session/local-intelligence.js';
+import {
+  buildReadLedgerScopeKey,
+  getContextEngineTelemetry,
+  LEGACY_DEFAULT_EVIDENCE_BYTES,
+  recordContextSavings,
+  resolveAdaptiveContextBudget,
+  selectContextFastPath,
+  sharedArtifactCacheEnabled,
+  sharedInToolExecSummaryEnabledFor,
+  sharedProjectEvidenceEnabled,
+  sharedReadLedgerEnabledFor,
+  unifiedContextEngineEnabled,
+  type ContextFastPath,
+  type ContextRole
+} from '../context-engine.js';
+import { getCachedAgyStatus } from '../agy.js';
 import { requestCorrelation } from '../session/correlation.js';
 import {
   adoptAgent,
@@ -431,12 +454,26 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             typeof caller.conversationId === 'string' && caller.conversationId.length > 0
               ? caller.conversationId
               : null;
+          const normalizedRequestId =
+            typeof caller.requestId === 'string' && caller.requestId.trim().length >= 8
+              ? caller.requestId.trim()
+              : null;
+          const requestLedgerKey = normalizedRequestId ? `request:${normalizedRequestId}` : null;
           const isExecNested = Boolean(
             caller.requestId &&
             (getGeminiPrimeExecGuard(caller.requestId) !== null || requestCorrelation(caller.requestId)?.tool === 'exec')
           );
           let callerSession: SessionSummary | null = null;
-          if (getConfig().ui.geminiContextMode === true && conversationId !== null && !isExecNested) {
+          const liveConfig = getConfig();
+          const unifiedEngineOn = unifiedContextEngineEnabled(liveConfig);
+          const rootSignature = ctx.roots.map(r => `${r.name}:${r.path}`).join(',');
+          const usingRequestScopedLedger = conversationId === null && unifiedEngineOn && requestLedgerKey !== null && !isExecNested;
+          const ledgerKey = conversationId ?? (usingRequestScopedLedger ? requestLedgerKey : null);
+          const mayUseReadLedger =
+            (liveConfig.ui.geminiContextMode === true || unifiedEngineOn) &&
+            ledgerKey !== null &&
+            !isExecNested;
+          if (mayUseReadLedger && conversationId !== null) {
             if (typeof caller.sessionId === 'string' && caller.sessionId.length > 0) {
               callerSession =
                 peekCachedSessionSummary(caller.sessionId) ??
@@ -445,12 +482,47 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               callerSession = await findSessionByConversation(conversationId).catch(() => null);
             }
           }
-          const useReadLedger =
-            getConfig().ui.geminiContextMode === true &&
+          const callerRole: ContextRole = callerSession?.origin?.kind === 'worker' ? 'worker' : 'prime';
+          const ledgerPolicy = callerSession
+            ? sharedReadLedgerEnabledFor(liveConfig, callerSession.provider, callerRole)
+            : usingRequestScopedLedger
+              ? sharedReadLedgerEnabledFor(liveConfig, 'chatgpt', 'prime')
+              : { enabled: false, ranged: false, unifiedRecovery: false };
+          const useReadLedger = mayUseReadLedger && ledgerPolicy.enabled;
+          const requestScopedKeyString =
+            normalizedRequestId !== null
+              ? buildReadLedgerScopeKey({
+                  projectId: null,
+                  contextProjectEpoch: null,
+                  projectLock: liveConfig.ui.projectLock === true,
+                  rootSignature: `req:${normalizedRequestId}|${rootSignature}`
+                })
+              : undefined;
+          const readLedgerScopeKey = useReadLedger
+            ? callerSession
+              ? buildReadLedgerScopeKey({
+                  projectId: callerSession.projectId ?? null,
+                  contextProjectEpoch: callerSession.contextProjectEpoch ?? null,
+                  projectLock: liveConfig.ui.projectLock === true,
+                  rootSignature
+                })
+              : usingRequestScopedLedger
+                ? requestScopedKeyString
+                : undefined
+            : undefined;
+          // If Call #1 ran before page evidence bound `conversationId` (stored under `request:<id>`)
+          // and Call #2 of the SAME `requestId` arrives after exact correlation proves ownership,
+          // allow checking the exact same-request bucket strictly when `requestCorrelation` matches.
+          const canBridgeFromSameRequestLedger = Boolean(
+            useReadLedger &&
             conversationId !== null &&
-            !isExecNested &&
-            callerSession !== null &&
-            normalizeChatProvider(callerSession.provider) === 'gemini';
+            normalizedRequestId !== null &&
+            requestLedgerKey !== null &&
+            requestScopedKeyString !== undefined &&
+            requestCorrelation(normalizedRequestId)?.conversationId === conversationId
+          );
+          const readLedgerTurnNumber = callerSession ? callerSession.userMessages : undefined;
+          const readLedgerTokensEst = callerSession ? callerSession.estimatedTokens : undefined;
           const pendingLedgerRecords: Array<Parameters<typeof conversationReadLedger.recordFileRead>[1]> = [];
           const isSingleUnrestrictedRequest =
             targets.length === 1 && paths.length === 1 && !ranged && !targets[0]?.range && !hasGlob(paths[0]!);
@@ -488,7 +560,9 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
                       imageBytes: 0,
                       mode: readMode,
                       deferLearn: true,
-                      collectLedgerMeta: useReadLedger
+                      collectLedgerMeta: useReadLedger,
+                      collectRangedLedgerMeta: ledgerPolicy.ranged,
+                      useOutlineArtifactCache: sharedArtifactCacheEnabled(liveConfig)
                     });
                     preloaded[index] = { ok: true, requestedMaxBytes: preloadCap, section };
                     preloadedBytes += section.bytes;
@@ -531,7 +605,9 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
                   maxBytes: allowedBytes,
                   imageBytes: allowedImageBytes,
                   mode: readMode,
-                  collectLedgerMeta: useReadLedger
+                  collectLedgerMeta: useReadLedger,
+                  collectRangedLedgerMeta: ledgerPolicy.ranged,
+                  useOutlineArtifactCache: sharedArtifactCacheEnabled(liveConfig)
                 });
               }
               if (section.learned) await learnWorkspace(section.learned);
@@ -539,8 +615,8 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               let deliveredBytes = section.bytes;
               const meta = section.readLedgerMeta;
               const skipLedgerForLogOutline = Boolean(isSingleUnrestrictedRequest && section.contextFile);
-              if (useReadLedger && conversationId && meta && !skipLedgerForLogOutline) {
-                const match = conversationReadLedger.checkRepeatedFileRead(conversationId, {
+              if (useReadLedger && ledgerKey && meta && !skipLedgerForLogOutline) {
+                const checkQuery = {
                   realPath: meta.realPath,
                   virtualPath: meta.virtualPath,
                   sha256: meta.sha256,
@@ -548,15 +624,62 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
                   totalLines: meta.totalLines,
                   startLine: meta.startLine,
                   endLine: meta.endLine,
-                  currentText: meta.rawTextIfSmall
+                  currentText: meta.rawTextIfSmall,
+                  ...(readLedgerScopeKey !== undefined ? { scopeKey: readLedgerScopeKey } : {}),
+                  ...(readLedgerTurnNumber !== undefined ? { turnNumber: readLedgerTurnNumber } : {}),
+                  ...(readLedgerTokensEst !== undefined ? { contextTokensEst: readLedgerTokensEst } : {}),
+                  ...(ledgerPolicy.unifiedRecovery ? { recoverOnRepeatedReceipt: true } : {})
+                };
+                let match = conversationReadLedger.checkRepeatedFileRead(ledgerKey, checkQuery);
+                let matchedFromRequestBridge = false;
+                if (!match && canBridgeFromSameRequestLedger && requestLedgerKey && requestScopedKeyString) {
+                  match = conversationReadLedger.checkRepeatedFileRead(requestLedgerKey, {
+                    ...checkQuery,
+                    scopeKey: requestScopedKeyString
+                  });
+                  matchedFromRequestBridge = match !== null;
+                }
+                const readFastPath = selectContextFastPath({
+                  knownFilePath: true,
+                  repeatedUnchanged: match?.kind === 'unchanged',
+                  smallKnownEdit: match?.kind === 'delta',
+                  singleFunctionOrRange: Boolean(target.range || start_line !== undefined || end_line !== undefined)
                 });
-                if (match?.kind === 'unchanged') {
+                const savingsProvider = callerSession?.provider ?? (usingRequestScopedLedger ? 'chatgpt' : null);
+                if (readFastPath === 'validated_receipt' && match?.kind === 'unchanged') {
+                  const beforeBytes = deliveredBytes;
                   deliveredText = match.receiptText;
                   deliveredBytes = Buffer.byteLength(deliveredText, 'utf8');
+                  if (unifiedEngineOn) {
+                    recordContextSavings({ beforeBytes, afterBytes: deliveredBytes, fastPath: true, fastPathRoute: readFastPath, provider: savingsProvider });
+                  }
+                  if (matchedFromRequestBridge && conversationId) {
+                    // Promote verified same-request evidence into the now-proven conversation ledger.
+                    pendingLedgerRecords.push({
+                      realPath: meta.realPath,
+                      virtualPath: meta.virtualPath,
+                      sha256: meta.sha256,
+                      size: meta.size,
+                      totalLines: meta.totalLines,
+                      startLine: meta.startLine,
+                      endLine: meta.endLine,
+                      callId: caller.requestId ?? null,
+                      textIfSmall: meta.rawTextIfSmall,
+                      ...(readLedgerScopeKey !== undefined ? { scopeKey: readLedgerScopeKey } : {}),
+                      ...(readLedgerTurnNumber !== undefined ? { turnNumber: readLedgerTurnNumber } : {}),
+                      ...(readLedgerTokensEst !== undefined ? { contextTokensEst: readLedgerTokensEst } : {})
+                    });
+                  }
                 } else {
-                  if (match?.kind === 'delta') {
+                  if (readFastPath === 'compact_diff' && match?.kind === 'delta') {
+                    const beforeBytes = deliveredBytes;
                     deliveredText = match.unifiedDiffText;
                     deliveredBytes = Buffer.byteLength(deliveredText, 'utf8');
+                    if (unifiedEngineOn) {
+                      recordContextSavings({ beforeBytes, afterBytes: deliveredBytes, fastPath: true, fastPathRoute: readFastPath, provider: savingsProvider });
+                    }
+                  } else if (unifiedEngineOn) {
+                    recordContextSavings({ beforeBytes: deliveredBytes, afterBytes: deliveredBytes, fastPath: true, fastPathRoute: readFastPath, provider: savingsProvider });
                   }
                   pendingLedgerRecords.push({
                     realPath: meta.realPath,
@@ -567,7 +690,10 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
                     startLine: meta.startLine,
                     endLine: meta.endLine,
                     callId: caller.requestId ?? null,
-                    textIfSmall: meta.rawTextIfSmall
+                    textIfSmall: meta.rawTextIfSmall,
+                    ...(readLedgerScopeKey !== undefined ? { scopeKey: readLedgerScopeKey } : {}),
+                    ...(readLedgerTurnNumber !== undefined ? { turnNumber: readLedgerTurnNumber } : {}),
+                    ...(readLedgerTokensEst !== undefined ? { contextTokensEst: readLedgerTokensEst } : {})
                   });
                 }
               }
@@ -591,13 +717,13 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
 
           if (
             useReadLedger &&
-            conversationId &&
+            ledgerKey &&
             !currentSignal()?.aborted &&
-            failures === 0 &&
+            (failures === 0 || ledgerPolicy.unifiedRecovery) &&
             pendingLedgerRecords.length > 0
           ) {
             for (const record of pendingLedgerRecords) {
-              conversationReadLedger.recordFileRead(conversationId, record);
+              conversationReadLedger.recordFileRead(ledgerKey, record);
             }
           }
 
@@ -823,6 +949,89 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           const multiQueries = uniquePatterns.length > 1 ? uniquePatterns : undefined;
           const limit = Math.min(500, Math.max(1, Math.floor(max_results ?? 50)));
           const deadline = Date.now() + 10_000;
+          // Reuse the existing permission, path, cancellation and delivery route.
+          // This flag adds no search authority and is never a persistent index.
+          const admissionConfig = getConfig();
+          const deterministic = admissionConfig.ui.projectIntelligenceV1 === true && mode === 'content';
+          const admissionAuthority = deterministic ? JSON.stringify({
+            roots: admissionConfig.roots, search: admissionConfig.capabilities.search,
+            projectLock: admissionConfig.ui.projectLock, enabled: admissionConfig.ui.projectIntelligenceV1,
+            rootsAtCall: ctx.roots
+          }) : '';
+          const checkSearchAuthority = (): void => {
+            currentSignal()?.throwIfAborted();
+            const live = getConfig();
+            if (live !== admissionConfig || !ctx.caps.search || !live.capabilities.search ||
+                JSON.stringify({ roots: live.roots, search: live.capabilities.search,
+                  projectLock: live.ui.projectLock, enabled: live.ui.projectIntelligenceV1,
+                  rootsAtCall: ctx.roots }) !== admissionAuthority) {
+              throw new SandboxError('SEARCH_SCOPE_CHANGED: settings changed while searching; retry under the current permissions.');
+            }
+          };
+          const recheckLocalScope = async (virtual: string, real: string): Promise<void> => {
+            checkSearchAuthority();
+            const current = await resolveIn(ctx.roots, virtual, { access: 'read', remote: true, learn: false });
+            if (current.root.remote || current.real !== real) {
+              throw new SandboxError('SEARCH_SCOPE_CHANGED: search scope changed; retry under the current permissions.');
+            }
+            checkSearchAuthority();
+          };
+          // Search is discovery, not a full-file snapshot or grouped read envelope.
+          // Revalidate exact returned logical lines against a bounded current read.
+          // No retained witness, metadata-only freshness, or new access grant.
+          const verifyLocalHits = async (virtual: string, real: string, hits: SearchHit[], single = false): Promise<void> => {
+            await recheckLocalScope(virtual, real);
+            const groups = new Map<string, SearchHit[]>();
+            for (const hit of hits) {
+              const group = groups.get(hit.path) ?? [];
+              group.push(hit);
+              groups.set(hit.path, group);
+            }
+            for (const [file, group] of groups) {
+              checkSearchAuthority();
+              if (Date.now() >= deadline) throw new SandboxError('SEARCH_EVIDENCE_UNVERIFIED: validation budget expired; narrow the search.');
+              if (single ? file !== virtual : !file.startsWith(virtual + '/')) {
+                throw new SandboxError('SEARCH_EVIDENCE_INVALID: unexpected result path.');
+              }
+              const expected = single ? real : nodePath.join(real, file.slice(virtual.length + 1));
+              await recheckLocalScope(file, expected);
+              let lines: string[];
+              try {
+                const handle = await fs.open(expected, 'r');
+                try {
+                  const before = await handle.stat();
+                  if (!before.isFile() || before.size > MAX_CONTENT_FILE_BYTES) throw new Error('size');
+                  const buffer = Buffer.alloc(before.size + 1);
+                  let offset = 0;
+                  while (offset < buffer.length) {
+                    checkSearchAuthority();
+                    const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+                    if (!bytesRead) break;
+                    offset += bytesRead;
+                  }
+                  const after = await handle.stat();
+                  if (offset !== before.size || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) throw new Error('changed');
+                  const data = buffer.subarray(0, offset);
+                  const encoding = data[0] === 0xff && data[1] === 0xfe ? 'utf-16le' :
+                    data[0] === 0xfe && data[1] === 0xff ? 'utf-16be' : 'utf-8';
+                  lines = new TextDecoder(encoding, { fatal: true }).decode(data).split('\n').map(line => line.replace(/\r$/, ''));
+                } finally {
+                  await handle.close();
+                }
+              } catch {
+                checkSearchAuthority();
+                throw new SandboxError('SEARCH_EVIDENCE_UNVERIFIED: a matched file could not be verified; retry with read.');
+              }
+              for (const hit of group) {
+                const line = hit.line === undefined ? undefined : lines[hit.line - 1];
+                if (line === undefined || !hit.lineDigest || searchLineDigest(line) !== hit.lineDigest) {
+                  throw new SandboxError('SEARCH_EVIDENCE_CHANGED: a matched line changed; retry under current source.');
+                }
+              }
+              await recheckLocalScope(file, expected);
+            }
+            await recheckLocalScope(virtual, real);
+          };
           const scopes: Array<{ real: string; virtual: string; server?: ProjectFs }> = [];
           /** Server folders a search over every folder could not reach; the rest is still searched. */
           const unreachable: string[] = [];
@@ -846,8 +1055,10 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
                 regex: regex === true,
                 maxResults: limit,
                 deadline,
+                ...(deterministic && !server ? { deterministic: true, signal: currentSignal() } : {}),
                 ...(server ? { server } : {})
               });
+              if (deterministic && !server) await verifyLocalHits(resolved.virtual, resolved.real, outcome.hits, true);
               const hits = outcome.hits.map((hit) =>
                 hit.line === undefined ? hit.path : `${hit.path}:${hit.line}: ${hit.text}`
               );
@@ -858,7 +1069,8 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
                     'Narrow it with read start_line/end_line, or use exec_command when command execution is available.'
                 );
               }
-              return ok(hits.length === 0 ? 'No matches' : `${hits.length} matches\n${hits.join('\n')}`);
+              const incomplete = deterministic && !server && outcome.truncated ? `\ntruncated: ${outcome.stoppedBecause}` : '';
+              return ok((hits.length === 0 ? 'No matches' : `${hits.length} matches\n${hits.join('\n')}`) + incomplete);
             }
             if (!isDirectory) return fail(`${resolved.virtual} is not a regular file or folder`);
             scopes.push({ real: resolved.real, virtual: resolved.virtual, ...(server ? { server } : {}) });
@@ -873,24 +1085,53 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               scopes.push({ real: resolved.real, virtual: resolved.virtual, ...(resolved.root.remote ? { server: fsForRoot(resolved.root) } : {}) });
             }
           } else {
-            for (const root of ctx.roots) {
-              currentSignal()?.throwIfAborted();
-              if (root.remote) {
+            const ws = await currentWorkspace();
+            if (ws?.virtual) {
+              try {
+                const resolved = await resolvePath(ctx.roots, ws.virtual, { remote: true });
+                scopes.push({
+                  real: resolved.real,
+                  virtual: resolved.virtual,
+                  ...(resolved.root.remote ? { server: fsForRoot(resolved.root) } : {})
+                });
+              } catch {
+                // Fall back to approved roots below if the remembered workspace is no longer available.
+              }
+            }
+            if (scopes.length === 0) {
+              for (const root of ctx.roots) {
+                currentSignal()?.throwIfAborted();
+                if (root.remote) {
+                  try {
+                    const resolved = await resolvePath(ctx.roots, `/${root.name}`, { remote: true });
+                    scopes.push({ real: resolved.real, virtual: resolved.virtual, server: fsForRoot(root) });
+                  } catch (error) {
+                    unreachable.push(`/${root.name} (${friendlyError(error)})`);
+                  }
+                  continue;
+                }
                 try {
-                  const resolved = await resolvePath(ctx.roots, `/${root.name}`, { remote: true });
-                  scopes.push({ real: resolved.real, virtual: resolved.virtual, server: fsForRoot(root) });
+                  const resolved = await resolvePath(ctx.roots, `/${root.name}`);
+                  scopes.push({ real: resolved.real, virtual: resolved.virtual });
                 } catch (error) {
                   unreachable.push(`/${root.name} (${friendlyError(error)})`);
                 }
-                continue;
               }
-              const resolved = await resolvePath(ctx.roots, `/${root.name}`);
-              scopes.push({ real: resolved.real, virtual: resolved.virtual });
             }
           }
-          if (scopes.length === 0) return fail('No folders are approved');
+          if (scopes.length === 0) {
+            return fail(
+              unreachable.length > 0
+                ? `No approved folders could be searched: ${unreachable.join('; ')}`
+                : 'No folders are approved'
+            );
+          }
+          if (deterministic && scopes.every(scope => !scope.server)) {
+            scopes.sort((a, b) => a.virtual < b.virtual ? -1 : a.virtual > b.virtual ? 1 : 0);
+          }
 
           const hits: string[] = [];
+          const localWitnesses: Array<{ scope: typeof scopes[number]; hits: SearchHit[] }> = [];
           const stopReasons = new Set<string>();
           let scanned = 0;
           let elapsedMs = 0;
@@ -913,6 +1154,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               regex: regex === true,
               maxResults: limit - hits.length,
               deadline,
+              ...(deterministic && !scope.server ? { deterministic: true, signal: currentSignal() } : {}),
               ...(scope.server ? { server: scope.server } : {})
             };
             let outcome;
@@ -929,9 +1171,16 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             scanned += outcome.filesScanned;
             elapsedMs += outcome.elapsedMs;
             if (outcome.stoppedBecause) stopReasons.add(outcome.stoppedBecause);
+            if (deterministic && !scope.server) localWitnesses.push({ scope, hits: outcome.hits });
             for (const hit of outcome.hits) {
               hits.push(hit.line === undefined ? hit.path : `${hit.path}:${hit.line}: ${hit.text}`);
             }
+          }
+          if (deterministic) {
+            for (const { scope, hits: witnessed } of localWitnesses) {
+              await verifyLocalHits(scope.virtual, scope.real, witnessed);
+            }
+            checkSearchAuthority();
           }
           noteCount(hits.length);
           const reason = stopReasons.size > 0 ? `\ntruncated: ${[...stopReasons].join(',')}` : '';
@@ -942,6 +1191,182 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           return ok(`${hits.length} matches\n${hits.join('\n')}${meta}`);
         })
     );
+  }
+
+  // Explicit grouped retrieval; the raw find/read wire formats remain unchanged.
+  if (sharedProjectEvidenceEnabled(getConfig()) && exposedCaps.read && exposedCaps.search) {
+    reg.register('project_evidence', toolDeclaration('project_evidence', () => ({
+      description: 'Retrieve bounded, ranked, exact source ranges for a symptom or symbol inside this chat’s approved local project. Includes dependency evidence, adaptive intent budgeting, and explicit coverage limits. Use ordinary read for omitted ranges. Echo the receipt only when the previous evidence is still available in this conversation.',
+      inputSchema: z.object({
+        path: z.string().min(1).max(1024),
+        query: z.string().trim().min(1).max(2048),
+        symbol: z.string().regex(/^[A-Za-z_$][\w$]*$/).max(128).optional().describe('Optional single-identifier exact mode; omit when querying multiple symbols/terms together.'),
+        intent: z.enum(['debug','lookup','dependency','review','inspect','verification','refactor','handoff','edit']).default('inspect'),
+        max_bytes: z.number().int().min(512).max(131072).optional(),
+        known_receipt: z.string().regex(/^[a-f0-9]{64}$/).optional()
+      }).strict(),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+    })), async args => guard('project_evidence', async () => {
+      const call=currentCall(), caller=call?.caller, config=getConfig(), live=effectiveCapabilities(config);
+      if (!call || !caller?.sessionId || !caller.conversationId || !sharedProjectEvidenceEnabled(config) || !caps.read || !caps.search || !live.read || !live.search)
+        return fail('EVIDENCE_SCOPE_DENIED: exact conversation, read and search permission required.');
+      const sessionId=caller.sessionId, conversationId=caller.conversationId;
+      const session=await getSession(sessionId);
+      if(!session || session.conversationId!==conversationId || !session.projectId)
+        return fail('EVIDENCE_SCOPE_DENIED: select an approved local project in this conversation.');
+      const isWorker=session.origin?.kind==='worker';
+      const unifiedOn=unifiedContextEngineEnabled(config);
+      const role:ContextRole=isWorker?'worker':'prime';
+      const binding={projectId:session.projectId,conversationId:session.conversationId,contextProjectEpoch:session.contextProjectEpoch};
+      const project=await getSessionProject(sessionId,binding);
+      if(!project)return fail('EVIDENCE_SCOPE_DENIED: project unavailable.');
+      // When a Worker operates in an allocated Git worktree under Unified Context Engine,
+      // allow bounded retrieval inside that authorized worktree in addition to its bound project.
+      const workerWs=isWorker&&unifiedOn?currentWorkspace():null;
+      const allowedRoots=[project.real,...(workerWs&&workerWs.real&&workerWs.real!==project.real?[workerWs.real]:[])];
+      const snapshot=JSON.stringify({roots:config.roots,caps:live,ui:config.ui});
+      const signal=currentSignal();
+      const checkLight=()=>{
+        signal?.throwIfAborted();
+        const now=getConfig();
+        if(call.caller.sessionId!==sessionId || call.caller.conversationId!==conversationId ||
+          (now!==config && JSON.stringify({roots:now.roots,caps:effectiveCapabilities(now),ui:now.ui})!==snapshot))
+          throw new SandboxError('EVIDENCE_SCOPE_CHANGED: caller or permissions changed.');
+      };
+      const check=async()=>{
+        checkLight();
+        const bound=await getSessionProject(sessionId,binding);
+        if(!bound || bound.real!==project.real || bound.virtual!==project.virtual)
+          throw new SandboxError('EVIDENCE_SCOPE_CHANGED: project binding changed.');
+        checkLight();
+      };
+      const root=await resolveIn(ctx.roots,args.path,{access:'read',learn:false});
+      const inside=(real:string)=>allowedRoots.some(base=>{
+        const rel=nodePath.relative(base,real);
+        return rel===''||(!nodePath.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+nodePath.sep));
+      });
+      if(root.root.remote || !inside(root.real) || !(await fs.stat(root.real)).isDirectory())
+        return fail('EVIDENCE_SCOPE_DENIED: path must be a directory inside the local bound project.');
+      const resolve=async(virtual:string)=>{
+        checkLight();
+        const exactOpts=allowedRoots.length===1?{exactProjectRead:{sessionId,binding,project}}:{};
+        const resolved=await resolveIn(ctx.roots,virtual,{access:'read',learn:false,...exactOpts});
+        if(resolved.root.remote||!inside(resolved.real))throw new SandboxError('EVIDENCE_SCOPE_DENIED: path outside bound project.');
+        checkLight();return resolved.real;
+      };
+      const budget=resolveAdaptiveContextBudget(args.intent,role,args.max_bytes,{
+        adaptiveEnabled:unifiedOn,
+        hasSymbol:Boolean(args.symbol)
+      });
+      const initialFastPath:ContextFastPath=selectContextFastPath({
+        exactSymbol:Boolean(args.symbol),
+        multiFileDebug:args.intent==='debug'||args.intent==='dependency'||args.intent==='refactor'
+      });
+      const scopeKey=unifiedOn?buildReadLedgerScopeKey({
+        projectId:session.projectId,
+        contextProjectEpoch:session.contextProjectEpoch??null,
+        projectLock:config.ui.projectLock===true,
+        rootSignature:ctx.roots.map(r=>`${r.name}:${r.path}`).join(',')
+      }):undefined;
+      try {
+        let effectiveMaxBytes=budget.maxBytes;
+        let recovered=false;
+        let activeFastPath:ContextFastPath=initialFastPath;
+        let tx;
+        try {
+          tx=await retrieveProjectEvidence({
+            query:args.query,
+            symbol:args.symbol,
+            intent:args.intent,
+            maxBytes:effectiveMaxBytes,
+            ...(unifiedOn?{
+              radius:budget.radius,
+              seedLimit:budget.seedLimit,
+              useArtifactCache:sharedArtifactCacheEnabled(config),
+              fastPath:initialFastPath,
+              compoundIdentifiers:true
+            }:{})
+          },{rootVirtual:root.virtual,rootReal:root.real,check,resolve,signal});
+        } catch(firstErr) {
+          const firstMsg=firstErr instanceof Error?firstErr.message:'';
+          if(
+            unifiedOn &&
+            args.max_bytes===undefined &&
+            firstMsg.startsWith('EVIDENCE_OUTPUT_BUDGET') &&
+            effectiveMaxBytes<LEGACY_DEFAULT_EVIDENCE_BYTES
+          ){
+            const recoveryBudget=resolveAdaptiveContextBudget(args.intent,role,LEGACY_DEFAULT_EVIDENCE_BYTES,{
+              adaptiveEnabled:false,
+              hasSymbol:Boolean(args.symbol)
+            });
+            effectiveMaxBytes=recoveryBudget.maxBytes;
+            recovered=true;
+            activeFastPath=selectContextFastPath({missingEvidence:true});
+            tx=await retrieveProjectEvidence({
+              query:args.query,
+              symbol:args.symbol,
+              intent:args.intent,
+              maxBytes:recoveryBudget.maxBytes,
+              radius:recoveryBudget.radius,
+              seedLimit:recoveryBudget.seedLimit,
+              useArtifactCache:sharedArtifactCacheEnabled(config),
+              fastPath:activeFastPath,
+              compoundIdentifiers:true
+            },{rootVirtual:root.virtual,rootReal:root.real,check,resolve,signal});
+          } else {
+            throw firstErr;
+          }
+        }
+        const receipt=createHash('sha256').update(JSON.stringify([sessionId,conversationId,binding.contextProjectEpoch,root.virtual,tx.digest,tx.proofs.map(p=>[p.virtual,p.hash])])).digest('hex');
+        const records=tx.proofs.flatMap(p=>(tx.ranges.get(p.virtual)??[]).map(r=>({
+          realPath:p.real,virtualPath:p.virtual,sha256:createHash('sha256').update('project-evidence-v1:'+p.hash).digest('hex'),
+          size:p.bytes,totalLines:p.lines,startLine:r.start,endLine:r.end,callId:receipt,
+          ...(scopeKey!==undefined?{scopeKey}:{}),
+          ...(unifiedOn?{turnNumber:session.userMessages,contextTokensEst:session.estimatedTokens}:{})
+        })));
+        const known=records.length>0 && args.known_receipt===receipt && records.every(r=>{
+          const match=conversationReadLedger.checkRepeatedFileRead(conversationId,{
+            ...r,
+            expectedCallId:receipt
+          });
+          return match?.kind==='unchanged'&&match.priorCallId===receipt;
+        });
+        if(known){
+          activeFastPath=selectContextFastPath({repeatedUnchanged:true});
+        }else if(args.known_receipt){
+          activeFastPath=selectContextFastPath({missingEvidence:true});
+        }
+        const addReceipt=(s:string)=>s.replace('\n',' Receipt: '+receipt+'\n');
+        let wire:string;
+        if(known){
+          wire='L0: unchanged verified evidence; use the earlier grouped source with receipt '+receipt+'.\n';
+        }else{
+          const full=addReceipt(tx.wire), canonical=addReceipt(tx.legacy);
+          if(restoreRangeWire(full)!==canonical)throw new Error('EVIDENCE_CODEC_INVERSE');
+          wire=full;
+        }
+        if(Buffer.byteLength(wire)>effectiveMaxBytes)return fail('EVIDENCE_OUTPUT_BUDGET: receipt metadata exceeds caller limit.');
+        call.projectEvidence={wire,validate:tx.validate,commit:()=>{
+          if(!known)for(const r of records)conversationReadLedger.recordFileRead(conversationId,r);
+          recordContextSavings({
+            beforeBytes:tx.metrics.contextLegacyBytes,
+            afterBytes:Buffer.byteLength(wire),
+            cacheHits:tx.metrics.artifactCacheHits??0,
+            cacheMisses:tx.metrics.artifactCacheMisses??0,
+            recovery:recovered,
+            fastPath:known||activeFastPath==='targeted_symbol',
+            fastPathRoute:activeFastPath,
+            provider:session.provider,
+            model:session.selectedModel?.model??null,
+            effort:session.selectedModel?.reasoningEffort??null
+          });
+        }};
+        return ok(wire);
+      } catch(error) {
+        const msg=error instanceof Error?error.message:'';
+        return fail(/^EVIDENCE_[A-Z_]+(?::[^\r\n]*)?$/.test(msg)?msg:'EVIDENCE_UNAVAILABLE: current source or authority could not be verified.');
+      }
+    }));
   }
 
   // ------------------------------------------------------------- apply_patch
@@ -1381,14 +1806,52 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             // command note quoted nothing, 2026-10-10). Trusted app notes travel in
             // `supplemental_context`; untrusted proactive error evidence travels strictly in its
             // own dedicated `proactive_source_context` field and separated text section.
-            const textWithTrustedNotes = withExecNotes(responseText, notes);
+            // Shared lossless CLI output compression for ChatGPT (Prime & Worker) and Gemini Workers
+            // when Unified Context Engine is ON (Gemini Prime retains its bridge archive + inspect path).
+            let effectiveResponseText = responseText;
+            const structuredBase = execCommandStructuredOutput(output);
+            const execCaller = currentCaller();
+            const execConfig = getConfig();
+            if (
+              unifiedContextEngineEnabled(execConfig) &&
+              output.processId === null &&
+              responseText.length >= 2_500
+            ) {
+              const execSession = execCaller.sessionId
+                ? (peekCachedSessionSummary(execCaller.sessionId) ?? (await getSession(execCaller.sessionId).catch(() => null)))
+                : (execCaller.conversationId ? await findSessionByConversation(execCaller.conversationId).catch(() => null) : null);
+              const execRole: ContextRole = execSession?.origin?.kind === 'worker' ? 'worker' : 'prime';
+              const execProvider = execSession?.provider ?? (inboundIsLocalBridge() ? 'gemini' : 'chatgpt');
+              if (sharedInToolExecSummaryEnabledFor(execConfig, execProvider, execRole)) {
+                const packet = summarizeExecCommandOutput({
+                  command: commandDetail,
+                  output: responseText,
+                  exitCode: output.exitCode
+                });
+                if (packet) {
+                  const replayHint = output.completedSessionId !== null
+                    ? `\n\n[Full raw output retained in completed_session_id=${output.completedSessionId}; call write_stdin(session_id=${output.completedSessionId}, chars="") to inspect exact bytes without re-running.]`
+                    : '';
+                  effectiveResponseText = `${packet.formattedText}${replayHint}`;
+                  structuredBase.output = effectiveResponseText;
+                  recordContextSavings({
+                    beforeBytes: Buffer.byteLength(responseText),
+                    afterBytes: Buffer.byteLength(effectiveResponseText),
+                    provider: execProvider,
+                    model: execSession?.selectedModel?.model ?? null,
+                    effort: execSession?.selectedModel?.reasoningEffort ?? null
+                  });
+                }
+              }
+            }
+            const textWithTrustedNotes = withExecNotes(effectiveResponseText, notes);
             const finalText = proactiveSourceContext
               ? `${textWithTrustedNotes}\n\n${proactiveSourceContext}`
               : textWithTrustedNotes;
             return {
               content: [{ type: 'text' as const, text: finalText }],
               structuredContent: {
-                ...execCommandStructuredOutput(output),
+                ...structuredBase,
                 ...(notes.length > 0 ? { supplemental_context: execNotesText(notes) } : {}),
                 ...(proactiveSourceContext ? { proactive_source_context: proactiveSourceContext } : {})
               }
@@ -1542,7 +2005,8 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
     };
     if (!await current()) return failIdentity('Only the current owning Gemini Prime may read its original documents');
     const scoped = await currentToolContextReference(caller.sessionId, attachment_id);
-    const result = await recordedLongTextChunk(caller.sessionId, attachment_id, offset, EXPANDED_LONG_TEXT_CHUNK_CHARS);
+    const result = await recordedLongTextChunk(caller.sessionId, attachment_id, offset, EXPANDED_LONG_TEXT_CHUNK_CHARS,
+      getConfig().ui.geminiContextMode === true ? GEMINI_CONTEXT_PAGE_ENVELOPE_LIMIT : undefined);
     if (!await current()) return failIdentity('Session changed while reading its document');
     if (!result) return fail('Original document unavailable in this session, or invalid offset');
     const serialized = JSON.stringify(result);
@@ -1634,7 +2098,13 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   })), async () => guard('usage', async () => {
     await ensureGeminiUsageLoaded();
-    const report = usageReport([...reportedUsageLimits(), ...reportedGeminiUsageLimits()], await readProviderUsage(), Date.now());
+    const cachedAgy = getConfig().ui.agyEnabled === true ? getCachedAgyStatus() : null;
+    const report = usageReport(
+      [...reportedUsageLimits(), ...reportedGeminiUsageLimits()],
+      await readProviderUsage(),
+      Date.now(),
+      { agy: cachedAgy, contextEngine: getContextEngineTelemetry() }
+    );
     return { content: [{ type: 'text', text: report.text }], structuredContent: report.structured };
   }));
 
@@ -1704,7 +2174,9 @@ const agentBarrierTimeoutMs = z
     'timeout must be an integer between 0 and 1800000'
   );
 
-function barrierFastPathMs(timeoutMs: number): { durableCapable: boolean; fastPathMs: number } {
+function barrierWaitBudget(timeoutMs: number) {
+  // Start counting at the wait boundary, after accepting any spawn/message mutation.
+  const deadlineAt = Date.now() + timeoutMs;
   const call = currentCall();
   const durableCapable = call?.durableWaitBarrierCapable === true;
   if (durableCapable) {
@@ -1712,14 +2184,17 @@ function barrierFastPathMs(timeoutMs: number): { durableCapable: boolean; fastPa
     const baseFast = typeof rawFast === 'number' && Number.isFinite(rawFast) && rawFast >= 0
       ? Math.floor(rawFast)
       : DEFAULT_DURABLE_WAIT_FAST_PATH_MS;
-    return { durableCapable: true, fastPathMs: Math.min(timeoutMs, baseFast) };
+    return { canSuspend: timeoutMs > baseFast, fastPathMs: Math.min(timeoutMs, baseFast), deadlineAt };
   }
-  return { durableCapable: false, fastPathMs: Math.min(timeoutMs, MAX_SYNC_BARRIER_WAIT_MS) };
+  return { canSuspend: false, fastPathMs: Math.min(timeoutMs, MAX_SYNC_BARRIER_WAIT_MS), deadlineAt };
 }
 
 function barrierSummaryLine(evaluation: BarrierEvaluationResult, waitedMs: number): string {
   const parts: string[] = [];
-  if (evaluation.reason === 'urgent_action_required') {
+  if (evaluation.reason === 'invalid_targets') {
+    parts.push('Worker wait incomplete. Check the target IDs for this run.');
+    if (evaluation.urgentWorkers.length) parts.push(`Urgent action required for ${evaluation.urgentWorkers.join(', ')}.`);
+  } else if (evaluation.reason === 'urgent_action_required') {
     parts.push(`Urgent action required for ${evaluation.urgentWorkers.join(', ') || 'worker(s)'}.`);
   } else if (evaluation.ready) {
     parts.push(`Barrier (${evaluation.mode}) satisfied (${evaluation.reason}) after ${waitedMs}ms.`);
@@ -1860,7 +2335,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           .optional()
           .describe('Wait up to ms for a worker report or state change.'),
         targets: z
-          .array(z.string().refine((value) => value.length >= 1 && value.length <= 40, 'target id must be 1-40 chars'))
+          .array(z.string().refine((value) => value.trim().length >= 1 && value.length <= 40, 'target id must be 1-40 nonblank chars'))
           .refine((value) => value.length >= 1 && value.length <= 16, 'targets must have 1-16 entries')
           .optional(),
         mode: z.enum(['any', 'all_targets', 'all_terminal']).optional(),
@@ -2010,7 +2485,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
             const mode: DurableWaitBarrierMode = input.wait_mode;
             const targets = created.map((worker) => worker.id);
             const timeoutMs = input.wait_timeout_ms ?? DEFAULT_BARRIER_TIMEOUT_MS;
-            const { durableCapable, fastPathMs } = barrierFastPathMs(timeoutMs);
+            const { canSuspend, fastPathMs, deadlineAt } = barrierWaitBudget(timeoutMs);
             const waitCaller: Caller = { ...spawnCaller, runId };
             const checkInFlight = (convId: string): number => runningToolProgress(convId)?.count ?? 0;
             const waitOutcome = await waitForCallerWorkerEvent(waitCaller, fastPathMs, currentWaitSignal(), {
@@ -2037,7 +2512,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               checkInFlight
             );
             const prefix = buildSpawnPrefix(displayedCreated, postWaitAgents);
-            if (!evaluation.ready && durableCapable && waitOutcome.reason !== 'aborted') {
+            if (evaluation.reason === 'waiting' && canSuspend && Date.now() < deadlineAt && waitOutcome.reason !== 'aborted') {
               const call = currentCall();
               if (call) {
                 call.durableBarrierDirective = {
@@ -2046,6 +2521,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                   mode,
                   targets,
                   timeoutMs,
+                  deadlineAt,
                   coalesceMs: DEFAULT_BARRIER_COALESCE_MS,
                   urgentPreempt: true,
                   prefixText: prefix.text,
@@ -2071,6 +2547,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                 wait_mode: mode,
                 barrier_ready: evaluation.ready,
                 barrier_reason: evaluation.reason,
+                missing_targets: evaluation.missingTargets,
                 waited_ms: waitOutcome.waitedMs,
                 urgent_workers: evaluation.urgentWorkers,
                 settled_workers: evaluation.settledWorkers,
@@ -2136,7 +2613,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
             if (input.wait_mode === 'any' || input.wait_mode === 'all_terminal') {
               const mode: DurableWaitBarrierMode = input.wait_mode;
               const timeoutMs = input.wait_timeout_ms ?? DEFAULT_BARRIER_TIMEOUT_MS;
-              const { durableCapable, fastPathMs } = barrierFastPathMs(timeoutMs);
+              const { canSuspend, fastPathMs, deadlineAt } = barrierWaitBudget(timeoutMs);
               const waitCaller: Caller = { ...caller, runId: staged.sourceRunId };
               const checkInFlight = (convId: string): number => runningToolProgress(convId)?.count ?? 0;
               const waitOutcome = await waitForCallerWorkerEvent(waitCaller, fastPathMs, currentWaitSignal(), {
@@ -2152,7 +2629,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                 approvalCardWaiting,
                 checkInFlight
               );
-              if (!evaluation.ready && durableCapable && waitOutcome.reason !== 'aborted') {
+              if (evaluation.reason === 'waiting' && canSuspend && Date.now() < deadlineAt && waitOutcome.reason !== 'aborted') {
                 const call = currentCall();
                 if (call) {
                   call.durableBarrierDirective = {
@@ -2161,6 +2638,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                     mode,
                     targets: evaluation.targetIds,
                     timeoutMs,
+                    deadlineAt,
                     coalesceMs: DEFAULT_BARRIER_COALESCE_MS,
                     urgentPreempt: true,
                     prefixText,
@@ -2179,6 +2657,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                   wait_mode: mode,
                   barrier_ready: evaluation.ready,
                   barrier_reason: evaluation.reason,
+                  missing_targets: evaluation.missingTargets,
                   waited_ms: waitOutcome.waitedMs
                 }
               };
@@ -2268,7 +2747,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
             const mode: DurableWaitBarrierMode = input.wait_mode;
             const workerTargets = [...new Set(sent.map((message) => message.to).filter((id) => id !== PRIME_ID))];
             const timeoutMs = input.wait_timeout_ms ?? DEFAULT_BARRIER_TIMEOUT_MS;
-            const { durableCapable, fastPathMs } = barrierFastPathMs(timeoutMs);
+            const { canSuspend, fastPathMs, deadlineAt } = barrierWaitBudget(timeoutMs);
             const waitCaller: Caller = { ...caller, runId };
             const checkInFlight = (convId: string): number => runningToolProgress(convId)?.count ?? 0;
             const waitOutcome = await waitForCallerWorkerEvent(waitCaller, fastPathMs, currentWaitSignal(), {
@@ -2297,7 +2776,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               checkInFlight
             );
             const prefixText = baseText();
-            if (!evaluation.ready && durableCapable && waitOutcome.reason !== 'aborted') {
+            if (evaluation.reason === 'waiting' && canSuspend && Date.now() < deadlineAt && waitOutcome.reason !== 'aborted') {
               const call = currentCall();
               if (call) {
                 call.durableBarrierDirective = {
@@ -2306,6 +2785,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                   mode,
                   targets: workerTargets.length > 0 ? workerTargets : evaluation.targetIds,
                   timeoutMs,
+                  deadlineAt,
                   coalesceMs: DEFAULT_BARRIER_COALESCE_MS,
                   urgentPreempt: true,
                   prefixText,
@@ -2331,6 +2811,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                 wait_mode: mode,
                 barrier_ready: evaluation.ready,
                 barrier_reason: evaluation.reason,
+                missing_targets: evaluation.missingTargets,
                 waited_ms: waitOutcome.waitedMs,
                 urgent_workers: evaluation.urgentWorkers,
                 settled_workers: evaluation.settledWorkers,
@@ -2374,7 +2855,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               'agents action=finish requires result: the report the prime reads in your place — what you changed, what you verified and what is left. Send it as result and call finish again.'
             );
           }
-          const finishCaller = await callerNow(startedAt, { runId: input.run_id, member: true });
+          const finishCaller = await callerNow(startedAt, { runId: input.run_id, member: true, isFinish: true });
           const finishConvId = finishCaller.conversationId;
           const preFenceInfo = finishConvId ? agentInfoForOwnedConversation(finishConvId) : null;
           const canApplyFence = preFenceInfo?.role === 'worker';
@@ -2414,6 +2895,10 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           }
           const { info, report, repeat } = staged;
           if (!repeat && info.conversationId && info.finishReceiptId && report) {
+            const provenFinish = currentCall()?.provenWorkerTurnFinish;
+            if (provenFinish && provenFinish.conversationId === info.conversationId && currentCaller().requestId) {
+              noteProvenChatgptWorkerFinish(provenFinish.conversationId, provenFinish.turnId, currentCaller().requestId!);
+            }
             const finalClosureCounts = closureCountsFor(info.conversationId);
             const closed = await completeWorkerGenerationClosureDurable({
               conversationId: info.conversationId,
@@ -2431,6 +2916,8 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           }
           if (!repeat && info.state === 'sleeping') await captureWorkerGitPorcelainSnapshot(info);
           if (report) await recordAgentMessage(report, 'sent', info.conversationId);
+          const closeInstruction = normalizeChatProvider(info.provider) === 'chatgpt'
+            ? GPT_WORKER_FINAL_INSTRUCTION : 'Stop working and stop calling tools.';
           // A retry is answered as a retry. Repeating "marked finished" would read as a
           // second finish and invite the model to keep going until it gets a different
           // answer, which is how one lost result became a queue of identical reports.
@@ -2440,12 +2927,12 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                 type: 'text' as const,
                 text: repeat
                   ? `${info.id} was already ${info.state}; the previous result was already recorded for the prime, so nothing was ` +
-                    'queued again. This acknowledgment does not confirm delivery to the prime. Stop working and stop calling tools.'
+                    'queued again. This acknowledgment does not confirm delivery to the prime. ' + closeInstruction
                   : info.state === 'finished'
                     ? `${info.id} is finished. Your result was recorded for the prime. This acknowledgment does not confirm delivery to the prime. This chat has also reached its context ` +
-                      'limit, so there will be no more work in it: stop working and stop calling tools.'
+                      'limit, so there will be no more tool work in it. ' + closeInstruction
                     : `${info.id} reported and is now asleep but remains reusable. Your result was recorded for the prime. ` +
-                      'This acknowledgment does not confirm delivery to the prime. Your worker slot is free. Stop working and stop calling tools; for related follow-up work the ' +
+                      'This acknowledgment does not confirm delivery to the prime. Your worker slot is free. ' + closeInstruction + ' For related follow-up work the ' +
                       'prime should wake this same chat with agents action=message before spawning a replacement.'
               }
             ],
@@ -2460,19 +2947,22 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           const families = agentFamiliesForCaller(caller);
           if (!status.self && !families.length && isRequestOnlyCaller(caller)) throw new NoChatError();
           if (!status.self) {
+            const missing = [...new Set(input.targets?.map(id => id.trim()))];
             return {
               content: [{
                 type: 'text' as const,
                 text: families.length
                   ? 'Select one of your worker families with run_id.'
-                  : 'No workers or retained worker history belong to this caller.'
+                  : missing.length ? `Worker wait incomplete. Unknown target(s): ${missing.join(', ')}.`
+                    : 'No workers or retained worker history belong to this caller.'
               }],
               structuredContent: {
                 action: 'wait',
                 run_id: null,
                 self: null,
-                ready: true,
-                reason: 'no_targets',
+                ready: missing.length === 0,
+                reason: missing.length ? 'invalid_targets' : 'no_targets',
+                ...(missing.length ? { missing_targets: missing } : {}),
                 agents: [],
                 ...(families.length > 1 ? { available_runs: families } : {})
               }
@@ -2485,7 +2975,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
             : status.state.agents.filter((info) => info.role === 'worker').map((info) => info.id);
           const timeoutMs = input.timeout_ms ?? DEFAULT_BARRIER_TIMEOUT_MS;
           const urgentPreempt = input.urgent_preempt !== false;
-          const { durableCapable, fastPathMs } = barrierFastPathMs(timeoutMs);
+          const { canSuspend, fastPathMs, deadlineAt } = barrierWaitBudget(timeoutMs);
           const waitCaller: Caller = { ...caller, ...(status.runId ? { runId: status.runId } : {}) };
           const checkInFlight = (convId: string): number => runningToolProgress(convId)?.count ?? 0;
           const waitOutcome = await waitForCallerWorkerEvent(waitCaller, fastPathMs, currentSignal(), {
@@ -2508,7 +2998,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
             approvalCardWaiting,
             checkInFlight
           );
-          if (!evaluation.ready && durableCapable && waitOutcome.reason !== 'aborted') {
+          if (evaluation.reason === 'waiting' && canSuspend && Date.now() < deadlineAt && waitOutcome.reason !== 'aborted') {
             const call = currentCall();
             if (call) {
               call.durableBarrierDirective = {
@@ -2517,6 +3007,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                 mode,
                 targets: requestedTargets,
                 timeoutMs,
+                deadlineAt,
                 coalesceMs: DEFAULT_BARRIER_COALESCE_MS,
                 urgentPreempt
               };
@@ -2757,15 +3248,26 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
  * The proven identity is then adopted for the rest of the call, so this result is recorded
  * against the right agent and carries the right inbox.
  */
-async function callerNow(startedAt: number, options: { exact?: boolean; runId?: string; member?: boolean } = {}): Promise<Caller> {
+async function callerNow(
+  startedAt: number,
+  options: { exact?: boolean; runId?: string; member?: boolean; isFinish?: boolean } = {}
+): Promise<Caller> {
   const base = currentCaller();
   // `exact` marks the one action that binds a run: spawn. It is the call whose refusal the
-  // model cannot absorb, so it gets the longer ceiling; every other `agents` action can be
-  // declined and asked again on the next tool call.
-  const window = base.requestId ? (options.exact ? SPAWN_EVIDENCE_MS : IDENTITY_EVIDENCE_MS) : PRIME_EVIDENCE_MS;
+  // model cannot absorb, so it gets the longer ceiling; member actions (`finish`, `message`)
+  // may arrive after an earlier tool call already spent `IDENTITY_EVIDENCE_MS` on the same
+  // `x-request-id`, so let them observe the remaining `REQUEST_ID_GRACE_MS` window without
+  // inflating timeouts beyond the existing recorder grace.
+  const window = base.requestId
+    ? options.exact
+      ? SPAWN_EVIDENCE_MS
+      : options.member
+        ? REQUEST_ID_GRACE_MS
+        : IDENTITY_EVIDENCE_MS
+    : PRIME_EVIDENCE_MS;
   const allowRequest = Boolean(base.requestId && (currentCall()?.allowUnattributed ?? getConfig().multiAgent.allowUnattributedCalls));
   const requestOwnsTarget = !options.member || agentFamiliesForCaller(base).length > 0;
-  const resolved =
+  let resolved =
     base.conversationId ??
     requestCorrelation(base.requestId)?.conversationId ??
     (allowRequest && requestOwnsTarget ? null : await raceAbort(
@@ -2777,9 +3279,37 @@ async function callerNow(startedAt: number, options: { exact?: boolean; runId?: 
       }),
       currentSignal()
     ));
+  let provenWorkerSessionId: string | null = null;
+  if (!resolved && options.member && base.requestId && inboundProviderRequest() && !inboundIsLocalBridge()) {
+    const callRef = currentCall();
+    if (callRef && !callRef.recordingContext) {
+      callRef.recordingContext = captureRecordingContext(Date.now(), {
+        provider: 'chatgpt',
+        allowPostIngressPageProof: true
+      });
+    }
+    const proven = resolveProvenChatgptWorkerCaller(
+      base.requestId,
+      callRef?.recordingContext,
+      (conversationId) => agentInfoForOwnedConversation(conversationId),
+      { isFinish: options.isFinish === true }
+    );
+    if (proven) {
+      resolved = proven.conversationId;
+      provenWorkerSessionId = proven.sessionId;
+      if (callRef && options.isFinish) {
+        callRef.provenWorkerTurnFinish = { conversationId: proven.conversationId, turnId: proven.turnId };
+      }
+      logInfo(
+        `request attribution: ${base.requestId} -> active worker conversation ${proven.conversationId}; ` +
+          'verified single-active ChatGPT worker turn with fresh page proof'
+      );
+    }
+  }
   const caller: Caller = {
     ...base,
     conversationId: resolved,
+    ...(provenWorkerSessionId ? { sessionId: provenWorkerSessionId } : {}),
     runId: options.runId
   };
   const call = currentCall();
@@ -2788,6 +3318,7 @@ async function callerNow(startedAt: number, options: { exact?: boolean; runId?: 
     const call = currentCall();
     if (call) {
       call.caller.conversationId = resolved;
+      if (provenWorkerSessionId && !call.caller.sessionId) call.caller.sessionId = provenWorkerSessionId;
       checkCallAbortForConversation(call, resolved);
       currentSignal()?.throwIfAborted();
     }
@@ -3403,6 +3934,8 @@ interface ReadOneOptions {
   mode?: 'full' | 'outline';
   deferLearn?: boolean;
   collectLedgerMeta?: boolean;
+  collectRangedLedgerMeta?: boolean;
+  useOutlineArtifactCache?: boolean;
 }
 
 interface ReadOneLedgerMeta {
@@ -3615,13 +4148,18 @@ async function readOne(
   }
 
   const wantOutline = options.mode === 'outline' && options.startLine === undefined && options.endLine === undefined;
+  const wantFullFileHash =
+    !resolved.root.remote &&
+    info.bytes <= 2 * 1024 * 1024 &&
+    (options.collectLedgerMeta === true || (wantOutline && options.useOutlineArtifactCache === true));
   let result;
   try {
     result = await readTextFile(resolved.real, {
       startLine: options.startLine,
       endLine: options.endLine,
       maxBytes: wantOutline ? MAX_READ_BYTES : options.maxBytes,
-      fs: projectFs
+      fs: projectFs,
+      hashFullFile: wantFullFileHash
     });
   } catch (error) {
     if (!(error instanceof BinaryReadError)) throw error;
@@ -3633,7 +4171,11 @@ async function readOne(
   }
   if (wantOutline) {
     const outlineMaxChars = Math.min(16_000, Math.max(512, options.maxBytes));
-    const outlineBody = extractStructuralOutline(result.text, resolved.virtual, outlineMaxChars, info.bytes);
+    const outlineSha =
+      options.useOutlineArtifactCache === true && !resolved.root.remote && !result.truncated
+        ? (result.fileSha256 ?? createHash('sha256').update(result.text, 'utf8').digest('hex'))
+        : undefined;
+    const outlineBody = extractStructuralOutline(result.text, resolved.virtual, outlineMaxChars, info.bytes, outlineSha);
     const totalLabel = result.totalLines === null ? '' : `${result.totalLines} lines, `;
     const truncNote = result.truncated ? `\n(file exceeded ${formatBytes(MAX_READ_BYTES)} outline scan cap; tail symbols omitted)` : '';
     const header = `--- ${resolved.virtual} — outline (${totalLabel}${formatBytes(info.bytes)}, modified ${info.modified}) ---`;
@@ -3686,14 +4228,21 @@ async function readOne(
     result.firstLine === 1 &&
     result.totalLines !== null &&
     result.totalLines === visibleLastLine;
-  if (
+  const eligibleFullLedger =
     options.collectLedgerMeta === true &&
     !resolved.root.remote &&
     isFullFile &&
     visibleLastLine >= result.firstLine &&
-    info.bytes <= 2 * 1024 * 1024
-  ) {
-    const sha256 = createHash('sha256').update(Buffer.from(result.text, 'utf8')).digest('hex');
+    info.bytes <= 2 * 1024 * 1024;
+  const eligibleRangedLedger =
+    !eligibleFullLedger &&
+    options.collectLedgerMeta === true &&
+    options.collectRangedLedgerMeta === true &&
+    !resolved.root.remote &&
+    visibleLastLine >= result.firstLine &&
+    info.bytes <= 2 * 1024 * 1024;
+  if (eligibleFullLedger) {
+    const sha256 = result.fileSha256 ?? createHash('sha256').update(result.text, 'utf8').digest('hex');
     readLedgerMeta = {
       realPath: resolved.real,
       virtualPath: resolved.virtual,
@@ -3703,6 +4252,17 @@ async function readOne(
       startLine: result.firstLine,
       endLine: visibleLastLine,
       ...(result.text.length <= 128 * 1024 ? { rawTextIfSmall: result.text } : {})
+    };
+  } else if (eligibleRangedLedger && result.fileSha256) {
+    // Exact raw-byte SHA-256 computed in the SAME streamed pass by readTextFile (zero extra disk read!).
+    readLedgerMeta = {
+      realPath: resolved.real,
+      virtualPath: resolved.virtual,
+      sha256: result.fileSha256,
+      size: info.bytes,
+      totalLines: result.totalLines,
+      startLine: result.firstLine,
+      endLine: visibleLastLine
     };
   }
   return {

@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { PartialParse, Tree } from '@lezer/common';
+import { contentArtifactCache } from '../context-engine.js';
 
 const requireLezer = createRequire(import.meta.url);
 type LezerParser = {
@@ -298,11 +299,25 @@ export function extractStructuralOutline(
   text: string,
   virtualPath: string,
   maxChars = 12_000,
-  totalBytes = Buffer.byteLength(text, 'utf8')
+  totalBytes = Buffer.byteLength(text, 'utf8'),
+  contentSha256?: string
 ): string {
+  const budget = Math.max(512, maxChars);
+  const ext = path.posix.extname(virtualPath).toLowerCase();
+  const cachedArtifact = contentSha256 ? contentArtifactCache.get(contentSha256, ext) : null;
+  const cachedRowsPayload = cachedArtifact?.outlines?.get(0);
+  if (cachedRowsPayload !== undefined) {
+    const parsedCached = JSON.parse(cachedRowsPayload) as { totalLines: number; rows: string[] };
+    if (parsedCached.rows.length === 0) {
+      const preview = text.slice(0, Math.min(text.length, budget - 160));
+      return `[outline: ${parsedCached.totalLines} lines, ${totalBytes} bytes — no structural symbols found; pass paths:["${virtualPath}:start-end"]]\n${preview}`;
+    }
+    const header = `[outline: ${parsedCached.totalLines} lines, ${totalBytes} bytes, ${parsedCached.rows.length} symbol(s) — pass paths:["${virtualPath}:start-end"] for implementation]`;
+    return appendCapped(parsedCached.rows, header, budget);
+  }
+
   const starts = buildLineStarts(text);
   const totalLines = text.length > 0 && text.charCodeAt(text.length - 1) === 10 ? starts.length - 1 : starts.length;
-  const budget = Math.max(512, maxChars);
   if (totalLines < SHORT_FILE_LINES && text.length <= budget) {
     const rawLines = text.endsWith('\n') ? text.slice(0, -1).replace(/\r$/, '').split(/\r?\n/) : text.split(/\r?\n/);
     const lines = rawLines.map((line, idx) => `L${idx + 1}: ${line}`);
@@ -376,6 +391,18 @@ export function extractStructuralOutline(
   }
 
   const finalRows = rows.length > 0 ? rows : fallbackOutline(text);
+  if (contentSha256) {
+    const target = cachedArtifact ?? contentArtifactCache.put({
+      sha256: contentSha256,
+      ext,
+      byteLength: totalBytes,
+      text,
+      lines: text.split(/\r?\n/)
+    });
+    target.outlines ??= new Map();
+    target.outlines.set(0, JSON.stringify({ totalLines, rows: finalRows }));
+    contentArtifactCache.refreshWeight(target);
+  }
   if (finalRows.length === 0) {
     const preview = text.slice(0, Math.min(text.length, budget - 160));
     return `[outline: ${totalLines} lines, ${totalBytes} bytes — no structural symbols found; pass paths:["${virtualPath}:start-end"]]\n${preview}`;
@@ -392,6 +419,7 @@ export interface EnclosingSymbolSlice {
   truncatedLargeBody: boolean;
   lines: Array<{ startLine: number; endLine: number }>;
   timedOut?: boolean;
+  partialCoverage?: boolean;
 }
 
 interface SymbolSpan {
@@ -576,14 +604,120 @@ function collectSymbolSpans(
  *   plus merged `±fallbackWindowRadius` (default 18) windows around each target line.
  * - Unsupported extensions, timed-out parses, or top-level lines outside declarations return merged `±fallbackWindowRadius` windows.
  */
+/** Request-owned parser state. No content or authority survives the request. */
+export function createSymbolRangeReader(virtualPath: string, text: string, budgetMs = 35) {
+  const starts = buildLineStarts(text), spec = specForPath(virtualPath);
+  const collected = spec ? collectSymbolSpans(text, starts, spec, budgetMs) : { timedOut: false, spans: [] as SymbolSpan[] };
+  return (targets: readonly number[], options?: { maxWholeBlockLines?: number; fallbackWindowRadius?: number; budgetMs?: number }) =>
+    extractEnclosingSymbolRanges(virtualPath, text, targets, options, { starts, collected });
+}
+
+/**
+ * Grouped retrieval only: parse declaration-sized source units on demand.
+ * A shallow declaration is a search hint, not an AST or a claim of
+ * syntactic completeness. Large/ambiguous units retain their heading and
+ * the exact target windows, with an explicit incomplete result. The ordinary
+ * read/outline contract keeps the full-file parser.
+ */
+export function createFocusedSymbolRangeReader(virtualPath: string, text: string, budgetMs = 35): ReturnType<typeof createSymbolRangeReader> {
+  const maxUnitChars = 12 * 1024;
+  // Small files fit the existing AST path cheaply. In particular, preserve
+  // real enclosing spans for misleading template/comment headings and
+  // unindented nested declarations rather than partitioning on raw hints.
+  if (text.length <= maxUnitChars || !/\.(?:[cm]?[jt]s|[jt]sx)$/i.test(virtualPath))
+    return createSymbolRangeReader(virtualPath, text, budgetMs);
+  const starts = buildLineStarts(text);
+  const total = text.endsWith('\n') ? starts.length - 1 : starts.length;
+  const headings: number[] = [], kinds = new Map<number,string>();
+  const head = /^([ \t]*)(?:export\s+(?:default\s+)?|declare\s+)?(?:async\s+)?(function|class|interface|type|enum|namespace|module|const|let|var)\b/;
+  let shallow=Infinity;
+  for (let i = 0; i < total; i++) {
+    const match=head.exec(text.slice(starts[i]!, starts[i + 1] ?? text.length));
+    if (!match) continue;
+    const indent=match[1]!.length;
+    if(indent>shallow)continue;
+    if(indent<shallow){shallow=indent;headings.length=0;kinds.clear();}
+    headings.push(i + 1); kinds.set(i + 1,match[2]!);
+  }
+  if (!headings.length) return createSymbolRangeReader(virtualPath, text, budgetMs);
+  const units = [...new Set([1, ...headings, total + 1])];
+  const actualHeading = new Set(headings);
+  const readers = new Map<number, ReturnType<typeof createSymbolRangeReader> | null>();
+  let spent = 0;
+  return (targets, options) => {
+    const radius = Math.max(0, Math.floor(options?.fallbackWindowRadius ?? 18));
+    const maxLines = Math.max(1, Math.floor(options?.maxWholeBlockLines ?? 80));
+    const groups = new Map<number, number[]>();
+    for (const t of [...new Set(targets.filter(n => Number.isFinite(n) && n >= 1).map(n => Math.min(total, Math.floor(n))))].slice(0, MAX_TARGET_LINES)) {
+      let lo = 0, hi = units.length - 2;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (units[mid]! <= t) lo = mid; else hi = mid - 1;
+      }
+      const g = groups.get(lo) ?? [];
+      g.push(t); groups.set(lo, g);
+    }
+    const ranges: Array<{ startLine: number; endLine: number }> = [];
+    let signatureLine: number | null = null, symbolKind: string | null = null;
+    let truncatedLargeBody = false, timedOut = false;
+    for (const [u, ts] of groups) {
+      const first = units[u]!, last = units[u + 1]! - 1;
+      const kind=kinds.get(first);
+      const start=starts[first-1]!,end=starts[last]??text.length;
+      // The entire bounded declaration unit is a conservative source
+      // excerpt. Non-container declarations have no separately selected
+      // AST members in the ordinary outline. Including their unit avoids
+      // parsing every statement merely to discover an end coordinate.
+      // Ambiguous boundaries remain explicitly incomplete.
+      if(kind && /^(?:function|type|const|let|var)$/.test(kind) &&
+         end-start<=maxUnitChars && last-first+1<=maxLines){
+        let finish=last;
+        while(finish>first&&!text.slice(starts[finish-1]!,starts[finish]??text.length).trim())finish--;
+        ranges.push({startLine:first,endLine:finish});
+        if(signatureLine===null){signatureLine=first;symbolKind=null;}
+        continue;
+      }
+      let reader = readers.get(u);
+      if (reader === undefined) {
+        const remaining = Math.max(0, budgetMs - spent);
+        if (end - start <= maxUnitChars && last - first + 1 <= maxLines && remaining > 0) {
+          const t0 = performance.now();
+          reader = createSymbolRangeReader(virtualPath, text.slice(start, end), remaining);
+          spent += performance.now() - t0;
+        } else reader = null;
+        readers.set(u, reader);
+      }
+      const slice = reader?.(ts.map(t => t - first + 1), options);
+      if (slice && !slice.timedOut) {
+        for (const r of slice.lines) ranges.push({ startLine: r.startLine + first - 1, endLine: r.endLine + first - 1 });
+        if (signatureLine === null && slice.signatureLine !== null) {
+          signatureLine = slice.signatureLine + first - 1; symbolKind = slice.symbolKind;
+        }
+        truncatedLargeBody ||= slice.truncatedLargeBody;
+      } else {
+        timedOut ||= slice?.timedOut === true;
+        truncatedLargeBody = true;
+        if (actualHeading.has(first)) ranges.push({ startLine: first, endLine: Math.min(last, first + 5) });
+        for (const t of ts) ranges.push({ startLine: Math.max(1, t - radius), endLine: Math.min(total, t + radius) });
+      }
+    }
+    const lines = mergeLineRanges(ranges);
+    if (!lines.length) return null;
+    // Focused boundaries can be ambiguous (e.g. multiline literals or an
+    // unindented nested declaration). Never advertise whole-file coverage.
+    return { startLine: lines[0]!.startLine, endLine: lines.at(-1)!.endLine, signatureLine, symbolKind, truncatedLargeBody, lines, timedOut, partialCoverage: true };
+  };
+}
+
 export function extractEnclosingSymbolRanges(
   virtualPath: string,
   text: string,
   targetLines: readonly number[],
-  options?: { maxWholeBlockLines?: number; fallbackWindowRadius?: number; budgetMs?: number }
+  options?: { maxWholeBlockLines?: number; fallbackWindowRadius?: number; budgetMs?: number },
+  prepared?: { starts: number[]; collected: { timedOut: boolean; spans: SymbolSpan[] } }
 ): EnclosingSymbolSlice | null {
   if (!text || targetLines.length === 0) return null;
-  const starts = buildLineStarts(text);
+  const starts = prepared?.starts ?? buildLineStarts(text);
   const totalLines = text.charCodeAt(text.length - 1) === 10 ? starts.length - 1 : starts.length;
   if (totalLines <= 0) return null;
 
@@ -604,7 +738,7 @@ export function extractEnclosingSymbolRanges(
     : DEFAULT_PARSE_BUDGET_MS;
 
   const spec = specForPath(virtualPath);
-  const collected = spec ? collectSymbolSpans(text, starts, spec, budgetMs) : { timedOut: false, spans: [] as SymbolSpan[] };
+  const collected = prepared?.collected ?? (spec ? collectSymbolSpans(text, starts, spec, budgetMs) : { timedOut: false, spans: [] as SymbolSpan[] });
   const spans = collected.spans;
   if (spans.length > 1) {
     let alreadySorted = true;

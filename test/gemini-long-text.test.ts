@@ -8,7 +8,7 @@ import { initDurableStore, flushDurable, resetDurableForTests } from '../src/mai
 import { createSession, getSession, initSessionStore, resetSessionStoreForTests, flushSessions,
   readEvents, rebindSession, upsertMessageEvent, clearImageStorage } from '../src/main/session/store.js';
 import { stageInputAttachment, readStagedLongText, validateInputAttachments } from '../src/main/session/input-attachments.js';
-import { recordDeliveredInput, recordedLongText, recordedLongTextChunk } from '../src/main/session/input-history.js';
+import { recordDeliveredInput, recordedLongText, recordedLongTextChunk, EXPANDED_LONG_TEXT_CHUNK_CHARS, GEMINI_CONTEXT_PAGE_ENVELOPE_LIMIT } from '../src/main/session/input-history.js';
 import { buildLocalHistoryBrief, synthesizeLocalHistoryBrief } from '../src/main/session/local-handoff.js';
 import { resumeBootstrapText } from '../src/main/session/handoff.js';
 import { GEMINI_RESUME_PREFIX_CHARS } from '../src/shared/user-prompt.js';
@@ -117,6 +117,32 @@ it('commits only the owned authorized document and keeps exact bytes after clean
   vi.spyOn(Date, 'now').mockReturnValue(now + 30 * 24 * 3600000);
   await clearImageStorage('old-chats-gib');
   expect((await recordedLongText(session.id, file.id))?.text).toBe(original);
+});
+
+it('fits four lossless context document pages into a native MCP draft', async () => {
+  const text = original + '"\\\r\n\t\u0000\u{1F388}'.repeat(4000);
+  const { session, conversationId, file, id, args } = await newInput(text);
+  await enqueueInput(args);
+  expect(await claimBrowserInput(id, owner, conversationId, true, { document })).not.toBeNull();
+  expect(await authorizeBrowserInput(id, owner, conversationId)).toBe(true);
+  expect(await acknowledgeBrowserInput(id, owner, conversationId, 'user-context-pages')).toBe(true);
+  const chunks: string[] = [], envelopes: string[] = [];
+  let offset: number | null = 0;
+  while (offset !== null) {
+    const page = await recordedLongTextChunk(session.id, file.id, offset, EXPANDED_LONG_TEXT_CHUNK_CHARS, GEMINI_CONTEXT_PAGE_ENVELOPE_LIMIT);
+    expect(page).not.toBeNull();
+    expect(page!.sha256).toBe(digest(text));
+    expect(page!.offset).toBe(offset);
+    expect(page!.nextOffset === null || page!.nextOffset > offset).toBe(true);
+    const envelope = JSON.stringify({ callId: 'gemini-' + 'a'.repeat(64), name: 'read_session_document', ok: true, result: JSON.stringify(page) });
+    expect(JSON.stringify(JSON.stringify(page)).length).toBeLessThanOrEqual(GEMINI_CONTEXT_PAGE_ENVELOPE_LIMIT);
+    envelopes.push(envelope); chunks.push(page!.text);
+    offset = page!.nextOffset;
+  }
+  expect(chunks.join('')).toBe(text);
+  expect(envelopes.length).toBeGreaterThanOrEqual(4);
+  for (let i = 0; i < envelopes.length; i += 4)
+    expect(envelopes.slice(i, i + 4).join('\n\n').length + 512).toBeLessThan(24000);
 });
 
 it('keeps every archived document in the bounded Gemini resume prefix', async () => {

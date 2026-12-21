@@ -21,6 +21,7 @@ import {
   geminiPrimeCoreInstructions
 } from './gemini-prime-instructions.js';
 import { formatProjectMemoryPrompt, PROJECT_MEMORY_VIRTUAL_PATH, readProjectMemory } from '../project-memory.js';
+import { getProviderContextAdapter, sharedProjectEvidenceEnabled, unifiedContextEngineEnabled } from '../context-engine.js';
 import { pluginManager } from '../plugins/manager.js';
 import { normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
 import type { GeminiChatMode } from '../../shared/session.js';
@@ -303,6 +304,7 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
         workerFirst: config.ui.geminiWorkerFirst === true,
         contextMode: config.ui.geminiContextMode === true && config.sessions.record,
         codeMode: config.ui.geminiCodeMode === true,
+        projectEvidence: sharedProjectEvidenceEnabled(config),
         defaultReviewerModel: config.multiAgent.defaultModel,
         defaultReviewerEffort: config.multiAgent.defaultReasoning
       })
@@ -332,15 +334,26 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
   fitSessionPrompt(text, core, null, budget, [], scope.workingDirectory); // Only Core/task overflow is mandatory.
   const projectId = await scopeProject(scope);
   const memoryShadowed = config.roots.some(root => root.name.toLowerCase() === 'memory');
+  const isWorkerScope = Boolean(scope.subAgent || scope.workingDirectory);
+  const unifiedOn = unifiedContextEngineEnabled(config);
+  const adapter = getProviderContextAdapter(scope.provider ?? (geminiPrime ? 'gemini' : 'chatgpt'), isWorkerScope ? 'worker' : 'prime');
   const mem = projectId && caps.read && !memoryShadowed ? await readProjectMemory(projectId).catch(() => null) : null;
+  const memContent = mem && unifiedOn && isWorkerScope && mem.content.length > adapter.projectMemoryPromptMaxChars
+    ? mem.content.slice(0, adapter.projectMemoryPromptMaxChars)
+    : (mem?.content ?? '');
   const projectMemory = mem && (mem.updatedAt !== null || caps.create || caps.edit)
-    ? formatProjectMemoryPrompt(mem.content, mem.updatedAt !== null)
+    ? formatProjectMemoryPrompt(memContent, mem.updatedAt !== null)
     : '';
   const found = await projectInstructions(scope);
   // A worker, in its own worktree or not, keeps only its directory line: its source project's related
   // folders are the person's context for the project's chats, not a worker's (CodeRabbit on #2053).
   const rawAgents = found && !scope.workingDirectory && !scope.subAgent ? { ...found, related: await relatedFolders(scope) } : found;
-  const agents = geminiPrime && rawAgents && rawAgents.text.length > GEMINI_INLINE_AGENTS_MAX_CHARS
+  const shouldTrimAgents = Boolean(
+    rawAgents &&
+    ((geminiPrime && rawAgents.text.length > GEMINI_INLINE_AGENTS_MAX_CHARS) ||
+     (unifiedOn && isWorkerScope && rawAgents.text.length > adapter.inlineAgentsMaxChars))
+  );
+  const agents = shouldTrimAgents && rawAgents
     ? trimGeminiInlineAgents(rawAgents)
     : rawAgents;
   if ((await promptFolder(scope))?.real !== folder?.real || (await scopeProject(scope)) !== projectId) {

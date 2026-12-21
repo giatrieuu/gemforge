@@ -229,6 +229,12 @@ export interface UiPrefs {
   /** Opt-in Gemini Prime playbook: delegate costly independent work through the existing broker. */
   geminiWorkerFirst?: boolean;
   geminiContextMode?: boolean;
+  /** Experimental project retrieval; absent/false preserves the legacy tool path. */
+  projectIntelligenceV1?: boolean;
+  /** Unified Context & Memory Engine across Gemini, ChatGPT, and AGY (Prime & Worker); false preserves 1.0.2 baseline. */
+  unifiedContextEngine?: boolean;
+  /** Opt-in intelligent model routing policy (default false; never silently downgrades Prime). */
+  smartModelRouting?: boolean;
   geminiCodeMode?: boolean;
   /** Automatically switch to a paired backup Gemini account and resume from local history on quota limit. */
   geminiQuotaAutopilot?: boolean;
@@ -1020,6 +1026,8 @@ export interface AppState {
    * local contract only; they are not evidence that ChatGPT has refreshed its cached tools.
    */
   connectorSchemas: Partial<Record<SurfaceId, string>>;
+  /** Active local Core declaration, not permission or worker receipt. Absent if no scoped publication. */
+  coreAgentsPublished?: boolean;
   /** Provider declaration evidence scoped to the current local schema. */
   connectorRefresh?: Partial<Record<SurfaceId, PluginRefreshStatus>>;
   /** Per surface, the declaration ChatGPT confirmed after a plugin refresh (or found already current). */
@@ -1168,6 +1176,35 @@ export interface SettingsBackupChoice {
   wider: string[];
   /** Saved keys the backup carries, locked with its passphrase. */
   keyCount: number;
+}
+
+export type TaskRoutingKind =
+  | 'classification'
+  | 'simple_summary'
+  | 'simple_explanation'
+  | 'regular_coding'
+  | 'complex_debug'
+  | 'architecture';
+
+export type InstantVerificationStatus = 'verified' | 'unverified' | 'unavailable';
+
+export type McpToolNeed = 'required' | 'unlikely' | 'unknown';
+
+export interface ModelRoutingRecommendation {
+  readonly action: 'local_only' | 'keep_user_selection' | 'suggest_instant' | 'suggest_balanced' | 'unsupported_for_instant';
+  readonly modelId: string | null;
+  readonly modelLabel: string | null;
+  readonly effort: ReasoningEffort | null;
+  readonly reason: string;
+  readonly instantAvailableOnCatalog: boolean;
+  /** Exact verification status for Instant on the requested/selected model family (never guesses across families). */
+  readonly instantVerificationStatus: InstantVerificationStatus;
+  /** Observed display family label of the matched or selected model, when known. */
+  readonly matchedFamily: string | null;
+  /** Whether the workspace/config currently permits MCP tool execution (capability), separate from task need. */
+  readonly mcpCapable: boolean;
+  /** Whether this specific task appears to need MCP/tools ('required' | 'unlikely' | 'unknown'). */
+  readonly mcpNeed: McpToolNeed;
 }
 
 /** Accounting provenance for local estimated token totals (strictly separate from provider quota). */

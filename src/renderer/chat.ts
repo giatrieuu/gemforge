@@ -43,7 +43,11 @@ import { renderAgentPlan } from './agent-plan.js';
 import { keepStepFocus, renderUserRequestsDock, userRequestCard, type UserRequestActions } from './user-requests.js';
 import { USER_REQUEST_ID, type UserRequestView } from '../shared/user-request-types.js';
 import { authoredUserMessageText, isInternalMcpResultMessage, stripDisplayedMcpToolBlocks, userPromptText } from '../shared/user-prompt.js';
-import { geminiTimelineEchoes } from '../shared/gemini-timeline.js';
+import { geminiTimelineEchoes, geminiTimelineToolNoticeEchoes, geminiUnverifiedHistoricalText, geminiUnverifiedReceiptAliases, isGeminiCopySource } from '../shared/gemini-timeline.js';
+import { geminiDisplacedMessageIds, geminiNativeEditForQuestion, isGeminiNativeEdit, type GeminiNativeEdit } from '../shared/gemini-native-edit.js';
+import { workerPromptPresentation } from '../shared/worker-prompt-presentation.js';
+import { workerOpeningOrder } from './worker-opening-order.js';
+import { geminiWorkerOpening } from './gemini-worker-opening.js';
 import { messageReaction, withoutMessageReaction } from '../shared/message-reaction.js';
 import { goalErrorMessage } from '../shared/goal-errors.js';
 import type { GoalModel } from '../shared/goal-reasoning.js';
@@ -59,7 +63,7 @@ import { createSelectedTabFollow } from './selected-tab-follow.js';
 import { createSidebarCompletionState } from './sidebar-completion.js';
 import { toolResultText } from './tool-result.js';
 import { renderEditCards } from './tool-artifacts.js';
-import { chatErrorPresentation, duplicateChatErrors } from './chat-error.js';
+import { chatErrorPresentation, duplicateChatErrors, geminiReplyVisible } from './chat-error.js';
 import { renderRecoveryCountdowns } from './recovery.js';
 import { recoveryEpisode, type EpisodeItem, type RecoveryEpisode } from './recovery-episode.js';
 import { CUSTOM_CONTINUE_MAX_CHARS, type RecoveryCountdown } from '../shared/recovery.js';
@@ -252,7 +256,7 @@ let newChatBranch: { sessionId: string; conversationId: string; messageId: strin
  * Edit & resubmit (#365): the question the composer is editing, how many messages after it ChatGPT's
  * edit replaces, and the draft the composer held before, given back when the edit ends.
  */
-let editingQuestion: { sessionId: string; messageId: string; later: number; previousDraft: string } | null = null;
+let editingQuestion: { sessionId: string; messageId: string; later: number; previousDraft: string; copyConversationId?: string; nativeGemini?: GeminiNativeEdit } | null = null;
 /** ChatGPT's own conversation and message ids; a synthetic interim id is never a branch point. */
 const NATIVE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 let projects: LocalProject[] = [];
@@ -3228,21 +3232,29 @@ function paintEditNotice(): void {
     row.classList.toggle('is-being-edited', row.dataset.questionId === editing?.messageId);
   notice.hidden = !editing;
   if (!editing) { delete notice.dataset.editFor; return; }
-  if (notice.dataset.editFor === `${editing.messageId}:${editing.later}`) return;
-  notice.dataset.editFor = `${editing.messageId}:${editing.later}`;
+  const editFor = `${editing.messageId}:${editing.later}:${editing.copyConversationId ?? ''}:${JSON.stringify(editing.nativeGemini ?? null)}`;
+  if (notice.dataset.editFor === editFor) return;
+  notice.dataset.editFor = editFor;
   const cancel = dockAction(() => t('Cancel edit'), 'i-x', () => endEditing(true));
   cancel.classList.add('edit-draft-cancel');
-  notice.replaceChildren(icon('i-pencil'), el('span', 'queue-label', () => editing.later
+  notice.replaceChildren(icon(editing.copyConversationId ? 'i-arrow-right' : 'i-pencil'), el('span', 'queue-label', () => editing.copyConversationId
+    ? t('Preparing a copy · sends a new message; keeps history') : editing.nativeGemini
+    ? t('Native Edit · replaces the selected question and later branch; keeps local archived history. Requires exact native chat.') : editing.later
     ? tn('Editing your message · replaces {0} later message', 'Editing your message · replaces {0} later messages', editing.later)
     : t('Editing your message')), cancel);
 }
 
 /** Puts one of your questions into the composer to edit it, keeping the draft that was there. */
-function startEditing(event: Extract<SessionEvent, { kind: 'user_message' }>, later: number): void {
+function startEditing(event: Extract<SessionEvent, { kind: 'user_message' }>, later: number, copy = false): void {
   if (!selectedId || !event.messageId) return;
+  const chat = sessionById(selectedId);
+  if (copy && !copyableGeminiQuestion(event, chat ?? null)) return;
+  const nativeGemini = !copy && chat?.provider === 'gemini' ? nativeGeminiEditFor(event, events, chat) : null;
+  if (!copy && chat?.provider === 'gemini' && !nativeGemini) { toast(t('This question can no longer be edited in its native chat.')); return; }
+  if ((copy || nativeGemini) && imageDrafts.get(draftKey())?.length) { toast(t('An edit changes only the text. Send files in a new message.')); return; }
   const input = $<HTMLTextAreaElement>('chatInput');
   const previousDraft = editingQuestion?.sessionId === selectedId ? editingQuestion.previousDraft : input.value;
-  editingQuestion = { sessionId: selectedId, messageId: event.messageId, later, previousDraft };
+  editingQuestion = { sessionId: selectedId, messageId: event.messageId, later, previousDraft, ...(copy && chat?.conversationId ? { copyConversationId: chat.conversationId } : {}), ...(nativeGemini ? { nativeGemini } : {}) };
   input.value = authoredUserMessageText(event);
   input.dispatchEvent(new Event('input', { bubbles: true }));
   paintEditNotice();
@@ -3263,7 +3275,15 @@ function endEditing(restore: boolean): void {
   paintEditNotice();
 }
 
-/** Your question in this chat, as ChatGPT can edit it: its newest version, in a chat ChatGPT knows. */
+/** Same eligibility predicate as Main; no guessed identity from visible text/position. */
+function nativeGeminiEditFor(event: SessionEvent, history: readonly SessionEvent[], chat: SessionSummary | null | undefined): GeminiNativeEdit | null {
+  if (event.kind !== 'user_message' || !event.messageId || chat?.provider !== 'gemini') return null;
+  const displaced = geminiDisplacedMessageIds(history);
+  if (displaced.has(event.messageId) || (event.geminiObservedAlias && displaced.has(event.geminiObservedAlias))) return null;
+  return geminiNativeEditForQuestion(history, chat, event.messageId);
+}
+
+/** Your question in this chat: proven active Gemini branch or an editable ChatGPT version. */
 function editableQuestion(
   event: SessionEvent,
   history: readonly SessionEvent[],
@@ -3271,13 +3291,24 @@ function editableQuestion(
   replacedIds?: ReadonlySet<string>,
   retiredBefore?: number
 ): event is Extract<SessionEvent, { kind: 'user_message' }> {
+  if (chat?.provider === 'gemini') return nativeGeminiEditFor(event, history, chat) !== null;
   if (event.kind !== 'user_message' || !event.messageId || !NATIVE_ID.test(event.messageId)) return false;
-  if (!chat?.conversationId || !NATIVE_ID.test(chat.conversationId) || chat.origin?.kind === 'worker' || chat.origin?.kind === 'helper') return false;
+  if (!chat?.conversationId || !NATIVE_ID.test(chat.conversationId) || (chat.provider && chat.provider !== 'chatgpt') || chat.origin?.kind === 'worker' || chat.origin?.kind === 'helper') return false;
   if (continuationMarkerOf(event.message.text)) return false;
   // A chat Compact & Resume left has its own messages; only the current one can be edited.
   const cutoff = retiredBefore ?? Math.max(0, ...Object.values(chat.retiredChatAt ?? {}));
   if (event.time < cutoff) return false;
   return replacedIds ? !replacedIds.has(event.messageId) : !history.some(other => other.kind === 'user_message' && other.replaces === event.messageId);
+}
+
+/** A separate new message, never an implicit fallback from a failed native edit. */
+function copyableGeminiQuestion(event: SessionEvent, chat: SessionSummary | null): boolean {
+  if (!isGeminiCopySource(event, chat)) return false;
+  const displaced = geminiDisplacedMessageIds(events);
+  if ((event.messageId && displaced.has(event.messageId)) || (event.geminiObservedAlias && displaced.has(event.geminiObservedAlias))) return false;
+  // An explicit outbox row can distinguish authored input from an automatic continuation.
+  const row = pendingComposerInputs.find(entry => entry.id === event.inputId);
+  return !row || ((row.authoredSource ?? 'text') === 'text' && !row.finishOwner && !row.recovery && (!row.purpose || row.purpose === 'user') && !row.stages?.length);
 }
 
 /**
@@ -3532,16 +3563,42 @@ async function openBookmark(sessionId: string, mark: SessionBookmark): Promise<v
   toast(t(removed.ok ? 'This answer is no longer in the chat, so its bookmark was removed.' : 'This answer is no longer in the chat.'));
 }
 
-/** The Edit action under one of your questions. */
-function questionActions(event: Extract<SessionEvent, { kind: 'user_message' }>, later: number): HTMLElement {
+/** Clipboard is independent of editability; a Gemini copy-send is not native Edit. */
+function questionActions(event: Extract<SessionEvent, { kind: 'user_message' }>,
+  presentation: UserMessagePresentation, later = 0, edit: 'native' | 'resend' | null = null,
+  current?: () => boolean): HTMLElement | null {
   const bar = el('div', 'question-actions');
-  const edit = el('button', 'answer-action question-edit') as HTMLButtonElement;
-  edit.type = 'button';
-  edit.append(icon('i-pencil'));
-  ui(edit, 'title', () => t('Edit message')); ui(edit, 'aria-label', () => t('Edit message'));
-  edit.addEventListener('click', () => startEditing(event, later));
-  bar.append(edit);
-  return bar;
+  const owner = selectedId;
+  const onTarget = current ?? (() => selectedId === owner && detailFor === owner && !newChatSelected);
+  const value = presentation.text;
+  // Do not copy a collapsed, unverified transport-looking row as authored text.
+  if (value && presentation.kind !== 'unverified') {
+    const copy = el('button', 'answer-action question-copy') as HTMLButtonElement;
+    copy.type = 'button';
+    const glyph = icon('i-copy');
+    copy.append(glyph);
+    ui(copy, 'title', () => t('Copy message')); ui(copy, 'aria-label', () => t('Copy message'));
+    let copiedTimer: number | undefined;
+    copy.addEventListener('click', async () => {
+      if (!onTarget() || !copy.isConnected) return;
+      const copied = await run(api.writeClipboard(value)).catch(() => { if (onTarget()) toast(t('Could not copy text.')); return false; });
+      if (!copied || !onTarget() || !copy.isConnected) return;
+      setIcon(glyph, 'i-check'); copy.classList.add('is-done');
+      window.clearTimeout(copiedTimer);
+      copiedTimer = window.setTimeout(() => { setIcon(glyph, 'i-copy'); copy.classList.remove('is-done'); }, 1500);
+    });
+    bar.append(copy);
+  }
+  if (edit) {
+    const button = el('button', `answer-action ${edit === 'native' ? 'question-edit' : 'question-resend'}`) as HTMLButtonElement;
+    button.type = 'button';
+    button.append(icon(edit === 'native' ? 'i-pencil' : 'i-arrow-right'));
+    const label = () => t(edit === 'native' ? 'Edit message' : 'Send a copy');
+    ui(button, 'title', label); ui(button, 'aria-label', label);
+    button.addEventListener('click', () => { if (onTarget() && button.isConnected) startEditing(event, later, edit === 'resend'); });
+    bar.append(button);
+  }
+  return bar.childElementCount ? bar : null;
 }
 
 /** Opens the chat a branch came from, at the exact reply it was branched from. */
@@ -3556,7 +3613,8 @@ async function openBranchSource(sessionId: string, messageId: string): Promise<v
 /** The reply a new chat may branch from: a native reply in a chat ChatGPT knows, never a worker's. */
 function branchPoint(messageId: string | undefined): typeof newChatBranch {
   const source = sessions.find(row => row.id === selectedId);
-  if (!source || !messageId || !NATIVE_ID.test(messageId) || !source.conversationId || !NATIVE_ID.test(source.conversationId)) return null;
+  if (!source || (source.provider !== undefined && source.provider !== 'chatgpt') || !messageId || !NATIVE_ID.test(messageId) ||
+      !source.conversationId || !NATIVE_ID.test(source.conversationId)) return null;
   if (source.origin?.kind === 'worker' || source.origin?.kind === 'helper') return null;
   return { sessionId: source.id, conversationId: source.conversationId, messageId, title: shownSessionTitle(source) };
 }
@@ -3588,6 +3646,41 @@ function canonicalMessageKey(event: SessionEvent): string | null {
   return null;
 }
 
+/** Either half of a Gemini reply (provider end or visible prose) may arrive first.
+ * Compare the merged timeline to its previous snapshot: no extra completion ledger,
+ * and a repeat observation of the same reply does not announce it twice. */
+function newGeminiReplies(previous: readonly SessionEvent[], delta: readonly SessionEvent[]): number {
+  const touched = new Set<string>();
+  for (const event of delta) if (event.turnId && (event.kind === 'turn_end' || (event.kind === 'assistant_message' && event.final)))
+    touched.add(event.turnId);
+  if (!touched.size) return 0;
+  const proven = (rows: readonly SessionEvent[]) => {
+    const ended = new Set<string>();
+    const last = new Map<string, Extract<SessionEvent, { kind: 'assistant_message' }>>();
+    for (const event of rows) {
+      const id = event.turnId;
+      if (!id || !touched.has(id)) continue;
+      if (event.kind === 'turn_end') {
+        if (event.outcome === 'completed' && !event.continued) ended.add(id);
+        else ended.delete(id);
+      }
+      if (event.kind === 'assistant_message') {
+        const prior = last.get(id);
+        if (!prior || (event.finalContentSeq ?? event.seq) > (prior.finalContentSeq ?? prior.seq)) last.set(id, event);
+      }
+    }
+    for (const id of ended) {
+      const reply = last.get(id);
+      if (!reply || !geminiReplyVisible(reply)) ended.delete(id);
+    }
+    return ended;
+  };
+  const before = proven(previous);
+  let count = 0;
+  for (const id of proven(events)) if (!before.has(id)) count++;
+  return count;
+}
+
 /** Bumped by every clear and delayed write of #turnAnnounce, so a stale delayed write is dropped. */
 let turnAnnounceWrite = 0;
 /** Long enough for a screen reader to finish "Reply finished" before the next one is queued. */
@@ -3598,15 +3691,17 @@ const TURN_ANNOUNCE_GAP_MS = 1000;
  * empties the region, so the same words are read again when that one ends. Several completions in
  * one read are each read out, one after another.
  */
-function announceFinishedTurns(delta: readonly SessionEvent[]): void {
+function announceFinishedTurns(delta: readonly SessionEvent[], previous: readonly SessionEvent[], provider?: ChatProvider): void {
   const region = $('turnAnnounce'), before = region.textContent, text = t("Reply finished");
   let finished = 0;
   for (const event of delta) {
     if (event.kind === 'user_message' || event.kind === 'turn_start') { region.textContent = ''; turnAnnounceWrite++; }
-    else if (event.kind === 'turn_end' && event.outcome === 'completed') finished++;
+    else if (provider !== 'gemini' && event.kind === 'turn_end' && event.outcome === 'completed') finished++;
   }
   // A Goal or Loop continue can start the next turn in the same read: the end still counts.
-  if (finished === 0 || deps.state()?.config.ui.announceTurns !== true) return;
+  if (deps.state()?.config.ui.announceTurns !== true) return;
+  if (provider === 'gemini') finished = newGeminiReplies(previous, delta);
+  if (finished === 0) return;
   // A later read or a chat switch in between wins: it bumps the write, and what is still waiting drops.
   const selection = selectionGeneration, write = ++turnAnnounceWrite;
   const current = (): boolean => selection === selectionGeneration && write === turnAnnounceWrite && deps.state()?.config.ui.announceTurns === true;
@@ -4816,8 +4911,11 @@ async function loadDetail(navigate = false, olderBefore?: number, newerFrom?: nu
     // appearance. This helper existed already but was never wired into the desktop reader,
     // which is why "Inspecting…" and "Inspected…" still appeared as siblings.
     let deltaChanged = false;
-    if (incremental) { deltaChanged = mergeDetailDelta(detail.events); announceFinishedTurns(detail.events); }
-    else {
+    if (incremental) {
+      const previous = events;
+      deltaChanged = mergeDetailDelta(detail.events);
+      announceFinishedTurns(detail.events, previous, detail.summary?.provider ?? observed?.provider);
+    } else {
       const visible = detail.events.filter(event => !(event.kind === 'assistant_message' && event.retracted === true));
       const folded = chronological(foldProgress(visible));
       if (newerFrom !== undefined) {
@@ -6975,14 +7073,44 @@ function trustNoticeText(text: string): string {
   return text;
 }
 
-function eventBody(event: SessionEvent, context?: { id: string; current: () => boolean; history: readonly SessionEvent[] }): HTMLElement {
+type UserMessagePresentation =
+  | { kind: 'message'; text: string }
+  | { kind: 'unverified'; text: ''; originalText: string; label: string }
+  | { kind: 'worker-assignment'; text: string; originalText: string; label: string };
+
+/** One presentation for both the bubble and its clipboard action, without changing stored events. */
+function userMessagePresentation(event: Extract<SessionEvent, { kind: 'user_message' }>,
+  session: SessionSummary | null | undefined, possibleAliases?: ReadonlySet<number>): UserMessagePresentation {
+  const worker = workerPromptPresentation(event, session);
+  if (worker.kind === 'worker-assignment') return { kind: worker.kind, text: worker.text, originalText: worker.originalText,
+    label: 'Unverified opening capture · Show original' };
+  if (possibleAliases?.has(event.seq)) return { kind: 'unverified', text: '', originalText: worker.text,
+    label: 'Possible transport echo · Show original' };
+  const geminiWorker = geminiWorkerOpening(event, session);
+  if (geminiWorker) return geminiWorker;
+  if (geminiUnverifiedHistoricalText(event, session)) return { kind: 'unverified', text: '', originalText: worker.text,
+    label: 'Unverified historical message · Show original' };
+  return worker;
+}
+
+function historicalGeminiDisclosure(value: string, label = 'Unverified historical message · Show original'): HTMLElement {
+  const details = document.createElement('details');
+  details.className = 'gemini-unverified-history';
+  details.append(el('summary', 'meta', () => t(label)),
+    textBlock('msg user-message-text', value, false, value.length));
+  return details;
+}
+
+function eventBody(event: SessionEvent, context?: { id: string; current: () => boolean; history: readonly SessionEvent[] },
+  presentation?: UserMessagePresentation): HTMLElement {
   switch (event.kind) {
     case 'session_start':
       return el('p', 'meta', () => t("Session started — {0}", [event.title]));
     case 'user_message': {
+      const view = presentation ?? userMessagePresentation(event, sessionById(context?.id ?? selectedId));
       const box = el('div', 'said is-user');
       box.classList.add('has-reaction-slot');
-      box.append(el('b', '', () => t("You")));
+      box.append(el('b', '', () => t(view.kind === 'worker-assignment' ? 'Assigned task' : view.kind === 'unverified' ? 'Unverified capture' : 'You')));
       const attachments = el('div', 'message-attachments');
       if (event.attachments?.length) attachments.append(...event.attachments.map(file => {
         const card = attachmentCard(file);
@@ -7022,8 +7150,10 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
       if (!assets.length) for (const image of retained) preview(image.dataUrl, true);
       // Native ChatGPT can prepend a blank paragraph. Ignore it only when a
       // complete instruction frame validates; keep the authored suffix exact.
-      const userText = authoredUserMessageText(event);
-      if (userText) box.append(textBlock('msg user-message-text', userText, event.authoredText === undefined && event.message.truncated, event.authoredText?.length ?? event.message.chars));
+      if (view.text) box.append(textBlock('msg user-message-text', view.text,
+        view.kind === 'message' && event.authoredText === undefined && event.message.truncated,
+        view.kind === 'message' ? event.authoredText?.length ?? event.message.chars : view.text.length));
+      if (view.kind !== 'message') box.append(historicalGeminiDisclosure(view.originalText, view.label));
       // Edit & resubmit (#365): a later version of one of your questions; the earlier one folds below.
       if (event.replaces) box.append(el('span', 'message-edited', () => t('Edited version')));
       paintMessageReaction(box, event.reaction);
@@ -7063,6 +7193,10 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
       );
       const stripped = stripDisplayedMcpToolBlocks(event.message.text);
       if (stripped.stripped && !stripped.text) {
+        if (geminiUnverifiedHistoricalText(event, sessionById(sessionId))) {
+          box.append(historicalGeminiDisclosure(event.message.text));
+          return box;
+        }
         box.replaceChildren(
           el('b', '', () => (event.final ? 'Gemini' : t('Gemini (partial)'))),
           el('p', 'meta', 'Gemini requested local tools. This is not a final answer. Check the tool activity or error below.')
@@ -7184,8 +7318,10 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
     case 'chat_error': {
       const notice = el('div', 'chat-error-notice');
       notice.setAttribute('role', 'status');
-      const activeProvider = sessions.find(session => session.id === selectedId)?.provider;
-      const presentation = () => chatErrorPresentation(event, context?.history ?? events, activeProvider);
+      // A worker conversation can be open alongside a Prime from another provider.
+      const owner = context?.id ?? detailFor ?? selectedId;
+      const provider = sessionById(owner)?.provider;
+      const presentation = () => chatErrorPresentation(event, context?.history ?? events, provider, owner);
       // The timeline signature includes this projection, so later completion/work repaints it.
       notice.classList.toggle('is-resolved', presentation().resolved);
       notice.classList.toggle('is-reloaded', presentation().reloaded);
@@ -7348,7 +7484,8 @@ function stoppedTurnEnd(event: SessionEvent, history: readonly SessionEvent[], l
 /** How far apart seen and written must be before a row shows when its message was written. */
 const AUTHORED_TIME_GAP_MS = 5 * 60_000;
 
-function eventRow(event: SessionEvent): HTMLElement {
+function eventRow(event: SessionEvent, presentation?: UserMessagePresentation,
+  context?: { id: string; current: () => boolean; history: readonly SessionEvent[] }): HTMLElement {
   const row = el('div', `ev ev-${event.kind}`);
   // A note the app filed about its own work (a recovery reload), not ChatGPT's phase caption.
   if (event.kind === 'progress' && event.source === 'app') row.dataset.appNote = '';
@@ -7364,7 +7501,7 @@ function eventRow(event: SessionEvent): HTMLElement {
   if (event.agent && event.agent !== 'prime' && !(currentWorker?.kind === 'worker' && currentWorker.agentId === event.agent)) {
     body.append(el('span', 'chip', event.agent));
   }
-  body.append(eventBody(event));
+  body.append(eventBody(event, context, presentation));
   // A refused call from a chat Compact & Resume already replaced is not a placement failure:
   // its request id proved exactly which chat it came from, and that chat's stopped turn simply
   // kept calling from OpenAI's side. Say so beside the row, or a full Unattributed bucket of
@@ -7502,7 +7639,7 @@ interface CompactionBlock {
 }
 
 /** Edit & resubmit (#365): the versions an edit replaced, and what followed them, as one row. */
-interface EarlierVersions { replacing: string; versions: number; time: number; events: SessionEvent[] }
+interface EarlierVersions { replacing: string; versions: number; time: number; events: SessionEvent[]; nativeArchive?: true; aliases?: Set<number> }
 
 type TimelineItem = { kind: 'event'; event: SessionEvent } | { kind: 'compaction'; block: CompactionBlock } | { kind: 'earlier'; fold: EarlierVersions };
 
@@ -7513,12 +7650,13 @@ type TimelineItem = { kind: 'event'; event: SessionEvent } | { kind: 'compaction
  * the newest version, chains of edits included. Late re-observations of the folded messages (a page
  * re-scan) belong to them too. A replaced question outside the loaded history folds nothing.
  */
-function earlierVersions(source: readonly SessionEvent[]): { hidden: Set<number>; after: Map<number, EarlierVersions> } {
+function earlierVersions(source: readonly SessionEvent[], session?: SessionSummary | null): { hidden: Set<number>; after: Map<number, EarlierVersions> } {
+  if (session?.provider === 'gemini') return archivedGeminiBranches(source, session);
   const firstAt = new Map<string, number>(), replaces = new Map<string, string>();
   source.forEach((event, index) => {
     if (event.kind !== 'user_message' || !event.messageId) return;
     if (!firstAt.has(event.messageId)) firstAt.set(event.messageId, index);
-    if (event.replaces && event.replaces !== event.messageId) replaces.set(event.messageId, event.replaces);
+    if (!event.geminiEditReceipt && event.replaces && event.replaces !== event.messageId) replaces.set(event.messageId, event.replaces);
   });
   const replaced = new Set(replaces.values());
   const hidden = new Set<number>(), after = new Map<number, EarlierVersions>();
@@ -7548,6 +7686,76 @@ function earlierVersions(source: readonly SessionEvent[]): { hidden: Set<number>
   return { hidden, after };
 }
 
+/** Gemini receipt graphs archive exact displaced IDs, never a chronological
+ * interval. A later cut can displace an earlier archive's anchor: merge its
+ * recorded contents into the surviving local disclosure, not a provider branch. */
+function archivedGeminiBranches(source: readonly SessionEvent[], session: SessionSummary): { hidden: Set<number>; after: Map<number, EarlierVersions> } {
+  const hidden = new Set<number>(), after = new Map<number, EarlierVersions>();
+  const echoes = geminiTimelineEchoes(source, session);
+  const users = source.filter((event): event is Extract<SessionEvent, { kind: 'user_message' }> => event.kind === 'user_message');
+  const links = new Map<string, { anchor: typeof users[number]; ids: Set<string>; aliases: Set<number> }>();
+  const scopedId = (conversation: string, id: string) => `${conversation}\u0000${id}`;
+  for (const anchor of users) {
+    if (!anchor.messageId || !anchor.geminiEditReceipt || !anchor.replacesConfirmed || !anchor.conversationId ||
+        !session.chatIds.includes(anchor.conversationId)) continue;
+    const ids = geminiDisplacedMessageIds([anchor]);
+    if (!ids.size || ids.has(anchor.messageId)) continue;
+    const aliases = new Set<number>();
+    // A confirmed receipt explicitly names its native alias. Preserve the
+    // observed wire row for inspection, but not as another authored question.
+    for (const row of users) {
+      if (!row.messageId || !row.geminiObservedAlias || !ids.has(row.geminiObservedAlias) ||
+          row.inputDelivery !== 'confirmed' || row.conversationId !== anchor.conversationId) continue;
+      const observations = users.filter(other => other.messageId === row.geminiObservedAlias && echoes.has(other.seq));
+      if (observations.length !== 1) continue;
+      ids.add(row.messageId); aliases.add(observations[0]!.seq);
+    }
+    if (anchor.geminiEditReceipt.nativeMessageId) {
+      const native = anchor.geminiEditReceipt.nativeMessageId;
+      for (const row of users) if (row.messageId === native && row.conversationId === anchor.conversationId) aliases.add(row.seq);
+    }
+    const key = scopedId(anchor.conversationId, anchor.messageId);
+    const prior = links.get(key);
+    if (!prior || prior.anchor.seq < anchor.seq) links.set(key, { anchor, ids, aliases });
+  }
+  const displaced = new Set([...links.values()].flatMap(link => [...link.ids].map(id => scopedId(link.anchor.conversationId!, id))));
+  for (const [root, link] of links) {
+    if (displaced.has(root) || echoes.has(link.anchor.seq)) continue;
+    const conversation = link.anchor.conversationId!, current = link.anchor.messageId!;
+    const ids = new Set<string>(), aliases = new Set<number>(), visited = new Set<string>();
+    const pending = [root];
+    while (pending.length) {
+      const key = pending.pop()!;
+      if (visited.has(key)) continue;
+      const part = links.get(key);
+      if (!part) continue;
+      visited.add(key);
+      for (const id of part.ids) { ids.add(id); const child = scopedId(conversation, id); if (links.has(child)) pending.push(child); }
+      for (const seq of part.aliases) aliases.add(seq);
+    }
+    if (ids.has(current)) continue; // a cyclic/malformed receipt cannot own a fold
+    const isDisplaced = (event: Extract<SessionEvent, { kind: 'user_message' | 'assistant_message' }>) =>
+      !!event.messageId && ids.has(event.messageId) && (event.kind !== 'user_message' || event.conversationId === conversation);
+    const activeTurns = new Set(source.flatMap(event =>
+      (event.kind === 'user_message' || event.kind === 'assistant_message') && event.turnId &&
+      !isDisplaced(event) ? [event.turnId] : []));
+    const folded = source.filter(event => {
+      if (event.kind === 'user_message' || event.kind === 'assistant_message') return isDisplaced(event);
+      // A lifecycle's recorded exact question owner is the only link for
+      // activity. A reused/active turn or an unrelated report stays visible.
+      if (!event.turnId || activeTurns.has(event.turnId)) return false;
+      const owner = session.timelineTurns?.[event.turnId]?.questionId;
+      if (!owner || !ids.has(owner)) return false;
+      if (event.kind === 'tool_call' && event.call.conversationId !== conversation) return false;
+      return event.kind !== 'session_start' && event.kind !== 'handoff';
+    });
+    if (!folded.length) continue;
+    for (const event of folded) hidden.add(event.seq);
+    after.set(link.anchor.seq, { replacing: current, versions: visited.size, time: link.anchor.time, events: folded, nativeArchive: true, aliases });
+  }
+  return { hidden, after };
+}
+
 function continuationMarker(event: SessionEvent): { kind: 'HANDOFF' | 'RESUME'; token: string } | null {
   if (event.kind !== 'user_message') return null;
   const match = continuationMarkerOf(event.message.text);
@@ -7571,8 +7779,11 @@ function continuationMarker(event: SessionEvent): { kind: 'HANDOFF' | 'RESUME'; 
  */
 function timelineItems(source: SessionEvent[]): TimelineItem[] {
   const items: TimelineItem[] = [];
-  const echoes = geminiTimelineEchoes(source);
-  const folds = earlierVersions(source);
+  const session = sessionById(selectedId);
+  const echoes = geminiTimelineEchoes(source, session);
+  const folds = earlierVersions(source, session);
+  const toolNotices = deps.state()?.config.ui.developerMode === true ? new Set<number>() :
+    geminiTimelineToolNoticeEchoes(source.filter(event => !folds.hidden.has(event.seq)), session);
   const blocks = new Map<string, CompactionBlock>();
   let open: CompactionBlock | null = null;
   const blockFor = (token: string, event: SessionEvent): CompactionBlock => {
@@ -7597,7 +7808,7 @@ function timelineItems(source: SessionEvent[]): TimelineItem[] {
   };
   for (const event of source) {
     if (folds.hidden.has(event.seq)) continue;
-    if (isInternalMcpResultMessage(event) || echoes.has(event.seq)) continue;
+    if (isInternalMcpResultMessage(event) || echoes.has(event.seq) || toolNotices.has(event.seq)) continue;
     const marker = continuationMarker(event);
     if (marker && event.kind === 'user_message') {
       const block = blockFor(marker.token, event);
@@ -7795,7 +8006,8 @@ const openEarlierVersions = new Set<string>();
  * The row an edit's earlier versions fold into, drawn like an activity disclosure. Its messages,
  * each at its latest revision, are drawn only once it is opened.
  */
-function earlierVersionsRow(fold: EarlierVersions, key: string): HTMLElement {
+function earlierVersionsRow(fold: EarlierVersions, key: string, session: SessionSummary | null | undefined,
+  possibleAliases: ReadonlySet<number>): HTMLElement {
   const latest = new Map<string, SessionEvent>();
   for (const event of fold.events) {
     if (event.kind === 'user_message' || (event.kind === 'assistant_message' && (event.final || event.state === 'final'))) {
@@ -7809,12 +8021,31 @@ function earlierVersionsRow(fold: EarlierVersions, key: string): HTMLElement {
   const summary = document.createElement('summary');
   const symbol = el('span', 'activity-symbol');
   symbol.append(icon('i-clock'));
-  summary.append(symbol, el('span', 'activity-title', () => fold.versions > 1
+  summary.append(symbol, el('span', 'activity-title', () => fold.nativeArchive
+    ? tn('Archived history · {0} message', 'Archived history · {0} messages', messages.length)
+    : fold.versions > 1
     ? tn('Earlier versions · {0} message', 'Earlier versions · {0} messages', messages.length)
     : tn('Earlier version · {0} message', 'Earlier version · {0} messages', messages.length)), disclosureChevron('ico activity-chevron'));
   const body = el('div', 'tool-group-body');
   group.append(summary, body);
-  const fill = () => { if (group.open && !body.childElementCount) body.append(...messages.map(event => eventRow(event))); };
+  const fill = () => {
+    if (!group.open || body.childElementCount) return;
+    if (fold.nativeArchive) body.append(el('p', 'meta', () => t('Local recorded history only — not a provider branch switch. Past tool effects are not undone.')));
+    const recorded = fold.nativeArchive ? fold.events.filter(event =>
+      (event.kind !== 'user_message' && event.kind !== 'assistant_message') || messages.includes(event)) : messages;
+    const context = fold.nativeArchive && session ? { id: session.id, current: () => selectedId === session.id && group.isConnected, history: fold.events } : undefined;
+    body.append(...recorded.map(event => {
+      const view: UserMessagePresentation | undefined = event.kind === 'user_message'
+        ? fold.aliases?.has(event.seq) ? { kind: 'unverified', text: '', originalText: event.message.text, label: 'Archived native capture · Show original' }
+          : userMessagePresentation(event, session, possibleAliases) : undefined;
+      const row = eventRow(event, view, context);
+      if (event.kind === 'user_message' && view) {
+        const actions = questionActions(event, view);
+        if (actions) row.querySelector('.ev-body')?.append(actions);
+      }
+      return row;
+    }));
+  };
   group.open = openEarlierVersions.has(key);
   fill();
   group.addEventListener('toggle', () => { if (group.open) addBoundedSet(openEarlierVersions, key); else openEarlierVersions.delete(key); fill(); });
@@ -7823,7 +8054,7 @@ function earlierVersionsRow(fold: EarlierVersions, key: string): HTMLElement {
 
 /** What a row was drawn from; a different signature is a different row. */
 function itemSignature(item: TimelineItem): string {
-  if (item.kind === 'earlier') return `earlier|${item.fold.versions}|${item.fold.events.map(event => `${event.seq}:${'message' in event ? event.message.chars : ''}`).join(',')}`;
+  if (item.kind === 'earlier') return `earlier|${item.fold.versions}|${item.fold.nativeArchive ? 'archive' : ''}|${[...(item.fold.aliases ?? [])].join(',')}|${item.fold.events.map(event => `${event.seq}:${'message' in event ? event.message.chars : ''}`).join(',')}`;
   if (item.kind === 'compaction') {
     const { block } = item;
     return [
@@ -8354,7 +8585,7 @@ function paintDetail(followBottom = historyBefore === null): void {
   paintGeminiComposerControls();
   const config = deps.state()?.config;
   const composerProv = activeComposerProvider();
-  if (config) paintContextMeter(summary, config, composerProv === 'gemini' ? geminiComposerSendModel() : composerProv === 'chatgpt' ? confirmedComposerModel() : null);
+  if (config) paintContextMeter(summary, config, composerProv === 'gemini' ? geminiComposerSendModel() : composerProv === 'chatgpt' ? confirmedComposerModel() : null, composerProv);
   const project = selectedLocalProject();
   $('chatProjectContext').hidden = !project;
   $('chatProjectName').textContent = project?.name ?? '';
@@ -8439,7 +8670,8 @@ function paintDetail(followBottom = historyBefore === null): void {
   const retiredBefore = summary ? Math.max(0, ...Object.values(summary.retiredChatAt ?? {})) : 0;
   const devMode = config?.ui.developerMode === true;
   const workers = sessions.filter(entry => entry.origin?.kind === 'worker' && entry.origin.fromSessionId === selectedId && selectedId !== null);
-  const items = timelineItems(shown);
+  const items = timelineItems(workerOpeningOrder(shown, summary));
+  const possibleAliases = geminiUnverifiedReceiptAliases(events, summary);
   const latestCompaction = items.filter(item => item.kind === 'compaction').at(-1);
   const writing = messageBeingWritten();
   heldAtPaint = writing?.seq ?? null;
@@ -8465,7 +8697,9 @@ function paintDetail(followBottom = historyBefore === null): void {
     const loadedEdits = answerTurn ? turnIndex.editCount(answerTurn) : 0;
     const changedFiles = !!answerTurn && item.kind === 'event' && turnIndex.finished(answerTurn, item.event.seq) &&
       (loadedEdits > 0 || !turnIndex.hasFirstStart(answerTurn));
-    const editable = item.kind === 'event' && editableQuestion(item.event, events, summary, replacedQuestionIds, retiredBefore);
+    const view = item.kind === 'event' && item.event.kind === 'user_message' ? userMessagePresentation(item.event, summary, possibleAliases) : undefined;
+    const editable = view?.kind === 'message' && item.kind === 'event' && editableQuestion(item.event, events, summary, replacedQuestionIds, retiredBefore);
+    const copyEditable = view?.kind === 'message' && item.kind === 'event' && copyableGeminiQuestion(item.event, summary);
     const held = item.kind === 'event' && item.event.kind === 'assistant_message' && writing && item.event.seq === writing.seq
       ? { ...item.event, message: { ...item.event.message, text: writing.shown, chars: writing.shown.length } } : null;
     // A held message is drawn again only when a block finishes or its sources change: each chunk
@@ -8474,10 +8708,14 @@ function paintDetail(followBottom = historyBefore === null): void {
     // Its final text is not held. The shown text itself is compared: a revision can rewrite it to the same length.
     const sig = (held ? `${itemSignature({ kind: 'event', event: { ...held, seq: 0, time: 0, renderedHtml: undefined } })}\u0000held${JSON.stringify(held.references ?? [])}\u0000${held.message.text}`
       : itemSignature(item)) + (item.kind === 'event' && item.event.kind === 'assistant_message' && summary?.provider === 'gemini' ? '\u0000gemini' : '') + (item.kind === 'event' && item.event.kind === 'chat_error'
-      ? JSON.stringify(chatErrorPresentation(item.event, events, summary?.provider)) : '') + (answerTurn || looseAnswer ? '\u0000answer' : '') + (changedFiles ? `\u0000changes:${loadedEdits}` : '') +
+      ? JSON.stringify(chatErrorPresentation(item.event, events, summary?.provider, summary?.id ?? detailFor ?? selectedId)) : '') + (answerTurn || looseAnswer ? '\u0000answer' : '') + (changedFiles ? `\u0000changes:${loadedEdits}` : '') +
       (stopped ? '\u0000stopped' : '') +
       (item.kind === 'compaction' && item !== latestCompaction ? '\u0000superseded' : '') +
-      (editable ? `\u0000edit:${laterMessages.get(item.event.seq) ?? 0}` : '');
+      (editable ? `\u0000edit:${laterMessages.get(item.event.seq) ?? 0}` : copyEditable ? '\u0000edit-copy' : '') +
+      (view && view.kind !== 'message' ? `\u0000${view.kind}:${view.label}:${view.text}` : '') +
+      (item.kind === 'event' && item.event.kind === 'assistant_message' && geminiUnverifiedHistoricalText(item.event, summary) ? '\u0000unverified-assistant-history' : '') +
+      (item.kind === 'earlier' ? `\u0000${JSON.stringify(item.fold.events.filter((event): event is Extract<SessionEvent, { kind: 'user_message' }> => event.kind === 'user_message')
+        .map(event => { const earlier = userMessagePresentation(event, summary, possibleAliases); return earlier.kind === 'message' ? earlier.kind : [earlier.kind, earlier.label, earlier.text]; }))}` : '');
     keep.add(key);
     const cached = rowCache.get(key);
     const workerIds = JSON.stringify(item.kind === 'event' ? participatingWorkers(item.event, workers).map(worker => worker.id) : []);
@@ -8495,11 +8733,11 @@ function paintDetail(followBottom = historyBefore === null): void {
     }
     let built: HTMLElement;
     if (item.kind === 'compaction') built = compactionRow(item.block, cached?.row, item === latestCompaction);
-    else if (item.kind === 'earlier') built = earlierVersionsRow(item.fold, key);
+    else if (item.kind === 'earlier') built = earlierVersionsRow(item.fold, key, summary, possibleAliases);
     else if (held) {
       activeStreamMarkdownKey = `${detailFor ?? ''}\u0000${held.messageId || held.turnId || key}`;
       try { built = eventRow(held); } finally { activeStreamMarkdownKey = null; }
-    } else built = eventRow(item.event);
+    } else built = eventRow(item.event, view);
     if (answerTurn || looseAnswer) built.querySelector('.said')?.append(answerActions(answerTurn,
       item.kind === 'event' && item.event.kind === 'assistant_message' ? item.event.messageId : undefined,
       item.kind === 'event' && item.event.kind === 'assistant_message' ? { text: item.event.message.text, time: item.event.time } : undefined));
@@ -8508,10 +8746,13 @@ function paintDetail(followBottom = historyBefore === null): void {
       built.querySelector('.said')?.append(renderTurnChanges({ sessionId, turnId: answerTurn, from: turnIndex.from(answerTurn),
         current: () => selectedId === sessionId, openReview: project ? () => void reviewPanel?.show() : null }));
     }
-    if (editable && item.kind === 'event' && item.event.kind === 'user_message') {
-      built.querySelector('.ev-body')?.append(questionActions(item.event, laterMessages.get(item.event.seq) ?? 0));
-      built.dataset.questionId = item.event.messageId;
-      built.classList.toggle('is-being-edited', editingQuestion?.sessionId === selectedId && editingQuestion?.messageId === item.event.messageId);
+    if (item.kind === 'event' && item.event.kind === 'user_message' && view) {
+      const actions = questionActions(item.event, view, laterMessages.get(item.event.seq) ?? 0, editable ? 'native' : copyEditable ? 'resend' : null);
+      if (actions) built.querySelector('.ev-body')?.append(actions);
+      if (editable || copyEditable) {
+        built.dataset.questionId = item.event.messageId;
+        built.classList.toggle('is-being-edited', editingQuestion?.sessionId === selectedId && editingQuestion?.messageId === item.event.messageId);
+      }
     }
     // A later revision of the same answer keeps its row and the blocks it already showed.
     const answer = item.kind === 'event' && item.event.kind === 'assistant_message';
@@ -9748,7 +9989,8 @@ function steeredUserMessages(list: readonly SessionEvent[]): Set<number> {
   }
   nextTurnStarts.sort((a, b) => a - b);
   const asks = list
-    .filter((event): event is Extract<SessionEvent, { kind: 'user_message' }> => event.kind === 'user_message')
+    .filter((event): event is Extract<SessionEvent, { kind: 'user_message' }> =>
+      event.kind === 'user_message' && !isInternalMcpResultMessage(event))
     .sort((a, b) => a.time - b.time || a.seq - b.seq);
 
   for (const event of list) {
@@ -9799,7 +10041,8 @@ function steeredUserMessages(list: readonly SessionEvent[]): Set<number> {
  */
 function exchangeSegments(list: readonly SessionEvent[], steeredAsks: ReadonlySet<number>): Map<number, ExchangeSegment> {
   const asks = list
-    .filter((event): event is Extract<SessionEvent, { kind: 'user_message' }> => event.kind === 'user_message')
+    .filter((event): event is Extract<SessionEvent, { kind: 'user_message' }> =>
+      event.kind === 'user_message' && !isInternalMcpResultMessage(event))
     .sort((a, b) => a.time - b.time || a.seq - b.seq);
   const turnStartTimes = new Map<string, number>();
   for (const event of list) {
@@ -10952,7 +11195,7 @@ export function chatApply(state: AppState, previous?: Config): void {
   // After the picker took this state: the meter's Pro rule reads the picker, and before it could
   // still describe the previous model and fill a Pro chat toward a compaction point it never uses.
   const currentComposerProv = activeComposerProvider();
-  paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, currentComposerProv === 'gemini' ? geminiComposerSendModel() : currentComposerProv === 'chatgpt' ? confirmedComposerModel() : null);
+  paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, currentComposerProv === 'gemini' ? geminiComposerSendModel() : currentComposerProv === 'chatgpt' ? confirmedComposerModel() : null, currentComposerProv);
 
   applyChatChecked($<HTMLInputElement>('autoCompact'), config.compaction.auto, previous?.compaction.auto);
   applyChatValue(
@@ -11223,7 +11466,7 @@ function scheduledLabel(entry: { scheduled?: { dueAt: number; late: boolean } })
 function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
   const row = el('div', 'pending-message');
   row.classList.toggle('is-delivered', !entry.error && ['sent', 'tool'].includes(entry.state));
-  row.classList.toggle('is-delivery-error', !!entry.error || entry.state === 'failed');
+  row.classList.toggle('is-delivery-error', !!entry.error || entry.state === 'failed' || entry.state === 'unconfirmed');
   const held = routeHeld(entry);
   row.classList.toggle('is-route-held', held);
   const waiting = queuedWaitReason(entry);
@@ -11233,7 +11476,9 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
   if (!visibleInputIds.has(entry.id)) row.classList.add('is-entering');
   visibleInputIds.add(entry.id);
   if (visibleInputIds.size > 100) visibleInputIds.delete(visibleInputIds.values().next().value!);
-  const status = () => entry.error ? t(entry.error) : held ? t("Sending in a moment…") : waiting === 'send-check' ? sendCheckHold(entry)! : waiting === 'slots' ? t("Waiting for a free slot (Chats working at once)") : waiting === 'paused' ? t("ChatGPT asked to slow down · waits until it says") : waiting === 'extension' ? t("Waiting for the browser extension to connect") : waiting === 'tool-call' ? t("Waiting for the running tool call to finish") : waiting === 'chatgpt-answering' ? t("Waiting for ChatGPT to finish its answer") : waiting === 'chatgpt-turn' ? t("Waiting for ChatGPT's page to end its turn") : waiting === 'chatgpt-project' ? t("Creating this project in ChatGPT…") : waiting === 'chatgpt-project-failed' ? t("This project's ChatGPT Project isn't available. Retry it from the project's menu.") : waiting === 'project-removed' ? t("This chat's project was removed from the sidebar. Add its folder again to send this message, or cancel it.") : (entry.state === 'failed' ? t("Delivery not confirmed") : entry.state === 'decision' ? t("Preparing follow-up") : entry.state === 'browser' ? t("Delivery confirmation pending") : entry.state === 'tool' ? t("Sent to the active turn · awaiting receipt") : entry.dueAt > Date.now() ? t("Scheduled {0}", [new Date(entry.dueAt).toLocaleString(currentLanguage())]) : entry.delivery === 'tool' ? t("Waiting for the next tool call") : t("Queued"));
+  // The admitted input owns the page, even if the selected Prime has changed.
+  const pageName = providerDisplayName(normalizeChatProvider(entry.provider));
+  const status = () => entry.error ? t(entry.error) : held ? t("Sending in a moment…") : waiting === 'send-check' ? sendCheckHold(entry)! : waiting === 'slots' ? t("Waiting for a free slot (Chats working at once)") : waiting === 'paused' ? t("ChatGPT asked to slow down · waits until it says") : waiting === 'extension' ? t("Waiting for the browser extension to connect") : waiting === 'tool-call' ? t("Waiting for the running tool call to finish") : waiting === 'chatgpt-answering' ? t("Waiting for {0} to finish its answer", [pageName]) : waiting === 'chatgpt-turn' ? t("Waiting for {0}'s page to end its turn", [pageName]) : waiting === 'chatgpt-project' ? t("Creating this project in ChatGPT…") : waiting === 'chatgpt-project-failed' ? t("This project's ChatGPT Project isn't available. Retry it from the project's menu.") : waiting === 'project-removed' ? t("This chat's project was removed from the sidebar. Add its folder again to send this message, or cancel it.") : ((entry.state === 'failed' || entry.state === 'unconfirmed') ? t("Delivery not confirmed") : entry.state === 'decision' ? t("Preparing follow-up") : entry.state === 'browser' ? t("Delivery confirmation pending") : entry.state === 'tool' ? t("Sent to the active turn · awaiting receipt") : entry.dueAt > Date.now() ? t("Scheduled {0}", [new Date(entry.dueAt).toLocaleString(currentLanguage())]) : entry.delivery === 'tool' ? t("Waiting for the next tool call") : t("Queued"));
   const files = el('div', 'message-attachments');
   if (entry.attachments?.length) files.append(...entry.attachments.map(file => attachmentCard(file)));
   for (const image of entry.images ?? []) { const preview = document.createElement('img'); preview.src = image.dataUrl; preview.alt = image.name; files.append(preview); }
@@ -11249,7 +11494,7 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
   }
   const receipt = el('span', 'pending-message-status');
   ui(receipt, 'title', status); ui(receipt, 'aria-label', status);
-  if (entry.error || entry.state === 'failed' || held || waiting) {
+  if (entry.error || entry.state === 'failed' || entry.state === 'unconfirmed' || held || waiting) {
     ui(receipt, 'textContent', status);
   }
   else receipt.append(icon(['sent', 'tool'].includes(entry.state) ? 'i-check' : 'i-clock'));
@@ -11271,6 +11516,7 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
     ui(retry, 'title', () => unqueuedPlan ? t("Retry stage one with the complete plan and queued checkpoints") : t("Restore this message to the composer for review and sending"));
     retry.onclick = async () => {
       if (unqueuedPlan) { void retryPlannedInput(entry); return; }
+      if (isGeminiNativeEdit(entry.edit)) { toast(t('Verify the native chat, then choose Edit again. This delivery will not be replayed.')); return; }
       const input = $<HTMLTextAreaElement>('chatInput');
       // An edit in progress is an unsent draft too, even with the composer cleared: retrying must not replace it.
       if (authoredComposerText().trim() || imageDrafts.get(draftKey())?.length || editingQuestion?.sessionId === selectedId) { toast(t("Send or clear your current draft before retrying this message.")); return; }
@@ -11437,18 +11683,18 @@ function paintPendingInputs(): void {
   const all = pendingComposerInputs;
   for (const id of [...pageEchoMatches.keys()]) {
     const current = all.find(entry => entry.id === id) ?? startingInputs.get(id);
-    if (!current || current.messageId || ['sent', 'cancelled', 'failed'].includes(current.state)) pageEchoMatches.delete(id);
+    if (!current || current.messageId || ['sent', 'unconfirmed', 'cancelled', 'failed'].includes(current.state)) pageEchoMatches.delete(id);
   }
   const belongsToSelection = inputBelongsToCurrentSelection;
   // A pre-acceptance or failed-materialization row belongs only to its exact draft.
   // A fresh New Chat never inherits another opening.
   const unbound = (entry: InputEntry) => selectedId === null && pendingNewInput?.id === entry.id && pendingNewInput.generation === selectionGeneration && !entry.deliveredSessionId && entry.purpose !== 'decision' && ['queued', 'browser'].includes(entry.state);
   const notice = (entry: InputEntry) => belongsToSelection(entry) && entry.purpose !== 'decision' && entry.purpose !== 'rotation' &&
-    ['failed', 'cancelled'].includes(entry.state) && !!entry.error && !dismissedInputNotices.has(entry.id);
+    ['failed', 'cancelled', 'unconfirmed'].includes(entry.state) && !!entry.error && !dismissedInputNotices.has(entry.id);
   const anchored = (entry: InputEntry) => anchoredPendingInput(entry, all);
   const rows = all.filter((entry) => !dismissedInputNotices.has(entry.id) && (belongsToSelection(entry) || unbound(entry) || notice(entry)) && !(!notice(entry) && anchored(entry)) && !(queuedFollowup(entry) && ['queued', 'tool', 'browser'].includes(entry.state)) &&
     (notice(entry) || unbound(entry) || selectedId !== null || projectGroup(entry.projectId) === selectedProjectId) &&
-    (notice(entry) || !['sent', 'cancelled'].includes(entry.state) || (entry.state === 'sent' && entry.messageId && !anchored(entry))));
+    (notice(entry) || !['sent', 'cancelled', 'unconfirmed'].includes(entry.state) || (entry.state === 'sent' && entry.messageId && !anchored(entry))));
   for (const entry of startingInputs.values()) if (belongsToSelection(entry) && !anchored(entry) && !all.some(row => row.id === entry.id)) rows.push(entry);
   const host = $('inputQueue');
   // A row whose status changed is rebuilt; a control of it that had keyboard focus keeps it (CodeRabbit on #2054).
@@ -11456,7 +11702,7 @@ function paintPendingInputs(): void {
   const focused = active ? { id: active.closest<HTMLElement>('.pending-message')?.dataset.inputId, label: active.getAttribute('aria-label'), cls: active.className } : null;
   const previous = new Map([...host.querySelectorAll<HTMLElement>(':scope > .pending-message')].map(row => [row.dataset.inputId, row]));
   const next = rows.filter(entry => !historicalAutomaticInput(entry)).map(entry => {
-    const sig = JSON.stringify([entry.text, entry.state, entry.error, entry.dueAt, entry.scheduled, notice(entry), routeHeld(entry), queuedWaitReason(entry), entry.sendCheck, entry.stagesApplied,
+    const sig = JSON.stringify([entry.text, entry.provider, entry.state, entry.error, entry.dueAt, entry.scheduled, notice(entry), routeHeld(entry), queuedWaitReason(entry), entry.sendCheck, entry.stagesApplied,
       entry.stages, entry.attachments?.map(file => file.id), entry.images?.map(image => [image.name, image.dataUrl.length]),
       hasLaterModelActivity(entry.deliveredAt ?? entry.offeredAt ?? entry.createdAt)]);
     const old = previous.get(entry.id);
@@ -11896,8 +12142,23 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
   const editing = sessionId && editingQuestion?.sessionId === sessionId ? editingQuestion : null;
   if (editing && images.length) { toast(t('An edit changes only the text. Send files in a new message.')); return false; }
   if (editing && plan) { toast(t('An edit is sent as one message, not as a plan.')); return false; }
-  const edit = editing ? { messageId: editing.messageId } : undefined;
-  const chosenMode = edit ? 'auto' : delivery ?? $<HTMLSelectElement>('sendMode').value;
+  if (editing?.copyConversationId && (!sendingGemini || sessionById(sessionId)?.conversationId !== editing.copyConversationId)) {
+    toast(t('This chat changed while editing. Cancel the edit and try again.')); return false;
+  }
+  if (editing && !editing.copyConversationId && (sendingAgy || (sendingGemini && !editing.nativeGemini))) {
+    toast(t('Native Edit is not available for this provider.')); return false;
+  }
+  if (editing?.nativeGemini) {
+    const question = events.find(event => event.kind === 'user_message' && event.messageId === editing.messageId);
+    const current = question && nativeGeminiEditFor(question, events, sessionById(sessionId));
+    if (!sendingGemini || !current || current.conversationId !== editing.nativeGemini.conversationId ||
+        current.messageId !== editing.nativeGemini.messageId || current.previousAssistantId !== editing.nativeGemini.previousAssistantId ||
+        current.nativeMessageId !== editing.nativeGemini.nativeMessageId || JSON.stringify(current.branchPath) !== JSON.stringify(editing.nativeGemini.branchPath)) {
+      toast(t('This question can no longer be edited in its native chat.')); return false;
+    }
+  }
+  const edit = editing && !editing.copyConversationId ? editing.nativeGemini ?? { messageId: editing.messageId } : undefined;
+  const chosenMode = editing ? 'auto' : delivery ?? $<HTMLSelectElement>('sendMode').value;
   // Local input routing threshold, NOT a claim about a Google plan's token window.
   // Retain the exact authored text as UTF-8. Keep the short instruction and the
   // local MCP bootstrap inline, and use the existing durable attachment outbox.
@@ -11918,7 +12179,7 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
     images = [staged];
     text = longTextInstruction(staged);
   }
-  const mode = chosenMode === 'tool' ? 'auto' : chosenMode === 'after-turn' && controlledSessionId === selectedId && controlledSelection === selectionGeneration && controlledQueueAtFinish ? 'finish' : chosenMode;
+  const mode = chosenMode === 'tool' ? 'auto' : !editing?.copyConversationId && chosenMode === 'after-turn' && controlledSessionId === selectedId && controlledSelection === selectionGeneration && controlledQueueAtFinish ? 'finish' : chosenMode;
   const dueAt = Date.now();
   const id = crypto.randomUUID();
   const authoredDraft = authoredComposerText();
@@ -11934,9 +12195,12 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
     ? { sessionId: newChatBranch.sessionId, conversationId: newChatBranch.conversationId, messageId: newChatBranch.messageId }
     : reserved?.origin?.branchOf && reserved.origin.fromSessionId && !reserved.conversationId
       ? { sessionId: reserved.origin.fromSessionId, ...reserved.origin.branchOf } : undefined;
+  // A native ChatGPT branch (including an opening retry) must not inherit the global new-chat default.
+  if (branch && sendingProvider !== 'chatgpt') { toast(t('This chat cannot be branched')); return false; }
   const geminiFields = {
-    ...(sendingGemini ? { provider: 'gemini' as const } : sendingAgy ? { provider: 'agy' as const } : {}),
-    ...(geminiChatMode ? { geminiChatMode } : {})
+    ...(branch || sendingGemini || sendingAgy ? { provider: sendingProvider } : {}),
+    ...(geminiChatMode ? { geminiChatMode } : {}),
+    ...(editing?.copyConversationId ? { geminiEditCopy: { conversationId: editing.copyConversationId, messageId: editing.messageId } } : {})
   };
   setStartingInput(id, { id, sessionId, projectId, text, ...attachmentPayload, ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn',
     dueAt, ...modelSettings, ...geminiFields, state: 'queued', owner: null, createdAt: dueAt, conversationId: null });
@@ -12224,14 +12488,23 @@ export function initChat(next: Deps): void {
     agent: worker => [...(swarm?.agents ?? []), ...(swarm?.retainedWorkers ?? [])].find(entry => entry.role === 'worker' && entry.id === worker.origin?.agentId &&
       !!entry.conversationId && entry.conversationId === worker.conversationId) ?? null,
     render: (source, id, current, outlines) => {
-      const echoes = geminiTimelineEchoes(source);
-      const rows = foldAgentCommunication(source).flatMap(event => {
+      const session = sessionById(id);
+      const echoes = geminiTimelineEchoes(source, session);
+      const possibleAliases = geminiUnverifiedReceiptAliases(source, session);
+      const toolNotices = deps.state()?.config.ui.developerMode === true ? new Set<number>() : geminiTimelineToolNoticeEchoes(source, session);
+      const rows = foldAgentCommunication(workerOpeningOrder(source, session)).flatMap(event => {
         if (!['user_message', 'assistant_message', 'native_image', 'tool_call', 'page_tool', 'agent_message', 'chat_error'].includes(event.kind)) return [];
-        if (isInternalMcpResultMessage(event) || echoes.has(event.seq)) return [];
+        if (isInternalMcpResultMessage(event) || echoes.has(event.seq) || toolNotices.has(event.seq)) return [];
         const row = el('div', `ev ev-${event.kind}`); const body = el('div', 'ev-body');
         tagImageRow(row, event);
         row.dataset.timelineKey = `pane:${id}:event:${event.seq}`; rowEvents.set(row, event);
-        body.append(eventBody(event, { id, current, history: source })); row.append(body); return [row];
+        const view = event.kind === 'user_message' ? userMessagePresentation(event, session, possibleAliases) : undefined;
+        body.append(eventBody(event, { id, current, history: source }, view));
+        if (event.kind === 'user_message' && view) {
+          const actions = questionActions(event, view, 0, null, current);
+          if (actions) body.append(actions);
+        }
+        row.append(body); return [row];
       });
       const summary = sessions.find(entry => entry.id === id);
       const working = !!summary && sessionWorking(summary);
@@ -12241,11 +12514,11 @@ export function initChat(next: Deps): void {
   initChatModels(() => {
     paintLoopDelivery();
     const config = deps.state()?.config;
-    if (config && activeComposerProvider() === 'chatgpt') paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, confirmedComposerModel());
+    if (config && activeComposerProvider() === 'chatgpt') paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, confirmedComposerModel(), 'chatgpt');
   });
   initGeminiModels(() => {
     const config = deps.state()?.config;
-    if (config && activeComposerProvider() === 'gemini') paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, geminiComposerSendModel());
+    if (config && activeComposerProvider() === 'gemini') paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, geminiComposerSendModel(), 'gemini');
   });
   const primeSwitchEl = document.getElementById('primeProviderSwitch');
   wireRadioGroupKeys(primeSwitchEl);

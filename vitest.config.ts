@@ -3,7 +3,7 @@ import WeightedSequencer from './test/weighted-sequencer.js';
 
 export default defineConfig({
   test: {
-    include: ['test/**/*.test.ts'],
+    include: ['test/**/*.test.ts', 'tests/**/*.test.ts'],
     // Longest files first, and CI shards balanced by measured seconds (test/weighted-sequencer.ts).
     sequence: { sequencer: WeightedSequencer },
     environment: 'node',

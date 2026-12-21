@@ -26,7 +26,7 @@ import { REASONING_EFFORTS, isReasoningEffort } from '../shared/session.js';
 import { getConfig } from './config.js';
 import { setWorkerSlotSource, workerSlotsRefusal } from './chats-at-once.js';
 import { liveConnectorName } from './mcp/surfaces.js';
-import { workerBrief, workerOwnTask } from '../shared/worker-brief.js';
+import { GPT_WORKER_FINAL_INSTRUCTION, workerBrief, workerOwnTask } from '../shared/worker-brief.js';
 import { getChatModels, refreshForUnoffered } from './chat-models.js';
 import { resolveChatModel, type ChatModelOption } from '../shared/chat-models.js';
 import { logInfo, logWarn } from './logger.js';
@@ -3015,7 +3015,8 @@ export type BarrierReadyReason =
   | 'any_ready'
   | 'all_targets_settled'
   | 'all_terminal_settled'
-  | 'no_targets';
+  | 'no_targets'
+  | 'invalid_targets';
 
 export interface BarrierWorkerStatus {
   id: string;
@@ -3067,7 +3068,7 @@ export function evaluateCallerBarrierStatus(
   const familyWorkers = callerFamilyWorkers(exact);
   const byId = new Map(familyWorkers.map((agent) => [agent.info.id, agent]));
   const requestedTargets = options.targets && options.targets.length > 0
-    ? [...new Set(options.targets.map((id) => id.trim()).filter(Boolean))]
+    ? [...new Set(options.targets.map((id) => id.trim()))]
     : null;
 
   const targetWorkers: Agent[] = [];
@@ -3288,7 +3289,11 @@ export function evaluateCallerBarrierStatus(
 
   let ready = false;
   let reason: BarrierReadyReason = 'waiting';
-  if (urgentPreempt && (urgentWorkers.length > 0 || urgentMessageIds.length > 0)) {
+  // Missing IDs are not settled workers, even when every known target has finished.
+  // Surface the invalid selection immediately without dropping urgent worker diagnostics.
+  if (missingTargets.length > 0) {
+    reason = 'invalid_targets';
+  } else if (urgentPreempt && (urgentWorkers.length > 0 || urgentMessageIds.length > 0)) {
     ready = true;
     reason = 'urgent_action_required';
   } else if (targetWorkers.length === 0) {
@@ -3330,7 +3335,7 @@ export interface CallerWorkerWaitOptions extends BarrierEvaluationOptions {
 
 export interface CallerWorkerWaitResult {
   waitedMs: number;
-  reason: 'pending' | 'state_change' | 'idle' | 'timeout' | 'aborted' | 'barrier_ready' | 'urgent_action_required';
+  reason: 'pending' | 'state_change' | 'idle' | 'timeout' | 'aborted' | 'barrier_ready' | 'urgent_action_required' | 'invalid_targets';
   barrier?: BarrierEvaluationResult;
 }
 
@@ -3359,6 +3364,9 @@ export function waitForCallerWorkerEvent(
       return Promise.resolve({ waitedMs: 0, reason: 'aborted', barrier: evaluate() });
     }
     const initial = evaluate();
+    if (initial.reason === 'invalid_targets') {
+      return Promise.resolve({ waitedMs: 0, reason: initial.reason, barrier: initial });
+    }
     if (
       initial.ready &&
       (initial.reason === 'urgent_action_required' ||
@@ -3436,6 +3444,10 @@ export function waitForCallerWorkerEvent(
           return;
         }
         const current = evaluate();
+        if (current.reason === 'invalid_targets') {
+          finish(current.reason, current);
+          return;
+        }
         if (!current.ready) {
           clearCoalesce();
           return;
@@ -3459,6 +3471,7 @@ export function waitForCallerWorkerEvent(
             coalesceTimer = null;
             if (settled) return;
             const latest = evaluate();
+            if (latest.reason === 'invalid_targets') return finish(latest.reason, latest);
             if (!latest.ready) return;
             finish(latest.reason === 'urgent_action_required' ? 'urgent_action_required' : 'barrier_ready', latest);
           }, delay);
@@ -3481,6 +3494,7 @@ export function waitForCallerWorkerEvent(
       if (!settled) {
         timer = setTimeout(() => {
           const latest = evaluate();
+          if (latest.reason === 'invalid_targets') return finish(latest.reason, latest);
           if (latest.ready) {
             finish(latest.reason === 'urgent_action_required' ? 'urgent_action_required' : 'barrier_ready', latest);
           } else {
@@ -4235,6 +4249,14 @@ function usableDefaults(
   models: ChatModelOption[], notes: Set<string>
 ): { model: string | null; effort: ReasoningEffort | null } {
   if (!models.length) return { model, effort };
+  // Compatibility for the observed GPT-6.2 display slug only. Exact catalog ids and
+  // lane aliases (including ambiguous ones) still take precedence. Do not invent
+  // a target or collapse a lane: the canonical execution id must be observed uniquely.
+  if (!defaultModel && model === 'gpt-6.2' &&
+      !models.some(choice => choice.id === model || choice.aliases?.includes(model!))) {
+    const canonical = models.filter(choice => choice.id === 'gpt-6-2' || choice.aliases?.includes('gpt-6-2'));
+    if (canonical.length === 1 && canonical[0]?.id === 'gpt-6-2') model = 'gpt-6-2';
+  }
   // A saved display label resolves to its unique observed family before the offer
   // check, same as the Settings badge. Exact ids and lane aliases keep their lane; a
   // resolved label canonicalizes to the family. An ambiguous label stays a dropped default.
@@ -6658,7 +6680,8 @@ function planRevivalText(agent: Agent): { text: string; messageIds: string[] } {
     (body || 'The prime agent has more work for you; check your inbox on the next tool result.') +
     `\n\n(GemForge: you are still ${agent.info.id} in the same run, and this is the prime agent talking to ` +
     'you again in the chat you already know. Pick up from what you did here before rather than starting over. ' +
-    `Report with ${ownCoreHint() ? `the agents tool${ownCoreHint()}: ` : 'agents '}action=message to="prime" as you go and action=finish when this piece is done.)`;
+    `Report with ${ownCoreHint() ? `the agents tool${ownCoreHint()}: ` : 'agents '}action=message to="prime" as you go and action=finish when this piece is done.` +
+    (normalizeChatProvider(agent.info.provider) === 'chatgpt' ? ` ${GPT_WORKER_FINAL_INSTRUCTION}` : '') + ')';
   return { text, messageIds: waiting.map((message) => message.id) };
 }
 

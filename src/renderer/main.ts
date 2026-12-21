@@ -5,6 +5,7 @@ import { initBrowserSetup } from './setup-browser.js';
 import { currentLanguage, ensureLanguage, ui, uiText, t, tn, initLanguage, onLanguageChange, setLanguage, type Language } from './i18n.js';
 import { initLayoutPreviews } from './layout-previews.js';
 import { workerName } from './agent-panel.js';
+import { paintChatGPTConnection, paintWorkerPreflight } from './worker-preflight.js';
 import { primaryShiftShortcut, primaryShortcut } from './shortcuts.js';
 import { desktopAccessProblem, paintDesktopAccessNotice } from './desktop-access-notice.js';
 import { chatgptNameLine } from './connector-name.js';
@@ -170,6 +171,7 @@ async function setGhostMode(enabled: boolean, activate = false): Promise<void> {
 // browser folder. The renderer never receives the pairing code or proof.
 const geminiEnrollStatus = $('geminiEnrollStatus');
 let latestGeminiEnrollment: GeminiEnrollmentStatus | null = null;
+let geminiRePairDialogBusy = false;
 const slotBaseDescription = (slot: GeminiEnrollmentStatus['slots'][number]): string =>
   `${slot.label} · ${slot.tier.toUpperCase()} · ${slot.profile.split(/[\\/]/).pop() ?? 'Chrome'}${slot.valid ? '' : ' (profile unavailable)'}`;
 const slotDescription = (slot: GeminiEnrollmentStatus['slots'][number]): string => {
@@ -189,12 +191,12 @@ const paintGeminiEnrollmentStatus = (status: GeminiEnrollmentStatus) => {
     return slot.label.toLowerCase().includes(tierTag.toLowerCase()) ? slot.label : `${slot.label} · ${tierTag}`;
   };
   const activeOptions = (includeInvalid: boolean, compact = false) => {
-    const placeholder = new Option(status.slots.length ? (compact ? 'Account' : 'Choose Gemini account') : 'No paired accounts', '');
+    const placeholder = new window.Option(status.slots.length ? (compact ? 'Account' : 'Choose Gemini account') : 'No paired accounts', '');
     return [placeholder, ...status.slots.filter(slot => includeInvalid || slot.valid).map(slot => {
       const baseLabel = compact ? composerSlotLabel(slot) : slotBaseDescription(slot);
       const baseTitle = slotBaseDescription(slot);
       const quota = formatGeminiSlotCompactQuota(slot.id, slot.tier);
-      const opt = new Option(quota.badge ? `${baseLabel} · ${quota.badge}` : baseLabel, slot.id);
+      const opt = new window.Option(quota.badge ? `${baseLabel} · ${quota.badge}` : baseLabel, slot.id);
       opt.dataset.baseLabel = baseLabel;
       opt.dataset.baseTitle = baseTitle;
       opt.dataset.tier = slot.tier;
@@ -222,6 +224,7 @@ const paintGeminiEnrollmentStatus = (status: GeminiEnrollmentStatus) => {
   manage.value = status.slots.some(slot => slot.id === previous) ? previous :
     status.selectedSlot ?? status.slots[0]?.id ?? '';
   $<HTMLButtonElement>('geminiEnrollRevoke').disabled = !manage.value;
+  $<HTMLButtonElement>('geminiEnrollRepair').disabled = geminiRePairDialogBusy || !status.slots.some(slot => slot.id === manage.value && slot.valid);
 };
 const refreshGeminiEnrollment = async () => {
   const status = await run(api.geminiEnrollmentStatus());
@@ -236,7 +239,9 @@ const selectGeminiAccount = async (slotId: string) => {
 for (const id of ['geminiAccountActive', 'geminiComposerAccount'])
   $(id).addEventListener('change', () => void selectGeminiAccount($<HTMLSelectElement>(id).value));
 $('geminiAccountManage').addEventListener('change', () => {
-  $<HTMLButtonElement>('geminiEnrollRevoke').disabled = !$<HTMLSelectElement>('geminiAccountManage').value;
+  const slotId = $<HTMLSelectElement>('geminiAccountManage').value;
+  $<HTMLButtonElement>('geminiEnrollRevoke').disabled = !slotId;
+  $<HTMLButtonElement>('geminiEnrollRepair').disabled = geminiRePairDialogBusy || !latestGeminiEnrollment?.slots.some(slot => slot.id === slotId && slot.valid);
 });
 $('geminiEnrollStart').addEventListener('click', async () => {
   const button = $<HTMLButtonElement>('geminiEnrollStart');
@@ -259,6 +264,23 @@ $('geminiEnrollToggle').addEventListener('click', async () => {
     const updated = await run(api.setGeminiWorkersPaused(nextPaused));
     if (updated) paintGeminiEnrollmentStatus(updated);
   } finally { button.disabled = false; }
+});
+$('geminiEnrollRepair').addEventListener('click', async () => {
+  const button = $<HTMLButtonElement>('geminiEnrollRepair');
+  const slotId = $<HTMLSelectElement>('geminiAccountManage').value;
+  if (geminiRePairDialogBusy || !latestGeminiEnrollment?.slots.some(slot => slot.id === slotId && slot.valid)) return;
+  geminiRePairDialogBusy = true;
+  button.disabled = true;
+  try {
+    const result = await run(api.repairGeminiEnrollment(slotId));
+    if (result) geminiEnrollStatus.textContent = result.state === 'awaiting-extension'
+      ? 'Enter the one-time code in the current GemForge extension of the exact approved Chrome profile, then press Check. Keep admissions and workers paused.'
+      : 'Gemini re-pair was cancelled; existing pairing kept.';
+  } finally {
+    geminiRePairDialogBusy = false;
+    const selected = $<HTMLSelectElement>('geminiAccountManage').value;
+    button.disabled = !latestGeminiEnrollment?.slots.some(slot => slot.id === selected && slot.valid);
+  }
 });
 $('geminiEnrollRevoke').addEventListener('click', async () => {
   const button = $<HTMLButtonElement>('geminiEnrollRevoke');
@@ -1017,7 +1039,8 @@ function paintGroups(): void {
 
     const usable = group.caps.filter((cap) => !(readOnly && WRITE_CAPABILITIES.includes(cap)) &&
       (desktopSupported || cap !== 'clipboardRead' && cap !== 'clipboardWrite'));
-    const on = group.caps.filter((cap) => capInput(cap).checked);
+    // A stored switch disabled by Read only is not an active permission.
+    const on = usable.filter((cap) => capInput(cap).checked);
 
     const box = root.querySelector<HTMLInputElement>('.group-box')!;
     box.checked = usable.length > 0 && usable.every((cap) => capInput(cap).checked);
@@ -1028,9 +1051,9 @@ function paintGroups(): void {
         ? t("off in read-only mode")
         : on.length === 0
           ? t('off')
-          : on.length === group.caps.length
+          : on.length === usable.length
             ? tn('{0} permission', '{0} permissions', on.length)
-            : tn("{0} of {1} permission", "{0} of {1} permissions", group.caps.length, [on.length, group.caps.length]));
+            : tn("{0} of {1} permission", "{0} of {1} permissions", usable.length, [on.length, usable.length]));
 
     root.classList.toggle('is-on', on.length > 0);
     root.classList.toggle('is-locked', usable.length === 0);
@@ -1184,6 +1207,8 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
       dualBrainVerify: $<HTMLInputElement>('dualBrainVerify').checked,
       geminiWorkerFirst: $<HTMLInputElement>('geminiWorkerFirst').checked,
       geminiContextMode: $<HTMLInputElement>('geminiContextMode').checked,
+      unifiedContextEngine: $<HTMLInputElement>('unifiedContextEngine').checked,
+      smartModelRouting: $<HTMLInputElement>('smartModelRouting').checked,
       geminiCodeMode: $<HTMLInputElement>('geminiCodeMode').checked,
       geminiQuotaAutopilot: $<HTMLInputElement>('geminiQuotaAutopilot').checked,
       agyEnabled: $<HTMLInputElement>('agyEnabled').checked,
@@ -1391,6 +1416,13 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']):
     if (state && (!requestedSettings || requestedSettings.ui.geminiContextMode === patch.ui.geminiContextMode)) {
       $<HTMLInputElement>('geminiContextMode').checked = state.config.ui.geminiContextMode === true;
     }
+    if (state && (!requestedSettings || requestedSettings.ui.unifiedContextEngine === patch.ui.unifiedContextEngine)) {
+      $<HTMLInputElement>('unifiedContextEngine').checked = state.config.ui.unifiedContextEngine === true;
+    }
+    if (state && (!requestedSettings || requestedSettings.ui.smartModelRouting === patch.ui.smartModelRouting)) {
+      $<HTMLInputElement>('smartModelRouting').checked = state.config.ui.smartModelRouting === true;
+      scheduleSmartModelRoutingHint();
+    }
     if (state && (!requestedSettings || requestedSettings.ui.geminiCodeMode === patch.ui.geminiCodeMode)) {
       $<HTMLInputElement>('geminiCodeMode').checked = state.config.ui.geminiCodeMode === true;
     }
@@ -1523,9 +1555,19 @@ function chooseAccess(level: Exclude<AccessLevel, 'custom'>): void {
   void save({ readOnly: level === 'read' });
 }
 
+/** Settings, not proof that a provider has actually used a tool or that the OS granted access. */
+function readOnlySummary(next: AppState): string {
+  const reads = hostDesktopCapabilities(next)
+    .filter(cap => next.config.capabilities[cap] && !WRITE_CAPABILITIES.includes(cap))
+    .map(cap => cap === 'screen' ? t('View browser tabs and screen') : t(CAPABILITY_LABELS[cap]));
+  return t('Read-only mode. Desktop read permissions: {0}.', [reads.length ? reads.join(', ') : t('off')]);
+}
+
 /** The access step: which choice is on, and the one line that matters for it. */
 function paintAccess(next: AppState): void {
   const level = accessLevel(next);
+  $<HTMLButtonElement>('readWithoutDesktop').disabled = !!next.nativeIsolation ||
+    (next.config.readOnly && !hostDesktopCapabilities(next).some(cap => next.config.capabilities[cap]));
   for (const option of document.querySelectorAll<HTMLButtonElement>('[data-access]')) {
     const on = option.dataset.access === level;
     option.setAttribute('aria-checked', String(on));
@@ -1537,23 +1579,12 @@ function paintAccess(next: AppState): void {
   const macConsent = next.platform?.family === 'macos' && level === 'full' && !!access &&
     (access.screen !== 'granted' || access.accessibility !== 'granted');
   const note = $('accessNote');
-  const selectedProvider = next.config.ui.newChatProvider;
-  const geminiSelected = selectedProvider === 'gemini';
-  const agySelected = selectedProvider === 'agy';
   const text = () => level === 'read'
-    ? t(agySelected
-      ? "AGY can only read files (Plan mode). Choose another option so Auto mode can edit files and run commands."
-      : geminiSelected
-        ? "Gemini can only read files. Choose another option so it can edit files and run commands."
-        : "ChatGPT can only read files. Choose another option so it can edit files and run commands.")
+    ? readOnlySummary(next)
     : level === 'custom'
       ? accessWorks(next)
         ? t("Custom permissions, set in Workspace.")
-        : t(agySelected
-          ? "These permissions keep AGY Auto mode from editing files or running commands. Choose an option above, or change them in Workspace."
-          : geminiSelected
-            ? "These permissions keep Gemini from editing files or running commands. Choose an option above, or change them in Workspace."
-            : "These permissions keep ChatGPT from editing files or running commands. Choose an option above, or change them in Workspace.")
+        : t('Some file or command permissions are off.')
       : macConsent
         ? t("On macOS, desktop control also needs Screen Recording and Accessibility in System Settings.")
         : '';
@@ -2187,6 +2218,7 @@ function apply(next: AppState): void {
   if (previousState && previousState.config.sessions.storageLimitGiB !== next.config.sessions.storageLimitGiB) void paintRecordingStorageUsage();
   paintCredentialsNotice(next, api, apply);
   paintPluginRefreshOffer(next, api, apply);
+  paintWorkerPreflight(next);
 
   // ---- health numbers and facts
   paintClock();
@@ -2434,6 +2466,17 @@ function apply(next: AppState): void {
     previousState ? previousState.config.ui.geminiContextMode === true : undefined
   );
   applyChecked(
+    $<HTMLInputElement>('unifiedContextEngine'),
+    config.ui.unifiedContextEngine === true,
+    previousState ? previousState.config.ui.unifiedContextEngine === true : undefined
+  );
+  applyChecked(
+    $<HTMLInputElement>('smartModelRouting'),
+    config.ui.smartModelRouting === true,
+    previousState ? previousState.config.ui.smartModelRouting === true : undefined
+  );
+  scheduleSmartModelRoutingHint();
+  applyChecked(
     $<HTMLInputElement>('geminiCodeMode'),
     config.ui.geminiCodeMode === true,
     previousState ? previousState.config.ui.geminiCodeMode === true : undefined
@@ -2465,14 +2508,9 @@ function apply(next: AppState): void {
 
   // Setup speaks for whichever provider leads: Gemini Prime with optional ChatGPT workers, or ChatGPT.
   ui($('setupSubtitle'), 'textContent', () => t(geminiSelected ? 'Connect your workspace to Gemini and optional ChatGPT sub-agents.' : 'Connect your workspace to ChatGPT.'));
-  ui($('folderStepLead'), 'textContent', () => t(geminiSelected ? 'GemForge agents can only work inside the folders you share.' : 'ChatGPT can only work inside the folders you share.'));
   ui($('accessTitle'), 'textContent', () => t(geminiSelected ? 'Choose what GemForge agents can do' : 'Choose what ChatGPT can do'));
-  ui($('accessReadDesc'), 'textContent', () => t(geminiSelected ? 'Read and search files. Agents can\'t change anything or run commands.' : 'Read and search files. ChatGPT can\'t change anything or run commands.'));
   ui($('tunnelStepLead'), 'textContent', () => t(geminiSelected ? 'Optional — only needed for hybrid ChatGPT workers (GemForge Core & Desktop). Gemini already runs Core, Desktop and Plugins locally.' : 'A private line from ChatGPT to this app.'));
   ui($('chatgptStepLead'), 'textContent', () => t(geminiSelected ? 'Optional — create GemForge Core (and optional GemForge Desktop; GemForge Plugins is in the Plugins tab) in ChatGPT to enable hybrid GPT-6 workers.' : 'Create the Core plugin with the name and description below.'));
-  ui($('readyLimitedCopy'), 'textContent', () => t(geminiSelected
-    ? 'Access is limited, so Gemini can\'t edit files or run commands. If you change your mind, choose Full access in Setup\'s Access step, or turn permissions on in Workspace.'
-    : 'Access is limited, so ChatGPT can\'t edit files or run commands. If you change your mind, choose Full access in Setup\'s Access step, or turn permissions on in Workspace.'));
 
   const geminiOnly = geminiSelected && !config.multiAgent.enabled;
   const openai = config.tunnel.kind === 'openai';
@@ -2659,7 +2697,7 @@ function apply(next: AppState): void {
       nav.querySelector<HTMLButtonElement>('[data-step-nav="next"]')!.disabled = !browserProgress.ready;
     }
   }
-  paintReady(shown, done, cosBrowser, allSet, accessLevel(next), !accessWorks(next), geminiSelected);
+  paintReady(shown, done, cosBrowser, allSet, next, geminiSelected);
 
   const needsBinary = config.tunnel.kind !== 'manual';
   ui($('binaryState'), 'textContent', () => !needsBinary
@@ -2886,7 +2924,6 @@ function paintClock(): void {
   const localBridgeReady = geminiBridgeReady(current);
   const running = isRunning(status.state) || localBridgeReady;
   const connected = status.state === 'connected';
-  const disconnecting = status.state === 'disconnecting';
 
   const homeActive = document.querySelector('.panel[data-panel="home"]')?.classList.contains('is-active') === true;
   if (homeActive) {
@@ -2904,31 +2941,13 @@ function paintClock(): void {
   }
 
   if (!$('connectionPopover').hidden) {
-    const core = status.surfaces.find((surface) => surface.id === 'core');
-    ui($('connectionPopoverConnector'), 'textContent', () => disconnecting ? t('Disconnecting…') : !running
-      ? t("Not connected")
-      : localBridgeReady
-        ? t('Local MCP bridge ready')
-      : core?.lastRequestAt
-        ? t("Reached")
-        : connected
-          ? t("waiting")
-          : t(statusText(status)));
+    paintChatGPTConnection(status, statusText(status));
     ui($('connectionPopoverBrowser'), 'textContent', () => bridge.present
       ? t("Connected")
       : bridge.paired ? t("Paired · not active") : t("Not connected"));
-
-    const connectorRow = $('connectionPopoverConnector').parentElement!;
     const browserRow = $('connectionPopoverBrowser').parentElement!;
-    connectorRow.dataset.tone = connected || localBridgeReady ? 'ok' : disconnecting ? 'closing' : status.state === 'starting-server' || status.state === 'connecting-tunnel' ? 'wait' : 'bad';
     browserRow.dataset.tone = bridge.present ? 'ok' : bridge.paired ? 'wait' : 'bad';
-    ui(connectorRow, 'title', () => localBridgeReady
-      ? t('Local MCP bridge is ready; no remote tunnel or native ChatGPT plugin is active.')
-      : core?.lastRequestAt ? t("Reached {0}", [ago(core.lastRequestAt)]) : $('connectionPopoverConnector').textContent ?? '');
     ui(browserRow, 'title', () => bridge.lastSeenAt ? t("Seen {0}", [ago(bridge.lastSeenAt)]) : $('connectionPopoverBrowser').textContent ?? '');
-    ui($('connectionPopoverTitle'), 'title', () => localBridgeReady
-      ? t('Local MCP bridge ready. Remote tunnel is not connected.')
-      : disconnecting ? t('Closing connection…') : status.handshakeAt !== null ? t("verified {0}", [ago(status.handshakeAt)]) : t("no handshake yet"));
   }
 
   const triggerText = status.handshakeAt !== null && running
@@ -2965,16 +2984,15 @@ const READY_CHECKS: Record<string, { done: string; cos?: string; gemini?: string
  * Ready: every check of the steps above, passed or not. All passing says so plainly and offers the
  * chat; anything still open is listed as a way back to its step, never as a failure.
  */
-function paintReady(shown: string[], done: Set<string>, cosBrowser: boolean, allSet: boolean, access: AccessLevel, limited: boolean, geminiSelected: boolean): void {
+function paintReady(shown: string[], done: Set<string>, cosBrowser: boolean, allSet: boolean, next: AppState, geminiSelected: boolean): void {
+  const limited = !accessWorks(next);
   ui($('readyTitle'), 'textContent', () => allSet ? t('You’re all set!') : t('Almost there'));
   ui($('readyLead'), 'textContent', () => !allSet
     ? t('Finish the steps still open below.')
-    : geminiSelected
-      ? limited
-        ? t("Gemini can now read your folders through the local MCP bridge. Ask it anything in a new chat.")
-        : t('Gemini can now work in your folders through the local MCP bridge. Ask it anything in a new chat.')
-      : limited
-        ? t("ChatGPT can now read your folders. Ask it anything in a new chat.")
+    : limited
+      ? t('Some file or command permissions are off.')
+      : geminiSelected
+        ? t('Gemini can now work in your folders through the local MCP bridge. Ask it anything in a new chat.')
         : t('ChatGPT can now work in your folders. Ask it anything in a new chat.'));
   // Limited access still ends setup, but never quietly: what is missing, and the way back to change it.
   $('readyLimited').hidden = !limited;
@@ -2988,9 +3006,7 @@ function paintReady(shown: string[], done: Set<string>, cosBrowser: boolean, all
     const row = el('li', `ready-check${passed ? ' is-passed' : ''}${narrowed ? ' is-limited' : ''}`);
     // Limited access is done but says what it leaves out.
     const label = () => narrowed
-      ? t(geminiSelected
-        ? access === 'read' ? 'Gemini can only read files' : "Gemini can't edit files or run commands"
-        : access === 'read' ? 'ChatGPT can only read files' : "ChatGPT can't edit files or run commands")
+      ? next.config.readOnly ? readOnlySummary(next) : t("Custom permissions, set in Workspace.")
       : t(geminiSelected && check.gemini ? check.gemini : cosBrowser && check.cos ? check.cos : check.done);
     if (passed) {
       row.append(icon(narrowed ? 'i-warning' : 'i-check-circle'), el('span', '', label));
@@ -3031,6 +3047,13 @@ function openSetupStep(name: string): void {
 for (const option of document.querySelectorAll<HTMLButtonElement>('[data-access]')) {
   option.addEventListener('click', () => chooseAccess(option.dataset.access as Exclude<AccessLevel, 'custom'>));
 }
+// An explicit narrower action, separate from the reversible read-only toggle.
+// Never grant a disabled file read, or overwrite another host's hidden clipboard settings.
+$('readWithoutDesktop').addEventListener('click', () => {
+  if (!state || state.nativeIsolation || applying || !readCommandAllowlist()) return;
+  for (const cap of hostDesktopCapabilities(state)) capInput(cap).checked = false;
+  void save({ readOnly: true });
+});
 $('readyChangeAccess').addEventListener('click', () => openSetupStep('access'));
 // Arrow keys move the choice, as in any radio group.
 document.querySelector('.access-choice')?.addEventListener('keydown', (event) => {
@@ -3740,6 +3763,8 @@ for (const id of [
   'dualBrainVerify',
   'geminiWorkerFirst',
   'geminiContextMode',
+  'unifiedContextEngine',
+  'smartModelRouting',
   'geminiCodeMode',
   'tunnelKind',
   'tunnelId',
@@ -3946,3 +3971,66 @@ void (async () => {
   // renderer received and applied its state, not merely that loadFile resolved.
   if ((state as AppState | null)?.nativeIsolation) await api.nativeIsolationReady?.();
 })();
+
+let smartRoutingTimer: ReturnType<typeof setTimeout> | null = null;
+let smartRoutingSeq = 0;
+
+function formatSmartRoutingAdvice(rec: import('../shared/types.js').ModelRoutingRecommendation): string {
+  const target = rec.modelLabel || rec.modelId || 'current model';
+  const eff = rec.effort ? ` (${rec.effort})` : '';
+  const mcpTag = rec.mcpNeed === 'required'
+    ? 'MCP: required'
+    : rec.mcpNeed === 'unlikely'
+      ? (rec.mcpCapable ? 'MCP: unlikely (available)' : 'MCP: off')
+      : 'MCP: unknown';
+  if (rec.action === 'local_only') return `Smart routing [${mcpTag}]: Local only — ${rec.reason}`;
+  if (rec.action === 'suggest_instant') return `Smart routing [${mcpTag}]: Suggested ${target}${eff} — ${rec.reason}`;
+  if (rec.action === 'suggest_balanced') return `Smart routing [${mcpTag}]: Suggested ${target}${eff} — ${rec.reason}`;
+  if (rec.action === 'unsupported_for_instant') return `Smart routing [${mcpTag}]: Keeping selection — ${rec.reason}`;
+  return `Smart routing [${mcpTag}]: Keeping ${target}${eff} — ${rec.reason}`;
+}
+
+function scheduleSmartModelRoutingHint(): void {
+  if (smartRoutingTimer) clearTimeout(smartRoutingTimer);
+  const hint = document.getElementById('composerSmartRoutingHint');
+  const preview = document.getElementById('smartModelRoutingPreview');
+  const enabled = state?.config.ui.smartModelRouting === true;
+  if (!enabled) {
+    if (hint) { hint.textContent = ''; hint.hidden = true; }
+    if (preview) { preview.textContent = ''; preview.hidden = true; }
+    return;
+  }
+  smartRoutingTimer = setTimeout(() => {
+    smartRoutingTimer = null;
+    const seq = ++smartRoutingSeq;
+    const inputEl = document.getElementById('chatInput') as HTMLTextAreaElement | null;
+    const draftText = inputEl?.value.trim() ?? '';
+    const projectBadge = document.getElementById('chatProjectContext');
+    const hasProject = Boolean(projectBadge && !projectBadge.hidden);
+    const composerModel = (document.getElementById('composerModel') as HTMLSelectElement | null)?.value || '';
+    const composerEffort = (document.getElementById('composerReasoning') as HTMLSelectElement | null)?.value || '';
+    const modelSel = composerModel || (document.getElementById('defaultChatModel') as HTMLSelectElement | null)?.value || state?.config.ui.defaultChatModel || null;
+    const effortSel = composerEffort || (document.getElementById('defaultChatReasoning') as HTMLSelectElement | null)?.value || state?.config.ui.defaultChatReasoning || null;
+    void api.recommendModel?.({
+      draftText,
+      role: 'prime',
+      hasProject,
+      userSelectedModel: modelSel,
+      userSelectedEffort: effortSel
+    }).then(reply => {
+      if (seq !== smartRoutingSeq || !reply?.ok) return;
+      const line = formatSmartRoutingAdvice(reply.data);
+      if (preview) { preview.textContent = line; preview.hidden = false; }
+      if (hint) {
+        if (draftText.length >= 6) { hint.textContent = line; hint.hidden = false; }
+        else { hint.textContent = ''; hint.hidden = true; }
+      }
+    }).catch(() => undefined);
+  }, 180);
+}
+
+document.getElementById('chatInput')?.addEventListener('input', () => scheduleSmartModelRoutingHint());
+document.getElementById('composerModel')?.addEventListener('change', () => scheduleSmartModelRoutingHint());
+document.getElementById('composerReasoning')?.addEventListener('change', () => scheduleSmartModelRoutingHint());
+document.getElementById('defaultChatModel')?.addEventListener('change', () => scheduleSmartModelRoutingHint());
+document.getElementById('defaultChatReasoning')?.addEventListener('change', () => scheduleSmartModelRoutingHint());

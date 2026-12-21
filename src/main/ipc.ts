@@ -43,6 +43,7 @@ import { recordDeliveredInput, recordedInputImage, recordedLongText } from './se
 import { UI_BASE_ZOOM } from './window-layout.js';
 import { paintWindowTheme } from './theme.js';
 import { usageOverview, requestGeminiUsageRefresh, currentUsageLimits, currentProviderLimits } from './session/usage.js';
+import { evaluateSmartModelRouting, getContextEngineTelemetry, verifyChatModelEffortInCatalog } from './context-engine.js';
 import { exportUsageCsv } from './session/usage-export.js';
 import { readProviderUsage } from './provider-usage.js';
 import { inputArgs, deliveryProof, enqueueInput, listInputs, outboxRetainsAttachment, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, forgetOwnSent, recoverUnsentLongText, type InputEntry } from './session/input.js';
@@ -64,7 +65,7 @@ import { registerPluginIpc } from './plugins-ipc.js';
 import { deletePet, importPet, loadPetAsset, petLibraryState, setPetEnabled, setPetFavorite } from './pet-library.js';
 import { assignChatGroup, chatGroupsState, createChatGroup, deleteChatGroup, forgetChatGroupMember, renameChatGroup } from './chat-groups.js';
 import { petOverlayControlState, refreshPetOverlayActivities, refreshPetOverlayAppearance, setPetOverlayVisible } from './pet-overlay.js';
-import { confirmedPluginSchemas, pluginRefreshSchemaIds, pluginRefreshStatuses, onPluginRefreshChange, pluginRefreshUnreadable, resetPluginRefreshLedger } from './plugin-refresh.js';
+import { confirmedPluginSchemas, coreAgentsPublished, pluginRefreshSchemaIds, pluginRefreshStatuses, onPluginRefreshChange, pluginRefreshUnreadable, resetPluginRefreshLedger } from './plugin-refresh.js';
 /**
  * IPC surface.
  *
@@ -147,6 +148,7 @@ import {
   sweepStaleSwarm,
   unpair,
   mainGeminiWorkersPaused,
+  assertGeminiRePairReady,
   setGeminiWorkersPaused,
   selectGeminiEnrollment,
   revokeGeminiEnrollment,
@@ -166,6 +168,7 @@ import { extensionDir } from './extension-path.js';
 import { APP_VERSION, extensionDownloadUrl } from './version.js';
 import {
   deleteSession,
+  rememberDeletedGeminiHistory,
   clearImageStorage,
   onRecordingStorageFullChange,
   recordingStorageFull,
@@ -184,7 +187,7 @@ import {
 import { readChatEdits, reviewChatEditPath } from './session/chat-edits.js';
 import { buildSessionShiftBriefing, formatShiftBriefingMarkdown } from './session/shift-briefing.js';
 import { netTurnChanges, netTurnFileDiff, turnFileEdits, type EditAt } from './session/turn-changes.js';
-import { forgetSession, notifyChanged, onSessionChange } from './session/recorder.js';
+import { forgetSession, notifyChanged, onSessionChange, settleDeletedGeminiObservations } from './session/recorder.js';
 import { findInSession, locateMessage, locateSearchMatch, searchSessions } from './session/search.js';
 import { listBookmarks, setBookmark } from './session/bookmarks.js';
 import { readSessionEvents, readSessionList, sessionListCursorSchema } from './session/read-model.js';
@@ -358,6 +361,9 @@ const settingsPatch = z.object({
     dualBrainVerify: z.boolean().optional(),
     geminiWorkerFirst: z.boolean().optional(),
     geminiContextMode: z.boolean().optional(),
+    projectIntelligenceV1: z.boolean().optional(),
+    unifiedContextEngine: z.boolean().optional(),
+    smartModelRouting: z.boolean().optional(),
     geminiCodeMode: z.boolean().optional(),
     geminiQuotaAutopilot: z.boolean().optional(),
     agyEnabled: z.boolean().optional(),
@@ -554,6 +560,12 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
         : pick(current.ui.geminiWorkerFirst === true, base.ui.geminiWorkerFirst === true, wanted.ui.geminiWorkerFirst),
       geminiContextMode: wanted.ui.geminiContextMode === undefined ? current.ui.geminiContextMode
         : pick(current.ui.geminiContextMode === true, base.ui.geminiContextMode === true, wanted.ui.geminiContextMode),
+      projectIntelligenceV1: wanted.ui.projectIntelligenceV1 === undefined ? current.ui.projectIntelligenceV1
+        : pick(current.ui.projectIntelligenceV1 === true, base.ui.projectIntelligenceV1 === true, wanted.ui.projectIntelligenceV1),
+      unifiedContextEngine: wanted.ui.unifiedContextEngine === undefined ? current.ui.unifiedContextEngine
+        : pick(current.ui.unifiedContextEngine === true, base.ui.unifiedContextEngine === true, wanted.ui.unifiedContextEngine),
+      smartModelRouting: wanted.ui.smartModelRouting === undefined ? current.ui.smartModelRouting
+        : pick(current.ui.smartModelRouting === true, base.ui.smartModelRouting === true, wanted.ui.smartModelRouting),
       geminiCodeMode: wanted.ui.geminiCodeMode === undefined ? current.ui.geminiCodeMode
         : pick(current.ui.geminiCodeMode === true, base.ui.geminiCodeMode === true, wanted.ui.geminiCodeMode),
       geminiQuotaAutopilot: wanted.ui.geminiQuotaAutopilot === undefined ? current.ui.geminiQuotaAutopilot
@@ -815,6 +827,7 @@ async function buildState(): Promise<AppState> {
     config,
     status: getStatus(),
     connectorSchemas: pluginRefreshSchemaIds(),
+    coreAgentsPublished: coreAgentsPublished(),
     connectorRefresh,
     confirmedConnectorSchemas: confirmedPluginSchemas(),
     pluginRefreshUnreadable: refreshUnreadable,
@@ -1047,6 +1060,33 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     // to this renderer or a model-facing tool.
     return { state: 'awaiting-extension' as const, tier, slotId };
   });
+  // Same slot, same registered Google profile, fresh native approval and proof.
+  // The renderer supplies only the selected slot ID, never a replacement identity.
+  handle('gemini:enrollmentRepair', async payload => {
+    const { slotId } = z.object({ slotId: z.string().regex(GEMINI_SLOT_PATTERN) }).strict().parse(payload);
+    await assertGeminiRePairReady();
+    const slot = mainGeminiBrowserOwner.listSlots().find(item => item.id === slotId && item.valid);
+    if (!slot) throw new Error('The existing Gemini account is not a verified profile. Re-pair cannot replace it.');
+    const owner = getWindow();
+    if (!owner || owner.isDestroyed()) throw new Error('Native GemForge window unavailable');
+    const { response } = await dialog.showMessageBox(owner, {
+      type: 'warning', title: 'Re-pair the existing Gemini account?',
+      message: `Re-pair ${slot.label} (${slot.tier})`,
+      detail: `${slot.profile}\n\nApprove a new extension proof for this exact registered profile and account slot. The old proof will be revoked only after verified profile evidence. No pending commands, reports or history are transferred. Admissions and workers must remain paused.`,
+      buttons: ['Cancel', 'Approve this exact Gemini profile'], defaultId: 0, cancelId: 0, noLink: true
+    });
+    if (response !== 1) return { state: 'cancelled' as const };
+    await assertGeminiRePairReady();
+    const pairing = mainGeminiBrowserOwner.beginNativeRePairing(slot.id, slot.slotGeneration);
+    if (!pairing) throw new Error('The original Gemini profile or account authority changed; re-pair refused.');
+    await dialog.showMessageBox(owner, {
+      type: 'info', title: 'Re-pair the Gemini extension',
+      message: 'Open the current GemForge extension in the exact approved Chrome profile',
+      detail: `Account: ${slot.label} (${slot.tier}). Enter this one-time extension pairing code: ${pairing.code}. It expires after two minutes.`,
+      buttons: ['OK'], noLink: true
+    });
+    return { state: 'awaiting-extension' as const, tier: pairing.tier, slotId: pairing.slotId };
+  });
   const currentGeminiEnrollmentStatus = () => ({
     pro: mainGeminiBrowserOwner.isEnrolled(),
     ultra: mainGeminiBrowserOwner.isEnrolled(Date.now(), 'ultra'),
@@ -1124,7 +1164,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         wake: () => wakeBrowserWork()
       });
     }
-    const overview = await usageOverview();
+    const overview = { ...(await usageOverview()), contextEngine: getContextEngineTelemetry() };
     if (options?.fresh === true) {
       return {
         ...overview,
@@ -2638,6 +2678,32 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return requestSessionFinishGoal(id, expectedTurnId);
   });
   handle('chatModels:get', async () => getChatModels());
+  handle('context:recommendModel', async (payload) => {
+    const parsed = z.object({
+      draftText: z.string().max(4000).optional(),
+      taskKind: z.enum(['classification', 'simple_summary', 'simple_explanation', 'regular_coding', 'complex_debug', 'architecture']).optional(),
+      role: z.enum(['prime', 'worker']).optional(),
+      localSolvable: z.boolean().optional(),
+      requiresMcpTools: z.boolean().optional(),
+      hasProject: z.boolean().optional(),
+      workerDelegation: z.boolean().optional(),
+      userSelectedModel: z.string().trim().max(80).nullable().optional(),
+      userSelectedEffort: z.enum(REASONING_EFFORTS).nullable().optional()
+    }).strict().parse(payload ?? {});
+    return evaluateSmartModelRouting({
+      config: getConfig(),
+      catalog: getChatModels(),
+      draftText: parsed.draftText,
+      taskKind: parsed.taskKind,
+      role: parsed.role,
+      localSolvable: parsed.localSolvable,
+      requiresMcpTools: parsed.requiresMcpTools,
+      hasProject: parsed.hasProject,
+      workerDelegation: parsed.workerDelegation,
+      userSelectedModel: parsed.userSelectedModel,
+      userSelectedEffort: parsed.userSelectedEffort
+    });
+  });
   handle('browser:preferences', async (payload) => requestBrowserPreferences(payload));
   handle('chatModels:request', async () => startChatModelDiscovery());
   handle('geminiModels:get', async () => getGeminiModels());
@@ -2718,6 +2784,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('sessions:send', async (payload) => {
     // Where a message came from is main's to say: the window never marks one as from Telegram.
     const { via: _via, ...input } = inputArgs.parse(payload);
+    if (normalizeChatProvider(input.provider) === 'chatgpt' && input.reasoningEffort === 'none') {
+      const check = verifyChatModelEffortInCatalog(input.model ?? getConfig().ui.defaultChatModel ?? null, 'none', getChatModels());
+      if (!check.ok) throw new Error(check.reason);
+    }
     await validateInputImages(input.images ?? []);
     return sendDesktopInput(input);
   });
@@ -2983,10 +3053,14 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       // An unbound desktop chat's opening can recreate the local reservation on startup.
       // Retire it under the outbox's claim/Send queue before deleting the history.
       if (summary?.origin?.kind === 'desktop' && !summary.conversationId) await retireDesktopOpening(id);
+      // Preserve the explicit Remove intent before detaching or deleting any Gemini
+      // transcript. Drain observations admitted before that durable boundary.
+      const deletedGeminiRoutes = await rememberDeletedGeminiHistory(id);
+      await settleDeletedGeminiObservations(deletedGeminiRoutes);
       // Detach first. The recorder maps live ChatGPT conversations to session ids, so
       // deleting the folder underneath a live one left it appending to a session that no
       // longer existed — the events went to a resurrected half-session with no summary.
-      // Forgetting the mapping makes the next observation open a fresh session instead.
+      // Ordinary ChatGPT recording can start fresh; a deleted Gemini route cannot.
       const detached = forgetSession(id);
       // Release first. The current resumed row is also the only UI handle for a Block on one of
       // its committed predecessors, so deleting the row must clear that whole policy lineage.
@@ -3005,7 +3079,9 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       // A deleted chat leaves its group too; the group itself stays.
       await forgetChatGroupMember(id);
       logInfo(
-        detached.length > 0
+        deletedGeminiRoutes.length > 0
+          ? `session ${id} deleted; passive Gemini history import retired for ${deletedGeminiRoutes.length} route(s)`
+          : detached.length > 0
           ? `session ${id} deleted; ${detached.length} live conversation(s) will start a new session`
           : `session ${id} deleted`
       );
@@ -3074,7 +3150,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
    * path the renderer did not choose.
    */
   handle('bridge:openExtensionFolder', async () => {
-    const dir = extensionDir();
+    const dir = extensionDir('setup');
     if (!dir) {
       throw new Error(
         'The extension folder is missing from this installation. Reinstall the app, or use the extension/ folder from the source checkout.'
@@ -3085,7 +3161,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return dir;
   });
 
-  handle('bridge:extensionPath', async () => extensionDir());
+  handle('bridge:extensionPath', async () => extensionDir('inspect'));
 
   // ----------------------------------------------------------------- swarm
 

@@ -5,7 +5,7 @@ import { wakeBrowserUrl, resetBrowserStartupForTests } from '../browser-startup.
 import { getConfig } from '../config.js';
 import { normalizeChatProvider, isBrowserProvider, conversationUrl, newChatUrl } from '../../shared/chat-provider.js';
 import { executeAgySessionInput } from '../agy-session-runner.js';
-import { enqueueInput, cancelInput, listInputs, noteInputStartupError, retireRemovedOpening, type InputArgs, type InputEntry } from './input.js';
+import { enqueueInput, cancelInput, foregroundOpeningTransportAllowed, listInputs, noteInputStartupError, retireRemovedOpening, type InputArgs, type InputEntry } from './input.js';
 
 function wakeBrowser(entry: InputEntry, retry = false): Promise<void> {
   const provider = normalizeChatProvider(entry.provider);
@@ -139,16 +139,17 @@ export async function ensureGeminiLocalMcpReady(timeoutMs = 15_000): Promise<voi
     readinessControllers.delete(controller);
   }
 }
-export async function cancelDesktopInput(id: string): Promise<boolean> {
+export async function cancelDesktopInput(id: string, options?: { reason?: string }): Promise<boolean> {
   const start = starting.get(id);
   start?.abort(new Error('Input cancelled'));
-  return await cancelInput(id) || !!start;
+  return await cancelInput(id, options) || !!start;
 }
 export async function retireDesktopOpening(sessionId: string): Promise<void> {
   for (const id of await retireRemovedOpening(sessionId)) starting.get(id)?.abort(new Error('Input cancelled'));
 }
 async function startAcceptedInput(entry: InputEntry, controller: AbortController): Promise<void> {
   try {
+    if (!foregroundOpeningTransportAllowed(entry)) return;
     if (normalizeChatProvider(entry.provider) === 'agy') {
       await executeAgySessionInput(entry, controller.signal);
       return;
@@ -157,7 +158,7 @@ async function startAcceptedInput(entry: InputEntry, controller: AbortController
     controller.signal.throwIfAborted();
     const current = (await listInputs()).find(row => row.id === entry.id);
     controller.signal.throwIfAborted();
-    if (current?.state === 'queued') await deliver(current);
+    if (current?.state === 'queued' && foregroundOpeningTransportAllowed(current)) await deliver(current);
   } catch (error) {
     if (!controller.signal.aborted) await noteInputStartupError(entry.id, startupError(error));
   } finally {
@@ -171,7 +172,8 @@ export async function sendDesktopInput(input: InputArgs): Promise<InputEntry> {
   try {
     const entry = await enqueueInput(input);
     if (controller.signal.aborted) { await cancelInput(input.id); controller.signal.throwIfAborted(); }
-    if (entry.state !== 'queued' || entry.transportIntent === 'tool' || entry.attachmentDelivery === 'tool') {
+    if (entry.state !== 'queued' || !foregroundOpeningTransportAllowed(entry) ||
+        entry.transportIntent === 'tool' || entry.attachmentDelivery === 'tool') {
       starting.delete(input.id); return entry;
     }
     // Return after durable admission, not after connection startup or native delivery.
@@ -191,7 +193,7 @@ export function stopInputStartup(): void {
 }
 export async function retryQueuedInputBrowser(id: string): Promise<InputEntry | null> {
   if (stopped || starting.has(id)) return null;
-  const eligible = (entry: InputEntry | undefined): entry is InputEntry => !!entry && entry.state === 'queued' && entry.purpose !== 'decision' && isBrowserProvider(normalizeChatProvider(entry.provider)) && !!(entry.error?.startsWith(BROWSER_PREFIX) || entry.error?.startsWith(SETUP_PREFIX) || entry.error?.startsWith('Local chat setup failed:'));
+  const eligible = (entry: InputEntry | undefined): entry is InputEntry => !!entry && foregroundOpeningTransportAllowed(entry) && entry.state === 'queued' && entry.purpose !== 'decision' && isBrowserProvider(normalizeChatProvider(entry.provider)) && !!(entry.error?.startsWith(BROWSER_PREFIX) || entry.error?.startsWith(SETUP_PREFIX) || entry.error?.startsWith('Local chat setup failed:'));
   if (!eligible((await listInputs()).find(entry => entry.id === id)) || stopped || starting.has(id)) return null;
   const controller = new AbortController(); starting.set(id, controller);
   try {

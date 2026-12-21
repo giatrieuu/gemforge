@@ -24,7 +24,7 @@ it('projects a Gemini F5 batch once per receipt and document without changing th
     user(7, 'new', join(result)), user(8, 'new', 'Continue'), user(9, 'new', join(result)),
     user(10, 'new', 'Continue'), user(11, 'again', join(result)), user(12, 'again', 'Continue')];
   const before = structuredClone(events);
-  expect([...geminiTimelineEchoes(events)]).toEqual([2, 6, 7, 8, 9, 11]);
+  expect([...geminiTimelineEchoes(events, { provider: 'gemini', conversationId: 'aabbccdd', chatIds: ['aabbccdd'] })]).toEqual([2, 6, 7, 8, 9, 11]);
   expect(events).toEqual(before);
 });
 

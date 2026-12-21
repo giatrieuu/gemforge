@@ -19,7 +19,7 @@ export function wakeActivityWork(conversationId?: string): void {
 /** `changed` hears an authenticated channel open or close: whether the browser is there at all. */
 export function attachBrowserWake(server: http.Server, allowed: (request: http.IncomingMessage) => boolean,
   authenticate: (token: string) => Promise<boolean>, changed: () => void = () => undefined,
-  options: { quietReconnectMs?: number; summaryMs?: number } = {}): {
+  options: { quietReconnectMs?: number; summaryMs?: number; activityTargetsOnConnect?: () => readonly string[] } = {}): {
     connected(host?: WakeHost): boolean; revoke(): void; dispose(): void;
   } {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 512, perMessageDeflate: false });
@@ -136,7 +136,15 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
           browserOpened(named(client));
           changed();
           // Reconnection always reads current work; no lost notification is durable state.
+          if (epoch !== generation || !authorized.has(client) || client.readyState !== WebSocket.OPEN) return;
           client.send('wake');
+          // Placement wake is not an activity pull. Recover only existing ready
+          // work on this newly authenticated peer, without broadcasting to the
+          // other sockets or granting any authority to claim or send a result.
+          for (const target of new Set(options.activityTargetsOnConnect?.() ?? [])) {
+            if (client.readyState !== WebSocket.OPEN || client.bufferedAmount >= 1024) break;
+            if (/^[0-9a-z-]{8,64}$/i.test(target)) client.send(`activity:${target}`);
+          }
         }).catch(() => client.terminate());
       });
     });

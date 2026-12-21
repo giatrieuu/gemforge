@@ -638,6 +638,12 @@ export interface RecordedFileReadEntry {
   endLine: number;
   callId?: string | null;
   textIfSmall?: string;
+  /** Optional authorization/project/epoch scope key; mismatch refuses receipt reuse. */
+  scopeKey?: string;
+  /** Optional turn ordinal when full bytes were delivered (enforces recall age ceiling). */
+  turnNumber?: number;
+  /** Optional conversation estimated tokens when full bytes were delivered. */
+  contextTokensEst?: number;
 }
 
 export interface RepeatedFileReadQuery {
@@ -649,6 +655,16 @@ export interface RepeatedFileReadQuery {
   startLine: number;
   endLine: number;
   currentText?: string;
+  /** Optional authorization/project/epoch scope key; must match stored entry to reuse receipt. */
+  scopeKey?: string;
+  /** Optional current turn ordinal (refuses stale receipt past age ceiling). */
+  turnNumber?: number;
+  /** Optional current estimated conversation tokens (refuses stale receipt after large growth). */
+  contextTokensEst?: number;
+  /** When true, repeating the same file immediately after a receipt recovers full bytes (context-loss guard). */
+  recoverOnRepeatedReceipt?: boolean;
+  /** Optional explicit receipt/call id quoted by the caller (e.g. project_evidence known_receipt). */
+  expectedCallId?: string;
 }
 
 export type RepeatedFileReadMatch =
@@ -691,17 +707,26 @@ interface StoredFileReadState {
   totalLines: number | null;
   ranges: DeliveredRange[];
   lastCallId: string | null;
+  receiptIds?: Set<string>;
   isFullFile: boolean;
   textIfSmall?: string;
+  scopeKey?: string;
+  deliveredAtTurn?: number;
+  deliveredTokensEst?: number;
+  consecutiveReceiptHits: number;
 }
 
 const DEFAULT_MAX_CONVERSATIONS = 64;
+const DEFAULT_MAX_REQUEST_SCOPES = 32;
+const REQUEST_SCOPE_PREFIX = 'request:';
 const DEFAULT_MAX_FILES_PER_CONVERSATION = 128;
 const DEFAULT_MAX_SNAPSHOT_CHARS = 128 * 1024;
 const DEFAULT_MAX_TOTAL_SNAPSHOT_CHARS = 16 * 1024 * 1024;
 const MAX_DELTA_RATIO = 0.4;
 const MYERS_MAX_EDIT_DISTANCE = 400;
 const DIFF_CONTEXT_LINES = 3;
+export const MAX_RECEIPT_AGE_TURNS = 24;
+export const MAX_RECEIPT_DELTA_TOKENS = 64_000;
 
 function normalizeRealPathKey(realPath: string): string {
   return process.platform === 'win32' ? realPath.toLowerCase() : realPath;
@@ -948,36 +973,46 @@ function computeCompactUnifiedDiff(
 
 export class ConversationReadLedger {
   private readonly maxConversations: number;
+  private readonly maxRequestScopes: number;
   private readonly maxFilesPerConversation: number;
   private readonly maxSnapshotChars: number;
   private readonly maxTotalSnapshotChars: number;
   private readonly conversations = new Map<string, Map<string, StoredFileReadState>>();
+  private readonly requestScopes = new Map<string, Map<string, StoredFileReadState>>();
   private totalSnapshotChars = 0;
 
   constructor(options: ConversationReadLedgerOptions = {}) {
     this.maxConversations = Math.max(1, Math.floor(options.maxConversations ?? DEFAULT_MAX_CONVERSATIONS));
+    this.maxRequestScopes = DEFAULT_MAX_REQUEST_SCOPES;
     this.maxFilesPerConversation = Math.max(1, Math.floor(options.maxFilesPerConversation ?? DEFAULT_MAX_FILES_PER_CONVERSATION));
     this.maxSnapshotChars = Math.max(1_024, Math.floor(options.maxSnapshotChars ?? DEFAULT_MAX_SNAPSHOT_CHARS));
     this.maxTotalSnapshotChars = Math.max(this.maxSnapshotChars, Math.floor(options.maxTotalSnapshotChars ?? DEFAULT_MAX_TOTAL_SNAPSHOT_CHARS));
+  }
+
+  private bucketFor(id: string): { store: Map<string, Map<string, StoredFileReadState>>; cap: number } {
+    return id.startsWith(REQUEST_SCOPE_PREFIX)
+      ? { store: this.requestScopes, cap: this.maxRequestScopes }
+      : { store: this.conversations, cap: this.maxConversations };
   }
 
   recordFileRead(conversationId: string, entry: RecordedFileReadEntry): void {
     if (!conversationId || !entry.realPath || !entry.sha256) return;
     if (entry.endLine < entry.startLine) return;
 
-    let files = this.conversations.get(conversationId);
+    const { store, cap } = this.bucketFor(conversationId);
+    let files = store.get(conversationId);
     if (files) {
-      // Refresh conversation LRU position.
-      this.conversations.delete(conversationId);
-      this.conversations.set(conversationId, files);
+      // Refresh LRU position.
+      store.delete(conversationId);
+      store.set(conversationId, files);
     } else {
-      while (this.conversations.size >= this.maxConversations) {
-        const oldestConv = this.conversations.keys().next().value;
+      while (store.size >= cap) {
+        const oldestConv = store.keys().next().value;
         if (oldestConv === undefined) break;
         this.deleteConversation(oldestConv);
       }
       files = new Map();
-      this.conversations.set(conversationId, files);
+      store.set(conversationId, files);
     }
 
     const key = normalizeRealPathKey(entry.realPath);
@@ -1007,7 +1042,8 @@ export class ConversationReadLedger {
     }
 
     let nextState: StoredFileReadState;
-    if (existing && existing.sha256 === entry.sha256) {
+    const sameScope = (existing?.scopeKey ?? '') === (entry.scopeKey ?? '');
+    if (existing && sameScope && existing.sha256 === entry.sha256) {
       const mergedRanges = mergeRanges(existing.ranges, {
         startLine: entry.startLine,
         endLine: entry.endLine,
@@ -1019,6 +1055,16 @@ export class ConversationReadLedger {
         (entry.totalLines !== null &&
           mergedRanges.some(r => r.startLine === 1 && r.endLine >= entry.totalLines!));
       const keptSnapshot = eligibleSnapshot ?? existing.textIfSmall;
+      const nextReceiptIds = new Set<string>(existing.receiptIds ?? (existing.lastCallId ? [existing.lastCallId] : []));
+      if (callId) {
+        nextReceiptIds.delete(callId);
+        nextReceiptIds.add(callId);
+        while (nextReceiptIds.size > 32) {
+          const oldest = nextReceiptIds.values().next().value;
+          if (oldest === undefined) break;
+          nextReceiptIds.delete(oldest);
+        }
+      }
       nextState = {
         realPath: entry.realPath,
         virtualPath: entry.virtualPath,
@@ -1027,7 +1073,12 @@ export class ConversationReadLedger {
         totalLines: entry.totalLines ?? existing.totalLines,
         ranges: mergedRanges,
         lastCallId: callId ?? existing.lastCallId,
+        receiptIds: nextReceiptIds,
         isFullFile: mergedFull,
+        consecutiveReceiptHits: 0,
+        ...(entry.scopeKey !== undefined ? { scopeKey: entry.scopeKey } : existing.scopeKey !== undefined ? { scopeKey: existing.scopeKey } : {}),
+        ...(entry.turnNumber !== undefined ? { deliveredAtTurn: entry.turnNumber } : existing.deliveredAtTurn !== undefined ? { deliveredAtTurn: existing.deliveredAtTurn } : {}),
+        ...(entry.contextTokensEst !== undefined ? { deliveredTokensEst: entry.contextTokensEst } : existing.deliveredTokensEst !== undefined ? { deliveredTokensEst: existing.deliveredTokensEst } : {}),
         ...(keptSnapshot !== undefined ? { textIfSmall: keptSnapshot } : {})
       };
     } else {
@@ -1039,7 +1090,12 @@ export class ConversationReadLedger {
         totalLines: entry.totalLines,
         ranges: [{ startLine: entry.startLine, endLine: entry.endLine, callId }],
         lastCallId: callId,
+        receiptIds: callId ? new Set<string>([callId]) : new Set<string>(),
         isFullFile: isFull,
+        consecutiveReceiptHits: 0,
+        ...(entry.scopeKey !== undefined ? { scopeKey: entry.scopeKey } : {}),
+        ...(entry.turnNumber !== undefined ? { deliveredAtTurn: entry.turnNumber } : {}),
+        ...(entry.contextTokensEst !== undefined ? { deliveredTokensEst: entry.contextTokensEst } : {}),
         ...(eligibleSnapshot !== undefined ? { textIfSmall: eligibleSnapshot } : {})
       };
     }
@@ -1055,7 +1111,8 @@ export class ConversationReadLedger {
     if (!conversationId || !query.realPath || !query.sha256) return null;
     if (query.endLine < query.startLine) return null;
 
-    const files = this.conversations.get(conversationId);
+    const { store } = this.bucketFor(conversationId);
+    const files = store.get(conversationId);
     if (!files) return null;
 
     const key = normalizeRealPathKey(query.realPath);
@@ -1063,17 +1120,54 @@ export class ConversationReadLedger {
     if (!prev) return null;
 
     // Refresh LRU positions on access.
-    this.conversations.delete(conversationId);
-    this.conversations.set(conversationId, files);
+    store.delete(conversationId);
+    store.set(conversationId, files);
     files.delete(key);
     files.set(key, prev);
+
+    // Authorization / project / lock / epoch scope mismatch -> fail closed (never reuse receipt).
+    if (query.scopeKey !== undefined && prev.scopeKey !== undefined && prev.scopeKey !== query.scopeKey) {
+      return null;
+    }
+
+    // Recall age ceiling: never assume the model still holds file contents after long context drift.
+    if (
+      typeof query.turnNumber === 'number' &&
+      typeof prev.deliveredAtTurn === 'number' &&
+      query.turnNumber - prev.deliveredAtTurn > MAX_RECEIPT_AGE_TURNS
+    ) {
+      return null;
+    }
+    if (
+      typeof query.contextTokensEst === 'number' &&
+      typeof prev.deliveredTokensEst === 'number' &&
+      query.contextTokensEst - prev.deliveredTokensEst > MAX_RECEIPT_DELTA_TOKENS
+    ) {
+      return null;
+    }
 
     if (prev.sha256 === query.sha256) {
       const covering = prev.ranges.find(
         range => range.startLine <= query.startLine && range.endLine >= query.endLine
       );
       if (!covering) return null;
-      const priorCallId = covering.callId ?? prev.lastCallId ?? null;
+      let priorCallId = covering.callId ?? prev.lastCallId ?? null;
+      if (query.expectedCallId) {
+        const hasReceipt =
+          prev.receiptIds?.has(query.expectedCallId) === true ||
+          covering.callId === query.expectedCallId ||
+          prev.lastCallId === query.expectedCallId;
+        if (!hasReceipt) return null;
+        priorCallId = query.expectedCallId;
+      } else {
+        // Context-loss escape hatch: if the caller just received an unchanged receipt and asks for
+        // this exact file again immediately, deliver fresh full content instead of trapping it.
+        if (query.recoverOnRepeatedReceipt === true && prev.consecutiveReceiptHits >= 1) {
+          prev.consecutiveReceiptHits = 0;
+          return null;
+        }
+        prev.consecutiveReceiptHits++;
+      }
       const totalLabel = query.totalLines !== null ? ` of ${query.totalLines}` : '';
       const refLabel = priorCallId ? `, ref:${priorCallId}` : '';
       const receiptText =
@@ -1126,9 +1220,23 @@ export class ConversationReadLedger {
     };
   }
 
+  invalidateFile(conversationId: string, realPath: string): void {
+    const { store } = this.bucketFor(conversationId);
+    const files = store.get(conversationId);
+    if (!files || !realPath) return;
+    const key = normalizeRealPathKey(realPath);
+    const existing = files.get(key);
+    if (!existing) return;
+    if (existing.textIfSmall !== undefined) {
+      this.totalSnapshotChars -= existing.textIfSmall.length;
+    }
+    files.delete(key);
+  }
+
   clear(conversationId?: string): void {
     if (conversationId === undefined) {
       this.conversations.clear();
+      this.requestScopes.clear();
       this.totalSnapshotChars = 0;
       return;
     }
@@ -1138,6 +1246,7 @@ export class ConversationReadLedger {
   stats(): { conversations: number; files: number; snapshotChars: number } {
     let files = 0;
     for (const map of this.conversations.values()) files += map.size;
+    for (const map of this.requestScopes.values()) files += map.size;
     return {
       conversations: this.conversations.size,
       files,
@@ -1146,25 +1255,28 @@ export class ConversationReadLedger {
   }
 
   private deleteConversation(conversationId: string): void {
-    const files = this.conversations.get(conversationId);
+    const { store } = this.bucketFor(conversationId);
+    const files = store.get(conversationId);
     if (!files) return;
     for (const state of files.values()) {
       if (state.textIfSmall !== undefined) {
         this.totalSnapshotChars -= state.textIfSmall.length;
       }
     }
-    this.conversations.delete(conversationId);
+    store.delete(conversationId);
   }
 
   private enforceSnapshotCap(keepConversationId: string, keepFileKey: string): void {
     if (this.totalSnapshotChars <= this.maxTotalSnapshotChars) return;
-    for (const [convId, files] of this.conversations) {
-      for (const [fileKey, state] of files) {
-        if (this.totalSnapshotChars <= this.maxTotalSnapshotChars) return;
-        if (convId === keepConversationId && fileKey === keepFileKey) continue;
-        if (state.textIfSmall !== undefined) {
-          this.totalSnapshotChars -= state.textIfSmall.length;
-          delete state.textIfSmall;
+    for (const store of [this.requestScopes, this.conversations]) {
+      for (const [convId, files] of store) {
+        for (const [fileKey, state] of files) {
+          if (this.totalSnapshotChars <= this.maxTotalSnapshotChars) return;
+          if (convId === keepConversationId && fileKey === keepFileKey) continue;
+          if (state.textIfSmall !== undefined) {
+            this.totalSnapshotChars -= state.textIfSmall.length;
+            delete state.textIfSmall;
+          }
         }
       }
     }

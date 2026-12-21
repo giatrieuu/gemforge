@@ -528,7 +528,11 @@ describe('getGeminiDomRules validation, overrides, size cap, and symlink/junctio
       '## Local CoS MCP tools (cos-mcp v1)  Use only the listed local tools when useful.  ' +
       'Available tools (JSON):  [{"surface":"core","name":"agents"}]';
     expect(userPromptText(collapsed)).toBeNull();
-    expect(userPromptText(collapsed, prependUserPrompt('hello', instructions))).toBe('hello');
+    const legacySource = prependUserPrompt('hello', instructions).replaceAll('GF_CONTEXT', 'COS_CONTEXT');
+    expect(userPromptText(collapsed, legacySource)).toBe('hello');
+    expect(userPromptText(collapsed, prependUserPrompt('hello', instructions))).toBeNull();
+    expect(userPromptText(collapsed.replaceAll('COS_CONTEXT', 'GF_CONTEXT').replace('Local CoS MCP tools', 'Local GemForge MCP tools'),
+      prependUserPrompt('hello', instructions))).toBe('hello');
     expect(userPromptText(collapsed, prependUserPrompt('different', instructions))).toBeNull();
     expect(userPromptText('hello')).toBeNull();
 
@@ -537,7 +541,7 @@ describe('getGeminiDomRules validation, overrides, size cap, and symlink/junctio
       '## Local CoS MCP tools (cos-mcp v1)\nUse only the listed local tools when useful.\n' +
       'Available tools (JSON):\n[{"surface":"core","name":"read"}]';
     expect(userPromptText(exactWithBootstrap)).toContain('Available tools (JSON)');
-    expect(userPromptText(exactWithBootstrap, prependUserPrompt('check repo', '12345'))).toBe('check repo');
+    expect(userPromptText(exactWithBootstrap, prependUserPrompt('check repo', '12345').replaceAll('GF_CONTEXT', 'COS_CONTEXT'))).toBe('check repo');
   });
 
   it('resolves gemini-flagship to Ultra 4 Carbon modeId when activeTier is ultra', () => {

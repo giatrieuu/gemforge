@@ -9,6 +9,9 @@
 
 import { rawCreateReadStream as createReadStream, rawPromises as fs } from './rawfs.js';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
+import { CandidateCollector } from './relevance.js';
 import path from 'node:path';
 import { locateRipgrep } from './ripgrep.js';
 import { isExcludedFolderName, sniffBinaryBytes, type TextEncoding } from './fsops.js';
@@ -83,6 +86,12 @@ export interface SearchHit {
   line?: number;
   /** Trimmed matching line, for content matches only. */
   text?: string;
+  /** Internal decoded logical-line witness; never part of the model's find response. */
+  lineDigest?: string;
+}
+
+export function searchLineDigest(line: string): string {
+  return createHash('sha256').update(line, 'utf8').digest('hex');
 }
 
 export interface SearchOutcome {
@@ -90,7 +99,7 @@ export interface SearchOutcome {
   filesScanned: number;
   truncated: boolean;
   /** Why the search stopped early, if it did. */
-  stoppedBecause: 'limit' | 'time' | 'files' | 'size' | null;
+  stoppedBecause: 'limit' | 'time' | 'files' | 'size' | 'budget' | null;
   elapsedMs: number;
 }
 
@@ -108,6 +117,10 @@ export interface SearchRequest {
   maxResults: number;
   /** Absolute whole-tool deadline shared by every approved root. */
   deadline?: number;
+  /** Request-local ordering before the result cap. Only used for local content search. */
+  deterministic?: boolean;
+  /** Optional cancellation for the experimental local search path. */
+  signal?: AbortSignal;
   /**
    * A server folder's file system (#1469). The search then walks and reads over SFTP with the
    * same limits, and matches a regex itself, since ripgrep only searches this computer.
@@ -224,6 +237,7 @@ async function searchWithRipgrep(
   targetIsFile = false
 ): Promise<SearchOutcome> {
   const started = Date.now();
+  req.signal?.throwIfAborted();
   const deadline = Math.min(started + TIME_BUDGET_MS, req.deadline ?? Number.POSITIVE_INFINITY);
   if (deadline <= started) {
     return { hits: [], filesScanned: 0, truncated: true, stoppedBecause: 'time', elapsedMs: 0 };
@@ -238,6 +252,8 @@ async function searchWithRipgrep(
     '--max-filesize',
     String(MAX_CONTENT_FILE_BYTES)
   ];
+  // Sorting a capped array afterwards cannot recover matches lost at the cap.
+  if (req.deterministic) args.push('--sort', 'path');
   if (!req.caseSensitive) args.push('--ignore-case');
   if (!req.regex) args.push('--fixed-strings');
   if (req.include) args.push(req.caseSensitive ? '--glob' : '--iglob', ripgrepIncludeGlob(req.include));
@@ -254,22 +270,32 @@ async function searchWithRipgrep(
       stdio: ['ignore', 'pipe', 'pipe']
     });
     const hits: SearchHit[] = [];
+    const collector = req.deterministic ? new CandidateCollector(patterns, req.caseSensitive, req.regex) : null;
     let filesScanned = 0;
     let stdout = '';
     let stderr = '';
     let stoppedBecause: SearchOutcome['stoppedBecause'] = null;
     let settled = false;
+    const decoder = req.deterministic ? new StringDecoder('utf8') : null;
+    const abort = (): void => { child.kill(); };
 
     const finish = (error?: Error): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      req.signal?.removeEventListener('abort', abort);
+      if (req.signal?.aborted) {
+        reject(req.signal.reason);
+        return;
+      }
       if (error) {
         reject(error);
         return;
       }
+      const selected = collector ? collector.finish(req.maxResults) : hits;
+      if (collector && stoppedBecause === null && collector.rows.length > req.maxResults) stoppedBecause = 'limit';
       resolve({
-        hits,
+        hits: selected,
         filesScanned,
         truncated: stoppedBecause !== null,
         stoppedBecause,
@@ -297,7 +323,7 @@ async function searchWithRipgrep(
       // Killing the child does not stop this. The pipe already holds whatever ripgrep
       // wrote before the signal landed, and every buffered line still arrives here, so
       // without this guard a maxResults of 3 could return 9.
-      if (stoppedBecause !== null) return;
+      if (stoppedBecause !== null || req.signal?.aborted) return;
       const data = event.data;
       const lineNo = Number(data?.line_number);
       // With a target of "." and cwd set, ripgrep reports paths as ".\README.md". Left
@@ -307,23 +333,40 @@ async function searchWithRipgrep(
         .replace(/\\/g, '/')
         .replace(/^\.\//, '');
       const rawText = String(data?.lines?.text ?? '').replace(/\r?\n$/, '');
+      if (req.deterministic && (!data?.path?.text || typeof data?.lines?.text !== 'string' || !Number.isSafeInteger(lineNo) || lineNo < 1)) {
+        child.kill();
+        finish(new Error('SEARCH_EVIDENCE_INVALID: search returned an unsupported path or line; retry with read.'));
+        return;
+      }
       const trimmed = rawText.trim();
       const hitPath = targetIsFile
         ? virtualTarget
         : `${virtualTarget}/${rawPath}`.replace(/\/+/g, '/').replace(/\/\.\//g, '/');
-      hits.push({
+      const hit: SearchHit = {
         path: hitPath,
         line: Number.isSafeInteger(lineNo) ? lineNo : undefined,
-        text: trimmed.length > MAX_LINE_CHARS ? `${trimmed.slice(0, MAX_LINE_CHARS)}…` : trimmed
-      });
-      if (hits.length >= req.maxResults && stoppedBecause === null) {
+        text: trimmed.length > MAX_LINE_CHARS ? `${trimmed.slice(0, MAX_LINE_CHARS)}…` : trimmed,
+        ...(req.deterministic ? { lineDigest: searchLineDigest(rawText) } : {})
+      };
+      if (collector) {
+        try {
+          if (!collector.offer(hit, rawText)) {
+            stoppedBecause = 'budget';
+            child.kill();
+          }
+        } catch (error) {
+          child.kill();
+          finish(error instanceof Error ? error : new Error('SEARCH_EVIDENCE_INVALID'));
+        }
+      } else hits.push(hit);
+      if (!collector && hits.length >= req.maxResults && stoppedBecause === null) {
         stoppedBecause = 'limit';
         child.kill();
       }
     };
 
     child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
+      stdout += decoder ? decoder.write(chunk) : chunk.toString('utf8');
       let consumed = 0;
       for (;;) {
         const newline = stdout.indexOf('\n', consumed);
@@ -341,6 +384,7 @@ async function searchWithRipgrep(
       finish(new Error(`ripgrep could not start${code ? ` (${code})` : ''}`));
     });
     child.once('close', (code) => {
+      if (decoder) stdout += decoder.end();
       if (stdout.trim()) consider(stdout.trim());
       // rg uses 1 for "no matches". A deliberate limit/time kill can return any code.
       if (stoppedBecause !== null || code === 0 || code === 1) finish();
@@ -352,6 +396,8 @@ async function searchWithRipgrep(
       if (stoppedBecause === null) stoppedBecause = 'time';
       child.kill();
     }, Math.max(1, deadline - Date.now()));
+    req.signal?.addEventListener('abort', abort, { once: true });
+    if (req.signal?.aborted) abort();
   });
 }
 
@@ -373,6 +419,7 @@ export async function search(req: SearchRequest): Promise<SearchOutcome> {
   const candidates: Array<{ real: string; rel: string }> = [];
 
   const outOfBudget = (): boolean => {
+    req.signal?.throwIfAborted();
     if (Date.now() > deadline) {
       stoppedBecause = 'time';
       return true;
@@ -402,6 +449,7 @@ export async function search(req: SearchRequest): Promise<SearchOutcome> {
     try {
       entries = await openFolder(current.dir, req.server);
     } catch {
+        if (req.deterministic) throw new Error('SEARCH_EVIDENCE_UNVERIFIED: a search directory could not be opened.');
       continue;
     }
     for await (const dirent of entries) {
@@ -436,6 +484,9 @@ export async function search(req: SearchRequest): Promise<SearchOutcome> {
   }
 
   if (req.mode === 'content' && stoppedBecause !== 'limit') {
+    if (req.deterministic && !req.server) {
+      candidates.sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0);
+    }
     await scanContents(req, candidates, hits, deadline, (reason) => {
       stoppedBecause = reason;
     });
@@ -455,13 +506,26 @@ async function scanContents(
   candidates: Array<{ real: string; rel: string }>,
   hits: SearchHit[],
   deadline: number,
-  stop: (reason: 'limit' | 'time') => void
+  stop: (reason: 'limit' | 'time' | 'budget') => void
 ): Promise<void> {
+  if (req.deterministic && !req.server) {
+    const collector = new CandidateCollector(req.queries ?? [req.query], req.caseSensitive, req.regex);
+    for (const item of candidates) {
+      req.signal?.throwIfAborted();
+      if (Date.now() >= deadline) { stop('time'); break; }
+      await scanOneFile(item.real, req, (hit, raw) => collector.offer({ ...hit, path: `${req.virtualDir}/${item.rel}` }, raw));
+      if (collector.incomplete) { stop('budget'); break; }
+    }
+    hits.push(...collector.finish(req.maxResults));
+    if (collector.rows.length > req.maxResults && !collector.incomplete && Date.now() < deadline) stop('limit');
+    return;
+  }
   let index = 0;
   let done = false;
 
   const worker = async (): Promise<void> => {
     for (;;) {
+      req.signal?.throwIfAborted();
       if (done) return;
       if (Date.now() > deadline) {
         done = true;
@@ -476,26 +540,28 @@ async function scanContents(
         return;
       }
       const found = await scanOneFile(item.real, req);
+      req.signal?.throwIfAborted();
       for (const hit of found) {
         if (hits.length >= req.maxResults) {
           done = true;
           stop('limit');
           return;
         }
-        hits.push({ path: `${req.virtualDir}/${item.rel}`, line: hit.line, text: hit.text });
+        hits.push({ path: `${req.virtualDir}/${item.rel}`, line: hit.line, text: hit.text,
+          ...(hit.lineDigest ? { lineDigest: hit.lineDigest } : {}) });
       }
     }
   };
 
   await Promise.all(
-    Array.from({ length: Math.min(CONTENT_CONCURRENCY, candidates.length || 1) }, worker)
+    Array.from({ length: req.deterministic && !req.server ? 1 : Math.min(CONTENT_CONCURRENCY, candidates.length || 1) }, worker)
   );
 }
 
 export async function searchOneFile(
   realPath: string,
   virtualPath: string,
-  req: Pick<SearchRequest, 'query' | 'queries' | 'mode' | 'include' | 'caseSensitive' | 'regex' | 'maxResults' | 'deadline' | 'server'>
+  req: Pick<SearchRequest, 'query' | 'queries' | 'mode' | 'include' | 'caseSensitive' | 'regex' | 'maxResults' | 'deadline' | 'server' | 'deterministic' | 'signal'>
 ): Promise<SearchOutcome> {
   const started = Date.now();
   const rel = path.basename(virtualPath);
@@ -543,6 +609,7 @@ export async function searchOneFile(
     const hits = needles.some(needle => needle === '' || haystack.includes(needle)) ? [{ path: virtualPath }] : [];
     return { hits, filesScanned: 1, truncated: false, stoppedBecause: null, elapsedMs: Date.now() - started };
   }
+  const collector = req.deterministic && !req.server ? new CandidateCollector(req.queries ?? [req.query], req.caseSensitive, req.regex) : null;
   const found = await scanOneFile(realPath, {
     realDir: path.dirname(realPath),
     virtualDir: path.dirname(virtualPath).replace(/\\/g, '/'),
@@ -554,11 +621,19 @@ export async function searchOneFile(
     caseSensitive: req.caseSensitive,
     regex: req.regex,
     maxResults: req.maxResults,
+    ...(req.deterministic ? { deterministic: true, signal: req.signal } : {}),
     server: req.server
-  });
+  }, collector ? (hit, raw) => collector.offer({ ...hit, path: virtualPath }, raw) : undefined);
+  if (collector) {
+    return { hits: collector.finish(req.maxResults), filesScanned: 1,
+      truncated: collector.incomplete || collector.rows.length > req.maxResults,
+      stoppedBecause: collector.incomplete ? 'budget' : collector.rows.length > req.maxResults ? 'limit' : null,
+      elapsedMs: Date.now() - started };
+  }
   const limited = found.slice(0, req.maxResults);
   return {
-    hits: limited.map((hit) => ({ path: virtualPath, line: hit.line, text: hit.text })),
+    hits: limited.map((hit) => ({ path: virtualPath, line: hit.line, text: hit.text,
+      ...(hit.lineDigest ? { lineDigest: hit.lineDigest } : {}) })),
     filesScanned: 1,
     truncated: found.length > limited.length,
     stoppedBecause: found.length > limited.length ? 'limit' : null,
@@ -568,12 +643,14 @@ export async function searchOneFile(
 
 async function scanOneFile(
   realPath: string,
-  req: SearchRequest
-): Promise<Array<{ line: number; text: string }>> {
+  req: SearchRequest,
+  offer?: (hit: { line: number; text: string; lineDigest?: string }, raw: string) => boolean
+): Promise<Array<{ line: number; text: string; lineDigest?: string }>> {
   let size: number;
   try {
     size = req.server ? (await req.server.getMetadata(realPath)).size : (await fs.stat(realPath)).size;
   } catch {
+    if (req.deterministic) throw new Error('SEARCH_EVIDENCE_UNVERIFIED: a candidate file could not be opened.');
     return [];
   }
   if (size === 0 || size > MAX_CONTENT_FILE_BYTES) return [];
@@ -587,11 +664,12 @@ async function scanOneFile(
       throw new Error(`Invalid search regex: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  const results: Array<{ line: number; text: string }> = [];
+  const results: Array<{ line: number; text: string; lineDigest?: string }> = [];
   let lineNo = 0;
   let carry = '';
   let decoder: TextDecoder | null = null;
 
+  let exhausted = false;
   const consider = (line: string): void => {
     lineNo++;
     const haystack = req.caseSensitive ? line : line.toLowerCase();
@@ -600,15 +678,19 @@ async function scanOneFile(
       : needles.some(needle => haystack.includes(needle));
     if (!matched) return;
     const trimmed = line.trim();
-    results.push({
+    const hit = {
       line: lineNo,
-      text: trimmed.length > MAX_LINE_CHARS ? `${trimmed.slice(0, MAX_LINE_CHARS)}…` : trimmed
-    });
+      text: trimmed.length > MAX_LINE_CHARS ? `${trimmed.slice(0, MAX_LINE_CHARS)}…` : trimmed,
+      ...(req.deterministic ? { lineDigest: searchLineDigest(line) } : {})
+    };
+    if (offer) exhausted = !offer(hit, line);
+    else results.push(hit);
   };
 
   const stream = req.server ? req.server.readFileStream(realPath) : createReadStream(realPath, { highWaterMark: 64 * 1024 });
   try {
     for await (const chunk of stream) {
+      req.signal?.throwIfAborted();
       const data = chunk as Buffer;
       if (decoder === null) {
         if (sniffBinaryBytes(data.subarray(0, Math.min(8192, data.length)))) return [];
@@ -618,15 +700,21 @@ async function scanOneFile(
       let at = carry.indexOf('\n');
       while (at !== -1) {
         consider(carry.slice(0, at).replace(/\r$/, ''));
+        if (exhausted) break;
         carry = carry.slice(at + 1);
         at = carry.indexOf('\n');
       }
+      if (exhausted) break;
       // A file with no newlines would otherwise grow `carry` without bound.
       if (carry.length > MAX_CONTENT_FILE_BYTES) break;
     }
-    if (decoder !== null) carry += decoder.decode();
-    if (carry.length > 0) consider(carry.replace(/\r$/, ''));
+    if (!exhausted) {
+      if (decoder !== null) carry += decoder.decode();
+      if (carry.length > 0) consider(carry.replace(/\r$/, ''));
+    }
   } catch {
+    req.signal?.throwIfAborted();
+    if (req.deterministic) throw new Error('SEARCH_EVIDENCE_UNVERIFIED: a candidate file could not be read.');
     return results;
   } finally {
     if ('destroy' in stream) stream.destroy();

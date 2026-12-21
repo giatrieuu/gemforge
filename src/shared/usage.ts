@@ -154,6 +154,24 @@ export interface UsageModelTokens {
   assumed: boolean;
   tokens: number;
 }
+export interface ContextEngineUsageMetrics {
+  basis: 'estimated_local';
+  contextBytesBefore: number;
+  contextBytesAfter: number;
+  estimatedTokensBefore: number;
+  estimatedTokensAfter: number;
+  toolRounds: number;
+  cacheHits: number;
+  cacheMisses: number;
+  recoveryCount: number;
+  fastPathHits: number;
+  fastPathCounts?: Record<string, number>;
+  lastProvider: 'chatgpt' | 'gemini' | 'agy' | null;
+  lastModel: string | null;
+  lastEffort: string | null;
+  updatedAt: number | null;
+}
+
 export interface UsageOverview {
   /** Account-wide comparison ceiling selected from the observed model catalog. */
   contextTokenCap: number;
@@ -168,6 +186,8 @@ export interface UsageOverview {
   sessions: number;
   /** Truthful single-pass usage intelligence (provider limits kept strictly separate from local estimates). */
   intelligence?: UsageIntelligence;
+  /** Local Unified Context Engine telemetry (`Estimated`, never mixed into `Reported` provider quotas). */
+  contextEngine?: ContextEngineUsageMetrics;
 }
 /** `projectId: null` holds the chats outside every project. */
 export interface UsageProjectTokens { projectId: string | null; tokens: number; models: UsageModelTokens[] }

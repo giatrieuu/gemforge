@@ -2,9 +2,18 @@ import type { SessionEvent } from '../shared/session.js';
 import type { ChatProvider } from '../shared/chat-provider.js';
 import { positionOf } from '../shared/chronology.js';
 import { chatErrorDisplayText, chatErrorMessageKey, CONVERSATION_DELETED } from '../shared/chat-error.js';
+import { stripDisplayedMcpToolBlocks } from '../shared/user-prompt.js';
+import { withoutMessageReaction } from '../shared/message-reaction.js';
 import { currentLanguage, t } from './i18n.js';
 
 type ChatError = Extract<SessionEvent, { kind: 'chat_error' }>;
+
+// Legacy events lack a history-limit reason; recognize the exact stock EN/VI notice only.
+// A deadline alone never identifies the scope or proves the message was not sent.
+const HISTORY_LIMIT_NOTICE = new Set([
+  "ChatGPT temporarily limited access to this conversation history. GemForge is pausing automatic recovery until the retry wait ends.",
+  "ChatGPT tạm thời giới hạn quyền truy cập lịch sử cuộc trò chuyện này. GemForge tạm dừng khôi phục tự động cho đến khi hết thời gian chờ.",
+]);
 
 /** Project legacy reload duplicates without rewriting their forensic history. */
 export function duplicateChatErrors(history: readonly SessionEvent[]): Set<number> {
@@ -36,15 +45,19 @@ function retryTime(retryAt: number, noticedAt: number): string {
  */
 const resolvedNotices = new Set<string>();
 const RESOLVED_NOTICES_LIMIT = 1000;
-const noticeKey = (error: ChatError): string => `${error.seq}:${error.time}:${error.turnId ?? ''}:${error.message.text}`;
+/** Provider-turn completion alone is not a user reply: a final can ask for another tool. */
+export function geminiReplyVisible(event: Extract<SessionEvent, { kind: 'assistant_message' }>): boolean {
+  if (!event.final || event.retracted || event.message.truncated) return false;
+  const displayed = stripDisplayedMcpToolBlocks(event.message.text);
+  return !displayed.stripped && !!withoutMessageReaction(displayed.text).trim();
+}
 
 /** Presentation only: never infer send/reload authority from error prose. */
-export function chatErrorPresentation(error: ChatError, history: readonly SessionEvent[] = [], provider?: ChatProvider) {
+export function chatErrorPresentation(error: ChatError, history: readonly SessionEvent[] = [], provider?: ChatProvider, sessionId?: string | null) {
   const text = error.message.text.trim();
   if (text === CONVERSATION_DELETED) return { title: t('Chat deleted in ChatGPT'),
     message: t('ChatGPT no longer has this chat, so nothing more can be sent to it.'),
     next: t('Start a new chat to continue. This history stays in the app.'), resolved: false, reloaded: false };
-  const thinking = text === 'Thinking failed';
   const stalled = text.startsWith('No visible progress for ten minutes.');
   const geminiQuota = error.reason === 'gemini_quota_exhausted';
   const agyQuota = error.reason === 'agy_quota_exhausted';
@@ -53,41 +66,40 @@ export function chatErrorPresentation(error: ChatError, history: readonly Sessio
     : geminiQuota
       ? 'gemini'
       : (provider ?? 'chatgpt');
-  const title = geminiQuota
-    ? t('Gemini quota reached')
-    : agyQuota
-      ? t('AGY quota reached')
-      : thinking
-        ? t('Thinking failed')
-        : stalled
-          ? t('Response stalled')
-          : effectiveProvider === 'agy'
-            ? t('AGY reported a problem')
-            : effectiveProvider === 'gemini'
-              ? t('Gemini reported a problem')
-              : t('ChatGPT reported a problem');
+  const key = JSON.stringify([sessionId, effectiveProvider, error.seq, error.time, error.turnId, error.message.text]);
+  const thinking = effectiveProvider === 'chatgpt' && text === 'Thinking failed';
+  const deadline = error.blocking === true && typeof error.retryAt === 'number' && Number.isFinite(error.retryAt) &&
+    error.retryAt > error.time && error.retryAt - error.time <= 24 * 60 * 60_000 ? error.retryAt : null;
+  const historyLimited = effectiveProvider === 'chatgpt' && error.reason === undefined &&
+    error.recoverable === false && deadline !== null && HISTORY_LIMIT_NOTICE.has(text);
+  const unresolvedDelivery = error.reason === 'stream_gone' || stalled;
+  const accessLimited = !geminiQuota && !agyQuota && error.blocking === true;
+  const title = geminiQuota ? t('Gemini quota reached')
+    : agyQuota ? t('AGY quota reached')
+    : historyLimited ? t('Chat history temporarily limited')
+    : accessLimited ? t('Provider reported a block')
+    : thinking ? t('Thinking failed')
+    : stalled ? t('Response stalled')
+    : unresolvedDelivery ? t('Delivery or response not confirmed')
+    : effectiveProvider === 'agy' ? t('AGY reported a problem')
+    : effectiveProvider === 'gemini' ? t('Gemini reported a problem')
+    : t('ChatGPT reported a problem');
   // Older recordings described our open-turn bookkeeping as native generation.
   const message = thinking ? t('ChatGPT’s page reported a failure. This does not prove the work stopped.')
     : stalled ? t('No visible progress for ten minutes. The app could not confirm that this turn finished.') : chatErrorDisplayText(error.message.text, error.recoverable === true);
-  let next = geminiQuota
-    ? t('This Gemini account reached its usage limit. Switch to another paired Gemini account to continue from local history.')
-    : agyQuota
-      ? t('This AGY model pool reached its usage limit. Switch to another model pool or rotate Prime to continue from local history.')
-      : effectiveProvider === 'agy'
-        ? error.recoverable === true
-          ? t('Retry this message, choose another AGY model, or rotate Prime to another provider.')
-          : t('Check the selected AGY model/settings and retry, or rotate Prime to another provider.')
-        : error.blocking === true
-          ? error.retryAt
-            ? t('ChatGPT asked to wait until at least {0}. After that the app continues by itself. Reloading cannot remove this limit.', [retryTime(error.retryAt, error.time)])
-            : t('Wait until ChatGPT allows requests again, then retry. Reloading cannot remove this limit.')
-          : thinking
-            ? t('You can send a follow-up. Automatic recovery, when allowed, refreshes the page and waits five minutes before a queued continuation; new work postpones it.')
-            : error.recoverable === true || stalled
-              ? t('The app will try to refresh this chat when recovery is eligible. A refresh does not resend your message. If it stays stuck, open ChatGPT and check the page before retrying.')
-              : effectiveProvider === 'gemini'
-                ? t('Open this chat in Gemini and check the error. If your message is already there, do not send it again; otherwise retry when the page is ready.')
-                : t('Open this chat in ChatGPT and check the error. If your message is already there, do not send it again; otherwise retry when the page is ready.');
+  const checkDelivery = t('Check the original chat or delivery status. Do not resend unless you can confirm your message was not sent.');
+  const deliveryHint = geminiQuota || agyQuota
+    ? t('Wait for the usage limit to reset. Choose another provider for new work only after confirming the previous turn never started or has finished.')
+    : historyLimited && deadline !== null
+      ? t('ChatGPT limited reading this chat history. This notice is not about model usage. Check the history no earlier than {0}.', [retryTime(deadline, error.time)])
+      : accessLimited
+        ? deadline !== null
+          ? t('Check the provider notice again no earlier than {0}. The notice does not identify a model quota.', [retryTime(deadline, error.time)])
+          : t('Check the provider notice before continuing. The notice does not identify a model quota.')
+        : effectiveProvider === 'agy' ? t('Check the selected AGY model and settings before continuing.') : '';
+  let next = deliveryHint ? `${deliveryHint} ${checkDelivery}`
+    : thinking ? t('You can send a follow-up. Automatic recovery, when allowed, refreshes the page and waits five minutes before a queued continuation; new work postpones it.')
+    : checkDelivery;
 
   // Use the existing recorded repair row, bounded by the next question/error.
   // Never borrow another turn's recovery, or treat a reload receipt as completion.
@@ -107,11 +119,18 @@ export function chatErrorPresentation(error: ChatError, history: readonly Sessio
     if ((event.kind === 'assistant_message' ? event.seq : positionOf(event)) <= error.seq || duplicates.has(event.seq)) continue;
     if (event.kind === 'user_message' || event.kind === 'chat_error' ||
         (!question && event.kind === 'turn_start' && event.turnId !== error.turnId)) break;
-    if (error.turnId && event.turnId === error.turnId && event.kind === 'turn_end' && event.outcome === 'completed') {
+    if (effectiveProvider !== 'gemini' && error.turnId && event.turnId === error.turnId && event.kind === 'turn_end' && event.outcome === 'completed') {
       completed = Math.max(completed, event.seq);
     }
-    if (question && event.kind === 'assistant_message' && positionOf(event) > question && event.final === true &&
-        (event.finalContentSeq ?? event.seq) > error.seq) completed = Math.max(completed, event.finalContentSeq ?? event.seq);
+    if (event.kind === 'assistant_message' && event.final === true &&
+        (question ? positionOf(event) > question : effectiveProvider === 'gemini' && !!error.turnId && event.turnId === error.turnId) &&
+        (event.finalContentSeq ?? event.seq) > error.seq) {
+      // Gemini's native assistant message can be final for a provider turn
+      // yet contain only another tool request (or prose plus a tool request).
+      // A late observation of that row must never turn an interruption green.
+      if (effectiveProvider !== 'gemini' || geminiReplyVisible(event))
+        completed = Math.max(completed, event.finalContentSeq ?? event.seq);
+    }
     if ((question || (error.turnId && event.turnId === error.turnId)) && event.time > error.time &&
         (event.kind === 'tool_call' || (event.kind === 'turn_start' && event.source === 'app'))) {
       continued = Math.max(continued, positionOf(event));
@@ -121,23 +140,26 @@ export function chatErrorPresentation(error: ChatError, history: readonly Sessio
   }
   // The memory answers only when this page holds no completion of its own; a completion followed
   // by more work on this page outranks it, as it always did.
-  if (completed && completed <= continued) resolvedNotices.delete(noticeKey(error));
-  if (completed > continued || (!completed && resolvedNotices.has(noticeKey(error)))) {
+  if (completed && completed <= continued) resolvedNotices.delete(key);
+  if (completed > continued || (!completed && resolvedNotices.has(key))) {
     if (resolvedNotices.size >= RESOLVED_NOTICES_LIMIT) resolvedNotices.delete(resolvedNotices.values().next().value!);
-    resolvedNotices.add(noticeKey(error));
+    resolvedNotices.add(key);
     return { title: t('Recovered after interruption'), message, resolved: true, reloaded: false, next: t('This turn later completed. You can continue with a new message.') };
   }
-  const reloaded = error.blocking !== true && !!repair && /^(?:Reloaded|Reopened) chat\b/.test(repair.message.text);
+  const repairApplies = !accessLimited && !geminiQuota && !agyQuota;
+  const reloaded = repairApplies && !!repair && /^(?:Reloaded|Reopened) chat\b/.test(repair.message.text);
   const errorReloaded = earlierReload || (reloaded && repair?.message.text.endsWith('an interrupted response.'));
-  const reloadPolicy = errorReloaded && error.blocking !== true
+  const reloadPolicy = errorReloaded && repairApplies
     ? t('We reload on an error only once per chat and turn. Further errors wait for tool calls to stop and the silence window before another reload.') : '';
-  if (repair && error.blocking !== true) next = `${repair.message.text} ${thinking
+  if (repair && repairApplies) next = `${repair.message.text} ${thinking
     ? t('You can send a follow-up. After a confirmed refresh, automatic continuation waits five minutes and checks for new work before sending.')
-    : reloadPolicy || t('Queued messages still wait until sending is safe. If the chat stays stuck, open ChatGPT and check the page before retrying.')}`;
+    : reloadPolicy || checkDelivery}`;
   else if (reloadPolicy) next = `${t('This turn already received its automatic error reload.')} ${reloadPolicy}`;
   if (continued) {
     const work = t('Work continued after this notice. Queued messages still wait until sending is safe.');
-    next = repair || reloadPolicy ? `${next} ${work}` : t('Work continued after this notice. Automatic continuation waits for work to settle; the failed page alone does not trigger another message.');
+    next = repair || reloadPolicy || deliveryHint || unresolvedDelivery ? `${next} ${work}`
+      : t('Work continued after this notice. Automatic continuation waits for work to settle; the failed page alone does not trigger another message.');
   } else if (reloaded && reloadPolicy) next += ` ${t('Queued messages still wait until sending is safe.')}`;
+  if (unresolvedDelivery && !next.includes(checkDelivery)) next += ` ${checkDelivery}`;
   return { title: reloaded ? t('Chat automatically refreshed') : title, message, next, resolved: false, reloaded };
 }

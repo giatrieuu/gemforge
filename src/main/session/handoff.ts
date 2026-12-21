@@ -17,6 +17,7 @@ import type { UserRequest } from '../../shared/user-requests.js';
 import { destinationContinuationMarker } from './handoff-prompt.js';
 import { GEMINI_RESUME_PREFIX_CHARS, MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-prompt.js';
 import type { AgentPlan } from '../../shared/agent-plan.js';
+import { normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
 
 export interface PrepareHandoffInput {
   sessionId: string;
@@ -38,6 +39,8 @@ export interface PrepareHandoffInput {
    * capped at `24_000` when supplied by verified Pro/Ultra local-history synthesis).
    */
   geminiPrefixChars?: number;
+  /** Destination provider for cross-provider Prime rotation; defaults to `summary.provider`. */
+  targetProvider?: ChatProvider;
 }
 
 /** A public, non-authority id for provenance. The raw continuation token is never persisted here. */
@@ -230,8 +233,14 @@ export async function prepareHandoff(input: PrepareHandoffInput): Promise<Handof
     typeof input.geminiPrefixChars === 'number' && Number.isFinite(input.geminiPrefixChars)
       ? Math.min(MAX_GEMINI_RESUME_PREFIX_CHARS, Math.max(GEMINI_RESUME_PREFIX_CHARS, Math.floor(input.geminiPrefixChars)))
       : GEMINI_RESUME_PREFIX_CHARS;
-  const bodyBudget = (summary.provider === 'gemini' ? geminiPrefixBudget : MAX_CHATGPT_MESSAGE_CHARS) - overhead;
-  if (bodyBudget < 1_000 && summary.provider === 'gemini')
+  const destinationProvider = input.targetProvider ? normalizeChatProvider(input.targetProvider) : normalizeChatProvider(summary.provider);
+  const destinationMax = destinationProvider === 'gemini'
+    ? geminiPrefixBudget
+    : destinationProvider === 'agy'
+      ? Math.min(MAX_CHATGPT_MESSAGE_CHARS, 24_000)
+      : MAX_CHATGPT_MESSAGE_CHARS;
+  const bodyBudget = destinationMax - overhead;
+  if (bodyBudget < 1_000 && destinationProvider === 'gemini')
     throw new Error('Gemini resume has insufficient room for the complete plan, user steps and MCP bootstrap');
   if (input.preserveBody && text.length > bodyBudget)
     throw new Error('Handoff would omit original document references');

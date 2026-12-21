@@ -559,6 +559,10 @@ function loadGeminiDom(options: {
         return entry || [];
       }
       if (selector === TURN_SELECTOR) return fixture.turns;
+      // The production composer lookup enumerates candidates to exclude inline
+      // question editors. Match the real DOM's querySelectorAll contract too.
+      if (selector === COMPOSER_SELECTOR)
+        return Date.now() >= composerBlackoutUntil && fixture.composer ? [fixture.composer] : [];
       if (selector === 'model-thoughts') return fixture.thoughts;
       if (selector === SEND_SELECTOR) return fixture.sendButtons;
       if (selector === STOP_SELECTOR) return fixture.stopButtons;
@@ -1359,6 +1363,25 @@ describe('Gemini DOM adapter', () => {
       newUser: false, expectedLength: 'Read-onlyprompt'.length, observedLength: 0 })]);
   });
 
+  it.each(['exact', 'changed', 'none'] as const)('reconciles a late result receipt without a second native Send (%s)', async scenario => {
+    const prompt = 'Exact completed MCP result';
+    const editor = new GeminiNode('div', prompt, { class: 'ql-editor', contenteditable: 'true' });
+    const button = new GeminiNode('button', '', { 'aria-label': 'Gửi tin nhắn' });
+    const { dom, fixture } = loadGeminiDom({ composer: editor, sendButtons: [button] });
+    const early: any[] = [];
+    const probes: any[] = [];
+    button.onClick = () => {
+      editor.innerText = ''; editor.textContent = '';
+      if (scenario !== 'none') setTimeout(() => fixture.turns.push(userQuery(scenario === 'exact' ? prompt : prompt + ' altered')), 100);
+    };
+    const accepted = await dom.send({ acceptanceTimeoutMs: 30, lateReceiptGraceMs: 350,
+      onEarlyReceiptProbe: (probe: any) => early.push(probe), onReceiptProbe: (probe: any) => probes.push(probe) });
+    expect(accepted).toBe(scenario === 'exact');
+    expect(button.clicked).toBe(1);
+    expect(early).toContainEqual(expect.objectContaining({ state: 'receipt-wait-extended' }));
+    expect(probes).toEqual([expect.objectContaining({ state: scenario === 'exact' ? 'native-user-matched' : scenario === 'changed' ? 'native-text-mismatch' : 'no-fresh-user-row' })]);
+  });
+
   it('waits for Angular to expose the native Gemini Send button for the same draft', async () => {
     const editor = new GeminiNode('div', 'Read the staging README', { class: 'ql-editor', contenteditable: 'true' });
     const { dom, fixture } = loadGeminiDom({ composer: editor, sendButtons: [] });
@@ -1707,7 +1730,7 @@ describe('Gemini DOM adapter', () => {
       'Available tools (JSON):\n[{"surface":"core","name":"agents"}]';
     const collapsedPrompt = issued.replace(/\n+/g, ' ');
     expect(dom.userPromptText(collapsedPrompt)).toBeNull();
-    expect(dom.userPromptText(collapsedPrompt, issued)).toBe(issued.slice(issued.indexOf('\n[[/COS_CONTEXT]]\n\n') + '\n[[/COS_CONTEXT]]\n\n'.length));
+    expect(dom.userPromptText(collapsedPrompt, issued)).toBe(issued.slice(issued.indexOf('\n[[/GF_CONTEXT]]\n\n') + '\n[[/GF_CONTEXT]]\n\n'.length));
     expect(dom.userPromptText('plain hello')).toBeNull();
   });
 

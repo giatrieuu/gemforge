@@ -567,7 +567,7 @@ it('asks what ChatGPT can do in Setup, and read-only keeps it open with the reas
   expect(doc.getElementById('accessRecovered')!.hidden).toBe(false);
   expect(doc.getElementById('accessNote')!.classList.contains('is-warn')).toBe(true);
   expect(doc.getElementById('readyLimited')!.hidden).toBe(false);
-  expect(doc.querySelector('#readyChecks .ready-check.is-passed.is-limited')!.textContent).toBe('ChatGPT can only read files');
+  expect(doc.querySelector('#readyChecks .ready-check.is-passed.is-limited')!.textContent).toBe('Read-only mode. Desktop read permissions: View browser tabs and screen, Read clipboard.');
   doc.getElementById('readyChangeAccess')!.click();
   expect(access.classList.contains('is-open')).toBe(true);
 
@@ -593,7 +593,7 @@ it('asks what ChatGPT can do in Setup, and read-only keeps it open with the reas
   mounted.push(custom);
   for (const level of ['full', 'files', 'read']) expect(choice(level).getAttribute('aria-checked')).toBe('false');
   expect(doc.getElementById('readyLimited')!.hidden).toBe(false);
-  expect(doc.getElementById('accessNote')!.textContent).toMatch(/^These permissions keep ChatGPT from editing files or running commands/);
+  expect(doc.getElementById('accessNote')!.textContent).toBe('Some file or command permissions are off.');
 });
 
 it('requires external installation before choosing the built-in browser and signing in', async () => {

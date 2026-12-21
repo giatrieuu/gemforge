@@ -34,6 +34,8 @@ import { effectiveCapabilities, getConfig } from './config.js';
 import { moveGoalObjective, moveGoalSwitch, retireGoalDraftsFor } from './goal.js';
 import { logInfo, logWarn } from './logger.js';
 import { redactSecretText } from './redaction.js';
+import { getProviderContextAdapter, unifiedContextEngineEnabled } from './context-engine.js';
+import { formatProjectMemoryPrompt, readProjectMemory } from './project-memory.js';
 import { agyDualBrainVerifyDirective } from './session/gemini-prime-instructions.js';
 import { PROJECT_LOCK_PROMPT_NOTE } from './session/prompt.js';
 import { rebindConversation } from './session/recorder.js';
@@ -113,6 +115,7 @@ const activeBySession = new Map<string, ActiveAgySession>();
 const pendingHandoffs = new Map<string, PendingAgyHandoff>();
 const modeOverrides = new Map<string, AgyMode>();
 const lastDeliveredDirectiveByConv = new Map<string, string>();
+const lastDeliveredMemoryByConv = new Map<string, string>();
 const deliveredBrokerNoteByConv = new Set<string>();
 let quotaHook: QuotaExhaustedHook | null = null;
 let changedHook: StateChangedHook | null = null;
@@ -139,6 +142,11 @@ function moveDirectiveCacheKey(sessionId: string, fromConvId: string, toConvId: 
   if (prevHash !== undefined) {
     lastDeliveredDirectiveByConv.delete(fromKey);
     rememberDirectiveHash(toKey, prevHash);
+  }
+  const prevMemHash = lastDeliveredMemoryByConv.get(fromKey);
+  if (prevMemHash !== undefined) {
+    lastDeliveredMemoryByConv.delete(fromKey);
+    setBoundedMap(lastDeliveredMemoryByConv, toKey, prevMemHash, MAX_DIRECTIVE_CACHE);
   }
   if (deliveredBrokerNoteByConv.delete(fromKey)) {
     deliveredBrokerNoteByConv.add(toKey);
@@ -508,6 +516,26 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
     if (directiveHash && lastDeliveredDirectiveByConv.get(convKeyAtStart) !== directiveHash) {
       parts.push(directiveText);
     }
+    // Shared Project Knowledge (/memory/MEMORY.md) for AGY Prime when Unified Context Engine is ON
+    // (hash-deduplicated per conversation so unchanged project memory is injected once).
+    let projectMemoryHash: string | null = null;
+    if (unifiedContextEngineEnabled(cfg) && effectiveProjectId && effectiveCapabilities(cfg).read) {
+      const memoryShadowed = cfg.roots.some(root => root.name.toLowerCase() === 'memory');
+      if (!memoryShadowed) {
+        const mem = await readProjectMemory(effectiveProjectId).catch(() => null);
+        if (mem && mem.updatedAt !== null && mem.content.trim()) {
+          const agyAdapter = getProviderContextAdapter('agy', 'prime');
+          const memBlock = formatProjectMemoryPrompt(
+            mem.content.slice(0, agyAdapter.projectMemoryPromptMaxChars),
+            true
+          );
+          projectMemoryHash = createHash('sha256').update(memBlock, 'utf8').digest('hex');
+          if (lastDeliveredMemoryByConv.get(convKeyAtStart) !== projectMemoryHash) {
+            parts.push(memBlock);
+          }
+        }
+      }
+    }
     const wirePrompt = clampAgyWirePrompt(parts, entry.text);
 
     const extraEnv = lease
@@ -596,6 +624,9 @@ export async function executeAgySessionInput(entry: InputEntry, signal?: AbortSi
     } else {
       lastDeliveredDirectiveByConv.delete(activeConvKey);
       lastDeliveredDirectiveByConv.delete(convKeyAtStart);
+    }
+    if (projectMemoryHash) {
+      setBoundedMap(lastDeliveredMemoryByConv, activeConvKey, projectMemoryHash, MAX_DIRECTIVE_CACHE);
     }
     // Persist canonical user_message BEFORE turn_start (and without `turnId`, which marks
     // mid-turn injected messages in chronology.ts). When `acknowledgeLocalAgyInput`'s async

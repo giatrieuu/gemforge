@@ -91,7 +91,7 @@ it('preserves the entire Unicode prompt and literal boundary-like user text acro
       expect(api.userPromptText(framed)).toBe(task);
       expect(userPromptText(prependUserPrompt(framed, instructions))).toBe(framed);
     }
-    for (const text of [authored, sent.slice(0, 80), sent.replace('COS_CONTEXT:', 'COS_CONTEXT:9')]) {
+    for (const text of [authored, sent.slice(0, 80), sent.replace('GF_CONTEXT:', 'GF_CONTEXT:9')]) {
       expect(userPromptText(text)).toBeNull();
       expect(api.userPromptText(text)).toBeNull();
     }
@@ -182,7 +182,7 @@ it('hides a provider-prefixed blank paragraph using exact source, retaining stri
     expect(api.messages()[0].text).toBe(recorded);
     expect(api.userPromptText(source)).toBeNull();
     expect(userPromptText(source)).toBeNull();
-    for (const invalid of [source.replace('COS_CONTEXT:', 'COS_CONTEXT:9'), source.slice(0, 70), '  Ordinary request\n[[/COS_CONTEXT]]']) {
+    for (const invalid of [source.replace('GF_CONTEXT:', 'GF_CONTEXT:9'), source.slice(0, 70), '  Ordinary request\n[[/COS_CONTEXT]]']) {
       source = invalid;
       api.presentUserPrompts(() => source);
       expect(raw.hasAttribute('data-clf-prompt-hidden')).toBe(false);

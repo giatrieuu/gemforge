@@ -52,6 +52,31 @@ async function completed(native = true) {
 }
 
 describe('completed request ownership', () => {
+  it('RC13 preserves one native answer when the page-model reader recovers after DOM completion', async () => {
+    const began = Date.now(), native = '11111111-2222-4333-8444-555555555555';
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(began);
+    const opened = await recordChatObservations(chat, [
+      { kind: 'user_message', time: began, messageId: 'question', text: 'Compute 19 x 23.' },
+      { kind: 'turn_start', time: began + 1, turnId: turn }
+    ]);
+    clock.mockReturnValue(began + 20);
+    await recordChatObservations(chat, [
+      { kind: 'assistant_message', time: Date.now(), turnId: turn, messageId: native,
+        providerMessageId: native, text: '19 x 23 = 437.', renderedHtml: '', final: true, state: 'final', activeNow: true },
+      { kind: 'turn_end', time: Date.now(), turnId: turn, outcome: 'completed' }
+    ]);
+    await flushSessions(); resetRecorderForTests(); resetSessionStoreForTests();
+    clock.mockReturnValue(began + 30);
+    await recordChatObservations(chat, [
+      { kind: 'assistant_message', time: Date.now(), turnId: turn, messageId: 'assistant:working:exchange:1000',
+        providerMessageId: native, text: '19 x 23 = **437**.', renderedHtml: '<p>19 x 23 = <strong>437</strong>.</p>', final: true, state: 'final' }
+    ]);
+    const rows = await readEvents(opened.sessionId!, { kinds: ['assistant_message'] });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ messageId: native, providerMessageId: native, message: { text: '19 x 23 = **437**.' }, final: true });
+    expect((await getSession(opened.sessionId!))?.activeTurnId).toBeNull();
+  });
+
   it.each([false, true])('retains the final and call order after trailing work (restart %s)', async restart => {
     const { id, began, clock } = await completed();
     if (restart) {

@@ -1,4 +1,4 @@
-import { GEMINI_CHAT_MODES, REASONING_EFFORTS, workSequence } from '../../shared/session.js';
+import { GEMINI_CHAT_MODES, REASONING_EFFORTS, unescapeMarkdown, workSequence } from '../../shared/session.js';
 /** User-authored input has one durable owner across browser and MCP delivery.
  * A claimed browser send is never automatically retried: losing the ACK is ambiguous.
  * Tool delivery repeats under a stable message id until a later request proves receipt.
@@ -17,9 +17,12 @@ import { randomUUID } from 'node:crypto';
 import { userTitle } from './title.js';
 import { readDurable, writeDurableNow, writeDurableSoon } from '../durable.js';
 import { getSession, findSessionByConversation, createSession, deleteSession, rebindSession, conversationWasSuperseded, readRecentEvents, listUsageSessions, turnHasMcpCall, turnInActiveMcpChain, questionHasMcpCall, sessionDirectoryMissing, readCompletedFinal, readLatestUserMessage, readEvents } from './store.js';
-import { assertSessionNotRemoving } from './removal.js';
+import { assertSessionNotRemoving, isSessionRemoving } from './removal.js';
+import { compatibleGeminiCopyReceipt, deletedGeminiHistory, hasGeminiBranchArchive } from './store.js';
 import { noteEditReplacement, noteEditReplacements } from './edits.js';
 import { userPromptText } from '../../shared/user-prompt.js';
+import { geminiSameDocumentAlias, isGeminiCopySource } from '../../shared/gemini-timeline.js';
+import { geminiActiveBranchRows, geminiNativeAnswerOwnsQuestion, geminiNativeEditSource, isGeminiNativeEdit, validGeminiEditReceipt, type GeminiEditReceipt } from '../../shared/gemini-native-edit.js';
 import type { SessionEvent } from '../../shared/session.js';
 import { assignSessionProject, getProject, getSessionProject, localProjectPath, projectWorkspace } from '../projects.js';
 import { isChatBlocked } from './blocked-chats.js';
@@ -48,6 +51,12 @@ import { readyForWake } from '../worker-archive.js';
 
 /** ChatGPT's own conversation and message ids; synthetic interim ids never name a branch point. */
 const NATIVE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const geminiEditKey = z.string().min(1).max(200);
+const geminiEditBranchPath = z.array(geminiEditKey).min(2).max(512).refine(ids => new Set(ids).size === ids.length).optional();
+export const geminiEditReceiptSchema = z.object({
+  replaces: geminiEditKey, previousAssistantId: geminiEditKey, assistantMessageId: geminiEditKey, turnId: geminiEditKey,
+  branchPath: geminiEditBranchPath, nativeMessageId: geminiEditKey.optional()
+}).strict();
 export const inputArgs = z.object({
   projectId: z.string().uuid().nullable().optional(),
   automation: z.enum(['off', 'goal', 'loop']).optional(),
@@ -93,7 +102,13 @@ export const inputArgs = z.object({
    * Edit & resubmit (#365): this message replaces the chat's question `messageId` through ChatGPT's
    * own edit, which keeps the old version beside it and continues the chat from the new one.
    */
-  edit: z.object({ messageId: z.string().regex(NATIVE_ID) }).strict().optional(),
+  edit: z.union([
+    z.object({ messageId: z.string().regex(NATIVE_ID) }).strict(),
+    z.object({ provider: z.literal('gemini'), conversationId: z.string().min(8).max(256),
+      messageId: geminiEditKey, previousAssistantId: geminiEditKey, branchPath: geminiEditBranchPath, nativeMessageId: geminiEditKey.optional() }).strict()
+  ]).optional(),
+  /** A confirmed Gemini question copied into a NEW native Send in the same chat. */
+  geminiEditCopy: z.object({ conversationId: z.string().min(8).max(256), messageId: z.string().min(1).max(256) }).strict().optional(),
   /** Scheduled runs (#1826): this message is a run of the chat's schedule, due at `dueAt`; `late` when it went out after a missed time. */
   scheduled: z.object({ scheduleId: z.string().uuid(), dueAt: z.number().int().nonnegative(), late: z.boolean() }).strict().optional(),
   /** Sent by the person from somewhere else: a reply to a Telegram notification (Haz on #1990). Main sets it, never the window. */
@@ -153,15 +168,17 @@ const entrySchema = inputArgs.extend({
   lifetime: z.literal('temporary-planner').optional(),
   targetModeId: z.string().min(1).max(120).optional(),
   response: z.string().max(16000).optional(),
-  state: z.enum(['queued', 'browser', 'tool', 'sent', 'cancelled', 'failed', 'decision']),
+  state: z.enum(['queued', 'browser', 'tool', 'sent', 'unconfirmed', 'cancelled', 'failed', 'decision']),
   offeredAt: z.number().optional(),
   /** Tool-result corrections remain inside their original generation in history. */
   toolTurnId: z.string().min(1).max(256).optional(),
   sendAuthorizedAt: z.number().optional(),
   requiresAuthorization: z.boolean().optional(),
-  /** Trusted bridge provenance of an automatic long-text upload. */
+  /** Exact bridge document for Gemini long text, native Edit, opening, or private planner claim. */
   geminiClaimDocument: z.object({ browserId: z.string().min(1).max(128), tab: z.number().int().nonnegative(),
     documentId: z.string().min(1).max(64), navigationEpoch: z.number().int().nonnegative() }).strict().optional(),
+  /** This opening's authorization also named its exact claimed document. */
+  geminiAliasAuthorized: z.literal(true).optional(),
   /** A browser pickup timeout is safely replayable only before Send authorization. */
   pickupFailedAt: z.number().optional(),
   /** One automatic retry is permitted for an exact, never-authorized browser pickup. */
@@ -176,12 +193,18 @@ const entrySchema = inputArgs.extend({
   pickupRecovery: z.object({ attempts: z.number().int().min(0).max(BROWSER_PICKUP_ATTEMPT_LIMIT),
     nextAt: z.number().int().positive().optional(), stoppedAt: z.number().int().positive().optional() }).optional(),
   cancelledByUser: z.literal(true).optional(),
+  cancelledAt: z.number().optional(),
+  cancellationReason: z.string().max(200).optional(),
   error: z.string().max(200).optional(),
   owner: z.string().nullable(),
   createdAt: z.number(),
   conversationId: z.string().nullable(),
   deliveredSessionId: z.string().min(8).max(64).nullable().optional(),
   messageId: z.string().min(1).max(256).optional(),
+  /** The exact witnessed optimistic row of this opening Send; display-only. */
+  geminiObservedAlias: z.string().min(1).max(200).optional(),
+  /** Exact durable replacement witness; absent on ordinary sends and ChatGPT edits. */
+  geminiEditReceipt: geminiEditReceiptSchema.optional(),
   deliveredAt: z.number().optional(),
   stagesApplied: z.boolean().optional(),
   historyRecorded: z.boolean().optional(),
@@ -276,6 +299,35 @@ const UNCONFIRMED_SEND = 'Stopped waiting for delivery confirmation. The message
  * opening read back with `&#x20;` for spaces). The same code in extension/content.js.
  */
 const RECEIPT_UNCONFIRMED = 'Native Send receipt was not confirmed.';
+const GPT_RECEIPT_DETAILS = new Set([
+  'gpt-rcpt-no-row', 'gpt-rcpt-no-source', 'gpt-rcpt-mismatch', 'gpt-rcpt-ambiguous',
+  'gpt-rcpt-no-route', 'gpt-rcpt-route-lost', 'gpt-rcpt-request-rejected', 'gpt-rcpt-row-rejected'
+]);
+/** Keep bridge and direct callers on the same closed post-click vocabulary. */
+export function browserFailureDetail(error: string, value: unknown): string | undefined {
+  if (typeof value !== 'string' || !/^[a-z][a-z0-9 _-]{0,79}$/.test(value)) return undefined;
+  if (error === RECEIPT_UNCONFIRMED) return GPT_RECEIPT_DETAILS.has(value) ? value : undefined;
+  return value.startsWith('gpt-rcpt-') ? undefined : value;
+}
+// Explicit local operator launch only. One fresh claim spends the slot, even if that
+// attempt succeeds, is abandoned, or gets no response. No bearer, content or durable state.
+const RECEIPT_PROBE_TTL = 10 * 60_000;
+function launchReceiptProbe() {
+  if (!process.argv.includes('--gf-gpt-receipt-once')) return null;
+  const start = Date.now();
+  return { start, until: start + RECEIPT_PROBE_TTL, tick: performance.now(), id: null as string | null };
+}
+let receiptProbe = launchReceiptProbe();
+function activeReceiptProbe() {
+  if (receiptProbe && (Date.now() < receiptProbe.start || Date.now() >= receiptProbe.until ||
+      performance.now() - receiptProbe.tick >= RECEIPT_PROBE_TTL)) receiptProbe = null;
+  return receiptProbe;
+}
+function eligibleReceiptProbe(row: InputEntry): boolean {
+  return row.opening === true && manualInput(row) && row.provider === 'chatgpt' &&
+    !row.scheduled && !row.lifetime && !row.recovery && !row.branch && (!row.automation || row.automation === 'off') &&
+    !row.attachments?.length && !row.images?.length && row.requiresAuthorization === true;
+}
 /** extension/content.js reports this, word for word, when ChatGPT offered no Send for a fresh-turn continue. */
 export const ROTATION_DECLINED = 'Fresh-turn continue declined: no Send while ChatGPT works.';
 /**
@@ -369,9 +421,13 @@ export async function sessionInputPolicy(sessionId: string, observedActivity?: I
 /** How late a page may report a deliberate tab close after the person closed it. */
 const CLOSE_REPORT_GRACE_MS = 5_000;
 async function browserInputAllowed(entry: InputEntry): Promise<boolean> {
+  if (!foregroundOpeningTransportAllowed(entry)) return false;
   // AGY CLI inputs run through `agy-session-runner.ts` and must never enter browser polling.
   if (normalizeChatProvider(entry.provider) === 'agy') return false;
   if (entry.error?.startsWith('Local chat setup failed:')) return false;
+  if (isGeminiNativeEdit(entry.edit) && (entry.opening || entry.directTurn || entry.completedTurnId ||
+      entry.queuedTurn || entry.silenceBoundary || entry.recovery || entry.finishOwner || entry.companionInputId ||
+      entry.delivery || entry.attachmentDelivery || entry.transportIntent !== 'browser' || entry.mode !== 'auto')) return false;
   // Scheduled messages are always browser sends after the chat is idle. Refuse any
   // legacy or malformed row that still carries active-turn/tool custody.
   if (entry.scheduled && (entry.directTurn || entry.transportIntent === 'tool' ||
@@ -391,6 +447,11 @@ async function browserInputAllowed(entry: InputEntry): Promise<boolean> {
   }
   if (!entry.sessionId) return entry.transportIntent !== 'tool';
   const session = await getSession(entry.sessionId);
+  // Called from load's own scheduled eligibility sweep as well as claim/auth.
+  // Use its already loaded durable snapshot, never recursively load here.
+  if (session?.conversationId && entries && unresolvedBranchEdit(entries, session.conversationId, entry.id)) return false;
+  if (session?.provider === 'gemini' && (entry.recovery || entry.silenceBoundary || entry.finishOwner || entry.purpose === 'rotation' || entry.scheduled || entry.authoredSource === 'none') &&
+      await hasGeminiBranchArchive(session.id)) return false;
   // Departure suspends already accepted delivery through the final Send check.
   // A new explicit immediate message remains a user action that may open the chat. The page
   // reports a close a moment after it happens, so a message typed within that moment counts as new
@@ -404,6 +465,11 @@ async function browserInputAllowed(entry: InputEntry): Promise<boolean> {
   // proves the exact unchanged work; the native page must still be idle for Send.
   if (entry.silenceBoundary) return await eligibleStageEnd(entry) === entry.silenceBoundary.turnId;
   const policy = await sessionInputPolicy(entry.sessionId);
+  if (isGeminiNativeEdit(entry.edit)) return policy.browserAllowed && !entry.directTurn && !entry.completedTurnId &&
+    !entry.companionInputId && entry.transportIntent === 'browser' && await geminiEditCurrent(entry);
+  if (entry.geminiEditCopy) return policy.browserAllowed && !entry.directTurn && !entry.completedTurnId &&
+    !entry.companionInputId && entry.transportIntent === 'browser' &&
+    await geminiCopyCurrent(entry);
   if (entry.completedTurnId && await eligibleStageEnd(entry) !== entry.completedTurnId) return false;
   if (entry.directTurn) {
     const session = await getSession(entry.sessionId);
@@ -459,6 +525,20 @@ export function hasEligibleToolInput(sessionId: string, finishBoundary = false):
   });
 }
 let entries: InputEntry[] | null = null;
+// Process-local admission fence for browser outbox rows (openings, follow-ups, continuations,
+// scheduled runs, decisions). Pre-restart rows read from disk stay intact for inspection and
+// receipt reconciliation, never auto-sending or auto-opening tabs on reconnect.
+const admittedCurrentProcessInputIds = new Set<string>();
+export function currentProcessInputTransportAllowed(row: InputEntry): boolean {
+  if (normalizeChatProvider(row.provider) === 'agy') return true;
+  if (row.purpose === 'decision') {
+    return decisionWaiters.has(row.id) && admittedCurrentProcessInputIds.has(row.id);
+  }
+  return admittedCurrentProcessInputIds.has(row.id);
+}
+export function foregroundOpeningTransportAllowed(row: InputEntry): boolean {
+  return currentProcessInputTransportAllowed(row);
+}
 const EXPIRE_SWEEP_GUARD_MS = 250;
 let outboxMutationEpoch = 0;
 let lastExpireEpoch = -1;
@@ -468,15 +548,85 @@ let chain: Promise<unknown> = Promise.resolve();
 // A timestamp written before the claim commit cannot prove that its response was
 // available. Restart discards this evidence and repeats the stable message id.
 const offered = new Map<string, number>();
-const terminal = (row: InputEntry): boolean => ['sent', 'cancelled', 'failed'].includes(row.state);
+const terminal = (row: InputEntry): boolean => ['sent', 'unconfirmed', 'cancelled', 'failed'].includes(row.state);
 /** Native Send was never authorized: the row was not claimed, or its claim still awaited authorization. */
 const neverAuthorized = (row: InputEntry): boolean => row.sendAuthorizedAt === undefined &&
   (row.offeredAt === undefined || row.requiresAuthorization === true);
 
 export type DeliveryProof = 'sent' | 'not_sent' | 'unconfirmed' | 'pending';
 /**
+ * Single-owner delivery lifecycle stage for UI & Control API diagnostics.
+ * Strictly separates unsent, authorized/awaiting-ACK, confirmed, completed,
+ * stopped, cancelled-before-send, and unknown outcomes.
+ */
+export type InputLifecycleStage =
+  | 'not_sent'
+  | 'authorized'
+  | 'awaiting_ack'
+  | 'confirmed'
+  | 'completed'
+  | 'stopped'
+  | 'cancelled_before_send'
+  | 'unknown';
+
+export function inputLifecycleStage(
+  row: Readonly<InputEntry>,
+  session?: Readonly<Pick<SessionSummary, 'activeTurnId' | 'lastAssistantFinalAt' | 'lastTurnOutcome'>> | null
+): InputLifecycleStage {
+  if (row.state === 'cancelled') {
+    if (row.deliveredAt !== undefined) {
+      if (session?.lastTurnOutcome === 'stopped' && !session.activeTurnId) return 'stopped';
+      return 'confirmed';
+    }
+    if (neverAuthorized(row)) return 'cancelled_before_send';
+    return row.cancelledByUser === true ? 'stopped' : 'unknown';
+  }
+  if (row.state === 'unconfirmed') {
+    if (row.deliveredAt !== undefined) return 'confirmed';
+    return 'unknown';
+  }
+  if (row.state === 'sent' || row.state === 'tool' || row.deliveredAt !== undefined) {
+    const anchorAt = row.deliveredAt ?? row.sendAuthorizedAt ?? row.createdAt;
+    if (session && !session.activeTurnId) {
+      if (session.lastTurnOutcome === 'stopped') return 'stopped';
+      if (session.lastAssistantFinalAt != null && session.lastAssistantFinalAt >= anchorAt - 5_000) {
+        return 'completed';
+      }
+    }
+    return 'confirmed';
+  }
+  if (row.state === 'browser') {
+    if (row.sendAuthorizedAt !== undefined) return 'awaiting_ack';
+    return 'not_sent';
+  }
+  if (row.state === 'failed') {
+    return deliveryProof(row) === 'unconfirmed' ? 'unknown' : 'not_sent';
+  }
+  if (row.state === 'decision') {
+    return row.sendAuthorizedAt !== undefined ? 'awaiting_ack' : 'not_sent';
+  }
+  return 'not_sent';
+}
+
+/**
+ * True ONLY for a queued new-chat opening request that has NEVER been offered
+ * to a browser, NEVER authorized to send, NEVER bound to a provider chat, and
+ * has NO companion row. Safe to cancel through the official cancellation lifecycle.
+ */
+export function isUnofferedOpeningCancellable(
+  row: Readonly<InputEntry>,
+  allRows: readonly InputEntry[]
+): boolean {
+  if (row.opening !== true || row.state !== 'queued') return false;
+  if (row.offeredAt !== undefined || row.sendAuthorizedAt !== undefined || row.deliveredAt !== undefined) return false;
+  if (row.owner !== null || row.conversationId !== null) return false;
+  if (row.companionInputId || allRows.some(other => other.companionInputId === row.id)) return false;
+  return true;
+}
+
+/**
  * What the row itself proves about delivery, and nothing more. `sent` needs the receipt
- * (`deliveredAt`, which a late ACK can add to a row already cancelled). `not_sent` needs a
+ * (`deliveredAt`, which a late ACK can add to a row already cancelled or unconfirmed). `not_sent` needs a
  * terminal row whose Send was never authorized. Any other terminal row, and any claim whose
  * Send was authorized or whose tool result was handed out, may have reached ChatGPT, so it is
  * `unconfirmed` and is never resent. Turn ids on the row (`completedTurnId`, `queuedTurn`,
@@ -486,7 +636,7 @@ export function deliveryProof(row: Readonly<InputEntry>): DeliveryProof {
   if (row.deliveredAt !== undefined) return 'sent';
   // `sent` says the page or the exact request confirmed it, so a row with that state and no
   // receipt is a gap in the record, not proof that nothing was sent.
-  if (row.state === 'sent') return 'unconfirmed';
+  if (row.state === 'sent' || row.state === 'unconfirmed') return 'unconfirmed';
   // This exact terminal error is written only after the page positively proved that
   // ChatGPT did not take the authorized Send (the composer still held the text).
   // Authorization alone must not turn that durable no-send receipt into ambiguity.
@@ -507,6 +657,23 @@ const needsHistory = (row: InputEntry): boolean => row.purpose !== 'decision' &&
  * They are not evicted by the ordinary 50-row delivery notice tail. */
 const retainsLongText = (row: InputEntry): boolean => !row.historyRecorded && !!row.attachments?.some(file => file.longText) &&
   (!row.cancelledByUser || needsHistory(row));
+/** Authorization may have consumed a native Update even if the page vanished.
+ * Retain this exact source fence across ordinary terminal-row pruning. */
+const retainsUncertainNativeEdit = (row: InputEntry): boolean => isGeminiNativeEdit(row.edit) &&
+  row.sendAuthorizedAt !== undefined && row.deliveredAt === undefined;
+/** A spent historical Update can have changed the entire native path, not just
+ * its target question. Keep the conversation fenced until its canonical receipt
+ * is published. The original row alone may finish publishing that receipt. */
+function unresolvedBranchEdit(rows: readonly InputEntry[], conversationId: string, exceptId?: string): boolean {
+  return rows.some(row => row.id !== exceptId && row.conversationId === conversationId &&
+    isGeminiNativeEdit(row.edit) && row.edit.branchPath !== undefined && row.sendAuthorizedAt !== undefined &&
+    (row.deliveredAt === undefined || !row.historyRecorded));
+}
+export function historicalEditPending(conversationId: string): Promise<boolean> {
+  return serial(async () => (await load()).some(row => row.conversationId === conversationId &&
+    isGeminiNativeEdit(row.edit) && row.edit.branchPath !== undefined && (!terminal(row) ||
+      (row.sendAuthorizedAt !== undefined && (row.deliveredAt === undefined || !row.historyRecorded)))));
+}
 const pendingStages = (row: InputEntry): boolean => row.state === 'sent' && !!row.stages?.length && !row.stagesApplied;
 const ordered = (rows: InputEntry[]): InputEntry[] => [...rows].sort((a, b) =>
   (a.queueOrder ?? a.dueAt) - (b.queueOrder ?? b.dueAt) || a.createdAt - b.createdAt);
@@ -524,6 +691,22 @@ function serial<T>(work: () => Promise<T>): Promise<T> {
   const result = chain.then(work, work);
   chain = result.catch(() => undefined);
   return result;
+}
+
+/** Read-only credential replacement gate. Inspect both durable and loaded custody,
+ * never call load()/listInputs(), which can repair or publish old input history. */
+export function geminiRePairInputQuiescent(): Promise<boolean> {
+  return serial(async () => {
+    const parsed = z.array(entrySchema).safeParse(await readDurable<unknown>(STATE, { strict: true }) ?? []);
+    if (!parsed.success) return false;
+    const settled = (rows: readonly InputEntry[]): boolean => rows.every(row => {
+      if (!terminal(row) || pendingStages(row)) return false;
+      if (isGeminiNativeEdit(row.edit) && row.sendAuthorizedAt !== undefined &&
+          (row.deliveredAt === undefined || !row.historyRecorded)) return false;
+      return normalizeChatProvider(row.provider) !== 'gemini' || deliveryProof(row) !== 'unconfirmed';
+    });
+    return settled(parsed.data) && (entries === null || settled(entries));
+  });
 }
 
 /**
@@ -684,7 +867,7 @@ async function load(): Promise<InputEntry[]> {
   const confirmedEdits = new Map<string, Array<{ messageId: string; replaced: string }>>();
   for (const row of entries) {
     const sessionId = row.sessionId ?? row.deliveredSessionId;
-    if (!row.edit || !row.messageId || !sessionId || !Number.isFinite(row.deliveredAt) ||
+    if (!row.edit || isGeminiNativeEdit(row.edit) || !row.messageId || !sessionId || !Number.isFinite(row.deliveredAt) ||
         (row.state !== 'sent' && row.state !== 'cancelled')) continue;
     const edits = confirmedEdits.get(sessionId) ?? [];
     edits.push({ messageId: row.messageId, replaced: row.edit.messageId });
@@ -786,12 +969,13 @@ function computeNextExpireDueAt(current: InputEntry[]): number {
     if (companionIds?.has(row.id)) continue;
     if (row.scheduled && row.state !== 'queued' && row.scheduledPickupSince !== undefined) return 0;
     if (terminal(row)) continue;
+    if (!currentProcessInputTransportAllowed(row) && row.sendAuthorizedAt === undefined && row.state !== 'tool' && row.owner !== 'agy') continue;
     if (row.recovery || row.continuesQuestionId || row.finishOwner) return 0;
     if (row.purpose === 'decision') continue;
     if (row.state === 'queued' && row.delivery === 'tool' && row.toolTurnId) return 0;
     if (row.state === 'tool') return 0;
     if (row.state === 'queued' && row.scheduled) return 0;
-    if (row.state === 'queued' && row.mode === 'auto' && !row.scheduled && !row.opening && !row.finishOwner && !row.silenceBoundary &&
+    if (row.state === 'queued' && row.mode === 'auto' && !row.scheduled && !row.geminiEditCopy && !row.opening && !row.finishOwner && !row.silenceBoundary &&
         (row.transportIntent === 'browser' || (!row.transportIntent && !row.sessionId)) &&
         !row.error?.startsWith('Message queued. ')) {
       if (row.pageHold && row.pageHold.conversationId !== undefined) return 0;
@@ -841,7 +1025,18 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
     if (rootByCompanionId.has(row.id)) return row;
     if (row.scheduled && row.state !== 'queued' && row.scheduledPickupSince !== undefined)
       row = { ...row, scheduledPickupSince: undefined };
+    if (row.state === 'unconfirmed' && row.sendAuthorizedAt !== undefined && row.deliveredAt === undefined &&
+        row.sessionId && row.conversationId) {
+      const reconciled = await tryReconcileAuthorizedRow(row, current);
+      if (reconciled) {
+        logInfo(`input ${row.id}: unconfirmed delivery reconciled on reload (${reconciled.messageId})`);
+        return reconciled;
+      }
+      return row;
+    }
     if (terminal(row)) return row;
+    // Preserve pre-restart un-authorized rows intact on disk without auto-expiring or cancelling them.
+    if (!currentProcessInputTransportAllowed(row) && row.sendAuthorizedAt === undefined && row.state !== 'tool' && row.owner !== 'agy') return row;
     if (row.recovery && row.state === 'browser' && row.sendAuthorizedAt !== undefined &&
         row.sessionId && row.conversationId && row.silenceBoundary?.conversationId === row.conversationId &&
         !row.companionInputId) {
@@ -903,7 +1098,9 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
     // A message the app itself holds ("Message queued. Finish Setup to send: …", or after a failed
     // browser start) was never offered to a browser. It stays queued with its reason and Retry;
     // failing it here lost it and blamed the browser instead.
-    if (row.state === 'queued' && row.mode === 'auto' && !row.scheduled && !row.opening && !row.finishOwner && !row.silenceBoundary &&
+    // A copy intentionally waits for idle, not for a future completion ticket.
+    // Do not spend a browser-pickup deadline while it has not been offered.
+    if (row.state === 'queued' && row.mode === 'auto' && !row.scheduled && !row.geminiEditCopy && !row.opening && !row.finishOwner && !row.silenceBoundary &&
         (row.transportIntent === 'browser' || (!row.transportIntent && !row.sessionId)) &&
         !row.error?.startsWith('Message queued. ') &&
         // Time the person's send check held it is not the browser's: its minute starts when the hold ends (#1794).
@@ -960,10 +1157,14 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
     // first send is retired the same way: held for hours it was invisible and kept
     // every automatic extension update waiting (2.1.41 release round).
     if (row.state === 'browser' && row.sendAuthorizedAt !== undefined && !row.recovery &&
-        !row.companionInputId && manualInput(row) && Date.now() - row.sendAuthorizedAt >= UNCERTAIN_SEND_MS)
-      return { ...row, state: 'cancelled', error: UNCONFIRMED_SEND };
-    if (row.state === 'browser' && row.sendAuthorizedAt !== undefined && Date.now() - row.sendAuthorizedAt >= ABANDONED_SEND_MS)
-      return { ...row, state: 'cancelled', error: UNCONFIRMED_SEND };
+        !row.companionInputId && manualInput(row) && Date.now() - row.sendAuthorizedAt >= UNCERTAIN_SEND_MS) {
+      const reconciled = await tryReconcileAuthorizedRow(row, current);
+      return reconciled ?? { ...row, state: 'unconfirmed', error: UNCONFIRMED_SEND };
+    }
+    if (row.state === 'browser' && row.sendAuthorizedAt !== undefined && Date.now() - row.sendAuthorizedAt >= ABANDONED_SEND_MS) {
+      const reconciled = await tryReconcileAuthorizedRow(row, current);
+      return reconciled ?? { ...row, state: 'unconfirmed', error: UNCONFIRMED_SEND };
+    }
     return row;
   }));
   if (rootByCompanionId.size > 0) {
@@ -1019,7 +1220,7 @@ export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
     const current = await load();
     const row = current.find(entry => entry.id === id);
     const now = Date.now();
-    if (!row || row.state !== 'failed' || row.error !== 'Not sent: the browser did not pick up this message within 60 seconds.' ||
+    if (!row || !currentProcessInputTransportAllowed(row) || isGeminiNativeEdit(row.edit) || row.state !== 'failed' || row.error !== 'Not sent: the browser did not pick up this message within 60 seconds.' ||
         !Number.isFinite(row.pickupFailedAt) || (row.pickupRetryCount !== undefined && row.pickupRetryCount !== 0) ||
         now - row.pickupFailedAt! < UNCLAIMED_PICKUP_RETRY_MIN_MS || now - row.pickupFailedAt! > UNCLAIMED_PICKUP_RETRY_MAX_AGE_MS ||
         now < row.createdAt || now - row.createdAt > UNCLAIMED_PICKUP_RETRY_MAX_AGE_MS || row.sendAuthorizedAt !== undefined || row.deliveredAt !== undefined ||
@@ -1052,6 +1253,11 @@ type InputCommitOptions = { notify?: boolean };
 function keepsDeliveryTextForOwnResidue(row: InputEntry, now: number): boolean {
   if (now - row.createdAt >= OWN_UNSENT_MS) return false;
   if (automaticSendKind(row) !== null && Boolean(row.messageId)) return true;
+  // Unconfirmed authorized rows keep deliveryText within OWN_UNSENT_MS so exact
+  // late transcript reconciliation across F5/restart can verify full submitted bytes.
+  if (row.state === 'unconfirmed' && row.sendAuthorizedAt !== undefined && row.deliveredAt === undefined) {
+    return true;
+  }
   // Claimed, never-authorized attachment-free failed/cancelled rows are used by ownUnsentTexts (#1922).
   if ((row.state === 'failed' || row.state === 'cancelled') &&
       row.requiresAuthorization === true && row.offeredAt !== undefined &&
@@ -1086,7 +1292,9 @@ function compactSettledRows(rows: InputEntry[], now = Date.now()): InputEntry[] 
   });
 }
 
-async function commit(next: InputEntry[], options: InputCommitOptions = {}): Promise<void> {
+async function commit(next: InputEntry[], options: InputCommitOptions = {}, newInputIds?: string | readonly string[]): Promise<void> {
+  const candidateIds = typeof newInputIds === 'string' ? [newInputIds] : newInputIds ? [...newInputIds] : [];
+  const brandNewIds = candidateIds.filter(id => id && !entries?.some(row => row.id === id) && next.some(row => row.id === id));
   const compacted = compactSettledRows(next);
   // A temporary planner keeps only ownership metadata across restart, never its task or answer.
   const durableRows = (rows: InputEntry[]) => rows.map(row => row.lifetime === 'temporary-planner'
@@ -1099,6 +1307,14 @@ async function commit(next: InputEntry[], options: InputCommitOptions = {}): Pro
     throw error;
   }
   entries = compacted;
+  for (const id of admittedCurrentProcessInputIds) {
+    if (!compacted.some(row => row.id === id)) admittedCurrentProcessInputIds.delete(id);
+  }
+  for (const id of brandNewIds) {
+    if (compacted.some(row => row.id === id)) admittedCurrentProcessInputIds.add(id);
+  }
+  const probeId = activeReceiptProbe()?.id;
+  if (probeId && !compacted.some(row => row.id === probeId && row.state === 'browser')) receiptProbe = null;
   outboxMutationEpoch += 1;
   wakeBrowserWork();
   for (const listener of inputListeners) { try { listener(); } catch { /* observer only */ } }
@@ -1127,6 +1343,9 @@ async function transition(current: InputEntry[], next: InputEntry[], automated: 
 /** Freeze the exact transport bytes with its durable claim, never the authored enqueue payload. */
 async function prepare(entry: InputEntry, suffix = ''): Promise<InputEntry> {
   if (entry.purpose === 'decision') return entry;
+  // Native Gemini Edit updates exactly the plain authored question. Never
+  // append setup, skill, finish instructions or a normal Send payload.
+  if (isGeminiNativeEdit(entry.edit)) return { ...entry, deliveryText: entry.text };
   // Generated openings and plans cannot replace the user's complete request.
   // Keep the authored text intact; freeze the complete objective in the same
   // delivery claim so retries cannot reconstruct a different opening message.
@@ -1159,7 +1378,7 @@ function append(current: InputEntry[], entry: InputEntry, stackDirect = false): 
       (!queuedFollowup(row) || row.state === 'browser') && ['queued', 'browser', 'tool'].includes(row.state))) {
     throw new Error('One message is already awaiting delivery. Cancel it before sending another.');
   }
-  const active = current.filter((row) => !terminal(row) || needsHistory(row) || pendingStages(row) || retainsLongText(row));
+  const active = current.filter((row) => !terminal(row) || needsHistory(row) || pendingStages(row) || retainsLongText(row) || retainsUncertainNativeEdit(row));
   const reserved = (row: InputEntry) => row.stagesApplied ? [] : row.stages ?? [];
   if ([...active, entry].reduce((sum, row) => sum + Buffer.byteLength(JSON.stringify({ ...row, images: undefined, toolImages: undefined, stages: reserved(row) })), 0) > 1024000) {
     throw new Error('The message queue is full');
@@ -1167,7 +1386,7 @@ function append(current: InputEntry[], entry: InputEntry, stackDirect = false): 
   const imageBytes = (row: InputEntry): number => [...row.images ?? [], ...row.toolImages ?? []].reduce((sum, image) => sum + image.dataUrl.length, 0) +
     (row.attachments ?? []).reduce((sum, file) => sum + (file.preview?.length ?? 0), 0);
   if ([...active, entry].reduce((sum, row) => sum + imageBytes(row), 0) > 4 * 1024 * 1024) throw new Error('The image queue is full');
-  const history = compactSettledRows(current.filter((row) => terminal(row) && !needsHistory(row) && !pendingStages(row) && !retainsLongText(row)).slice(-50));
+  const history = compactSettledRows(current.filter((row) => terminal(row) && !needsHistory(row) && !pendingStages(row) && !retainsLongText(row) && !retainsUncertainNativeEdit(row)).slice(-50));
   const bytes = (row: InputEntry): number => Buffer.byteLength(row.text) + Buffer.byteLength(row.deliveryText ?? '') + Buffer.byteLength(row.response ?? '') + Buffer.byteLength(JSON.stringify(row.stages ?? [])) + imageBytes(row);
   let retainedBytes = [...history, ...active, entry].reduce((sum, row) => sum + bytes(row), 0);
   while (history.length && retainedBytes > 2048000) retainedBytes -= bytes(history.shift()!);
@@ -1203,8 +1422,30 @@ async function target(entry: InputEntry): Promise<string | null> {
   const session = await getSession(entry.sessionId);
   if (entry.opening && session?.origin?.kind === 'desktop' && !session.conversationId) return null;
   if (!session?.conversationId) throw new Error('This recording has no ChatGPT conversation');
+  if (isGeminiNativeEdit(entry.edit) && session.conversationId !== entry.edit.conversationId)
+    throw new Error('The Gemini chat changed while the native edit was queued');
+  if (entry.geminiEditCopy && !geminiCopyOwner(entry, session)) throw new Error('The Gemini chat changed while the edited copy was queued. Cancel it and edit again.');
   if (isChatBlocked(session.conversationId)) throw new Error('Unblock this conversation before sending');
   return session.conversationId;
+}
+function geminiCopyOwner(entry: InputEntry, session: SessionSummary | null): boolean {
+  return !!entry.geminiEditCopy && !!session && session.provider === 'gemini' &&
+    session.conversationId === entry.geminiEditCopy.conversationId &&
+    session.origin?.kind !== 'worker' && session.origin?.kind !== 'helper' &&
+    !isSessionRemoving(session.id) && !isChatBlocked(session.conversationId);
+}
+async function geminiCopyCurrent(entry: InputEntry): Promise<boolean> {
+  return !!entry.sessionId && geminiCopyOwner(entry, await getSession(entry.sessionId));
+}
+async function geminiEditCurrent(entry: InputEntry): Promise<boolean> {
+  const edit = entry.edit;
+  if (!isGeminiNativeEdit(edit) || !entry.sessionId || isSessionRemoving(entry.sessionId) ||
+      !getConfig().sessions.record || isChatBlocked(edit.conversationId) || await deletedGeminiHistory(edit.conversationId)) return false;
+  const session = await getSession(entry.sessionId);
+  if (!session || (await findSessionByConversation(edit.conversationId, { requireUnique: true }))?.id !== session.id) return false;
+  const events = await readEvents(entry.sessionId, { kinds: ['user_message', 'assistant_message'] });
+  return geminiNativeEditSource(events, session, edit) &&
+    (await getSession(entry.sessionId))?.conversationId === edit.conversationId;
 }
 /**
  * A branch is the first plain message of a new chat, from a chat that still shows that ChatGPT
@@ -1222,7 +1463,8 @@ async function assertBranchSource(input: InputArgs, requested: SessionSummary | 
   if (input.mode !== 'auto' || input.stages?.length || input.delivery || input.attachmentDelivery)
     throw new Error('Start a branch with one plain message');
   const source = await getSession(branch.sessionId);
-  if (!source || source.origin?.kind === 'worker' || source.origin?.kind === 'helper')
+  if (!source || input.provider !== 'chatgpt' || (source.provider !== undefined && source.provider !== 'chatgpt') ||
+      source.origin?.kind === 'worker' || source.origin?.kind === 'helper')
     throw new Error('This chat cannot be branched');
   if (source.conversationId !== branch.conversationId)
     throw new Error('The chat you branched from changed; branch again from its reply');
@@ -1243,6 +1485,15 @@ async function assertEditSource(input: InputArgs, entry: InputEntry): Promise<vo
     throw new Error('Send an edit as one plain message');
   const session = await getSession(input.sessionId);
   if (!session || session.origin?.kind === 'worker' || session.origin?.kind === 'helper') throw new Error('This chat\'s messages cannot be edited');
+  if (normalizeChatProvider(session.provider) === 'gemini') {
+    if (!isGeminiNativeEdit(edit) || input.geminiEditCopy || input.geminiChatMode || input.scheduled || input.decisionSourceSessionId ||
+        input.automation && input.automation !== 'off' || input.objective || input.stages !== undefined || input.afterTurn || input.loopAfterTurn ||
+        input.imageRequest || (input.authoredSource ?? 'text') !== 'text' || entry.finishOwner ||
+        !await geminiEditCurrent(entry) || !(await sessionInputPolicy(input.sessionId)).browserAllowed)
+      throw new Error('Native Gemini edit requires an exact completed question and answer on the current proven branch');
+    return;
+  }
+  if (isGeminiNativeEdit(edit)) throw new Error('A native Gemini edit belongs only to Gemini');
   if (!session.conversationId) throw new Error('This recording has no ChatGPT conversation');
   if (isChatBlocked(session.conversationId)) throw new Error('Unblock this conversation before sending');
   if (session.activeTurnId) throw new Error('Wait until this chat finishes its turn, then edit again');
@@ -1306,6 +1557,7 @@ export function fileRotationInput(sessionId: string, turnId: string): Promise<In
     if (current.some(row => row.sessionId === sessionId && !terminal(row))) return null;
     const session = await getSession(sessionId);
     if (!session?.conversationId || session.activeTurnId !== turnId || isChatBlocked(session.conversationId)) return null;
+    if (unresolvedBranchEdit(current, session.conversationId) || await hasGeminiBranchArchive(sessionId)) return null;
     const policy = await sessionInputPolicy(sessionId);
     if (policy.directTurn?.id !== turnId) return null;
     const now = Date.now();
@@ -1313,7 +1565,7 @@ export function fileRotationInput(sessionId: string, turnId: string): Promise<In
       authoredSource: 'none', purpose: 'rotation', directTurn: policy.directTurn, transportIntent: 'browser',
       queuedTurn: { conversationId: session.conversationId, turnId }, state: 'queued', owner: null, createdAt: now,
       conversationId: session.conversationId };
-    await commit(append(current, entry));
+    await commit(append(current, entry), {}, entry.id);
     // The page types it itself and ChatGPT sends it back as a sent message: noted, so the recorder marks that one
     // message automatic and the timeline does not show the app's own rotation prompt as a person's steer.
     noteAutomaticReply(session.conversationId, entry.text);
@@ -1331,12 +1583,13 @@ export function fileRotationContinueAfterStop(sessionId: string, turnId: string)
     if (current.some(row => row.sessionId === sessionId && !terminal(row))) return null;
     const session = await getSession(sessionId);
     if (!session?.conversationId || session.activeTurnId || isChatBlocked(session.conversationId)) return null;
+    if (unresolvedBranchEdit(current, session.conversationId) || await hasGeminiBranchArchive(sessionId)) return null;
     const now = Date.now();
     const entry: InputEntry = { id: randomUUID(), sessionId, text: rotationMessage(), mode: 'auto', dueAt: now, model: null, reasoningEffort: null,
       authoredSource: 'none', purpose: 'rotation', afterStop: true, transportIntent: 'browser',
       queuedTurn: { conversationId: session.conversationId, turnId }, state: 'queued', owner: null, createdAt: now,
       conversationId: session.conversationId };
-    await commit(append(current, entry));
+    await commit(append(current, entry), {}, entry.id);
     // The page types it itself and ChatGPT sends it back as a sent message: noted, so the recorder marks that one
     // message automatic and the timeline does not show the app's own rotation prompt as a person's steer.
     noteAutomaticReply(session.conversationId, entry.text);
@@ -1394,6 +1647,10 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     assertSessionNotRemoving(localId, 'enqueue input');
     const prior = current.find((entry) => entry.id === input.id);
     if (prior) {
+      // An idempotent retry cannot relabel a branch or revive a misrouted legacy opening.
+      if (prior.branch && ((prior.provider !== undefined && prior.provider !== 'chatgpt') ||
+          (input.provider !== undefined && input.provider !== 'chatgpt')))
+        throw new Error('Message id already belongs to different input');
       const comparablePrior = { ...prior, sessionId: prior.opening ? prior.requestedSessionId ?? null : prior.sessionId,
         mode: scheduled ? 'auto' as const : prior.requestedMode ?? prior.mode };
       if (scheduled) {
@@ -1409,10 +1666,35 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       return { ...prior };
     }
     const requestedSession = input.sessionId ? await getSession(input.sessionId) : null;
+    if (requestedSession?.conversationId && unresolvedBranchEdit(current, requestedSession.conversationId))
+      throw new Error('The previous native Gemini edit has an unconfirmed branch; cannot grant another delivery');
     const decisionSource = input.decisionSourceSessionId ? await getSession(input.decisionSourceSessionId) : null;
     const inheritedProvider = requestedSession?.provider ?? decisionSource?.provider;
     if (input.provider && inheritedProvider && input.provider !== inheritedProvider) throw new Error('Input provider does not match its owning session');
-    input.provider = normalizeChatProvider(inheritedProvider ?? input.provider ?? getConfig().ui.newChatProvider);
+    // A branch is ChatGPT's native operation, never a fresh chat on the preferred provider.
+    input.provider = normalizeChatProvider(inheritedProvider ?? input.provider ?? (input.branch ? 'chatgpt' : getConfig().ui.newChatProvider));
+    const copy = input.geminiEditCopy;
+    const nativeEdit = isGeminiNativeEdit(input.edit);
+    if (nativeEdit && (input.provider !== 'gemini' || input.mode !== 'auto' || input.delivery || input.attachmentDelivery ||
+        input.stages !== undefined || input.images?.length || input.attachments?.length || input.branch || copy ||
+        input.geminiChatMode === 'task' || finishOwner || scheduled))
+      throw new Error('Native Gemini edit requires one plain message in its original chat');
+    if (nativeEdit && current.some(row => row.sessionId === input.sessionId && retainsUncertainNativeEdit(row) &&
+        (isGeminiNativeEdit(input.edit) && input.edit.branchPath !== undefined || row.edit?.messageId === input.edit?.messageId)))
+      throw new Error('The previous native Gemini edit has an unconfirmed result; cannot grant another Update for that question');
+    if (copy) {
+      if (!requestedSession || input.provider !== 'gemini' || requestedSession.conversationId !== copy.conversationId ||
+          input.mode !== 'auto' || input.edit || input.branch || input.decisionSourceSessionId || input.delivery || input.attachmentDelivery ||
+          input.stages?.length || input.images?.length || finishOwner || scheduled || (input.authoredSource ?? 'text') !== 'text' ||
+          (input.attachments?.length && !(input.attachments.length === 1 && input.attachments[0]?.longText)))
+        throw new Error('Send an edited Gemini copy as one new message in its original chat');
+      const source = (await readEvents(requestedSession.id, { kinds: ['user_message'] })).findLast(event =>
+        event.kind === 'user_message' && event.messageId === copy.messageId);
+      if (!source || !isGeminiCopySource(source, requestedSession) || current.some(row => row.id === source.inputId &&
+        ((row.authoredSource ?? 'text') !== 'text' || !!row.finishOwner || !!row.recovery ||
+          (!!row.purpose && row.purpose !== 'user') || !!row.stages?.length)))
+        throw new Error('The Gemini question is not a confirmed user-authored message in this chat');
+    }
     // Gemini native Tasks run in Google's cloud without local tools: only a top-level Gemini chat
     // the person addresses may ask for one. Everything else is an ordinary chat turn.
     if (input.geminiChatMode !== 'task' || input.provider !== 'gemini' || input.decisionSourceSessionId ||
@@ -1429,7 +1711,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     // Ordinary inputs can attach to an exact browser-observed turn. Scheduled
     // delivery has no tool/direct-turn route and requires a recorded boundary.
     const sourceTurn = requestedSession?.activeTurnId ?? (activity?.exact ? activity.turnId ?? null : null);
-    const queuedTurn = requestedSession?.conversationId && sourceTurn
+    const queuedTurn = !copy && !nativeEdit && requestedSession?.conversationId && sourceTurn
       ? { conversationId: requestedSession.conversationId, turnId: sourceTurn } : undefined;
     let policy = input.sessionId ? await sessionInputPolicy(input.sessionId) : null;
     // An unrecorded browser-only activity has no durable completion boundary;
@@ -1466,7 +1748,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       await validateInputAttachments(input.attachments);
       // Native files belong to the next browser message, never a tool-result injection.
       if (finishOwner) throw new Error('Automatic finish messages cannot attach files');
-      if (input.mode === 'finish' || (input.mode === 'auto' && (policy?.canInject || policy?.directTurn))) input.mode = 'after-turn';
+      if (!copy && (input.mode === 'finish' || (input.mode === 'auto' && (policy?.canInject || policy?.directTurn)))) input.mode = 'after-turn';
     } else if (!scheduled && input.mode === 'after-turn' && policy?.queueAtFinish) input.mode = 'finish';
     if (input.mode === 'finish' || input.stages?.length) {
       const session = input.sessionId ? await getSession(input.sessionId) : null;
@@ -1474,9 +1756,9 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     }
     // Unattributed work can fence browser Send without making this chat a tool recipient.
     // Leave that input neutral until the existing serialized claim selects a safe transport.
-    const transportIntent = scheduled ? 'browser' as const : toolDelivery ? 'tool' as const : input.attachments?.length ? 'browser' as const : input.mode === 'auto' && !finishOwner
+    const transportIntent = scheduled || copy || nativeEdit ? 'browser' as const : toolDelivery ? 'tool' as const : input.attachments?.length ? 'browser' as const : input.mode === 'auto' && !finishOwner
       ? policy?.canInject ? 'tool' as const : !policy || policy.browserAllowed || policy.directTurn ? 'browser' as const : undefined : undefined;
-    const directTurn = !scheduled && !toolDelivery && input.mode === 'auto' && !finishOwner && input.dueAt <= Date.now() ? policy?.directTurn : null;
+    const directTurn = !copy && !nativeEdit && !scheduled && !toolDelivery && input.mode === 'auto' && !finishOwner && input.dueAt <= Date.now() ? policy?.directTurn : null;
     const entry: InputEntry = { ...input, ...(queuedTurn ? { queuedTurn } : {}), ...(toolImages ? { toolImages } : {}), ...(directTurn ? { directTurn } : {}),
       ...(injectionOwner ? { toolTurnId: injectionOwner.turnId } : {}), ...(transportIntent ? { transportIntent } : {}),
       ...(!scheduled && requestedMode !== input.mode ? { requestedMode } : {}), ...(finishOwner ? { finishOwner } : {}), state: 'queued', owner: null, createdAt: Date.now(), conversationId: null };
@@ -1492,7 +1774,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       !finishOwner && !input.stages?.length;
     // The document may be megabytes; do not feed a short excerpt to a skill
     // router as if it were the complete user request.
-    if (getConfig().ui.autoSelectSkills === true && authoredOrdinary && !longDocument && invokedSkills(input.text).length === 0) {
+    if (getConfig().ui.autoSelectSkills === true && authoredOrdinary && !nativeEdit && !longDocument && invokedSkills(input.text).length === 0) {
       const folder = input.sessionId ? await getSessionProject(input.sessionId)
         : input.projectId ? await projectWorkspace(input.projectId) : null;
       entry.autoSkills = await autoSelectManagedSkills(input.text, { projectPath: localProjectPath(folder) });
@@ -1542,12 +1824,14 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       ((row.finishOwner && row.state === 'queued') || (row.recovery && !terminal(row) && row.sendAuthorizedAt === undefined) ||
         (row.purpose === 'rotation' && !terminal(row) && row.sendAuthorizedAt === undefined))
       ? { ...row, state: 'cancelled' as const, error: 'Replaced by your new instruction before delivery.' } : row) : current;
-    let next = append(prioritized, entry, !scheduled && input.mode === 'auto' && !finishOwner && policy?.canInject === true);
+    let next = append(prioritized, entry, !copy && !scheduled && input.mode === 'auto' && !finishOwner && policy?.canInject === true);
     // A finish plan belongs to an existing session now. Publish every editable
     // checkpoint atomically; no composer text or first-send receipt owns its life.
+    const beforeStages = next;
     if (entry.mode === 'finish') next = materializeStages(next, entry);
+    const stageIds = next.filter(row => !beforeStages.some(prior => prior.id === row.id)).map(row => row.id);
     assertSessionNotRemoving(localId, 'enqueue input');
-    await commit(next, options);
+    await commit(next, options, [entry.id, ...stageIds]);
     try { await materializeOpening(entry); }
     catch (error) {
       const failed = { ...entry, error: ('Local chat setup failed: ' + (error as Error).message).slice(0, 200) };
@@ -1594,10 +1878,17 @@ export function listInputs(): Promise<InputEntry[]> {
         next.push(session ? { ...entry, deliveredSessionId: session.id } : entry);
       } else next.push(entry);
     }
+    const admittedStageIds: string[] = [];
     for (const entry of [...next]) {
-      if (entry.state === 'sent') next = materializeStages(next, entry);
+      if (entry.state === 'sent') {
+        const before = next;
+        next = materializeStages(next, entry);
+        if (admittedCurrentProcessInputIds.has(entry.id)) {
+          for (const row of next) if (!before.some(prior => prior.id === row.id)) admittedStageIds.push(row.id);
+        }
+      }
     }
-    if (next.length !== current.length || next.some((entry, index) => entry !== current[index])) await commit(next);
+    if (next.length !== current.length || next.some((entry, index) => entry !== current[index])) await commit(next, {}, admittedStageIds);
     const published = await publishHistory(next);
     return ordered(published).map((entry) => {
       const slot = entry.state === 'queued' ? slotWaits.get(entry.id) : undefined;
@@ -1714,17 +2005,31 @@ async function publishHistory(preloaded?: InputEntry[]): Promise<InputEntry[]> {
   }
   return current;
 }
-export function cancelInput(id: string): Promise<boolean> {
+export function cancelInput(id: string, options?: { reason?: string }): Promise<boolean> {
   return serial(async () => {
     const current = await load();
     const selected = current.find((entry) => entry.id === id);
     const found = selected && (companionOf(current, selected) ?? selected);
     if (!found || !['queued', 'browser', 'failed', 'cancelled'].includes(found.state)) return false;
-    await commit(current.map((entry) => sameDelivery(found, entry) ? { ...entry, state: 'cancelled', cancelledByUser: true,
+    const cancelledAt = Date.now();
+    const explicitReason = typeof options?.reason === 'string' && options.reason.trim()
+      ? options.reason.trim().slice(0, 200)
+      : undefined;
+    await commit(current.map((entry) => sameDelivery(found, entry) ? {
+      ...entry,
+      state: 'cancelled',
+      cancelledByUser: true,
+      cancelledAt: entry.cancelledAt ?? cancelledAt,
+      ...(explicitReason
+        ? { cancellationReason: explicitReason }
+        : found.opening && found.state === 'queued' && neverAuthorized(found)
+          ? { cancellationReason: 'unoffered_opening_cancelled' }
+          : {}),
       error: found.state === 'browser' ? found.requiresAuthorization && found.sendAuthorizedAt === undefined
         ? 'Not sent: this delivery was cancelled before Send was authorized.'
         : 'Cancelled locally. Delivery to ChatGPT is unconfirmed; the message may already have been sent.'
-        : found.state === 'queued' ? undefined : entry.error } : entry));
+        : found.state === 'queued' ? (explicitReason ? 'Not sent: cancelled before browser offer.' : undefined) : entry.error
+    } : entry));
     decisionWaiters.get(id)?.reject(new Error('goal_browser_cancelled'));
     decisionWaiters.delete(id);
     await removeWithdrawnOpening(entries!.find(row => row.id === found.id)!, entries!);
@@ -1863,12 +2168,33 @@ export function recoverUnsentLongText(id: string): Promise<string | null> {
   });
 }
 
+// Main-only fence. Never serialized into the browser response.
+export type BrowserDecisionReplyFence = { waiterCurrent?: () => boolean };
+export function isGeminiTemporaryDecision(row: Pick<InputEntry, 'provider' | 'purpose' | 'lifetime'> | undefined): boolean {
+  return row?.purpose === 'decision' && row.lifetime === 'temporary-planner' && normalizeChatProvider(row.provider) === 'gemini';
+}
+
 /** Revalidate the same durable claim immediately before sending; never hand out text again. */
-export function authorizeBrowserInput(id: string, owner: string, conversationId: string | null): Promise<boolean> {
+export function authorizeBrowserInput(id: string, owner: string, conversationId: string | null,
+  document?: InputEntry['geminiClaimDocument'],
+  retireNativeEditAuthority?: (row: Readonly<InputEntry>, prior: readonly InputEntry[]) => Promise<boolean>,
+  replyFence?: BrowserDecisionReplyFence): Promise<boolean> {
   return serial(async () => {
     const current = await load();
     const row = current.find(row => row.id === id && row.owner === owner && row.state === 'browser' && row.conversationId === conversationId);
-    if (!row || row.sendAuthorizedAt !== undefined || companionOf(current, row)) return false;
+    if (!row || !foregroundOpeningTransportAllowed(row) || row.sendAuthorizedAt !== undefined ||
+        companionOf(current, row)) return false;
+    if (conversationId && unresolvedBranchEdit(current, conversationId, row.id)) return false;
+    if (row.edit && normalizeChatProvider(row.provider) === 'gemini' && !isGeminiNativeEdit(row.edit)) return false;
+    const claim = row.geminiClaimDocument;
+    const exactDocument = !!claim && !!document && claim.browserId === document.browserId && claim.tab === document.tab &&
+      claim.documentId === document.documentId && claim.navigationEpoch === document.navigationEpoch;
+    if (claim && document && !exactDocument) return false;
+    const privateDecision = isGeminiTemporaryDecision(row);
+    const waiter = privateDecision ? decisionWaiters.get(id) : undefined;
+    const waiterCurrent = () => !!waiter && decisionWaiters.get(id) === waiter;
+    if (privateDecision && (!replyFence || row.requiresAuthorization !== true || !exactDocument || !waiterCurrent())) return false;
+    if (isGeminiNativeEdit(row.edit) && (!exactDocument || !row.requiresAuthorization || !await geminiEditCurrent(row))) return false;
     if (row.scheduled && row.sessionId && hasPendingUserInput(current, row.sessionId)) {
       // Authored work can arrive after this scheduled row was claimed. The claim
       // has no Send authority yet, so release the same UUID and let user work go first.
@@ -1916,19 +2242,41 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
       const session = row.sessionId ? await getSession(row.sessionId) : null;
       if (!companion || !session || !queuedAfterTurn({ ...companion, state: 'queued' }, session)) return false;
     }
+    if (isGeminiNativeEdit(row.edit)) {
+      // A native Update does not mint an MCP lease. Spend the previous Prime
+      // authority durably before granting Update, in the same outbox serial
+      // boundary that owns the claim. No caller can skip this fence.
+      if (row.edit.branchPath !== undefined && current.some(other => other.id !== row.id &&
+          (other.sessionId === row.sessionId || other.conversationId === row.conversationId) &&
+          (!terminal(other) || (other.sendAuthorizedAt !== undefined && other.deliveredAt === undefined)))) return false;
+      if (!retireNativeEditAuthority || current.some(other => other.id !== row.id &&
+          other.sessionId === row.sessionId && retainsUncertainNativeEdit(other) &&
+          (isGeminiNativeEdit(row.edit) && row.edit.branchPath !== undefined || other.edit?.messageId === row.edit?.messageId)) ||
+          !await retireNativeEditAuthority(row, current) || !await browserInputAllowed(row)) return false;
+    }
+    if (privateDecision && !waiterCurrent()) return false;
     const authorizedAt = Date.now();
-    await commit(current.map(entry => sameDelivery(row, entry) ? { ...entry, sendAuthorizedAt: authorizedAt } : entry));
+    await commit(current.map(entry => sameDelivery(row, entry) ? { ...entry, sendAuthorizedAt: authorizedAt,
+      ...(entry === row && row.opening && exactDocument ? { geminiAliasAuthorized: true as const } : { geminiAliasAuthorized: undefined }) } : entry));
+    // Cancellation during the write never reverses the spent marker.
+    if (privateDecision && !waiterCurrent()) return false;
     if (row.purpose === 'decision') {
       try { decisionWaiters.get(row.id)?.observer?.onSendIntent?.({ ...row, sendAuthorizedAt: authorizedAt }); } catch { /* observation-only */ }
     }
     // Recorder work is serialized independently and can arrive during the durable
     // claim write. Keep the spent claim, but never publish stale Send permission.
     if (row.recovery && !await recoveryCurrent(row)) return false;
+    if (row.geminiEditCopy && !await browserInputAllowed(row)) return false;
+    if (isGeminiNativeEdit(row.edit) && !await browserInputAllowed(row)) return false;
     // Recovery still has a native final veto after this await. Its browser claim
     // holds Goal until either the exact send receipt or a known pre-click abort.
     if (!row.recovery && row.completedTurnId && row.sessionId && conversationId)
       await consumeGoalReplyForInputNow(conversationId, row.sessionId, row.completedTurnId);
-    return !row.recovery || await recoveryCurrent(row);
+    const authorized = !row.recovery || await recoveryCurrent(row);
+    if (!privateDecision) return authorized;
+    if (!authorized || !waiterCurrent() || !replyFence) return false;
+    replyFence.waiterCurrent = waiterCurrent;
+    return true;
   });
 }
 /** The same outbox serialization owns mode changes and browser ACK. A late ACK
@@ -1974,6 +2322,7 @@ export function lostBrowserOpening(id: string, currentOwner: () => boolean, tab?
   return serial(async () => {
     const current = await load();
     const row = current.find(entry => entry.id === id);
+    if (row && !foregroundOpeningTransportAllowed(row)) return 'kept';
     if (!currentOwner() || !row?.opening || row.state !== 'queued' || row.owner !== null || row.offeredAt !== undefined ||
         row.sendAuthorizedAt !== undefined || row.deliveredAt !== undefined || row.conversationId ||
         !row.sessionId || row.purpose || row.lifetime || row.branch) return 'kept';
@@ -2018,7 +2367,7 @@ export function noteInputStartupError(id: string, error: string | null): Promise
 }
 /** The same exact source boundary must still apply at claim and final Send authorization. */
 async function eligibleStageEnd(entry: InputEntry): Promise<string | null> {
-  if (!entry.sessionId) return null;
+  if (!entry.sessionId || entry.geminiEditCopy || isGeminiNativeEdit(entry.edit)) return null;
   if (entry.recovery) return await recoveryCurrent(entry) &&
     ['ready', 'resumed'].includes(entry.recovery.phase) && (entry.silenceBoundary?.listenUntil ?? 0) <= Date.now()
     ? entry.silenceBoundary!.turnId : null;
@@ -2072,7 +2421,7 @@ const INPUT_WORK_KINDS: import('../../shared/session.js').SessionEvent['kind'][]
 function queuedAfterTurn(row: InputEntry, session: SessionSummary): boolean {
   const astra = session.selectedModel?.conversationId === session.conversationId &&
     isAstraModel(session.selectedModel.model, session.selectedModel.reasoningEffort);
-  return !row.scheduled && row.sessionId === session.id && (queuedFollowup(row) || (manualInput(row) && row.offeredAt === undefined)) && row.state === 'queued' && row.dueAt <= Date.now() &&
+  return !row.geminiEditCopy && !isGeminiNativeEdit(row.edit) && !row.scheduled && row.sessionId === session.id && (queuedFollowup(row) || (manualInput(row) && row.offeredAt === undefined)) && row.state === 'queued' && row.dueAt <= Date.now() &&
     (row.mode !== 'finish' || row.afterTurn === true || !astra);
 }
 export async function hasQueuedAfterTurnInput(sessionId: string): Promise<boolean> {
@@ -2129,6 +2478,8 @@ function consumedTurn(row: InputEntry, turnId: string): boolean {
 export function inputBeforeGoal(sessionId: string, sourceTurnId?: string): Promise<'queued' | 'consumed' | null> {
   return serial(async () => {
     const rows = await load();
+    if (await hasGeminiBranchArchive(sessionId)) return 'queued';
+    if (rows.some(row => row.sessionId === sessionId && row.conversationId && unresolvedBranchEdit(rows, row.conversationId))) return 'queued';
     if (rows.some(row => row.sessionId === sessionId && row.purpose !== 'decision' &&
       ['queued', 'browser', 'tool'].includes(row.state))) return 'queued';
     return sourceTurnId && rows.some(row => row.sessionId === sessionId && consumedTurn(row, sourceTurnId)) ? 'consumed' : null;
@@ -2228,6 +2579,7 @@ export function fileRecoveryInput(sessionId: string, conversationId: string, tur
   return serial(async () => {
     const current = await load();
     // Never overtake authored input, retry an ambiguous send, or reuse a spent source.
+    if (unresolvedBranchEdit(current, conversationId) || await hasGeminiBranchArchive(sessionId)) return refused('native Gemini branch recovery is unproven');
     if (current.some(row => row.sessionId === sessionId && !terminal(row))) return refused('an earlier message of this session is still awaiting delivery');
     const question = await readLatestUserMessage(sessionId, turnId);
     const [work] = await readRecentEvents(sessionId, 1, { kinds: RECOVERY_WORK_KINDS });
@@ -2260,7 +2612,7 @@ export function fileRecoveryInput(sessionId: string, conversationId: string, tur
       return refused(why ?? 'a local tool call is still running');
     }
     if (!currentOwner()) return false;
-    await commit(append(current, row));
+    await commit(append(current, row), {}, row.id);
     return true;
   });
 }
@@ -2296,7 +2648,8 @@ export function fileSilenceInput(sessionId: string, conversationId: string, turn
     const current = await load();
     const session = await getSession(sessionId);
     if (!currentOwner() || !session || session.conversationId !== conversationId || isChatBlocked(conversationId) ||
-        session.origin?.kind === 'worker' || session.origin?.kind === 'helper' || inFlightToolCalls(conversationId) > 0) return false;
+        session.origin?.kind === 'worker' || session.origin?.kind === 'helper' || inFlightToolCalls(conversationId) > 0 ||
+        unresolvedBranchEdit(current, conversationId) || await hasGeminiBranchArchive(sessionId)) return false;
     const [boundary] = await readRecentEvents(sessionId, 1, { kinds: ['turn_start', 'turn_end'] });
     // The producer's exact MCP grant and elapsed silence window own this pickup;
     // a provider-authored end may already have closed the recorder's projection.
@@ -2306,7 +2659,7 @@ export function fileSilenceInput(sessionId: string, conversationId: string, turn
     if (current.some(row => row.sessionId === sessionId &&
       (consumedTurn(row, turnId) || (row.silenceBoundary?.turnId === turnId && row.state === 'browser')))) return true;
     if (current.some(row => row.sessionId === sessionId && (row.state === 'browser' || row.state === 'tool'))) return false;
-    const candidates = ordered(current).filter(row => row.sessionId === sessionId && !row.scheduled && row.state === 'queued');
+    const candidates = ordered(current).filter(row => row.sessionId === sessionId && !row.scheduled && row.state === 'queued' && currentProcessInputTransportAllowed(row));
     const row = candidates.find(row => manualInput(row) && row.offeredAt === undefined && row.dueAt <= Date.now()) ?? candidates.find(queuedFollowup);
     if (!row || !queuedAfterTurn(row, session)) return false;
     if (row.recovery) return true; // Its frozen source and conditional busy deadline belong to the outbox.
@@ -2329,7 +2682,7 @@ export function deferSilenceInput(id: string, conversationId: string, turnId: st
     const current = await load();
     const row = current.find(entry => entry.id === id && entry.state === 'queued' && entry.offeredAt === undefined);
     const session = row?.sessionId ? await getSession(row.sessionId) : null;
-    if (!row?.sessionId || session?.conversationId !== conversationId || await eligibleStageEnd(row) !== turnId) return false;
+    if (!row?.sessionId || row.geminiEditCopy || session?.conversationId !== conversationId || await eligibleStageEnd(row) !== turnId) return false;
     let boundary = row.silenceBoundary;
     if (!boundary) {
       // A manual failed-view send can be offered before automatic refresh. Its
@@ -2461,9 +2814,9 @@ async function completedStageBoundary(entry: InputEntry, current: InputEntry[]):
       row.dueAt <= Date.now() && ['queued', 'browser', 'tool'].includes(row.state))) return null;
   return turnId;
 }
-export function pendingBrowserInputs(): Promise<Array<{ id: string; conversationId: string | null; provider: ChatProvider; geminiChatMode?: 'task'; targetModeId?: string; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }>> {
+export function pendingBrowserInputs(): Promise<Array<{ id: string; conversationId: string | null; provider: ChatProvider; geminiChatMode?: 'task'; targetModeId?: string; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: InputEntry['edit'] }>> {
   return serial(async () => {
-    const result: Array<{ id: string; conversationId: string | null; provider: ChatProvider; geminiChatMode?: 'task'; targetModeId?: string; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }> = [];
+    const result: Array<{ id: string; conversationId: string | null; provider: ChatProvider; geminiChatMode?: 'task'; targetModeId?: string; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: InputEntry['edit'] }> = [];
     const current = await load();
     const slotHeld = new Map<string, NonNullable<InputEntry['slotHold']>>();
     const scheduledPickupStarts = new Map<string, number>();
@@ -2513,7 +2866,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
           ...(entry.lifetime ? { lifetime: entry.lifetime } : {}),
           ...(chatgptProject?.state === 'linked' ? { project: chatgptProject.id } : {}),
           ...(entry.branch && !conversationId ? { branch: { conversationId: entry.branch.conversationId, messageId: entry.branch.messageId } } : {}),
-          ...(entry.edit && conversationId ? { edit: { messageId: entry.edit.messageId } } : {}) });
+          ...(entry.edit && conversationId ? { edit: entry.edit } : {}) });
         if (entry.scheduled && entry.state === 'queued' && entry.scheduledPickupSince === undefined)
           scheduledPickupStarts.set(entry.id, Date.now());
       } catch { pauseScheduledPickup(); /* blocked/deleted stays user-visible */ }
@@ -2544,6 +2897,7 @@ export function queuedInputOfferBlocker(id: string): Promise<string | null> {
     const current = await load();
     const entry = current.find(row => row.id === id);
     if (!entry || entry.state !== 'queued') return 'it is no longer queued';
+    if (!foregroundOpeningTransportAllowed(entry)) return 'This message was queued before GemForge restarted and is held for review.';
     if (!preparable(entry)) return 'it cannot be prepared for the browser';
     if (entry.dueAt > Date.now()) return 'it is not due yet';
     if (heldBySendCheck(entry)) return `the send check holds it (${entry.sendCheck?.reason ?? 'no answer yet'})`;
@@ -2589,6 +2943,8 @@ async function notAllowedReason(entry: InputEntry): Promise<string> {
   if (entry.error?.startsWith('Local chat setup failed:')) return 'its local chat setup failed';
   if (entry.delivery === 'tool' || entry.attachmentDelivery === 'tool') return 'it goes out with a tool result, not through the page';
   const session = entry.sessionId ? await getSession(entry.sessionId) : null;
+  if (entry.geminiEditCopy && !geminiCopyOwner(entry, session)) return 'its original Gemini chat changed or was removed; cancel the edited copy';
+  if (isGeminiNativeEdit(entry.edit) && !await geminiEditCurrent(entry)) return 'its original Gemini question or answer is no longer the latest completed pair';
   if (session?.browserRecoveryDismissedAt !== undefined) return 'its chat\'s tab was closed';
   if (entry.silenceBoundary) return 'the turn it continues is no longer the chat\'s open turn';
   if (!session?.conversationId) return 'its chat has no ChatGPT conversation yet';
@@ -2619,6 +2975,7 @@ export function continueAsOrdinaryMessage(id: string, why: string, minAgeMs = 0,
     const current = await load();
     const row = current.find(entry => entry.id === id);
     if (!row?.recovery || row.state !== 'queued' || row.sendAuthorizedAt !== undefined || !row.sessionId) return { refused: 'it is no longer a queued automatic Continue' };
+    if (!currentProcessInputTransportAllowed(row)) return { refused: 'it was queued before GemForge restarted' };
     // Its own age, not a pickup it shares with an older Goal step (CodeRabbit on #1960).
     const since = row.silenceBoundary?.acceptedAt ?? row.createdAt;
     if (Date.now() - since < minAgeMs) return { refused: 'it is not old enough yet' };
@@ -2916,12 +3273,20 @@ export function claimBrowserInput(
     slotId?: string | null;
     permittedSlotId?: string | null;
     document?: InputEntry['geminiClaimDocument'];
-  }
-): Promise<(InputEntry & { targetModeId?: string }) | null> {
+  },
+  replyFence?: BrowserDecisionReplyFence
+): Promise<(InputEntry & { targetModeId?: string; gptReceiptProbeUntil?: number }) | null> {
   return serial(async () => {
     const current = await load();
     const entry = current.find((row) => row.id === id);
-    if (!entry || !preparable(entry) || (entry.state === 'browser' && !requiresAuthorization) || entry.dueAt > Date.now() || !owner) return null;
+    if (!entry || !foregroundOpeningTransportAllowed(entry) || !preparable(entry) ||
+        (entry.state === 'browser' && !requiresAuthorization) || entry.dueAt > Date.now() || !owner) return null;
+    const nativeEdit = isGeminiNativeEdit(entry.edit);
+    const privateDecision = isGeminiTemporaryDecision(entry);
+    const waiter = privateDecision ? decisionWaiters.get(id) : undefined;
+    const waiterCurrent = () => !!waiter && decisionWaiters.get(id) === waiter;
+    if (privateDecision && (!replyFence || !waiterCurrent())) return null;
+    if (entry.edit && normalizeChatProvider(entry.provider) === 'gemini' && !nativeEdit) return null;
     // Gemini native preparation is bound to one exact browser document. Its
     // committed Send may have an unresolved result, so another tab may NOT
     // inherit that lease. ChatGPT's upstream 2.1.54 path is different: a
@@ -2932,7 +3297,8 @@ export function claimBrowserInput(
         (entry.owner !== owner || entry.conversationId !== conversationId)) return null;
     const longDocument = entry.attachments?.find(file => file.longText);
     const claimedDocument = entry.geminiClaimDocument;
-    if (longDocument && (!requiresAuthorization || !geminiContext?.document ||
+    const openingDocument = entry.opening && normalizeChatProvider(entry.provider) === 'gemini' && requiresAuthorization && geminiContext?.document;
+    if ((privateDecision || nativeEdit || longDocument || openingDocument || (entry.state === 'browser' && claimedDocument)) && (!requiresAuthorization || !geminiContext?.document ||
         owner !== `${geminiContext.document.tab}:${geminiContext.document.documentId}:${geminiContext.document.navigationEpoch}` ||
         (entry.state === 'browser' && (!claimedDocument ||
           claimedDocument.browserId !== geminiContext.document.browserId ||
@@ -2947,6 +3313,8 @@ export function claimBrowserInput(
     const completedTurnId = entry.state === 'browser' ? entry.completedTurnId : queuedFollowup(entry)
       ? await completedStageBoundary(entry, current) : manualInput(entry) ? await eligibleStageEnd(entry) : undefined;
     if (queuedFollowup(entry) && !completedTurnId) return null;
+    if (entry.geminiEditCopy && (!requiresAuthorization || !await geminiCopyCurrent(entry) || conversationId !== entry.geminiEditCopy.conversationId)) return null;
+    if (isGeminiNativeEdit(entry.edit) && (!requiresAuthorization || !await geminiEditCurrent(entry) || conversationId !== entry.edit.conversationId)) return null;
     if (await target(entry) !== conversationId) return null;
     if (!(await browserInputAllowed(entry))) return null;
     // Chats working at once (#1694), asked again at the claim: a pause may have started, or the
@@ -3001,7 +3369,7 @@ export function claimBrowserInput(
          !inputArgs.shape.images.safeParse([...entry.images ?? [], ...companion.images ?? []]).success ||
          !inputArgs.shape.attachments.safeParse([...entry.attachments ?? [], ...companion.attachments ?? []]).success)) companion = undefined;
     const observed = session?.selectedModel?.conversationId === conversationId ? session?.selectedModel : null;
-    const rawSelection = browserInputModel(entry);
+    const rawSelection = nativeEdit ? { model: null, reasoningEffort: null } : browserInputModel(entry);
     let targetModeId: string | undefined = entry.targetModeId;
     const selection = normalizeChatProvider(entry.provider) === 'gemini' && rawSelection.model
       ? (() => {
@@ -3045,7 +3413,7 @@ export function claimBrowserInput(
     const prepareClaim = (checkpoint?: InputEntry) => prepare({ ...combinedInput(entry, checkpoint), ...(checkpoint ? { companionInputId: checkpoint.id } : {}), ...(completedTurnId ? { completedTurnId } : {}),
       ...(entry.transportIntent === 'tool' ? { transportIntent: 'browser' } : {}),
       state: 'browser', owner, conversationId, offeredAt: entry.offeredAt ?? Date.now(), requiresAuthorization,
-      ...(longDocument ? { geminiClaimDocument: geminiContext!.document } : {}) }, suffix);
+      ...(privateDecision || nativeEdit || longDocument || openingDocument ? { geminiClaimDocument: geminiContext!.document } : { geminiClaimDocument: undefined }) }, suffix);
     try {
       const document = entry.attachments?.find(file => file.longText);
       if (document) {
@@ -3069,19 +3437,30 @@ export function claimBrowserInput(
     }
     // Preparation may await project and prompt reads. Recheck scheduled custody
     // immediately before the durable browser claim so a newly active turn holds it.
-    if (entry.scheduled && !(await browserInputAllowed(entry))) return null;
+    if ((entry.scheduled || entry.geminiEditCopy || isGeminiNativeEdit(entry.edit)) && !(await browserInputAllowed(entry))) return null;
+    if (privateDecision && !waiterCurrent()) return null;
     await transition(current, current.map((row) => row === entry ? claimed : row === companion ? { ...row,
       state: 'browser', owner, conversationId, offeredAt: claimed.offeredAt, requiresAuthorization, completedTurnId: claimed.completedTurnId } : row),
-      entry.state === 'queued' && entry.automation && conversationId && entry.purpose !== 'decision' ? [claimed] : [], 'before-send');
+      !nativeEdit && entry.state === 'queued' && entry.automation && conversationId && entry.purpose !== 'decision' ? [claimed] : [], 'before-send');
+    if (privateDecision && !waiterCurrent()) return null;
     if (claimed.purpose === 'decision') {
       try { decisionWaiters.get(claimed.id)?.observer?.onClaimed?.(claimed); } catch { /* observation-only */ }
     }
     if (!requiresAuthorization && completedTurnId && entry.sessionId && conversationId)
       await consumeGoalReplyForInputNow(conversationId, entry.sessionId, completedTurnId);
     logInfo(`input ${id}: browser claimed after ${Math.max(0, Date.now() - entry.createdAt)} ms`);
-    const withoutMention = await imageRequestWithoutMention(entry, session, companion);
+    const withoutMention = !nativeEdit && await imageRequestWithoutMention(entry, session, companion);
     if (withoutMention) logInfo(`input ${id}: asks for an image, so it goes out without the Core mention`);
-    return { ...combinedInput(claimed, companion), ...selection, text: claimed.deliveryText ?? claimed.text,
+    // Only the transient claim response carries the deadline. Never write it to the outbox.
+    const permit = activeReceiptProbe();
+    const probe = permit && !permit.id && entry.state === 'queued' && entry.createdAt >= permit.start &&
+      !conversationId && !companion && eligibleReceiptProbe(claimed) ? permit : null;
+    if (probe) probe.id = claimed.id;
+    if (privateDecision && (!waiterCurrent() || !replyFence)) return null;
+    if (privateDecision && replyFence) replyFence.waiterCurrent = waiterCurrent;
+    const transportClaim = privateDecision ? { ...claimed, geminiClaimDocument: undefined } : claimed;
+    return { ...combinedInput(transportClaim, companion), ...selection, text: claimed.deliveryText ?? claimed.text,
+      ...(probe ? { gptReceiptProbeUntil: probe.until } : {}),
       ...(targetModeId ? { targetModeId } : {}),
       ...(withoutMention ? { coreMention: false as const } : {}) };
   });
@@ -3161,26 +3540,224 @@ export function bindBrowserInputProject(id: string, owner: string, conversationI
     return true;
   });
 }
-export function acknowledgeBrowserInput(id: string, owner: string, conversationId?: string | null, messageId?: string): Promise<boolean> {
+const compactReceiptText = (value: string): string => String(value || '').replace(/\s+/g, '');
+
+function matchesVerifiedTranscriptQuestion(row: Readonly<InputEntry>, recordedText: string, isFirstSessionQuestion: boolean): boolean {
+  const actualRaw = String(recordedText || '');
+  if (!actualRaw.trim()) return false;
+  const expectedPrepared = row.deliveryText ?? row.text;
+  const expectedCompact = compactReceiptText(expectedPrepared);
+  if (compactReceiptText(actualRaw) === expectedCompact) return true;
+  const unescaped = unescapeMarkdown(actualRaw);
+  if (compactReceiptText(unescaped) === expectedCompact) return true;
+  if (row.opening && isFirstSessionQuestion) {
+    const stripped = userPromptText(actualRaw) ?? userPromptText(unescaped);
+    if (stripped !== null && compactReceiptText(stripped) === compactReceiptText(row.text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Exact reconciliation for an authorized browser input whose page ACK was lost or delayed
+ * (e.g., cold hydration or F5), strictly requiring verified session + conversation + turn
+ * question ownership. Never guesses across conversations, never reconciles ambiguous rows,
+ * and never triggers a resend.
+ */
+async function tryReconcileAuthorizedRow(
+  row: Readonly<InputEntry>,
+  current: readonly InputEntry[]
+): Promise<InputEntry | null> {
+  if ((row.state !== 'browser' && row.state !== 'unconfirmed') ||
+      row.sendAuthorizedAt === undefined || row.deliveredAt !== undefined ||
+      row.purpose === 'decision' || row.companionInputId || isGeminiNativeEdit(row.edit) ||
+      !row.sessionId || !row.conversationId || isSessionRemoving(row.sessionId)) {
+    return null;
+  }
+  const siblingCandidates = current.filter(other =>
+    other.id !== row.id &&
+    (other.state === 'browser' || other.state === 'unconfirmed') &&
+    other.sendAuthorizedAt !== undefined &&
+    other.deliveredAt === undefined &&
+    other.sessionId === row.sessionId &&
+    other.conversationId === row.conversationId
+  );
+  if (siblingCandidates.length > 0) return null;
+  const session = await getSession(row.sessionId).catch(() => null);
+  if (!session || session.conversationId !== row.conversationId || isSessionRemoving(session.id)) {
+    return null;
+  }
+  const events = await readRecentEvents(session.id, 32, { kinds: ['user_message'] }).catch(() => []);
+  const userEvents = events.filter(e => e.kind === 'user_message');
+  if (userEvents.length === 0) return null;
+  const claimedMessageIds = new Set(
+    current.filter(other => other.id !== row.id && typeof other.messageId === 'string' && other.messageId.length > 0)
+      .map(other => other.messageId!)
+  );
+  const earliestAllowed = Math.min(row.sendAuthorizedAt, row.createdAt) - 10_000;
+  const matches: Array<{ messageId: string; time: number }> = [];
+  for (let index = 0; index < userEvents.length; index++) {
+    const ev = userEvents[index]!;
+    if (ev.kind !== 'user_message') continue;
+    if (!ev.messageId || claimedMessageIds.has(ev.messageId)) continue;
+    if (ev.conversationId && ev.conversationId !== row.conversationId) continue;
+    const observedAt = ev.authoredAt ?? ev.time;
+    if (!Number.isFinite(observedAt) || observedAt < earliestAllowed) continue;
+    const isFirstQuestion = index === 0 && (ev.seq === 1 || session.userMessages === 1 || userEvents.length === 1);
+    if (matchesVerifiedTranscriptQuestion(row, ev.message.text, isFirstQuestion)) {
+      matches.push({ messageId: ev.messageId, time: ev.time });
+    }
+  }
+  if (matches.length !== 1) return null;
+  const proven = matches[0]!;
+  return {
+    ...row,
+    state: 'sent',
+    deliveredSessionId: session.id,
+    messageId: proven.messageId,
+    deliveredAt: Math.max(row.sendAuthorizedAt, proven.time),
+    historyRecorded: true,
+    error: undefined
+  };
+}
+
+/**
+ * Reconciles at most one authorized `browser`/`unconfirmed` outbox row bound to `(sessionId, conversationId)`
+ * once the recorder has durably persisted its matching `user_message` (including when Final arrived before ACK).
+ */
+export function reconcileAuthorizedBrowserInputsForConversation(
+  sessionId: string,
+  conversationId: string
+): Promise<boolean> {
+  return serial(async () => {
+    if (!sessionId || !conversationId || isSessionRemoving(sessionId)) return false;
+    const current = await load();
+    const candidates = current.filter(row =>
+      (row.state === 'browser' || row.state === 'unconfirmed') &&
+      row.sendAuthorizedAt !== undefined &&
+      row.deliveredAt === undefined &&
+      row.purpose !== 'decision' &&
+      !row.companionInputId &&
+      !isGeminiNativeEdit(row.edit) &&
+      row.sessionId === sessionId &&
+      row.conversationId === conversationId
+    );
+    if (candidates.length !== 1) return false;
+    const target = candidates[0]!;
+    const reconciled = await tryReconcileAuthorizedRow(target, current);
+    if (!reconciled) return false;
+    logInfo(`input ${target.id}: delivery reconciled from verified session transcript (${reconciled.messageId})`);
+    await commit(current.map(row => row === target ? reconciled : row));
+    return true;
+  });
+}
+
+export function acknowledgeBrowserInput(id: string, owner: string, conversationId?: string | null, messageId?: string, geminiObservedAlias?: string, geminiEditReceipt?: GeminiEditReceipt): Promise<boolean> {
   return serial(async () => {
     const current = await load();
     const entry = current.find((row) => row.id === id && row.owner === owner);
     if (entry && companionOf(current, entry)) return false;
-    if (!owner || !entry || !['browser', 'sent', 'decision', 'cancelled'].includes(entry.state) ||
-      (entry.state === 'cancelled' && entry.purpose === 'decision')) return false;
+    if (!owner || !entry || !['browser', 'sent', 'unconfirmed', 'decision', 'cancelled'].includes(entry.state) ||
+      ((entry.state === 'cancelled' || entry.state === 'unconfirmed') && entry.purpose === 'decision')) return false;
     if (conversationId !== undefined && !(entry.lifetime === 'temporary-planner' && conversationId === null) && (!conversationId || !/^[0-9a-z-]{8,256}$/i.test(conversationId))) return false;
     if (conversationId && entry.conversationId && entry.conversationId !== conversationId) return false;
     // A fresh user send is not complete until ChatGPT assigns its exact conversation.
     // Keep the authored sessionId unchanged so retrying the original enqueue is idempotent.
     if ((entry.opening || !entry.sessionId) && entry.purpose !== 'decision' && !conversationId && !entry.conversationId) return false;
     if (messageId !== undefined && (!messageId || messageId.length > 256)) return false;
+    const nativeEdit = entry.edit;
+    if (isGeminiNativeEdit(nativeEdit)) {
+      if (!geminiEditReceipt || !validGeminiEditReceipt(nativeEdit, messageId, geminiEditReceipt) ||
+          !entry.requiresAuthorization || entry.sendAuthorizedAt === undefined || !entry.geminiClaimDocument ||
+          conversationId !== nativeEdit.conversationId || !entry.sessionId || isSessionRemoving(entry.sessionId) ||
+          await deletedGeminiHistory(nativeEdit.conversationId) || geminiObservedAlias !== undefined) return false;
+      const session = await getSession(entry.sessionId);
+      if (!session || session.provider !== 'gemini' || session.conversationId !== conversationId ||
+          (await findSessionByConversation(conversationId, { requireUnique: true }))?.id !== session.id) return false;
+      if (entry.deliveredAt !== undefined) {
+        if (entry.messageId !== messageId || JSON.stringify(entry.geminiEditReceipt) !== JSON.stringify(geminiEditReceipt)) return false;
+      } else {
+        // The native recorder may have observed the replacement before this ACK.
+        // Admit only the exact claimed old pair and the exact new pair named by
+        // this receipt, never a later unrelated turn or another owner's row.
+        const rows = await readEvents(session.id, { kinds: ['user_message', 'assistant_message'] });
+        const oldQuestion = rows.find(e => e.kind === 'user_message' && e.messageId === nativeEdit.messageId);
+        const oldAnswer = rows.find(e => e.kind === 'assistant_message' && e.messageId === nativeEdit.previousAssistantId);
+        if (oldQuestion?.kind !== 'user_message' || oldQuestion.conversationId !== conversationId ||
+            oldAnswer?.kind !== 'assistant_message' || !oldAnswer.final || oldAnswer.retracted ||
+            (!geminiNativeAnswerOwnsQuestion(oldAnswer, nativeEdit.messageId, session, true) &&
+              !(nativeEdit.branchPath !== undefined && nativeEdit.nativeMessageId &&
+                geminiNativeAnswerOwnsQuestion(oldAnswer, nativeEdit.nativeMessageId, session, true)))) return false;
+        if (nativeEdit.branchPath !== undefined) {
+          // Recorder observations may beat the ACK. Remove only the exact two
+          // newly witnessed identities, then rederive the *entire* old path.
+          // A third new identity or a stale/changed suffix fails closed.
+          const priorRows = rows.filter(e => !('messageId' in e) ||
+            (e.messageId !== messageId && e.messageId !== geminiEditReceipt.assistantMessageId));
+          const priorSummary = { ...session, activeTurnId: null, lastTurnOutcome: 'completed' as const };
+          if (!geminiNativeEditSource(priorRows, priorSummary, nativeEdit)) return false;
+          const oldPath = geminiActiveBranchRows(priorRows, priorSummary);
+          if (!oldPath) return false;
+          const oldEnd = Math.max(...oldPath.map(({ event }) => event.origin ?? event.seq));
+          if (rows.some(e => (e.kind === 'user_message' || e.kind === 'assistant_message') &&
+              (e.messageId === messageId || e.messageId === geminiEditReceipt.assistantMessageId) &&
+              (e.origin ?? e.seq) <= oldEnd)) return false;
+        } else {
+          const oldEnd = oldAnswer.origin ?? oldAnswer.seq;
+          if (rows.some(e => (e.kind === 'user_message' || e.kind === 'assistant_message') &&
+            (e.origin ?? e.seq) > oldEnd && e.messageId !== messageId && e.messageId !== geminiEditReceipt.assistantMessageId)) return false;
+          if (rows.some(e => e.kind === 'user_message' && e.replaces === nativeEdit.messageId)) return false;
+        }
+        const newQuestion = rows.find(e => e.kind === 'user_message' && e.messageId === messageId);
+        const newAnswer = rows.find(e => e.kind === 'assistant_message' && e.messageId === geminiEditReceipt.assistantMessageId);
+        if (newQuestion && (newQuestion.kind !== 'user_message' || newQuestion.turnId !== geminiEditReceipt.turnId ||
+            !compatibleGeminiCopyReceipt(newQuestion, { inputId: entry.id, conversationId, authorizedAt: entry.sendAuthorizedAt,
+              wireText: entry.text }))) return false;
+        if (newAnswer && (newAnswer.kind !== 'assistant_message' || newAnswer.time < entry.sendAuthorizedAt ||
+            !geminiNativeAnswerOwnsQuestion(newAnswer, messageId!, session, false))) return false;
+        if (session.activeTurnId && session.timelineTurns?.[session.activeTurnId]?.questionId !== messageId) return false;
+      }
+    } else if (geminiEditReceipt !== undefined || (nativeEdit && normalizeChatProvider(entry.provider) === 'gemini')) return false;
+    if (geminiObservedAlias !== undefined && (!entry.opening || normalizeChatProvider(entry.provider) !== 'gemini' ||
+        !entry.requiresAuthorization || entry.sendAuthorizedAt === undefined || !entry.geminiAliasAuthorized || !entry.geminiClaimDocument || !conversationId ||
+        !messageId || geminiObservedAlias.length > 200 || !geminiSameDocumentAlias(messageId, geminiObservedAlias) || entry.attachments?.length || entry.images?.length ||
+        entry.purpose === 'decision' || entry.companionInputId)) return false;
+    if (geminiObservedAlias !== undefined && (!entry.sessionId || !conversationId || isSessionRemoving(entry.sessionId) ||
+        await deletedGeminiHistory(conversationId) || !await getSession(entry.sessionId))) return false;
+    if (entry.deliveredAt !== undefined && (entry.geminiObservedAlias !== undefined || geminiObservedAlias !== undefined) &&
+        (entry.messageId !== messageId || (entry.geminiObservedAlias !== undefined && entry.geminiObservedAlias !== geminiObservedAlias))) return false;
+    if (geminiObservedAlias !== undefined && entry.deliveredAt === undefined && entry.sessionId && conversationId && messageId && entry.sendAuthorizedAt !== undefined) {
+      const questions = await readEvents(entry.sessionId, { kinds: ['user_message'] });
+      const proof = { inputId: entry.id, conversationId, authorizedAt: entry.sendAuthorizedAt, wireText: entry.deliveryText ?? entry.text };
+      const canonical = questions.find(event => event.kind === 'user_message' && event.messageId === messageId);
+      const observed = questions.find(event => event.kind === 'user_message' && event.messageId === geminiObservedAlias);
+      if (canonical && !compatibleGeminiCopyReceipt(canonical, proof)) return false;
+      if ((observed && (observed.kind !== 'user_message' || !observed.observedAuthored || observed.authoredAt !== undefined ||
+            observed.inputId || !compatibleGeminiCopyReceipt(observed, proof))) ||
+          questions.some(event => event.kind === 'user_message' && event.geminiObservedAlias === geminiObservedAlias && event.inputId !== entry.id)) {
+        // Optional display evidence cannot hold the valid native Send receipt
+        // hostage. Keep both independently observed rows; never attach the alias.
+        geminiObservedAlias = undefined;
+      }
+    }
+    if (entry.geminiEditCopy && (!entry.requiresAuthorization || entry.sendAuthorizedAt === undefined ||
+        conversationId !== entry.geminiEditCopy.conversationId || !messageId || messageId.startsWith('input:') || messageId === entry.geminiEditCopy.messageId ||
+        (entry.messageId !== undefined && entry.messageId !== messageId))) return false;
+    if (entry.geminiEditCopy && entry.sessionId && entry.sendAuthorizedAt !== undefined && messageId) {
+      const collision = (await readEvents(entry.sessionId, { kinds: ['user_message'] })).find(event =>
+        event.kind === 'user_message' && event.messageId === messageId);
+      if (collision && !compatibleGeminiCopyReceipt(collision, { inputId: entry.id, conversationId: entry.geminiEditCopy.conversationId,
+        authorizedAt: entry.sendAuthorizedAt, wireText: entry.deliveryText ?? entry.text })) return false;
+    }
     if (entry.attachments?.some(file => file.longText) &&
         (!entry.requiresAuthorization || entry.sendAuthorizedAt === undefined || !messageId ||
          (entry.messageId !== undefined && entry.messageId !== messageId))) return false;
-    if ((entry.state !== 'browser' && entry.state !== 'cancelled') || (entry.state === 'cancelled' && entry.deliveredAt !== undefined)) { await publishHistory(); return true; }
+    if ((entry.state !== 'browser' && entry.state !== 'cancelled' && entry.state !== 'unconfirmed') ||
+        ((entry.state === 'cancelled' || entry.state === 'unconfirmed') && entry.deliveredAt !== undefined)) { await publishHistory(); return true; }
     const deliveredConversation = conversationId ?? entry.conversationId;
     if (entry.opening && deliveredConversation) {
-      if (entry.state === 'cancelled' && entry.requiresAuthorization && entry.sendAuthorizedAt === undefined) return false;
+      if ((entry.state === 'cancelled' || entry.state === 'unconfirmed') && entry.requiresAuthorization && entry.sendAuthorizedAt === undefined) return false;
       if (!await bindOpening(entry, deliveredConversation)) return false;
     }
     if (!entry.sessionId && entry.purpose !== 'decision' && deliveredConversation) {
@@ -3189,10 +3766,14 @@ export function acknowledgeBrowserInput(id: string, owner: string, conversationI
     const delivered = entry.sessionId ? await getSession(entry.sessionId) : deliveredConversation
       ? await findSessionByConversation(deliveredConversation, { requireUnique: true }) : null;
     if (entry.purpose === 'decision' && entry.lifetime !== 'temporary-planner' && deliveredConversation) await deliveryHooks?.bindHelper?.(deliveredConversation, entry.decisionSourceSessionId ?? null);
+    if (geminiObservedAlias !== undefined && (!delivered || delivered.conversationId !== deliveredConversation ||
+        isSessionRemoving(delivered.id))) return false;
     const acknowledged: InputEntry = { ...entry, conversationId: deliveredConversation,
-      deliveredSessionId: delivered?.id ?? null, state: entry.state === 'cancelled' ? 'cancelled' : entry.purpose === 'decision' ? 'decision' : 'sent',
-      ...(entry.state === 'cancelled' ? { error: 'Cancelled locally; delivery was later confirmed in ChatGPT.' } : {}),
-      ...(messageId ? { messageId } : {}), deliveredAt: Date.now() };
+      deliveredSessionId: delivered?.id ?? null,
+      state: entry.state === 'cancelled' ? 'cancelled' : entry.purpose === 'decision' ? 'decision' : 'sent',
+      error: entry.state === 'cancelled' ? 'Cancelled locally; delivery was later confirmed in ChatGPT.' : undefined,
+      ...(messageId ? { messageId } : {}), ...(geminiObservedAlias !== undefined ? { geminiObservedAlias } : {}),
+      ...(geminiEditReceipt ? { geminiEditReceipt } : {}), deliveredAt: Date.now() };
     await transition(current, current.map((row) => row === entry ? acknowledged : row.id === entry.companionInputId ? { ...row,
       state: acknowledged.state, error: acknowledged.error, deliveredSessionId: acknowledged.deliveredSessionId,
       messageId: acknowledged.messageId, deliveredAt: acknowledged.deliveredAt } : row),
@@ -3202,9 +3783,9 @@ export function acknowledgeBrowserInput(id: string, owner: string, conversationI
     }
     if (entry.completedTurnId && entry.sessionId && deliveredConversation)
       await consumeGoalReplyForInputNow(deliveredConversation, entry.sessionId, entry.completedTurnId);
-    if (messageId && deliveredConversation && entry.state !== 'cancelled') await rememberOwnSent(entry, current, deliveredConversation, messageId);
+    if (messageId && deliveredConversation && entry.state !== 'cancelled' && !isGeminiNativeEdit(nativeEdit)) await rememberOwnSent(entry, current, deliveredConversation, messageId);
     // The page saw its edit replace the question: that is known now, before ChatGPT draws its versions.
-    if (entry.edit && messageId && entry.sessionId) await noteEditReplacement(entry.sessionId, messageId, entry.edit.messageId)
+    if (entry.edit && !isGeminiNativeEdit(entry.edit) && messageId && entry.sessionId) await noteEditReplacement(entry.sessionId, messageId, entry.edit.messageId)
       .catch((err: Error) => logWarn(`input ${id}: could not mark the edited question (${err.message})`));
     logInfo(`input ${id}: browser acknowledged after ${Math.max(0, Date.now() - entry.createdAt)} ms`);
     await publishHistory();
@@ -3256,7 +3837,7 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
       ? finishInstruction(finishSettings.finishLeadMinutes) : '';
     const current = await load();
     // A claimed browser send owns this session until its send outcome is known.
-    if (current.some((entry) => entry.sessionId === sessionId && entry.state === 'browser')) return batch;
+    if (unresolvedBranchEdit(current, conversationId) || current.some((entry) => entry.sessionId === sessionId && entry.state === 'browser')) return batch;
     const head = ordered(current).find(row => row.sessionId === sessionId && !row.scheduled && queuedFollowup(row) &&
       ['queued', 'tool'].includes(row.state) && !terminal(toolInputReceipt(row, sessionId, conversationId, startedAt)));
     const delivered: string[] = [];
@@ -3269,7 +3850,7 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
     const prepareEntry = async (entry: InputEntry): Promise<InputEntry> => {
       // Schedules are never injected into a model response, even if a legacy or
       // externally supplied row still says `auto` or carries tool delivery state.
-      if (entry.scheduled) return entry;
+      if (entry.scheduled || entry.geminiEditCopy || isGeminiNativeEdit(entry.edit)) return entry;
       if (entry.sessionId !== sessionId || entry.dueAt > Date.now()) return entry;
       if (entry.attachments?.length && entry.attachmentDelivery !== 'tool' && entry.delivery !== 'tool') return entry;
       if (entry.delivery === 'tool' && entry.toolTurnId !== activeToolTurn) return entry;
@@ -3281,6 +3862,7 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
       // the actual invocation start, never a change in that grouping id.
       const received = toolInputReceipt(entry, sessionId, conversationId, startedAt);
       if (received !== entry) return received;
+      if (!foregroundOpeningTransportAllowed(entry)) return entry;
       if (payloadFull || (inputTaken && (entry.mode === 'finish' || entry.finishOwner)) || (entry.finishOwner && entry.createdAt >= startedAt)) return entry;
       if (entry.mode === 'finish' && !finishBoundary) return entry;
       if (entry.mode === 'finish' && entry !== head) return entry;
@@ -3323,6 +3905,8 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
 }
 
 export function resetInputForTests(): void {
+  admittedCurrentProcessInputIds.clear();
+  receiptProbe = launchReceiptProbe();
   ownSentStore = null; ownSentLoad = null; ownSentChain = Promise.resolve(); ownSentUnsaved = [];
   if (ownSentPruneTimer) { clearInterval(ownSentPruneTimer); ownSentPruneTimer = null; }
   entries = null; outboxMutationEpoch = 0; lastExpireEpoch = -1; lastExpireAt = 0; nextExpireDueAt = 0;
@@ -3431,11 +4015,19 @@ export function inBrowserDelivery(row: Pick<InputEntry, 'state'>): boolean {
   return row.state === 'browser' || row.state === 'decision';
 }
 
-export function failBrowserInput(id: string, owner: string, error: string, detail?: string): Promise<boolean> {
+export function failBrowserInput(id: string, owner: string, error: string, suppliedDetail?: string): Promise<boolean> {
+  // Post-click codes are only for the terminal, authorized branch below, never preflight logs.
+  const detail = error === RECEIPT_UNCONFIRMED || suppliedDetail?.startsWith('gpt-rcpt-') ? undefined : suppliedDetail;
   return serial(async () => {
     const current = await load();
     const entry = current.find((row) => row.id === id && row.owner === owner && row.state === 'browser');
     if (!entry || companionOf(current, entry)) return false;
+    if (isGeminiNativeEdit(entry.edit) && entry.sendAuthorizedAt !== undefined) {
+      // The page may have spent Update. A generic failure/withdrawn signal
+      // never converts that authorization into another native attempt.
+      await commit(current.map(row => row === entry ? { ...row, state: 'unconfirmed', error: UNCONFIRMED_SEND } : row));
+      return true;
+    }
     // ChatGPT showed Stop and offered no Send for a fresh-turn continue; nothing was sent. The call
     // held for it answers now, and a later tool result may try again (turn-rotation.ts).
     if (entry.purpose === 'rotation' && entry.sendAuthorizedAt === undefined && error === ROTATION_DECLINED) {
@@ -3445,13 +4037,22 @@ export function failBrowserInput(id: string, owner: string, error: string, detai
       if (declinedRotations.size > 200) declinedRotations.delete(declinedRotations.values().next().value!);
       return true;
     }
-    // The page clicked Send and could not prove the result (#821). This is the outcome an
-    // unreported send reaches in expireQueued, without the wait: the session is free again,
-    // nothing is replayed, and a late exact receipt still confirms it (acknowledgeBrowserInput
-    // accepts a cancelled row). Openings and Continue included: they held their chat until then.
+    // The page clicked Send and could not prove the result (#821). Before marking
+    // the row `unconfirmed`, check whether the exact bound session transcript has
+    // already persisted the submitted question. Never mislabel a receipt timeout
+    // as `cancelled`, never replay, and keep accepting exact late receipts.
     if (entry.sendAuthorizedAt !== undefined && error === RECEIPT_UNCONFIRMED) {
-      logWarn(`input ${entry.id}: native Send was clicked, but its receipt was not confirmed`);
-      await commit(current.map(row => sameDelivery(entry, row) ? { ...row, state: 'cancelled', error: UNCONFIRMED_SEND } : row));
+      const reconciled = await tryReconcileAuthorizedRow(entry, current);
+      if (reconciled) {
+        logInfo(`input ${entry.id}: receipt timeout avoided — reconciled from verified session transcript (${reconciled.messageId})`);
+        await commit(current.map(row => row === entry ? reconciled : row));
+        return true;
+      }
+      const gate = activeReceiptProbe()?.id === entry.id && eligibleReceiptProbe(entry)
+        ? browserFailureDetail(error, suppliedDetail) : undefined;
+      if (gate) receiptProbe = null;
+      logWarn(`input ${entry.id}: native Send was clicked, but its receipt was not confirmed` + (gate ? ' (' + gate + ')' : ''));
+      await commit(current.map(row => sameDelivery(entry, row) ? { ...row, state: 'unconfirmed', error: UNCONFIRMED_SEND } : row));
       decisionWaiters.get(id)?.reject(new Error('goal_browser_send_failed: ' + UNCONFIRMED_SEND));
       decisionWaiters.delete(id);
       return true;
@@ -3470,7 +4071,7 @@ export function failBrowserInput(id: string, owner: string, error: string, detai
       // A scheduled browser message can be withdrawn by the page when a new
       // model turn begins after our authorization. This is positive no-send
       // evidence, so it may safely retry the same durable id once after idle.
-      const retry = (entry.notTakenRetries ?? 0) === 0 && (manualInput(entry) || !!entry.scheduled) && !entry.recovery && !entry.opening &&
+      const retry = !isGeminiNativeEdit(entry.edit) && (entry.notTakenRetries ?? 0) === 0 && (manualInput(entry) || !!entry.scheduled) && !entry.recovery && !entry.opening &&
         (!entry.attachments?.some(file => file.longText) || error === SEND_WITHDRAWN) &&
         entry.purpose !== 'decision' && !entry.lifetime;
       logWarn(`input ${entry.id}: ${error === SEND_WITHDRAWN ? 'the page withdrew the authorized Send before clicking it'
@@ -3696,7 +4297,7 @@ export async function requestBrowserDecision(text: string, signal: AbortSignal, 
         provider: decisionProvider,
         decisionSourceSessionId: options.sourceSessionId, lifetime: options.lifetime, purpose: 'decision', state: 'queued', owner: null,
         createdAt: Date.now(), conversationId: options.conversationId ?? null });
-      await commit(append(current, entry));
+      await commit(append(current, entry), {}, entry.id);
       return entry;
     });
     try { options.onAdmitted?.(queued); } catch { /* observation-only */ }

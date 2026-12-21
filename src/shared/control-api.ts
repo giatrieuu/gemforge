@@ -317,6 +317,8 @@ export interface ControlApiInput {
    * `pending`: not yet handed out.
    */
   delivery: 'sent' | 'not_sent' | 'unconfirmed' | 'pending';
+  /** Single-owner delivery lifecycle stage. */
+  lifecycle?: 'not_sent' | 'authorized' | 'awaiting_ack' | 'confirmed' | 'completed' | 'stopped' | 'cancelled_before_send' | 'unknown';
   mode: string;
   transportIntent: string | null;
   /** Filed by the app itself, such as a recovery pickup, rather than sent by a person or agent. */
@@ -329,6 +331,8 @@ export interface ControlApiInput {
   sendAuthorizedAt: number | null;
   requiresAuthorization: boolean;
   cancelledByUser: boolean;
+  cancelledAt?: number | null;
+  cancellationReason?: string | null;
   queueOrder: number | null;
   model: string | null;
   reasoningEffort: string | null;

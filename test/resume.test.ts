@@ -377,7 +377,7 @@ describe('one press, one transaction', () => {
     expect(again.body.prompt).toContain(`[[CLF-HANDOFF:${first.token}]]`);
     expect(first.prompt).toBe(nativeHandoffPrompt(first.token, false));
     expect(again.body.prompt).toBe(first.prompt);
-    expect(first.prompt).not.toContain('[[COS_CONTEXT:');
+    expect(first.prompt).not.toMatch(/\[\[(?:COS|GF)_CONTEXT:/);
 
     const claimed = await request('POST', '/compact', {
       body: { conversationId: CHAT_A, token: first.token, sourceAttempt: true }
@@ -546,7 +546,7 @@ describe('a brief longer than the app can type', () => {
     const text = (await redeem(commandId, 'page-long')).body.command.text as string;
 
     expect(text).toContain(brief);
-    expect(text).not.toContain('[[COS_CONTEXT:');
+    expect(text).not.toMatch(/\[\[(?:COS|GF)_CONTEXT:/);
     expect(text).not.toMatch(/middle of this brief.*left out/);
     expect(text.length).toBeLessThanOrEqual(MAX_CHATGPT_MESSAGE_CHARS);
     expect(text.length).toBeGreaterThan(MAX_CHATGPT_MESSAGE_CHARS - 100);

@@ -8,7 +8,7 @@ import * as logger from '../src/main/logger.js';
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0)) await close(); });
 async function setup(auth: (token: string) => Promise<boolean> = async token => token === 'paired', changed: () => void = () => undefined,
-  options: { quietReconnectMs?: number; summaryMs?: number } = {}) {
+  options: { quietReconnectMs?: number; summaryMs?: number; activityTargetsOnConnect?: () => readonly string[] } = {}) {
   const server = http.createServer();
   const bridge = attachBrowserWake(server, req => req.headers.origin === 'chrome-extension://test', auth, changed, options);
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -175,11 +175,14 @@ describe('authenticated wake-only browser transport', () => {
     let resolve!: (ok: boolean) => void;
     let entered!: () => void;
     const checking = new Promise<void>(done => { entered = done; });
-    const h = await setup(() => { entered(); return new Promise(done => { resolve = done; }); });
+    const targets = vi.fn(() => ['a501000000000001']);
+    const h = await setup(() => { entered(); return new Promise(done => { resolve = done; }); }, undefined,
+      { activityTargetsOnConnect: targets });
     const client = h.client(); await once(client, 'open');
     client.send('paired'); await checking;
     const closed = once(client, 'close'); h.bridge.revoke(); resolve(true); await closed;
     expect(client.readyState).toBe(WebSocket.CLOSED);
+    expect(targets).not.toHaveBeenCalled();
   });
 
   it('pushes wake-only activity hints scoped to a valid conversation or global without carrying state', async () => {
@@ -195,5 +198,46 @@ describe('authenticated wake-only browser transport', () => {
     const invalidFallback = once(client, 'message');
     wakeActivityWork('not valid');
     expect(String((await invalidFallback)[0])).toBe('activity');
+  });
+
+  it('recovers missed durable activity hints on the newly authenticated socket only', async () => {
+    const convA = 'a501000000000001';
+    const convB = 'a501000000000002';
+    const targets: string[] = [];
+    const currentTargets = vi.fn(() => targets);
+    const h = await setup(undefined, undefined, { activityTargetsOnConnect: currentTargets });
+    const old = h.client(); await once(old, 'open');
+    const oldReady = once(old, 'message'); old.send('paired');
+    expect(String((await oldReady)[0])).toBe('wake');
+    const readsBeforeReconnect = currentTargets.mock.calls.length;
+    const oldClosed = once(old, 'close'); old.close(); await oldClosed;
+    expect(h.bridge.connected()).toBe(false);
+
+    // Result became ready while there was nobody to receive the notification.
+    targets.push(convA, 'invalid target', convA, convB);
+    wakeActivityWork(convA);
+    const reconnected = h.client();
+    const frames: string[] = [];
+    reconnected.on('message', frame => frames.push(String(frame)));
+    await once(reconnected, 'open');
+    expect(currentTargets).toHaveBeenCalledTimes(readsBeforeReconnect);
+    expect(frames).toEqual([]);
+    reconnected.send('paired');
+    await vi.waitFor(() => expect(frames).toEqual(['wake', `activity:${convA}`, `activity:${convB}`]), { timeout: 1_000 });
+    expect(currentTargets).toHaveBeenCalledTimes(2);
+
+    // A second connection does not replay the initial hints to existing peers.
+    const second = h.client();
+    const secondFrames: string[] = [];
+    second.on('message', frame => secondFrames.push(String(frame)));
+    await once(second, 'open'); second.send('paired');
+    await vi.waitFor(() => expect(secondFrames).toEqual(frames), { timeout: 1_000 });
+    expect(frames).toEqual(['wake', `activity:${convA}`, `activity:${convB}`]);
+
+    const bad = h.client(); const badFrames: string[] = [];
+    bad.on('message', frame => badFrames.push(String(frame)));
+    await once(bad, 'open'); const denied = once(bad, 'close'); bad.send('wrong'); await denied;
+    expect(badFrames).toEqual([]);
+    expect(currentTargets).toHaveBeenCalledTimes(3);
   });
 });

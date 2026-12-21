@@ -283,7 +283,7 @@ export function unknownToolNote(surface: SurfaceId, unknown: readonly string[]):
 }
 
 export function codeModeHandler(
-  getTools: () => CodeModeTool[], invoke: (name: string, args: unknown, parent: CallContext) => Promise<ToolResult>,
+  getTools: () => CodeModeTool[], invoke: (name: string, args: unknown, parent: CallContext, childSignal?: AbortSignal) => Promise<ToolResult>,
   options: CodeModeHandlerOptions = {}
 ): (args: { code: string }) => Promise<ToolResult> {
   return ({ code }) => guard('exec', async () => {
@@ -329,14 +329,17 @@ export function codeModeHandler(
     const runtimeOptions: CodeModeOptions = {
       windowsDesktop: options.windowsDesktop,
       surface: options.surface,
-      ...(policy ? { allowedTools: policy.allowedTools } : {}),
+      ...(policy ? { allowedTools: policy.allowedTools, drainPendingMs: options.drainPendingMs ?? 1500, abortChildrenOnStop: options.abortChildrenOnStop ?? true } : {
+        ...(options.drainPendingMs !== undefined ? { drainPendingMs: options.drainPendingMs } : {}),
+        ...(options.abortChildrenOnStop !== undefined ? { abortChildrenOnStop: options.abortChildrenOnStop } : {})
+      }),
       signal,
       stepJournal,
       ...(options.onStepStart ? { onStepStart: options.onStepStart } : {}),
       ...(options.onStepEnd ? { onStepEnd: options.onStepEnd } : {})
     };
     const guardedInvoke = policy
-      ? async (name: string, args: unknown): Promise<ToolResult> => {
+      ? async (name: string, args: unknown, childSignal?: AbortSignal): Promise<ToolResult> => {
           const reason = await policy.validateChild(name, args);
           if (reason !== null) {
             return {
@@ -350,9 +353,9 @@ export function codeModeHandler(
             };
           }
           const extra = extraTools.get(name);
-          return extra ? extra.invoke(args, parent) : invoke(name, args, parent);
+          return extra ? extra.invoke(args, parent) : invoke(name, args, parent, childSignal);
         }
-      : (name: string, args: unknown) => invoke(name, args, parent);
+      : (name: string, args: unknown, childSignal?: AbortSignal) => invoke(name, args, parent, childSignal);
     const result = await runCodeMode(code, tools, guardedInvoke, CODE_MODE_LIMITS, runtimeOptions);
     const unknown = options.surface ? unknownToolReferences(code, tools.map(tool => tool.name)) : [];
     if (!unknown.length) return result;
@@ -365,7 +368,7 @@ export function codeModeHandler(
 }
 
 export function registerCodeMode(
-  reg: SurfaceRegistrar, invoke: (name: string, args: unknown, parent: CallContext) => Promise<ToolResult>,
+  reg: SurfaceRegistrar, invoke: (name: string, args: unknown, parent: CallContext, childSignal?: AbortSignal) => Promise<ToolResult>,
   options: CodeModeHandlerOptions = {}
 ): void {
   if (!canAddCodeMode(reg.descriptions())) return;

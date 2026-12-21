@@ -18,9 +18,11 @@ import { withManagedSkills } from '../skill-access.js';
 import { canAddCodeMode, CODE_MODE_INSTRUCTIONS } from './code-mode-tool.js';
 import { pluginManager } from '../plugins/manager.js';
 import { effectiveCapabilities, getConfig, MAX_MCP_INSTRUCTIONS_CHARS } from '../config.js';
+import { sharedProjectEvidenceEnabled } from '../context-engine.js';
 import { isGitRepository } from '../toolchain.js';
 import type { ToolContext } from './kernel.js';
 import { surfaceDefinition, type SurfaceId } from './surfaces.js';
+import { GPT_WORKER_FINAL_INSTRUCTION } from '../../shared/worker-brief.js';
 
 export function serverInstructions(
   ctx: ToolContext,
@@ -128,7 +130,10 @@ function coreInstructions(ctx: ToolContext, platform: NodeJS.Platform, skills: s
   ];
 
   if (caps.read || caps.browse || caps.metadata) lines.push(
-    'read batches paths, lists folders, expands globs and returns numbered text. Read whole files for orientation; otherwise use known regions. A start_line/end_line range applies to every file the call reads.',
+    'read batches paths, lists folders, expands globs and returns numbered text (use mode:"outline" for compact AST symbol spans before reading ranges). Read whole files for orientation; otherwise use known regions. A start_line/end_line range applies to every file the call reads.',
+  );
+  if (sharedProjectEvidenceEnabled(config) && caps.read && caps.search) lines.push(
+    'project_evidence retrieves bounded, ranked exact source ranges and direct dependencies in one call (pass intent: lookup/edit/inspect/debug/refactor; echo known_receipt only when prior evidence is still in this chat).'
   );
   if (caps.read) lines.push('view_image inspects a local image when visual evidence matters.');
   if (caps.command) {
@@ -167,7 +172,8 @@ function coreInstructions(ctx: ToolContext, platform: NodeJS.Platform, skills: s
     'Workers run on the saved worker defaults for model and reasoning_effort; those are set only when the user asks for a specific model or effort.',
     'A worker sees only what you send it. In spawn, put shared repository/folder instructions, constraints and validation requirements in context once; put the objective and assigned files in each task. Explicitly say what each worker may change. Do not repeat the shared context in every task.',
     'Use action=message to steer a worker; batch messages when sending several. Reports arrive only with tool results; they do not restart an idle prime. Use status once to collect pending reports before finalizing; do not repeatedly poll. If a report has not arrived, state that review is pending; do not claim delegated verification is complete before reading its report. Check findings and changes before relying on them.',
-    'Workers communicate with the prime, keep working while replies are pending, and use action=finish when done with RESULT / CHANGES / VALIDATION / BLOCKERS. A finished reusable worker sleeps and can be messaged again.'
+    'Workers communicate with the prime, keep working while replies are pending, and use action=finish when done with RESULT / CHANGES / VALIDATION / BLOCKERS. A finished reusable worker sleeps and can be messaged again.',
+    `For ChatGPT workers: ${GPT_WORKER_FINAL_INSTRUCTION}`
   );
   if (ctx.exposedFinishTool ?? config.ui.finishTool) lines.push(
     '',

@@ -58,10 +58,14 @@ import {
   observeSessionModel,
   conversationAttachment,
   createSession,
+  createObservedConversationSession,
+  deletedGeminiHistory,
   conversationWasSuperseded,
   endSession,
   findSessionByConversation,
   getSession,
+  stoppedGeminiAssistant,
+  geminiBranchArchive,
   readAsset,
   readEvents,
   readRecentEvents,
@@ -73,10 +77,11 @@ import {
   retractTurnStreamingMessages,
   rewriteUnattributedToolCalls,
   setSessionOrigin,
+  type MissingGeminiFinalProof,
   upsertMessageEvent,
   upsertNativeImageEvent,
   writeAsset,
-  writeOverflowText,
+  writeOverflowTextResult,
   writeTurnTrace
 } from './store.js';
 import {
@@ -93,6 +98,7 @@ import { editReplacement, replacedQuestion } from './edits.js';
 import { takeAutomaticReply } from './automatic-replies.js';
 import { noteRouteRequestSighted } from '../tunnel/route-settle.js';
 import { isChatBlocked } from './blocked-chats.js';
+import { isSessionRemoving } from './removal.js';
 
 interface LiveConversation {
   /** Recording-only workflow continuity, advanced solely by explicit continued turn ends. */
@@ -105,6 +111,8 @@ interface LiveConversation {
   turnQuestionAt?: number;
   conversationId: string;
   sessionId: string;
+  provider: ChatProvider;
+  startedAt: number;
   /** Durable local turn lifecycle only. Never used as MCP ownership evidence. */
   turnStartedAt: number | null;
   turnId: string | null;
@@ -273,11 +281,14 @@ export async function sessionForConversation(
   extensionOrigin = false,
   provider: ChatProvider = 'chatgpt'
 ): Promise<string | null> {
+  if (!recordingEnabled()) return null;
   if (!conversationId) return initializeSessionForConversation(conversationId, title, openingUserMessage, extensionOrigin, provider);
+  if (await deletedGeminiHistory(conversationId)) return null;
 
   const pending = sessionInitializations.get(conversationId);
   if (pending) {
     const sessionId = await pending;
+    if (sessionId && isSessionRemoving(sessionId)) return null;
     if (sessionId) {
       // A caller that arrived while initialization was in flight may carry evidence the first
       // caller did not yet have: command origin or the first authored user title. Apply both
@@ -292,6 +303,7 @@ export async function sessionForConversation(
   sessionInitializations.set(conversationId, initializing);
   try {
     const sessionId = await initializing;
+    if (sessionId && isSessionRemoving(sessionId)) return null;
     // noteChatOrigin() can race the find/create window too. Its pending entry is authoritative
     // and must be stamped before this first caller returns even if it arrived after the
     // initializer sampled pendingOrigins.
@@ -317,16 +329,17 @@ export async function sessionForConversation(
  */
 export async function restoreRecordedConversation(conversationId: string, pageObservedAt = Date.now()): Promise<string | null> {
   if (!recordingEnabled() || !conversationId) return null;
+  if (await deletedGeminiHistory(conversationId)) return null;
   const existing = conversations.get(conversationId);
   const known = existing ? await getSession(existing.sessionId) : await findSessionByConversation(conversationId);
-  if (!known) return null;
+  if (!known || isSessionRemoving(known.id)) return null;
   if (known.browserRecoveryDismissedAt !== undefined) {
     // A poll accepted before Close cannot undo a newer user decision after an await.
     if (pageObservedAt <= known.browserRecoveryDismissedAt) return null;
     await reopenSession(known.id, pageObservedAt);
   }
   if (existing) return existing.sessionId;
-  return sessionForConversation(conversationId);
+  return sessionForConversation(conversationId, undefined, undefined, false, known.provider);
 }
 
 /**
@@ -362,8 +375,10 @@ async function initializeSessionForConversation(
 ): Promise<string | null> {
   if (!recordingEnabled()) return null;
   if (!conversationId) return ensureUnattributedSession();
+  if (await deletedGeminiHistory(conversationId)) return null;
   const existing = conversations.get(conversationId);
   if (existing) {
+    if (isSessionRemoving(existing.sessionId)) return null;
     lastActiveSessionId = existing.sessionId;
     if (pendingOrigins.has(conversationId)) await applyOrigin(existing.sessionId, conversationId);
     await promoteGenericTitle(existing.sessionId, title, extensionOrigin);
@@ -410,15 +425,21 @@ async function initializeSessionForConversation(
   // A chat this app opened is named for the command that opened it. The alternative —
   // the first thing said in the chat — is this app's own bootstrap prompt.
   const origin = pendingOrigins.get(conversationId) ?? null;
-  const summary =
-    known ??
-    (await createSession({
+  if (known && isSessionRemoving(known.id)) return null;
+  let summary = known;
+  if (!summary) {
+    const admitted = await createObservedConversationSession(conversationId, {
       conversationId,
       title: origin && origin.kind !== 'desktop' ? await titleForOrigin(origin) : title,
       origin,
       provider: normalizeChatProvider(provider),
       titleSource: 'fallback'
-    }));
+    });
+    if (!admitted) return null;
+    summary = admitted.summary;
+    if (!admitted.created) known = summary;
+  }
+  if (isSessionRemoving(summary.id)) return null;
   if (origin && !known) pendingOrigins.delete(conversationId);
   // Reopening a chat that was closed earlier makes its session live again. Appending
   // to a session still stamped with an end time left the UI showing a finished session
@@ -453,9 +474,10 @@ async function initializeSessionForConversation(
   // id. If durable metadata no longer names A, this stale initializer must publish nothing and
   // return nothing; a later observation from A can then take the normal "new session" path
   // rather than resurrecting the moved session behind B's back.
+  if (isSessionRemoving(summary.id)) return null;
   if (known) {
     const current = await getSession(summary.id);
-    if (!current || current.conversationId !== conversationId) {
+    if (!current || current.conversationId !== conversationId || isSessionRemoving(summary.id)) {
       logInfo(
         `session ${summary.id} moved away from conversation ${conversationId} while that conversation was being restored; discarded stale live initialization`
       );
@@ -465,6 +487,8 @@ async function initializeSessionForConversation(
   conversations.set(conversationId, {
     conversationId,
     sessionId: summary.id,
+    provider: normalizeChatProvider(summary.provider),
+    startedAt: summary.startedAt,
     // A running turn survives an app/content-script restart. The durable log is the only
     // component that can still know the old document's generation id, so restore it here
     // and let /activity hand it back to the replacement content script.
@@ -498,7 +522,7 @@ async function initializeSessionForConversation(
     // No await follows this check before return, so a caller can never receive S from an
     // initializer that has already observed S belonging to B.
     const current = await getSession(summary.id);
-    if (!current || current.conversationId !== conversationId) {
+    if (!current || current.conversationId !== conversationId || isSessionRemoving(summary.id)) {
       const published = conversations.get(conversationId);
       if (published?.sessionId === summary.id) conversations.delete(conversationId);
       logInfo(
@@ -1259,15 +1283,14 @@ async function repairAttributionNow(affected?: ReadonlySet<string>): Promise<{ s
 
 // ---------------------------------------------------------------- helpers
 
-/**
- * Stores text for one event: bounded inline, complete in an asset when it overflows.
- *
- * `truncated` means "not all of it is on this line", never "the rest is gone" — the
- * whole redacted original goes next to the log and its id travels in the event, so the
- * exact arguments of an edit or the exact output of a build stay recoverable. The one
- * case where material really is lost is text beyond even the overflow limit, and then
- * the inline note says exactly that instead of implying a complete record.
- */
+const overflowFailureNotes = {
+  too_large: 'text size limit exceeded',
+  session_quota: 'session storage limit reached',
+  global_quota: 'global recording storage limit reached',
+  write_failed: 'storage write failed'
+} as const;
+
+/** A truncated inline preview is recoverable only when the full asset was saved. */
 async function storeText(
   sessionId: string,
   text: string,
@@ -1275,15 +1298,15 @@ async function storeText(
 ): Promise<StoredText> {
   const value = typeof text === 'string' ? text : String(text ?? '');
   if (value.length <= cap) return { text: value, truncated: false, chars: value.length };
-  const assetId = await writeOverflowText(sessionId, value);
-  const note = assetId
-    ? `\n…[${value.length - cap} more characters stored in full as ${assetId}]`
-    : `\n…[${value.length - cap} more characters were too large to store and are lost]`;
+  const overflow = await writeOverflowTextResult(sessionId, value);
+  const note = overflow.ok
+    ? `\n…[${value.length - cap} more characters stored in full as ${overflow.assetId}]`
+    : `\n…[${value.length - cap} more characters not saved: ${overflowFailureNotes[overflow.reason]}]`;
   return {
     text: `${value.slice(0, cap)}${note}`,
     truncated: true,
     chars: value.length,
-    ...(assetId ? { assetId } : {})
+    ...(overflow.ok ? { assetId: overflow.assetId } : {})
   };
 }
 
@@ -1419,6 +1442,7 @@ export interface RecordingContext {
   conversationId: string;
   sessionId: string;
   turnId: string;
+  provider: ChatProvider;
   lineage: RecordingLineage;
   cohort: Array<{ live: LiveConversation; lineage?: RecordingLineage }>;
 }
@@ -1430,29 +1454,92 @@ interface RecordingLineage {
   anchor?: RecordingContext;
 }
 
+/** In-memory receipt of an already-committed finish for a single proven ChatGPT worker turn
+ * whose provider workflow hid its HTTP x-request-id (#1752). Strictly scoped to
+ * `(conversationId, turnId, requestId)` so only an exact lost-result retry is idempotent,
+ * never a new turn or a call after Stop/restart. */
+const provenWorkerTurnFinishes = new Set<string>();
+const MAX_PROVEN_WORKER_TURN_FINISHES = 256;
+
+function provenTurnFinishKey(conversationId: string, turnId: string, requestId: string): string {
+  return `${conversationId}\u0000${turnId}\u0000${requestId}`;
+}
+
+export function noteProvenChatgptWorkerFinish(
+  conversationId: string,
+  turnId: string,
+  requestId: string
+): void {
+  if (!conversationId || !turnId || !requestId) return;
+  const key = provenTurnFinishKey(conversationId, turnId, requestId);
+  provenWorkerTurnFinishes.delete(key);
+  provenWorkerTurnFinishes.add(key);
+  while (provenWorkerTurnFinishes.size > MAX_PROVEN_WORKER_TURN_FINISHES) {
+    provenWorkerTurnFinishes.delete(provenWorkerTurnFinishes.keys().next().value!);
+  }
+}
+
+function pageRequestMatchesActiveTurn(
+  live: LiveConversation,
+  startedAt: number,
+  allowPostIngressPageProof: boolean
+): boolean {
+  const page = live.pageRequest;
+  if (!page || requestCorrelation(page.requestId)?.sessionId !== live.sessionId) return false;
+  if (!allowPostIngressPageProof && page.at > startedAt) return false;
+  if (page.turnId) return page.turnId === live.turnId;
+  // On a brand-new ChatGPT chat (including newly spawned workers), SSE `/f/conversation`
+  // emits `input_message.metadata.request_id` 1-4s BEFORE the DOM observes `turn_start`.
+  // Anchor freshness to the previous ended turn boundary (or session creation for turn 1)
+  // rather than `turnStartedAt`, so a prior completed turn's proof can never qualify while
+  // turn 1's genuine SSE proof is accepted cleanly.
+  const floorAt = live.endedTurn ? live.endedTurn.endedAt : Math.max(0, live.startedAt - 5_000);
+  if (page.at < floorAt) return false;
+  if (
+    page.createAt !== undefined &&
+    live.turnQuestionAt !== undefined &&
+    page.createAt < Math.min(live.turnQuestionAt, floorAt) - 5_000
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** #1752: ChatGPT can hide a tool workflow's id even from its response stream.
  * Capture the only observed response before work starts, anchored by fresh exact page proof
- * at its origin. Other chats, restored history and headerless/local clients cannot
- * manufacture this context. The caller still needs exact proof for workspace/inbox access. */
-export function captureRecordingContext(startedAt: number): RecordingContext | null {
+ * at its origin. Scoped to the caller's provider (remote HTTP MCP only originates from
+ * ChatGPT, never Gemini's in-process local bridge) so a Gemini Prime waiting on a barrier
+ * never creates false ambiguity for a single active ChatGPT worker. */
+export function captureRecordingContext(
+  startedAt: number,
+  options: { provider?: ChatProvider; allowPostIngressPageProof?: boolean } = {}
+): RecordingContext | null {
   if (!getConfig().multiAgent.allowUnattributedCalls || getConfig().multiAgent.strictChatAllowlist) return null;
-  const active = [...conversations.values()].filter(live => live.turnId && live.turnStartedAt !== null);
+  const providerFilter = options.provider;
+  const scopedConversations = [...conversations.values()].filter(
+    live => !providerFilter || live.provider === providerFilter
+  );
+  const active = scopedConversations.filter(live => live.turnId && live.turnStartedAt !== null);
   if (active.length !== 1) return null;
   const live = active[0]!;
-  if (isChatBlocked(live.conversationId) || live.turnStartedAt! > startedAt) return null;
+  if (isChatBlocked(live.conversationId)) return null;
+  if (!options.allowPostIngressPageProof && live.turnStartedAt! > startedAt) return null;
   const previous = live.recordingLineage?.anchor;
-  if (previous) {
+  if (previous && (!providerFilter || previous.provider === providerFilter)) {
     // A steering message can precede the very first tool and ChatGPT can change its
     // workflow ID. The explicit response lineage, not a prior tool call, owns placement.
     return recordingContextCurrent(previous) ? { ...previous, turnId: live.turnId! } : null;
   }
-  const page = live.pageRequest;
-  if (!page || (page.turnId ? page.turnId !== live.turnId : page.at < live.turnStartedAt! ||
-      (page.createAt !== undefined && (live.turnQuestionAt === undefined || page.createAt < live.turnQuestionAt))) ||
-      page.at > startedAt || requestCorrelation(page.requestId)?.sessionId !== live.sessionId) return null;
+  if (!pageRequestMatchesActiveTurn(live, startedAt, options.allowPostIngressPageProof === true)) return null;
   const lineage = live.recordingLineage ??= { turnId: live.turnId! };
-  const context = { conversationId: live.conversationId, sessionId: live.sessionId, turnId: live.turnId!, lineage,
-    cohort: [...conversations.values()].map(live => ({ live, lineage: live.recordingLineage })) };
+  const context: RecordingContext = {
+    conversationId: live.conversationId,
+    sessionId: live.sessionId,
+    turnId: live.turnId!,
+    provider: live.provider,
+    lineage,
+    cohort: scopedConversations.map(item => ({ live: item, lineage: item.recordingLineage }))
+  };
   lineage.anchor = context;
   logInfo(`request attribution: anchored recording context in ${live.conversationId}; page-proven continuous response`);
   return context;
@@ -1460,11 +1547,71 @@ export function captureRecordingContext(startedAt: number): RecordingContext | n
 
 export function recordingContextCurrent(context: RecordingContext | null | undefined): boolean {
   if (!context || !getConfig().multiAgent.allowUnattributedCalls || getConfig().multiAgent.strictChatAllowlist ||
-      isChatBlocked(context.conversationId) || context.cohort.length !== conversations.size) return false;
+      isChatBlocked(context.conversationId)) return false;
+  const scopedConversations = [...conversations.values()].filter(live => live.provider === context.provider);
+  if (context.cohort.length !== scopedConversations.length) return false;
   const owner = conversations.get(context.conversationId);
   return context.cohort.every(({ live, lineage }) => conversations.get(live.conversationId) === live && live.recordingLineage === lineage) &&
+    owner?.provider === context.provider &&
     owner?.recordingLineage === context.lineage && (owner.turnId === context.lineage.turnId ||
       (owner.turnId === null && owner.lastTurnOutcome === 'completed' && owner.endedTurn?.turnId === context.lineage.turnId));
+}
+
+export interface ProvenWorkerCandidate {
+  role: 'prime' | 'worker';
+  provider?: ChatProvider;
+  state: string;
+  generationFenced?: boolean;
+  finishReceiptId?: string | null;
+}
+
+/**
+ * Strictly fail-closed ownership resolution for a remote ChatGPT MCP call whose server-side
+ * workflow (`gpt-6-2-thinking-wm` / #1752) hid its HTTP `x-request-id` from the browser stream.
+ *
+ * Requires ALL of:
+ *   1. Valid non-empty HTTP `x-request-id` with NO conflicting exact correlation.
+ *   2. Strictly ONE (`=== 1`) active ChatGPT conversation on this host (never guesses among >= 2!).
+ *   3. Fresh authenticated extension page proof (`live.pageRequest` verified by `ownsDocument` +
+ *      `currentConversationDocument` + matching `sessionId`) belonging to THIS live turn.
+ *   4. Unbroken ChatGPT cohort, NOT stopped, NOT blocked, `strictChatAllowlist === false`.
+ *   5. Durably bound active ChatGPT worker (`role === 'worker'`, `provider === 'chatgpt'`,
+ *      `state === 'active'`, not fenced) — OR exact same `(conversationId, turnId, requestId)`
+ *      idempotent retry of an already-committed finish on this live turn.
+ */
+export function resolveProvenChatgptWorkerCaller(
+  requestId: string | null | undefined,
+  recordingContext: RecordingContext | null | undefined,
+  lookupWorker: (conversationId: string) => ProvenWorkerCandidate | null,
+  options: { isFinish?: boolean } = {}
+): { conversationId: string; sessionId: string; turnId: string } | null {
+  if (!requestId) return null;
+  if (requestCorrelation(requestId)) return null;
+  if (!getConfig().multiAgent.allowUnattributedCalls || getConfig().multiAgent.strictChatAllowlist) return null;
+  const ctx =
+    recordingContext && recordingContext.provider === 'chatgpt' && recordingContextCurrent(recordingContext)
+      ? recordingContext
+      : captureRecordingContext(Date.now(), { provider: 'chatgpt', allowPostIngressPageProof: true });
+  if (!ctx || ctx.provider !== 'chatgpt') return null;
+  const live = conversations.get(ctx.conversationId);
+  if (!live || live.provider !== 'chatgpt') return null;
+  // Must still be actively running THIS exact turn (never after Stop or turn_end!).
+  if (!live.turnId || live.turnId !== ctx.lineage.turnId || live.lastTurnOutcome === 'stopped') return null;
+  if (!pageRequestMatchesActiveTurn(live, Date.now(), true)) return null;
+  const worker = lookupWorker(ctx.conversationId);
+  if (!worker || worker.role !== 'worker' || normalizeChatProvider(worker.provider) !== 'chatgpt') return null;
+  if (worker.state === 'active' && worker.generationFenced !== true) {
+    return { conversationId: ctx.conversationId, sessionId: ctx.sessionId, turnId: live.turnId };
+  }
+  // Lost-result retry of finish on the exact same live turn and exact same requestId.
+  if (
+    options.isFinish === true &&
+    worker.finishReceiptId &&
+    provenWorkerTurnFinishes.has(provenTurnFinishKey(ctx.conversationId, live.turnId, requestId))
+  ) {
+    return { conversationId: ctx.conversationId, sessionId: ctx.sessionId, turnId: live.turnId };
+  }
+  return null;
 }
 
 function serializeRecording<T>(queues: Map<string, Promise<void>>, key: string, run: () => Promise<T>): Promise<T> {
@@ -1502,12 +1649,13 @@ export function recordToolCall(input: ToolCallInput): Promise<ToolCallRecord | n
   if (input.conversationId) {
     const live = conversations.get(input.conversationId);
     const correlation = input.requestId ? requestCorrelation(input.requestId) : null;
+    const exactMatch = Boolean(correlation && correlation.conversationId === input.conversationId);
     const target: Target = {
       conversationId: input.conversationId,
       sessionId:
         input.sessionId ??
-        (correlation?.conversationId === input.conversationId ? correlation.sessionId : null),
-      attribution: 'request_id',
+        (exactMatch ? correlation!.sessionId : null),
+      attribution: !input.requestId || exactMatch ? 'request_id' : 'generation',
       turnId: live?.turnId ?? null
     };
     if (input.providerSessionAnchor) {
@@ -2268,6 +2416,8 @@ export interface ChatObservation {
   authoredNow?: boolean;
   /** Exact native Send receipt emitted by the extension's MCP result producer. */
   mcpResult?: true;
+  /** Observation-only proof for an already completed Gemini turn missing its final. */
+  missingFinalRecovery?: MissingGeminiFinalProof;
   /** True only when the current page generation owns this assistant revision now. */
   activeNow?: boolean;
   text?: string;
@@ -2527,10 +2677,11 @@ export async function recordRequestEvidence(
   provider: ChatProvider = 'chatgpt'
 ): Promise<string | null> {
   if (!recordingEnabled()) return null;
+  if (await deletedGeminiHistory(conversationId)) return null;
   const lineage = !conversations.has(conversationId) ? await supersededLineage(conversationId) : null;
   const firstUser = observations.find((item) => item.kind === 'user_message' && item.messageId && item.text);
   const sessionId = lineage ?? await sessionForConversation(conversationId, observationTitle(observations), firstUser?.text, true, provider);
-  if (!sessionId) return null;
+  if (!sessionId || await deletedGeminiHistory(conversationId) || isSessionRemoving(sessionId)) return null;
   // Proof identifies even a retired caller; kernel/recorder attachment checks then refuse it
   // as superseded. Never turn an exact historical owner into anonymous executable authority.
   let storedOwner = false;
@@ -2649,6 +2800,7 @@ async function recordSupersededMessages(
           ...base,
           kind: 'user_message',
           message: await storeText(sessionId, item.text ?? '', MAX_USER_MESSAGE_CHARS),
+          ...(provider === 'gemini' && item.authoredNow === true ? { observedAuthored: true as const } : {}),
           ...(item.mcpResult === true ? { mcpResult: true as const } : {}),
           ...(conversationId ? { conversationId } : {}),
           ...(item.attachments?.length ? { attachments: item.attachments } : {}),
@@ -2703,10 +2855,12 @@ async function recordChatObservationsNow(
 }> {
   const activity: { meaningful: boolean; working: boolean; terminal: boolean; at?: number; startedAt?: number; endedTurnId?: string } = { meaningful: false, working: false, terminal: false };
   if (!recordingEnabled()) return { sessionId: null, stored: 0, activity, goalCandidates: [], acceptedTurnEnds: [] };
+  if (await deletedGeminiHistory(conversationId)) return { sessionId: null, stored: 0, activity, goalCandidates: [], acceptedTurnEnds: [] };
   if (!conversations.has(conversationId)) {
     const lineage = await supersededLineage(conversationId);
     if (lineage) {
-      const stored = await recordSupersededMessages(lineage, conversationId, observations, provider);
+      if (isSessionRemoving(lineage)) return { sessionId: null, stored: 0, activity, goalCandidates: [], acceptedTurnEnds: [] };
+      const stored = await recordSupersededMessages(lineage, conversationId, observations.filter(item => !item.missingFinalRecovery), provider);
       return { sessionId: lineage, stored, activity, goalCandidates: [], acceptedTurnEnds: [] };
     }
   }
@@ -2721,20 +2875,34 @@ async function recordChatObservationsNow(
   for (const item of observations) {
     if (!firstUser && item.kind === 'user_message') firstUser = item;
     if (item.kind === 'conversation_title') pageTitle = item;
-    if (item.kind === 'turn_start' && item.turnId) batchTurnStarts.set(item.turnId, item.time);
-    if (item.kind === 'turn_end' && item.turnId) {
-      explicitEnds.add(item.turnId);
-      if (item.outcome !== 'completed' && item.outcome !== 'stopped') batchUncertainEndId = item.turnId;
-    }
   }
-  const sessionId = await sessionForConversation(
+  const sessionId = observations.length > 0 && observations.every(item => item.missingFinalRecovery)
+    ? await restoreRecordedConversation(conversationId)
+    : await sessionForConversation(
     conversationId,
     pageTitle?.text?.trim() || observedUserTitle(firstUser?.text),
     firstUser?.messageId ? firstUser.text : undefined,
     true,
     provider
   );
-  if (!sessionId) return { sessionId: null, stored: 0, activity, goalCandidates: [], acceptedTurnEnds: [] };
+  if (!sessionId || isSessionRemoving(sessionId)) return { sessionId: null, stored: 0, activity, goalCandidates: [], acceptedTurnEnds: [] };
+  if (provider === 'gemini') {
+    const archive = await geminiBranchArchive(sessionId);
+    if (archive) {
+      // The historical native branch is read-only. A late scan of its known
+      // message or lifecycle IDs cannot restore activity, Goal eligibility or
+      // modify the old transcript. The original audit rows remain intact.
+      observations = observations.filter(item => !(item.messageId && archive.ids.has(item.messageId)) &&
+        !(item.turnId && archive.turns.has(item.turnId)));
+    }
+  }
+  for (const item of observations) {
+    if (item.kind === 'turn_start' && item.turnId) batchTurnStarts.set(item.turnId, item.time);
+    if (item.kind === 'turn_end' && item.turnId) {
+      explicitEnds.add(item.turnId);
+      if (item.outcome !== 'completed' && item.outcome !== 'stopped') batchUncertainEndId = item.turnId;
+    }
+  }
   const live = conversations.get(conversationId);
   let stored = 0;
   let recoveredGoalSeen = false;
@@ -2811,13 +2979,14 @@ async function recordChatObservationsNow(
           ...base,
           kind: 'user_message',
           message: await storeText(sessionId, item.text ?? '', MAX_USER_MESSAGE_CHARS),
+          ...(provider === 'gemini' && item.authoredNow === true ? { observedAuthored: true as const } : {}),
           ...(item.mcpResult === true ? { mcpResult: true as const } : {}),
           ...(item.attachments?.length ? { attachments: item.attachments } : {}),
           ...(item.reaction !== undefined ? { reaction: item.reaction } : {}),
           ...(item.model ? { model: item.model } : {}),
           ...(item.parentId ? { parentId: item.parentId } : {}),
-          ...(editReplacement(item.messageId) ? { replaces: editReplacement(item.messageId), replacesConfirmed: true as const }
-            : item.parentId && item.parentExact === true ? await replacedQuestion(sessionId, item.messageId, item.parentId) : {}),
+          ...(provider !== 'gemini' ? (editReplacement(item.messageId) ? { replaces: editReplacement(item.messageId), replacesConfirmed: true as const }
+            : item.parentId && item.parentExact === true ? await replacedQuestion(sessionId, item.messageId, item.parentId) : {}) : {}),
           ...(takeAutomaticReply(conversationId, item.text ?? '') ? { automatic: true as const } : {}),
           ...(conversationId ? { conversationId } : {}),
           messageId: item.messageId
@@ -2857,6 +3026,11 @@ async function recordChatObservationsNow(
       }
       case 'assistant_message': {
         if (!item.messageId) continue;
+        if (provider === 'gemini' && !agent && !item.missingFinalRecovery &&
+            await stoppedGeminiAssistant(sessionId, conversationId, item.turnId, item.messageId, item.providerMessageId)) continue;
+        if (item.missingFinalRecovery && (provider !== 'gemini' || !item.turnId || item.final !== true ||
+            item.state !== 'final' || item.activeNow === true || item.goalEligible === true ||
+            !item.text?.trim() || item.text.length > 256000 || isGeminiToolRequest(item.text))) continue;
         noteObservedTurnMeta(item.turnId, item.resolvedModel, item.resolvedEffort, true);
         const state = item.state ?? (item.final === true ? 'final' : 'streaming');
         // A reload can destroy the document-local generation id after this recorder already
@@ -2958,8 +3132,10 @@ async function recordChatObservationsNow(
             time: item.time,
             ...(item.docId ? { docId: item.docId } : {}),
             ...(item.docSeq !== undefined ? { docSeq: item.docSeq } : {})
-          }
+          },
+          ...(item.missingFinalRecovery ? { missingFinalRecovery: { ...item.missingFinalRecovery, conversationId } } : {})
         });
+        if (!written) continue;
         if (lateNoteOfEndedTurn && item.activeNow === true && written.contentChanged) {
           logInfo(`session recorder: ${conversationId} reported a message of turn ${item.turnId} after that turn ended; kept in history, not counted as new work`);
         }
@@ -3006,7 +3182,14 @@ async function recordChatObservationsNow(
           !(live?.turnStartedAt === null && (live.lastTurnOutcome === 'stopped' || live.lastTurnOutcome === 'completed'));
         const rejectedRetracted = written.event.kind === 'assistant_message' && written.event.retracted === true;
         const finishingTurn = canonicalTurn && sameLiveTurn ? activeLiveTurn : null;
-        if (!rejectedRetracted && state === 'final' && written.event.kind === 'assistant_message' && finishingTurn && recoverableTurns.has(finishingTurn) &&
+        // Gemini can publish its first exact native final in the same batch as
+        // the start. Still require the canonical owner and the complete-final
+        // proof below; tool requests are not terminal answers.
+        const sameBatchGeminiFinal = provider === 'gemini' && !geminiToolRequest &&
+          item.activeNow === true && item.final === true &&
+          written.event.kind === 'assistant_message' && !!written.event.providerMessageId;
+        if (!rejectedRetracted && state === 'final' && written.event.kind === 'assistant_message' && finishingTurn &&
+            (recoverableTurns.has(finishingTurn) || sameBatchGeminiFinal) &&
             !explicitEnds.has(finishingTurn)) {
           recoveredFinal = { turnId: finishingTurn, time: item.time,
             seq: written.event.finalContentSeq ?? written.event.origin ?? written.event.seq,
@@ -3255,7 +3438,7 @@ async function recordChatObservationsNow(
         // Anchor the response before closing it, even when no tool has run yet. Its next
         // continued turn may be the first place ChatGPT starts a hidden tool workflow.
         if (live?.turnId === item.turnId && item.outcome === 'completed' && item.continued === true) {
-          captureRecordingContext(Math.min(item.time, Date.now()));
+          captureRecordingContext(Math.min(item.time, Date.now()), { provider: live.provider });
         }
         // As above, durable journal state owns idempotency; in-memory state follows it.
         if (live) {
@@ -3320,7 +3503,8 @@ async function recordChatObservationsNow(
     const { turnId, time } = recoveredFinal;
     await appendEvent(sessionId, {
       time, source: 'extension', kind: 'turn_end', turnId, outcome: 'completed',
-      detail: 'recovered from a final assistant message after the ChatGPT page reloaded',
+      detail: provider === 'gemini' ? 'completed from the exact recorded Gemini final' :
+        'recovered from a final assistant message after the ChatGPT page reloaded',
       ...(agent ? { agent } : {})
     });
     const recoveredMeta = observedTurnMeta.get(turnId);
@@ -3621,6 +3805,8 @@ export function rebindConversation(sessionId: string, fromConversationId: string
   conversations.set(toConversationId, {
     conversationId: toConversationId,
     sessionId,
+    provider: previous?.provider ?? 'chatgpt',
+    startedAt: previous?.startedAt ?? Date.now(),
     turnStartedAt: null,
     turnId: null,
     openTurns: new Set<string>(),
@@ -3636,14 +3822,23 @@ export function rebindConversation(sessionId: string, fromConversationId: string
   notifyChanged(sessionId);
 }
 
+/** Wait for work already admitted before a durable Gemini deletion marker was published.
+ * New observations cannot create or attach history after that marker, so only these
+ * existing per-conversation queues need to drain before the folder is removed. */
+export async function settleDeletedGeminiObservations(conversationIds: readonly string[]): Promise<void> {
+  await Promise.allSettled(conversationIds.flatMap(conversationId => [
+    observationChains.get(conversationId), sessionInitializations.get(conversationId)
+  ].filter(pending => pending !== undefined)));
+}
+
 /**
  * Detaches a session from everything still pointing at it, before it is deleted.
  *
  * Deleting a session whose ChatGPT tab is still open used to leave the conversation
  * mapped to a folder that no longer existed, so the next observation from that tab
  * appended into nothing and recording for that chat silently stopped. Forgetting the
- * mapping means the next event starts a fresh session instead, which is the only
- * outcome that keeps recording alive.
+ * mapping lets an ordinary ChatGPT observation start a fresh session. Explicit
+ * Gemini removal has already retired its route at the durable admission boundary.
  */
 export function forgetSession(sessionId: string): string[] {
   const affected: string[] = [];
@@ -3655,7 +3850,7 @@ export function forgetSession(sessionId: string): string[] {
   if (unattributedSessionId === sessionId) unattributedSessionId = null;
   if (lastActiveSessionId === sessionId) lastActiveSessionId = null;
   if (affected.length > 0) {
-    logInfo(`session ${sessionId} deleted while live; ${affected.length} conversation(s) will start a new session`);
+    logInfo(`session ${sessionId} deleted while live; detached ${affected.length} conversation(s)`);
   }
   return affected;
 }
@@ -3673,6 +3868,7 @@ export function estimate(text: string): number {
 /** Test seam. */
 export function resetRecorderForTests(): void {
   resetCorrelationRegistryForTests();
+  provenWorkerTurnFinishes.clear();
   conversations.clear();
   observationChains.clear();
   sessionInitializations.clear();

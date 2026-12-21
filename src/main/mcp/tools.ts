@@ -106,10 +106,10 @@ function wireCodeMode(
     }
     return nested;
   };
-  registerCodeMode(registrar, (name, args, parent) => {
+  registerCodeMode(registrar, (name, args, parent, childSignal) => {
     // Reuse the same registration/validation/handler authority, memoized only while
     // getConfig() identity, caps, and approved roots remain identical across child calls.
-    return getNestedRegistrar(false).invokeNested(name, args, parent);
+    return getNestedRegistrar(false).invokeNested(name, args, parent, childSignal);
   }, {
     windowsDesktop: surface === 'desktop' && process.platform === 'win32',
     surface,

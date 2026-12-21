@@ -316,6 +316,8 @@ export interface BarrierHostHooks {
    * Fresh synchronous delivery-authority validation invoked immediately before `writeDurableNow`
    * AND immediately after `writeDurableNow` returns inside `armBarrierDeliveryIntentNow` (Gate FP-B / B3).
    */
+  /** Optional for standalone tests; production bridge pins the freshly admitted parent and exact lease. */
+  isCurrentProcessBarrierOwner?: (barrier: DurableWaitBarrierRecord) => boolean;
   isDeliveryAuthorityCurrent?: (barrier: DurableWaitBarrierRecord) => { ok: boolean; reason?: string };
   /** Returns whether all required authoritative durable stores are currently healthy (Gate FP-E1/E2). */
   isRequiredAuthoritativeStoresHealthy?: () => { ok: boolean; reason?: string };
@@ -419,9 +421,30 @@ export interface OperatorRecoveryBarrierItem {
 }
 
 const activeBarriers = new Map<string, DurableWaitBarrierRecord>();
+// This map is not serialized, restored, sent to Chrome, or populated by evidence/reproof.
+const processBarrierIds = new Map<string, string>();
+let barrierProcessEpoch = Object.freeze({});
+export function isCurrentProcessBarrier(barrier: DurableWaitBarrierRecord): boolean {
+  return processBarrierIds.get(barrier.key) === barrier.barrierId &&
+    hostHooks?.isCurrentProcessBarrierOwner?.(barrier) !== false;
+}
+function invalidateProcessBarriers(): void {
+  barrierProcessEpoch = Object.freeze({});
+  processBarrierIds.clear();
+}
+function pruneProcessBarriers(): void {
+  for (const [key, id] of processBarrierIds) {
+    if (activeBarriers.get(key)?.barrierId !== id) processBarrierIds.delete(key);
+  }
+}
 const pinnedPriorKeyRefCount = new Map<string, number>();
 const inFlightPriorKeyPins = new Map<string, string[]>();
-const barrierWatchers = new Map<string, () => void>();
+interface ResultWriteRetry {
+  barrierId: string;
+  assembled: BarrierAssembledResult;
+  delayMs: number;
+}
+const barrierWatchers = new Map<string, { detach: () => void; retry?: ResultWriteRetry }>();
 const barrierOpChains = new Map<string, Promise<void>>();
 let hostHooks: BarrierHostHooks | null = null;
 let durableWaitBarriersEnabled = true;
@@ -570,6 +593,13 @@ function extractPriorOutputForEnvelope(prior: BarrierPinnedPriorOutput): {
   name: string | null;
   ok: boolean;
   error?: string;
+  partial?: {
+    resultIncomplete: true;
+    includedChars: number;
+    overflowAttachmentId?: string;
+    totalChars?: number;
+    guidance: string;
+  };
   output: string;
 } {
   if (prior.status === 200 && isPlainObject(prior.body)) {
@@ -609,13 +639,37 @@ function extractPriorOutputForEnvelope(prior: BarrierPinnedPriorOutput): {
             ? 'tool_error'
             : undefined;
       const joined = parts.join('\n');
+      // Match geminiMcpReplyText / geminiMcpPartial for pinned predecessors.
+      // A scoped projection is not a contiguous prefix. Never infer a raw offset from it.
+      const scoped = result['contextMode'] === true;
+      let end = scoped ? joined.length : Math.min(joined.length, 512_000);
+      if (end < joined.length && /[\uD800-\uDBFF]/.test(joined[end - 1]!) && /[\uDC00-\uDFFF]/.test(joined[end]!)) end--;
+      const archive = isPlainObject(result['overflowDocument']) ? result['overflowDocument'] : null;
+      const attachmentId = archive?.['attachmentId'];
+      const totalChars = archive?.['totalChars'];
+      const longer = !scoped && typeof attachmentId === 'string' && typeof totalChars === 'number' &&
+        Number.isFinite(totalChars) && totalChars > end;
+      const incomplete = result['resultIncomplete'] === true ||
+        (!scoped && (result['content'].length > 100 || end < joined.length || longer));
+      const readable = longer && Number.isSafeInteger(totalChars) && totalChars >= joined.length &&
+        /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(attachmentId);
+      const continuation = readable
+        ? 'Read available archived text via core.read_session_document with ' +
+          JSON.stringify({ attachment_id: attachmentId, offset: end }) + '; follow nextOffset until null.'
+        : 'Check the recorded result in GemForge before drawing conclusions.';
       return {
         callId: prior.callId,
         surface: prior.surface ?? null,
         name: prior.name ?? null,
         ok: succeeded,
         ...(error ? { error } : {}),
-        output: result['contextMode'] === true ? joined : joined.slice(0, 512_000)
+        ...(incomplete ? { partial: {
+          resultIncomplete: true as const,
+          includedChars: end,
+          ...(readable ? { overflowAttachmentId: attachmentId, totalChars } : {}),
+          guidance: '[truncated] Do not rerun the tool. ' + continuation
+        } } : {}),
+        output: joined.slice(0, end)
       };
     }
   }
@@ -666,6 +720,7 @@ export function formatCanonicalBarrierDeliveryText(
       name: entry.name || null,
       ok: entry.ok === true,
       ...(entry.error ? { error: entry.error } : {}),
+      ...entry.partial,
       result: String(entry.output || '')
     };
     chunks.push(`${prefix}${JSON.stringify(payload)}${suffix}`);
@@ -918,6 +973,7 @@ function mutateBarrierTransaction<T>(
       for (const [entryKey, entryVal] of draftMap.entries()) {
         activeBarriers.set(entryKey, entryVal);
       }
+      pruneProcessBarriers();
       rebuildPinnedPriorKeyRefCount();
       plan.onCommitted?.();
       return plan.result;
@@ -927,6 +983,7 @@ function mutateBarrierTransaction<T>(
       for (const [entryKey, entryVal] of draftMap.entries()) {
         activeBarriers.set(entryKey, entryVal);
       }
+      pruneProcessBarriers();
       rebuildPinnedPriorKeyRefCount();
     }
     plan.onCommitted?.();
@@ -1010,6 +1067,15 @@ export function listActiveBarriers(): DurableWaitBarrierRecord[] {
   return [...activeBarriers.values()].map(b => structuredClone(b));
 }
 
+/** Notification targets only: never disclose result payloads or grant delivery authority. */
+export function readyBarrierActivityTargets(): string[] {
+  if (!isBarrierSidecarHealthy()) return [];
+  return [...new Set([...activeBarriers.values()]
+    .filter(barrier => barrier.phase === 'result_ready' && isCurrentProcessBarrier(barrier) &&
+      !barrier.tabDeliberatelyClosed && !barrier.cancelAmbiguous)
+    .map(barrier => barrier.conversationId))];
+}
+
 export function snapshotBarriers(now = Date.now()): DurableWaitBarrierSnapshot {
   return {
     version: MCP_BRIDGE_BARRIERS_SCHEMA_VERSION,
@@ -1085,10 +1151,10 @@ export function barrierRollbackQuiescenceStatus(): BarrierRollbackQuiescenceStat
 }
 
 function detachBarrierWatcher(key: string): void {
-  const detach = barrierWatchers.get(key);
-  if (detach) {
+  const watcher = barrierWatchers.get(key);
+  if (watcher) {
     barrierWatchers.delete(key);
-    detach();
+    watcher.detach();
   }
 }
 
@@ -1151,8 +1217,12 @@ function formatBarrierResult(
   const lines: string[] = [];
   if (barrier.prefixText) lines.push(barrier.prefixText);
 
-  const headerReason =
-    wakeReason === 'deadline_timeout'
+  // Restored waits can lose targets after admission. A transport wake is not a
+  // successful worker outcome; never tell Prime that an incomplete set settled.
+  const invalidTargets = evaluation?.reason === 'invalid_targets';
+  const headerReason = invalidTargets
+    ? `Worker wait incomplete. Unknown target(s): ${evaluation.missingTargets.join(', ')}. Check IDs for this run.`
+    : wakeReason === 'deadline_timeout'
       ? 'Wait barrier reached its deadline while workers were still running.'
       : wakeReason === 'feature_disabled_early_wake'
         ? 'Wait barrier ended early because durable suspend was disabled; workers continue running.'
@@ -1201,7 +1271,7 @@ function formatBarrierResult(
 
   return {
     ok: true,
-    wakeReason,
+    wakeReason: invalidTargets ? 'invalid_targets' : wakeReason,
     content: [{ type: 'text', text: bodyText }],
     structuredContent: {
       ...(barrier.prefixStructured ?? {}),
@@ -1209,7 +1279,12 @@ function formatBarrierResult(
       barrier_id: barrier.barrierId,
       run_id: barrier.primeRunId,
       mode: barrier.mode,
-      wake_reason: wakeReason,
+      wake_reason: invalidTargets ? 'invalid_targets' : wakeReason,
+      ...(invalidTargets ? {
+        ready: false, reason: 'invalid_targets',
+        missing_targets: evaluation.missingTargets,
+        urgent_workers: evaluation.urgentWorkers
+      } : {}),
       workers: evaluation?.workers ?? [],
       reports: peeked.map(m => ({ id: m.id, from: m.from, urgent: m.urgent === true, text: m.text }))
     },
@@ -1228,14 +1303,19 @@ function formatBarrierResult(
 async function transitionBarrierToResultReady(
   key: string,
   evaluation: BarrierEvaluationResult | null,
-  wakeReason: string
+  wakeReason: string,
+  retry?: ResultWriteRetry
 ): Promise<boolean> {
   return withBarrierOpFence(key, async () => {
     const barrier = activeBarriers.get(key);
-    if (!barrier || barrier.phase !== 'suspended') return false;
-    detachBarrierWatcher(key);
-    const assembled = formatBarrierResult(barrier, evaluation, wakeReason);
+    if (!barrier || barrier.phase !== 'suspended' || !isCurrentProcessBarrier(barrier)) return false;
+    // A delayed callback is valid only for its own watcher and barrier incarnation.
+    // A queued recheck must not bypass backoff or replace the prepared payload.
+    if (barrierWatchers.get(key)?.retry !== retry || (retry && retry.barrierId !== barrier.barrierId)) return false;
+    if (!retry) detachBarrierWatcher(key);
+    const assembled = retry?.assembled ?? formatBarrierResult(barrier, evaluation, wakeReason);
     if (
+      !retry &&
       hostHooks?.buildAuthorizedArchivedDelivery &&
       (!assembled.missingPinnedPriorBatchKeys || assembled.missingPinnedPriorBatchKeys.length === 0)
     ) {
@@ -1256,7 +1336,8 @@ async function transitionBarrierToResultReady(
     try {
       const txResult = await mutateBarrierTransaction('result_ready', (draftMap, now) => {
         const target = draftMap.get(key);
-        if (!target || target.phase !== 'suspended') {
+        if (!target || target.barrierId !== barrier.barrierId || target.phase !== 'suspended' ||
+            !isCurrentProcessBarrier(target)) {
           return { write: false, result: false };
         }
         target.phase = 'result_ready';
@@ -1267,19 +1348,28 @@ async function transitionBarrierToResultReady(
       committed = txResult === true;
     } catch (err) {
       logWarn(`barrier: failed to persist result_ready for ${barrier.barrierId}: ${err instanceof Error ? err.message : String(err)}`);
-      // Re-attach watcher listeners & deadline WITHOUT synchronous recheck so a failing disk never spins.
-      const stillSuspended = activeBarriers.get(key);
-      if (stillSuspended && stillSuspended.phase === 'suspended') {
-        attachBarrierWatcher(key, true);
+      // Retry only the local write, not the worker, archive, or provider. The failed
+      // sidecar makes inbox peeks unavailable; rebuilding now could lose the report.
+      const live = activeBarriers.get(key);
+      if (live?.barrierId === barrier.barrierId && live.phase === 'suspended') {
+        detachBarrierWatcher(key);
+        const delayMs = Math.min(30_000, (retry?.delayMs ?? 125) * 2);
+        const next: ResultWriteRetry = { barrierId: barrier.barrierId, assembled, delayMs };
+        const timer = setTimeout(() => {
+          void transitionBarrierToResultReady(key, null, assembled.wakeReason, next);
+        }, delayMs);
+        timer.unref?.();
+        barrierWatchers.set(key, { detach: () => clearTimeout(timer), retry: next });
       }
       return false;
     }
     if (!committed) return false;
+    detachBarrierWatcher(key);
     const updated = activeBarriers.get(key);
     if (updated) {
       hostHooks?.onBarrierChanged?.(updated.conversationId);
       // Notification-only wake hint — NEVER grants delivery authority.
-      if (!updated.tabDeliberatelyClosed) {
+      if (!updated.tabDeliberatelyClosed && isCurrentProcessBarrier(updated)) {
         hostHooks?.wakeBrowser(updated.conversationId);
       }
     }
@@ -1290,7 +1380,7 @@ async function transitionBarrierToResultReady(
 /** Triggers immediate evaluation on all active suspended barrier watchers (e.g. after a bridge tool call finishes). */
 export function recheckSuspendedBarriers(): void {
   for (const barrier of [...activeBarriers.values()]) {
-    if (barrier.phase !== 'suspended') continue;
+    if (barrier.phase !== 'suspended' || barrierWatchers.get(barrier.key)?.retry) continue;
     attachBarrierWatcher(barrier.key);
   }
 }
@@ -1301,7 +1391,7 @@ export function recheckSuspendedBarriers(): void {
 function attachBarrierWatcher(key: string, skipInitialCheck = false): void {
   detachBarrierWatcher(key);
   const barrier = activeBarriers.get(key);
-  if (!barrier || barrier.phase !== 'suspended') return;
+  if (!barrier || barrier.phase !== 'suspended' || !isCurrentProcessBarrier(barrier)) return;
 
   let closed = false;
   let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1352,12 +1442,15 @@ function attachBarrierWatcher(key: string, skipInitialCheck = false): void {
       cleanup();
       return;
     }
+    const evaluation = evaluateCurrent(current);
     if (Date.now() >= current.deadlineAt) {
-      const evalSnap = evaluateCurrent(current);
-      triggerReady(evalSnap, 'deadline_timeout');
+      triggerReady(evaluation, evaluation.reason === 'waiting' ? 'deadline_timeout' : evaluation.reason);
       return;
     }
-    const evaluation = evaluateCurrent(current);
+    if (evaluation.reason === 'invalid_targets') {
+      triggerReady(evaluation, evaluation.reason);
+      return;
+    }
     if (!evaluation.ready) {
       if (coalesceTimer !== null) {
         clearTimeout(coalesceTimer);
@@ -1381,7 +1474,7 @@ function attachBarrierWatcher(key: string, skipInitialCheck = false): void {
         const latestBarrier = activeBarriers.get(key);
         if (!latestBarrier || latestBarrier.phase !== 'suspended') return;
         const recheck = evaluateCurrent(latestBarrier);
-        if (recheck.ready) {
+        if (recheck.ready || recheck.reason === 'invalid_targets') {
           triggerReady(recheck, recheck.reason);
         }
       }, current.coalesceMs);
@@ -1400,11 +1493,11 @@ function attachBarrierWatcher(key: string, skipInitialCheck = false): void {
     const current = activeBarriers.get(key);
     if (!current || current.phase !== 'suspended') return;
     const evalSnap = evaluateCurrent(current);
-    triggerReady(evalSnap, 'deadline_timeout');
+    triggerReady(evalSnap, evalSnap.reason === 'waiting' ? 'deadline_timeout' : evalSnap.reason);
   }, remainingMs);
   deadlineTimer.unref?.();
 
-  barrierWatchers.set(key, cleanup);
+  barrierWatchers.set(key, { detach: cleanup });
   // Subscribe-then-recheck: catch workers that finished between tool execution and subscribe!
   if (!skipInitialCheck) check();
 }
@@ -1434,6 +1527,7 @@ export async function persistSuspendedBarrier(
       return { ok: false, error: 'durable_wait_barriers_disabled' };
     }
     const now = input.now ?? Date.now();
+    const admissionEpoch = barrierProcessEpoch;
     const workerGenerations: Record<string, BarrierWorkerGenerationRef> = {};
     for (const target of input.targets) {
       workerGenerations[target] = {
@@ -1485,7 +1579,7 @@ export async function persistSuspendedBarrier(
       coalesceMs: Math.max(0, Math.min(5_000, Math.floor(input.coalesceMs))),
       phase: 'suspended',
       createdAt: now,
-      deadlineAt: Math.min(now + MAX_BARRIER_TIMEOUT_MS, Math.max(now + 100, input.deadlineAt)),
+      deadlineAt: Math.min(now + MAX_BARRIER_TIMEOUT_MS, input.deadlineAt),
       updatedAt: now,
       pinnedPriorBatchKeys: [...new Set(input.pinnedPriorBatchKeys)],
       ...(input.prefixText ? { prefixText: input.prefixText } : {}),
@@ -1511,6 +1605,13 @@ export async function persistSuspendedBarrier(
           if (!durableWaitBarriersEnabled) {
             return { write: false, result: { ok: false, error: 'durable_wait_barriers_disabled' } };
           }
+          if (admissionEpoch !== barrierProcessEpoch ||
+              hostHooks?.isCurrentProcessBarrierOwner?.(record) === false) {
+            return { write: false, result: { ok: false, error: 'barrier_delivery_authority_revoked' } };
+          }
+          if (draftMap.has(record.key)) {
+            return { write: false, result: { ok: false, error: 'barrier_parent_already_present' } };
+          }
           let liveWaitCount = 0;
           for (const existing of draftMap.values()) {
             if (existing.phase === 'awaiting_consumption') continue;
@@ -1527,6 +1628,8 @@ export async function persistSuspendedBarrier(
             write: true,
             result: { ok: true, barrier: structuredClone(record) },
             onCommitted: () => {
+              if (admissionEpoch !== barrierProcessEpoch) return;
+              processBarrierIds.set(record.key, record.barrierId);
               attachBarrierWatcher(record.key);
             }
           };
@@ -1588,6 +1691,9 @@ export async function claimBarrierForDeliveryNow(input: {
     if (barrier.phase !== 'result_ready' || !barrier.resultPayload) {
       return { ok: false, reason: `barrier_not_ready_${barrier.phase}`, phase: barrier.phase };
     }
+    if (!isCurrentProcessBarrier(barrier)) {
+      return { ok: false, reason: 'barrier_delivery_held_after_restart', phase: barrier.phase };
+    }
     if (input.document && !documentsMatchExact(input.document, barrier.document)) {
       return { ok: false, reason: 'document_provenance_mismatch', phase: barrier.phase };
     }
@@ -1619,6 +1725,8 @@ export async function reproveBarrierDocumentNow(input: {
   document: BarrierDocumentProvenance;
   sourceAssistantTurn?: BarrierSourceAssistantTurn;
   expectedDocument?: BarrierDocumentProvenance;
+  // Strict result-delivery reproof uses a source-pair CAS as well as document CAS.
+  expectedSourceAssistantTurn?: Pick<BarrierSourceAssistantTurn, 'messageId' | 'turnId'>;
   now?: number;
 }): Promise<{ ok: true; barrier: DurableWaitBarrierRecord } | { ok: false; reason: string }> {
   const initial = getBarrierById(input.barrierId);
@@ -1636,6 +1744,10 @@ export async function reproveBarrierDocumentNow(input: {
     if (barrier.slotGeneration !== null && input.slotGeneration !== barrier.slotGeneration) {
       return { ok: false, reason: 'gemini_slot_revoked' };
     }
+    if (!isCurrentProcessBarrier(barrier) || barrier.tabDeliberatelyClosed ||
+        barrier.cancelAmbiguous || barrier.deliveryReceipt) {
+      return { ok: false, reason: 'barrier_reproof_stale' };
+    }
     if (input.expectedDocument && !documentsMatchExact(input.expectedDocument, barrier.document)) {
       return { ok: false, reason: 'document_provenance_mismatch' };
     }
@@ -1645,12 +1757,24 @@ export async function reproveBarrierDocumentNow(input: {
     if (barrier.phase !== 'suspended' && barrier.phase !== 'result_ready') {
       return { ok: false, reason: `invalid_phase_${barrier.phase}` };
     }
+    const strictExpected = input.expectedSourceAssistantTurn;
+    const strictCurrent = (target: DurableWaitBarrierRecord): boolean => target.barrierId === input.barrierId &&
+      isCurrentProcessBarrier(target) && !target.tabDeliberatelyClosed &&
+      !target.cancelAmbiguous && !target.deliveryReceipt && isBarrierSidecarHealthy() &&
+      (!input.expectedDocument || documentsMatchExact(input.expectedDocument, target.document)) && (!strictExpected || (
+      Boolean(input.expectedDocument && documentsMatchExact(input.expectedDocument, target.document)) &&
+      target.sourceAssistantTurn.messageId === strictExpected.messageId &&
+      target.sourceAssistantTurn.turnId === strictExpected.turnId &&
+      target.phase === 'result_ready' && !target.tabDeliberatelyClosed && !target.cancelAmbiguous && !target.deliveryReceipt &&
+      isBarrierSidecarHealthy() && hostHooks?.isDeliveryAuthorityCurrent?.(target)?.ok === true
+    ));
+    if (!strictCurrent(barrier)) return { ok: false, reason: 'barrier_reproof_stale' };
     try {
       const updated = await mutateBarrierTransaction<DurableWaitBarrierRecord | null>(
         'reprove_document',
         (draftMap, txNow) => {
           const target = draftMap.get(initial.key);
-          if (!target || (target.phase !== 'suspended' && target.phase !== 'result_ready')) {
+          if (!target || (target.phase !== 'suspended' && target.phase !== 'result_ready') || !strictCurrent(target)) {
             return { write: false, result: null };
           }
           target.document = structuredClone(input.document);
@@ -1711,6 +1835,9 @@ export async function armBarrierDeliveryIntentNow(
     }
     if (barrier.slotGeneration !== null && input.slotGeneration !== barrier.slotGeneration) {
       return { authorized: false, reason: 'gemini_slot_revoked' };
+    }
+    if (!isCurrentProcessBarrier(barrier)) {
+      return { authorized: false, reason: 'barrier_delivery_held_after_restart' };
     }
     // R2.1 / FC-05 / P0-2: Never silently overwrite `barrier.document`.
     // Legitimate document reproof happens ONLY via `reproveBarrierDocumentNow()` (`/gemini/reprove-turn`).
@@ -1832,6 +1959,7 @@ export async function armBarrierDeliveryIntentNow(
     }
 
     // Fast pre-check before queueing transaction.
+    if (!isCurrentProcessBarrier(barrier)) return { authorized: false, reason: 'barrier_delivery_held_after_restart' };
     const fastAuth = hostHooks?.isDeliveryAuthorityCurrent?.(barrier);
     if (fastAuth && !fastAuth.ok) {
       return { authorized: false, reason: fastAuth.reason ?? 'delivery_authority_revoked' };
@@ -1862,6 +1990,9 @@ export async function armBarrierDeliveryIntentNow(
             return { write: false, result: { authorized: false, reason: 'result_revision_mismatch' } };
           }
           // Gate FP-B (B3) Step 1: Synchronous fresh authority check IMMEDIATELY before `writeDurableNow`.
+          if (!isCurrentProcessBarrier(target)) {
+            return { write: false, result: { authorized: false, reason: 'barrier_delivery_held_after_restart' } };
+          }
           const preWriteAuth = hostHooks?.isDeliveryAuthorityCurrent?.(target);
           if (preWriteAuth && !preWriteAuth.ok) {
             return {
@@ -1900,7 +2031,9 @@ export async function armBarrierDeliveryIntentNow(
     }
 
     // Gate FP-B (B3) Step 2: Synchronous post-write authority revalidation with ZERO intervening async gap!
-    const postWriteAuth = hostHooks?.isDeliveryAuthorityCurrent?.(txRes.barrier);
+    const postWriteAuth = !isCurrentProcessBarrier(txRes.barrier)
+      ? { ok: false, reason: 'barrier_delivery_held_after_restart' }
+      : hostHooks?.isDeliveryAuthorityCurrent?.(txRes.barrier);
     if (postWriteAuth && !postWriteAuth.ok) {
       const revokeReason = postWriteAuth.reason ?? 'delivery_authority_revoked';
       // Gate FP-B (B3) Step 3: NEVER call public `abortBarrierDeliveryPreClickNow` or `cancelBarrierForConversationNow`
@@ -2550,12 +2683,56 @@ async function cancelBarrierUnlocked(
   reason: string,
   options?: { allowDismissUnknown?: boolean; ownerCurrent?: () => boolean }
 ): Promise<{ cancelled: boolean; barrierId?: string; preservedReports: number; blockedByPhase?: DurableBarrierPhase }> {
+  const admissionEpoch = barrierProcessEpoch;
   if (options?.ownerCurrent && !options.ownerCurrent()) {
     return { cancelled: false, preservedReports: 0 };
   }
   const barrier = activeBarriers.get(key);
   if (!barrier || barrier.conversationId !== conversationId) {
     return { cancelled: false, preservedReports: 0 };
+  }
+  const expectedBarrierId = barrier.barrierId;
+  const isExplicitUnknownDismiss =
+    options?.allowDismissUnknown === true && barrier.phase === 'delivery_unknown';
+  // Before committing parent completion, full current-process ownership (including live parent
+  // lease ownership via `isCurrentProcessBarrier`) MUST hold.
+  const preCommitOwnershipStillCurrent = (
+    candidate: DurableWaitBarrierRecord | undefined
+  ): boolean =>
+    Boolean(
+      candidate &&
+      candidate.conversationId === conversationId &&
+      candidate.barrierId === expectedBarrierId &&
+      admissionEpoch === barrierProcessEpoch &&
+      (!options?.ownerCurrent || options.ownerCurrent()) &&
+      (isExplicitUnknownDismiss || isCurrentProcessBarrier(candidate))
+    );
+  // After `commitParentCompleted` has transitioned parent `admitted -> completed`,
+  // `hostHooks.isCurrentProcessBarrierOwner` intentionally sees `parent.state !== 'admitted'`,
+  // so post-commit sidecar cleanup verifies the exact same process epoch, barrier incarnation,
+  // process ownership map entry, and caller `ownerCurrent()` guard.
+  const postCommitOwnershipStillCurrent = (
+    candidate: DurableWaitBarrierRecord | undefined
+  ): boolean =>
+    Boolean(
+      candidate &&
+      candidate.conversationId === conversationId &&
+      candidate.barrierId === expectedBarrierId &&
+      admissionEpoch === barrierProcessEpoch &&
+      (!options?.ownerCurrent || options.ownerCurrent()) &&
+      (isExplicitUnknownDismiss || processBarrierIds.get(candidate.key) === expectedBarrierId)
+    );
+  // Shared current-process ownership fence BEFORE any mutation, watcher detach, or parent
+  // cancellation commit: restored pre-restart barriers (including `result_ready` and `suspended`)
+  // MUST remain completely immobile across `user_interjection`, `stop`, `compact_handoff`,
+  // `cancel_wait`, and `cancel_delivery`, preserving all unconsumed report references untouched.
+  if (!preCommitOwnershipStillCurrent(barrier)) {
+    return {
+      cancelled: false,
+      barrierId: barrier.barrierId,
+      preservedReports: barrier.resultPayload?.peekedMessageIds.length ?? 0,
+      blockedByPhase: barrier.phase
+    };
   }
   if (barrier.phase === 'awaiting_consumption') {
     return {
@@ -2573,7 +2750,9 @@ async function cancelBarrierUnlocked(
     if (barrier.cancelAmbiguous !== true) {
       await mutateBarrierTransaction('delivery_unknown', (draftMap, txNow) => {
         const target = draftMap.get(barrier.key);
-        if (!target || target.phase !== 'delivery_unknown') return { write: false, result: false };
+        if (!target || target.phase !== 'delivery_unknown' || !preCommitOwnershipStillCurrent(target)) {
+          return { write: false, result: false };
+        }
         target.cancelAmbiguous = true;
         if (!target.unknownReason) {
           target.unknownReason = `cancelled_during_delivery_unknown:${kind}`.slice(0, 160);
@@ -2588,7 +2767,7 @@ async function cancelBarrierUnlocked(
         };
       }).catch(() => {
         const live = activeBarriers.get(barrier.key);
-        if (live && live.phase === 'delivery_unknown') {
+        if (live && live.phase === 'delivery_unknown' && preCommitOwnershipStillCurrent(live)) {
           live.cancelAmbiguous = true;
           live.updatedAt = Date.now();
         }
@@ -2615,7 +2794,7 @@ async function cancelBarrierUnlocked(
       );
       if (!marked) {
         const live = activeBarriers.get(barrier.key);
-        if (live && live.phase === 'delivery_intent') {
+        if (live && live.phase === 'delivery_intent' && preCommitOwnershipStillCurrent(live)) {
           live.phase = 'delivery_unknown';
           live.cancelAmbiguous = true;
           live.unknownReason = `cancelled_during_delivery_intent:${kind}`.slice(0, 160);
@@ -2631,7 +2810,7 @@ async function cancelBarrierUnlocked(
     };
   }
 
-  // Cancels BOTH `suspended` and `result_ready` cleanly for user_interjection/cancel_wait/cancel_delivery/stop/compact_handoff!
+  // Cancels BOTH `suspended` and `result_ready` cleanly for current-process barriers only.
   detachBarrierWatcher(barrier.key);
   const preservedReports = barrier.resultPayload?.peekedMessageIds.length ?? 0;
   const completedResponse = {
@@ -2656,7 +2835,7 @@ async function cancelBarrierUnlocked(
         // so any subsequent Delivery Arm MUST return `authorized: false` (409), even if sidecar write also fails!
         await mutateBarrierTransaction('delivery_unknown', (draftMap, txNow) => {
           const target = draftMap.get(barrier.key);
-          if (!target) return { write: false, result: false };
+          if (!target || !postCommitOwnershipStillCurrent(target)) return { write: false, result: false };
           target.phase = 'delivery_unknown';
           target.cancelAmbiguous = true;
           target.unknownReason = `cancel_parent_commit_ambiguous:${kind}`.slice(0, 160);
@@ -2664,7 +2843,7 @@ async function cancelBarrierUnlocked(
           return { write: true, result: true };
         }).catch(() => {
           const live = activeBarriers.get(barrier.key);
-          if (live) {
+          if (live && postCommitOwnershipStillCurrent(live)) {
             live.phase = 'delivery_unknown';
             live.cancelAmbiguous = true;
             live.unknownReason = `cancel_parent_commit_ambiguous:${kind}`.slice(0, 160);
@@ -2687,7 +2866,7 @@ async function cancelBarrierUnlocked(
         (parentResult.conflict === true || !hostHooks.hasAdmittedParentRecord(barrier.key));
       if (!parentAlreadyTerminal) {
         const stillSuspended = activeBarriers.get(barrier.key);
-        if (stillSuspended && stillSuspended.phase === 'suspended') {
+        if (stillSuspended && stillSuspended.phase === 'suspended' && preCommitOwnershipStillCurrent(stillSuspended)) {
           attachBarrierWatcher(barrier.key, true);
         }
         return { cancelled: false, barrierId: barrier.barrierId, preservedReports };
@@ -2714,7 +2893,7 @@ async function cancelBarrierUnlocked(
         try {
           await mutateBarrierTransaction('awaiting_consumption', (draftMap, txNow) => {
             const target = draftMap.get(barrier.key);
-            if (!target) return { write: false, result: false };
+            if (!target || !postCommitOwnershipStillCurrent(target)) return { write: false, result: false };
             target.phase = 'awaiting_consumption';
             target.deliveredReportIds = [...witnessDeliveredIds];
             delete target.deliveryReceipt;
@@ -2730,7 +2909,7 @@ async function cancelBarrierUnlocked(
             }`
           );
           const live = activeBarriers.get(barrier.key);
-          if (live) {
+          if (live && postCommitOwnershipStillCurrent(live)) {
             live.phase = 'awaiting_consumption';
             live.deliveredReportIds = [...witnessDeliveredIds];
             delete live.deliveryReceipt;
@@ -2750,17 +2929,17 @@ async function cancelBarrierUnlocked(
     }
   }
 
-  if (options?.ownerCurrent && !options.ownerCurrent()) {
+  if (!postCommitOwnershipStillCurrent(activeBarriers.get(barrier.key))) {
     return { cancelled: false, barrierId: barrier.barrierId, preservedReports };
   }
   try {
     const deleted = await mutateBarrierTransaction('cancellation', (draftMap) => {
-      if (options?.ownerCurrent && !options.ownerCurrent()) return { write: false, result: false };
-      if (!draftMap.has(barrier.key)) return { write: false, result: false };
+      const target = draftMap.get(barrier.key);
+      if (!target || !postCommitOwnershipStillCurrent(target)) return { write: false, result: false };
       draftMap.delete(barrier.key);
       return { write: true, result: true };
     });
-    if (!deleted && options?.ownerCurrent && !options.ownerCurrent()) {
+    if (!deleted && !postCommitOwnershipStillCurrent(activeBarriers.get(barrier.key))) {
       return { cancelled: false, barrierId: barrier.barrierId, preservedReports };
     }
   } catch (err) {
@@ -2783,6 +2962,16 @@ export async function cancelBarrierForConversationNow(
   if (options?.ownerCurrent && !options.ownerCurrent()) return { cancelled: false, preservedReports: 0 };
   const initial = getBarrierForConversation(conversationId);
   if (!initial) return { cancelled: false, preservedReports: 0 };
+  const isExplicitUnknownDismiss =
+    options?.allowDismissUnknown === true && initial.phase === 'delivery_unknown';
+  if (!isExplicitUnknownDismiss && !isCurrentProcessBarrier(initial)) {
+    return {
+      cancelled: false,
+      barrierId: initial.barrierId,
+      preservedReports: initial.resultPayload?.peekedMessageIds.length ?? 0,
+      blockedByPhase: initial.phase
+    };
+  }
   return withBarrierOpFence(initial.key, () =>
     cancelBarrierUnlocked(initial.key, conversationId, kind, reason, options)
   );
@@ -2998,6 +3187,10 @@ export async function noteBarrierTabLifecycle(
     await mutateBarrierTransaction(`tab_${event}`, (draftMap, txNow) => {
       const target = draftMap.get(initial.key);
       if (!target) return { write: false, result: undefined };
+      // Restored pre-restart barriers must remain immobile on disk as well as in delivery.
+      if ((target.phase === 'suspended' || target.phase === 'result_ready') && !isCurrentProcessBarrier(target)) {
+        return { write: false, result: undefined };
+      }
       if (event === 'deliberate_close') {
         target.tabDeliberatelyClosed = true;
         target.tabDiscarded = false;
@@ -3027,7 +3220,7 @@ export async function setDurableWaitBarriersEnabled(enabled: boolean): Promise<v
     await barrierWriteChain.catch(() => undefined);
     if (durableWaitBarriersEnabled) return;
     const suspendedKeys = [...activeBarriers.values()]
-      .filter(b => b.phase === 'suspended')
+      .filter(b => b.phase === 'suspended' && isCurrentProcessBarrier(b))
       .map(b => b.key);
     if (suspendedKeys.length === 0) break;
     for (const key of suspendedKeys) {
@@ -3103,6 +3296,8 @@ export async function reconcileBarriersWithParentLedger(
   >,
   options?: { deferWatchers?: boolean; parentStoreAbsentEmpty?: boolean }
 ): Promise<Set<string>> {
+  // A disk observation is never a fresh grant. Invalidate queued admissions before reading it.
+  invalidateProcessBarriers();
   ensureBarrierAgentProvidersRegistered();
   const sameNonEmptySet = (a: readonly string[], b: readonly string[]): boolean => {
     const setA = new Set(a.filter((id): id is string => typeof id === 'string' && id.length > 0));
@@ -3458,6 +3653,7 @@ export async function reconcileBarriersWithParentLedger(
 }
 
 export function resetBarriersForTests(options?: { notLoaded?: boolean }): void {
+  invalidateProcessBarriers();
   detachAllBarrierWatchers();
   activeBarriers.clear();
   pinnedPriorKeyRefCount.clear();

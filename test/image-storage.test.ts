@@ -526,12 +526,17 @@ it('orders a successful write between queued full-session refusals', async () =>
   const held = new Promise<void>(resolve => { releaseFirst = resolve; });
   const entered = new Promise<void>(resolve => { firstEntered = resolve; });
   let blocked = false;
-  const stat = vi.spyOn(fs, 'stat').mockImplementation(async (candidate, ...rest) => {
-    if (!blocked && String(candidate).includes(path.join('sessions', session.id, 'assets')) && String(candidate) !== file) {
+  // New asset admission uses lstat; inventory still uses stat on the seed file.
+  const realLstat = fs.lstat.bind(fs);
+  const lstat = vi.spyOn(fs, 'lstat').mockImplementation((async (candidate, ...rest) => {
+    if (!blocked && path.dirname(String(candidate)) === path.dirname(file) && String(candidate) !== file) {
       blocked = true;
       firstEntered();
       await held;
     }
+    return realLstat(candidate, ...rest);
+  }) as typeof fs.lstat);
+  const stat = vi.spyOn(fs, 'stat').mockImplementation(async (candidate, ...rest) => {
     const found = await (realStat as (...args: unknown[]) => Promise<Awaited<ReturnType<typeof fs.stat>>>)(candidate, ...rest);
     if (String(candidate) === file) Object.defineProperty(found, 'size', { value: MAX_SESSION_ASSET_BYTES - 20 });
     return found;
@@ -546,6 +551,7 @@ it('orders a successful write between queued full-session refusals', async () =>
   expect(refused).toBeNull();
   expect(stored).toMatch(/\.txt$/);
   expect(again).toBeNull();
+  lstat.mockRestore();
   expect(warned.mock.calls.filter(([line]) => String(line).includes('overflow text not stored: Session asset quota exceeded'))).toHaveLength(2);
   stat.mockRestore();
 });

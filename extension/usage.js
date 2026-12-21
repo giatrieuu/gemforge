@@ -13,7 +13,7 @@
  */
 (() => {
   'use strict';
-  const OBSERVER_VERSION = 9;
+  const OBSERVER_VERSION = 10;
   const prior = window.__cosUsageObserver;
   // An extension update re-executes this file in pages that stay open, and the same protocol
   // version used to keep the *old* code running until the tab was reloaded — measured
@@ -87,7 +87,7 @@
   const ID_ANYWHERE = /(?<![A-Za-z0-9_-])(?:wfr_[A-Za-z0-9_-]{1,96}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?![A-Za-z0-9_-])/gi;
   // New ids one message reports at most: the content script takes as many per message.
   const TRACES_PER_FRAME = 16;
-  function traceIds(frame, conversationId, traced, prefix = '', limit = 64) {
+  function traceIds(frame, conversationId, traced, prefix = '', limit = 256) {
     if (!active || !conversationId || traced.size >= limit || !frame || frame.length > 512 * 1024) return;
     const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n') || frame;
     let event = null;
@@ -381,6 +381,31 @@
     const appName = typeof name === 'string' && name.length <= 200 ? name : null;
     return [{ requestId, appId: match[1], linkId: match[2], appName }];
   }
+  function collectPatchMetadata(path, op, value, requestIds, sightings) {
+    if (op !== 'add' && op !== 'replace') return;
+    const addReq = (id) => { if (typeof id === 'string' && REQUEST.test(id)) requestIds.add(id); };
+    if (path === '/message/metadata/request_id' || path === '/input_message/metadata/request_id' || path === '/metadata/request_id') {
+      addReq(value);
+      return;
+    }
+    if (path === '/message/metadata' || path === '/input_message/metadata' || path === '/metadata') {
+      addReq(value?.request_id);
+      return;
+    }
+    if (path === '/message' || path === '/input_message') {
+      addReq(value?.metadata?.request_id);
+      if (path === '/message') {
+        for (const s of appSightingsOf(value)) sightings.push(s);
+      }
+      return;
+    }
+    if (path === '' && value && typeof value === 'object' && !Array.isArray(value)) {
+      addReq(value.metadata?.request_id);
+      addReq(value.message?.metadata?.request_id);
+      addReq(value.input_message?.metadata?.request_id);
+      for (const s of appSightingsOf(value.message)) sightings.push(s);
+    }
+  }
   function readOrigin(frame, stream = {}) {
       if (!frame || frame.length > 512 * 1024) { stream.header = null; return; }
       const lines = frame.split(/\r?\n/);
@@ -398,7 +423,10 @@
         stream.header = stream.encoding ? { c: 0, p: '', o: 'add' } : null;
         return;
       }
-      let body;
+      let body = null;
+      let deltaPath = '';
+      let deltaOp = 'add';
+      let isDeltaPatch = false;
       if (type === 'delta' && stream.encoding === false) return;
       if (type === 'delta' && !stream.header && event?.p === '' && event?.o === 'add') {
         // A handoff may omit the prologue. Preserve the existing self-contained
@@ -413,8 +441,23 @@
         if (!Number.isInteger(c) || c < 0 || c > 1023 || typeof p !== 'string' || p.length > 1024 ||
             !['add', 'replace', 'append', 'patch', 'remove', 'truncate'].includes(o)) { stream.header = null; return; }
         stream.header = { c, p, o };
-        if (p !== '' || (o !== 'add' && o !== 'replace')) return;
-        body = event.v;
+        deltaPath = p;
+        deltaOp = o;
+        if (p === '' && (o === 'add' || o === 'replace')) {
+          body = event.v;
+        } else if (o === 'patch' && Array.isArray(event.v)) {
+          isDeltaPatch = true;
+          body = event.v;
+        } else if ((o === 'add' || o === 'replace') &&
+            (p === '/message' || p === '/input_message' || p === '/metadata' ||
+             p === '/message/metadata' || p === '/input_message/metadata' ||
+             p === '/message/metadata/request_id' || p === '/input_message/metadata/request_id' ||
+             p === '/metadata/request_id')) {
+          isDeltaPatch = true;
+          body = [{ p, o, v: event.v }];
+        } else {
+          return;
+        }
       } else {
         body = event?.o === 'add' && (event.p === '' || event.p === undefined) &&
           event.v && typeof event.v === 'object' && !Array.isArray(event.v) ? event.v : event;
@@ -424,18 +467,17 @@
       for (let match; (match = CONVERSATION_FIELD.exec(frame));) {
         if (CONVERSATION.test(match[1])) conversations.add(match[1]);
       }
-      // One complete server event must carry both sides of the join. Retaining an id from a
-      // prior frame would turn response order into authority; a contradictory frame abstains.
-      //
-      // The exception, and only within one response: ChatGPT now splits the two sides across
-      // consecutive events. The first event of a `/f/conversation` response is the stream
-      // handoff — it carries `conversation_id` (and `turn_topic_id`) — and the `input_message`
-      // event after it carries the request id with no `conversation_id` at all. So the id seen
-      // in this one response is remembered and used for later events that name none. This does
-      // not turn response order into authority across conversations: one HTTP response is one
-      // conversation, `stream` is per response, and an event naming a *different* conversation —
-      // or more than one — still abstains exactly as before. Measured on the live page and
-      // reported in #393; without it `readOrigin` abstained on every turn.
+      if (isDeltaPatch && Array.isArray(body)) {
+        for (const item of body.slice(0, 64)) {
+          if (!item || typeof item !== 'object') continue;
+          const itemPath = typeof item.p === 'string' ? (deltaPath ? `${deltaPath}${item.p}` : item.p) : '';
+          const itemOp = typeof item.o === 'string' ? item.o : deltaOp;
+          if ((itemOp === 'add' || itemOp === 'replace') && itemPath === '/conversation_id' &&
+              typeof item.v === 'string' && CONVERSATION.test(item.v)) {
+            conversations.add(item.v);
+          }
+        }
+      }
       if (conversations.size > 1) return;
       if (conversations.size === 1) {
         const seen = conversations.values().next().value;
@@ -446,14 +488,54 @@
       if (!conversationId) return;
       // Only server metadata in a complete JSON event owns a request id. A key in
       // quoted model text, tool arguments or an unrelated nested object is not proof.
-      if (conversations.size === 1 && body?.conversation_id !== conversationId) return;
-      // `input_message.metadata` is where the id moved to: the same server metadata, one level
-      // further in, on the event that no longer names its conversation.
-      const requestIds = new Set([body?.metadata?.request_id, body?.message?.metadata?.request_id,
-        body?.input_message?.metadata?.request_id]
-        .filter(id => typeof id === 'string' && REQUEST.test(id)));
-      const sightings = appSightingsOf(body?.message);
+      if (!isDeltaPatch && conversations.size === 1 && body?.conversation_id !== conversationId) return;
+      const requestIds = new Set();
+      const sightings = [];
+      if (isDeltaPatch && Array.isArray(body)) {
+        for (const item of body.slice(0, 64)) {
+          if (!item || typeof item !== 'object') continue;
+          const itemPath = typeof item.p === 'string' ? (deltaPath ? `${deltaPath}${item.p}` : item.p) : '';
+          const itemOp = typeof item.o === 'string' ? item.o : deltaOp;
+          collectPatchMetadata(itemPath, itemOp, item.v, requestIds, sightings);
+        }
+      } else {
+        collectPatchMetadata('', 'add', body, requestIds, sightings);
+      }
       return requestIds.size || sightings.length ? { conversationId, requestIds: [...requestIds], sightings } : null;
+  }
+  async function inspectHistoryOrigins(response, observedAt, method) {
+    if (!active || method !== 'GET' || !response.ok) return;
+    let url;
+    try { url = new URL(response.url); } catch { return; }
+    if (url.origin !== location.origin) return;
+    const match = HISTORY_PATH.exec(url.pathname);
+    if (!match || !response.headers.get('content-type')?.includes('application/json')) return;
+    const urlConvId = match[1].toLowerCase();
+    const reader = response.clone().body?.getReader();
+    if (!reader) return;
+    readers.add(reader);
+    const timer = setTimeout(() => void reader.cancel().catch(() => {}), 10000);
+    let bytes = 0, text = ''; const decoder = new TextDecoder();
+    try {
+      while (true) {
+        const { done, value } = await reader.read(); if (done) break;
+        bytes += value.byteLength; if (bytes > 4 * 1024 * 1024) return;
+        text += decoder.decode(value, { stream: true });
+      }
+      const data = JSON.parse(text + decoder.decode());
+      if (typeof data?.conversation_id !== 'string' || data.conversation_id.toLowerCase() !== urlConvId) return;
+      const mapping = data?.mapping;
+      if (!mapping || typeof mapping !== 'object') return;
+      const found = new Set();
+      let visited = 0;
+      for (const node of Object.values(mapping)) {
+        if (++visited > 4000 || found.size >= 16) break;
+        const reqId = node?.message?.metadata?.request_id;
+        if (typeof reqId === 'string' && REQUEST.test(reqId)) found.add(reqId);
+      }
+      if (found.size) publishOrigin(data.conversation_id, [...found], observedAt);
+    } catch { /* Unreadable history proves nothing. */ }
+    finally { clearTimeout(timer); readers.delete(reader); void reader.cancel().catch(() => {}); }
   }
   async function inspectRequestOrigins(response, observedAt) {
     if (!active) return;
@@ -511,7 +593,7 @@
           const width = buffer.startsWith('\r\n\r\n', split) ? 4 : 2;
           scanAndTrace(buffer.slice(0, split));
           // Origins stop at 16; traces have their own bound and keep reading until it.
-          if (emitted.size >= 16 && traced.size >= 64) return;
+          if (emitted.size >= 16 && traced.size >= 256) return;
           buffer = buffer.slice(split + width);
         }
         if (buffer.length > 512 * 1024) return;
@@ -550,14 +632,15 @@
       if (typeof payload.encoded_item !== 'string' || payload.encoded_item.length > 512 * 1024) { if (key) streams.delete(key); continue; }
       const frames = payload.encoded_item.split(/\r?\n\r?\n/);
       if (frames.length > 16) { if (key) streams.delete(key); continue; }
-      let stream = {};
+      let stream = { conversationId: payload.conversation_id };
       if (key && opaque(payload.stream_item_id) && (payload.parent_stream_item_id === null || opaque(payload.parent_stream_item_id))) {
         const now = Date.now();
         let retained = streams.get(key);
         if (!retained || now < retained.at || now - retained.at > ORIGIN_LISTEN_MS) {
           if (!streams.has(key) && streams.size >= 8) streams.delete(streams.keys().next().value);
-          retained = { at: now, header: null, last: null, seen: new Set() }; streams.set(key, retained);
+          retained = { at: now, header: null, last: null, seen: new Set(), conversationId: payload.conversation_id }; streams.set(key, retained);
         }
+        if (!retained.conversationId) retained.conversationId = payload.conversation_id;
         if (retained.seen.has(payload.stream_item_id)) continue;
         // Only the exact preceding item can supply omitted format headers.
         if (payload.parent_stream_item_id !== retained.last) retained.header = null;
@@ -607,14 +690,11 @@
    * request's `model` and the id of the user message it delivers. Only those two values leave
    * this function, and only for a well-formed body.
    */
-  function noteSendModel(args, observedAt) {
+  const sendReceipts = new Map();
+  function projectSendBody(raw, observedAt) {
     try {
-      const init = args[1];
-      const method = String((init && init.method) || (args[0] && typeof args[0] === 'object' && args[0].method) || 'GET').toUpperCase();
-      if (method !== 'POST' || !init || typeof init.body !== 'string' || init.body.length > 2_000_000) return;
-      const url = new URL(typeof args[0] === 'string' ? args[0] : args[0] instanceof URL ? args[0].href : args[0].url, location.origin);
-      if (url.origin !== location.origin || !/^\/backend-api\/(?:f\/)?conversation$/.test(url.pathname)) return;
-      const body = JSON.parse(init.body);
+      if (!active || typeof raw !== 'string' || raw.length > 2_000_000 || Date.now() - observedAt > 45_000) return;
+      const body = JSON.parse(raw);
       const model = typeof body?.model === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(body.model) ? body.model : null;
       const users = (Array.isArray(body?.messages) ? body.messages : []).slice(0, 8)
         .filter(message => message?.author?.role === 'user' && typeof message.id === 'string' && CONVERSATION.test(message.id));
@@ -623,8 +703,53 @@
       // The same request is the one record of a question that ChatGPT cannot redraw away: a new
       // chat's first question can leave the page before it is read once (#942). Its exact id lets
       // the isolated world confirm the Send it just clicked. Ids only: the prompt stays here.
-      if (messageIds.length === 1) post({ type: 'cos-send-request', messageIds, observedAt }, location.origin);
+      if (messageIds.length === 1 && !sendReceipts.has(messageIds[0])) {
+        const receipt = { type: 'cos-send-request', messageIds, observedAt };
+        sendReceipts.set(messageIds[0], receipt);
+        while (sendReceipts.size > 8) sendReceipts.delete(sendReceipts.keys().next().value);
+        post(receipt, location.origin);
+      }
     } catch { /* A body this reader does not understand proves nothing. */ }
+  }
+  const observedNativeRequests = new WeakSet();
+  const nativeSendReaders = new Set();
+  async function readNativeSendBody(request, observedAt) {
+    let reader, timer, expired = false;
+    try {
+      reader = request.clone().body?.getReader();
+      if (!reader) return;
+      nativeSendReaders.add(reader);
+      timer = setTimeout(() => { expired = true; void reader.cancel().catch(() => {}); }, 45_000);
+      const decoder = new TextDecoder();
+      let bytes = 0, raw = '';
+      while (active && Date.now() - observedAt <= 45_000) {
+        const { done, value } = await reader.read();
+        if (done) { if (!expired && nativeSendReaders.has(reader)) projectSendBody(raw + decoder.decode(), observedAt); return; }
+        bytes += value.byteLength;
+        if (bytes > 2_000_000) return;
+        raw += decoder.decode(value, { stream: true });
+      }
+    } catch { /* An unreadable request is not Send evidence. */ }
+    finally {
+      clearTimeout(timer);
+      if (reader) { nativeSendReaders.delete(reader); void reader.cancel().catch(() => {}); }
+    }
+  }
+  function noteSendModel(args, observedAt) {
+    try {
+      if (!active) return;
+      const init = args[1], input = args[0];
+      const method = String(init?.method || input?.method || 'GET').toUpperCase();
+      if (method !== 'POST') return;
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, location.origin);
+      if (url.origin !== location.origin || !/^\/backend-api\/(?:f\/)?conversation$/.test(url.pathname)) return;
+      if (typeof init?.body === 'string') { projectSendBody(init.body, observedAt); return; }
+      // The provider can pass a native Request rather than (url, {body}).
+      // Clone before forwarding, never consume the original or delay native fetch.
+      if (init?.body != null || typeof Request !== 'function' || !(input instanceof Request) || observedNativeRequests.has(input)) return;
+      observedNativeRequests.add(input);
+      void readNativeSendBody(input, observedAt);
+    } catch { /* Unsupported request shape proves nothing. */ }
   }
   const inspectedResponses = new WeakSet();
   function resumeRequest(args) {
@@ -684,6 +809,7 @@
         void inspect(response, observedAt, order).catch(() => {});
         void inspectSystemHints(response).catch(() => {});
         if (method === 'POST') void inspectRequestOrigins(response, observedAt).catch(() => {});
+        if (method === 'GET') void inspectHistoryOrigins(response, responseAt, method).catch(() => {});
         void inspectOtherStreams(response).catch(() => {});
       }).catch(() => {
         // Network rejection only retires custody; it cannot prove that the stream is gone.
@@ -702,8 +828,15 @@
     window.addEventListener('DOMContentLoaded', installFetchObserver, { once: true });
     window.addEventListener('DOMContentLoaded', installSocketObserver, { once: true });
   }
+  if (document.readyState !== 'complete') {
+    window.addEventListener('load', installFetchObserver, { once: true });
+    window.addEventListener('load', installSocketObserver, { once: true });
+  }
   const request = (event) => {
     if (!active || event.source !== window || event.origin !== location.origin || event.data?.type !== 'cos-usage-request') return;
+    installFetchObserver();
+    installSocketObserver();
+    for (const receipt of sendReceipts.values()) if (Date.now() - receipt.observedAt <= 45_000) post(receipt, location.origin);
     if (latest) post(latest, location.origin);
     if (latestHistoryLimit && latestHistoryLimit.retryAt > Date.now()) post(latestHistoryLimit, location.origin);
     if (latestDeleted) post(latestDeleted, location.origin);
@@ -714,8 +847,10 @@
       post({ type: 'cos-request-origin', conversationId, requestIds: [requestId], observedAt }, location.origin);
   };
   const hide = () => {
+    for (const reader of nativeSendReaders) void reader.cancel().catch(() => {});
+    nativeSendReaders.clear();
     for (const reader of [...originReaders, ...otherTraceReaders]) void reader.cancel().catch(() => {});
-    origins.clear(); latestHistoryLimit = null; latestDeleted = null;
+    origins.clear(); sendReceipts.clear(); latestHistoryLimit = null; latestDeleted = null;
   };
   window.addEventListener('message', request);
   window.addEventListener('pagehide', hide);
@@ -729,11 +864,15 @@
     current: () => active && window.fetch === observedFetch && window.WebSocket === observedWebSocket,
     dispose() {
       active = false;
+      for (const reader of nativeSendReaders) void reader.cancel().catch(() => {});
+      nativeSendReaders.clear();
       for (const reader of readers) void reader.cancel().catch(() => {});
-      readers.clear(); origins.clear(); latest = null; latestHistoryLimit = null; latestDeleted = null;
+      readers.clear(); origins.clear(); sendReceipts.clear(); latest = null; latestHistoryLimit = null; latestDeleted = null;
       window.removeEventListener('message', request); window.removeEventListener('pagehide', hide);
       window.removeEventListener('DOMContentLoaded', installFetchObserver);
       window.removeEventListener('DOMContentLoaded', installSocketObserver);
+      window.removeEventListener('load', installFetchObserver);
+      window.removeEventListener('load', installSocketObserver);
     }
   };
 })();

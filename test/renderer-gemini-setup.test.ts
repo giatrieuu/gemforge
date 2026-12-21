@@ -45,12 +45,12 @@ it('leads Setup with Gemini Prime and finishes on the local bridge without a tun
   expect(text(doc, 'openProviderBrowserLabel')).toBe('Open Gemini');
   expect(text(doc, 'openGeminiPairLabel')).toBe('Pair Gemini Chrome profile');
   expect(doc.getElementById('openGeminiPairSettings')!.hidden).toBe(false);
-  expect(text(doc, 'folderStepLead')).toBe('GemForge agents can only work inside the folders you share.');
+  expect(text(doc, 'folderStepLead')).toBe('File tools are limited to shared folders. Commands and Desktop can reach beyond them.');
   expect(text(doc, 'accessTitle')).toBe('Choose what GemForge agents can do');
-  expect(text(doc, 'accessReadDesc')).toBe("Read and search files. Agents can't change anything or run commands.");
+  expect(text(doc, 'accessReadDesc')).toBe('Blocks file changes, commands and desktop control. Keeps existing read permissions.');
   expect(text(doc, 'tunnelStepLead')).toBe('Optional — only needed for hybrid ChatGPT workers (GemForge Core & Desktop). Gemini already runs Core, Desktop and Plugins locally.');
   expect(text(doc, 'chatgptStepLead')).toBe('Optional — create GemForge Core (and optional GemForge Desktop; GemForge Plugins is in the Plugins tab) in ChatGPT to enable hybrid GPT-6 workers.');
-  expect(text(doc, 'readyLimitedCopy')).toBe("Access is limited, so Gemini can't edit files or run commands. If you change your mind, choose Full access in Setup's Access step, or turn permissions on in Workspace.");
+  expect(text(doc, 'readyLimitedCopy')).toBe('Review individual permissions in Workspace.');
 
   // The optional hybrid-worker steps stay on screen but do not hold Setup back.
   for (const name of ['tunnel', 'key', 'chatgpt']) {
@@ -84,6 +84,28 @@ it('opens Gemini pairing in Appearance from the browser step', async () => {
   expect(doc.activeElement?.id).toBe('geminiEnrollStart');
 }, 60_000);
 
+it('M10 re-pair calls native approval for the selected existing slot only', async () => {
+  const slot = 'slot-aaaaaaaaaaaaaaaa';
+  const repair = vi.fn(async (_slot: string) => ({ ok: true as const, data: { state: 'awaiting-extension' as const, slotId: slot } }));
+  const enroll = vi.fn();
+  const revoke = vi.fn();
+  const mounted = await mountSetup('gemini', { tunnelId: '', localMcpReady: true, multiAgent: false }, {
+    geminiEnrollmentStatus: async () => ({ ok: true as const, data: {
+      pro: true, ultra: false, education: false, paused: true, selectedSlot: slot,
+      activeSlots: { pro: slot, ultra: null, education: null },
+      slots: [{ id: slot, label: 'Pro 1', tier: 'pro', profile: 'Profile 8', active: true, valid: true, slotGeneration: 1 }]
+    } }), repairGeminiEnrollment: repair, startGeminiEnrollment: enroll, revokeGeminiEnrollment: revoke
+  });
+  const doc = mounted.window.document;
+  const button = doc.getElementById('geminiEnrollRepair') as HTMLButtonElement;
+  await vi.waitFor(() => expect(button.disabled).toBe(false));
+  button.click();
+  await vi.waitFor(() => expect(repair).toHaveBeenCalledExactlyOnceWith(slot));
+  expect(enroll).not.toHaveBeenCalled();
+  expect(revoke).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(text(doc, 'geminiEnrollStatus')).toContain('Keep admissions and workers paused'));
+}, 60_000);
+
 it('keeps the ChatGPT wording and still requires the tunnel for ChatGPT', async () => {
   const mounted = await mountSetup('chatgpt', { tunnelId: '', localMcpReady: true, multiAgent: false });
   const doc = mounted.window.document;
@@ -94,18 +116,70 @@ it('keeps the ChatGPT wording and still requires the tunnel for ChatGPT', async 
   expect(text(doc, 'extensionStepChatGpt')).toBe('Open ChatGPT in Chrome');
   expect(text(doc, 'openProviderBrowserLabel')).toBe('Open ChatGPT');
   expect(doc.getElementById('openGeminiPairSettings')!.hidden).toBe(true);
-  expect(text(doc, 'folderStepLead')).toBe('ChatGPT can only work inside the folders you share.');
+  expect(text(doc, 'folderStepLead')).toBe('File tools are limited to shared folders. Commands and Desktop can reach beyond them.');
   expect(text(doc, 'accessTitle')).toBe('Choose what ChatGPT can do');
-  expect(text(doc, 'accessReadDesc')).toBe("Read and search files. ChatGPT can't change anything or run commands.");
+  expect(text(doc, 'accessReadDesc')).toBe('Blocks file changes, commands and desktop control. Keeps existing read permissions.');
   expect(text(doc, 'tunnelStepLead')).toBe('A private line from ChatGPT to this app.');
   expect(text(doc, 'chatgptStepLead')).toBe('Create the Core plugin with the name and description below.');
-  expect(text(doc, 'readyLimitedCopy')).toBe("Access is limited, so ChatGPT can't edit files or run commands. If you change your mind, choose Full access in Setup's Access step, or turn permissions on in Workspace.");
+  expect(text(doc, 'readyLimitedCopy')).toBe('Review individual permissions in Workspace.');
 
   expect((doc.querySelector('[data-step="tunnel"]') as HTMLElement).hidden).toBe(false);
   expect(stepDone(doc, 'tunnel')).toBe(false);
   expect(stepDone(doc, 'key')).toBe(false);
   expect(stepDone(doc, 'chatgpt')).toBe(false);
   expect(text(doc, 'readyTitle')).toBe('Almost there');
+}, 60_000);
+
+it('GF-06: Read only keeps current switches; explicitly turning off Desktop never adds file permissions', async () => {
+  const mounted = await mountSetup('gemini', { tunnelId: '', localMcpReady: true, multiAgent: true });
+  const doc = mounted.window.document;
+  const initial = structuredClone(mounted.state);
+  initial.config.ui.newChatProvider = 'gemini';
+  initial.config.capabilities.search = false;
+  mounted.push(initial);
+  const action = doc.getElementById('readWithoutDesktop') as HTMLButtonElement;
+  expect(action.textContent).toBe('Read only and turn off Desktop');
+  // The ordinary card preserves Desktop reads, so its description must not label the stricter action.
+  expect(action.getAttribute('aria-describedby')).not.toBe('accessReadDesc');
+  expect(mounted.calls).toHaveLength(0);
+  doc.querySelector<HTMLButtonElement>('[data-access="read"]')!.click();
+  await vi.waitFor(() => expect(mounted.calls).toHaveLength(1));
+  expect(mounted.calls[0].readOnly).toBe(true);
+  expect(mounted.calls[0].capabilities).toEqual(initial.config.capabilities);
+  expect(text(doc, 'accessNote')).toBe('Read-only mode. Desktop read permissions: View browser tabs and screen, Read clipboard.');
+  expect(action.disabled).toBe(false);
+  action.click();
+  await vi.waitFor(() => expect(mounted.calls).toHaveLength(2));
+  expect(mounted.calls[1].readOnly).toBe(true);
+  expect(mounted.calls[1].capabilities).toEqual({
+    ...initial.config.capabilities, screen: false, control: false, clipboardRead: false, clipboardWrite: false
+  });
+  expect(text(doc, 'accessNote')).toBe('Read-only mode. Desktop read permissions: off.');
+  expect(doc.querySelector('#readyChecks .ready-check.is-limited')?.textContent).toBe(text(doc, 'accessNote'));
+  expect(action.disabled).toBe(true);
+  const { setLanguage } = await import('../src/renderer/i18n.js');
+  setLanguage('vi');
+  expect(action.textContent).toBe('Bật chế độ chỉ đọc và tắt Desktop');
+  expect(text(doc, 'accessNote')).toBe('Chế độ chỉ đọc. Quyền đọc của Desktop: tắt.');
+  setLanguage('en');
+}, 60_000);
+
+it('GF-06: shows only configured Desktop reads on the current host and does not save during state pushes', async () => {
+  const mounted = await mountSetup('chatgpt', { tunnelId: '', localMcpReady: true, multiAgent: false });
+  const doc = mounted.window.document;
+  const next = structuredClone(mounted.state);
+  next.config.readOnly = true;
+  next.config.capabilities.screen = false;
+  mounted.push(structuredClone(next));
+  expect(text(doc, 'accessNote')).toBe('Read-only mode. Desktop read permissions: Read clipboard.');
+  next.platform = { family: 'linux', desktopAutomation: false };
+  next.config.capabilities.screen = true;
+  mounted.push(structuredClone(next));
+  expect(text(doc, 'accessNote')).toBe('Read-only mode. Desktop read permissions: View browser tabs and screen.');
+  expect(mounted.calls).toHaveLength(0);
+  (doc.getElementById('readWithoutDesktop') as HTMLButtonElement).click();
+  await vi.waitFor(() => expect(mounted.calls).toHaveLength(1));
+  expect(mounted.calls[0].capabilities).toEqual({ ...next.config.capabilities, screen: false, control: false });
 }, 60_000);
 
 it('opens Gemini in the chosen external browser from the install stage', async () => {

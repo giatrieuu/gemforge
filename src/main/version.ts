@@ -14,7 +14,7 @@ import { gemforgeReleaseRepository } from '../shared/gemforge-release-repo.js';
  * extension does nothing" into a diagnosable mismatch.
  */
 
-export const APP_VERSION = '1.0.1';
+export const APP_VERSION = '1.0.2';
 
 /**
  * Standalone extension recovery must stay on the app's own release. Using GitHub's moving

@@ -46,6 +46,13 @@ proof-*.txt
 
 # Private local evidence and extracted conversation attachments are never release inputs.
 /outputs/
+/archive/*.7z
+/archive/ARCHIVE-MANIFEST.json
+/archive/CLEANUP-RECEIPT-20261217.json
+/GEMFORGE-IMPLEMENTATION-LOG-2026-12-14.md
+/GEMFORGE-REVIEW-MCP-REPAIR-2026-12-14.md
+/release-*/
+gemforge-settings-*.json
 /.codex-remote-attachments/
 /docs/audit-user-requests-20260905-06.md
 

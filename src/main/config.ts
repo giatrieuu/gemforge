@@ -379,6 +379,9 @@ const configSchema = z.object({
     dualBrainVerify: z.boolean().optional().default(false).catch(false),
     geminiWorkerFirst: z.boolean().optional().default(false).catch(false),
     geminiContextMode: z.boolean().optional().default(false).catch(false),
+    projectIntelligenceV1: z.boolean().optional().default(false).catch(false),
+    unifiedContextEngine: z.boolean().optional().default(false).catch(false),
+    smartModelRouting: z.boolean().optional().default(false).catch(false),
     geminiCodeMode: z.boolean().optional().default(false).catch(false),
     /** Automatically failover to a backup paired Gemini account on quota exhaustion. */
     geminiQuotaAutopilot: z.boolean().optional().default(false).catch(false),
@@ -754,7 +757,7 @@ export function defaultConfig(platform: NodeJS.Platform = process.platform, rele
     ui: { minimizeToTray: true, autoConnect: false, startAtLogin: false, newChatProvider: 'gemini', geminiSuccessorMap: {}, geminiChatMode: 'chat', ghostBrowserMode: false, dualBrainVerify: false, geminiQuotaAutopilot: false, agyEnabled: false, agyEffort: 'high', agyMode: 'auto', primeRotationAutopilot: false, primeRotationOrder: [...DEFAULT_PRIME_ROTATION_ORDER], projectLock: false, goalTemporaryProvider: 'prime', keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, localAppUsage: true, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', followUp: 'steer', enterSends: true, browserBridgePort: 'auto', autoContinue: true, followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
       // The built-in browser is opt-in: Chrome with the companion stays the default for new and
       // existing installs alike, and the built-in one runs only once someone chooses it.
-      chatBrowser: 'chrome', geminiWorkerFirst: false, geminiContextMode: false, geminiCodeMode: false },
+      chatBrowser: 'chrome', geminiWorkerFirst: false, geminiContextMode: false, projectIntelligenceV1: false, unifiedContextEngine: false, smartModelRouting: false, geminiCodeMode: false },
     sessions: { ...DEFAULT_SESSIONS },
     compaction: { ...DEFAULT_COMPACTION },
     multiAgent: { ...FIRST_LAUNCH_MULTI_AGENT },

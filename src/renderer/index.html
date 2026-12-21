@@ -381,6 +381,7 @@
                     <label for="geminiAccountManage" class="sr-only">Gemini account to unpair</label>
                     <select id="geminiAccountManage" class="language-select" aria-label="Gemini account to unpair"><option value="">No paired accounts</option></select>
                     <button class="btn" id="geminiEnrollToggle" type="button">Pause</button>
+                    <button class="btn" id="geminiEnrollRepair" type="button" disabled title="Replace the extension proof without replacing this account slot. Pause workers and admissions and verify quiescence first.">Re-pair</button>
                     <button class="btn" id="geminiEnrollRevoke" type="button">Unpair</button>
                     <button class="btn" id="geminiEnrollRefresh" type="button">Check</button>
                   </div>
@@ -781,7 +782,7 @@
                 </div>
                 <div class="step-body">
                   <h3>Pick a folder to share</h3>
-                  <p class="step-lead" id="folderStepLead">ChatGPT can only work inside the folders you share.</p>
+                  <p class="step-lead" id="folderStepLead">File tools are limited to shared folders. Commands and Desktop can reach beyond them.</p>
                   <ul class="folder-list" id="wizFolders"></ul>
                   <div class="step-actions">
                     <button class="btn step-link" id="wizManageFolders" type="button">Manage folders</button>
@@ -804,14 +805,17 @@
                 </div>
                 <div class="step-body">
                   <h3 id="accessTitle">Choose what ChatGPT can do</h3>
-                  <p class="step-lead">Only inside the folders you share. You can change it later in Workspace.</p>
+                  <p class="step-lead">File tools are limited to shared folders. Commands and Desktop can reach beyond them.</p>
                   <p class="hint is-warn" id="accessRecovered" hidden>The settings file could not be read, so the app started in read-only mode. Choose access again.</p>
                   <div class="browser-choice access-choice" role="radiogroup" aria-labelledby="accessTitle">
                     <button class="browser-option" type="button" role="radio" data-access="full"><i class="ico ph ph-monitor" aria-hidden="true"></i><b>Full access</b><em>Edit files, run commands, and use your browser and desktop apps.</em></button>
                     <button class="browser-option" type="button" role="radio" data-access="files"><i class="ico ph ph-terminal-window" aria-hidden="true"></i><b>Files and terminal</b><em>Edit files and run commands. No browser or desktop control.</em></button>
-                    <button class="browser-option" type="button" role="radio" data-access="read"><i class="ico ph ph-eye" aria-hidden="true"></i><b>Read only</b><em id="accessReadDesc">Read and search files. ChatGPT can't change anything or run commands.</em></button>
+                    <button class="browser-option" type="button" role="radio" data-access="read" aria-describedby="accessNote"><i class="ico ph ph-eye" aria-hidden="true"></i><b>Read only</b><em id="accessReadDesc">Blocks file changes, commands and desktop control. Keeps existing read permissions.</em></button>
                   </div>
-                  <p class="hint" id="accessNote" hidden></p>
+                  <p class="hint" id="accessNote" role="status" hidden></p>
+                  <div class="step-actions">
+                    <button type="button" class="btn" id="readWithoutDesktop" disabled>Read only and turn off Desktop</button>
+                  </div>
                   <!-- Workspace's own permission switches, not a copy: the app moves that one surface
                        here while Setup is on screen, so there is a single place permissions live. -->
                   <details class="setup-optional access-fine" id="accessFine">
@@ -1004,7 +1008,7 @@
                   <ul class="ready-checks" id="readyChecks"></ul>
                   <div class="ready-limited" id="readyLimited" role="status" hidden>
                     <i class="ico ph ph-warning" aria-hidden="true"></i>
-                    <p id="readyLimitedCopy">Access is limited, so ChatGPT can't edit files or run commands. If you change your mind, choose Full access in Setup's Access step, or turn permissions on in Workspace.</p>
+                    <p id="readyLimitedCopy">Review individual permissions in Workspace.</p>
                     <button class="btn" id="readyChangeAccess" type="button">Change access</button>
                   </div>
                   <div class="step-actions">
@@ -1288,6 +1292,7 @@
                   <div class="setting"><span class="setting-text"><b id="defaultChatReasoningTitle">Default new-chat reasoning</b><em>Used with the ordinary chat model above; workers and helpers keep their own defaults.</em></span><select id="defaultChatReasoning" aria-labelledby="defaultChatReasoningTitle"><option value="">Automatic</option></select></div>
                   <div class="setting"><span class="setting-text"><b id="workerModelTitle">Default sub-agent model</b><em>Used when a sub-agent starts. The app checks it in ChatGPT first.</em></span><select id="workerModel" aria-labelledby="workerModelTitle"><option value="" disabled>No observed choices</option></select></div>
                   <div class="setting"><span class="setting-text"><b id="workerReasoningTitle">Default sub-agent reasoning</b><em>Used with the sub-agent model above.</em></span><select id="workerReasoning" aria-labelledby="workerReasoningTitle"><option value="" disabled>No observed choices</option></select></div>
+                  <div class="setting"><span class="setting-text"><b id="smartModelRoutingTitle">Smart Model Routing</b><em>Opt-in advisory (default Off). Prefers local resolution first and suggests an economical verified model for simple non-MCP tasks without auto-switching your model or re-sending.</em><span id="smartModelRoutingPreview" class="agy-meta-line" hidden></span></span><input id="smartModelRouting" type="checkbox" aria-labelledby="smartModelRoutingTitle" /></div>
                   </div>
                 <header data-agents-page="models" class="settings-section-head automation-section-head"><div><h2 class="settings-section-title">Antigravity CLI (AGY) &amp; Prime Rotation</h2><p>Run local <code>agy</code> as a rotating Prime alongside Gemini Web and ChatGPT Web (with optional Chrome worker delegation and live quota view).</p></div></header>
                 <div data-agents-page="models" class="settings-surface pane">
@@ -1400,6 +1405,16 @@
                 <header class="settings-page-head automation-page-head" data-agents-page="workers"><div><h1>Workers</h1><p>How many sub-agents work at once, and how they recover.</p></div></header>
                 <header data-agents-page="workers" class="settings-section-head automation-section-head"><div><h2 class="settings-section-title">Workers & recovery</h2><p>Set worker limits and which chats can resume after interruptions.</p></div></header>
                 <div data-agents-page="workers" class="settings-surface pane">
+                  <div class="setting" id="chatGPTWorkerChecks" role="group" aria-labelledby="chatGPTWorkerChecksTitle">
+                    <span class="setting-text">
+                      <b id="chatGPTWorkerChecksTitle">ChatGPT worker checks</b>
+                      <em data-worker-check="local"></em>
+                      <em data-worker-check="browser"></em>
+                      <em data-worker-check="provider"></em>
+                      <em data-worker-check="prompt"></em>
+                      <em>These checks cannot tell whether this chat saw the tool or a worker accepted the task.</em>
+                    </span>
+                  </div>
                   <div class="setting">
                     <span class="setting-text">
                       <b id="chatsAtOnceTitle">Chats working at once</b>
@@ -1521,6 +1536,7 @@
                   <label class="setting"><span class="setting-text"><b>Project Lock (unattended safe mode)</b><em>Confine file edits and terminal commands strictly to each chat's project folder, block destructive or outside-project paths, and pause native mouse and keyboard control.</em></span><input id="projectLockSetting" type="checkbox" /></label>
                   <label class="setting"><span class="setting-text"><b>Gemini Worker-first (experimental)</b><em>Use GPT workers for independent multi-file work and concise evidence reports. Keeps configured models, permissions and Dual-Brain verification. New chats are best for comparing changes.</em></span><input id="geminiWorkerFirst" type="checkbox" /></label>
                   <label class="setting"><span class="setting-text"><b>Gemini Context Mode (experimental)</b><em>Use focused document excerpts and exact retrieval in Gemini Prime project chats. Keeps original data and existing permissions. Off restores ordinary delivery.</em></span><input id="geminiContextMode" type="checkbox" /></label>
+                  <label class="setting"><span class="setting-text"><b>Unified Context &amp; Memory Engine (Gemini · GPT · AGY)</b><em>Share Read Ledger dedup/diffs, M9c grouped retrieval, adaptive budgeting, lossless exec summaries, and scoped Project/Session memory across Gemini, ChatGPT, and AGY (Prime &amp; Worker). Off restores exact 1.0.2 baseline behavior.</em></span><input id="unifiedContextEngine" type="checkbox" /></label>
                   <label class="setting"><span class="setting-text"><b>Gemini Code Mode (experimental)</b><em>Batch multiple read-only Core reads and searches in a local QuickJS sandbox in Gemini Prime chats. Off runs each tool call directly.</em></span><input id="geminiCodeMode" type="checkbox" /></label>
                 </div>
                 <header data-agents-page="tools" class="settings-section-head automation-section-head"><div><h2 class="settings-section-title">Skills</h2><p>Choose whether imported Skills can be matched to ordinary messages.</p></div></header>
@@ -1633,6 +1649,7 @@
               <div id="skillPicker" class="skill-autocomplete" aria-label="Skills" hidden></div>
               <div id="composerSelectedSkills" class="composer-selected-skills" aria-label="Selected skills" hidden></div>
               <div id="composerProjectSkillPack" class="composer-selected-skills muted" role="status" hidden></div>
+              <div id="composerSmartRoutingHint" class="composer-selected-skills muted" role="status" hidden></div>
               <label class="sr-only" for="chatInput">Message box</label>
               <div id="composerImages" class="composer-images" hidden></div><textarea dir="auto" id="chatInput" rows="1" placeholder="Ask anything…"></textarea>
               <div class="composer-toolbar">
@@ -1711,9 +1728,15 @@
                   <button type="button" id="contextMeterButton" aria-label="Estimated session context" aria-describedby="contextMeterNotice" aria-expanded="false" aria-controls="contextMeterInfo">
                     <svg viewBox="0 0 16 16" aria-hidden="true"><circle class="context-track" cx="8" cy="8" r="6"/><circle id="contextMeterArc" cx="8" cy="8" r="6" stroke-dasharray="0 37.7"/></svg><span id="contextMeterCompact" aria-hidden="true"></span>
                   </button>
-                  <div id="contextMeterInfo" role="dialog" aria-label="Session context · estimated">
+                  <div id="contextMeterInfo" role="dialog" aria-label="Session context and provider quota">
+                    <div class="context-section-head">Session context · local estimate</div>
                     <dl class="context-data"><dt>This chat (estimate)</dt><dd id="contextTokens"></dd><dt id="contextLimitLabel">Large-chat warning at</dt><dd id="contextLimit"></dd><dt>Filled</dt><dd id="contextPercent"></dd><dt>Compacts automatically at</dt><dd id="contextThreshold"></dd></dl>
                     <div class="context-progress" role="progressbar" aria-label="Estimated session context" aria-valuemin="0" aria-valuemax="100"><span></span></div>
+                    <div id="contextQuotaSection" class="context-quota-block">
+                      <div id="contextQuotaTitle" class="context-section-head">GPT Usage · reported</div>
+                      <dl id="contextQuotaData" class="context-data"></dl>
+                      <p id="contextQuotaNote" class="context-quota-note muted"></p>
+                    </div>
                     <button type="button" class="context-action" id="contextDisplay"><i class="ico ph ph-arrows-clockwise" aria-hidden="true"></i><span>Show token values</span></button>
                     <button id="compactSession" class="context-action" type="button" hidden><i class="ico ph ph-copy" aria-hidden="true"></i><span>Compact &amp; resume</span></button>
                     <button id="cancelCompaction" class="context-action" type="button" hidden><i class="ico ph ph-x" aria-hidden="true"></i><span>Cancel compaction</span></button>

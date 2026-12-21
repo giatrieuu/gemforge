@@ -1067,15 +1067,18 @@ describe('desktop input delivery and helper ownership', () => {
     });
     live.dom.reconfigure({ url: `https://chatgpt.com/?cos-input=${inputId}` });
     live.hook.observe();
-    const sendRequest = (id: string) => live!.window.dispatchEvent(new live!.window.MessageEvent('message', {
+    const sendRequest = (id: string, observedAt = live!.window.Date.now()) => live!.window.dispatchEvent(new live!.window.MessageEvent('message', {
       source: live!.window as unknown as Window, origin: 'https://chatgpt.com',
-      data: { type: 'cos-send-request', messageIds: [id], observedAt: Date.now() } }));
+      data: { type: 'cos-send-request', messageIds: [id], observedAt } }));
     // A request from before this Send's click proves nothing about it.
     sendRequest('11111111-2222-4333-8444-555555555555');
     await new Promise(resolve => live!.window.setTimeout(resolve, 5));
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
       // The question is never drawn: the route is promoted and only the request names it.
       live!.dom.reconfigure({ url: `https://chatgpt.com/c/${chatB}` });
+      // Replayed after click, but originally observed before click. It cannot
+      // become the native receipt of this different opening.
+      sendRequest('11111111-2222-4333-8444-555555555556', live!.window.Date.now() - 5_000);
       sendRequest(questionId);
       live!.hook.observe();
     });
@@ -1109,7 +1112,7 @@ describe('desktop input delivery and helper ownership', () => {
       // The request goes out while the address is still the new-chat page.
       live!.window.dispatchEvent(new live!.window.MessageEvent('message', {
         source: live!.window as unknown as Window, origin: 'https://chatgpt.com',
-        data: { type: 'cos-send-request', messageIds: [questionId], observedAt: Date.now() } }));
+        data: { type: 'cos-send-request', messageIds: [questionId], observedAt: live!.window.Date.now() } }));
       clicked();
     });
     const delivered = live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: null });
@@ -1187,7 +1190,7 @@ describe('desktop input delivery and helper ownership', () => {
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
       live!.window.dispatchEvent(new live!.window.MessageEvent('message', {
         source: live!.window as unknown as Window, origin: 'https://chatgpt.com',
-        data: { type: 'cos-send-request', messageIds: [questionId], observedAt: Date.now() } }));
+        data: { type: 'cos-send-request', messageIds: [questionId], observedAt: live!.window.Date.now() } }));
       clicked();
     });
     const delivered = live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: null });
@@ -1221,7 +1224,7 @@ describe('desktop input delivery and helper ownership', () => {
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
       live!.window.dispatchEvent(new live!.window.MessageEvent('message', {
         source: live!.window as unknown as Window, origin: 'https://chatgpt.com',
-        data: { type: 'cos-send-request', messageIds: [questionId], observedAt: Date.now() } }));
+        data: { type: 'cos-send-request', messageIds: [questionId], observedAt: live!.window.Date.now() } }));
       clicked();
     });
     const delivered = live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: null });
@@ -3666,7 +3669,7 @@ describe('desktop input delivery and helper ownership', () => {
         // user bubble and Fiber message are both missing while its answer is running.
         window.dispatchEvent(new window.MessageEvent('message', {
           source: window, origin: 'https://chatgpt.com',
-          data: { type: 'cos-send-request', messageIds: [questionId], observedAt: Date.now() }
+          data: { type: 'cos-send-request', messageIds: [questionId], observedAt: window.Date.now() }
         }));
         dom.reconfigure({ url: `https://chatgpt.com/c/${destination}` });
         document.querySelector('#prompt-textarea')!.textContent = '';
@@ -4939,6 +4942,67 @@ describe('recording authored message text', () => {
 });
 
 describe('canonical Fiber transcript ingestion in 1.8', () => {
+  it.each(['worker', 'prime'] as const)('RC13 preserves a damaged opening observation only in a broker-bound worker (%s)', async role => {
+    const chat = '11111111-2222-4333-8444-555555555555';
+    live = await nonProHarness(`https://chatgpt.com/c/${chat}`, {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0,
+        bootstrap: role === 'worker' ? 'worker' : null, pendingTools: 0, activeTurnId: null } })
+    });
+    await live.hook.pullActivity();
+    const preview = '[[GF_CONTEXT:21516]]You are a coding agent working with the user through GemForge.' + 'x'.repeat(9900);
+    userTurn(live.document, 'rc13-opening', preview, { sent: false });
+    live.hook.observe();
+    await live.hook.flush();
+    const rows = emitted(live.sent, 'user_message').map(row => row.event);
+    if (role === 'worker') {
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.messageId).toBe('m-rc13-opening');
+      expect(rows[0]?.text).toBe(preview);
+    }
+    else expect(rows).toHaveLength(0);
+  });
+
+  it.each(['worker', 'no-copy', 'no-native-id', 'prime', 'hidden', 'stamped-foreign', 'duplicate-id', 'quoted-copy'] as const)('RC13 retains a real completed worker answer when the page-model helper is empty (%s)', async scenario => {
+    const chat = '11111111-2222-4333-8444-555555555555';
+    live = await nonProHarness(`https://chatgpt.com/c/${chat}`, {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0,
+        bootstrap: scenario === 'prime' ? null : 'worker', pendingTools: 0, activeTurnId: null } })
+    });
+    await live.hook.pullActivity();
+    userTurn(live.document, 'rc13-question', 'Compute 19 x 23.');
+    startGenerating(live.document, { send: false });
+    const section = assistantTurn(live.document, 'rc13-answer', []);
+    live.hook.observe();
+    await settle();
+    await replyFiber([], []);
+    prose(live.document, section, 'rc13-native-answer', '19 x 23 = 437.');
+    if (scenario === 'no-native-id') section.querySelector('[data-message-id]')!.removeAttribute('data-message-id');
+    if (scenario === 'hidden') section.querySelector('.markdown')!.setAttribute('aria-hidden', 'true');
+    if (scenario === 'stamped-foreign') section.setAttribute('data-clf-fiber-turn', 'unaccepted-scan');
+    if (scenario === 'duplicate-id') {
+      const other = live.document.createElement('div');
+      other.setAttribute('data-message-id', 'rc13-native-answer');
+      live.document.body.append(other);
+    }
+    if (scenario !== 'no-copy') {
+      const copy = live.document.createElement('button');
+      copy.setAttribute('data-testid', 'copy-turn-action-button');
+      copy.setAttribute('aria-label', 'Copy message');
+      copy.getClientRects = () => [{ width: 24, height: 24 }] as unknown as DOMRectList;
+      (scenario === 'quoted-copy' ? section.querySelector('.markdown')! : section).append(copy);
+    }
+    await settleTurn(live);
+    await live.hook.flush();
+    const all = live.sent.filter(m => m.type === 'events').flatMap(m => m.entries.map((row: any) => row.event));
+    const end = all.findIndex(event => event.kind === 'turn_end' && event.outcome === 'completed');
+    expect(end).toBeGreaterThanOrEqual(0);
+    const finals = all.filter(event => event.kind === 'assistant_message' && event.final === true);
+    if (scenario === 'worker') {
+      expect(finals).toEqual([expect.objectContaining({ messageId: 'rc13-native-answer', providerMessageId: 'rc13-native-answer', text: '19 x 23 = 437.', final: true })]);
+      expect(all.indexOf(finals[0])).toBeLessThan(end);
+    } else expect(finals).toHaveLength(0);
+  });
+
   it.each([
     ['marked as Markdown', true, 'Run `echo two` and keep #tags as they are.', 'Run `echo two` and keep #tags as they are.'],
     ['unmarked but shown unescaped', false, 'Run `echo two` and keep #tags as they are.', 'Run `echo two` and keep #tags as they are.'],
@@ -8797,6 +8861,7 @@ describe('the app-owned chronological stream', () => {
   });
 
   it('keeps an id-less assistant section native until Fiber proves the local replacement is complete', async () => {
+    let hasAnswer = false;
     const anchoredActivity = () => ({
       ok: true,
       data: {
@@ -8816,7 +8881,9 @@ describe('the app-owned chronological stream', () => {
             durationMs: 2,
             summary: { kind: 'read', tone: 'neutral', title: 'Read anchored file' }
           },
-          { seq: 4, time: 130, kind: 'turn_end', turnId: 'g-idless-anchor', agent: 'prime', outcome: 'completed', detail: '' }
+          ...(hasAnswer ? [{ seq: 4, time: 125, kind: 'assistant_message', turnId: 'g-idless-anchor',
+            agent: 'prime', messageId: 'site-idless-answer', text: 'Exact native answer', final: true }] : []),
+          { seq: 5, time: 130, kind: 'turn_end', turnId: 'g-idless-anchor', agent: 'prime', outcome: 'completed', detail: '' }
         ],
         job: null
       }
@@ -8832,6 +8899,16 @@ describe('the app-owned chronological stream', () => {
     expect(section.getAttribute('data-clf-turn-replaced')).toBeNull();
     expect(overwriteStream(section)).toBeNull();
     expect(live.document.body.textContent).toContain('keep this user turn visible');
+
+    hasAnswer = true;
+    prose(live.document, section, 'site-idless-answer', 'Exact native answer');
+    await bindRenderedFiberTurns([{ section, turn: { turnId: null, messages: [
+      { messageId: 'site-idless-answer', stable: true, rawText: 'Exact native answer', renderedHtml: '' }
+    ] } }]);
+    await live.hook.pullActivity();
+    live.hook.renderStreams();
+    expect(section.getAttribute('data-clf-turn-replaced')).toBe('1');
+    expect(section.textContent).toContain('Exact native answer');
   });
 
   /**
@@ -25405,7 +25482,7 @@ describe('resume irreversible boundary audit', () => {
         // which the user navigated to after clicking. No reply in that chat quotes our marker.
         document.defaultView!.dispatchEvent(new document.defaultView!.MessageEvent('message', {
           source: document.defaultView!, origin: 'https://chatgpt.com',
-          data: { type: 'cos-send-request', messageIds: [requestId], observedAt: Date.now() }
+          data: { type: 'cos-send-request', messageIds: [requestId], observedAt: document.defaultView!.Date.now() }
         }));
         void Promise.resolve().then(() => dom.window.history.pushState({}, '', `/c/${unrelated}`));
       });
@@ -26406,7 +26483,7 @@ describe('branch in new chat (#482)', () => {
     const click = new Promise<void>(resolve => { clicked = resolve; });
     live!.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
       live!.window.dispatchEvent(new live!.window.MessageEvent('message', { source: live!.window as unknown as Window, origin: 'https://chatgpt.com',
-        data: { type: 'cos-send-request', messageIds: [questionId], observedAt: Date.now() } }));
+        data: { type: 'cos-send-request', messageIds: [questionId], observedAt: live!.window.Date.now() } }));
       clicked();
     });
     const delivered = live!.runtimeMessage(offer());

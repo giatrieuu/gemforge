@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { InputEntry } from './input.js';
 import { committedResumeAncestorsFromSummary, estimateTokens, type SessionEvent, type SessionSummary } from '../../shared/session.js';
 import { authoredTextOf, browserInputModel, GEMINI_LONG_TEXT_MAX_BYTES } from '../../shared/input.js';
+import { isGeminiNativeEdit } from '../../shared/gemini-native-edit.js';
 import { getSession, isSessionAssetAdmitted, isWellFormedUtf16, listSessionToolDocumentIds, observeSessionModel, readAsset, readEvents, readToolDocumentReference, statSessionAsset, statSessionEventsLog, upsertMessageEvent, writeAsset, writeToolDocument, type SessionFileStatSnapshot, type ToolDocumentContextScope, type ToolDocumentReference } from './store.js';
 import { validateInputImages } from './input-images.js';
 import { getSharp } from '../sharp-loader.js';
@@ -34,7 +35,7 @@ export async function recordDeliveredInput(entry: Readonly<InputEntry>, anchorCo
   }
   // Only an explicit native picker request proves model selection. Finish tasks
   // inherit the page model, so their old queued settings cannot become evidence.
-  const selection = browserInputModel(entry);
+  const selection = isGeminiNativeEdit(entry.edit) ? { model: null, reasoningEffort: null } : browserInputModel(entry);
   if (!messageId.startsWith('input:') && selection.model && entry.conversationId) {
     await observeSessionModel(sessionId, entry.conversationId, selection.model, entry.deliveredAt!, selection.reasoningEffort ?? undefined);
   }
@@ -43,8 +44,12 @@ export async function recordDeliveredInput(entry: Readonly<InputEntry>, anchorCo
     // Browser delivery uses its exact native key, so a later page echo updates this row.
     // Tool delivery has no native user row and keeps the stable input id as its key.
     messageId, inputId: entry.id, inputDelivery: offered ? 'offered' as const : 'confirmed' as const, authoredText: authoredTextOf(entry),
-    ...(confirmed && entry.edit && !messageId.startsWith('input:') && messageId !== entry.edit.messageId
+    ...(confirmed && entry.provider === 'gemini' && entry.conversationId && !messageId.startsWith('input:') ? { conversationId: entry.conversationId } : {}),
+    ...(confirmed && entry.geminiObservedAlias ? { geminiObservedAlias: entry.geminiObservedAlias } : {}),
+    ...(confirmed && entry.edit && (!isGeminiNativeEdit(entry.edit) || entry.geminiEditReceipt) &&
+      !messageId.startsWith('input:') && messageId !== entry.edit.messageId
       ? { replaces: entry.edit.messageId, replacesConfirmed: true as const } : {}),
+    ...(confirmed && entry.geminiEditReceipt ? { geminiEditReceipt: entry.geminiEditReceipt, turnId: entry.geminiEditReceipt.turnId } : {}),
     // Local estimate only; a successful upload does not establish provider ingestion.
     wireTokenEstimate: estimateTokens(text) + documents.reduce((sum, file) => sum + Math.ceil(file.longText!.chars / 4), 0),
     ...(messageId.startsWith('input:') && entry.toolTurnId ? { turnId: entry.toolTurnId } : {}),
@@ -62,7 +67,11 @@ export async function recordDeliveredInput(entry: Readonly<InputEntry>, anchorCo
   };
   // Delivery and its chronology do not depend on optional preview storage. This
   // stable row survives a quota failure; retry only enriches the same origin.
-  const committed = await upsertMessageEvent(sessionId, message);
+  const receiptConversation = entry.geminiEditCopy?.conversationId ??
+    (entry.geminiEditReceipt || entry.geminiObservedAlias || (entry.opening && entry.geminiAliasAuthorized) ? entry.conversationId : null);
+  const committed = await upsertMessageEvent(sessionId, message, confirmed && receiptConversation && entry.sendAuthorizedAt !== undefined
+    ? { geminiCopyReceipt: { inputId: entry.id, conversationId: receiptConversation, authorizedAt: entry.sendAuthorizedAt, wireText: text } }
+    : undefined);
   anchorCommitted?.(positionOf(committed.event));
   // Offered → confirmed revises this row in place; count and time cannot reveal it.
   notifyChanged(sessionId);
@@ -449,6 +458,9 @@ export const DEFAULT_LONG_TEXT_CHUNK_CHARS = 4000;
 export const EXPANDED_LONG_TEXT_CHUNK_CHARS = 7500;
 export const DEFAULT_LONG_TEXT_CHUNK_JSON_LIMIT = 7000;
 export const EXPANDED_LONG_TEXT_CHUNK_JSON_LIMIT = 8500;
+// Four context-mode reads must fit the 24k native MCP draft, including the
+// second JSON encoding and per-call metadata. Continue using exact offsets.
+export const GEMINI_CONTEXT_PAGE_ENVELOPE_LIMIT = 4800;
 
 /** A bounded, lossless window of one archived original (long-text attachment or tool overflow).
  * Offsets are UTF-16 units; never split a surrogate pair or silently normalize its text.
@@ -458,7 +470,8 @@ export async function recordedLongTextChunk(
   sessionId: string,
   attachmentId: string,
   offset: number,
-  maxChars?: number
+  maxChars?: number,
+  maxEnvelopeChars?: number
 ) {
   // Tool references resolve directly from their session-owned metadata; reading
   // their next page must not rescan the entire user's transcript each time.
@@ -486,12 +499,16 @@ export async function recordedLongTextChunk(
   if (split(end)) end--;
   // The result is serialized again by the Gemini MCP envelope. Bound the
   // actual encoded text, including escaping of controls, not merely its length.
-  while (JSON.stringify(text.slice(offset, end)).length > jsonLimit) {
+  const page = (at: number) => ({ attachmentId, sha256, totalChars: text.length,
+    totalBytes: size, offset, nextOffset: at === text.length ? null : at, text: text.slice(offset, at) });
+  while (JSON.stringify(text.slice(offset, end)).length > jsonLimit ||
+      (maxEnvelopeChars !== undefined && JSON.stringify(JSON.stringify(page(end))).length > maxEnvelopeChars)) {
+    if (end <= offset) return null;
     end = offset + Math.floor((end - offset) / 2);
     if (split(end)) end--;
+    if (end === offset && offset < text.length) return null;
   }
-  return { attachmentId, sha256, totalChars: text.length,
-    totalBytes: size, offset, nextOffset: end === text.length ? null : end, text: text.slice(offset, end) };
+  return page(end);
 }
 
 /** Recorded membership, not a supplied filename, grants the renderer image access. */

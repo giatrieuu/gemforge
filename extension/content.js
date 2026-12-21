@@ -368,12 +368,49 @@
   const geminiHistoryAliases = new Map();
   const geminiQuestionDigests = new Map();
   let pendingGeminiTranscriptAnchors = null;
+  let pendingGeminiReplay = null;
+  const geminiReplayAliases = new Map();
+  const replayedGeminiRow = (role, id, text) =>
+    geminiReplayAliases.get(geminiHistoryKey(role, id)) === geminiHistoryText(text);
+  // RC5: bounded, document-local evidence even when the bridge is unavailable.
+  // Only fixed labels, flags and counts. Never send a diagnostic to register a document.
+  const syncTrace = new Set();
+  function traceGeminiSync(stage, detail, localOnly = false) {
+    if (!isGeminiProvider() || syncTrace.size >= 24) return;
+    const line = stage + ' ' + detail;
+    if (syncTrace.has(line)) return;
+    syncTrace.add(line);
+    if (!localOnly && documentReady && conversationId && CLF_DOM.conversationId() === conversationId)
+      reportGeminiMcpDiag('sync5-' + stage, detail);
+  }
+  if (isGeminiProvider()) recorderHandle.geminiSyncTrace = () => [...syncTrace];
   const geminiHistoryKey = (role, id) => `${role}\u0000${id}`;
   const geminiHistoryText = text => String(text || '').replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n').trim();
-  const geminiHistorical = (role, id, text) => geminiHistoryAliases.get(geminiHistoryKey(role, id)) === geminiHistoryText(text);
+  const geminiHistorical = (role, id, text) => {
+    const stopped = role === 'assistant' && pendingGeminiTranscriptAnchors?.stoppedTail?.row;
+    return (stopped && stopped.id === id && stopped.text === geminiHistoryText(text)) ||
+      geminiHistoryAliases.get(geminiHistoryKey(role, id)) === geminiHistoryText(text);
+  };
   const geminiHistorySnapshot = rows => rows.map(row => ({ node: row.node, id: row.id, role: row.role, text: geminiHistoryText(row.text) }));
   const sameGeminiHistoryRows = (snapshot, rows) => snapshot && snapshot.length === rows.length && snapshot.every((old, i) =>
     old.node === rows[i].node && old.id === rows[i].id && old.role === rows[i].role && old.text === geminiHistoryText(rows[i].text));
+  // The old presentation is solely an assistant-history compatibility proof.
+  // Incomplete KaTeX hydration can change it without changing canonical text.
+  function geminiLegacyHistoryTexts(rows, anchors) {
+    if (!Array.isArray(anchors) || !anchors.some(anchor => anchor?.role === 'assistant') ||
+        !CLF_DOM.legacyAssistantHistoryText || rows.length > 80) return [];
+    let budget = 256000;
+    const texts = [];
+    for (const row of rows) {
+      const old = row.role === 'assistant' ? geminiHistoryText(CLF_DOM.legacyAssistantHistoryText(row.node)) : '';
+      const distinct = old && old !== geminiHistoryText(row.text) ? old : null;
+      budget -= distinct?.length || 0;
+      if (budget < 0) return [];
+      texts.push(distinct);
+    }
+    return texts;
+  }
+  const sameGeminiLegacyTexts = (a, b) => Array.isArray(a) && a.length === b.length && a.every((text, i) => text === b[i]);
 
   async function warmGeminiLatestQuestionDigest() {
     const subtle = (typeof crypto !== 'undefined' && crypto?.subtle) || globalThis.crypto?.subtle;
@@ -391,33 +428,131 @@
     while (geminiQuestionDigests.size > 32) geminiQuestionDigests.delete(geminiQuestionDigests.keys().next().value);
   }
 
+  function geminiReplayIdle(data) {
+    return Boolean(data.sessionId && (!data.bootstrap || data.bootstrap === 'desktop') &&
+      !data.resetActivity && !data.retiredWorker && !data.stopTurn && !data.pendingMcpBarrier &&
+      !data.missingFinalTurnId && data.activeTurnId === null && data.recordedTurnId === null &&
+      data.recordedQuestionId === null && data.generating === false && data.pendingTools === 0 && data.settlingTools === 0);
+  }
+
+  // A replay-only digest is not a transcript anchor. Find a unique question
+  // with a file and walk exact, consecutive occurrences on either side of it.
+  // A match covers only this document's IDs, never all rows with the same text.
+  function restoreGeminiReplay(pending, rows, digests) {
+    const { anchors } = pending;
+    const synthetic = id => /^gemini-turn-[a-z0-9]+-\d+:message$/.test(id);
+    const fits = (i, j) => rows[i] && anchors[j] && synthetic(rows[i].id) &&
+      rows[i].role === anchors[j].role && (digests[i].exact === anchors[j].digest ||
+      (rows[i].role === 'user' && !anchors[j].attachment && !!anchors[j].renderDigest &&
+        digests[i].render === anchors[j].renderDigest));
+    // A provider tool request can be visible only in the DOM. Cross exactly
+    // one full command only between two matching questions, the second being
+    // a durable MCP result. Do not classify, execute or alias that extra row.
+    const toolGap = (i, j) => anchors[j + 1]?.mcpReceipt === true && anchors[j]?.role === 'user' &&
+      rows[i]?.role === 'assistant' && fits(i - 1, j) &&
+      !parseGeminiMcpCall({ text: rows[i].text, marked: false }).error;
+    const cache = indexes => {
+      for (const index of indexes) {
+        const row = rows[index];
+        geminiReplayAliases.set(geminiHistoryKey(row.role, row.id), geminiHistoryText(row.text));
+      }
+      while (geminiReplayAliases.size > 320) geminiReplayAliases.delete(geminiReplayAliases.keys().next().value);
+    };
+    if (pending.completeDocument) {
+      // Unlike the clean-history path, every observed row is mandatory.
+      const exact = rows.every((row, i) => synthetic(row.id) && row.role === anchors[i]?.role &&
+        digests[i].exact === anchors[i].digest);
+      if (exact && rows.length === anchors.length) cache(rows.map((_, i) => i));
+      if (exact && rows.length < anchors.length && !pending.expired) return false;
+      return;
+    }
+    const right = anchors.findLastIndex(a => a.attachment === true && a.role === 'user');
+    if (right < 0 || anchors.filter(a => a.role === 'user' && a.digest === anchors[right].digest).length !== 1) return;
+    const visible = rows.map((_, i) => i).filter(i => fits(i, right));
+    // Hydration may show older pairs well before the file question. Only
+    // pause a plausible prefix, never a witnessed Send or an unrelated page.
+    if (!visible.length) {
+      // A new Send can arrive before the file question hydrates. Preserve a
+      // complete, uniquely situated historical prefix now, before the Send
+      // releases our wait. Never infer from an isolated matching sentence.
+      if (right >= 3 && rows.length === right && anchors[0].role === 'user' &&
+          anchors[right - 1].role === 'assistant' && !anchors[right - 1].stoppedPartial &&
+          anchors.filter(a => a.role === 'user').length >= 3 &&
+          rows.every((_, i) => fits(i, i)) &&
+          !anchors.some((_, j) => j > 0 && rows.every((_, i) => fits(i, i + j)))) {
+        cache(rows.map((_, i) => i));
+      }
+      if (!pending.expired && rows.length < anchors.length && rows.some((_, i) =>
+          anchors.some((_, j) => j < right && fits(i, j)))) return false;
+      return;
+    }
+    if (visible.length !== 1) return;
+    const end = visible[0];
+    let i = end - 1, j = right - 1;
+    const matched = [end];
+    let hasFinal = false, leftUser = -1;
+    while (i >= 0 && j >= 0) {
+      if (!fits(i, j)) {
+        if (toolGap(i, j)) i--;
+        else if (anchors[j].stoppedPartial && anchors[j + 1].role === 'user' && anchors[j - 1]?.attachment && fits(i, j - 1)) j--;
+        else break;
+      }
+      if (rows[i].role === 'assistant' && !anchors[j].stoppedPartial) hasFinal = true;
+      if (hasFinal && rows[i].role === 'user') leftUser = i;
+      matched.push(i--); j--;
+    }
+    if (leftUser < 0) return;
+    // A stopped fragment may disappear on reload. Skip only that exact
+    // archived slot when the following real question matches in its place.
+    i = end + 1; j = right + 1;
+    while (i < rows.length && j < anchors.length) {
+      if (!fits(i, j)) {
+        if (anchors[j].stoppedPartial && anchors[j + 1]?.role === 'user' && fits(i, j + 1)) j++;
+        else break;
+      }
+      matched.push(i++); j++;
+    }
+    cache(matched.filter(index => index >= leftUser));
+  }
+
   function geminiHistoryObservationReady() {
-    const pending = pendingGeminiTranscriptAnchors;
+    if (pendingGeminiReplay && (userSendReceipt || generating || turnId || commandAttempt)) pendingGeminiReplay = null;
+    const pending = pendingGeminiTranscriptAnchors || pendingGeminiReplay;
     if (!pending) return true;
-    const current = () => alive && pendingGeminiTranscriptAnchors === pending &&
+    const release = () => { if (pending.replayOnly) pendingGeminiReplay = null; else pendingGeminiTranscriptAnchors = null; };
+    const current = () => alive && (pendingGeminiTranscriptAnchors || pendingGeminiReplay) === pending &&
       conversationId === pending.conversationId && epoch === pending.epoch && CLF_DOM.conversationId() === pending.conversationId;
-    if (!current()) { pendingGeminiTranscriptAnchors = null; return true; }
+    if (!current()) { release(); return true; }
     const rows = rebindGeminiRemountedUser(CLF_DOM.messages());
     rememberGeminiTranscript(rows);
     if (sameGeminiHistoryRows(pending.snapshot, rows)) return true;
     if (!rows.length || pending.work) return false;
-    // Partial Angular text is not a settled mismatch. Recheck on the existing
-    // observer's next DOM/receipt change, without adding a retry timer/watcher.
-    if (sameGeminiHistoryRows(pending.attempt, rows) && pending.receipt === userSendReceipt) return false;
+    // Partial Angular text or transient aria-busy hydration is not a settled mismatch.
+    // Recheck on the existing observer's next DOM/receipt/generating change without adding a timer.
+    const domGenerating = CLF_DOM.generating();
+    const legacyTexts = geminiLegacyHistoryTexts(rows, pending.anchors);
+    if (sameGeminiHistoryRows(pending.attempt, rows) && pending.receipt === userSendReceipt &&
+        pending.attemptGenerating === domGenerating && sameGeminiLegacyTexts(pending.attemptLegacy, legacyTexts)) return false;
     pending.attempt = geminiHistorySnapshot(rows);
+    pending.attemptLegacy = legacyTexts;
     pending.receipt = userSendReceipt;
+    pending.attemptGenerating = domGenerating;
     const receipt = userSendReceipt;
-    pending.work = restoreGeminiHistoryAliases(pending.anchors, () => current() && userSendReceipt === receipt)
+    pending.work = restoreGeminiHistoryAliases(pending, () => current() && userSendReceipt === receipt)
       .then(snapshot => {
         if (!current()) return;
-        if (snapshot === undefined) pendingGeminiTranscriptAnchors = null;
+        if (snapshot === undefined) release();
         else if (snapshot) pending.snapshot = snapshot;
       })
       .finally(() => {
         pending.work = null;
         // Resume the same observation owner after hashing, even if Angular made
-        // no further mutation. A route change/stop invalidates this callback.
-        if (current() && pending.snapshot) queueMicrotask(() => { if (current()) observe(); });
+        // no further mutation (or cleared transient aria-busy while hashing ran).
+        if (current() && (pending.snapshot || (pending.replayOnly && !sameGeminiHistoryRows(pending.attempt, CLF_DOM.messages())) ||
+            CLF_DOM.generating() !== pending.attemptGenerating ||
+            !sameGeminiLegacyTexts(pending.attemptLegacy, geminiLegacyHistoryTexts(CLF_DOM.messages(), pending.anchors)))) {
+          queueMicrotask(() => { if (current()) observe(); });
+        }
       });
     return false;
   }
@@ -451,7 +586,48 @@
     geminiObservedPrefix = rows.map(row => ({ role: row.role, id: row.id, node: row.node, text: geminiHistoryText(row.text) }));
     while (geminiHistoryAliases.size > 320) geminiHistoryAliases.delete(geminiHistoryAliases.keys().next().value);
   }
-  async function restoreGeminiHistoryAliases(anchors, current) {
+  // The first history hash runs before appSettledQuestionId is populated. A
+  // Stop with no recorded partial has no assistant ID to match, and by the
+  // next Send the last question is already a different one. Capture only the
+  // closed, tool-free question from that same boot snapshot, not "last text".
+  function stoppedGeminiBootTail(data) {
+    const { sessionId, settledQuestionId: questionId, userAnchors, stream, geminiTranscriptAnchors: anchors } = data;
+    if (typeof sessionId !== 'string' || !sessionId || typeof questionId !== 'string' || !questionId ||
+        (data.bootstrap && data.bootstrap !== 'desktop') || data.retiredWorker || data.resetActivity ||
+        data.activeTurnId !== null || data.recordedTurnId !== null || data.recordedQuestionId !== null ||
+        data.generating !== false || data.stopTurn || data.pendingMcpBarrier || data.missingFinalTurnId ||
+        data.pendingTools !== 0 || data.settlingTools !== 0 ||
+        !Array.isArray(userAnchors) || !Array.isArray(stream) || !Array.isArray(anchors)) return null;
+    const last = anchors.at(-1);
+    if (last?.role !== 'user' || last.digest !== data.settledQuestionDigest ||
+        anchors.some(a => !a || a.resultForTurn || a.completedMissingFinal)) return null;
+    const q = userAnchors.find(a => a?.messageId === questionId);
+    if (!q || !Number.isSafeInteger(q.seq) || q.seq < 0 || userAnchors.some(a =>
+        a !== q && (!Number.isSafeInteger(a?.seq) || a.seq >= q.seq || a.messageId === questionId))) return null;
+    const tail = stream.filter(e => !Number.isSafeInteger(e?.seq) || e.seq >= q.seq);
+    const [start, end] = tail;
+    if (tail.length !== 2 || start?.kind !== 'turn_start' || end?.kind !== 'turn_end' ||
+        !Number.isSafeInteger(start.seq) || !Number.isSafeInteger(end.seq) ||
+        !(q.seq < start.seq && start.seq < end.seq) || start.agent != null || end.agent != null ||
+        typeof start.turnId !== 'string' || !start.turnId || start.turnId !== end.turnId ||
+        end.outcome !== 'stopped') return null;
+    return { sessionId, turnId: start.turnId, questionId };
+  }
+
+  function stoppedGeminiHistoryReply(pending, rows, edges, i) {
+    const stop = pending.stoppedTail;
+    if (!stop || i !== pending.anchors.length || rows[i - 1]?.role !== 'user' || !rows[i]?.id ||
+        rows[i]?.role !== 'assistant' || rows[i + 1]?.role === 'assistant' || rows.some((row, j) => j !== i && row.id === rows[i].id)) return false;
+    // Only document-generated IDs can change across reload. Require every
+    // anchor through that question in order, even for repeated questions.
+    const synthetic = id => /^gemini-turn-[a-z0-9]+-\d+:message$/.test(id);
+    const currentId = rows[i - 1].id;
+    return (currentId === stop.questionId || (synthetic(currentId) && synthetic(stop.questionId))) &&
+      pending.anchors.every((_, index) => edges[index]?.includes(index));
+  }
+
+  async function restoreGeminiHistoryAliases(pending, current) {
+    const { anchors } = pending;
     if (!isGeminiProvider() || !Array.isArray(anchors) || !anchors.length || anchors.length > 80 ||
         !globalThis.crypto?.subtle || typeof TextEncoder !== 'function') return;
     const route = CLF_DOM.conversationId();
@@ -464,17 +640,44 @@
     if (texts.reduce((n, text) => n + text.length, 0) > 256000) return;
     if (!anchors.every(anchor => ['user', 'assistant'].includes(anchor?.role) && /^[0-9a-f]{64}$/.test(anchor.digest || '') &&
         (anchor.renderDigest === undefined || /^[0-9a-f]{64}$/.test(anchor.renderDigest)) &&
-        (anchor.partial === undefined || anchor.partial === true))) return;
+        (anchor.partial === undefined || anchor.partial === true) &&
+        (anchor.completedMissingFinal === undefined || anchor.completedMissingFinal === true))) return;
     const hash = async text => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))]
       .map(byte => byte.toString(16).padStart(2, '0')).join('');
     const hasRenderDigests = anchors.some(anchor => anchor.renderDigest);
-    const digests = await Promise.all(texts.map(async (text) => ({ exact: await hash(text),
-      render: hasRenderDigests ? await hash(sendText(text)) : null })))
+    // RC8 fixes assistant math/line serialization. A previously persisted RC7
+    // answer can therefore have a different digest for this very same native
+    // row. Compute the exact previous representation solely for the existing
+    // one-to-one historical alias matcher; never for user receipts or publishing.
+    const legacyTexts = geminiLegacyHistoryTexts(prefix, anchors);
+    const digests = await Promise.all(texts.map(async (text, i) => ({ exact: await hash(text),
+      render: hasRenderDigests ? await hash(sendText(text)) : null,
+      legacy: legacyTexts[i] ? await hash(legacyTexts[i]) : null })))
       .catch(() => null);
+    if (!digests && pending.replayOnly) return;
     if (!digests || !current() || CLF_DOM.conversationId() !== route) return null;
     const now = CLF_DOM.messages();
     if (now.length < prefix.length || !prefix.every((row, index) => now[index].node === row.node && now[index].id === row.id &&
       now[index].role === row.role && geminiHistoryText(now[index].text) === texts[index])) return null;
+    if (!sameGeminiLegacyTexts(legacyTexts, geminiLegacyHistoryTexts(now.slice(0, prefix.length), anchors))) return null;
+    if (pending.replayOnly) {
+      if (now.length !== prefix.length) return null;
+      if (userSendReceipt || generating || turnId || commandAttempt) return;
+      const waiting = restoreGeminiReplay(pending, prefix, digests) === false;
+      if (waiting || (CLF_DOM.generating() && !pending.expired)) {
+        if (!pending.waiting) {
+          pending.waiting = true;
+          setTimeout(() => {
+            if (!current()) return;
+            pending.expired = true;
+            pending.attempt = null;
+            observe();
+          }, 2000);
+        }
+        return null;
+      }
+      return geminiHistorySnapshot(now);
+    }
     // Legacy reloads journalled user and assistant echoes in separate batches,
     // so journal order cannot be the DOM's order. Match role/digest occurrences
     // one-to-one; each anchor has capacity one, preserving repeated exchanges.
@@ -484,9 +687,14 @@
       (generating && !unwitnessedGeneration && row.id === openedUserMessageId));
     const freshAt = prefix.findIndex(witnessedUser);
     const historyCount = freshAt < 0 ? prefix.length : freshAt;
-    const edges = prefix.slice(0, historyCount).map((row, i) => anchors.flatMap((anchor, index) =>
-      anchor.role === row.role && (anchor.digest === digests[i].exact ||
-        (anchor.renderDigest !== undefined && anchor.renderDigest === digests[i].render)) ? [index] : []));
+    const edges = prefix.slice(0, historyCount).map((row, i) => [
+      ...anchors.flatMap((anchor, index) =>
+        anchor.role === row.role && (anchor.digest === digests[i].exact ||
+          (anchor.renderDigest !== undefined && anchor.renderDigest === digests[i].render)) ? [index] : []),
+      ...anchors.flatMap((anchor, index) =>
+        row.role === 'assistant' && anchor.role === 'assistant' && digests[i].legacy &&
+          anchor.digest === digests[i].legacy ? [index] : [])
+    ]);
     const owners = new Array(anchors.length).fill(-1);
     const assign = (row, visited) => {
       for (const anchor of edges[row]) {
@@ -502,6 +710,7 @@
     for (let i = 0; i < historyCount; i++) assign(i, new Set());
     const matched = new Set(owners.filter(row => row >= 0));
     const maxMatchedRow = matched.size > 0 ? Math.max(...matched) : -1;
+    if (pending.stoppedTail) pending.stoppedTail.row = null;
     // A mid-stream Stop/Quit leaves a canonical assistant shard with final:false whose text can
     // differ from Gemini's settled DOM after reload. When the page is not actively streaming into
     // that row, bind the unclaimed partial assistant anchor (or strictly earlier historical reply)
@@ -509,6 +718,10 @@
     for (let i = 0; i < historyCount; i++) {
       if (matched.has(i) || prefix[i].role !== 'assistant') continue;
       if (i === prefix.length - 1 && CLF_DOM.generating()) continue;
+      if (stoppedGeminiHistoryReply(pending, prefix, edges, i)) {
+        pending.stoppedTail.row = { id: prefix[i].id, text: texts[i] };
+        continue;
+      }
       const prevAnchor = i > 0 && prefix[i - 1].role === 'user' ? owners.indexOf(i - 1) : -1;
       if (prevAnchor < 0) continue;
       const nextAnchor = i + 1 < historyCount ? owners.indexOf(i + 1) : anchors.length;
@@ -518,20 +731,63 @@
       if (partialAnchor >= 0) {
         owners[partialAnchor] = i;
         matched.add(i);
-      } else if (!CLF_DOM.generating() && (i < maxMatchedRow ||
-          (!appActiveTurnId && !userSendReceipt && appSettledQuestionId &&
-            stopQuestionMatches(appSettledQuestionId, appSettledQuestionDigest, appSettledQuestionRenderDigest) &&
-            i - 1 === prefix.findLastIndex(row => row.role === 'user')))) {
+      } else if (i < maxMatchedRow || (!CLF_DOM.generating() &&
+          !appActiveTurnId && !userSendReceipt && appSettledQuestionId &&
+          stopQuestionMatches(appSettledQuestionId, appSettledQuestionDigest, appSettledQuestionRenderDigest) &&
+          i - 1 === prefix.findLastIndex(row => row.role === 'user'))) {
         matched.add(i);
       }
     }
     for (const i of matched) {
       geminiHistoryAliases.set(geminiHistoryKey(prefix[i].role, prefix[i].id), texts[i]);
     }
-    const unresolved = prefix.slice(0, historyCount).some((row, i) => !matched.has(i) &&
+    // A settled reply can be missing from the journal when F5 follows a
+    // worker result (either while the turn is still open or after a reload
+    // closed turn_end without persisting the final prose). Require the exact
+    // question and the unique, attributed last receipt, never just a marker
+    // or the position of the newest answer.
+    const tail = prefix.length - 1;
+    const result = anchors.at(-1);
+    pending.reply = null;
+    const activeReplyMatch = Boolean(result.resultForTurn && !result.completedMissingFinal &&
+      result.resultForTurn === pending.openTurn && pending.questionDigest);
+    const completedReplyMatch = Boolean(!pending.completedFinalPublished && result.completedMissingFinal === true && result.resultForTurn &&
+      result.resultForTurn === pending.missingFinalTurn && pending.missingFinalQuestionDigest);
+    const expectedQuestionDigest = activeReplyMatch
+      ? pending.questionDigest
+      : completedReplyMatch
+        ? pending.missingFinalQuestionDigest
+        : null;
+    if (freshAt < 0 && (activeReplyMatch || completedReplyMatch) && expectedQuestionDigest &&
+        tail >= 2 && result.role === 'user' && result.renderDigest && owners.at(-1) === tail - 1 &&
+        digests.some((digest, i) => i < tail - 1 && prefix[i].role === 'user' && digest.exact === expectedQuestionDigest) &&
+        digests.filter((digest, i) => prefix[i].role === 'user' && digest.render === result.renderDigest).length === 1 &&
+        prefix[tail].role === 'assistant' && !matched.has(tail) &&
+        (!completedReplyMatch || !assistantHasMcpSignal(prefix[tail])) &&
+        prefix.slice(0, tail).every((_, i) => matched.has(i))) {
+      pending.reply = {
+        turnId: result.resultForTurn,
+        node: prefix[tail].node,
+        text: texts[tail],
+        ...(completedReplyMatch ? { completedMissingFinal: true } : {})
+      };
+      geminiHistoryAliases.delete(geminiHistoryKey('assistant', prefix[tail].id));
+    }
+    const unresolved = prefix.slice(0, historyCount).some((row, i) => !matched.has(i) && !(pending.reply && i === tail) &&
       !geminiHistorical(row.role, row.id, row.text) &&
       geminiPublishedRows.get(geminiHistoryKey(row.role, row.id)) !== texts[i]);
-    if (unresolved && matched.size < anchors.length && freshAt < 0) return null;
+    traceGeminiSync('history', 'rows=' + prefix.length + ' matched=' + matched.size +
+      ' result=' + Number(Boolean(result.resultForTurn)) + ' owner=' + Number(owners.at(-1) === tail - 1) +
+      ' reply=' + Number(Boolean(pending.reply)) + ' unresolved=' + Number(unresolved));
+    // A positional alias for an earlier reply does not consume a durable anchor.
+    // Do not publish an unresolved math/line-fidelity tail while a historical
+    // assistant anchor after its matched user is still unclaimed. Wait for the
+    // exact old/new digest or RC7's separately proven missing-final recovery.
+    const previousAnchor = tail > 0 && prefix[tail - 1].role === 'user' ? owners.indexOf(tail - 1) : -1;
+    if (freshAt < 0 && unresolved && !pending.reply && !matched.has(tail) &&
+        legacyTexts[tail] && previousAnchor >= 0 && anchors.some((anchor, index) =>
+          index > previousAnchor && anchor.role === 'assistant' && owners[index] === -1)) return null;
+    if (unresolved && (matched.size < anchors.length || Boolean(result.resultForTurn || result.completedMissingFinal)) && freshAt < 0) return null;
     rememberGeminiTranscript(now);
     return geminiHistorySnapshot(now);
   }
@@ -692,6 +948,9 @@
   let quietTurn = null;
   let quietOutcome = null;
   let geminiQuietProof = null;
+  let blockedEditorSample = null;
+  let geminiStopFence = null;
+  const stoppedGeminiRows = new Map();
   /**
    * Assistant sections that already had a completed-message action before this generation.
    *
@@ -751,6 +1010,10 @@
    * it observes anything.
    */
   let appActiveTurnId = null;
+  let gptFinalOwner = null;
+  let gptFinalCopyGrace = null;
+  let gptFinalToolGrace = null;
+  let activityPullSerial = 0;
   /** The question of the app's newest turn once it has ended — see claimUnrecordedGeneration. */
   let appSettledQuestionId = null;
   let appSettledQuestionDigest = null;
@@ -1086,6 +1349,10 @@
   /** Waits before asking the worker again for a send acknowledgement whose reply was lost. */
   const ACK_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000];
   let userSendReceipt = null;
+  // The actual authorized opening click may witness an optimistic user row
+  // before Angular remounts it on the first concrete conversation route.
+  // This object is display provenance only; never an extra Send permit.
+  let geminiDesktopOpeningWitness = null;
   const pageViewChecks = new Set(); // Existing readiness waits also observe accepted MAIN-world snapshots.
   const sendText = (value) => String(value || '').replace(/\s+/g, '');
   /** Undo page-readback punctuation escapes only; never rewrite authored Send text. */
@@ -1125,6 +1392,9 @@
   function userMessageSource(message) {
     if (!message || message.role !== 'user' || !message.id || !message.node?.isConnected ||
         retiredMessages.has(message.id) || isStale(message.node)) return null;
+    // Inline editor drafts are not authored messages. Never journal a native
+    // question's temporary Quill contents under its old id.
+    if (isGeminiProvider() && message.node.querySelector?.('.edit-container')) return null;
     const turn = stampedFiberTurn({ node: message.node }, [...fiberTurns.values()], fiberScanToken);
     // MAIN may stamp a new frame before its reply arrives, or its descriptor may
     // be rejected as foreign. Neither case may fall back to the same visible text
@@ -1161,11 +1431,13 @@
   }
   /** An app-owned bootstrap may return escaped. Ordinary input authorization keeps
    * matchesSubmittedUser; native message identity and document lifetime still own the receipt. */
-  function matchesSubmittedBootstrap(message, expected) {
+  function matchesSubmittedBootstrap(message, expected, probe = null) {
+    if (probe) probe.candidate = true;
     if (matchesSubmittedUser(message, expected)) return true;
     if (typeof expected !== 'string' || expected.length > 240000) return false;
     const source = userMessageSource(message);
     if (source === null) return false;
+    if (probe) probe.comparable = true;
     const actualMarker = markedAs(source.text), expectedMarker = expected.match(CONTINUATION_MARKER);
     // A marker-only escape must not consume literal path/glob backslashes in the brief.
     if (actualMarker && expectedMarker && actualMarker[1] === expectedMarker[1] && actualMarker[2] === expectedMarker[2] &&
@@ -1423,9 +1695,9 @@
   function sendSubmittedText(stillCurrent, clearAcceptedDraft = true, beforeSend = null, acceptUserReceipt = null,
                              matchesUser = matchesSubmittedUser, receiptTimeoutMs = null, explain = null, mention = currentCoreMention(), sentRequest = null,
                              whileGenerating = false, stillCurrentAfterClick = null, onReceiptProbe = null, onSendClick = null,
-                             onEarlyReceiptProbe = null, allowPreRouteAcceptance = false) {
+                             onEarlyReceiptProbe = null, allowPreRouteAcceptance = false, beforeNativeClick = null, onNativeClickNotStarted = null) {
     return CLF_DOM.send({ stillCurrent, stillCurrentAfterClick, clearAcceptedDraft, beforeSend, acceptUserReceipt, matchesUser, receiptTimeoutMs, mention, explain, sentRequest, whileGenerating,
-      onReceiptProbe, onSendClick, onEarlyReceiptProbe, allowPreRouteAcceptance,
+      onReceiptProbe, onSendClick, onEarlyReceiptProbe, allowPreRouteAcceptance, beforeNativeClick, onNativeClickNotStarted,
       observeEvidence: check => { pageViewChecks.add(check); return () => pageViewChecks.delete(check); } });
   }
   const GOAL_MARKER_INSTRUCTION = '\n\nFor this Goal session only: at the end of each final reply, write exactly one separate last line: [[COS_GOAL:COMPLETE]] if the entire requested task is finished, or [[COS_GOAL:CONTINUE]] if requested work remains. Do not claim completion for partial work. If user input is required, explain it and omit both markers.';
@@ -1433,6 +1705,18 @@
     if (!message || !receipt || (!desktopInputBusy && !commandAttempt && !receipt.accepted &&
         Date.now() - receipt.at > USER_SEND_RECEIPT_MS)) return false;
     const current = CLF_DOM.conversationId();
+    if (receipt.nativeEditProbe) {
+      const proof = receipt.nativeEditProof ?? receipt.nativeEditProbe();
+      // An Update is not an ordinary Send. Exact same-slot replacement, not
+      // equal text in an unrelated latest row, owns the new local turn.
+      if (!proof || proof.messageId !== message.id || receipt.conversationId !== current || receipt.editEpoch !== epoch ||
+          message.role !== 'user' || !message.node?.isConnected || sendText(message.text) !== receipt.text) return false;
+      receipt.nativeEditProof = proof;
+      // The adapter has already established exact replacement identity and text.
+      // History hydration must not depend on a Fiber scan which itself awaits
+      // history hydration. This authorizes only this witnessed user row.
+      return true;
+    }
     const acceptedIdentity = receipt.accepted?.messageId === message.id &&
       receipt.accepted.conversationId === current && receipt.accepted.epoch === epoch;
     const attachmentsMatch = receipt.text || (receipt.attachmentNames?.length &&
@@ -1447,6 +1731,9 @@
   /** `edit`: a question resubmitted through ChatGPT's own editor (#365), not from the composer. */
   function rememberUserSend(inserted = false, edit = null) {
     if (!alive) return;
+    // Any intervening native Send/submit/edit invalidates an older witness,
+    // even when the new composer text is byte-for-byte identical.
+    geminiDesktopOpeningWitness = null;
     // Only the explicitly selected offline Goal backend changes the user prompt.
     const composer = CLF_DOM.composer();
     if (!edit && goalConfig?.backend === 'templates' && (goalConfig?.enabled === true || (!goalConfig?.own && !!goalConfig?.objective)) && goalConfig?.mode !== 'loop' && !desktopDecision) {
@@ -1927,6 +2214,12 @@
    */
   function emit(observation, nativeResultRow = null) {
     if (temporaryPlannerPage()) return;
+    if (isGeminiProvider() && (observation.kind === 'turn_end' ||
+        (observation.kind === 'assistant_message' && observation.final === true))) {
+      traceGeminiSync('emit', 'kind=' + observation.kind + ' owned=' + Number(Boolean(observation.turnId)) +
+        ' alias=' + Number(observation.kind === 'assistant_message' &&
+          geminiHistorical('assistant', observation.messageId, observation.text)));
+    }
     if (isGeminiProvider() && (observation.kind === 'user_message' || observation.kind === 'assistant_message') && observation.messageId) {
       const role = observation.kind === 'user_message' ? 'user' : 'assistant';
       if (!observation.authoredNow && geminiHistorical(role, observation.messageId, observation.text)) return;
@@ -2110,6 +2403,11 @@
       // an ambiguous batch can replay it, which downstream is designed to tolerate; dropping
       // it here cannot be repaired after a service-worker restart.
       observed.sends += 1;
+      if (isGeminiProvider() && batch.some(e => e.event?.kind === 'turn_end' || e.event?.kind === 'assistant_message'))
+        traceGeminiSync('events', 'ok=' + Number(!!reply?.ok) + ' durable=' + Number(!!reply?.durable) +
+          ' pending=' + (Number.isInteger(reply?.pending) ? reply.pending : -1) +
+          ' final=' + Number(batch.some(e => e.event?.kind === 'assistant_message' && e.event.final === true)) +
+          ' end=' + Number(batch.some(e => e.event?.kind === 'turn_end')));
       if (!reply || reply.ok !== true) observed.failures += 1;
       if (reply && reply.ok === true && (reply.durable === true || reply.pending === 0)) {
         retireBoundProjectInput(projectInput, reply.projectBound);
@@ -2289,7 +2587,8 @@
         ? rendered.findLastIndex(message => message.role === 'user' && message.id === questionId)
         : rendered.findLastIndex(message => message.role === 'user');
       for (const message of questionAt >= 0 ? rendered.slice(questionAt + 1) : []) {
-        if (message.role === 'assistant' && message.id && geminiHistoryText(message.text)) {
+        if (message.role === 'assistant' && message.id && geminiHistoryText(message.text) &&
+            message.node !== pendingGeminiTranscriptAnchors?.reply?.node) {
           geminiHistoryAliases.set(geminiHistoryKey('assistant', message.id), geminiHistoryText(message.text));
         }
       }
@@ -2446,6 +2745,7 @@
     clearGeminiRevivalArmTimer();
     clearGeminiPrimeArmTimer();
     geminiNativeMcpTurn = null;
+    blockedEditorSample = null;
     pendingResumes.clear();
     resumedOrder = 0;
     streamGone = null;
@@ -2461,7 +2761,12 @@
     geminiObservedPrefix = [];
     geminiPublishedRows.clear();
     geminiHistoryAliases.clear();
+    geminiReplayAliases.clear();
+    pendingGeminiReplay = null;
     geminiQuestionDigests.clear();
+    geminiStopFence = null;
+    stoppedGeminiRows.clear();
+    adoptedGeminiStop = null;
     pendingGeminiTranscriptAnchors = null;
     appSettledQuestionDigest = null;
     appSettledQuestionRenderDigest = null;
@@ -2489,6 +2794,7 @@
     streamMessageSeq.clear();
     pendingPresentation = null;
     userAnchorByMessage.clear();
+    gptFinalToolGrace = null;
     openedUserMessageId = null;
     openedGeminiUserSnapshot = null;
     liveFiberClosingProof = null;
@@ -2589,6 +2895,7 @@
     fiberScanToken = null;
     fiberPresent = null;
     fiberHasReadTurns = false;
+    fiberEmptyTurnScan = false;
     fiberConsecutiveMisses = 0;
     clearGeminiArenaTimer();
     geminiArenaStable = { turnKey: null, sig: '', since: 0 };
@@ -2737,6 +3044,10 @@
         observe();
         const command = reply?.command;
         if (!reply?.ok || command?.type !== 'stop' || command.turnId !== expected || command.conversationId !== target) return false;
+        if (current() && command.rotation !== true) {
+          if (isGeminiProvider()) rememberRedeemedGeminiStop(command, commandId);
+          retireGeminiMcpForStop();
+        }
         let stopped = false;
         if (idleStopped()) {
           if (generating) {
@@ -2767,10 +3078,14 @@
       const redeemOnce = async () => {
         if (redeemedCommand !== undefined) return redeemedCommand;
         const reply = await ask({ type: 'stop_redeem', id: commandId, client: RUN_ID, conversationId: target });
-        await warmGeminiLatestQuestionDigest();
-        observe();
         const cmd = reply?.command;
         redeemedCommand = (reply?.ok && cmd?.type === 'stop' && cmd.turnId === expected && cmd.conversationId === target) ? cmd : null;
+        if (redeemedCommand && current() && redeemedCommand.rotation !== true) {
+          if (isGeminiProvider()) rememberRedeemedGeminiStop(redeemedCommand, commandId);
+          retireGeminiMcpForStop();
+        }
+        await warmGeminiLatestQuestionDigest();
+        observe();
         return redeemedCommand;
       };
       const unseenHeld = () => current() && generating && !CLF_DOM.generating() && !CLF_DOM.approvalWaiting() && !generationTurn();
@@ -2926,12 +3241,17 @@
    */
   function generationTurn(turns = CLF_DOM.turns()) {
     const question = turns.findLastIndex(turn => turn.role === 'user');
-    const ownsQuestion = Boolean(openedUserMessageId && question >= 0 &&
-      CLF_DOM.messagesIn(turns[question]).some(message => message.role === 'user' && message.id === openedUserMessageId));
+    const presented = question >= 0 && (openedUserMessageId || geminiNativeMcpTurn?.resultReceipt)
+      ? CLF_DOM.messagesIn(turns[question]) : [];
+    // An accepted tool result advances the response boundary, not the
+    // original Send / Stop identity. Never hold the pre-result assistant.
+    const followsResult = geminiNativeMcpTurn?.resultReceipt && presented.some(currentGeminiResult);
+    const ownsQuestion = followsResult || Boolean(openedUserMessageId &&
+      presented.some(message => message.role === 'user' && message.id === openedUserMessageId));
     // Hydration may remount an old answer with a new node after our baseline.
     // An adopted generation still belongs after the latest question; DOM novelty
     // above that boundary cannot establish or retain its assistant owner.
-    if (unwitnessedGeneration) {
+    if (unwitnessedGeneration || followsResult) {
       if (question >= 0) turns = turns.slice(question + 1);
     }
     const heldTurn = genNode ? turnForNode(genNode, turns) : null;
@@ -2972,7 +3292,7 @@
     // still this generation writing. A new node above this generation's own question is not:
     // ChatGPT can remount the previous answer right after Send, and adopting it closed the
     // new turn within milliseconds with that answer's end_turn.
-    const remountAbove = !unwitnessedGeneration && ownsQuestion && turns.indexOf(latest) < question;
+    const remountAbove = !unwitnessedGeneration && !followsResult && ownsQuestion && turns.indexOf(latest) < question;
     for (const node of latest.nodes || [latest.node]) {
       if (!node || priorSections.has(node) || remountAbove) continue;
       genNode = node;
@@ -3166,16 +3486,58 @@
     return { outcome: 'unknown' };
   }
 
+  function currentGeminiResult(row) {
+    const proof = geminiNativeMcpTurn;
+    const receipt = proof?.resultReceipt;
+    return generating && turnId && receipt?.localTurnId === turnId && receipt.emittedMcpResult &&
+      proof.epoch === epoch && proof.conversationId === conversationId &&
+      row?.role === 'user' && row.id === proof.userMessageId && sendText(row.text) === sendText(receipt.text);
+  }
+
   // Gemini's Fiber-compatible descriptor is synthesized from its DOM, not a
   // provider end_turn bit. Admit it only as a candidate for the quiet window.
   function quietEndOutcome(ended, current) {
     const result = endOutcome(ended);
-    if (!isGeminiProvider() || result.outcome !== 'unknown' || !turnId || unwitnessedGeneration ||
+    if (!isGeminiProvider() || !turnId) return result;
+    const resultProof = geminiNativeMcpTurn;
+    const resultFailure = resultProof?.deliveryFailure;
+    if (resultFailure && resultProof.epoch === epoch && resultProof.conversationId === conversationId &&
+        resultFailure.turnId === turnId &&
+        ['unknown', 'completed', 'stalled'].includes(result.outcome) && !stopRequestedAt &&
+        !CLF_DOM.generating() && pendingTools === 0 && ended?.node && ended.node === current?.node &&
+        localGenerationOf(ended) === turnId) {
+      const latest = CLF_DOM.messages().at(-1);
+      if (latest?.role === 'assistant' && latest.node === ended.node && latest.id === resultFailure.assistantId) {
+        // The tool batch was consumed but its successor was not confirmed.
+        // Close this exact idle local turn as failed, never as a final answer
+        // and never by replaying the native tool request or result Send.
+        return { outcome: 'failed', detail: resultFailure.detail };
+      }
+    }
+    if (geminiNativeMcpTurn && ended && (result.outcome === 'unknown' || result.outcome === 'completed') &&
+        CLF_DOM.messagesIn(ended).some(assistantHasMcpSignal)) return { outcome: 'unknown' };
+    if (result.outcome !== 'unknown' ||
         !ended?.node || ended.node !== current?.node || localGenerationOf(ended) !== turnId ||
         CLF_DOM.generating() || isGeminiTurnReconnecting(ended)) return result;
-    const latest = CLF_DOM.messages().at(-1);
+    const rows = CLF_DOM.messages();
+    const latest = rows.at(-1);
     if (latest?.role !== 'assistant' || latest.node !== ended.node || !latest.text?.trim() ||
         settledFinals.has(latest.id)) return result;
+    if (unwitnessedGeneration) {
+      const pending = pendingGeminiTranscriptAnchors;
+      const reply = pending?.reply;
+      // The activity deadline can expire while the journal still owns this
+      // turn. Reconcile only its answer, without reviving the activity grant.
+      const recovered = reply?.turnId === turnId && pending.recordingCurrent && reply.node === latest.node &&
+        reply.text === geminiHistoryText(latest.text) && sameGeminiHistoryRows(pending.snapshot, rows);
+      const hold = !recovered && !currentGeminiResult(rows.at(-2)) ? 'identity' :
+        pendingTools || pending?.blocked ? 'pending' :
+        !CLF_DOM.geminiResponseSettled?.(latest.node) ? 'dom' :
+        geminiTurnCarriesMcpToolRequest(ended) ? 'tool' : 'none';
+      traceGeminiSync('decision', 'hold=' + hold + ' recovered=' + Number(!!recovered));
+      if (hold !== 'none') return result;
+      return { outcome: 'completed' };
+    }
     if (!priorSections.has(ended.node) && CLF_DOM.geminiResponseSettled?.(ended.node)) return { outcome: 'completed' };
     const descriptor = fiberTurnFor(ended);
     if (descriptor?.endMessageId === latest.id && !descriptor.conversationConflict && descriptor.messages?.some(message =>
@@ -3367,6 +3729,11 @@
           // A verified bootstrap or durable desktop ACK may precede the activity pull
           // that releases transcript custody. Reuse its exact native send identity.
           if (matchesUserSendReceipt(message, receipt)) {
+            const witness = geminiDesktopOpeningWitness;
+            if (witness?.receipt === receipt && witness.current() && !witness.observed &&
+                rendered.filter(row => row.role === 'user').length === 1 && message.node?.isConnected) {
+              witness.observed = { id: message.id, node: message.node, conversationId: CLF_DOM.conversationId(), epoch };
+            }
             userSendReceipt = null;
             return { messageId: message.id, baseline: receipt.baseline };
           }
@@ -3393,7 +3760,7 @@
       // conversation, so filing it here would be filing chat A's transcript into chat B.
       if (retiredMessages.has(message.id) || isStale(message.node)) continue;
       if (message.role === 'user') {
-        if (isGeminiProvider() && geminiHistorical('user', message.id, message.text) &&
+        if (isGeminiProvider() && (geminiHistorical('user', message.id, message.text) || replayedGeminiRow('user', message.id, message.text)) &&
             !(userSendReceipt && matchesUserSendReceipt(message, userSendReceipt))) continue;
         const source = userMessageSource(message);
         if (!source) continue;
@@ -3402,7 +3769,18 @@
         // is pending. A canonical user-authored marker remains literal text.
         // Gemini has no pending Fiber source to wait for. Its collapsed text is
         // retained verbatim; the app outbox owns the original authored prompt.
-        if (!isGeminiProvider() && !source.canonical && /^\\?\[\\?\[COS\\?_CONTEXT\\?:\d{1,6}\\?\]\\?\]/.test(source.text) && CLF_DOM.userPromptText(source.text) === null) continue;
+        if (!isGeminiProvider() && !source.canonical && /^\\?\[\\?\[(?:GF|COS)\\?_CONTEXT\\?:\d{1,6}\\?\]\\?\]/.test(source.text) && CLF_DOM.userPromptText(source.text) === null) {
+          // Keep the observed bytes of the exact opening worker message, not a
+          // reconstructed prompt. Worker-assignment projection can disclose an
+          // incomplete capture without pretending it is complete authored text.
+          const opening = /^\[\[(?:GF|COS)_CONTEXT:(\d{1,6})\]\](?:\r?\n)?(?=You are a coding agent working with the user through (?:GemForge|Chat On Steroids)\.)/.exec(source.text);
+          if (!(bootstrap === 'worker' && conversationId && CLF_DOM.conversationId() === conversationId &&
+              opening && Number(opening[1]) > source.text.length - opening[0].length &&
+              rendered.filter(row => row.role === 'user').length === 1 &&
+              newestUserId === message.id && userAnchorByMessage.size === 0 &&
+              !reportedUserMessages.has(message.id) &&
+              (!openedUserMessageId || openedUserMessageId === message.id))) continue;
+        }
         const text = source.text;
         const sentModel = sendModels.get(message.id);
         // As in the Fiber path: the model is part of the occurrence, so a late report re-emits.
@@ -3425,7 +3803,7 @@
             markSeen(key, reaction);
             geminiPublishedRows.set(geminiHistoryKey('user', message.id), geminiHistoryText(text));
           }
-          if (justAuthored) newUserMessage = justAuthored;
+          if (justAuthored) newUserMessage = acceptedResultEcho ? { ...justAuthored, mcpResultContinuation: true } : justAuthored;
           continue;
         }
         // Presentation is not enough to commit a continuation, but it is enough to stop this
@@ -3495,13 +3873,102 @@
    * `publishFinal` is false when the Fiber pass already published the answer or when the
    * turn ended without a final to publish. A completed lifecycle is not itself an answer.
    */
-  function finishGeneration(ended, result, publishFinal = true) {
+  /**
+   * Single-owner synchronous Gemini final publication.
+   *
+   * Uses the exact `messagesReported` signature format as `refreshFiber()` so a subsequent
+   * async Fiber scan deduplicates cleanly, while guaranteeing the final `assistant_message`
+   * is queued BEFORE `turn_end(completed)` in the same flush batch (or published once for a
+   * verified completed turn missing its final).
+   */
+  function publishGeminiFinalAssistant(msg, ownerTurnId, opts = { activeNow: true, goalEligible: true, handoff: false }) {
+    if (!isGeminiProvider() || !msg || msg.role !== 'assistant' || !msg.id || !ownerTurnId) return false;
+    const text = String(msg.text || '');
+    if (!text.trim() || assistantHasMcpSignal(msg)) return false;
+    if (geminiHistorical('assistant', msg.id, text)) return false;
+    const priorMessage = messagesReported.get(msg.id);
+    const steeredTransition = Boolean(priorMessage?.owner && steeredTurns.has(priorMessage.owner));
+    const ownerConflict = Boolean(
+      priorMessage?.conflicted || (priorMessage?.owner && priorMessage.owner !== ownerTurnId && !steeredTransition)
+    );
+    const owner = ownerConflict ? '' : ownerTurnId;
+    if (!owner) return false;
+    const signature = `final\u0000${text}\u0000\u0000${owner}\u0000\u0000${msg.id}\u0000\u0000`;
+    if (priorMessage?.signature === signature) return false;
+    messagesReported.set(msg.id, { signature, owner, conflicted: ownerConflict, text });
+    emit({
+      kind: 'assistant_message',
+      messageId: msg.id,
+      providerMessageId: msg.id,
+      docId: RUN_ID,
+      docSeq: ++observationSeq,
+      turnId: owner,
+      text,
+      renderedHtml: '',
+      ...(opts.activeNow ? { activeNow: true } : {}),
+      state: 'final',
+      final: true,
+      ...(opts.missingFinalRecovery ? { missingFinalRecovery: opts.missingFinalRecovery } : {}),
+      ...(opts.goalEligible && goalTerminalCandidate('completed', owner, Boolean(opts.handoff))
+        ? { goalEligible: true }
+        : {})
+    });
+    if (notePresentation(msg.id, text)) expediteActivityPull();
+    return true;
+  }
+
+  function ownsGptPrimeFinal(endedTurnId) {
+    return Boolean(!isGeminiProvider() && bootstrap === null && endedTurnId &&
+      gptFinalOwner?.conversationId === conversationId && gptFinalOwner?.epoch === epoch &&
+      gptFinalOwner?.sessionId === observed.session && gptFinalOwner?.turnId === endedTurnId &&
+      gptFinalOwner?.questionId === openedUserMessageId && openedUserMessageId &&
+      (userAnchorByMessage.get(openedUserMessageId)?.seq ?? -1) >= 0 &&
+      CLF_DOM.messages().filter(row => row.role === 'user').at(-1)?.id === openedUserMessageId);
+  }
+
+  function finishGeneration(ended, result, publishFinal = true, options = {}) {
     // Capture the durable identity before tearing local lifecycle state down. A generation
     // without one is not something the recorder can reconcile after reload, so it must never
     // publish a lifecycle boundary (or seed a settled-section mapping) that could close some
     // other named turn by accident. Modern generations always mint/adopt an id; this is the
     // fail-closed guard for stale/legacy/reinjected state.
     const endedTurnId = turnId;
+    if (publishFinal && result.outcome === 'completed' && isGeminiProvider() && stoppedGeminiReader()) return;
+    blockedEditorSample = null;
+    // An ordinary ChatGPT chat needs the app's exact current session/turn and
+    // its durable question anchor before using the existing strict native DOM proof.
+    // Never borrow a previous question or derive prose from a report.
+    const ownsPrimeFinal = ownsGptPrimeFinal(endedTurnId);
+    const toolGrace = gptFinalToolGrace?.owner.turnId === endedTurnId ? gptFinalToolGrace : null;
+    gptFinalToolGrace = null;
+    gptFinalCopyGrace = null;
+    const nativeFinal = !isGeminiProvider() && (bootstrap === 'worker' || ownsPrimeFinal) &&
+      endedTurnId && publishFinal && result.outcome === 'completed' &&
+      conversationId && CLF_DOM.conversationId() === conversationId &&
+      fiberEmptyTurnScan && !fiberHasReadTurns && !unwitnessedGeneration &&
+      !stopRequestedAt && !CLF_DOM.generating() && !approvalHolding() &&
+      pendingTools === 0 && localGenerationOf(ended) === endedTurnId
+      ? CLF_DOM.completedWorkerAnswer(ended) : null;
+    const priorNative = nativeFinal && messagesReported.get(nativeFinal.id);
+    // A fresh zero only removes a veto. It cannot supply the text, swap the
+    // original question/session or replace the native row during the wait.
+    const sameToolAnswer = !toolGrace || (ownsPrimeFinal && gptFinalOwner && gptFinalOwner.pullSerial > toolGrace.fence &&
+      (toolGrace.scanFence == null || toolGrace.scanReady) &&
+      gptFinalOwner.toolsIdle && gptFinalOwner.seenAt >= toolGrace.since && gptFinalOwner.seenAt <= toolGrace.until &&
+      gptFinalOwner.sessionId === toolGrace.owner.sessionId && gptFinalOwner.questionId === toolGrace.owner.questionId &&
+      gptFinalOwner.epoch === toolGrace.owner.epoch && gptFinalOwner.conversationId === toolGrace.owner.conversationId &&
+      nativeFinal && nativeFinal.node === toolGrace.answer.node && nativeFinal.id === toolGrace.answer.id && nativeFinal.text === toolGrace.answer.text);
+    if (nativeFinal && sameToolAnswer && !retiredMessages.has(nativeFinal.id) &&
+        !isStale(nativeFinal.node) && !knownFinals.has(nativeFinal.id) &&
+        (!ownsPrimeFinal || (!priorNative?.conflicted && (!priorNative?.owner || priorNative.owner === endedTurnId)))) {
+      emit({
+        kind: 'assistant_message', messageId: nativeFinal.id, providerMessageId: nativeFinal.id,
+        docId: RUN_ID, docSeq: ++observationSeq, turnId: endedTurnId,
+        text: nativeFinal.text, renderedHtml: '', state: 'final', final: true, activeNow: true
+      });
+      if (notePresentation(nativeFinal.id, nativeFinal.text)) expediteActivityPull();
+    }
+    adoptedGeminiStop = null;
     liveFiberClosingProof = null;
     streamGone = null;
     resumedOrder = 0;
@@ -3539,6 +4006,29 @@
       };
       fiberSettleUntil = Date.now() + (result.reason === 'thinking_failed' ? STALL_MS : FIBER_SETTLE_MS);
     }
+    if (isGeminiProvider() && endedTurnId && publishFinal && result.outcome === 'completed') {
+      const endedMsgs = ended
+        ? CLF_DOM.messagesIn(ended).filter(message => message.role === 'assistant' && message.id && String(message.text || '').trim())
+        : [];
+      let finalMsg = endedMsgs.at(-1) || null;
+      if (!finalMsg && pendingGeminiTranscriptAnchors?.reply?.turnId === endedTurnId) {
+        const latest = rebindGeminiRemountedUser(CLF_DOM.messages()).at(-1);
+        if (latest?.role === 'assistant' && latest.id && latest.node === pendingGeminiTranscriptAnchors.reply.node &&
+            geminiHistoryText(latest.text) === pendingGeminiTranscriptAnchors.reply.text) {
+          finalMsg = latest;
+        }
+      }
+      if (finalMsg) {
+        if (pendingGeminiTranscriptAnchors?.reply?.turnId === endedTurnId &&
+            pendingGeminiTranscriptAnchors.reply.node === finalMsg.node) {
+          geminiHistoryAliases.delete(geminiHistoryKey('assistant', finalMsg.id));
+        }
+        const endedFiberTurn = fiberTurnFor(ended);
+        const handoff = Boolean(endedFiberTurn && [...markedContinuationTurns()].some(([, marked]) =>
+          marked.kind === 'HANDOFF' && marked.answer === endedFiberTurn));
+        publishGeminiFinalAssistant(finalMsg, endedTurnId, { activeNow: true, goalEligible: true, handoff });
+      }
+    }
     if (endedTurnId && publishFinal && result.outcome === 'completed') {
       void refreshFiber({
         pageTurnId: ended?.id || null,
@@ -3568,7 +4058,7 @@
     // and waits for it to hold still first. See noteGoalTurn.
     // A broker-authorized worker revival handoff closes stuck local `generating` as `unknown`
     // and must never enter the Goal loop.
-    if (result.reason !== 'worker_revival_handoff') noteGoalTurn(ended, result.outcome, endedTurnId);
+    if (result.reason !== 'worker_revival_handoff' && options?.skipGoal !== true) noteGoalTurn(ended, result.outcome, endedTurnId);
     turnStartedAt = 0;
     unwitnessedGeneration = false;
     genNode = null;
@@ -3815,7 +4305,8 @@
     // second or so over an empty transcript while a reloaded page hydrates, and a witness
     // taken from that flicker let the degraded DOM rule close the adopted turn from the
     // previous answer's prose once Stop went away again.
-    if (generating && nowGenerating && (!unwitnessedGeneration || generationTurn(observedTurns))) {
+    if (generating && nowGenerating && (!unwitnessedGeneration ||
+        (generationTurn(observedTurns) && (!isGeminiProvider() || (geminiHistoryObservationReady() && Boolean(CLF_DOM.stopButton?.())))))) {
       unwitnessedGeneration = false;
     }
 
@@ -3844,16 +4335,30 @@
     // version that asked only whether *this page load* had journalled the message closed a
     // live turn on every reload, and split every chat's opening turn in two.
     // Stop stayed through the send: the running response took this message (see steeredTurns).
+    const mcpResultContinuation = Boolean(
+      isGeminiProvider() &&
+      submission?.mcpResultContinuation === true &&
+      newUserMessage &&
+      geminiNativeMcpTurn?.resultReceipt?.emittedMcpResult === true &&
+      geminiNativeMcpTurn.userMessageId === newUserMessage
+    );
     const steering = Boolean(generating && newUserMessage && nowGenerating && turnId);
-    let continuedTurn = steering;
+    let continuedTurn = steering || mcpResultContinuation;
     if (generating && newUserMessage) {
       // A newly authored question closes the adopted turn before it. If its answer
       // and this question hydrated together, apply the original-question guard to
       // that prefix, not to the next turn. Missing exact boundaries stay unowned.
-      const nextQuestion = unwitnessedGeneration ? observedTurns.findIndex(turn =>
+      // For an app-authored Gemini `cos-mcp-result` continuation, scope the prior
+      // tool-request turn strictly before the result row so `followsResult` does not
+      // discard the preceding tool-request turn and misclassify it as interrupted.
+      const nextQuestion = (unwitnessedGeneration || mcpResultContinuation) ? observedTurns.findIndex(turn =>
         turn.role === 'user' && CLF_DOM.messagesIn(turn).some(message => message.id === newUserMessage)) : -1;
-      const closingTurns = unwitnessedGeneration ? observedTurns.slice(0, Math.max(0, nextQuestion)) : observedTurns;
-      const ended = quietTurn || generationTurn(closingTurns);
+      const closingTurns = (unwitnessedGeneration || mcpResultContinuation) && nextQuestion >= 0
+        ? observedTurns.slice(0, nextQuestion)
+        : observedTurns;
+      const ended = mcpResultContinuation
+        ? (quietTurn || currentAssistantTurn(closingTurns) || generationTurn(closingTurns))
+        : (quietTurn || generationTurn(closingTurns));
       const fresh = endOutcome(ended);
       const result = quietOutcome && quietOutcome.outcome !== 'unknown' ? quietOutcome : fresh;
       const endedFinal = ended && fiberTurnFor(ended)?.endMessageId;
@@ -3865,8 +4370,11 @@
       // A new user message is an actual boundary, unlike a disappearing Stop control. Once
       // that boundary is proven, exact Fiber terminal evidence or authored prose classifies
       // the old turn as completed when no stronger failure/interruption/stall outcome exists.
+      // An authenticated Gemini `cos-mcp-result` continuation is a normal internal handoff
+      // after tool execution (never an interruption by a new user message), while explicit
+      // Stop/failure outcomes are still preserved untouched.
       const bounded = result.outcome === 'unknown'
-        ? endedTerminal || answerText(ended).length > 0
+        ? mcpResultContinuation || endedTerminal || answerText(ended).length > 0
           ? { outcome: 'completed' }
           : {
             outcome: 'interrupted',
@@ -3886,12 +4394,17 @@
       // A turn whose own end_turn Fiber already shows is completed, not continued: its final
       // keeps its owner even when the scan that reports it returns after the next question opens.
       const replacedUnfinished = !endedTerminal && result.outcome === 'unknown' && (bounded.outcome === 'interrupted' || fiberPresent === true);
-      continuedTurn = !endedTerminal && (steering || replacedUnfinished);
+      continuedTurn = mcpResultContinuation || (!endedTerminal && (steering || replacedUnfinished));
       if (continuedTurn && turnId) {
         steeredTurns.add(turnId);
         if (steeredTurns.size > 32) steeredTurns.delete(steeredTurns.values().next().value);
       }
-      finishGeneration(ended, continuedTurn ? { ...bounded, continued: true } : bounded, false);
+      finishGeneration(
+        ended,
+        continuedTurn ? { ...bounded, continued: true } : bounded,
+        false,
+        { skipGoal: mcpResultContinuation }
+      );
     }
 
     // A turn is opened by a send, and by nothing else.
@@ -3946,6 +4459,9 @@
       stallReported = false;
       genCount++;
       turnId = `g-${RUN_ID}-${epoch}-${genCount}`;
+      if (mcpResultContinuation && geminiNativeMcpTurn?.resultReceipt && geminiNativeMcpTurn.userMessageId === newUserMessage) {
+        geminiNativeMcpTurn.resultReceipt.localTurnId = turnId;
+      }
       unwitnessedGeneration = false;
       bindResumeGoalTurn(turnId);
       genNode = null;
@@ -3971,6 +4487,14 @@
       // state the resume exists to keep, since recorder.ts empties `progress`, `pageTools`
       // and the pending sightings on every turn_start.
       emit({ kind: 'turn_start', turnId });
+      // Refresh the app-backed opening proof after this journal batch, rather
+      // than waiting for the slow idle poll while a short answer finishes.
+      if (!isGeminiProvider() && bootstrap === null && observed.session && conversationId) {
+        const openingTurn = turnId, openingEpoch = epoch, openingConversation = conversationId;
+        void flush().then(sent => {
+          if (sent && generating && turnId === openingTurn && epoch === openingEpoch && conversationId === openingConversation) expediteActivityPull();
+        }).catch(() => {});
+      }
       // A witnessed Send's baseline is exact. A claimed turn keeps its own final (#1226);
       // any other turn without a baseline files every final already on the page as history.
       const finalsAtSend = submission ? submission.baseline?.finals : claimedHistoryFinals(newUserMessage);
@@ -4031,6 +4555,7 @@
     const pendingSendEvidence = (pageViewChecks.size > 0 && desktopInputBusy) ||
       pendingDecisionEvidence ||
       userSendReceipt && Date.now() - userSendReceipt.at < USER_SEND_RECEIPT_MS;
+    const scanFence = fiberReadSerial;
     let liveRefresh = null;
     if (continuationJournalPending || generating || pendingSendEvidence) {
       const receipt = userSendReceipt, observedEpoch = epoch, observedConversation = conversationId;
@@ -4123,7 +4648,8 @@
     if (generating && !nowGenerating && !heldForApproval && !geminiNativeHold) {
       // The turn as it stood on the first quiet observation, read once. See quietOutcome.
       const gemini = isGeminiProvider();
-      if (quietSince === 0) {
+      if (quietSince === 0 || (gemini && (quietTurn?.node || null) !== (turn?.node || null) &&
+          (unwitnessedGeneration || geminiNativeMcpTurn?.resultReceipt?.localTurnId === turnId))) {
         quietSince = Date.now();
         quietTurn = turn || null;
         quietOutcome = quietEndOutcome(turn, turn);
@@ -4137,6 +4663,16 @@
       }
       const ended = quietTurn || turn;
       const freshOutcome = quietEndOutcome(ended, turn);
+      if (gemini && unwitnessedGeneration) traceGeminiSync('quiet',
+        'node=' + Number(!!ended?.node) + ' same=' + Number(!!ended && ended.node === turn?.node) +
+        ' owned=' + Number(localGenerationOf(ended) === turnId) + ' complete=' + Number(freshOutcome.outcome === 'completed') +
+        ' history=' + Number(!!pendingGeminiTranscriptAnchors?.reply) + ' tools=' + Number(pendingTools > 0));
+      // A reload proof can disappear on remount, a pending barrier, or a new
+      // question. A previous quiet sample cannot finalize the replacement.
+      if (gemini && unwitnessedGeneration && quietOutcome?.outcome === 'completed' && freshOutcome.outcome === 'unknown') {
+        quietOutcome = freshOutcome;
+        quietSince = Date.now();
+      }
       // An error discovered after an earlier quiet/unknown observation starts its
       // own grace. All subsequent real progress uses the existing lastChangeAt.
       if (freshOutcome.reason === 'thinking_failed' && quietOutcome?.reason !== 'thinking_failed') {
@@ -4188,9 +4724,54 @@
       // never a terminal boundary on its own. User stop is already explicit; a new user
       // message is handled above, and Fiber end_turn closes independently in refreshFiber().
       const markerOnlyInterrupted = result.outcome === 'interrupted' && !stopRequestedAt;
+      const geminiHistoryPending = gemini && !stopRequestedAt && result.outcome === 'completed' &&
+        !geminiHistoryObservationReady();
+      let gptCopyPending = false;
+      // The activity feed can still show a running tool after the native
+      // answer settles. Give only an already proven, bound answer one short
+      // refresh of the normal activity feed before closing the local turn.
+      // Never repeat the tool, prompt or provider request.
+      if (!gemini && settled && result.outcome === 'completed' && !stopRequestedAt && !unwitnessedGeneration &&
+          !fiberHasReadTurns && !approvalHolding() &&
+          ((pendingTools > 0 && (fiberEmptyTurnScan || gptFinalOwner?.toolsPending)) ||
+            (!fiberEmptyTurnScan && gptFinalOwner?.toolsIdle) ||
+            (gptFinalToolGrace && gptFinalToolGrace.owner.turnId === turnId &&
+              (pendingTools > 0 || gptFinalOwner?.pullSerial <= gptFinalToolGrace.fence ||
+                (gptFinalToolGrace.scanFence != null && !gptFinalToolGrace.scanReady)))) &&
+          localGenerationOf(ended) === turnId && ownsGptPrimeFinal(turnId) &&
+          conversationId && CLF_DOM.conversationId() === conversationId && !CLF_DOM.generating()) {
+        const answer = CLF_DOM.completedWorkerAnswer(ended);
+        if (answer && !isStale(answer.node) && !retiredMessages.has(answer.id) && !knownFinals.has(answer.id)) {
+          const now = Date.now();
+          if (gptFinalToolGrace?.owner.turnId !== turnId) {
+            // observe() launched a page scan asynchronously before this close.
+            // When no scan has succeeded yet, let the verified empty result
+            // arrive within the same one-shot window. Never infer it on timeout.
+            gptFinalToolGrace = { owner: gptFinalOwner, answer, fence: activityPullSerial, since: now, until: now + 800,
+              scanFence: fiberEmptyTurnScan ? null : scanFence, scanReady: false };
+            expediteActivityPull();
+            requestUnthrottledObserve(800, true);
+          }
+          gptCopyPending = now < gptFinalToolGrace.until;
+        }
+      }
+      // A proven, idle GPT reply can paint its native Copy action just after
+      // prose. Give only that same turn one short opportunity; never loop,
+      // switch tabs, resend, or treat missing Copy as terminal prose.
+      if (!gemini && settled && result.outcome === 'completed' && !stopRequestedAt && !unwitnessedGeneration &&
+          fiberEmptyTurnScan && !fiberHasReadTurns && pendingTools === 0 && !approvalHolding() &&
+          localGenerationOf(ended) === turnId && ownsGptPrimeFinal(turnId) &&
+          gptFinalToolGrace?.owner.turnId !== turnId && !CLF_DOM.completedWorkerAnswer(ended)) {
+        const now = Date.now();
+        if (gptFinalCopyGrace?.turnId !== turnId) {
+          gptFinalCopyGrace = { turnId, until: now + 800 };
+          requestUnthrottledObserve(800, true);
+        }
+        gptCopyPending = now < gptFinalCopyGrace.until;
+      }
       if (
         stopRequestedAt ||
-        (result.outcome !== 'unknown' && !markerOnlyInterrupted && settled)
+        (result.outcome !== 'unknown' && !markerOnlyInterrupted && settled && !geminiHistoryPending && !gptCopyPending)
       ) {
         // The turn the end is about is the one that was on screen when it went quiet.
         // Re-reading it here would pick up whatever ChatGPT has rendered since, which during
@@ -4198,6 +4779,68 @@
         finishGeneration(ended, result);
       } else if (result.outcome === 'unknown' && settled) {
         maybeSettleStaleTurnForWaitingRevival(conversationId, turn);
+      }
+    }
+
+    // Safe single-owner recovery for a Gemini turn whose durable turn_end(completed) was already
+    // persisted after an authenticated mcpResult while its final prose assistant_message was
+    // dropped across a reload. Never re-opens or re-ends the turn, never replays MCP/workers.
+    if (isGeminiProvider() && pendingGeminiTranscriptAnchors) {
+      const pending = pendingGeminiTranscriptAnchors;
+      if (generating || resumeIdentityPending || stopRequestedAt || nowGenerating ||
+          pending.completedFinalPublished || pending.reply?.completedMissingFinal !== true ||
+          !pending.missingFinalCurrent || pending.blocked || pendingTools || !geminiHistoryObservationReady()) {
+        pending.completedFinalProof = null;
+      } else {
+        const reply = pending.reply;
+        const rows = rebindGeminiRemountedUser(CLF_DOM.messages());
+        const latest = rows.at(-1);
+        const reconnecting = Boolean(latest?.node && CLF_DOM.geminiResponseReconnecting?.([latest.node], latest.text));
+        if (pendingGeminiTranscriptAnchors !== pending || latest?.role !== 'assistant' || !latest.id || latest.node !== reply.node ||
+            geminiHistoryText(latest.text) !== reply.text || !sameGeminiHistoryRows(pending.snapshot, rows) ||
+            assistantHasMcpSignal(latest) || !CLF_DOM.geminiResponseSettled?.(latest.node) ||
+            reconnecting || settledFinals.has(latest.id)) {
+          pending.completedFinalProof = null;
+        } else {
+          // An action bar may hydrate before the complete prose. Reuse the
+          // existing native settle window/wake, but bind it to this exact
+          // recovery proof and transcript, not merely an idle composer.
+          const now = Date.now();
+          const proof = pending.completedFinalProof;
+          if (!proof || proof.reply !== reply || proof.snapshot !== pending.snapshot ||
+              proof.id !== latest.id || proof.text !== latest.text || now < proof.since) {
+            pending.completedFinalProof = { reply, snapshot: pending.snapshot, id: latest.id, text: latest.text, since: now };
+          }
+          const remaining = GEMINI_SETTLED_MS - (now - pending.completedFinalProof.since);
+          if (remaining > 0) {
+            requestUnthrottledObserve(remaining + 100, true);
+          } else {
+            geminiHistoryAliases.delete(geminiHistoryKey('assistant', latest.id));
+            const published = publishGeminiFinalAssistant(latest, reply.turnId, {
+              activeNow: false,
+              goalEligible: false,
+              handoff: false,
+              missingFinalRecovery: {
+                questionId: pending.missingFinalQuestionId,
+                questionDigest: pending.missingFinalQuestionDigest,
+                resultDigest: pending.anchors.at(-1).digest
+              }
+            });
+            if (published) {
+              settledFinals.add(latest.id);
+              geminiHistoryAliases.set(geminiHistoryKey('assistant', latest.id), geminiHistoryText(latest.text));
+              // The existing background journal owns this queued observation.
+              // Until Main catches up, another activity response may still
+              // advertise missing-final. Never spend it on a remounted ID.
+              pending.completedFinalPublished = true;
+              pending.completedFinalProof = null;
+              pending.reply = null;
+              pending.missingFinalCurrent = false;
+              traceGeminiSync('decision', 'hold=none recovered=1 completed=1');
+              void flush();
+            }
+          }
+        }
       }
     }
 
@@ -4417,6 +5060,9 @@
     let idlePresentationPending = false;
     const observer = new MutationObserver((records) => {
       if (!recorderHandle.healthy() || !sameChat()) return;
+      if (blockedEditorSample && records.some(record =>
+          blockedEditorSample.node.contains(record.target) || blockedEditorSample.user.contains(record.target) ||
+          record.target.closest?.('input-area-v2, input-area, [role="status"], [role="alert"]'))) blockedEditorSample = null;
       // Attribute-only native updates matter when React reuses the submit button or toggles aria-busy.
       // Ignore unrelated styling/Fiber stamps; they cannot change composer readiness.
       if (records.every(record => record.type === 'attributes')) {
@@ -4731,9 +5377,11 @@
   /** Exact scan frame those two descriptor maps came from. */
   let fiberScanToken = null;
   let fiberAsking = null;
+  let fiberReadSerial = 0;
   /** Off until the helper answers once, so a browser without it behaves exactly as before. */
   let fiberPresent = null; // Unknown until this document gets a reply or a definitive repair failure.
   let fiberHasReadTurns = false;
+  let fiberEmptyTurnScan = false;
   let fiberConsecutiveMisses = 0;
   /**
    * An automatic attempt this page stopped before asking while the page-model helper could not be
@@ -5364,6 +6012,7 @@
    */
   function askFiber() {
     if (fiberAsking) return fiberAsking;
+    const readSerial = ++fiberReadSerial;
     const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     fiberAsking = new Promise((resolve) => {
       let done = false;
@@ -5401,7 +6050,8 @@
           else rows.set(row.index, row);
         }
         for (const [index, row] of rows) if (row === null) rows.delete(index);
-        finish({ rows, turns, scanToken: data.scanToken });
+        finish({ rows, turns, scanToken: data.scanToken, readSerial,
+          explicitlyEmpty: Array.isArray(data.turns) && data.turns.length === 0 });
       };
       window.addEventListener('message', onMessage);
       setTimeout(() => finish(null), FIBER_TIMEOUT_MS);
@@ -5414,7 +6064,7 @@
     return fiberAsking;
   }
 
-  const GEMINI_MCP_BOOTSTRAP_HEADER = '## Local CoS MCP tools (cos-mcp v1)';
+  const GEMINI_MCP_BOOTSTRAP_HEADER = '## Local GemForge MCP tools (cos-mcp v1)';
   // Live Education composer cut a ~30k normalized draft mid-JSON. Keep a
   // conservative 24k budget for Education/unknown accounts, and allow 64k on
   // verified paid Pro/Ultra accounts. Exact composer draft & receipt checks
@@ -5423,6 +6073,11 @@
   const GEMINI_PAID_DRAFT_BUDGET = 64_000;
   const GEMINI_MCP_RESULT_LIMIT = GEMINI_NATIVE_DRAFT_BUDGET;
   const GEMINI_MCP_INLINE_SOFT_LIMIT = 10_000;
+  // Moderate multi-call Context Mode results can also stall native inline
+  // Send (live 2026-12-14: 4,799 UTF-8 bytes). Prefer the already supported
+  // lossless compact transport before issuing an irreversible click. This
+  // is a routing preference, not a provider limit or a truncation threshold.
+  const GEMINI_MCP_CONTEXT_BATCH_INLINE_BYTES = 4_096;
   const GEMINI_MCP_FALLBACK_INLINE_LIMIT = 9_500;
   const GEMINI_MCP_ATTACHMENT_MAX_BYTES = 1024 * 1024;
   function geminiDraftBudget(tier) {
@@ -5474,7 +6129,15 @@
     geminiPrimeArmTimer = null;
   }
 
-  function disarmGeminiNativeMcpTurn() {
+  const stoppedGeminiMcpCommands = new Set();
+
+  function retireGeminiMcpForStop() {
+    if (!isGeminiProvider()) return;
+    if (agentCommandId) stoppedGeminiMcpCommands.add(agentCommandId);
+    disarmGeminiNativeMcpTurn('disarmed-user-stop');
+  }
+
+  function disarmGeminiNativeMcpTurn(reason = 'disarmed-task-mode') {
     clearGeminiNativeSettleTimer();
     clearGeminiArenaTimer();
     clearGeminiRevivalArmTimer();
@@ -5484,14 +6147,14 @@
       geminiMcpRole = null;
       agentCommandId = null;
     }
-    geminiMcpArmState = 'disarmed-task-mode';
+    geminiMcpArmState = reason;
   }
 
   function armGeminiNativeMcpTurn(target, commandId, userMessageId, resultTurn = 0, attachmentReceipt = null) {
     // Only the specific native user row proven by CLF_DOM.send's fresh-message
     // receipt can authorize a later assistant tool fence. The visible "latest
     // user" is not sufficient: a remount or another user Send may change it.
-    if (!isGeminiProvider() || !geminiMcpActor() || !commandId || agentCommandId !== commandId ||
+    if (!isGeminiProvider() || !geminiMcpActor() || !commandId || agentCommandId !== commandId || stoppedGeminiMcpCommands.has(commandId) ||
         !userMessageId || !target || CLF_DOM.conversationId() !== target) {
       geminiMcpArmState = 'owner-or-route-refused';
       return false;
@@ -5747,6 +6410,7 @@
     }
     if (!armGeminiNativeMcpTurn(owner.conversationId, commandId, user.id, resultTurn)) return false;
     geminiNativeMcpTurn.resultReceipt = {
+      localTurnId: generating ? turnId : null,
       at: acceptedResultUser.at,
       text: resultText,
       turnId: canonicalTurnId,
@@ -6003,7 +6667,7 @@
 
   function maybeObserveGeminiModelFallback() {
     if (!alive || !isGeminiProvider() || !conversationId || generating || CLF_DOM.generating() ||
-        desktopInputBusy || modelCatalogBusy || !geminiRequestedSelection ||
+        desktopInputBusy || modelCatalogBusy || !geminiHistoryObservationReady() || !geminiRequestedSelection ||
         geminiRequestedSelection.conversationId !== conversationId) return;
     const req = geminiRequestedSelection;
     const observed = CLF_DOM.geminiClosedPickerSelection?.() || null;
@@ -6299,19 +6963,33 @@
   // Exposes ONLY phase names, counts and boolean flags (never prompt, model,
   // credential, path or URL text). Rate-limited so it never spams the bridge.
   const geminiMcpDiagSent = new Map();
+  // Per-turn delivery & timing diagnostics must never be silently dropped by the 60s
+  // identical-string dedup window (e.g. two mutation-check cycles with identical byte count).
+  const NEVER_DEDUP_GEMINI_DIAG_STAGES = new Set([
+    'calling-mcp',
+    'result-context-budget',
+    'result-receipt-progress',
+    'result-receipt',
+    'result-send',
+    'result-context-delivery',
+    'context-delivery-revoked',
+    'input-timing'
+  ]);
   function reportGeminiMcpDiag(stage, detail, targetConv = null) {
     if (!alive || !isGeminiProvider() || TEST_MODE) return;
     const safeStage = String(stage || '').replace(/[^a-z0-9_.-]/gi, '').slice(0, 48);
     const safeDetail = String(detail || '').replace(/[^a-z0-9_:=,./ -]/gi, '').trim().slice(0, 220);
     if (!safeStage || !safeDetail) return;
     const conv = targetConv || conversationId || CLF_DOM.conversationId() || null;
-    const rateKey = `${conv || ''}|${safeStage}|${safeDetail.replace(/\b((?:res|pri|opn|rev)_exp_)\d+s\b/g, '$1Ns')}`;
-    const now = Date.now();
-    const last = geminiMcpDiagSent.get(rateKey) || 0;
-    if (now - last < 60_000) return;
-    geminiMcpDiagSent.delete(rateKey);
-    geminiMcpDiagSent.set(rateKey, now);
-    while (geminiMcpDiagSent.size > 64) geminiMcpDiagSent.delete(geminiMcpDiagSent.keys().next().value);
+    if (!NEVER_DEDUP_GEMINI_DIAG_STAGES.has(safeStage)) {
+      const rateKey = `${conv || ''}|${safeStage}|${safeDetail.replace(/\b((?:res|pri|opn|rev)_exp_)\d+s\b/g, '$1Ns')}`;
+      const now = Date.now();
+      const last = geminiMcpDiagSent.get(rateKey) || 0;
+      if (now - last < 60_000) return;
+      geminiMcpDiagSent.delete(rateKey);
+      geminiMcpDiagSent.set(rateKey, now);
+      while (geminiMcpDiagSent.size > 64) geminiMcpDiagSent.delete(geminiMcpDiagSent.keys().next().value);
+    }
     void ask({
       type: 'page_note',
       note: 'gemini-mcp-diag',
@@ -6654,7 +7332,7 @@
       ? Math.min(Math.floor(draftBudget), GEMINI_PAID_DRAFT_BUDGET)
       : GEMINI_NATIVE_DRAFT_BUDGET;
     if (original.length > budget) return null;
-    if (original.includes(GEMINI_MCP_BOOTSTRAP_HEADER)) return original;
+    if (original.includes(GEMINI_MCP_BOOTSTRAP_HEADER) || original.includes('## Local CoS MCP tools (cos-mcp v1)')) return original;
     const separator = original ? '\n\n' : '';
     const isPrimeScope = scope?.scope === 'prime';
     const isWorkerScope = !isPrimeScope && (
@@ -6663,7 +7341,7 @@
       original.includes('# Gemini Worker') ||
       original.includes('geminiWorkerCoreInstructions')
     );
-    const hasMainPrimeProtocol = isPrimeScope && original.includes('# cos-mcp protocol');
+    const hasMainPrimeProtocol = isPrimeScope && (original.includes('# GemForge MCP protocol') || original.includes('# cos-mcp protocol'));
     const effectiveCacheKey = cacheKey
       ? `${cacheKey}:${budget}${hasMainPrimeProtocol ? ':dedup' : ''}${isWorkerScope ? ':worker' : ''}`
       : '';
@@ -6682,7 +7360,7 @@
     const prefix = hasMainPrimeProtocol
       ? `${GEMINI_MCP_BOOTSTRAP_HEADER}\nAvailable tools (JSON):\n`
       : `${GEMINI_MCP_BOOTSTRAP_HEADER}\n` +
-        `Use only the listed local tools when useful. Every request MUST have an explicit CoS marker: either a \`json\` fenced code block with the literal top-level \`"cos_mcp":true\`, or a \`cos-mcp\` fenced block. Plain JSON, an unmarked code block, or prose mentioning a tool is NOT executed. ${isPrimeScope ? 'After 1-4 complete marked tool requests (independent reads run in parallel; others in order)' : 'After one complete marked tool request'}, CLOSE the fence and END your assistant response immediately. CoS will deliver the real \`cos-mcp-result\` in a NEW user turn; do not wait inside the same response or claim success beforehand.\n` +
+        `Use only the listed local tools when useful. Every request MUST have an explicit GemForge MCP protocol marker: either a \`json\` fenced code block with the literal top-level \`"cos_mcp":true\`, or a \`cos-mcp\` fenced block. Plain JSON, an unmarked code block, or prose mentioning a tool is NOT executed. ${isPrimeScope ? 'After 1-4 complete marked tool requests (independent reads run in parallel; others in order)' : 'After one complete marked tool request'}, CLOSE the fence and END your assistant response immediately. GemForge will deliver the real \`cos-mcp-result\` in a NEW user turn; do not wait inside the same response or claim success beforehand.\n` +
         'Preferred request format (copy the marker literally):\n```json\n{"cos_mcp":true,"surface":"core","name":"tool_name","arguments":{}}\n```\n' +
         'Alternative format:\n```cos-mcp\n{"surface":"core","name":"tool_name","arguments":{}}\n```\n' +
         'Available tools (JSON):\n';
@@ -6891,16 +7569,37 @@
     return { surface: wrapped.surface, name: wrapped.name, arguments: wrapped.arguments, ...(typeof wrapped.callId === 'string' ? { callId: wrapped.callId } : {}) };
   }
 
+  function geminiMcpResultBase(result) {
+    return { callId: result.callId, surface: result.surface || null, name: result.name || null,
+      ok: result.ok === true, ...(result.error ? { error: result.error } : {}) };
+  }
+
+  // A bridge prefix and a paged local prefix are not complete results. Only a
+  // longer, contiguous G1 archive can continue a prefix at a UTF-16 offset.
+  function geminiMcpPartial(result, shown) {
+    const archive = result.overflowDocument;
+    const readable = !result.contextMode && Number.isSafeInteger(archive?.totalChars) &&
+      archive.totalChars > shown && archive.totalChars >= String(result.output || '').length &&
+      typeof archive.attachmentId === 'string' &&
+      /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(archive.attachmentId);
+    const continuation = readable
+      ? 'Read available archived text via core.read_session_document with ' +
+        JSON.stringify({ attachment_id: archive.attachmentId, offset: shown }) + '; follow nextOffset until null.'
+      : 'Check the recorded result in GemForge before drawing conclusions.';
+    return { resultIncomplete: true, includedChars: shown,
+      ...(readable ? { overflowAttachmentId: archive.attachmentId, totalChars: archive.totalChars } : {}),
+      guidance: '[truncated] Do not rerun the tool. ' + continuation };
+  }
+
+  function geminiMcpResultChunk(result, length) {
+    const output = String(result.output || '');
+    const partial = length < output.length || result.resultIncomplete === true;
+    return '```cos-mcp-result\n' + JSON.stringify({ ...geminiMcpResultBase(result),
+      ...(partial ? geminiMcpPartial(result, length) : {}), result: output.slice(0, length) }) + '\n```';
+  }
+
   function fullGeminiMcpResult(results) {
-    const chunks = [];
-    for (const result of results) {
-      const prefix = `${chunks.length ? '\n\n' : ''}` + '```cos-mcp-result\n';
-      const suffix = '\n```';
-      const base = { callId: result.callId, surface: result.surface || null, name: result.name || null,
-        ok: result.ok === true, ...(result.error ? { error: result.error } : {}) };
-      chunks.push(`${prefix}${JSON.stringify({ ...base, result: String(result.output || '') })}${suffix}`);
-    }
-    return chunks.join('');
+    return results.map(result => geminiMcpResultChunk(result, String(result.output || '').length)).join('\n\n');
   }
 
   /**
@@ -6966,62 +7665,50 @@
   }
 
   function attachedGeminiMcpResultEnvelope(results, fileName) {
-    const chunks = [];
-    for (const result of results) {
-      const prefix = `${chunks.length ? '\n\n' : ''}` + '```cos-mcp-result\n';
-      const suffix = '\n```';
-      const output = String(result.output || '');
-      const base = { callId: result.callId, surface: result.surface || null, name: result.name || null,
-        ok: result.ok === true, ...(result.error ? { error: result.error } : {}),
-        attachedFile: fileName, totalChars: output.length,
-        ...(result.overflowDocument?.attachmentId ? { overflowAttachmentId: result.overflowDocument.attachmentId } : {}) };
-      const summary = `Complete tool output (${output.length} chars) is attached as ${fileName}. Read the attached file in full and continue.`;
-      chunks.push(`${prefix}${JSON.stringify({ ...base, result: summary })}${suffix}`);
-    }
-    return chunks.join('');
+    return results.map(result => {
+      const length = String(result.output || '').length;
+      const delivery = result.resultIncomplete
+        ? { ...geminiMcpPartial(result, length), result: `Only a partial result is attached as ${fileName}.` }
+        : { totalChars: length,
+          ...(result.overflowDocument?.attachmentId ? { overflowAttachmentId: result.overflowDocument.attachmentId } : {}),
+          result: `Complete tool output (${length} chars) is attached as ${fileName}. Read the attached file in full and continue.` };
+      return '```cos-mcp-result\n' + JSON.stringify({ ...geminiMcpResultBase(result),
+        attachedFile: fileName, ...delivery }) + '\n```';
+    }).join('\n\n');
   }
 
   function boundedGeminiMcpResult(results, limit = GEMINI_MCP_RESULT_LIMIT) {
     const cap = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), GEMINI_MCP_RESULT_LIMIT) : GEMINI_MCP_RESULT_LIMIT;
-    const chunks = [];
-    const truncationNotice = '\n\n[truncated]';
-    let remaining = cap - truncationNotice.length;
-    let truncated = false;
-    for (const result of results) {
-      if (remaining <= 0) { truncated = true; break; }
-      const prefix = `${chunks.length ? '\n\n' : ''}` + '```cos-mcp-result\n';
-      const suffix = '\n```';
-      const base = { callId: result.callId, surface: result.surface || null, name: result.name || null,
-        ok: result.ok === true, ...(result.error ? { error: result.error } : {}) };
+    // Reserve every status BEFORE spending the remaining budget on excerpts.
+    // Never stop at the first long call: later calls may already have run.
+    const rows = results.map(result => {
       const output = String(result.output || '');
-      const encode = value => `${prefix}${JSON.stringify({ ...base, result: value })}${suffix}`;
-      let chunk = encode(output);
-      if (chunk.length > remaining) {
-        truncated = true;
-        const overflow = result.overflowDocument;
-        const markerFor = cut => overflow?.attachmentId && Number.isFinite(overflow.totalChars)
-          ? `\n[truncated] (shown ${cut}/${overflow.totalChars} chars; call core.read_session_document with {"attachment_id":"${overflow.attachmentId}","offset":${cut}} to read remaining chunks, or core.read with start_line/end_line)`
-          : '\n[truncated]';
-        let low = 0, high = output.length;
+      const full = output.length <= cap ? geminiMcpResultChunk(result, output.length) : null;
+      const minimum = geminiMcpResultChunk(result, 0);
+      const chunk = full && full.length <= minimum.length ? full : minimum;
+      return { result, output, full, chunk };
+    });
+    let spare = cap - Math.max(0, rows.length - 1) * 2 - rows.reduce((sum, row) => sum + row.chunk.length, 0);
+    if (spare < 0) return null; // Caller reports a delivery failure, never a partial list.
+    const expandable = rows.filter(row => row.chunk !== row.full).sort((a, b) => a.output.length - b.output.length);
+    for (const [index, row] of expandable.entries()) {
+      const { result, output, full, chunk } = row;
+      const allowance = chunk.length + Math.floor(spare / (expandable.length - index));
+      if (full && full.length <= allowance) row.chunk = full;
+      else {
+        let low = 0, high = Math.min(output.length - 1, allowance);
         while (low < high) {
-          let middle = Math.ceil((low + high) / 2);
-          if (middle > 0 && middle < output.length && /[\uD800-\uDBFF]/.test(output[middle - 1]) && /[\uDC00-\uDFFF]/.test(output[middle])) middle--;
-          if (middle <= low) break;
-          if (encode(`${output.slice(0, middle)}${markerFor(middle)}`).length <= remaining) low = middle;
+          const middle = Math.ceil((low + high) / 2);
+          if (geminiMcpResultChunk(result, middle).length <= allowance) low = middle;
           else high = middle - 1;
         }
-        if (low > 0 && low < output.length && /[\uD800-\uDBFF]/.test(output[low - 1]) && /[\uDC00-\uDFFF]/.test(output[low])) low--;
-        chunk = encode(`${output.slice(0, low)}${markerFor(low)}`);
-        if (chunk.length > remaining) break;
-        chunks.push(chunk);
-        remaining -= chunk.length;
-        break;
+        if (low > 0 && /[\uD800-\uDBFF]/.test(output[low - 1]) && /[\uDC00-\uDFFF]/.test(output[low])) low--;
+        row.chunk = geminiMcpResultChunk(result, low);
       }
-      chunks.push(chunk);
-      remaining -= chunk.length;
+      spare -= row.chunk.length - chunk.length;
     }
-    const joined = chunks.join('');
-    return `${joined}${truncated ? truncationNotice : ''}`.slice(0, cap);
+    const joined = rows.map(row => row.chunk).join('\n\n');
+    return joined.length <= cap ? joined : null;
   }
 
   function geminiMcpReplyText(reply) {
@@ -7057,10 +7744,17 @@
         ...(typeof result.overflowDocument.sha256 === 'string' ? { sha256: result.overflowDocument.sha256 } : {}),
         ...(Number.isSafeInteger(result.overflowDocument.totalBytes) ? { totalBytes: result.overflowDocument.totalBytes } : {}) }
       : null;
+    const source = parts.join('\n');
+    const scoped = result.contextMode === true;
+    let end = scoped ? source.length : Math.min(source.length, 512_000);
+    if (end < source.length && /[\uD800-\uDBFF]/.test(source[end - 1]) && /[\uDC00-\uDFFF]/.test(source[end])) end--;
+    const incomplete = result.resultIncomplete === true || (!scoped &&
+      (result.content.length > 100 || end < source.length || (overflow && overflow.totalChars > end)));
     return { ok: succeeded, ...(error ? { error } : {}), ...(overflow ? { overflowDocument: overflow } : {}),
-      ...(result.contextMode === true ? { contextMode: true } : {}),
+      ...(scoped ? { contextMode: true } : {}),
       ...(result.contextDocument === true ? { contextDocument: true } : {}),
-      output: result.contextMode === true ? parts.join('\n') : parts.join('\n').slice(0, 512_000) };
+      ...(incomplete ? { resultIncomplete: true } : {}),
+      output: source.slice(0, end) };
   }
 
   function geminiMcpConversationCurrent(owner) {
@@ -7167,6 +7861,7 @@
     }
     reportGeminiMcpDiag('calling-mcp', `blocks=${blocks.length} role=${geminiMcpRole || (agent ? 'worker' : 'none')}`, ownerConversation);
     const outputs = [];
+    let finishDeliveryToken = null;
     // FA-01: Canonical command-bound call IDs (`gmc1:<base64url(commandId)>:<20-hex-sha256>`)
     // stay stable through retransmission, DOM re-keying, and restart, while NEVER silently
     // rewrapping a foreign or malformed `gmc1:` callId so Main can validate and reject conflicts.
@@ -7186,7 +7881,6 @@
       }
       return typeof rawCallId === 'string' && rawCallId.length > 0 ? rawCallId : callIdFor(blockIndex);
     };
-    const seenCalls = new Set();
     let refreshedMissingPrimeTool = false;
     const capped = blocks.slice(0, GEMINI_MCP_MAX_CALLS);
     const isListedTool = call => tools.some(tool => tool.surface === call.surface && tool.name === call.name);
@@ -7216,6 +7910,10 @@
     );
     const limitCallId = blocks.length > GEMINI_MCP_MAX_CALLS ? await resolveCallId(null, 'limit') : null;
     if (!ready()) return true;
+    // Validate resolved identities as one batch, before even the first read.
+    // Returning from the execution loop on a duplicate would consume the
+    // dispatch proof and silently discard results of already executed tools.
+    const duplicateId = new Set(resolvedBlockCallIds).size !== resolvedBlockCallIds.length;
     const misplacedWaitIdx = parsedBatchPreview.findIndex(
       (parsedCall, idx) => idx < parsedBatchPreview.length - 1 && isExplicitSuspendingWaitCall(parsedCall)
     );
@@ -7242,8 +7940,6 @@
       for (let k = fromIndex; k < capped.length; k++) {
         const nextCall = parsedBatchPreview[k];
         const nextCallId = resolvedBlockCallIds[k];
-        if (seenCalls.has(nextCallId)) continue;
-        seenCalls.add(nextCallId);
         outputs.push({
           callId: nextCallId,
           surface: nextCall.surface || null,
@@ -7254,17 +7950,17 @@
         });
       }
     };
-    if (misplacedWaitIdx >= 0) {
-      for (let k = 0; k < capped.length; k++) {
-        const call = parsedBatchPreview[k];
-        const cid = resolvedBlockCallIds[k];
+    if (duplicateId || misplacedWaitIdx >= 0) {
+      for (const [k, call] of parsedBatchPreview.entries()) {
         outputs.push({
-          callId: cid,
+          callId: resolvedBlockCallIds[k],
           surface: call.surface || null,
           name: call.name || null,
           ok: false,
-          error: 'explicit_wait_must_be_final_block',
-          output: 'Batch rejected before execution: an explicit suspending wait (agents wait / wait_mode) must be the final cos-mcp block in the turn. No tools were executed.'
+          error: duplicateId ? 'duplicate_call_id' : 'explicit_wait_must_be_final_block',
+          output: duplicateId
+            ? 'Batch rejected before execution: repeated callId. No tools were executed. Use distinct IDs or omit callId.'
+            : 'Batch rejected before execution: an explicit suspending wait (agents wait / wait_mode) must be the final cos-mcp block in the turn. No tools were executed.'
         });
       }
     } else {
@@ -7274,19 +7970,15 @@
         if (!ready()) return true;
         const call = parsedBatchPreview[i];
         const callId = resolvedBlockCallIds[i];
-        if (seenCalls.has(callId)) return true;
         if (primeScope && isParallelPureRead(call)) {
           const batch = [{ call, callId }];
-          const batchIds = new Set([callId]);
           for (let j = i + 1; j < capped.length && batch.length < GEMINI_MCP_PARALLEL_READ_LIMIT; j++) {
             const nextCall = parsedBatchPreview[j];
             const nextCallId = resolvedBlockCallIds[j];
-            if (seenCalls.has(nextCallId) || batchIds.has(nextCallId) || !isParallelPureRead(nextCall)) break;
-            batchIds.add(nextCallId);
+            if (!isParallelPureRead(nextCall)) break;
             batch.push({ call: nextCall, callId: nextCallId });
           }
           if (batch.length >= 2) {
-            for (const item of batch) seenCalls.add(item.callId);
             const replies = await Promise.all(batch.map((item, idx) => dispatchRequest(item.call, item.callId, idx > 0)));
             if (!ready()) return true;
             const settled = batch.map((item, idx) => {
@@ -7321,7 +8013,6 @@
           }
         }
         i += 1;
-        seenCalls.add(callId);
         if (call.error) {
           hadLocalValidationError = true;
           outputs.push({ callId, ok: false, error: call.error,
@@ -7381,25 +8072,68 @@
           appendSkippedRemainingBlocks(i);
           break;
         }
+        const terminalToken = (reply?.data?.data ?? reply?.data)?.finishDeliveryToken;
+        if (agent && call.surface === 'core' && call.name === 'agents' && call.arguments?.action === 'finish' &&
+            result.ok && typeof terminalToken === 'string' && /^[a-f0-9-]{36}$/i.test(terminalToken)) {
+          // The finished worker has no read authority. Only the sanitized
+          // terminal ACK may be delivered; earlier results remain recorded.
+          finishDeliveryToken = terminalToken;
+          outputs.length = 0;
+          outputs.push({ callId, surface: 'core', name: 'agents', ok: true, output: 'The worker finish call completed.' });
+          break;
+        }
         outputs.push({ callId, surface: call.surface, name: call.name, ...result });
         serverCompletedCallIds.push(callId);
       }
     }
-    if (blocks.length > GEMINI_MCP_MAX_CALLS) {
+    if (!finishDeliveryToken && blocks.length > GEMINI_MCP_MAX_CALLS) {
       outputs.push({ callId: limitCallId ?? callIdFor('limit'), ok: false,
         error: 'too_many_calls', output: `Only the first ${GEMINI_MCP_MAX_CALLS} tool requests were considered.` });
     }
+    const deliveryTurnId = generating ? turnId : null;
+    const markResultDeliveryFailure = detail => {
+      if (!commandCurrent() || proof.deliveryFailure) return;
+      proof.deliveryFailure = { turnId: deliveryTurnId, assistantId: owner.messageId, detail };
+      emit({ kind: 'chat_error', ...(deliveryTurnId && turnId === deliveryTurnId ? { turnId: deliveryTurnId } : {}),
+        recoverable: false, text: detail });
+      requestUnthrottledObserve(100, true);
+      void flush();
+    };
+    const beforeClickFailure = 'Gemini tool results were executed, but native result delivery was not authorized or ready. No final answer was received. Completed tools will not be rerun; inspect the Gemini chat before continuing.';
     const priorAssistantText = sendText(found.candidate?.text || '');
     const fullResponse = fullGeminiMcpResult(outputs);
     const preserveContextResults = outputs.some(result => result.contextMode === true);
     const contextCallIds = outputs.filter(result => result.contextDocument === true).map(result => result.callId);
+    // Bounded drain for transient pendingTools (e.g. fast trailing read-only children of exec)
+    // before context-delivery check, so a lagging /activity count is never misclassified as
+    // security revocation. Stop, route change, or document change aborts immediately.
+    const waitGeminiPendingToolsDrain = async (maxMs = 2000) => {
+      if (pendingTools <= 0) return true;
+      const deadline = Date.now() + maxMs;
+      while (pendingTools > 0 && Date.now() < deadline) {
+        if (!commandCurrent()) return false;
+        const count = await peekPendingTools(ownerConversation).catch(() => null);
+        if (!commandCurrent()) return false;
+        if (typeof count === 'number' && Number.isFinite(count)) {
+          pendingTools = count;
+          if (count === 0) return true;
+        }
+        await new Promise(resolve => setTimeout(resolve, 60));
+      }
+      return pendingTools === 0 && commandCurrent();
+    };
     // A native file upload is itself a disclosure. Recheck before uploading
     // scoped documents as well as immediately before the durable Send intent.
     if (contextCallIds.length) {
+      if (pendingTools > 0) await waitGeminiPendingToolsDrain(2000);
       const grant = await ask({ type: 'gemini_context_delivery_check', conversationId: ownerConversation,
         agentCommandId: commandId, contextCallIds }, ready);
-      if (grant?.ok !== true || grant.authorized !== true || !ready()) {
-        emit({ kind: 'chat_error', text: 'Gemini Context Mode result delivery was revoked. The completed tools will not be rerun.' });
+      const stillReady = ready();
+      if (grant?.ok !== true || grant.authorized !== true || !stillReady) {
+        const why = !grant ? 'ask-not-ready' : grant.ok !== true || grant.authorized !== true
+          ? `grant-${grant.error || 'denied'}` : `not-ready-pt${pendingTools}`;
+        reportGeminiMcpDiag('context-delivery-revoked', `why=${why} pt=${pendingTools}`, ownerConversation);
+        markResultDeliveryFailure('Gemini Context Mode result delivery was revoked. The completed tools will not be rerun.');
         return true;
       }
       refreshGeminiRequestedModelFromReply(ownerConversation, grant);
@@ -7421,7 +8155,11 @@
       found.candidate?.turnId || CLF_DOM.turnIdOf?.(found.candidate?.node) || null,
       ready
     );
-    if (!ready()) return true;
+    // Ensure FocusEmulation is attached before inline/attachment insertion & Send on unfocused/hidden tabs.
+    if (ready() && (document.visibilityState === 'hidden' || (typeof document.hasFocus === 'function' && !document.hasFocus()))) {
+      await ask({ type: 'gemini_worker_visibility', id: commandId || ownerConversation }, ready).catch(() => null);
+    }
+    if (!ready()) { markResultDeliveryFailure(beforeClickFailure); return true; }
     let deliveryMode = 'inline';
     let response = fullResponse;
     let attachmentNames = null;
@@ -7440,15 +8178,25 @@
         usedInlineArchivePointers = true;
       }
     }
-    if (!usedInlineArchivePointers && fullResponse.length > GEMINI_MCP_INLINE_SOFT_LIMIT) {
+    const preferCompactContextBatch = preserveContextResults && outputs.length > 1 &&
+      (encodeFullResponse()?.byteLength ?? fullResponse.length) > GEMINI_MCP_CONTEXT_BATCH_INLINE_BYTES;
+    if (!usedInlineArchivePointers && (fullResponse.length > GEMINI_MCP_INLINE_SOFT_LIMIT || preferCompactContextBatch)) {
       // Hybrid large-result transport:
       // 1) Try uploading the full result as a .txt attachment so Gemini reads 100% with a tiny bubble.
-      // 2) If native upload is unavailable or times out, fall back cleanly to a compact <= 9.5k
-      //    inline envelope with a lossless read_session_document continuation pointer.
+      // 2) If native upload is unavailable, preserve every call's status and
+      //    identify any partial result; only include genuine continuation IDs.
       let txtUploaded = false;
       const txtCircuitOpen = Boolean(ownerConversation && geminiTxtUploadDisabledConversations.has(ownerConversation));
       if (!txtCircuitOpen && typeof File === 'function' && typeof TextEncoder === 'function' &&
           typeof CLF_DOM.uploadImages === 'function' && ready()) {
+        if (!contextCallIds.length) {
+          const grant = await ask({ type: 'gemini_result_authority_check', conversationId: ownerConversation,
+            agentCommandId: commandId }, ready);
+          if (grant?.ok !== true || grant.authorized !== true || !ready()) {
+            markResultDeliveryFailure('Gemini result upload authority was revoked. The completed tools will not be rerun.');
+            return true;
+          }
+        }
         const fileBytes = encodeFullResponse();
         if (fileBytes.byteLength > 0 && fileBytes.byteLength <= GEMINI_MCP_ATTACHMENT_MAX_BYTES) {
           const fileName = `cos-mcp-result-t${resultTurn}-${stableGeminiMcpHash(fullResponse).slice(0, 8)}.txt`;
@@ -7501,7 +8249,7 @@
               response = archived;
             } else {
               reportGeminiMcpDiag('result-context-delivery-blocked', 'Complete result exceeds native draft and one or more calls lack a sufficient exact archive pointer', ownerConversation);
-              emit({ kind: 'chat_error', text: 'Completed local tool results could not be delivered in full. Do not rerun the tools; inspect the recorded results in GemForge.' });
+              markResultDeliveryFailure('Completed local tool results could not be delivered in full. Do not rerun the tools; inspect the recorded results in GemForge.');
               return true;
             }
           } else {
@@ -7510,28 +8258,63 @@
         } else {
           deliveryMode = 'paged';
           response = boundedGeminiMcpResult(outputs, GEMINI_MCP_FALLBACK_INLINE_LIMIT);
+          if (!response) {
+            markResultDeliveryFailure('Tool statuses did not fit the result message. Do not rerun the tools; inspect the recorded results in GemForge.');
+            return true;
+          }
         }
       }
     }
     if (!draft) {
-      if (!response || response.length > GEMINI_MCP_RESULT_LIMIT || !ready()) return true;
-      if (!CLF_DOM.insertPrompt(response, true)) return true;
+      if (!response || response.length > GEMINI_MCP_RESULT_LIMIT || !ready()) {
+        markResultDeliveryFailure(beforeClickFailure);
+        return true;
+      }
+      if (!CLF_DOM.insertPrompt(response, true)) {
+        markResultDeliveryFailure(beforeClickFailure);
+        return true;
+      }
       draft = CLF_DOM.captureComposerDraft(response, () => geminiMcpConversationCurrent(owner));
     }
+    let clickIssued = false;
     try {
-      let clickIssued = false;
       let acceptedResultUser = null;
       let sendRefusal = null;
+      let receiptProbeState = null;
+      let deliveryState = null;
+      let recoveryAttempted = false;
+      let recoveryMode = 'none';
+      let sendControl = 'none';
+      const receiptProbe = (probe, early = false) => {
+        if (!probe || typeof probe.state !== 'string') return;
+        if (!early) receiptProbeState = probe.state;
+        if (typeof probe.deliveryState === 'string') deliveryState = probe.deliveryState;
+        if (probe.recoveryAttempted === true) recoveryAttempted = true;
+        if (typeof probe.recoveryMode === 'string' && probe.recoveryMode !== 'none') recoveryMode = probe.recoveryMode;
+        if (typeof probe.sendControl === 'string' && probe.sendControl) sendControl = probe.sendControl;
+        // Lengths/flags only. Do not log the tool output, draft, DOM text or
+        // credentials, and do not use telemetry as a receipt.
+        reportGeminiMcpDiag(early ? 'result-receipt-progress' : 'result-receipt',
+          `state=${probe.state} ds=${probe.deliveryState || 'none'} rec=${Number(Boolean(probe.recoveryAttempted))} recMode=${probe.recoveryMode || 'none'} btn=${probe.sendControl || 'none'} fresh=${Number(Boolean(probe.newUser))} exact=${Number(Boolean(probe.exactVisible))} matched=${Number(Boolean(probe.contentMatched))} rejected=${Number(Boolean(probe.receiptRejected))} expected=${probe.expectedLength || 0} observed=${probe.observedLength || 0} prefix=${probe.commonPrefix || 0} suffix=${probe.commonSuffix || 0} inner=${probe.nativeTextShape?.innerLength || 0} raw=${probe.nativeTextShape?.textLength || 0}`,
+          ownerConversation);
+      };
       const preClickCurrent = () => sourceCurrent(Boolean(attachmentNames?.length)) && draft.current();
       const sent = await CLF_DOM.send({
         acceptanceTimeoutMs: 15_000,
+        lateReceiptGraceMs: 15_000,
+        allowNotSubmittedRecovery: deliveryMode === 'inline',
+        notSubmittedCheckMs: 1200,
         stillCurrent: () => clickIssued ? commandCurrent() : preClickCurrent(),
+        stillCurrentAfterClick: () => commandCurrent(),
         whileGenerating: geminiMcpStaleBusyFinishReady(owner),
         explain: why => { sendRefusal = why; },
+        onReceiptProbe: probe => receiptProbe(probe),
+        onEarlyReceiptProbe: probe => receiptProbe(probe, true),
         beforeSend: async current => {
           if (current() !== true) return false;
           const grant = await ask({ type: 'gemini_mcp_result_intent', conversationId: ownerConversation,
-            agentCommandId: commandId, resultTurn, ...(contextCallIds.length ? { contextCallIds } : {}) }, current);
+            agentCommandId: commandId, resultTurn, ...(contextCallIds.length ? { contextCallIds } : {}),
+            ...(finishDeliveryToken ? { finishDeliveryToken } : {}) }, current);
           return grant?.ok === true && grant.authorized === true && current() === true;
         },
         onSendClick: () => { clickIssued = true; },
@@ -7542,6 +8325,14 @@
               sendText(user.text) !== sendText(response) ||
               (attachmentNames?.length && !CLF_DOM.matchesUserAttachments?.(user.node, attachmentNames)) ||
               (acceptedResultUser && (acceptedResultUser.id !== user.id || acceptedResultUser.node !== user.node))) return false;
+          const rows = CLF_DOM.messages();
+          const prior = locateGeminiPriorAssistant(rows, owner.messageId, priorAssistantText);
+          // A newly rendered row with the right text is not enough if it is
+          // not the unique immediate successor of this exact tool request.
+          if (prior < 0 || rows.length < prior + 2 || rows.length > prior + 3 ||
+              rows[prior + 1]?.role !== 'user' || rows[prior + 1]?.node !== user.node ||
+              rows[prior + 1]?.id !== user.id || rows.filter(row => row.role === 'user' && row.id === user.id).length !== 1 ||
+              (rows.length === prior + 3 && rows[prior + 2]?.role !== 'assistant')) return false;
           acceptedResultUser = {
             id: user.id, turnId: user.turnId || null, node: user.node, at: Date.now(),
             conversationId: ownerConversation, priorAssistantId: owner.messageId,
@@ -7552,29 +8343,45 @@
           return true;
         }
       });
-      if (!sent && draft.current()) await draft.clear();
+      if (!sent && (!clickIssued || deliveryState === 'not_submitted')) {
+        // Never blindly clear an unconfirmed (State B) draft; clear only when pre-click refused
+        // or provably State A (not_submitted).
+        try { if (draft.current()) await draft.clear(); } catch { /* receipt, not draft cleanup, determines delivery */ }
+      }
       // An MCP result is the only app-authored follow-up to an authenticated
       // worker tool call. Its own exact native Send receipt extends authority
       // to the *next* assistant turn; the old assistant's code cannot execute
       // again. A boolean send() failure can be a receipt-observation false
       // negative, so use only the callback's fresh DOM row, never its return.
       const cmdCurAfterSend = commandCurrent();
-      reportGeminiMcpDiag('result-send', `mode=${deliveryMode} chars=${fullResponse.length} sentChars=${response.length} sent=${sent ? 1 : 0} acc=${acceptedResultUser ? 1 : 0} cmdCur=${cmdCurAfterSend ? 1 : 0} why=${sendRefusal || 'ok'}`, ownerConversation);
+      reportGeminiMcpDiag('result-send', `mode=${deliveryMode} chars=${fullResponse.length} sentChars=${response.length} sent=${sent ? 1 : 0} acc=${acceptedResultUser ? 1 : 0} cmdCur=${cmdCurAfterSend ? 1 : 0} why=${sendRefusal || 'ok'} clicked=${Number(clickIssued)} rec=${Number(recoveryAttempted)} recMode=${recoveryMode} btn=${sendControl} ds=${deliveryState || (acceptedResultUser ? 'accepted' : 'none')} receipt=${receiptProbeState || 'none'}`, ownerConversation);
       if (preserveContextResults && typeof TextEncoder === 'function')
         reportGeminiMcpDiag('result-context-delivery', `bytes=${new TextEncoder().encode(response).byteLength + (attachmentNames?.length ? (encodeFullResponse()?.byteLength ?? 0) : 0)} accepted=${acceptedResultUser ? 1 : 0} mode=${deliveryMode}`, ownerConversation);
       if (acceptedResultUser && cmdCurAfterSend) {
         // Producer-owned provenance: only the exact native Send receipt may
         // classify this stable row as an app result. Text markers grant nothing.
         emit({ kind: 'user_message', messageId: acceptedResultUser.id, text: response,
-          authoredNow: true, mcpResult: true });
+          authoredNow: true, mcpResult: true }, { ...acceptedResultUser, role: 'user', text: response });
         acceptedResultUser.emittedMcpResult = true;
-        if (!armGeminiMcpAfterAcceptedResultSend(owner, commandId, acceptedResultUser, response, resultTurn + 1)) {
+        if (finishDeliveryToken) {
+          disarmGeminiNativeMcpTurn('worker-finish-delivered');
+        } else if (!armGeminiMcpAfterAcceptedResultSend(owner, commandId, acceptedResultUser, response, resultTurn + 1)) {
           reportGeminiMcpDiag('result-arm-fail', `arm=${geminiMcpArmState} rows=${CLF_DOM.messages().length}`, ownerConversation);
           emit({ kind: 'chat_error', text: 'Gemini tool result was delivered, but the next local tool turn could not be armed.' });
         }
+      } else if (cmdCurAfterSend) {
+        markResultDeliveryFailure(clickIssued
+          ? 'Gemini tool results were executed, but the native result Send could not be confirmed. No final answer was received. Completed tools will not be rerun; inspect the Gemini chat before continuing.'
+          : beforeClickFailure);
       }
+    } catch {
+      // Tools already ran. An adapter exception must not leave their proof
+      // eligible for another dispatch or grant a second native Send.
+      markResultDeliveryFailure(clickIssued
+        ? 'Gemini tool results were executed, but the native result Send could not be confirmed. No final answer was received. Completed tools will not be rerun; inspect the Gemini chat before continuing.'
+        : beforeClickFailure);
     } finally {
-      draft.dispose?.();
+      try { draft.dispose?.(); } catch { /* cleanup cannot reopen a consumed tool proof */ }
     }
     return true;
   }
@@ -7772,7 +8579,7 @@
     const askedEpoch = epoch;
     const askedConversation = conversationId;
     if (isGeminiProvider() && !geminiHistoryObservationReady()) {
-      await pendingGeminiTranscriptAnchors?.work;
+      await (pendingGeminiTranscriptAnchors || pendingGeminiReplay)?.work;
       if (!alive || resumeIdentityPending || epoch !== askedEpoch || conversationId !== askedConversation ||
           CLF_DOM.conversationId() !== routeConversation) return false;
       if (!geminiHistoryObservationReady()) return false;
@@ -7900,6 +8707,16 @@
       }
     }
     if (committedResumeOwner?.answer) ownedPageTurn = committedResumeOwner.answer;
+    const unfilteredEmptyTurnScan = answer.explicitlyEmpty === true;
+    // A scan that started before the closing observation, or whose raw
+    // descriptors all failed validation, is not the awaited empty scan.
+    const grace = gptFinalToolGrace;
+    if (grace?.scanFence != null && grace.owner.turnId === requestedTurnId &&
+        grace.owner.epoch === askedEpoch && grace.owner.conversationId === askedConversation &&
+        answer.explicitlyEmpty === true && answer.readSerial > grace.scanFence &&
+        requestedLiveOwner?.localTurnId === grace.owner.turnId &&
+        requestedLiveOwner.pageTurn?.node === grace.answer.node &&
+        Date.now() >= grace.since && Date.now() <= grace.until) grace.scanReady = true;
     if (askedConversation) {
       // Validate ownership per Fiber object, not per scan.
       //
@@ -7948,6 +8765,7 @@
     }
     const helperReturned = fiberPresent !== true;
     fiberPresent = true;
+    fiberEmptyTurnScan = unfilteredEmptyTurnScan;
     if (Array.isArray(answer.turns) && answer.turns.length > 0) fiberHasReadTurns = true;
     if (helperReturned) retryAfterHelperReturned();
     fiberRows = answer.rows;
@@ -8423,7 +9241,9 @@
 
         const message = item.value;
         if (isGeminiProvider() && (geminiHistorical(message.role, message.messageId, message.rawText) ||
-            (message.role === 'assistant' && unwitnessedGeneration && localOwner === turnId && !CLF_DOM.generating()))) continue;
+            (!localOwner && replayedGeminiRow(message.role, message.messageId, message.rawText)) ||
+            (message.role === 'assistant' && unwitnessedGeneration && localOwner === turnId && !CLF_DOM.generating()) ||
+            (message.role === 'assistant' && !localOwner && pendingGeminiTranscriptAnchors?.reply?.completedMissingFinal === true))) continue;
         if (message.role === 'user') {
           // Gemini's v22 shim has no Fiber-only user metadata beyond the live DOM that
           // reportMessages() already owns. Skip shim user emissions so a remount/re-bind
@@ -8510,6 +9330,17 @@
           priorMessage?.conflicted || (localOwner && priorMessage?.owner && priorMessage.owner !== localOwner && !steeredTransition)
         );
         let owner = ownerConflict ? '' : localOwner || (priorMessage && priorMessage.owner) || '';
+        // Preserve the exact pre-Stop partial without overwriting it as a new
+        // snapshot or a final. A later turn can briefly borrow an older native
+        // row before its own answer appears; its provisional owner cannot
+        // revive that exact row. Other IDs remain available, even equal text.
+        if (isGeminiProvider() && message.role === 'assistant') {
+          if (stoppedGeminiRows.has(message.messageId)) continue;
+          if (geminiStopFence && !ownerConflict && owner && stoppedGeminiReader()?.turn === owner) {
+            stoppedGeminiRows.set(message.messageId, owner);
+            continue;
+          }
+        }
         // Ownership may strengthen after an earlier scan saw the message before its DOM turn
         // was bound. It may never weaken merely because a concurrent later scan has no local
         // claim: that was the 2026-08-31 final-without-turnId race. A contradictory positive
@@ -10191,8 +11022,8 @@
     const viewportAnchor = presentationViewportAnchor(sourceTurns);
     // A stable `data-turn-id` is not required for presentation. ChatGPT transiently and, in
     // some renderer builds, permanently exposes assistant sections without one. The preceding
-    // user message id is a stronger durable boundary anyway, so an id-less response with an
-    // exact user anchor must still be reconstructable instead of randomly falling back native.
+    // user message id bounds the candidate response, but an id-less section still needs
+    // exact current Fiber ownership before it can replace native activity.
     const assistantTurns = sourceTurns.filter((turn) => turn.role === 'assistant');
     const groups = streamTurnGroups(streamEntries);
     const renderIndex = streamRenderIndex(streamEntries, groups);
@@ -10252,6 +11083,16 @@
           ? websiteRenderForTurn(turn, groups, localGroup, renderIndex)
           : websiteRenderForTurn(turn, groups, null, renderIndex);
       const identity = websiteIdentity(turn, renderIndex);
+      // A user anchor alone does not identify which id-less native section owns a response.
+      // Do not mint or retain a replacement from completed local activity without the same
+      // Fiber-backed proof used for canonical website reconstruction.
+      if (!turn.id && !identityRender) {
+        if (priorKey && !painted.has(priorKey)) releaseRoot(priorKey);
+        for (const node of nodes) if (node.dataset?.clfStreamKey) delete node.dataset.clfStreamKey;
+        CLF_DOM.replaceActivity(turn, null, false);
+        syncNativeActivity(turn);
+        continue;
+      }
       const identityConflict = identity.conflict || identity.matches.some(match => match.aliased &&
         match.entries.some(entry => localId && entry.turnId && entry.turnId !== localId));
       const anchorGroup = anchorRender?.group || null;
@@ -10513,6 +11354,338 @@
     setTimeout(() => void pullActivity(), 400);
   }
 
+  // Passive veto only. Stop disarms MCP and drops its receipt; keep no MCP
+  // authority or command payload. A later durable journal boundary is separately
+  // required before this same-document local generation can be released.
+  function stoppedGeminiReader() {
+    const stop = geminiStopFence;
+    return stop && stop.turn === turnId && turnId && stop.questionId === openedUserMessageId &&
+      stop.epoch === epoch && stop.conversationId === conversationId && sameChat() &&
+      CLF_DOM.conversationId() === conversationId && !unwitnessedGeneration &&
+      !agent && !bootstrap && isGeminiProvider() ? stop : null;
+  }
+
+  function rememberGeminiAppStop(sessionId, serial) {
+    const prior = stoppedGeminiReader();
+    if (prior) return prior.sessionId === sessionId ? prior : null;
+    const proof = geminiNativeMcpTurn, receipt = proof?.primeReceipt, reader = receipt?.reader;
+    if (!reader || !turnId || !generating || unwitnessedGeneration || agent || bootstrap ||
+        !isGeminiProvider() || !sameChat() || proof.epoch !== epoch ||
+        proof.conversationId !== conversationId || CLF_DOM.conversationId() !== conversationId ||
+        sessionId !== reader.sessionId || agentCommandId !== proof.commandId || geminiMcpRole !== 'prime' ||
+        reader.questionId !== openedUserMessageId || proof.userMessageId !== reader.questionId ||
+        (serial !== null && serial <= reader.fence) || proof.dispatched || proof.dispatching || proof.resultReceipt ||
+        receipt.reproofs) return null;
+    reader.retired = true;
+    for (const [id, row] of messagesReported) {
+      if (row.owner === turnId && !row.conflicted) stoppedGeminiRows.set(id, turnId);
+    }
+    return geminiStopFence = { turn: turnId, epoch, conversationId, sessionId,
+      questionId: reader.questionId, command: proof.commandId, at: receipt.at, text: receipt.text,
+      end: null, conflict: false, candidate: null };
+  }
+
+  // The broker's direct redemption may precede /activity and the native
+  // click may fail while Main still owes the user a stopped boundary. The
+  // legacy wire lacks a rotation field. In a tool-free manual turn this is
+  // only an anti-publication signal, never a reason to release or dispatch.
+  function rememberRedeemedGeminiStop(command, id) {
+    const reader = geminiNativeMcpTurn?.primeReceipt?.reader;
+    if (!reader || !id || command?.id !== id || command.type !== 'stop' ||
+        (command.provider != null && command.provider !== 'gemini') ||
+        (command.sessionId != null && command.sessionId !== reader.sessionId) ||
+        (command.userMessageId != null && command.userMessageId !== reader.questionId) ||
+        (observed.session != null && observed.session !== reader.sessionId) ||
+        (command.rotation !== undefined && command.rotation !== false) ||
+        command.turnId !== turnId || command.conversationId !== conversationId ||
+        reader.rotationTurn === turnId ||
+        (command.rotation === undefined && (pendingTools !== 0 || reader.barrierTurn === turnId ||
+          [...streamBySeq.values()].some(e => (!e.turnId || e.turnId === turnId) &&
+            ['tool_call', 'page_tool'].includes(e.kind))))) return;
+    rememberGeminiAppStop(reader.sessionId, null);
+  }
+
+  function witnessGeminiAppStop(data, serial) {
+    if (!turnId || !generating || !data.sessionId) return;
+    const reader = geminiNativeMcpTurn?.primeReceipt?.reader;
+    if (reader && reader.sessionId === data.sessionId && reader.questionId === openedUserMessageId) {
+      if (data.stopTurn?.turnId === turnId && data.stopTurn.rotation === true) reader.rotationTurn = turnId;
+      if (data.pendingMcpBarrier) reader.barrierTurn = turnId;
+    }
+    if (data.stopTurn?.turnId === turnId && data.stopTurn.rotation === false) {
+      rememberGeminiAppStop(data.sessionId, serial);
+    }
+    if (!Array.isArray(data.stream)) return;
+    for (const e of data.stream) {
+      if (!e || e.turnId !== turnId || !Number.isSafeInteger(e.seq) || e.seq < 0 ||
+          !Number.isSafeInteger(e.time) || e.time <= 0 || e.time > Date.now()) continue;
+      if (e.kind === 'turn_end' && e.outcome === 'stopped') {
+        const stop = rememberGeminiAppStop(data.sessionId, serial);
+        if (!stop) continue;
+        if (e.agent != null || (stop.end && stop.end.seq !== e.seq)) stop.conflict = true;
+        if (!stop.conflict && !stop.end) stop.end = e;
+        continue;
+      }
+      // Only later attributable work reopened by Main can revoke a proven
+      // closure. A sibling, stale or unauthorised tool cannot withdraw Stop.
+      const stop = stoppedGeminiReader();
+      if (stop?.end && !stop.conflict && stop.sessionId === data.sessionId &&
+          e.agent == null && e.kind === 'tool_call' && e.attribution === 'request_id' &&
+          e.seq > stop.end.seq && e.time > stop.end.time && !data.stopTurn &&
+          !['session_finish', 'keep_astra_on_forever'].includes(e.tool) &&
+          data.activeTurnId === turnId && data.recordedTurnId === turnId &&
+          data.recordedQuestionId === stop.questionId) {
+        for (const [id, owner] of stoppedGeminiRows) if (owner === turnId) stoppedGeminiRows.delete(id);
+        geminiStopFence = null;
+      }
+    }
+  }
+
+  function settleStoppedGeminiReader(stop, data, serial, began) {
+    const prev = stop.candidate;
+    stop.candidate = null;
+    const now = Date.now(), proof = geminiNativeMcpTurn;
+    if (!stop.end || stop.conflict || !generating || !recorderHandle.healthy() ||
+        !geminiMcpConversationCurrent(stop) ||
+        (proof ? (proof.commandId !== stop.command || agentCommandId !== stop.command ||
+          proof.dispatched || proof.dispatching || proof.resultReceipt || !proof.primeReceipt ||
+          proof.primeReceipt.reproofs || proof.userMessageId !== stop.questionId ||
+          proof.primeReceipt.reader?.sessionId !== stop.sessionId || !geminiMcpConversationCurrent(proof))
+          : (!stoppedGeminiMcpCommands.has(stop.command) || agentCommandId || geminiMcpRole)) ||
+        data.sessionId !== stop.sessionId || observed.session !== stop.sessionId ||
+        data.activeTurnId !== null || data.recordedTurnId !== null || data.recordedQuestionId !== null ||
+        appActiveTurnId || data.generating !== false || data.settledQuestionId !== stop.questionId ||
+        data.settlingTools !== 0 || data.pendingTools !== 0 || pendingTools !== 0 || data.pendingMcpBarrier ||
+        data.stopTurn || data.retiredWorker || data.missingFinalTurnId || data.resetActivity ||
+        (data.bootstrap && data.bootstrap !== 'desktop') || data.job?.busy || goalBusy || goalUsable() ||
+        nativeBusy || desktopDecisionChat() || geminiArenaResolving || approvalHolding() ||
+        resumeIdentityPending || pendingBootStopRequest || pendingGeminiTranscriptAnchors ||
+        CLF_DOM.generating() || CLF_DOM.stopButton?.() || isGeminiTurnReconnecting() ||
+        !Array.isArray(data.stream) || streamBySeq.get(stop.end.seq) !== stop.end ||
+        now < began || now - began > 4000 || stop.end.time < stop.at ||
+        now < stop.end.time || now - stop.end.time > 15000 ||
+        [...streamBySeq.values()].some(e => e.seq > stop.end.seq ||
+          ((!e.turnId || e.turnId === turnId) && ['tool_call','page_tool'].includes(e.kind)))) return;
+    const rows = CLF_DOM.messages(), user = rows.at(-2), answer = rows.at(-1);
+    if (user?.role !== 'user' || user.id !== stop.questionId || !user.node?.isConnected ||
+        isStale(user.node) || sendText(user.text) !== stop.text ||
+        !data.settledQuestionDigest ||
+        geminiQuestionDigests.get(geminiHistoryText(user.text))?.exact !== data.settledQuestionDigest ||
+        answer?.role !== 'assistant' || !answer.id || !answer.text || !answer.node?.isConnected ||
+        isStale(answer.node) || priorSections.has(answer.node) || assistantHasMcpSignal(answer) ||
+        geminiTurnCarriesMcpToolRequest(generationTurn(), answer.text) ||
+        localGenerationOfSection(answer.node) !== turnId) return;
+    if (!prev || prev.serial + 1 !== serial || prev.user !== user.node || prev.node !== answer.node ||
+        prev.id !== answer.id || prev.text !== answer.text || prev.revision !== turnProgressRevision ||
+        now < prev.since || now - prev.since > 6000) {
+      stop.candidate = { serial, user: user.node, node: answer.node, id: answer.id, text: answer.text,
+        revision: turnProgressRevision, since: now };
+      return;
+    }
+    if (began - prev.since < GEMINI_SETTLED_MS) {
+      stop.candidate = { ...prev, serial };
+      return;
+    }
+    // Main already journalled the end. Suppress the existing shard's later echo
+    // and retire exactly this Prime receipt. Do not call finishGeneration here.
+    geminiHistoryAliases.set(geminiHistoryKey('assistant', answer.id), geminiHistoryText(answer.text));
+    stoppedGeminiRows.set(answer.id, turnId);
+    stop.candidate = null;
+    stop.text = null;
+    if (proof) retireGeminiMcpForStop();
+    stoppedEnd = { turnId, resumedFor: -1 };
+    stopRequestedAt = now;
+    generating = false;
+    unwitnessedGeneration = false;
+    genNode = null;
+    turnStartedAt = 0;
+    quietSince = 0;
+    quietTurn = null;
+    quietOutcome = null;
+    geminiQuietProof = null;
+  }
+
+  // One passive reader, sampled only by the existing app activity poll. A quiet
+  // snapshot never authorizes a tool or changes composer / native generation state.
+  function sampleBlockedEditorText(data, serial, began) {
+    const prior = blockedEditorSample;
+    blockedEditorSample = null;
+    const proof = geminiNativeMcpTurn, receipt = proof?.primeReceipt, reader = receipt?.reader;
+    // A durable end can arrive before Main's active projection catches up.
+    // Retire this receipt's passive read path permanently, even if a later
+    // feed evicts the boundary. This cannot grant Send or tool authority.
+    if (reader && turnId && reader.questionId === openedUserMessageId) {
+      const endsHere = row => row?.kind === 'turn_end' && row.turnId === turnId;
+      if (stopRequestedAt || data?.stopTurn?.turnId === turnId || data?.resetActivity ||
+          (Array.isArray(data?.stream) && data.stream.some(endsHere)) ||
+          [...streamBySeq.values()].some(endsHere)) reader.retired = true;
+    }
+    const stopped = stoppedGeminiReader();
+    if (stopped) { settleStoppedGeminiReader(stopped, data, serial, began); return; }
+    if (reader?.retired) return;
+    if (!reader || !alive || !generating || !turnId || !isGeminiProvider() ||
+        agent || bootstrap || geminiMcpRole !== 'prime' || agentCommandId !== proof.commandId ||
+        proof.dispatched || proof.dispatching || proof.resultReceipt || receipt.reproofs ||
+        !geminiMcpConversationCurrent(proof) || !sameChat() || resumeIdentityPending || unwitnessedGeneration ||
+        stoppedGeminiMcpCommands.has(proof.commandId) || appActiveTurnId !== turnId || pendingTools !== 0 ||
+        !data || data.sessionId !== reader.sessionId || data.sessionId !== observed.session ||
+        data.activeTurnId !== turnId || data.recordedTurnId !== turnId ||
+        data.recordedQuestionId !== reader.questionId || reader.questionId !== openedUserMessageId ||
+        proof.userMessageId !== reader.questionId || data.pendingTools !== 0 || data.pendingMcpBarrier ||
+        data.stopTurn || data.retiredWorker || data.missingFinalTurnId || data.settlingTools !== 0 ||
+        (data.bootstrap && data.bootstrap !== 'desktop') || data.job?.busy || nativeBusy || goalBusy ||
+        goalUsable() || desktopDecisionChat() || geminiArenaResolving || approvalHolding() ||
+        serial <= reader.fence || !CLF_DOM.generating()) return;
+    const now = Date.now();
+    if (now < began || now - began > 4000 || began < receipt.at || now - receipt.at > 180000) return;
+    const rows = CLF_DOM.messages(), user = rows.at(-2), final = rows.at(-1);
+    if (user?.role !== 'user' || user.id !== reader.questionId || !user.node?.isConnected ||
+        isStale(user.node) || sendText(user.text) !== receipt.text ||
+        !data.recordedQuestionDigest || geminiQuestionDigests.get(geminiHistoryText(user.text))?.exact !== data.recordedQuestionDigest ||
+        final?.role !== 'assistant' || !final.id || !final.text?.trim() || !final.node?.isConnected ||
+        isStale(final.node) || priorSections.has(final.node) || settledFinals.has(final.id) ||
+        final.node.getAttribute('data-clf-gemini-message-id') !== final.id || user.id === final.id ||
+        rows.filter(row => row.id === user.id || row.id === final.id).length !== 2 ||
+        !CLF_DOM.geminiBlockedEditorProse?.(final.node) || assistantHasMcpSignal(final)) return;
+    const page = generationTurn();
+    if (page?.node !== final.node || localGenerationOf(page) !== turnId ||
+        geminiTurnCarriesMcpToolRequest(page, final.text)) return;
+    if (!prior || prior.reader !== reader || prior.turn !== turnId || prior.user !== user.node ||
+        prior.node !== final.node || prior.id !== final.id || prior.text !== final.text ||
+        serial !== prior.serial + 1 || now < prior.since || now - prior.last > 4500) {
+      blockedEditorSample = { reader, turn: turnId, user: user.node, node: final.node, id: final.id,
+        text: final.text, since: now, serial, last: now };
+      return;
+    }
+    if (began - prior.since < GEMINI_SETTLED_MS) {
+      blockedEditorSample = { ...prior, serial, last: now };
+      return;
+    }
+    if (!publishGeminiFinalAssistant(final, turnId, { activeNow: true, goalEligible: false, handoff: false })) return;
+    settledFinals.add(final.id);
+    geminiHistoryAliases.set(geminiHistoryKey('assistant', final.id), geminiHistoryText(final.text));
+    finishGeneration(page, { outcome: 'completed' }, false);
+    void flush();
+  }
+
+  // A document opened just before Main recorded Stop can inherit a turn but
+  // miss its Stop command. Keep a witness only for the plain Gemini opening
+  // actually adopted here, never a live Send or a worker. Any gap revokes it.
+  let adoptedGeminiStop = null;
+  function captureGeminiAdoption(data, serial, nativeId) {
+    adoptedGeminiStop = null;
+    if (!isGeminiProvider() || !turnId || data.recordedTurnId !== turnId ||
+        data.activeTurnId !== turnId || !data.recordedQuestionId || !nativeId ||
+        typeof data.sessionId !== 'string' || !data.sessionId ||
+        !/^[0-9a-f]{64}$/.test(data.recordedQuestionDigest) ||
+        data.resetActivity || data.recordedQuestionFirst === false ||
+        !Array.isArray(data.geminiTranscriptAnchors) || data.geminiTranscriptAnchors.length !== 1 ||
+        data.geminiTranscriptAnchors[0]?.role !== 'user' ||
+        data.geminiTranscriptAnchors[0].digest !== data.recordedQuestionDigest ||
+        data.geminiTranscriptAnchors[0].resultForTurn ||
+        !Array.isArray(data.userAnchors) || data.userAnchors.length !== 1 ||
+        data.userAnchors[0]?.messageId !== data.recordedQuestionId) return;
+    const user = CLF_DOM.messages()[0];
+    const anchor = userAnchorByMessage.get(data.recordedQuestionId);
+    const starts = [...streamBySeq.values()].filter(e => e.kind === 'turn_start');
+    const start = starts[0];
+    if (user?.role !== 'user' || user.id !== nativeId || !user.node?.isConnected ||
+        !anchor || !Number.isSafeInteger(anchor.seq) || anchor.seq < 0 ||
+        !Number.isSafeInteger(anchor.time) || anchor.time <= 0 ||
+        starts.length !== 1 || start.agent != null || start.turnId !== turnId ||
+        !Number.isSafeInteger(start.seq) || start.seq <= anchor.seq ||
+        !Number.isSafeInteger(start.time) || start.time < anchor.time || start.time > Date.now()) return;
+    adoptedGeminiStop = { session: data.sessionId, epoch, conversationId, path: location.pathname,
+      turn: turnId, anchor, start, digest: data.recordedQuestionDigest, nativeId, node: user.node,
+      at: Date.now(), serial: serial - 1, end: null };
+  }
+
+  // Reconcile only a durable stopped end for the very same, now inactive
+  // question. This releases a local busy flag, not authority to claim, send,
+  // run a tool, replay, synthesize a final, or publish a second turn_end.
+  function reconcileAdoptedGeminiStop(data, serial, started) {
+    const a = adoptedGeminiStop;
+    if (!a) return;
+    adoptedGeminiStop = null;
+    const now = Date.now();
+    if (!alive || !recorderHandle.healthy() || !generating || !unwitnessedGeneration ||
+        serial !== a.serial + 1 || now < started || now - started > 4000 || now < a.at || now - a.at > 180000 ||
+        !sameChat() || epoch !== a.epoch || conversationId !== a.conversationId ||
+        location.pathname !== a.path || CLF_DOM.conversationId() !== a.conversationId ||
+        data.sessionId !== a.session || observed.session !== a.session || !isGeminiProvider() ||
+        turnId !== a.turn || openedUserMessageId !== a.nativeId || resumeIdentityPending ||
+        userAnchorByMessage.get(a.anchor.messageId) !== a.anchor ||
+        [...userAnchorByMessage.values()].some(row => row !== a.anchor &&
+          (row.messageId !== a.nativeId || row.seq !== -1)) ||
+        streamBySeq.get(a.start.seq) !== a.start || !Array.isArray(data.stream) || data.resetActivity ||
+        agent || bootstrap || agentCommandId || commandAttempt || userSendReceipt || desktopInputBusy ||
+        (data.bootstrap && data.bootstrap !== 'desktop') || desktopDecisionChat() || data.retiredWorker ||
+        stopRequestedAt || resumedFromStop || stoppedEnd || data.stopTurn || pendingBootStopRequest ||
+        pendingTools !== 0 || data.pendingTools !== 0 || data.settlingTools !== 0 ||
+        data.pendingMcpBarrier || data.missingFinalTurnId || geminiNativeMcpTurn ||
+        data.job?.busy || nativeBusy || goalBusy || goalUsable() || data.goal?.enabled || approvalHolding()) return;
+    const rows = CLF_DOM.messages(), user = rows[0], answer = rows[1];
+    if (!user || user.node !== a.node || !a.node.isConnected || isStale(a.node) ||
+        user.id !== a.nativeId || user.role !== 'user' || rows.length > 2 ||
+        geminiQuestionDigests.get(geminiHistoryText(user.text))?.exact !== a.digest ||
+        (answer && (answer.role !== 'assistant' || !answer.id || !answer.node?.isConnected ||
+          isStale(answer.node) || assistantHasMcpSignal(answer))) ||
+        geminiTurnCarriesMcpToolRequest(generationTurn(), answer?.text || '')) return;
+    const entries = [...streamBySeq.values()];
+    if (entries.some(e => e.agent != null || e.turnId !== a.turn ||
+        !Number.isSafeInteger(e.seq) || e.seq < a.start.seq ||
+        !Number.isSafeInteger(e.time) || e.time < a.start.time || e.time > now ||
+        !['turn_start','progress','turn_end'].includes(e.kind) ||
+        (e.kind === 'turn_start' && e !== a.start))) return;
+    const ends = entries.filter(e => e.kind === 'turn_end');
+    a.serial = serial;
+    if (!ends.length) {
+      if (!a.end && data.recordedTurnId === a.turn && data.activeTurnId === a.turn &&
+          data.recordedQuestionId === a.anchor.messageId && data.recordedQuestionDigest === a.digest) {
+        adoptedGeminiStop = a;
+      }
+      return;
+    }
+    const end = ends[0];
+    if (ends.length !== 1 || end.outcome !== 'stopped' || !Number.isSafeInteger(end.seq) ||
+        end.seq <= a.start.seq || !Number.isSafeInteger(end.time) || end.time < a.start.time ||
+        end.time < a.at || end.time > now || now - end.time > 15000 ||
+        entries.some(e => e !== end && (e.seq >= end.seq || e.time > end.time)) ||
+        appActiveTurnId || data.activeTurnId !== null || data.recordedTurnId !== null ||
+        data.recordedQuestionId !== null || data.generating !== false ||
+        data.settledQuestionId !== a.anchor.messageId || data.settledQuestionDigest !== a.digest ||
+        CLF_DOM.generating() || CLF_DOM.stopButton?.() || geminiArenaResolving || isGeminiTurnReconnecting()) return;
+    if (!a.end) {
+      if (!data.stream.includes(end)) return;
+      a.end = end;
+      a.answer = answer?.node;
+      a.text = answer?.text;
+      a.revision = turnProgressRevision;
+      a.since = now;
+      adoptedGeminiStop = a;
+      return;
+    }
+    if (a.end !== end || answer?.node !== a.answer || answer?.text !== a.text ||
+        a.revision !== turnProgressRevision || now < a.since || now - a.since > 6000) return;
+    if (started - a.since < GEMINI_SETTLED_MS) {
+      adoptedGeminiStop = a;
+      return;
+    }
+    if (answer) geminiHistoryAliases.set(geminiHistoryKey('assistant', answer.id), geminiHistoryText(answer.text));
+    // Preserve Stop intent and normal late-work reopening, but do not treat an
+    // empty tool history as proof that this stopped turn reopened.
+    stoppedEnd = { turnId, resumedFor: -1 };
+    stopRequestedAt = now;
+    generating = false;
+    unwitnessedGeneration = false;
+    genNode = null;
+    turnStartedAt = 0;
+    quietSince = 0;
+    quietTurn = null;
+    quietOutcome = null;
+    geminiQuietProof = null;
+  }
+
   async function pullActivity() {
     if (!CLF_DOM.conversationId()) {
       // A New Chat has no feed: /activity is addressed by conversation, and this composer is
@@ -10525,6 +11698,11 @@
     }
     if (pulling || !conversationId || CLF_DOM.conversationId() !== conversationId) return;
     pulling = true;
+    // A reply from a read already in flight when the native answer settled
+    // cannot prove this tool drained, even on the same millisecond tick.
+    const pullSerial = ++activityPullSerial;
+    const syncReadAt = Date.now();
+    const pullStarted = Date.now();
     const forId = conversationId;
     const forEpoch = epoch;
     const current = () => alive && conversationId === forId && epoch === forEpoch;
@@ -10532,6 +11710,7 @@
     const sentResult = approvalResult;
     let activityData = null;
     try {
+      if (isGeminiProvider()) traceGeminiSync('poll', 'zero=' + Number(since === 0), true);
       const reply = await ask({
         type: 'activity',
         conversationId,
@@ -10541,6 +11720,8 @@
         // This document's own open turn, which it closes itself on end_turn or after ten
         // minutes without progress. Keeps a long-thinking worker from being slept as silent.
         generating,
+        // Main can lift a deliberately-closed barrier only when its native Gemini chat is visible.
+        ...(isGeminiProvider() ? { visible: document.visibilityState === 'visible' } : {}),
         ...(isGeminiTurnReconnecting() ? { reconnecting: true } : {}),
         // ChatGPT's own approval card: the turn waits for a person, so the app tells them and
         // shows its words, and an answer given in the app comes back on this same feed.
@@ -10548,11 +11729,23 @@
         ...(approvalCard ? { approvalCard: { id: approvalCard.id, lines: approvalCard.lines, allow: approvalCard.allow } } : {}),
         ...(sentResult ? { approvalResult: sentResult } : {})
       });
+      if (isGeminiProvider() && current()) {
+        const d = reply?.data;
+        const error = reply?.error || d?.error;
+        const reason = ['stale_document', 'gemini_slot_mismatch', 'gemini_main_browser_not_enrolled',
+          'document_registration_unavailable', 'worker_unreachable'].includes(error) ? error : error ? 'other' : 'none';
+        traceGeminiSync('activity', 'ok=' + Number(!!reply?.ok) + ' status=' + (Number.isInteger(reply?.status) ? reply.status : 0) +
+          ' error=' + reason + ' session=' + Number(!!d?.sessionId) + ' active=' + Number(!!d?.activeTurnId) +
+          ' recorded=' + Number(!!d?.recordedTurnId) + ' question=' + Number(!!d?.recordedQuestionDigest) +
+          ' anchors=' + (d?.geminiTranscriptAnchors?.length ?? 0) + ' resume=' + Number(resumeIdentityPending),
+          !documentReady);
+      }
       if (sentResult && reply && reply.ok === true && approvalResult === sentResult) approvalResult = null;
       // Any answer for this chat, even a failure, ends the wait for the app's first word on its
       // history Retry (#2076): an app that cannot be reached leaves the page's own rule.
       if (CLF_DOM.conversationId() === forId) appHistoryAnsweredFor = forId;
       if (!reply || reply.ok !== true || !reply.data) {
+        if (current()) gptFinalOwner = null;
         // A structured refusal releases ChatGPT's identity gate. Gemini has
         // document-local IDs and still needs a successful history snapshot.
         if (current()) { operationProgress = null; injectStage(); }
@@ -10561,11 +11754,43 @@
       }
       if (!current()) return;
       const data = reply.data;
+      if (isGeminiProvider()) witnessGeminiAppStop(data, pullSerial);
+      const stoppedTail = pendingGeminiTranscriptAnchors?.stoppedTail;
+      if (stoppedTail && (stoppedTail.sessionId !== data.sessionId || data.resetActivity ||
+          data.activeTurnId === stoppedTail.turnId || data.recordedTurnId === stoppedTail.turnId ||
+          data.recordedQuestionId === stoppedTail.questionId)) pendingGeminiTranscriptAnchors.stoppedTail = null;
+      gptFinalOwner = !isGeminiProvider() && !data.bootstrap && !data.stopTurn && !data.retiredWorker &&
+        typeof data.sessionId === 'string' && data.sessionId &&
+        typeof data.activeTurnId === 'string' && data.activeTurnId && data.recordedTurnId === data.activeTurnId &&
+        typeof data.recordedQuestionId === 'string' && data.recordedQuestionId
+        ? { conversationId: forId, epoch: forEpoch, sessionId: data.sessionId, turnId: data.activeTurnId, questionId: data.recordedQuestionId,
+          pullSerial, toolsIdle: data.pendingTools === 0, seenAt: Date.now(),
+          toolsPending: Number.isSafeInteger(data.pendingTools) && data.pendingTools > 0 }
+        : null;
       activityData = data;
       refreshGeminiRequestedModelFromReply(forId, reply);
+      if (pendingGeminiReplay && (pendingGeminiReplay.sessionId !== data.sessionId || !geminiReplayIdle(data))) {
+        if (pendingGeminiReplay.sessionId !== data.sessionId || data.resetActivity) geminiReplayAliases.clear();
+        pendingGeminiReplay = null;
+      }
+      const replay = data.geminiReplayPrefix;
+      if (resumeIdentityPending && isGeminiProvider() && !data.geminiTranscriptAnchors &&
+          replay?.conversationId === forId && replay.sessionId === data.sessionId && geminiReplayIdle(data)) {
+        pendingGeminiReplay = { replayOnly: true, sessionId: data.sessionId, conversationId: forId,
+          epoch: forEpoch, anchors: replay.rows, completeDocument: replay.completeDocument === true };
+        geminiHistoryObservationReady();
+        await pendingGeminiReplay?.work;
+        if (!current()) return;
+      }
       if (resumeIdentityPending && isGeminiProvider() && data.geminiTranscriptAnchors) {
         pendingGeminiTranscriptAnchors = { conversationId: forId, epoch: forEpoch, anchors: data.geminiTranscriptAnchors,
-          snapshot: null, attempt: null, receipt: null, work: null };
+          stoppedTail: stoppedGeminiBootTail(data),
+          openTurn: data.recordedTurnId, questionId: data.recordedQuestionId, questionDigest: data.recordedQuestionDigest,
+          missingFinalTurn: typeof data.missingFinalTurnId === 'string' && data.missingFinalTurnId ? data.missingFinalTurnId : null,
+          missingFinalQuestionId: typeof data.missingFinalQuestionId === 'string' && data.missingFinalQuestionId ? data.missingFinalQuestionId : null,
+          missingFinalQuestionDigest: typeof data.missingFinalQuestionDigest === 'string' && data.missingFinalQuestionDigest ? data.missingFinalQuestionDigest : null,
+          missingFinalCurrent: false,
+          snapshot: null, attempt: null, receipt: null, attemptGenerating: null, work: null };
         geminiHistoryObservationReady();
         await pendingGeminiTranscriptAnchors?.work;
         if (!current()) return;
@@ -10729,6 +11954,19 @@
       // reply. Until this document has owned a turn, exact question proof may
       // still restore it through this same feed, even after native completion.
       appActiveTurnId = typeof data.activeTurnId === 'string' && data.activeTurnId ? data.activeTurnId : null;
+      if (pendingGeminiTranscriptAnchors) {
+        const pending = pendingGeminiTranscriptAnchors;
+        pending.blocked = Boolean(data.pendingMcpBarrier || data.stopTurn);
+        pending.recordingCurrent = Boolean(pending.openTurn && pending.openTurn === data.recordedTurnId &&
+          (data.activeTurnId === null || data.activeTurnId === pending.openTurn) &&
+          pending.questionId && pending.questionId === data.recordedQuestionId &&
+          pending.questionDigest && pending.questionDigest === data.recordedQuestionDigest);
+        pending.missingFinalCurrent = Boolean(!pending.completedFinalPublished && !data.activeTurnId && !data.recordedTurnId &&
+          pending.missingFinalTurn && pending.missingFinalTurn === data.missingFinalTurnId &&
+          pending.missingFinalQuestionId && pending.missingFinalQuestionId === data.missingFinalQuestionId &&
+          pending.missingFinalQuestionDigest && pending.missingFinalQuestionDigest === data.missingFinalQuestionDigest);
+        if (!pending.missingFinalCurrent || pending.blocked || pendingTools) pending.completedFinalProof = null;
+      }
       appSettledQuestionId = typeof data.settledQuestionId === 'string' && data.settledQuestionId ? data.settledQuestionId : null;
       appSettledQuestionDigest = typeof data.settledQuestionDigest === 'string' && data.settledQuestionDigest ? data.settledQuestionDigest : null;
       appSettledQuestionRenderDigest = typeof data.settledQuestionRenderDigest === 'string' && data.settledQuestionRenderDigest ? data.settledQuestionRenderDigest : null;
@@ -10756,10 +11994,12 @@
           : null;
         const stopReady = !data.stopTurn || (data.stopTurn.turnId === recordedTurnId && Boolean(matchedStopQuestion));
         if (!recordedTurnId || stopReady) {
+          const adoptingAtBoot = resumeIdentityPending;
           resumeIdentityPending = false;
           const adoptedQuestionId = matchedStopQuestion ?? matchedRecordedQuestion ??
             (isGeminiProvider() ? null : (data.stopTurn?.userMessageId ?? recordedQuestionId));
           if (recordedTurnId && adoptOpenTurn(recordedTurnId, adoptedQuestionId)) {
+            if (adoptingAtBoot && isGeminiProvider()) captureGeminiAdoption(data, pullSerial, matchedRecordedQuestion);
             observe();
           }
           if (pendingGeminiTranscriptAnchors && pendingGeminiTranscriptAnchors.conversationId === forId &&
@@ -10775,6 +12015,11 @@
         anchorAdoptedQuestion(matchedRecordedQuestion);
         openedUserMessageId = matchedRecordedQuestion;
       }
+      if (isGeminiProvider()) traceGeminiSync('adopt', 'generating=' + Number(generating) +
+        ' same=' + Number(!!turnId && turnId === data.recordedTurnId) + ' resume=' + Number(resumeIdentityPending) +
+        ' current=' + Number(!!pendingGeminiTranscriptAnchors?.recordingCurrent) +
+        ' blocked=' + Number(!!pendingGeminiTranscriptAnchors?.blocked));
+      if (data.stopTurn?.turnId === turnId && turnId && data.stopTurn.rotation === false) retireGeminiMcpForStop();
       const queuedStop = (pendingBootStopRequest && pendingBootStopRequest.conversationId === forId && pendingBootStopRequest.turnId === turnId)
         ? pendingBootStopRequest
         : (typeof data.stopTurn?.id === 'string' && data.stopTurn.id && data.stopTurn.turnId === turnId && !stoppedAppCommands.has(data.stopTurn.id))
@@ -10861,6 +12106,8 @@
       // between the check above and the painting below.
       if (!current()) return;
       if (hasWaitingRevivalFor(forId)) notifyCommandReadiness();
+      if (isGeminiProvider()) sampleBlockedEditorText(data, pullSerial, pullStarted);
+      reconcileAdoptedGeminiStop(data, pullSerial, syncReadAt);
       paint();
       renderStreams();
       foldBootstrap();
@@ -10952,28 +12199,60 @@
         conversationId: target
       };
       let claimReply = await ask(claimRequest);
-      if (claimReply?.data?.error === 'document_provenance_mismatch' && barrier.agentCommandId &&
-          pageReady() && !CLF_DOM.composerAuthoredText().trim()) {
+      // Reproof is limited to the exact complete transcript and latest native
+      // assistant. A missing source can be an Angular remount in the SAME
+      // document, just as F5 can replace the entire document. It is not proof
+      // of a manual interjection, nor is a matching last sentence sufficient.
+      let reproofTranscriptCurrent = null;
+      const reproveLatestSource = async (expected, requireMissingSource = false) => {
+        if (!barrier.agentCommandId || !pageReady() || CLF_DOM.composerAuthoredText().trim()) return null;
         const last = CLF_DOM.messages().at(-1);
         const snapshot = last && geminiBarrierSnapshot(last.id);
+        if (!snapshot || !last.turnId) return null;
+        const transcriptCurrent = () => {
+          const latest = CLF_DOM.messages().at(-1);
+          return latest?.id === last.id && latest.turnId === last.turnId &&
+            (!requireMissingSource || !CLF_DOM.messages().some(row => row.role === 'assistant' && row.node?.isConnected && row.id === expected.messageId)) &&
+            geminiBarrierSnapshot(last.id) === snapshot;
+        };
+        const current = () => pageReady() && !CLF_DOM.composerAuthoredText().trim() && transcriptCurrent();
         const transcriptSha256 = await geminiBarrierHash(snapshot);
-        const current = () => pageReady() && !CLF_DOM.composerAuthoredText().trim() &&
-          geminiBarrierSnapshot(last.id) === snapshot;
-        if (transcriptSha256 && current()) {
-          const proof = await ask({
-            type: 'mcp_barrier_reprove', conversationId: target, commandId: barrier.agentCommandId,
-            barrierId, transcriptSha256, sourceAssistantId: last.id, sourceTurnId: last.turnId,
-            geminiChatMode: CLF_DOM.geminiChatMode?.()
-          }, current);
-          if (proof?.ok && proof.data?.ok === true && proof.data.barrierId === barrierId &&
-              proof.data.commandId === barrier.agentCommandId && current()) claimReply = await ask(claimRequest, current);
+        if (!transcriptSha256 || !current()) return null;
+        const proof = await ask({
+          type: 'mcp_barrier_reprove', conversationId: target, commandId: barrier.agentCommandId,
+          barrierId, transcriptSha256, sourceAssistantId: last.id, sourceTurnId: last.turnId,
+          ...(typeof expected?.messageId === 'string' && expected.messageId && typeof expected?.turnId === 'string' && expected.turnId
+            ? { expectedSourceAssistantId: expected.messageId, expectedSourceTurnId: expected.turnId } : {}),
+          geminiChatMode: CLF_DOM.geminiChatMode?.()
+        }, current);
+        if (!proof?.ok || proof.data?.ok !== true || proof.data.barrierId !== barrierId ||
+            proof.data.commandId !== barrier.agentCommandId || !current()) return null;
+        const fresh = await ask(claimRequest, current);
+        if (!current() || !fresh?.ok || fresh.data?.ok !== true ||
+            fresh.data?.sourceAssistantTurn?.messageId !== last.id || fresh.data.sourceAssistantTurn.turnId !== last.turnId) return null;
+        reproofTranscriptCurrent = transcriptCurrent;
+        return fresh;
+      };
+      if (claimReply?.data?.error === 'document_provenance_mismatch') {
+        claimReply = await reproveLatestSource(barrier.sourceAssistantTurn) || claimReply;
+      } else if (claimReply?.ok && claimReply.data?.ok === true && claimReply.data?.result) {
+        const expected = claimReply.data.sourceAssistantTurn;
+        if (typeof expected?.messageId === 'string' && expected.messageId &&
+            typeof expected?.turnId === 'string' && expected.turnId &&
+            !CLF_DOM.messages().some(row => row.role === 'assistant' && row.node?.isConnected && row.id === expected.messageId)) {
+          const fresh = await reproveLatestSource(expected, true);
+          if (!fresh) {
+            reportGeminiMcpDiag('barrier-source-missing', 'waiting_for_source', target);
+            return false;
+          }
+          claimReply = fresh;
         }
       }
       if (!claimReply?.ok || claimReply.data?.ok !== true || !claimReply.data?.result) {
         reportGeminiMcpDiag('barrier-claim-refused', `barrierId=${barrierId} err=${claimReply?.data?.error || claimReply?.error || 'claim_failed'}`, target);
         return false;
       }
-      if (!pageReady() || CLF_DOM.composerAuthoredText().trim()) return false;
+      if (!pageReady() || CLF_DOM.composerAuthoredText().trim() || (reproofTranscriptCurrent && !reproofTranscriptCurrent())) return false;
 
       const claim = claimReply.data;
       const resultRevision = typeof claim.resultRevision === 'string' && claim.resultRevision.trim()
@@ -11091,9 +12370,9 @@
       await maybeReassertGeminiModelBeforeSend(
         target,
         claim.sourceAssistantTurn?.turnId || null,
-        () => pageReady() && !CLF_DOM.composerAuthoredText().trim()
+        () => pageReady() && !CLF_DOM.composerAuthoredText().trim() && (!reproofTranscriptCurrent || reproofTranscriptCurrent())
       );
-      if (!pageReady() || CLF_DOM.composerAuthoredText().trim()) return false;
+      if (!pageReady() || CLF_DOM.composerAuthoredText().trim() || (reproofTranscriptCurrent && !reproofTranscriptCurrent())) return false;
 
       const geminiChatMode = typeof CLF_DOM.geminiChatMode === 'function' ? CLF_DOM.geminiChatMode() : 'chat';
       if (geminiChatMode === 'task') return false;
@@ -11185,6 +12464,7 @@
 
       const postIntentTurnCheck = checkLocalSourceTurn();
       const anchorsStillCurrent = () => {
+        if (reproofTranscriptCurrent && !reproofTranscriptCurrent()) return false;
         const check = checkLocalSourceTurn();
         if (check.superseded) return false;
         const currentAnchor = check.latestUser?.id ?? check.latestAssistant?.id ?? null;
@@ -11447,6 +12727,7 @@
           : false;
         if (!armed && !expectedSourceAssistantId && armGeminiNativeMcpTurn(target, commandId, acceptedResultUser.id, nextResultTurn, null)) {
           geminiNativeMcpTurn.resultReceipt = {
+            localTurnId: generating ? turnId : null,
             at: acceptedResultUser.at,
             text: payloadText,
             turnId: acceptedResultUser.turnId || null,
@@ -17993,6 +19274,7 @@
     }
     const current = () => alive && epoch === pendingEpoch && CLF_DOM.conversationId() === route;
     if (calls.length) void confirmLiveRequestOwners(calls, route, current);
+    flushPendingRequestTraces();
   }
   function confirmStreamRequestOrigin(claimed, requestIds, observedAt) {
     const route = CLF_DOM.conversationId();
@@ -18006,14 +19288,22 @@
       if (pendingStreamOrigins.size >= 16) pendingStreamOrigins.delete(pendingStreamOrigins.keys().next().value);
       pendingStreamOrigins.set(requestId, { conversationId: claimed, observedAt, epoch, deadline: Date.now() + 15 * 60_000 });
     }
+    // The native stream may be the first event after an SPA route change.
+    // Adopt only the exact route already visible, without waiting for a DOM
+    // mutation or a throttled background-tab observer tick.
+    if (route === claimed && conversationId !== route) observe();
     flushStreamRequestOrigins();
   }
   window.addEventListener('message', (event) => {
     if (!alive || event.source !== window || event.origin !== location.origin || event.data?.type !== 'cos-send-request') return;
-    const at = Date.now();
+    const now = Date.now();
+    const at = Number.isFinite(event.data.observedAt) ? event.data.observedAt : now;
+    if (at > now || now - at > SENT_REQUEST_MS) return;
     const ids = Array.isArray(event.data.messageIds) ? event.data.messageIds : [];
     if (ids.length !== 1 || typeof ids[0] !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ids[0])) return;
+    if (sentRequests.some(entry => entry.id === ids[0])) return;
     sentRequests.push({ id: ids[0], at, epoch });
+    sentRequests.sort((a, b) => a.at - b.at);
     while (sentRequests.length > 8) sentRequests.shift();
     // A Send still waiting on its receipt re-checks now rather than on the next page mutation.
     for (const check of pageViewChecks) void check();
@@ -18061,11 +19351,28 @@
   // #1752 diagnostics: request ids this chat's stream named in fields attribution does not trust,
   // with the field's path, so the app's log says where an id it could not place did appear.
   const requestTracesReported = new Set();
+  const pendingRequestTraces = new Map();
+  function flushPendingRequestTraces() {
+    const route = CLF_DOM.conversationId();
+    if (!alive || !route) return;
+    for (const [claimed, bucket] of pendingRequestTraces) {
+      if (claimed !== route || Date.now() > bucket.deadline) {
+        pendingRequestTraces.delete(claimed);
+        continue;
+      }
+      pendingRequestTraces.delete(claimed);
+      if (bucket.traces.length && queue.length < 300) {
+        emit({ kind: 'request_trace', traces: bucket.traces });
+      }
+    }
+  }
   window.addEventListener('message', (event) => {
     if (!alive || event.source !== window || event.origin !== location.origin || event.data?.type !== 'cos-request-trace') return;
     if (temporaryPlannerPage()) return;
     const claimed = typeof event.data.conversationId === 'string' ? event.data.conversationId : '';
-    if (!claimed || CLF_DOM.conversationId() !== claimed) return;
+    if (!claimed) return;
+    const route = CLF_DOM.conversationId();
+    if (route && route !== claimed) return;
     const traces = [];
     for (const entry of (Array.isArray(event.data.traces) ? event.data.traces : []).slice(0, 16)) {
       const requestId = cap(entry?.requestId, 100), path = cap(entry?.path, 200);
@@ -18077,6 +19384,15 @@
     if (!traces.length || queue.length >= 300) return;
     if (requestTracesReported.size > 2000) requestTracesReported.clear();
     for (const trace of traces) requestTracesReported.add(trace.requestId);
+    if (!route) {
+      const bucket = pendingRequestTraces.get(claimed) || { traces: [], deadline: Date.now() + 60_000 };
+      if (bucket.traces.length < 32) bucket.traces.push(...traces.slice(0, 32 - bucket.traces.length));
+      if (pendingRequestTraces.size >= 4 && !pendingRequestTraces.has(claimed)) {
+        pendingRequestTraces.delete(pendingRequestTraces.keys().next().value);
+      }
+      pendingRequestTraces.set(claimed, bucket);
+      return;
+    }
     emit({ kind: 'request_trace', traces });
   });
   window.addEventListener('message', (event) => {
@@ -18485,6 +19801,105 @@
     edit_unavailable: () => t('content_edit_unavailable', 'ChatGPT did not offer Edit for that message. Open the chat in ChatGPT, then try again.')
   });
 
+  /** Gemini has an explicit, single-use native Update operation. Never route
+   * it through the main composer, nor reuse a prior Prime tool lease. */
+  async function acceptGeminiNativeEdit(message) {
+    const edit = message.edit, target = message.conversationId;
+    const validId = id => typeof id === 'string' && id.length > 0 && id.length <= 256 && !id.startsWith('input:');
+    const path = edit?.branchPath, nativeId = edit?.nativeMessageId ?? edit?.messageId;
+    const branch = path !== undefined;
+    const aliasDocument = id => /^gemini-turn-([a-z0-9]+)-\d+:message$/.exec(id)?.[1];
+    if (branch && (!Array.isArray(path) || path.length < 2 || path.length > 512 || !path.every(validId) ||
+        new Set(path).size !== path.length || !path.includes(nativeId) || path[path.indexOf(nativeId)+1] !== edit.previousAssistantId)) return false;
+    if (edit?.nativeMessageId !== undefined && (!branch || nativeId === edit.messageId ||
+        !aliasDocument(nativeId) || aliasDocument(nativeId) !== aliasDocument(edit.messageId))) return false;
+    if (!isGeminiProvider() || message.provider !== 'gemini' || edit?.provider !== 'gemini' ||
+        !target || edit.conversationId !== target || !validId(edit.messageId) || !validId(edit.previousAssistantId) ||
+        edit.messageId === edit.previousAssistantId || desktopInputSendAttempts.has(message.id) ||
+        !alive || agent || temporaryPlannerPage() || desktopInputBusy || modelCatalogBusy || pluginRefreshBusy ||
+        commandAttempt || desktopDecision || goalBusy || job?.busy || generating || CLF_DOM.generating() || pendingTools > 0 || CLF_DOM.inlineEditOpen?.()) return false;
+    const forEpoch = epoch, stopBefore = stopRequestedAt;
+    const onTarget = () => alive && epoch === forEpoch && CLF_DOM.conversationId() === target && !deletedConversations.has(target.toLowerCase());
+    const editCurrent = () => onTarget() && stopRequestedAt === stopBefore;
+    const idle = () => editCurrent() && !generating && !CLF_DOM.generating() &&
+      !pendingTools && !goalBusy && !job?.busy && !commandAttempt && !desktopDecision && !modelCatalogBusy;
+    const sourcePair = () => {
+      const rows = CLF_DOM.messages();
+      if (branch && (rows.length !== path.length || rows.some((row,i) => row.id !== path[i]))) return false;
+      const cut = branch ? path.indexOf(nativeId) : rows.length-2, q = rows[cut], a = rows[cut+1];
+      return q?.role === 'user' && q.id === nativeId && a?.role === 'assistant' && a.id === edit.previousAssistantId &&
+        q.node?.isConnected && a.node?.isConnected && CLF_DOM.geminiResponseSettled?.(rows.at(-1)?.node) === true;
+    };
+    if (!idle() || resumeIdentityPending || !geminiHistoryObservationReady() || !sourcePair()) return false;
+    desktopInputBusy = true;
+    let editor = null, input = null, attempted = false, sendWitness = null;
+    try {
+      const reply = await ask({ type: 'desktop_input', id: message.id, conversationId: target, requiresAuthorization: true });
+      input = reply?.data?.input;
+      if (!input) return false;
+      const fail = async error => {
+        await ask({ type: 'desktop_input', id: input.id, owner: input.owner, fail: true, error });
+        return false;
+      };
+      const ownedEdit = input.edit;
+      if (input.id !== message.id || input.provider !== 'gemini' || ownedEdit?.provider !== 'gemini' ||
+          ownedEdit.conversationId !== target || ownedEdit.messageId !== edit.messageId || ownedEdit.previousAssistantId !== edit.previousAssistantId ||
+          ownedEdit.nativeMessageId !== edit.nativeMessageId || JSON.stringify(ownedEdit.branchPath) !== JSON.stringify(path) ||
+          input.images?.length || input.attachments?.length || input.opening || input.purpose === 'decision') return fail('Native Gemini edit claim did not match its source.');
+      if (!idle() || !sourcePair() || CLF_DOM.inlineEditOpen?.()) return fail('Native Gemini edit source changed before Update.');
+      const limited = CLF_DOM.errors().find(error => error.blocking === true)?.text;
+      if (limited) return fail(limited);
+      const modelOptions = input.targetModeId ? { targetModeId: input.targetModeId } : undefined;
+      if (!(await CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, idle, undefined, modelOptions)) ||
+          !idle() || !sourcePair()) return fail('Requested model or edit source could not be confirmed.');
+      editor = await CLF_DOM.openQuestionEdit(nativeId, editCurrent, edit.previousAssistantId, path);
+      if (!editor || editor.failure || editor.previousAssistantId !== edit.previousAssistantId || !idle()) return fail('Native Gemini editor could not be confirmed for this question.');
+      if (!editor.write(input.text) || !idle() || !editor.current()) return fail('Native Gemini editor did not accept the exact edit.');
+      const authorized = await ask({ type: 'desktop_input', id: input.id, owner: input.owner, conversationId: target, authorize: true });
+      if (authorized?.data?.ok !== true) return false;
+      if (!idle() || !editor.current()) return fail('Native Send receipt was not confirmed.');
+      // The old turn's tool lease must not execute a fence from the edited
+      // question. Only an independently committed new lease could authorize it.
+      disarmGeminiNativeMcpTurn();
+      rememberUserSend(true, { text: input.text, replaces: nativeId });
+      sendWitness = userSendReceipt;
+      if (!sendWitness) return fail('Native Send receipt was not confirmed.');
+      sendWitness.nativeEditProbe = () => editor.receipt();
+      sendWitness.editEpoch = forEpoch;
+      attempted = true;
+      rememberDesktopInputSend(input.id);
+      if (!editor.submit()) return fail('Native Send receipt was not confirmed.');
+      const proof = await waitPageView(() => editor.receipt(), editCurrent, DESKTOP_RECEIPT_MS);
+      if (!proof || proof.replaces !== nativeId || proof.previousAssistantId !== edit.previousAssistantId ||
+          JSON.stringify(proof.branchPath) !== JSON.stringify(path) || !editCurrent()) return fail('Native Send receipt was not confirmed.');
+      sendWitness.nativeEditProof = proof;
+      const { messageId, ...observedEditReceipt } = proof;
+      const geminiEditReceipt = { ...observedEditReceipt, replaces: edit.messageId,
+        ...(edit.nativeMessageId ? { nativeMessageId: edit.nativeMessageId } : {}) };
+      // Only the exact Update receipt may complete the outbox. ACK retries
+      // repeat receipt publication, never the native Update click.
+      let acknowledged = null;
+      for (let attempt = 0; attempt <= ACK_RETRY_DELAYS_MS.length && onTarget(); attempt++) {
+        if (attempt > 0) await sleep(ACK_RETRY_DELAYS_MS[attempt - 1]);
+        if (!onTarget()) break;
+        acknowledged = await ask({ type: 'desktop_input', id: input.id, owner: input.owner, conversationId: target,
+          messageId, geminiEditReceipt, ack: true });
+        if (acknowledged !== null && acknowledged !== undefined) break;
+      }
+      if (acknowledged?.data?.ok !== true) return fail('Native Send receipt was not confirmed.');
+      if (userSendReceipt === sendWitness && onTarget()) {
+        sendWitness.accepted = { messageId: proof.messageId, conversationId: target, epoch: forEpoch };
+        observe();
+      }
+      return true;
+    } finally {
+      if (sendWitness && userSendReceipt === sendWitness && !sendWitness.nativeEditProof) userSendReceipt = null;
+      if (editor && !attempted) { try { editor.cancel?.(); } catch { /* never cancel another editor */ } }
+      editor?.dispose?.();
+      desktopInputBusy = false;
+    }
+  }
+
   /**
    * Edit & resubmit (#365): resubmits one question of this chat through ChatGPT's own editor.
    *
@@ -18494,6 +19909,7 @@
    * editor, leaving the question as it was.
    */
   async function acceptEdit(message) {
+    if (isGeminiProvider() || message.provider === 'gemini') return acceptGeminiNativeEdit(message);
     const target = message.conversationId;
     const replaced = typeof message.edit?.messageId === 'string' && /^[0-9a-f-]{36}$/i.test(message.edit.messageId) ? message.edit.messageId : null;
     if (!replaced || !target || desktopInputBusy || modelCatalogBusy || !alive || generating || CLF_DOM.generating() || pendingTools > 0 || goalBusy || job?.busy) return false;
@@ -18562,11 +19978,16 @@
     } finally {
       // Never sent: close ChatGPT's editor so the question stays as it was.
       if (editor && !sendAttempted) { try { editor.cancel(); } catch { /* A closed editor needs nothing. */ } }
+      editor?.dispose?.();
       desktopInputBusy = false;
     }
   }
 
   async function acceptDesktopInput(message) {
+    // A Gemini planner must be delivered by the service worker to its elected helper.
+    // The requested URL is not tab ownership and cannot authorize a native toggle.
+    if (message.provider === 'gemini' && message.lifetime === 'temporary-planner' &&
+        message.temporaryHelperOwned !== true) return false;
     if (message.edit) return acceptEdit(message);
     if (message.branch && !message.conversationId && !await prepareBranchPage(message)) return false;
     const silencePickup = typeof message.silenceTurnId === 'string';
@@ -18616,7 +20037,7 @@
           await new Promise(resolve => {
             let done = false;
             const finish = () => { if (done) return; done = true; clearTimeout(timer); resolve(); };
-            const timer = setTimeout(finish, 150);
+            const timer = setTimeout(finish, 50);
             requestAnimationFrame(finish);
           });
         }
@@ -18748,6 +20169,7 @@
     // silently holding a durable claim until its 60-second expiry. If Send
     // authorization was requested, its result may be ambiguous: do not release.
     let claimedInput = null;
+    let preservePrivatePlannerDraft = false;
     let sendAuthorizationRequested = false;
     let preSendFailureReported = false;
     let preparationStage = 'composer';
@@ -18756,8 +20178,23 @@
     const noteWithdraw = (why) => { withdrawReason ??= why; };
     const withdrawWhy = (why) => noteWithdraw(why === 'lease-lost' && !onTarget() ? offTarget() : why);
     const writableComposer = () => CLF_DOM.composerVisible() && CLF_DOM.composerWritable() && CLF_DOM.composer();
+    const tDeliveryStart = Date.now();
+    let tVisDone = tDeliveryStart;
+    let tComposerDone = tDeliveryStart;
+    let tClaimDone = tDeliveryStart;
+    let tModelStart = 0;
+    let tModelDone = 0;
+    let tChatModeDone = 0;
+    let tBootDone = 0;
+    let tInsertDone = 0;
+    let tSendStart = 0;
+    let tAuthStart = 0;
+    let tAuthDone = 0;
+    let tClickAt = 0;
+    let tFirstRowAt = 0;
     try {
       await ensureGeminiInputRendering();
+      tVisDone = Date.now();
       if (!onTarget()) return false;
       // Registration may precede React mounting the composer. Observe that same document
       // instead of rejecting the offer and waiting for Chrome's next 30-second alarm.
@@ -18768,9 +20205,16 @@
       // Keep the input queued until this same document exposes its composer again.
       // An announcement is not a dialog the person is using: close it so the message is not held behind it.
       if (!writableComposer()) await closeAnnouncements(onTarget);
+      // On an owned Gemini Temporary helper, layout can expose the existing editor
+      // without a DOM mutation (e.g. responsive CSS or a stylesheet finishing).
+      // Re-read the same readiness predicate, bounded by the existing deadline.
+      const geminiTemporaryPickup = gemini && message.lifetime === 'temporary-planner' && message.temporaryHelperOwned === true;
+      // The same document can lose the helper marker without changing the chat or epoch.
+      const composerPickupCurrent = () => geminiTemporaryPickup ? ownsFreshPage() : onTarget();
       const composer = await waitPageView(() => (message.directTurn || !CLF_DOM.generating()) &&
         (message.directTurn ? CLF_DOM.composerVisible() && CLF_DOM.composer() : writableComposer()),
-        () => onTarget() && (message.directTurn || ((silencePickup || !generating) && pendingTools === 0)), 15000);
+        () => composerPickupCurrent() && (message.directTurn || ((silencePickup || !generating) && pendingTools === 0)), 15000, geminiTemporaryPickup ? 250 : 0);
+      if (geminiTemporaryPickup && !ownsFreshPage()) return false;
       if (!composer && onTarget() && CLF_DOM.generating() && await confirmedProviderTerminal() && onTarget() && CLF_DOM.generating()) {
         // Only after readiness expires, re-prove the exact terminal: a Retry or
         // new user turn must never become authority to reload the page.
@@ -18800,8 +20244,11 @@
           : pendingTools > 0 && !message.directTurn ? 'tool-running' : !CLF_DOM.composer() ? 'no-composer' : 'composer-hidden';
         return held(reason);
       }
+      tComposerDone = Date.now();
       const reply = await ask({ type: 'desktop_input', id: message.id, conversationId: target, requiresAuthorization: true,
+        ...(gemini && message.lifetime === 'temporary-planner' ? { lifetime: 'temporary-planner' } : {}),
         ...(project ? { project: CLF_DOM.projectHomeId() } : {}) });
+      tClaimDone = Date.now();
       const input = reply?.data?.input;
       // Texts the app put into this chat that never reached Send (#1922): exactly one of them in the composer
       // is the app's own leftover, not the person's draft, and this message replaces it.
@@ -18821,12 +20268,14 @@
         const why = target && deletedConversations.has(target.toLowerCase()) ? CONVERSATION_DELETED : error;
         await ask({ type: 'desktop_input', id: input.id, owner: input.owner, fail: true, error: why, ...(detail && why === error ? { detail } : {}) }); return false;
       };
+      let pendingGeminiBootstrap = null;
       if (geminiMode !== 'task' && input.opening === true && !target && isGeminiProvider() && ownsFreshPage() &&
           input.purpose !== 'decision' && input.lifetime !== 'temporary-planner') {
         // Reading the tool catalog does not write to the composer. Angular may
         // briefly remount/disable it while the exact opening route is still ours.
-        // Recheck an empty writable composer before inserting anything, rather
-        // than misclassifying a transient editor remount as a route change.
+        // Start the read-only catalog IPC in parallel with model/effort selection,
+        // then re-verify bootstrapCurrent() and an empty writable composer right
+        // before draft insertion.
         const bootstrapCurrent = () => ownsFreshPage() && !CLF_DOM.generating() &&
           !CLF_DOM.composerAuthoredText().trim() && !CLF_DOM.hasComposerAttachments();
         const bootstrapReady = () => bootstrapCurrent() && CLF_DOM.composerVisible() && CLF_DOM.composerWritable();
@@ -18841,14 +20290,10 @@
         // A top-level Gemini opening is a Prime: this claimed input proves the Prime catalog.
         // A decision helper keeps the reviewer catalog.
         const draftBudget = geminiDraftBudget(input.geminiAccountTier);
-        const bootstrapped = await withGeminiMcpBootstrap(input.text, bootstrapKey, bootstrapCurrent,
+        const promise = withGeminiMcpBootstrap(input.text, bootstrapKey, bootstrapCurrent,
           input.purpose !== 'decision' && input.lifetime !== 'temporary-planner' ? { scope: 'prime', inputId: input.id, inputOwner: input.owner } : null,
-          draftBudget);
-        if (!bootstrapCurrent()) return bootstrapFailure();
-        if (bootstrapped === null) return fail(`Gemini opening plus local tool catalog exceeds the safe ${draftBudget.toLocaleString('en-US')}-character draft budget. Nothing was sent; shorten the opening or reduce enabled tool surfaces.`, 'gemini-draft-budget');
-        if (!bootstrapReady() && !await waitPageView(bootstrapReady, bootstrapCurrent, 4000)) return bootstrapFailure();
-        if (!bootstrapReady()) return bootstrapFailure();
-        input.text = bootstrapped;
+          draftBudget).catch(() => null);
+        pendingGeminiBootstrap = { promise, bootstrapCurrent, bootstrapReady, bootstrapFailure, draftBudget };
       }
       // ChatGPT restores its shared home draft even in a newly opened input tab.
       // This exact claimed bootstrap owns replacement text; existing chats and
@@ -18907,57 +20352,100 @@
       // A message for the running turn keeps that turn's model: the picker belongs to the next turn.
       const intoRunningTurn = () => !!message.directTurn && CLF_DOM.generating();
       const temporary = input.lifetime === 'temporary-planner';
-      if (temporary && gemini) {
+      const geminiTemporary = temporary && gemini;
+      let temporaryActionTaken = false;
+      const ownsGeminiHelper = () => message.temporaryHelperOwned === true && onTarget() &&
+        (ownsFreshPage() || (temporaryActionTaken && !target && /^\/app\/?$/i.test(location.pathname) &&
+          CLF_DOM.isNewChatPage() && !CLF_DOM.turns().length));
+      const verifiedGeminiMode = () => !geminiTemporary ||
+        (ownsGeminiHelper() && CLF_DOM.temporaryChatReady() === true);
+      let temporaryPhase = 'toggle-not-observed';
+      const temporaryFailure = () => fail(geminiTemporary
+        ? t('content_delivery_gemini_temporary_not_enabled',
+          'Temporary Chat was not confirmed on the Gemini helper. Nothing was sent. The main tab was not used.')
+        : t(
+        'content_delivery_temporary_chat_unconfirmed',
+        'Temporary Chat was not confirmed. Open the helper tab and complete its Temporary Chat introduction.'
+      ), geminiTemporary ? 'gemini-temporary-' + (temporaryActionTaken ? 'action-not-confirmed' : temporaryPhase) : undefined);
+      if (geminiTemporary) {
+        if (!ownsGeminiHelper()) return fail(
+          'Gemini Temporary Chat was not opened in a verified helper tab. Nothing was sent.',
+          'gemini-temporary-helper-not-owned'
+        );
+        preparationStage = 'gemini-temporary-mode';
         geminiTemporaryPlannerArmed = true;
         document.documentElement?.setAttribute?.('data-clf-want-temporary', '1');
         markTemporaryPlannerUrl(message.id);
         await ensureGeminiInputRendering();
       }
-      // On the newer shell an empty temporary chat is proven only by the page-model stamp, and
-      // nothing else scans a document with no conversation yet: ask for one before judging.
+      // The provider's active mode (not the requested URL) is the evidence.
       const temporaryProven = async () => {
-        CLF_DOM.confirmTemporaryChatIntroduction();
-        if (gemini) markTemporaryPlannerUrl(message.id);
+        if (geminiTemporary) {
+          if (!ownsGeminiHelper()) return false;
+          const status = CLF_DOM.confirmTemporaryChatIntroduction({ ownedHelper: true });
+          if (['mode-confirmed', 'intro-confirmed', 'toggle-clicked', 'toggle-pending',
+            'toggle-missing', 'toggle-ambiguous', 'not-owned'].includes(status)) temporaryPhase = status;
+          if (status === 'toggle-clicked' || status === 'intro-confirmed') {
+            temporaryActionTaken = true;
+            // Gemini may rewrite /app when its native toggle changes; restore only the
+            // marker of this same already-owned document, never one that left the page.
+            if (onTarget() && !CLF_DOM.turns().length) markTemporaryPlannerUrl(message.id);
+          }
+        } else {
+          CLF_DOM.confirmTemporaryChatIntroduction();
+        }
         await askFiber();
-        return CLF_DOM.temporaryChatReady();
+        return geminiTemporary ? verifiedGeminiMode() : CLF_DOM.temporaryChatReady();
       };
       if (temporary && temporaryPlannerPage() && !(await temporaryProven())) {
-        await waitPageView(temporaryProven, onTarget, gemini ? 10000 : 5000, 250);
+        await waitPageView(temporaryProven, geminiTemporary ? ownsGeminiHelper : onTarget, gemini ? 10000 : 5000, 250);
       }
-      if (temporary && gemini) markTemporaryPlannerUrl(message.id);
-      if (temporary && (!temporaryPlannerPage() || !CLF_DOM.temporaryChatReady())) return fail(t(
-        'content_delivery_temporary_chat_unconfirmed',
-        'Temporary Chat was not confirmed. Open the helper tab and complete its Temporary Chat introduction.'
-      ));
+      if (temporary && (!temporaryPlannerPage() || !(geminiTemporary ? verifiedGeminiMode() : CLF_DOM.temporaryChatReady()))) {
+        return temporaryFailure();
+      }
       const providerLimitation = () => CLF_DOM.errors().find(error => error.blocking === true)?.text;
       const limitation = providerLimitation();
       if (limitation) return fail(limitation);
       const choosing = Date.now();
+      tModelStart = choosing;
       preparationStage = 'model-selection';
       if (gemini && !intoRunningTurn()) await ensureGeminiInputRendering();
-      const geminiModelOptions = gemini && typeof input.targetModeId === 'string' && input.targetModeId
-        ? { targetModeId: input.targetModeId }
+      const geminiModelOptions = gemini
+        ? {
+            ...(typeof input.targetModeId === 'string' && input.targetModeId ? { targetModeId: input.targetModeId } : {}),
+            // Allow live closed-picker verification ONLY when the visible native picker button itself
+            // proves BOTH exact requested model AND exact requested effort with zero fallback banner.
+            allowClosedPickerFastPath: true
+          }
         : undefined;
-      let lastGeminiModelDiag = null;
-      const geminiDiagSink = gemini ? (snapshot) => {
-        if (snapshot && typeof snapshot === 'object') lastGeminiModelDiag = snapshot;
-      } : undefined;
-      if (!intoRunningTurn() && !(await CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget, geminiDiagSink, geminiModelOptions))) {
+      let lastModelDiag = null;
+      const modelDiagSink = snapshot => {
+        if (snapshot && typeof snapshot === 'object') lastModelDiag = snapshot;
+      };
+      if (!intoRunningTurn() && !(await CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget, modelDiagSink, geminiModelOptions))) {
         // A limit shown meanwhile is the reason, even when its dialog was already closed.
         const limited = providerLimitation() || CLF_DOM.accessNoticeSince?.(choosing);
         const why = limited ? '' : CLF_DOM.modelSelectionFailure?.();
         if (gemini && !limited) {
-          const s = lastGeminiModelDiag;
+          const s = lastModelDiag;
           const mCount = Array.isArray(s?.nativeInventory?.modes) ? s.nativeInventory.modes.length : -1;
           const exp = s?.menuExpanded === 'true' ? '1' : s?.menuExpanded === 'false' ? '0' : 'n';
           const detail = `why=${why || 'unknown'} ph=${s?.phase || 'none'} mnt=${s?.menuMounted ? 1 : 0} exp=${exp} mc=${mCount} mv=${s?.modeRadioVisible ? 1 : 0} tv=${s?.thinkingTriggerVisible ? 1 : 0} ed=${s?.editorWritable ? 1 : 0} ${lastGeminiVisDiag}`;
           reportGeminiMcpDiag('model-unconfirmed', detail, target);
         }
+        // Preserve the stable failure code. Only fixed diagnostic enums cross
+        // into the app log; never include account data, captions, or raw DOM.
+        const phase = lastModelDiag?.failedPhase, kind = lastModelDiag?.failure;
+        const diagnostic = !gemini && !limited &&
+          ['passive', 'trigger', 'chat-surface', 'open', 'read', 'enumerate-version', 'resolve', 'select-version', 'select-effort', 'restore-version', 'restore-effort', 'close'].includes(phase) &&
+          ['unreadable', 'not-offered', 'ambiguous-model', 'ambiguous-choice', 'changed', 'mismatch', 'close-failed', 'owner-lost', 'unknown'].includes(kind)
+          ? ` [${phase}:${kind}]` : '';
         return fail(limited || t(
           'content_delivery_model_unconfirmed',
           'Requested model or reasoning could not be confirmed'
-        ) + (why ? ` (${why})` : ''), limited ? undefined : 'model-unconfirmed');
+        ) + diagnostic + (why ? ` (${why})` : ''), limited ? undefined : 'model-unconfirmed');
       }
+      tModelDone = Date.now();
       if (gemini && !intoRunningTurn() && input.model) {
         rememberGeminiRequestedSelection(
           target || CLF_DOM.conversationId() || null,
@@ -18978,6 +20466,17 @@
           );
         }
       }
+      tChatModeDone = Date.now();
+      if (pendingGeminiBootstrap) {
+        const { promise, bootstrapCurrent, bootstrapReady, bootstrapFailure, draftBudget } = pendingGeminiBootstrap;
+        const bootstrapped = await promise;
+        if (!bootstrapCurrent()) return bootstrapFailure();
+        if (bootstrapped === null) return fail(`Gemini opening plus local tool catalog exceeds the safe ${draftBudget.toLocaleString('en-US')}-character draft budget. Nothing was sent; shorten the opening or reduce enabled tool surfaces.`, 'gemini-draft-budget');
+        if (!bootstrapReady() && !await waitPageView(bootstrapReady, bootstrapCurrent, 4000)) return bootstrapFailure();
+        if (!bootstrapReady()) return bootstrapFailure();
+        input.text = bootstrapped;
+      }
+      tBootDone = Date.now();
       preparationStage = 'composer-after-model';
       // Native picker closure can precede re-enabling the same editor. Wait before
       // its one insertion; a disabled editing host is not a rejected helper prompt.
@@ -18995,6 +20494,7 @@
         'content_delivery_composer_changed',
         'The ChatGPT composer changed before sending'
       ));
+      if (!verifiedGeminiMode()) return temporaryFailure();
       let insertionFailure = '';
       preparationStage = 'draft-insertion';
       // The app's own leftover is replaced as a whole, also one ChatGPT restored only during model selection
@@ -19005,6 +20505,7 @@
           'ChatGPT did not accept the text$1',
           insertionFailure ? ` (${insertionFailure})` : ''
         ));
+      tInsertDone = Date.now();
       const sendingTarget = submittedSendLifetime(target, forEpoch);
       const desktopPriorConversation = !target ? conversationId : null;
       draft = CLF_DOM.captureComposerDraft(input.text, () => sendAttempted ? sendingTarget() : onTarget());
@@ -19111,20 +20612,59 @@
         return false;
       }
       if (gemini && geminiMode === 'task') disarmGeminiNativeMcpTurn();
+      // GF2: observe existing gates only. These per-send flags hold no page values,
+      // trigger no extra reads and are never consulted to accept or retry a Send.
+      const permitCurrent = () => Number.isSafeInteger(input.gptReceiptProbeUntil) &&
+        input.gptReceiptProbeUntil > Date.now() && input.gptReceiptProbeUntil <= Date.now() + 600_000;
+      const receiptProbe = permitCurrent() && !gemini && !target && !temporary && !agent && !message.branch &&
+        input.opening === true && (input.requestedMode ?? input.mode) === 'auto' &&
+        (!input.purpose || input.purpose === 'user') && (!input.automation || input.automation === 'off') &&
+        !input.finishOwner && !input.scheduled && !input.recovery && !files.length && !input.images?.length
+        ? {} : null;
+      const receiptMatches = receiptProbe
+        ? (row, expected) => matchesSubmittedBootstrap(row, expected, receiptProbe) : matchesSubmittedBootstrap;
+      const unconfirmedGate = () => {
+        if (!receiptProbe?.clicked || !permitCurrent()) return undefined;
+        if (withdrawReason === 'chat-changed') return 'gpt-rcpt-route-lost';
+        if (receiptProbe.request) return 'gpt-rcpt-request-rejected';
+        if (receiptProbe.ambiguous) return 'gpt-rcpt-ambiguous';
+        if (receiptProbe.rejected) return 'gpt-rcpt-row-rejected';
+        if (receiptProbe.noRoute) return 'gpt-rcpt-no-route';
+        if (receiptProbe.comparable) return 'gpt-rcpt-mismatch';
+        return receiptProbe.candidate ? 'gpt-rcpt-no-source' : 'gpt-rcpt-no-row';
+      };
+      let temporaryNativeClickBlocked = false, temporaryAuthorizationConfirmed = false;
+      const beforePrivateClick = () => verifiedGeminiMode() === true;
+      const onPrivateClickNotStarted = () => {
+        if (temporaryAuthorizationConfirmed) temporaryNativeClickBlocked = true;
+      };
       const nativeSend = () => sendSubmittedText(sendingTarget, false, async sendCurrent => {
         // Preserve the outbox's revocable claim until the actual native Send is ready.
         if (input.recovery && !await recoveryPageUnfinished(() => sendCurrent() && onTarget() && draft.current(), withdrawWhy)) return false;
+        if (!verifiedGeminiMode()) { noteWithdraw('gemini-temporary-mode-lost'); return false; }
         authorizing = true;
         sendAuthorizationRequested = true;
+        // A lost reply must not re-enter Send for this helper through the same document.
+        if (geminiTemporary) rememberDesktopInputSend(message.id);
+        tAuthStart = Date.now();
         authorization = ask({ type: 'desktop_input', id: input.id, owner: input.owner, conversationId: target, authorize: true });
         const authorized = await authorization;
+        tAuthDone = Date.now();
+        if (geminiTemporary) {
+          temporaryAuthorizationConfirmed = authorized?.ok === true && authorized?.status === 200 && authorized?.data?.ok === true;
+          if (!temporaryAuthorizationConfirmed) { noteWithdraw('app-refused'); return false; }
+        }
         if (authorized?.data?.ok !== true) noteWithdraw('app-refused');
         if (!sendCurrent() || authorized?.data?.ok !== true || !onTarget() || !draft.current()) { noteWithdraw(onTarget() ? 'lease-lost' : offTarget()); return false; }
         if (input.recovery && !await recoveryPageUnfinished(() => sendCurrent() && onTarget() && draft.current(), withdrawWhy)) return false;
+        if (!verifiedGeminiMode()) { noteWithdraw('gemini-temporary-mode-lost'); return false; }
         sendAttempted = true;
         return true;
       }, (user, conversation) => {
-        if ((!conversation && !temporary) || (target && !onTarget())) return false;
+        if ((!conversation && !temporary) || (target && !onTarget())) {
+          if (receiptProbe) receiptProbe.noRoute = true;
+          return false;
+        }
         // Named by the request this Send's own click made (#942): the row may never be readable,
         // but the id is ChatGPT's own for exactly the question that request delivered.
         if (user.sentRequest) {
@@ -19134,15 +20674,34 @@
           return true;
         }
         const users = CLF_DOM.messages().filter(row => row.role === 'user');
-        if ((!target && users.length !== 1) || users.at(-1)?.id !== user.id || user.id === previousUserId || !matchesSubmittedBootstrap(user, submittedText)) return false;
+        if ((!target && users.length !== 1) || users.at(-1)?.id !== user.id || user.id === previousUserId || !matchesSubmittedBootstrap(user, submittedText)) {
+          if (receiptProbe) {
+            if (users.length > 1) receiptProbe.ambiguous = true;
+            else receiptProbe.rejected = true;
+          }
+          return false;
+        }
         const attachmentReceipt = gemini && files.length ? CLF_DOM.captureUserAttachments?.(user.node, files.map(file => file.name)) : null;
         if (gemini && files.length && !attachmentReceipt) return false;
         // Freeze only identity while native Send still holds the proven row. React
         // may replace it before this async operation resumes; do not rediscover it.
-        receipt = { conversation, user: { id: user.id }, attachmentReceipt };
+        const witness = geminiDesktopOpeningWitness;
+        const observed = witness?.observed;
+        const synthetic = /^gemini-turn-([a-z0-9]+)-\d+:message$/;
+        const acceptedDocument = synthetic.exec(user.id)?.[1];
+        // Both ids must be witnessed by this single authorized click. The
+        // optimistic row must actually have been detached, not coexist with a
+        // second question. No inference from a historical row's text or time.
+        const observedAlias = witness?.inputId === input.id && witness.current() && observed &&
+          observed.id !== user.id && !observed.node.isConnected && user.node?.isConnected &&
+          acceptedDocument && synthetic.exec(observed.id)?.[1] === acceptedDocument &&
+          (!observed.conversationId || observed.conversationId === conversation) &&
+          (observed.epoch === epoch || observed.epoch + 1 === epoch) && users.length === 1
+          ? observed.id : undefined;
+        receipt = { conversation, user: { id: user.id }, attachmentReceipt, observedAlias };
         primeReceiptAt = Date.now();
         return true;
-      }, matchesSubmittedBootstrap, DESKTOP_RECEIPT_MS, noteWithdraw,
+      }, receiptMatches, DESKTOP_RECEIPT_MS, noteWithdraw,
       // A person's message asking for a picture goes out without the mention (the app decides:
       // ChatGPT switches its own image tool off for a message that mentions an app).
       // Gemini has no connector to mention: its Prime reaches tools through the DOM bridge.
@@ -19154,10 +20713,67 @@
           : mentionPlugins && !input.finishOwner && input.automation !== 'goal' && input.automation !== 'loop' && input.purpose !== 'rotation'
             ? currentPluginsMention() ?? (mentionCore ? currentCoreMention() : null)
             : mentionCore ? currentCoreMention() : null,
-      since => sentRequestSince(since, forEpoch, desktopPriorConversation), intoTurn);
-      // #744: one retry when the editor was replaced before anything asked to send it.
+      since => {
+        const request = sentRequestSince(since, forEpoch, desktopPriorConversation);
+        if (receiptProbe && request) receiptProbe.request = true;
+        if (request) return request;
+        if (gemini || !fiberScanToken || !fiberTurns.size) return null;
+        const currentRoute = CLF_DOM.conversationId();
+        if (!currentRoute || (target && currentRoute !== target)) return null;
+        const fiberUsers = [];
+        for (const turn of fiberTurns.values()) {
+          if (!turn || turn.conversationConflict) continue;
+          const turnConv = concreteConversation(turn.conversationId);
+          if (turnConv && turnConv !== currentRoute) continue;
+          for (const candidate of (turn.messages || [])) {
+            if (candidate?.role !== 'user' || candidate.stable !== true || typeof candidate.messageId !== 'string' || !candidate.messageId) continue;
+            fiberUsers.push(candidate);
+          }
+        }
+        if (!fiberUsers.length || (!target && fiberUsers.length !== 1)) return null;
+        const latest = fiberUsers[fiberUsers.length - 1];
+        if (!latest || latest.messageId === previousUserId) return null;
+        const raw = typeof latest.rawText === 'string' ? latest.rawText : '';
+        if (!raw) return null;
+        const matchesFiber = sendText(raw) === submittedText || sendText(unescapeMarkdown(raw)) === submittedText;
+        if (!matchesFiber) return null;
+        return { id: latest.messageId };
+      }, intoTurn, null, null, () => {
+        tClickAt = Date.now();
+        if (receiptProbe) receiptProbe.clicked = true;
+        const witness = userSendReceipt;
+        // Only a truly fresh top-level text opening, with no prior question or
+        // answer, may correlate its optimistic and accepted synthetic ids.
+        if (gemini && input.opening && !target && !desktopPriorConversation && !previousUserId && !priorAssistantId &&
+            !agent && !temporary && input.purpose !== 'decision' && !files.length && !input.images?.length &&
+            sendAttempted && sendingTarget() && witness && !witness.previousMessageId && witness.text === submittedText) {
+          geminiDesktopOpeningWitness = { inputId: input.id, receipt: witness, current: sendingTarget, observed: null };
+        }
+      }, probe => {
+        if (gemini && !tFirstRowAt && probe?.state === 'native-user-observed') tFirstRowAt = Date.now();
+      }, false, geminiTemporary ? beforePrivateClick : null, geminiTemporary ? onPrivateClickNotStarted : null);
+      if (geminiTemporary) preservePrivatePlannerDraft = true;
+      // Ensure MAIN-world fetch/WebSocket observers (usage.js) are reattached after cold
+      // ChatGPT SPA hydration right before Send initiates POST /backend-api/f/conversation,
+      // guaranteeing both cos-send-request receipts and early stream request-id correlations.
+      if (!gemini) {
+        try { window.postMessage({ type: 'cos-usage-request' }, location.origin); } catch { /* best effort */ }
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      tSendStart = Date.now();
+      // #744: the ordinary editor retry cannot run on a private helper.
       if (!(await nativeSend()) &&
-          !(!authorizing && !sendAttempted && !receipt && !draft.current() && draftCurrent() && await nativeSend())) {
+          !(!geminiTemporary && !authorizing && !sendAttempted && !receipt && !draft.current() && draftCurrent() && await nativeSend())) {
+        if (geminiTemporary) {
+          // With no positive app answer, leave the claim to the app; do not report known unsent.
+          if (receipt || !temporaryAuthorizationConfirmed) return false;
+          if (temporaryNativeClickBlocked) {
+            let ownsDraft = false;
+            try { ownsDraft = ownsGeminiHelper() === true && draft?.current() === true; } catch { /* Lost custody is not proof. */ }
+            if (ownsDraft) return fail('Native Send was withdrawn before its click.');
+          }
+          return fail('Native Send receipt was not confirmed.');
+        }
         // Send was clicked, but no row proved it. Say so instead of keeping the claim open: the
         // app retires it as an uncertain send, never a replay, and this document takes the next
         // input. The reason is a fixed code the app recognises (see failBrowserInput).
@@ -19180,7 +20796,7 @@
               sendText(CLF_DOM.composerText()) === submittedText) {
             try { await draft.clear(); } catch { /* An unclearable draft stays where it is. */ }
           }
-          return fail('Native Send receipt was not confirmed.');
+          return fail('Native Send receipt was not confirmed.', unconfirmedGate());
         }
         // Authorized, yet never clicked: ChatGPT drew the editor again while the app answered, as a
         // fresh tab does when it moves to its project route (2.1.45 release round). Nothing went
@@ -19206,6 +20822,18 @@
       const witnessedSendReceipt = userSendReceipt;
       const deliveredConversation = receipt.conversation;
       sent = true;
+      if (gemini) {
+        const tReceiptDone = Date.now();
+        const authMs = tAuthDone && tAuthStart ? tAuthDone - tAuthStart : 0;
+        const clickToRowMs = tFirstRowAt && tClickAt ? tFirstRowAt - tClickAt : -1;
+        const rowToConvMs = tFirstRowAt ? tReceiptDone - tFirstRowAt : -1;
+        const fastModel = lastModelDiag?.closedFastPath === true ? 1 : 0;
+        reportGeminiMcpDiag(
+          'input-timing',
+          `vis=${tVisDone - tDeliveryStart} comp=${tComposerDone - tVisDone} claim=${tClaimDone - tComposerDone} model=${tModelDone && tModelStart ? tModelDone - tModelStart : 0} fastModel=${fastModel} mode=${tChatModeDone && tModelDone ? tChatModeDone - tModelDone : 0} boot=${tBootDone && tChatModeDone ? tBootDone - tChatModeDone : 0} ins=${tInsertDone && tBootDone ? tInsertDone - tBootDone : 0} send=${tSendStart ? tReceiptDone - tSendStart : 0} auth=${authMs} row=${clickToRowMs} conv=${rowToConvMs} tot=${tReceiptDone - tDeliveryStart} warm=${target ? 1 : 0}`,
+          deliveredConversation || target
+        );
+      }
       if (gemini && deliveredConversation && geminiRequestedSelection && !geminiRequestedSelection.conversationId) {
         geminiRequestedSelection.conversationId = deliveredConversation;
         if (!geminiModelReassertState.conversationId) geminiModelReassertState.conversationId = deliveredConversation;
@@ -19240,6 +20868,15 @@
       // sat in "browser" for hours with its chat and queue blocked (2026-10-16).
       // The wait between attempts uses this script's own timer: a plain one was never seen to fire
       // in a background Firefox window, so the second attempt never went out.
+      // The receipt names the elected native conversation. Adopt its exact
+      // epoch BEFORE the ACK mints Main authority, not after minting it.
+      if (gemini && !decision && !temporary && deliveredConversation &&
+          conversationId !== deliveredConversation && CLF_DOM.conversationId() === deliveredConversation &&
+          sendingTarget()) observe();
+      const receiptEpoch = epoch;
+      const ackCurrent = gemini && !temporary && !decision ? () =>
+        sendingTarget() && epoch === receiptEpoch && conversationId === deliveredConversation &&
+        CLF_DOM.conversationId() === deliveredConversation : null;
       let acknowledged = null;
       for (let attempt = 0; attempt < ACK_RETRY_DELAYS_MS.length + 1 && alive; attempt++) {
         if (attempt > 0) await sleep(ACK_RETRY_DELAYS_MS[attempt - 1]);
@@ -19255,7 +20892,8 @@
         const attachmentProof = document && receipt.attachmentReceipt ? {
           id: document.id, sha256: document.longText.sha256, bytes: document.size
         } : undefined;
-        acknowledged = await ask({ type: 'desktop_input', id: message.id, conversationId: deliveredConversation, messageId: receipt.user?.id, owner: input.owner, lifetime: input.lifetime, ack: true, ...(attachmentProof ? { attachmentProof } : {}) });
+        acknowledged = await ask({ type: 'desktop_input', id: message.id, conversationId: deliveredConversation, messageId: receipt.user?.id, owner: input.owner, lifetime: input.lifetime, ack: true, ...(attachmentProof ? { attachmentProof } : {}),
+          ...(receipt.observedAlias ? { geminiObservedAlias: receipt.observedAlias } : {}) }, ackCurrent);
         if (acknowledged !== null && acknowledged !== undefined &&
             !(document && gemini && acknowledged.queued === true)) break;
       }
@@ -19298,6 +20936,13 @@
           const primeReceipt = { at: primeReceiptAt || Date.now(), text: submittedText, priorAssistantId, priorAssistantText, attachmentReceipt: receipt.attachmentReceipt, reproofs: 0 };
           if (armGeminiNativeMcpTurn(deliveredConversation, input.id, receipt.user.id, 0, receipt.attachmentReceipt)) {
             geminiNativeMcpTurn.primeReceipt = primeReceipt;
+            // Only a committed plain manual request, not a remount, worker, tool or recovery.
+            if (input.sessionId && !files.length && !input.images?.length && !input.recovery && !input.edit &&
+                (!input.purpose || input.purpose === 'user') && (!input.automation || input.automation === 'off') &&
+                !input.scheduled && !input.afterStop && !input.continuedFrom && !input.continuesQuestionId &&
+                !input.finishOwner && !receipt.observedAlias && receiptEpoch === epoch) {
+              primeReceipt.reader = { sessionId: input.sessionId, questionId: receipt.user.id, fence: activityPullSerial };
+            }
             reportGeminiMcpDiag('prime-armed', `arm=armed rows=${CLF_DOM.messages().length}`, deliveredConversation);
           } else {
             // Angular may replace or briefly unmount the optimistic <user-query> node before
@@ -19357,13 +21002,14 @@
       }
       if (draft) {
         try {
-          const cleared = !sendAttempted ? await draft.clear() : false;
-          if (!sendAttempted && !cleared && withdrawableRecoveryDraft) draft.withdraw();
+          const cleared = !preservePrivatePlannerDraft && !sendAttempted ? await draft.clear() : false;
+          if (!preservePrivatePlannerDraft && !sendAttempted && !cleared && withdrawableRecoveryDraft) draft.withdraw();
         }
         catch { /* Unprovable cleanup preserves the draft; never keep the input slot busy. */ }
         finally { draft.dispose(); }
       }
       if (!sent && decision && desktopDecision === decision) desktopDecision = null;
+      if (geminiDesktopOpeningWitness?.inputId === message.id) geminiDesktopOpeningWitness = null;
       desktopInputBusy = false;
     }
   }
@@ -20151,7 +21797,7 @@
         } catch { marked = false; }
         const rawComposer = (CLF_DOM.composerText() || '').trim();
         const untouchedFailedCommandDraft = Boolean(command) && !id && !commandAttempt &&
-          /^\[\[(?:CLF-(?:HANDOFF|RESUME):[A-Za-z0-9_-]{16,64}\]\]\s*\[\[)?COS_CONTEXT:\d{1,6}\]\]/.test(rawComposer);
+          /^\[\[(?:CLF-(?:HANDOFF|RESUME):[A-Za-z0-9_-]{16,64}\]\]\s*\[\[)?(?:GF|COS)_CONTEXT:\d{1,6}\]\]/.test(rawComposer);
         sendResponse({ safe: marked && !CLF_DOM.conversationId() && !desktopInputBusy && !generating && !CLF_DOM.generating() &&
           pendingTools === 0 && !CLF_DOM.hasComposerAttachments() && (!rawComposer || untouchedFailedCommandDraft) &&
           CLF_DOM.messages().filter(row => row.role === 'user').length === 0 });
@@ -20520,6 +22166,7 @@
     // intervals drain themselves on their next tick through every().
     alive = false;
     pendingGeminiTranscriptAnchors = null;
+    pendingGeminiReplay = null;
     // A detached/invalidated recorder must not retain a pending owned MCP
     // settlement recheck after the replacement content script takes over.
     clearGeminiNativeSettleTimer();

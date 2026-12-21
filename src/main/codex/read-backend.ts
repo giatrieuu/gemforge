@@ -23,6 +23,7 @@
  * decode and would turn every UTF-16 file this connector reads today into an error.
  */
 
+import { createHash } from 'node:crypto';
 import { MAX_WALK_DEPTH, MAX_WALK_DIRECTORIES, MAX_WALK_ENTRIES } from './filesystem.js';
 import { localFs, type ProjectFs } from '../remote/project-fs.js';
 import {
@@ -68,6 +69,8 @@ export interface ReadTextResult {
   totalLines: number | null;
   bytesReturned: number;
   fileBytes: number;
+  /** Exact raw-byte SHA-256 of the complete file when `hashFullFile` was requested and EOF was reached. */
+  fileSha256?: string;
 }
 
 function detectTextFormat(head: Buffer): TextFormat {
@@ -257,7 +260,7 @@ export async function walkFiles(
  */
 export async function readTextFile(
   realPath: string,
-  opts: { startLine?: number; endLine?: number; maxBytes?: number; fs?: ProjectFs } = {}
+  opts: { startLine?: number; endLine?: number; maxBytes?: number; fs?: ProjectFs; hashFullFile?: boolean } = {}
 ): Promise<ReadTextResult> {
   const fs = opts.fs ?? localFs;
   const metadata = await fs.getMetadata(realPath);
@@ -284,6 +287,7 @@ export async function readTextFile(
   let sawAllLines = true;
   let decoder: TextDecoder | null = null;
   let bytesScanned = 0;
+  const hasher = opts.hashFullFile === true && metadata.size <= MAX_LINE_COUNT_BYTES ? createHash('sha256') : null;
   /** Set once a line beyond the requested range exists. Output-budget truncation is tracked separately. */
   let passedRange = false;
 
@@ -320,6 +324,7 @@ export async function readTextFile(
 
   for await (const chunk of fs.readFileStream(realPath)) {
     bytesScanned += chunk.length;
+    if (hasher) hasher.update(chunk);
     // The pre-open metadata is only a hint. A live log can grow after that stat, and without
     // this streamed high-water a 20-line range could keep reading gigabytes solely to compute
     // an advisory total. Once the actual read crosses the cheap-count budget, finish only the
@@ -378,6 +383,7 @@ export async function readTextFile(
     // is missing in one case: a range inside a file too big to be worth counting.
     totalLines: sawAllLines ? lineNo : null,
     bytesReturned,
-    fileBytes: metadata.size
+    fileBytes: metadata.size,
+    ...(hasher && sawAllLines && bytesScanned <= MAX_LINE_COUNT_BYTES ? { fileSha256: hasher.digest('hex') } : {})
   };
 }

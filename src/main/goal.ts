@@ -67,7 +67,7 @@ import { normalizeGeminiSuccessorMap, resolveGeminiModel } from '../shared/gemin
 import { getGeminiModels } from './gemini-models.js';
 import { mainGeminiBrowserOwner } from './gemini-main-browser-owner.js';
 import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
-import { userPromptText } from '../shared/user-prompt.js';
+import { isGeminiToolRequest, isInternalMcpResultMessage, userPromptText } from '../shared/user-prompt.js';
 import { planProgressText, type TaskProgressUpdate } from '../shared/task-progress.js';
 import { TaskRequestError } from './task-request.js';
 import { GOAL_MARKER_INSTRUCTION, templateGoalDecision, toolCallFootnote } from '../shared/goal-templates.js';
@@ -584,6 +584,24 @@ function boundGoalReplies(now: number): void {
 }
 export const GOAL_REPLIES_STATE = 'goal-replies';
 
+// Process-local custody fences: restored pre-restart Goal switches and pending replies stay
+// intact on disk/memory for inspection, never auto-drafting or auto-sending on reconnect.
+const currentProcessGoalConversations = new Set<string>();
+const currentProcessGoalReplyKeys = new Set<string>();
+const goalReplyProcessKey = (
+  reply: Pick<GoalReplyObligation, 'conversationId' | 'replyId' | 'turnId' | 'acceptedAt'>
+): string => `${reply.conversationId}\0${reply.replyId}\0${reply.turnId}\0${reply.acceptedAt}`;
+
+export function noteGoalConversationActiveInCurrentProcess(conversationId: string): void {
+  if (conversationId) currentProcessGoalConversations.add(conversationId);
+}
+export function clearGoalConversationActiveInCurrentProcess(conversationId: string): void {
+  currentProcessGoalConversations.delete(conversationId);
+}
+export function isGoalConversationActiveInCurrentProcess(conversationId: string): boolean {
+  return currentProcessGoalConversations.has(conversationId);
+}
+
 export interface GoalRepliesSnapshot {
   version: 1;
   savedAt: number;
@@ -601,6 +619,7 @@ export function snapshotGoalReplies(): GoalRepliesSnapshot {
 
 export function restoreGoalReplies(snapshot: GoalRepliesSnapshot | null): void {
   goalReplies.clear();
+  currentProcessGoalReplyKeys.clear();
   if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.replies)) return;
   for (const raw of snapshot.replies) {
     if (
@@ -681,6 +700,7 @@ export function goalPendingReplyFor(
   // something writes to it. A chat reopened after the window must not be offered work the
   // next prune would have thrown away.
   if (reply && Date.now() - reply.acceptedAt >= GOAL_REPLY_TTL_MS) return null;
+  if (reply && !currentProcessGoalReplyKeys.has(goalReplyProcessKey(reply))) return null;
   return reply?.state === 'pending'
     ? { replyId: reply.replyId, turnId: reply.turnId, eventSeq: reply.eventSeq, acceptedAt: reply.acceptedAt,
       ...(reply.explicitActivation ? { explicitActivation: true as const } : {}),
@@ -707,6 +727,7 @@ export function pendingGoalReplies(
   const owed: Array<{ conversationId: string; sessionId: string; replyId: string; acceptedAt: number; pickupAttempts: number; pickupNextAt?: number; pickupStoppedAt?: number }> = [];
   for (const reply of goalReplies.values()) {
     if (reply.state !== 'pending' || now - reply.acceptedAt >= GOAL_REPLY_TTL_MS) continue;
+    if (!currentProcessGoalReplyKeys.has(goalReplyProcessKey(reply))) continue;
     if (goalUnknownSendFor(reply.conversationId) !== null) continue;
     owed.push({
       conversationId: reply.conversationId,
@@ -857,7 +878,10 @@ export async function acceptGoalReplyNow(input: {
     throw error;
   }
   // A Goal step that owes its reply is reviewed if the person asked for that (#1832); never awaited.
-  if (goalReplies.get(input.conversationId)?.replyId === input.replyId.slice(0, 200) && goalReplies.get(input.conversationId)?.state === 'pending') {
+  const persistedReply = goalReplies.get(input.conversationId);
+  if (persistedReply?.replyId === input.replyId.slice(0, 200) && persistedReply.state === 'pending' &&
+      currentProcessGoalConversations.has(input.conversationId)) {
+    currentProcessGoalReplyKeys.add(goalReplyProcessKey(persistedReply));
     void (async () => {
       // The review scopes the step's edits by its exact turn; a reply alias is resolved, never guessed.
       const turnId = await goalReplySourceTurn(input.sessionId, input.turnId);
@@ -1078,7 +1102,10 @@ export async function setGoalObjectiveNow(conversationId: string, text: string):
       publish: () => {
         if (goal !== (goalObjectives.get(targetConversationId) ?? '')) forgetGoalOutcome(targetConversationId);
         goalObjectives.delete(targetConversationId);
-        if (goal) goalObjectives.set(targetConversationId, goal);
+        if (goal) {
+          goalObjectives.set(targetConversationId, goal);
+          if (goalArmedFor(targetConversationId)) currentProcessGoalConversations.add(targetConversationId);
+        }
         persistGoalObjectives();
         return goal;
       }
@@ -1245,6 +1272,7 @@ function publishGoalSwitches(next: ReadonlyMap<string, GoalSwitchRow>): void {
 export function restoreGoalSwitches(snapshot: GoalSwitchesSnapshot | null): void {
   invalidateGoalControlWrites(pendingGoalSwitches);
   goalSwitches.clear();
+  currentProcessGoalConversations.clear();
   if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.switches)) return;
   for (const raw of snapshot.switches) {
     if (!raw || typeof raw.conversationId !== 'string' || !/^[0-9a-z-]{8,256}$/i.test(raw.conversationId)) continue;
@@ -1365,6 +1393,8 @@ export async function setGoalSwitchNow(
         publish: () => {
           const armedBefore = goalArmedFor(targetConversationId);
           publishGoalSwitches(staged);
+          if (next.enabled) currentProcessGoalConversations.add(targetConversationId);
+          else currentProcessGoalConversations.delete(targetConversationId);
           const changed = was.enabled !== next.enabled || was.mode !== next.mode;
           // Only an accepted change ends the kept "goal is met"; saving it as it was does not (CodeRabbit).
           if (changed) forgetGoalOutcome(targetConversationId);
@@ -3696,6 +3726,10 @@ export async function setGoalReplyActiveNow(conversationId: string, active: bool
     await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());
     return false;
   }
+  if (active && ownerCurrent() && goalReplies.get(conversationId) === before && before.state === 'pending') {
+    currentProcessGoalConversations.add(conversationId);
+    currentProcessGoalReplyKeys.add(goalReplyProcessKey(before));
+  }
   return ownerCurrent();
 }
 
@@ -3772,6 +3806,8 @@ export function resetGoalStateForTests(): void {
   goalSendIntentStoreHealth = makeGoalSendIntentStoreHealth('absent_empty', null);
   goalObjectives.clear();
   goalSwitches.clear();
+  currentProcessGoalConversations.clear();
+  currentProcessGoalReplyKeys.clear();
   goalSwitchWrites = Promise.resolve();
   legacyCommittedResumeCache.clear();
   modelCache = null;
@@ -6174,7 +6210,7 @@ async function findFirstUserMessageEvent(
   automaticIds: ReadonlySet<string>
 ): Promise<FirstUserMessageEvent | null> {
   const references = await readEvents(sessionId, { kinds: ['user_message'], limit: MAX_CONTEXT_MESSAGES });
-  const event = references.find(entry => entry.kind === 'user_message' && (!entry.inputId || !automaticIds.has(entry.inputId)));
+  const event = references.find(entry => entry.kind === 'user_message' && !isInternalMcpResultMessage(entry) && (!entry.inputId || !automaticIds.has(entry.inputId)));
   return event && event.kind === 'user_message' ? event : null;
 }
 
@@ -6290,6 +6326,7 @@ export async function conversationMessages(
   for (const event of foldProgress(events)) {
     let next: ChatMessage | null = null;
     if (event.kind === 'user_message') {
+      if (isInternalMcpResultMessage(event)) continue;
       // ChatGPT may keep a page-inserted message with its Markdown escaped.
       if (isRotationMessage(event.message.text.replace(/\\(.)/g, '$1'))) rotationSeqs.push(event.seq);
       if (event.inputId && excludedInputIds.has(event.inputId)) continue;
@@ -6299,6 +6336,7 @@ export async function conversationMessages(
         ? { role: 'user', origin: 'automatic', content: '[Automatic continuation; not a new human requirement]\n' + content }
         : { role: 'user', content };
     } else if ((event.kind === 'assistant_message' && (event.final || event.messageId)) || (event.kind === 'progress' && event.source === 'extension')) {
+      if (event.kind === 'assistant_message' && isGeminiToolRequest(event.message.text)) continue;
       const content = clip(event.kind === 'assistant_message' ? modelFacingText(event.message.text, event.renderedHtml) : event.message.text);
       if (content) next = { role: 'assistant', content };
       if (next && event.kind === 'assistant_message' && event.final) finalAnswers.add(next);

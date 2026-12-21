@@ -59,7 +59,7 @@ const storeSchema = z.object({ version: z.literal(1), schedules: z.array(recordS
 
 export interface ScheduledInputSnapshot {
   id: string;
-  state: 'queued' | 'browser' | 'tool' | 'sent' | 'cancelled' | 'failed' | 'decision';
+  state: 'queued' | 'browser' | 'tool' | 'sent' | 'unconfirmed' | 'cancelled' | 'failed' | 'decision';
   /** A late native ACK can prove delivery while the row remains cancelled. */
   deliveredAt?: number;
   /** An authorized browser Send can be cancelled before its receipt arrives. */
@@ -224,6 +224,7 @@ const uncertainInput = (input: ScheduledInputSnapshot): boolean =>
     (input.deliveryProof === 'pending' && !pendingInput(input)) ||
     (input.deliveryProof === undefined &&
       (input.state === 'sent' ||
+        input.state === 'unconfirmed' ||
         ((input.state === 'cancelled' || input.state === 'failed') && input.sendAuthorizedAt !== undefined))));
 const blocksScheduledDelivery = (input: ScheduledInputSnapshot): boolean => pendingInput(input) || uncertainInput(input);
 

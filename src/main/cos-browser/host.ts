@@ -237,7 +237,8 @@ export class CosBrowser {
   }
 
   private async boot(): Promise<void> {
-    const dir = extensionDir();
+    // Unlike toolbar inspection, actual startup needs a folder on a pristine install.
+    const dir = extensionDir('setup');
     if (!dir) throw new Error('The CoS browser needs the bundled extension folder, which is missing from this installation.');
     this.stopping = false;
     this.browserEpoch++;

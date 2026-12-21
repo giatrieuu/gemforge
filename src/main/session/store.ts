@@ -23,7 +23,8 @@
 
 import { modelFacingText } from '../../shared/content-reference.js';
 import { normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
-import { isGeminiToolRequest, isInternalMcpResultMessage } from '../../shared/user-prompt.js';
+import { geminiCatalogStart, isGeminiToolRequest, isInternalMcpResultMessage } from '../../shared/user-prompt.js';
+import { geminiActiveBranchRows, geminiDisplacedMessageIds, geminiNativeAnswerOwnsQuestion, geminiNativeEditSource, validGeminiEditReceipt, type GeminiNativeEdit } from '../../shared/gemini-native-edit.js';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { isProModel } from '../../shared/chat-models.js';
 import { constants as fsConstants, promises as fs } from 'node:fs';
@@ -56,6 +57,7 @@ import { turnTrace, type TurnTrace } from '../../shared/turn-trace.js';
 import { sameUserRequest, USER_REQUEST_LIMITS, userRequestSchema, userRequestsFileSchema, type UserRequest } from '../../shared/user-requests.js';
 import { getConfig } from '../config.js';
 import { logError, logInfo, logWarn } from '../logger.js';
+import { isSessionRemoving } from './removal.js';
 
 /**
  * Caps on how much of a value is written *inline*, into the JSONL line itself.
@@ -2376,14 +2378,123 @@ function continuesFinalText(previous: StoredText, next: StoredText): boolean {
     next.text.length > previous.text.length && next.text.startsWith(previous.text);
 }
 
+type GeminiCopyReceipt = { inputId: string; conversationId: string; authorizedAt: number; wireText: string };
+/** A new Send must never revise another question's canonical key. A page may
+ * have already observed its new bubble, but only the exact post-authorization
+ * observation of the sent wire in this conversation is eligible for enrichment. */
+export function compatibleGeminiCopyReceipt(previous: SessionEvent, proof: GeminiCopyReceipt): boolean {
+  if (previous.kind !== 'user_message') return false;
+  if (previous.inputId) return previous.inputId === proof.inputId && previous.conversationId === proof.conversationId;
+  if (previous.source !== 'extension' || previous.conversationId !== proof.conversationId || previous.time < proof.authorizedAt ||
+      previous.mcpResult || previous.automatic || previous.authoredText !== undefined || previous.message.truncated) return false;
+  const observed = previous.message.text.replace(/\r\n?/g, '\n');
+  const wire = proof.wireText.replace(/\r\n?/g, '\n');
+  const start = geminiCatalogStart(observed);
+  const prefix = start >= 0 ? observed.slice(0, start).trimEnd() : observed;
+  return [wire, wire.replace(/\n/g, ''), wire.replace(/\n+/g, '  ')].some(value =>
+    start >= 0 ? value.trimEnd() === prefix : value === prefix);
+}
+type MessageUpsertOptions = { preferTime?: boolean; work?: boolean; replacementOnly?: true; geminiCopyReceipt?: GeminiCopyReceipt; observation?: { time: number; docId?: string; docSeq?: number } };
+export type MissingGeminiFinalProof = { questionId: string; questionDigest: string; resultDigest: string };
+type MissingGeminiFinalGuard = MissingGeminiFinalProof & { conversationId: string };
+type MessageUpsertResult = { event: MessageEvent; changed: boolean; contentChanged: boolean };
+
+/** Derived exclusively from durable confirmed edit receipts. A raw branch
+ * archive is still the audit log; this is not a second mutable branch index. */
+function hasHistoricalGeminiEdit(rows: Iterable<SessionEvent>): boolean {
+  for (const row of rows) if (row.kind === 'user_message' && row.replacesConfirmed && row.geminiEditReceipt?.branchPath !== undefined) return true;
+  return false;
+}
+export async function hasGeminiBranchArchive(sessionId: string): Promise<boolean> {
+  const summary = await getSession(sessionId);
+  if (summary?.provider !== 'gemini') return false;
+  const entry = await ensureOpen(sessionId);
+  await settleSessionWrites(sessionId);
+  return hasHistoricalGeminiEdit(entry.messages.values());
+}
+// An observation can be in flight when Main commits Stop. The document may
+// not know it yet, and an old native row may even acquire the next turn's
+// provisional owner. Check both exact identities before storing any prose.
+// Called within the same per-conversation queue as endTurnStoppedByApp.
+export async function stoppedGeminiAssistant(
+  sessionId: string, conversationId: string, turnId: string | undefined,
+  messageId: string, providerMessageId: string | undefined
+): Promise<boolean> {
+  const entry = await ensureOpen(sessionId);
+  await settleSessionWrites(sessionId);
+  const summary = entry.summary;
+  if (summary.id !== sessionId || summary.provider !== 'gemini' ||
+      summary.conversationId !== conversationId || summary.origin?.kind === 'worker' ||
+      summary.origin?.kind === 'helper') return false;
+  let prior = entry.messages.get(`assistant_message\u0000${messageId}`);
+  if (!prior && providerMessageId) {
+    // Match the canonical upsert's unique provider-id alias rule.
+    for (const row of entry.messages.values()) {
+      if (row.kind !== 'assistant_message' || row.providerMessageId !== providerMessageId) continue;
+      if (prior) { prior = undefined; break; }
+      prior = row;
+    }
+  }
+  const priorTurn = prior?.kind === 'assistant_message' ? prior.turnId : undefined;
+  for (const id of new Set([turnId, priorTurn])) {
+    if (!id || summary.activeTurnId === id) continue;
+    const turn = summary.timelineTurns?.[id];
+    // Reopening a stopped request records another turn_start and clears
+    // endOrigin. A deliberate continuation follows its own lifecycle.
+    if (!turn || turn.endOrigin === undefined || turn.continued) continue;
+    const [edge] = await readRecentEventsFromDisk(sessionId, 1, {
+      kinds: ['turn_start', 'turn_end'], acceptEvent: e => e.turnId === id
+    });
+    if (edge?.kind === 'turn_end' && edge.turnId === id && edge.outcome === 'stopped' &&
+        edge.agent == null && edge.seq >= turn.endOrigin) return true;
+  }
+  return false;
+}
+
+export async function geminiBranchArchive(sessionId: string): Promise<{ ids: Set<string>; turns: Set<string> } | null> {
+  const entry = await ensureOpen(sessionId);
+  await settleSessionWrites(sessionId);
+  if (entry.summary.provider !== 'gemini' || !hasHistoricalGeminiEdit(entry.messages.values())) return null;
+  const rows = [...entry.messages.values()];
+  const ids = geminiDisplacedMessageIds(rows), turns = new Set<string>();
+  for (const row of rows) if ((row.kind === 'user_message' || row.kind === 'assistant_message') && row.messageId && ids.has(row.messageId) && row.turnId) turns.add(row.turnId);
+  for (const [turnId, info] of Object.entries(entry.summary.timelineTurns ?? {})) if (info.questionId && ids.has(info.questionId)) turns.add(turnId);
+  return { ids, turns };
+}
+
+export function upsertMessageEvent(sessionId: string, event: NewMessageEvent,
+  options?: MessageUpsertOptions & { missingFinalRecovery?: never }): Promise<MessageUpsertResult>;
+export function upsertMessageEvent(sessionId: string, event: NewMessageEvent,
+  options: MessageUpsertOptions & { missingFinalRecovery?: MissingGeminiFinalGuard }): Promise<MessageUpsertResult | null>;
 export function upsertMessageEvent(
   sessionId: string,
   event: NewMessageEvent,
-  options: { preferTime?: boolean; work?: boolean; replacementOnly?: true; observation?: { time: number; docId?: string; docSeq?: number } } = {}
-): Promise<{ event: MessageEvent; changed: boolean; contentChanged: boolean }> {
+  options: MessageUpsertOptions & { missingFinalRecovery?: MissingGeminiFinalGuard } = {}
+): Promise<MessageUpsertResult | null> {
   const directKey = messageKey(event as MessageEvent);
   if (!directKey) throw new Error('Canonical message update requires ChatGPT messageId');
   return withOpenSessionOperation(sessionId, 'message upsert', async (entry) => {
+      const recovery = options.missingFinalRecovery;
+      if (recovery) {
+        // Observation-only recovery spends the durable missing-final condition
+        // inside this same serialized write operation. A second document or a
+        // late stale batch cannot invent another canonical assistant identity.
+        if (entry.tailHydration) await entry.tailHydration;
+        if (!entry.activityHydrated || !entry.journalStatKnown) {
+          await hydrateEntryTail(sessionId, entry, { populateOnUnstable: true });
+        }
+        const projection = geminiTranscriptProjection(entry, true);
+        const missing = projection.missingFinalTurn;
+        const question = entry.messages.get(`user_message\u0000${recovery.questionId}`);
+        const receipt = projection.geminiTranscriptAnchors?.at(-1);
+        if (entry.summary.conversationId !== recovery.conversationId || event.kind !== 'assistant_message' ||
+            event.final !== true || event.state !== 'final' || event.message.truncated ||
+            !event.message.text.trim() || isGeminiToolRequest(event.message.text) || event.goalEligible === true ||
+            !missing || missing.turnId !== event.turnId || missing.questionId !== recovery.questionId ||
+            question?.kind !== 'user_message' || question.mcpResult === true ||
+            createHash('sha256').update(question.message.text.replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n').trim(), 'utf8').digest('hex') !== recovery.questionDigest ||
+            receipt?.completedMissingFinal !== true || receipt.resultForTurn !== missing.turnId || receipt.digest !== recovery.resultDigest) return null;
+      }
       // Provider create_time can change after a tab reload while the actual message
       // UUID stays identical. Preserve the first canonical anchor on that exact
       // evidence; never collapse distinct authored segments by working-turn tuple
@@ -2404,6 +2515,51 @@ export function upsertMessageEvent(
       }
       const candidate = entry.messages.get(key);
       const previous = candidate?.kind === 'tool_call' ? undefined : candidate;
+      // A late native scan of a displaced branch is not a revision of current
+      // work. Preserve the exact recorded old message, including its original
+      // content and provenance. No replay mutates the archived shard.
+      if ((previous?.kind === 'user_message' || previous?.kind === 'assistant_message') && event.source === 'extension' && entry.summary.provider === 'gemini' && event.messageId &&
+          hasHistoricalGeminiEdit(entry.messages.values()) && geminiDisplacedMessageIds([...entry.messages.values()]).has(event.messageId)) {
+        if (recovery) return null;
+        return { event: previous, changed: false, contentChanged: false };
+      }
+      if (options.geminiCopyReceipt && previous && !compatibleGeminiCopyReceipt(previous, options.geminiCopyReceipt)) {
+        throw new Error('Gemini copy receipt collides with an existing question');
+      }
+      // The recorder and outbox have separate serial queues. Spend the exact
+      // old branch proof again here, in the canonical shard write itself, so
+      // an unrelated observation between ACK validation and publication cannot
+      // silently commit a different branch. An already committed exact receipt
+      // is publication-idempotent; it must not reapply the old path.
+      if (event.kind === 'user_message' && event.geminiEditReceipt?.branchPath !== undefined) {
+        const proof = event.geminiEditReceipt, custody = options.geminiCopyReceipt;
+        const committed = previous?.kind === 'user_message' && previous.geminiEditReceipt !== undefined;
+        if (committed) {
+          if (previous.inputId !== event.inputId || !previous.replacesConfirmed ||
+              JSON.stringify(previous.geminiEditReceipt) !== JSON.stringify(proof)) throw new Error('Gemini branch receipt already belongs to another edit');
+        } else {
+          const edit: GeminiNativeEdit = { provider: 'gemini', conversationId: event.conversationId ?? '',
+            messageId: proof.replaces, previousAssistantId: proof.previousAssistantId, branchPath: proof.branchPath,
+            ...(proof.nativeMessageId ? { nativeMessageId: proof.nativeMessageId } : {}) };
+          const rows = [...entry.messages.values()];
+          const prior = rows.filter(row => !('messageId' in row) || (row.messageId !== event.messageId && row.messageId !== proof.assistantMessageId));
+          const summary = { ...entry.summary, activeTurnId: null, lastTurnOutcome: 'completed' as const };
+          const path = geminiActiveBranchRows(prior, summary);
+          const newAnswer = rows.find(row => row.kind === 'assistant_message' && row.messageId === proof.assistantMessageId);
+          if (!custody || custody.inputId !== event.inputId || custody.conversationId !== edit.conversationId ||
+              !event.replacesConfirmed || event.replaces !== proof.replaces || !validGeminiEditReceipt(edit, event.messageId, proof) ||
+              !path || !geminiNativeEditSource(prior, summary, edit) ||
+              (previous && (previous.kind !== 'user_message' || previous.turnId !== proof.turnId)) ||
+              (newAnswer && (newAnswer.kind !== 'assistant_message' || newAnswer.time < custody.authorizedAt ||
+                !geminiNativeAnswerOwnsQuestion(newAnswer, event.messageId!, entry.summary, false))) ||
+              (entry.summary.activeTurnId && entry.summary.timelineTurns?.[entry.summary.activeTurnId]?.questionId !== event.messageId))
+            throw new Error('Gemini branch changed before canonical edit publication');
+          const priorEnd = Math.max(...path.map(row => row.event.origin ?? row.event.seq));
+          if (rows.some(row => (row.kind === 'user_message' || row.kind === 'assistant_message') &&
+              (row.messageId === event.messageId || row.messageId === proof.assistantMessageId) &&
+              (row.origin ?? row.seq) <= priorEnd)) throw new Error('Gemini branch receipt reused a historical message identity');
+        }
+      }
       // Confirmation follows a history read. A native revision may have queued since
       // that snapshot; apply only its replacement evidence to the current user row.
       if (options.replacementOnly && previous?.kind === 'user_message' && event.kind === 'user_message') {
@@ -2506,6 +2662,9 @@ export function upsertMessageEvent(
                 ...(event.scheduled ?? previous.scheduled ? { scheduled: event.scheduled ?? previous.scheduled } : {}),
                 ...(event.via ?? previous.via ? { via: event.via ?? previous.via } : {}),
                 authoredAt: previous.authoredAt ?? event.authoredAt,
+                ...(previous.observedAuthored === true || event.observedAuthored === true ? { observedAuthored: true as const } : {}),
+                geminiObservedAlias: previous.geminiObservedAlias ?? event.geminiObservedAlias,
+                geminiEditReceipt: previous.geminiEditReceipt ?? event.geminiEditReceipt,
                 authoredText: originalLong?.authoredText ?? event.authoredText ?? previous.authoredText,
                 wireTokenEstimate: originalLong?.wireTokenEstimate ?? event.wireTokenEstimate ?? previous.wireTokenEstimate,
                 reaction: event.reaction === undefined ? previous.reaction : event.reaction,
@@ -2593,7 +2752,10 @@ export function upsertMessageEvent(
             previous.resolvedModel === nextEvent.resolvedModel &&
             JSON.stringify(previous.references) === JSON.stringify(nextEvent.references))) &&
         (nextEvent.kind !== 'user_message' || previous.kind !== 'user_message' ||
-          (nextEvent.mcpResult === previous.mcpResult && nextEvent.reaction === previous.reaction && nextEvent.parentId === previous.parentId && nextEvent.replaces === previous.replaces && nextEvent.replacesConfirmed === previous.replacesConfirmed && nextEvent.automatic === previous.automatic && nextEvent.conversationId === previous.conversationId && nextEvent.inputId === previous.inputId && nextEvent.authoredText === previous.authoredText && nextEvent.wireTokenEstimate === previous.wireTokenEstimate && nextEvent.inputDelivery === previous.inputDelivery && JSON.stringify(nextEvent.assets) === JSON.stringify(previous.assets) && JSON.stringify(nextEvent.retiredImageAssetIds) === JSON.stringify(previous.retiredImageAssetIds) && JSON.stringify(nextEvent.attachments) === JSON.stringify(previous.attachments))) &&
+          (nextEvent.geminiObservedAlias === previous.geminiObservedAlias &&
+            JSON.stringify(nextEvent.geminiEditReceipt) === JSON.stringify(previous.geminiEditReceipt))) &&
+        (nextEvent.kind !== 'user_message' || previous.kind !== 'user_message' ||
+          (nextEvent.observedAuthored === previous.observedAuthored && nextEvent.mcpResult === previous.mcpResult && nextEvent.reaction === previous.reaction && nextEvent.parentId === previous.parentId && nextEvent.replaces === previous.replaces && nextEvent.replacesConfirmed === previous.replacesConfirmed && nextEvent.automatic === previous.automatic && nextEvent.conversationId === previous.conversationId && nextEvent.inputId === previous.inputId && nextEvent.authoredText === previous.authoredText && nextEvent.wireTokenEstimate === previous.wireTokenEstimate && nextEvent.inputDelivery === previous.inputDelivery && JSON.stringify(nextEvent.assets) === JSON.stringify(previous.assets) && JSON.stringify(nextEvent.retiredImageAssetIds) === JSON.stringify(previous.retiredImageAssetIds) && JSON.stringify(nextEvent.attachments) === JSON.stringify(previous.attachments))) &&
         (previous.turnId ?? undefined) === settledTurnId &&
         (nextEvent.agent === undefined || previous.agent === nextEvent.agent) &&
         (!preferTime || previous.time === nextEvent.time)
@@ -3552,6 +3714,11 @@ const latestQuestionScans = new Map<string, { revision: number; turns: unknown; 
 async function latestAuthoredQuestion(sessionId: string, turns: TimelineTurns | undefined): Promise<UserMessageEvent | undefined> {
   const active = open.get(sessionId);
   const journalUnmodified = Boolean(active && await ensureVerifiedTail(sessionId, active));
+  if (active?.summary.provider === 'gemini' && hasHistoricalGeminiEdit(active.messages.values())) {
+    const path = geminiActiveBranchRows([...active.messages.values()], active.summary);
+    const last = path?.findLast(row => row.event.kind === 'user_message' && !isInternalMcpResultMessage(row.event));
+    return last?.event.kind === 'user_message' ? last.event : undefined;
+  }
   const revision = active && journalUnmodified ? active.questionRevision : undefined;
   const cached = latestQuestionCache.get(sessionId);
   if (revision !== undefined && cached && cached.revision === revision && cached.turns === turns) return cached.message;
@@ -3590,6 +3757,7 @@ export async function readLatestUserMessage(sessionId: string, _turnId?: string 
   assertSessionId(sessionId);
   await settleSessionWrites(sessionId);
   const summary = await readAuthoritativeSummary(sessionId);
+  if (summary?.provider === 'gemini') await ensureOpen(sessionId);
   return latestAuthoredQuestion(sessionId, summary?.timelineTurns);
 }
 
@@ -3729,6 +3897,15 @@ export async function readCompletedFinal(sessionId: string, conversationId: stri
   await settleSessionWrites(sessionId);
   const revision = entry.nextSeq;
   if (entry.summary.conversationId !== conversationId) return null;
+  // The latest active branch, never an archived suffix, owns completion. A
+  // missing/ambiguous post-Update path is deliberately not a final.
+  let branchFinalId: string | undefined;
+  if (entry.summary.provider === 'gemini' && hasHistoricalGeminiEdit(entry.messages.values())) {
+    const path = geminiActiveBranchRows([...entry.messages.values()], entry.summary);
+    const final = path?.at(-1)?.event;
+    if (final?.kind !== 'assistant_message' || !final.messageId) return null;
+    branchFinalId = final.messageId;
+  }
   const [recent, latestQuestion] = await Promise.all([
     readRecentEventsFromDisk(sessionId, 256, { kinds: ['turn_start', 'turn_end', 'user_message', 'assistant_message', 'native_image', 'tool_call', 'page_tool'] }),
     latestAuthoredQuestion(sessionId, entry.summary.timelineTurns)
@@ -3772,6 +3949,7 @@ export async function readCompletedFinal(sessionId: string, conversationId: stri
       return sameTurn(resolvedImageTurn, event.turnId);
     });
   const final = recent.findLast(event => {
+    if (branchFinalId && (event.kind !== 'assistant_message' || event.messageId !== branchFinalId)) return false;
     if (imageEnd(event)) return true;
     if (event.kind !== 'assistant_message' || event.final !== true ||
         (!event.message.text.trim() && !event.providerMessageId) || !event.messageId) return false;
@@ -4503,9 +4681,203 @@ function resolveActivityHeaders(entry: OpenSession): NonNullable<OpenSession['ac
   return header;
 }
 
+type GeminiTranscriptAnchor = {
+  role: 'user' | 'assistant'; digest: string; renderDigest?: string; partial?: true;
+  resultForTurn?: string;
+  completedMissingFinal?: true;
+};
+
+// Display-only. Never expose attachment metadata or reuse this as a receipt,
+// an active-turn transcript, a missing-final proof or a Stop target.
+type GeminiReplayPrefix = {
+  sessionId: string; conversationId: string; completeDocument?: true;
+  rows: { role: 'user' | 'assistant'; digest: string; renderDigest?: string;
+    attachment?: true; mcpReceipt?: true; stoppedPartial?: true }[];
+};
+
+// An older build could record a complete new document as anonymous assistant
+// observations followed by user observations. Do not collapse any of them.
+// Only certify that exact observed document, including unexplained user rows,
+// bracketed by a stopped file turn and the next confirmed, completed exchange.
+function observedGeminiDocument(rows: MessageEvent[], entry: OpenSession, endId: string): MessageEvent[] | null {
+  const first = rows.findIndex(r => r.kind === 'assistant_message' && !r.turnId);
+  if (first < 0) return null;
+  const turns = entry.summary.timelineTurns;
+  const firstFresh = rows.findIndex((r, i) => i > first && r.kind === 'user_message' && r.inputDelivery === 'confirmed');
+  if (!turns || firstFresh < 0) return null;
+  const before = rows.slice(0, first), observed = rows.slice(first, firstFresh + 2);
+  const fresh = observed.at(-2), final = observed.at(-1);
+  const pairs = rows.slice(firstFresh);
+  if (pairs.length % 2 || pairs.at(-1)?.turnId !== endId) return null;
+  const slot = (r: MessageEvent) => /^gemini-turn-([a-z0-9]+)-(\d+):message$/.exec(r.messageId ?? '');
+  const group = slot(observed[0]!)?.[1];
+  if (!group || observed.some(row => slot(row)?.[1] !== group) || before.some(row => slot(row)?.[1] === group) ||
+      fresh?.kind !== 'user_message' || final?.kind !== 'assistant_message' || !final.turnId) return null;
+  // Subsequent clean exchanges can come from later documents. Accept each
+  // only with its own authored, confirmed question and closed timeline span.
+  let previousEnd = 0;
+  for (let i = 0; i < pairs.length; i += 2) {
+    const q = pairs[i]!, a = pairs[i + 1]!;
+    if (q.kind !== 'user_message' || !q.inputId || q.inputDelivery !== 'confirmed' || !q.observedAuthored ||
+        q.attachments?.length || q.mcpResult || a.kind !== 'assistant_message' || !a.final || !a.turnId ||
+        !slot(q) || slot(q)?.[1] !== slot(a)?.[1] || Number(slot(q)![2]) >= Number(slot(a)![2])) return null;
+    const turn = turns[a.turnId];
+    if (!turn?.endOrigin || turn.questionId !== q.messageId ||
+        !(previousEnd < (q.origin ?? q.seq) && (q.origin ?? q.seq) < turn.origin &&
+          turn.origin < (a.origin ?? a.seq) && (a.origin ?? a.seq) < turn.endOrigin) ||
+        !entry.tail.some(e => e.seq === turn.endOrigin && e.kind === 'turn_end' &&
+          e.turnId === a.turnId && e.outcome === 'completed')) return null;
+    previousEnd = turn.endOrigin;
+  }
+  const start = turns[final.turnId]!.origin;
+  const stop = entry.tail.findLast(e => e.seq < start && (e.kind === 'turn_start' || e.kind === 'turn_end'));
+  if (stop?.kind !== 'turn_end' || stop.outcome !== 'stopped' || !stop.turnId ||
+      (observed[0]!.origin ?? observed[0]!.seq) <= stop.seq || (fresh.origin ?? fresh.seq) >= start ||
+      (final.origin ?? final.seq) <= start) return null;
+  const file = before.findLast(r => r.kind === 'user_message');
+  if (file?.kind !== 'user_message' || !file.attachments?.length ||
+      turns[stop.turnId]?.questionId !== file.messageId) return null;
+  const batch = observed.slice(0, -2);
+  const split = batch.findIndex(r => r.kind === 'user_message');
+  if (split < 2) return null;
+  const known = before.filter(r => r.kind === 'assistant_message' && r.turnId && r.final).slice(-split);
+  const echoed = batch.slice(split);
+  if (known.length !== split || batch.slice(0, split).some((r, i) => r.kind !== 'assistant_message' ||
+      !r.final || !!r.turnId || r.message.text !== known[i]!.message.text) ||
+      echoed.some(r => r.kind !== 'user_message' || r.observedAuthored || r.inputId || r.mcpResult || r.attachments?.length) ||
+      echoed.at(-1)?.message.text !== file.message.text) return null;
+  // The final file question and at least one predecessor must have been
+  // confirmed and echoed in order. The entire snapshot still has to match.
+  const questions = before.filter(r => r.kind === 'user_message' && r.inputId && r.inputDelivery === 'confirmed');
+  const previous = questions.at(-2);
+  if (questions.at(-1) !== file || !previous || previous.message.text === file.message.text ||
+      !echoed.slice(0, -1).some(r => r.message.text === previous.message.text)) return null;
+  const ordered = observed.slice().sort((a,b) => Number(slot(a)![2]) - Number(slot(b)![2]));
+  if (ordered.at(-2) !== fresh || ordered.at(-1) !== final ||
+      ordered.some((r, i) => !Number.isSafeInteger(Number(slot(r)![2])) ||
+        (i > 0 && Number(slot(r)![2]) <= Number(slot(ordered[i-1]!)![2])))) return null;
+  return ordered.concat(pairs.slice(2));
+}
+
+type GeminiRecoveryProjection = {
+  geminiReplayPrefix?: GeminiReplayPrefix;
+  geminiTranscriptAnchors?: GeminiTranscriptAnchor[];
+  missingFinalTurn?: { turnId: string; questionId: string; endTime: number };
+};
+
+// The transcript prefix is a boot-only payload, but its missing-final authority
+// is current state, not a cursor delta. Re-evaluate it on every eligible read so
+// slow hydration retains its proof and a subsequent final/question revokes it.
+function geminiTranscriptProjection(entry: OpenSession, includeAnchors: boolean): GeminiRecoveryProjection {
+  const summary = entry.summary;
+  if (normalizeChatProvider(summary.provider) !== 'gemini' || summary.chatIds.length !== 1) return {};
+  const active = summary.activeTurnId;
+  const mayRecover = !active && summary.lastTurnOutcome === 'completed' && !!summary.timelineTurns;
+  if (!includeAnchors && !mayRecover) return {};
+  const fullCanonical = [...entry.messages.values()].filter(event => event.kind === 'user_message' || event.kind === 'assistant_message');
+  const historical = hasHistoricalGeminiEdit(fullCanonical);
+  const branch = historical ? geminiActiveBranchRows(fullCanonical, summary) : null;
+  // Never hydrate a replaced suffix, and never guess a partial path. Missing
+  // final recovery stays disabled for this first scoped historical Edit.
+  if (historical && !branch) return {};
+  const canonical = branch ? branch.map(row => row.event.messageId === row.nativeId ? row.event :
+    fullCanonical.find(candidate => candidate.kind === row.event.kind && candidate.messageId === row.nativeId) ?? row.event) : fullCanonical;
+  const finalAssistantTurns = new Set(canonical
+    .filter(event => event.kind === 'assistant_message' && event.final === true && event.retracted !== true && !!event.turnId)
+    .map(event => event.turnId!));
+  const rows = canonical
+    .filter(event => event.kind === 'user_message' ||
+      (event.retracted !== true && (event.final === true || !event.turnId || !finalAssistantTurns.has(event.turnId))));
+  if (!branch) rows.sort((a, b) => (a.origin ?? a.seq) - (b.origin ?? b.seq));
+  const clean = (value: string) => value.replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n').trim();
+  if (!rows.length || rows.length > 80 ||
+      rows.reduce((sum, row) => sum + row.message.text.length, 0) > 256000 || !rows.every(row =>
+        !!row.messageId && !row.message.truncated && clean(row.message.text).length > 0)) return {};
+  if (rows.some(row => row.kind === 'user_message' && row.attachments?.length)) {
+    // A single file prevents authoritative transcript reconstruction. On an
+    // idle, closed branch it need not erase all earlier presentation evidence.
+    if (!includeAnchors || active || historical || !summary.conversationId ||
+        summary.chatIds[0] !== summary.conversationId || canonical.some(row => row.kind === 'assistant_message' && row.retracted) ||
+        !rows.every(row => /^gemini-turn-[a-z0-9]+-\d+:message$/.test(row.messageId ?? '') &&
+          (row.kind !== 'user_message' || !row.conversationId || row.conversationId === summary.conversationId))) return {};
+    const boundary = entry.tail.findLast(event => event.kind === 'turn_start' || event.kind === 'turn_end');
+    if (boundary?.kind !== 'turn_end' || !boundary.turnId ||
+        (boundary.outcome !== 'stopped' && boundary.outcome !== 'completed') ||
+        summary.timelineTurns?.[boundary.turnId]?.endOrigin !== boundary.seq ||
+        (rows.at(-1)!.origin ?? rows.at(-1)!.seq) >= boundary.seq) return {};
+    const stopped = new Set(entry.tail.filter(e => e.kind === 'turn_end' && e.outcome === 'stopped').map(e => e.turnId));
+    const observed = boundary.outcome === 'completed' ? observedGeminiDocument(rows, entry, boundary.turnId) : null;
+    // Do not salvage fragments of an unproven anonymous document.
+    if (!observed && rows.some(row => row.kind === 'assistant_message' && (!row.turnId ||
+        (row.final !== true && !stopped.has(row.turnId))))) return {};
+    return { geminiReplayPrefix: { sessionId: summary.id, conversationId: summary.conversationId,
+      ...(observed ? { completeDocument: true as const } : {}),
+      rows: (observed ?? rows).map(row => ({
+        role: row.kind === 'user_message' ? 'user' : 'assistant',
+        digest: createHash('sha256').update(clean(row.message.text), 'utf8').digest('hex'),
+        ...(row.kind === 'user_message' && row.attachments?.length ? { attachment: true as const } : {}),
+        ...(row.kind === 'assistant_message' && row.final !== true ? { stoppedPartial: true as const } : {}),
+        ...(row.kind === 'user_message' && row.mcpResult === true ? { mcpReceipt: true as const } : {}),
+        ...(row.kind === 'user_message' && !row.attachments?.length &&
+            (row.mcpResult === true || (row.inputId && row.inputDelivery === 'confirmed')) ?
+          { renderDigest: createHash('sha256').update(row.message.text.replace(/\s+/g, ''), 'utf8').digest('hex') } : {})
+      })) } };
+  }
+  const last = rows.at(-1);
+  const lastAuthored = rows.findLast(row => row.kind === 'user_message' && !row.mcpResult);
+  let resultForTurn: string | undefined;
+  let missingFinalTurn: GeminiRecoveryProjection['missingFinalTurn'];
+  const turn = active && summary.timelineTurns?.[active];
+  if (!historical && active && turn && turn.questionId && last?.kind === 'user_message' && last.mcpResult === true &&
+      (last.origin ?? last.seq) > turn.origin && lastAuthored?.messageId === turn.questionId) {
+    resultForTurn = active;
+  } else if (!historical && mayRecover && last?.kind === 'user_message' && last.mcpResult === true) {
+    let latestTurnId: string | null = null;
+    let latestTurn: NonNullable<SessionSummary['timelineTurns']>[string] | null = null;
+    for (const [tid, info] of Object.entries(summary.timelineTurns!)) {
+      if (!latestTurn || info.origin > latestTurn.origin) {
+        latestTurnId = tid;
+        latestTurn = info;
+      }
+    }
+    const lastPos = last.origin ?? last.seq;
+    // The latest durable lifecycle boundary, not just a summary flag from
+    // another turn, must be the exact completed turn containing this receipt.
+    const boundary = entry.tail.findLast(event => event.kind === 'turn_start' || event.kind === 'turn_end');
+    if (latestTurnId && latestTurn && latestTurn.questionId && latestTurn.endOrigin !== undefined &&
+        boundary?.kind === 'turn_end' && boundary.outcome === 'completed' && boundary.turnId === latestTurnId &&
+        boundary.seq === latestTurn.endOrigin &&
+        lastPos > latestTurn.origin && lastPos < latestTurn.endOrigin &&
+        lastAuthored?.messageId === latestTurn.questionId && !finalAssistantTurns.has(latestTurnId) &&
+        !canonical.some(event => event.kind === 'assistant_message' && event.final === true &&
+          event.retracted !== true && (event.origin ?? event.seq) > lastPos)) {
+      resultForTurn = latestTurnId;
+      missingFinalTurn = { turnId: latestTurnId, questionId: latestTurn.questionId, endTime: boundary.time };
+    }
+  }
+  const projection: GeminiRecoveryProjection = missingFinalTurn ? { missingFinalTurn } : {};
+  if (includeAnchors) {
+    const anchors: GeminiTranscriptAnchor[] = rows.map(row => ({ role: row.kind === 'user_message' ? 'user' : 'assistant',
+      digest: createHash('sha256').update(clean(row.message.text), 'utf8').digest('hex'),
+      ...((row.kind === 'assistant_message' && row.final !== true) ||
+          (row.kind === 'user_message' && (row.mcpResult === true || (row.inputId && row.inputDelivery === 'confirmed'))) ? {
+        renderDigest: createHash('sha256').update(row.message.text.replace(/\s+/g, ''), 'utf8').digest('hex')
+      } : {}),
+      ...(row.kind === 'assistant_message' && row.final !== true ? { partial: true as const } : {}) }));
+    if (resultForTurn) {
+      anchors[anchors.length - 1]!.resultForTurn = resultForTurn;
+      if (missingFinalTurn) anchors[anchors.length - 1]!.completedMissingFinal = true;
+    }
+    projection.geminiTranscriptAnchors = anchors;
+  }
+  return projection;
+}
+
 export async function readActivityEvents(sessionId: string, since: number, limit = 1200): Promise<{
   events: SessionEvent[]; reset: boolean; resumeBoundary: number;
-  geminiTranscriptAnchors?: Array<{ role: 'user' | 'assistant'; digest: string; renderDigest?: string; partial?: true }>;
+  geminiReplayPrefix?: GeminiReplayPrefix;
+  geminiTranscriptAnchors?: GeminiTranscriptAnchor[];
+  missingFinalTurn?: { turnId: string; questionId: string; endTime: number };
   openingUserMessage: Extract<SessionEvent, { kind: 'user_message' }> | null;
   resumeUserMessage: Extract<SessionEvent, { kind: 'user_message' }> | null;
 }> {
@@ -4531,7 +4903,8 @@ export async function readActivityEvents(sessionId: string, since: number, limit
       reset: false,
       resumeBoundary: header.resumeBoundary,
       openingUserMessage: header.openingUserMessage,
-      resumeUserMessage: header.resumeUserMessage
+      resumeUserMessage: header.resumeUserMessage,
+      ...geminiTranscriptProjection(openEntry, false)
     };
   }
   const entry = await ensureOpen(sessionId);
@@ -4567,7 +4940,8 @@ export async function readActivityEvents(sessionId: string, since: number, limit
         reset: false,
         resumeBoundary,
         openingUserMessage,
-        resumeUserMessage
+        resumeUserMessage,
+        ...geminiTranscriptProjection(entry, false)
       };
     }
     const candidates = [...entry.tail, ...entry.messages.values()].sort((a, b) => a.seq - b.seq);
@@ -4576,33 +4950,8 @@ export async function readActivityEvents(sessionId: string, since: number, limit
     // shards. A reset can therefore be true even for a two-message chat.
     // Derive the complete ordered prefix from canonical rows, independently
     // of the bounded presentation feed. This is observation-only evidence.
-    let geminiTranscriptAnchors: Array<{ role: 'user' | 'assistant'; digest: string; renderDigest?: string; partial?: true }> | undefined;
-    if (cursor === 0 && normalizeChatProvider(entry.summary.provider) === 'gemini' &&
-        entry.summary.chatIds.length === 1) {
-      const canonical = [...entry.messages.values()].filter(event => event.kind === 'user_message' || event.kind === 'assistant_message');
-      const finalAssistantTurns = new Set(canonical
-        .filter(event => event.kind === 'assistant_message' && event.final === true && event.retracted !== true && !!event.turnId)
-        .map(event => event.turnId!));
-      const rows = canonical
-        .filter(event => event.kind === 'user_message' ||
-          (event.retracted !== true && (event.final === true || !event.turnId || !finalAssistantTurns.has(event.turnId))))
-        .sort((a, b) => (a.origin ?? a.seq) - (b.origin ?? b.seq));
-      const clean = (value: string) => value.replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n').trim();
-      if (rows.length > 0 && rows.length <= 80 &&
-          rows.reduce((sum, row) => sum + row.message.text.length, 0) <= 256000 && rows.every(row =>
-            !!row.messageId && !row.message.truncated && clean(row.message.text).length > 0 &&
-            (row.kind !== 'user_message' || !row.attachments?.length))) {
-        geminiTranscriptAnchors = rows.map(row => ({ role: row.kind === 'user_message' ? 'user' : 'assistant',
-          digest: createHash('sha256').update(clean(row.message.text), 'utf8').digest('hex'),
-          ...((row.kind === 'assistant_message' && row.final !== true) ||
-              (row.kind === 'user_message' && (row.mcpResult === true || (row.inputId && row.inputDelivery === 'confirmed'))) ? {
-            renderDigest: createHash('sha256').update(row.message.text.replace(/\s+/g, ''), 'utf8').digest('hex')
-          } : {}),
-          ...(row.kind === 'assistant_message' && row.final !== true ? { partial: true as const } : {}) }));
-      }
-    }
     return { events: chronological(projectTimeline(selected, entry.summary.timelineTurns, entry.summary.requestTurns, entry.messages.values())), reset: reset || (cursor === 0 && candidates.length > cap), resumeBoundary,
-      openingUserMessage, resumeUserMessage, ...(geminiTranscriptAnchors ? { geminiTranscriptAnchors } : {}) };
+      openingUserMessage, resumeUserMessage, ...geminiTranscriptProjection(entry, cursor === 0) };
   });
 }
 
@@ -6472,6 +6821,7 @@ export async function setSessionGeminiSlot(
     ? conversationId.trim().slice(0, 256)
     : null;
   await withOpenSessionOperation(sessionId, 'gemini-slot', async (entry) => {
+    if (isSessionRemoving(sessionId)) return;
     const current = entry.summary as SessionSummaryWithGeminiSlot;
     const prevSlots = current.geminiConversationSlots ?? {};
     const sameSlot = current.geminiSlotId === trimmedSlot;
@@ -6498,7 +6848,7 @@ export type ReserveGeminiConversationSlotResult =
   | { ok: true; sessionId: string; ownerSlotId: string; createdReservation: boolean }
   | {
       ok: false;
-      reason: 'slot_mismatch' | 'slot_revoked' | 'provider_mismatch' | 'ambiguous_sessions' | 'invalid_args';
+      reason: 'slot_mismatch' | 'slot_revoked' | 'provider_mismatch' | 'ambiguous_sessions' | 'invalid_args' | 'deleted_history' | 'session_removing';
       ownerSlotId: string | null;
     };
 
@@ -6517,6 +6867,83 @@ async function withGeminiConversationReservationLock<T>(
       geminiSlotReservationLocks.delete(conversationId);
     }
   }
+}
+
+interface DeletedGeminiHistory {
+  ownerSlotId: string | null;
+  deletedAt: number;
+}
+
+function deletedGeminiHistoryPath(conversationId: string): string {
+  assertReady();
+  return path.join(root, '.deleted-gemini', `${createHash('sha256').update(conversationId).digest('hex')}.json`);
+}
+
+/** Explicit local removal is different from closing a browser tab. Retain only the
+ * deleted route's identity and former account slot, never its transcript or receipts.
+ * Missing is the only result that authorizes ordinary first-sight import. */
+export async function deletedGeminiHistory(conversationId: string): Promise<DeletedGeminiHistory | null> {
+  try {
+    const marker = JSON.parse(await fs.readFile(deletedGeminiHistoryPath(conversationId), 'utf8')) as DeletedGeminiHistory;
+    if (!marker || !Number.isFinite(marker.deletedAt) ||
+        !(marker.ownerSlotId === null || (typeof marker.ownerSlotId === 'string' && marker.ownerSlotId.length > 0 && marker.ownerSlotId.length <= 64))) {
+      throw new Error('Deleted Gemini history marker is unreadable');
+    }
+    return marker;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+/** Called only by the explicit Remove IPC while its existing session removal fence is held.
+ * Commit before detaching the recorder or removing any files; the reservation lock orders
+ * the marker with in-flight first-sight imports. A failed write must leave the row intact. */
+export async function rememberDeletedGeminiHistory(sessionId: string): Promise<string[]> {
+  await settleSessionWrites(sessionId);
+  const summary = await getSessionOrNullIfMissing(sessionId);
+  if (!summary) return [];
+  // A resumed session can have Gemini ancestors on different slots (and non-Gemini
+  // ancestors). Only exact recorded Gemini slot bindings and the current Gemini route
+  // prove provider identity; never treat every historical chatId as a Gemini route.
+  const routes = new Map<string, string | null>(Object.entries(summary.geminiConversationSlots ?? {}));
+  if (summary.conversationId && normalizeChatProvider(summary.provider) === 'gemini' && !routes.has(summary.conversationId)) {
+    routes.set(summary.conversationId, summary.geminiSlotId ?? null);
+  }
+  const deletedAt = Date.now();
+  for (const [conversationId, ownerSlotId] of routes) {
+    await withGeminiConversationReservationLock(conversationId, async () => {
+      const prior = await deletedGeminiHistory(conversationId);
+      if (prior) return;
+      const target = deletedGeminiHistoryPath(conversationId);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      const temporary = `${target}.${randomUUID()}.tmp`;
+      try {
+        const handle = await fs.open(temporary, 'wx');
+        try {
+          await handle.writeFile(JSON.stringify({ ownerSlotId, deletedAt }), 'utf8');
+          await handle.sync();
+        } finally { await handle.close(); }
+        await fs.rename(temporary, target);
+      } finally { await fs.rm(temporary, { force: true }); }
+    });
+  }
+  return [...routes.keys()];
+}
+
+/** The recorder's ordinary first-sight creation shares the bridge reservation lock.
+ * Re-resolve after entering it, since a reservation or deletion could win while the
+ * recorder was looking up the title or waiting on a Compact & Resume commit. */
+export async function createObservedConversationSession(
+  conversationId: string, options: Parameters<typeof createSession>[0]
+): Promise<{ summary: SessionSummary; created: boolean } | null> {
+  return withGeminiConversationReservationLock(conversationId, async () => {
+    if (await deletedGeminiHistory(conversationId)) return null;
+    const existing = await findSessionByConversation(conversationId);
+    if (existing) return isSessionRemoving(existing.id) ? null : { summary: existing, created: false };
+    if (await conversationWasSuperseded(conversationId)) return null;
+    return { summary: await createSession(options), created: true };
+  });
 }
 
 /**
@@ -6553,6 +6980,10 @@ export async function reserveDurableGeminiConversationSlot(
   }
 
   return withGeminiConversationReservationLock(trimmedConv, async (): Promise<ReserveGeminiConversationSlotResult> => {
+    const deleted = await deletedGeminiHistory(trimmedConv);
+    if (deleted) {
+      return { ok: false, reason: deleted.ownerSlotId && deleted.ownerSlotId !== trimmedSlot ? 'slot_mismatch' : 'deleted_history', ownerSlotId: deleted.ownerSlotId };
+    }
     const catalog = await ensureAttachmentCatalog();
     let unreadable = !catalog.complete;
     const candidateIds = new Set<string>();
@@ -6622,10 +7053,12 @@ export async function reserveDurableGeminiConversationSlot(
     }
 
     if (targetSession !== null) {
+      if (isSessionRemoving(targetSession.id)) return { ok: false, reason: 'session_removing', ownerSlotId: null };
       if (normalizeChatProvider(targetSession.provider) !== 'gemini') {
         return { ok: false, reason: 'provider_mismatch', ownerSlotId: null };
       }
       return withOpenSessionOperation(targetSession.id, 'gemini-slot-reserve', async (entry) => {
+        if (isSessionRemoving(targetSession!.id)) return { ok: false, reason: 'session_removing', ownerSlotId: null };
         const current = entry.summary as SessionSummaryWithGeminiSlot;
         if (normalizeChatProvider(current.provider) !== 'gemini') {
           return { ok: false, reason: 'provider_mismatch', ownerSlotId: null };
@@ -6716,14 +7149,14 @@ export async function rebindSession(
   committedResumeHandoffId?: string,
   options?: { shouldCommit?: () => boolean; toProvider?: ChatProvider; preserveActiveTurn?: boolean }
 ): Promise<boolean> {
-  if (!toConversationId || fromConversationId === toConversationId) return false;
+  if (!toConversationId || fromConversationId === toConversationId || isSessionRemoving(id)) return false;
   if (committedResumeHandoffId !== undefined && !/^[0-9a-z-]{8,64}$/i.test(committedResumeHandoffId)) return false;
   // Same rule as createSession: once a mutation may attach B, no pre-existing cached miss for
   // B is authoritative. Clearing it early is safe even if the move later refuses or fails.
   missingCurrentConversations.delete(toConversationId);
   const entry = await ensureOpen(id);
   return enqueueSessionOperation(entry, 'rebind', async () => {
-    if (entry.summary.conversationId !== fromConversationId) return false;
+    if (entry.summary.conversationId !== fromConversationId || isSessionRemoving(id)) return false;
     // Browser conversation ids are UUID-like (and AGY ids use the `agy-` prefix). A handful of
     // store unit tests deliberately use short symbolic ids and reuse them across retained temp
     // sessions; ownership safety applies to the real identity domain rather than test ids.
@@ -6736,7 +7169,7 @@ export async function rebindSession(
         return false;
       }
     }
-    if (options?.shouldCommit && !options.shouldCommit()) {
+    if (await deletedGeminiHistory(toConversationId) || isSessionRemoving(id) || (options?.shouldCommit && !options.shouldCommit())) {
       return false;
     }
     const nextProvider = options?.toProvider ? normalizeChatProvider(options.toProvider) : entry.summary.provider;
@@ -7696,31 +8129,39 @@ export async function readAsset(
   }
 }
 
-/**
- * Stores text too long to sit inline, and returns the reference to put in the event.
- *
- * Content-addressed like any other asset, so a command run twice with the same enormous
- * output costs one file. Returns null only when the text is beyond even this — at which
- * point the event says so rather than pretending the record is complete.
- */
-export async function writeOverflowText(sessionId: string, text: string): Promise<string | null> {
-  if (text.length > MAX_OVERFLOW_ASSET_CHARS) return null;
+type OverflowTextResult =
+  | { ok: true; assetId: string }
+  | { ok: false; reason: 'too_large' | 'session_quota' | 'global_quota' | 'write_failed' };
+
+/** Report why the full text was not saved without persisting a raw filesystem error. */
+export async function writeOverflowTextResult(sessionId: string, text: string): Promise<OverflowTextResult> {
+  if (text.length > MAX_OVERFLOW_ASSET_CHARS) return { ok: false, reason: 'too_large' };
   try {
-    const asset = await writeAsset(sessionId, Buffer.from(text, 'utf8'), 'text/plain');
-    return asset.id;
+    const data = Buffer.from(text, 'utf8');
+    if (data.length > MAX_ASSET_BYTES) return { ok: false, reason: 'too_large' };
+    const asset = await writeAsset(sessionId, data, 'text/plain');
+    return { ok: true, assetId: asset.id };
   } catch (err) {
-    // The full store is reported once, as a state; every other reason is worth its own line.
-    if ((err as Error).message === 'Session asset quota exceeded') {
+    const message = err instanceof Error ? err.message : null;
+    if (message === SESSION_ASSET_QUOTA_EXCEEDED) {
       // A long-lived session can reject thousands of overflows; log this full interval once.
       if (!sessionOverflowQuotaWarned.has(sessionId)) {
         sessionOverflowQuotaWarned.add(sessionId);
-        logWarn(`session ${sessionId}: overflow text not stored: Session asset quota exceeded`);
+        logWarn(`session ${sessionId}: overflow text not stored: ${SESSION_ASSET_QUOTA_EXCEEDED}`);
       }
-    } else if ((err as Error).message !== GLOBAL_ASSET_QUOTA_EXCEEDED) {
-      logWarn(`session ${sessionId}: overflow text not stored: ${(err as Error).message}`);
+      return { ok: false, reason: 'session_quota' };
     }
-    return null;
+    // Global capacity is already reported once as a state by writeAssetWithMeta.
+    if (message === GLOBAL_ASSET_QUOTA_EXCEEDED) return { ok: false, reason: 'global_quota' };
+    logWarn(`session ${sessionId}: overflow text not stored: storage write failed`);
+    return { ok: false, reason: 'write_failed' };
   }
+}
+
+/** Compatibility entry point for callers that need only the asset id or null. */
+export async function writeOverflowText(sessionId: string, text: string): Promise<string | null> {
+  const result = await writeOverflowTextResult(sessionId, text);
+  return result.ok ? result.assetId : null;
 }
 
 /** Reads back text spilled by writeOverflowText. */

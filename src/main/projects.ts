@@ -12,7 +12,7 @@ import { bindSessionProject, findSessionByConversation, getSession, indexedSessi
 import { requestCorrelation } from './session/correlation.js';
 import { liveAgentForOwnedConversation, managedWorkerIsolationRequired, persistCriticalSwarmNow, workerPrimeOwner, type Caller } from './agents.js';
 import { normalizeChatProvider } from '../shared/chat-provider.js';
-import { originTitle, type SessionOrigin } from '../shared/session.js';
+import { originTitle, type SessionOrigin, type SessionSummary } from '../shared/session.js';
 import { workspaceForChat } from './workspace.js';
 import { chatGroupsState, movedChatGroup, placeMovedChat } from './chat-groups.js';
 import type { ChatGroupsState } from '../shared/chat-groups.js';
@@ -445,12 +445,43 @@ export async function sessionSecretsShieldOff(sessionId: string): Promise<boolea
   return (await getProject(session.projectId))?.secretsShieldOff === true;
 }
 
-export async function getSessionProject(sessionId: string): Promise<{ virtual: string; real: string } | null> {
+export type ExactProjectBinding = Pick<SessionSummary, 'projectId' | 'conversationId' | 'contextProjectEpoch'>;
+function matchesExactProjectBinding(s: SessionSummary | null, expected: ExactProjectBinding): boolean {
+  return !!s && s.projectId === expected.projectId && s.conversationId === expected.conversationId &&
+    s.contextProjectEpoch === expected.contextProjectEpoch;
+}
+/** Current catalog/session authority for an exact local child read. The caller
+ * still resolves the actual child through the sandbox; full project-root
+ * resolution is performed at transaction and delivery boundaries. */
+export async function assertExactLocalProjectBinding(sessionId: string, expected: ExactProjectBinding, real: string): Promise<number> {
   const session = await getSession(sessionId);
+  if (!session?.projectId || !matchesExactProjectBinding(session, expected))
+    throw new SandboxError('EVIDENCE_SCOPE_CHANGED: project binding changed.');
+  const fence = projectCatalogFence();
+  if (fence === null) throw new SandboxError('EVIDENCE_SCOPE_CHANGED: project catalog is changing.');
+  const project = await getProject(session.projectId);
+  if (!project || project.remote || !samePath(project.path, real))
+    throw new SandboxError('EVIDENCE_SCOPE_CHANGED: project binding changed.');
+  return fence;
+}
+export async function assertExactProjectBindingFence(sessionId: string, expected: ExactProjectBinding, fence: number): Promise<void> {
+  if (!matchesExactProjectBinding(await getSession(sessionId), expected) || fence !== projectCatalogFence())
+    throw new SandboxError('EVIDENCE_SCOPE_CHANGED: project binding changed.');
+}
+export async function getSessionProject(sessionId: string, expected?: ExactProjectBinding): Promise<{ virtual: string; real: string } | null> {
+  const session = await getSession(sessionId);
+  if (expected && !matchesExactProjectBinding(session, expected)) throw new SandboxError('EVIDENCE_SCOPE_CHANGED: project binding changed.');
   if (!session?.projectId) return null;
+  const fence = expected ? projectCatalogFence() : null;
+  if (expected && fence === null) throw new SandboxError('EVIDENCE_SCOPE_CHANGED: project catalog is changing.');
   const project = await getProject(session.projectId);
   if (!project) throw new Error('The session project is unavailable');
-  return resolveProject(project);
+  if (!expected) return resolveProject(project);
+  const resolved = await resolveProject(project);
+  if (!matchesExactProjectBinding(await getSession(sessionId), expected) || fence !== projectCatalogFence()) {
+    throw new SandboxError('EVIDENCE_SCOPE_CHANGED: project binding changed.');
+  }
+  return resolved;
 }
 /**
  * The person moves a main chat to a project, or out of one with `null` (#1919). Its sub-agent and

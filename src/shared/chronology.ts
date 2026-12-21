@@ -38,6 +38,11 @@ export interface Chronological {
   turnOrigin?: number | null;
   messageId?: string;
   inputId?: string;
+  inputDelivery?: string;
+  /** Persisted link to the exact native opening observation (not guessed from text). */
+  geminiObservedAlias?: string;
+  /** Derived presentation marker, never a lifecycle turn assignment. */
+  openingQuestion?: true;
   kind: string;
   source?: string;
   agent?: string;
@@ -333,9 +338,32 @@ export function projectTimeline<T extends Chronological>(
     }
     return responses;
   };
+  // Only an exact, confirmed Gemini receipt may replace its native opening for display.
+  // A regenerated/reopened question with competing anchors has no unique opening.
+  let questionOwners: Map<string, TimelineTurns[string] | null> | undefined;
+  const openingFor = (entry: Chronological): TimelineTurns[string] | undefined => {
+    if (entry.kind !== 'user_message' || entry.turnId || (entry.source !== 'app' && entry.source !== 'extension') ||
+        !entry.inputId || entry.inputDelivery !== 'confirmed' || !entry.geminiObservedAlias || !entry.messageId ||
+        entry.geminiObservedAlias === entry.messageId) return undefined;
+    const synthetic = /^gemini-turn-([a-z0-9]+)-[0-9]+:message$/;
+    const document = synthetic.exec(entry.messageId)?.[1];
+    if (!document || synthetic.exec(entry.geminiObservedAlias)?.[1] !== document) return undefined;
+    if (!questionOwners) {
+      questionOwners = new Map();
+      for (const turn of Object.values(turns)) {
+        if (!turn.questionId) continue;
+        questionOwners.set(turn.questionId, questionOwners.has(turn.questionId) ? null : turn);
+      }
+    }
+    const owner = questionOwners.get(entry.geminiObservedAlias);
+    const position = positionOf(entry);
+    return owner && position >= owner.origin && (owner.endOrigin === undefined || position < owner.endOrigin) ? owner : undefined;
+  };
   return entries.map(entry => {
+    const opening = openingFor(entry);
     const resolvedTurnId = resolveEffectiveTurnId(entry);
     let boundary = resolvedTurnId ? turns[responseTurnId(turns, resolvedTurnId)] : undefined;
+    if (opening) boundary = opening;
     if (!entry.turnId) {
       const response = assistantResponseKey(entry);
       if (response) boundary = getResponses().get(response) ?? undefined;
@@ -364,7 +392,8 @@ export function projectTimeline<T extends Chronological>(
       if (candidate && (candidate.endTime === undefined || entry.time <= candidate.endTime)) boundary = candidate;
     }
     const authoredAt = authoredTimeOf(entry);
-    return { ...entry, turnOrigin: boundary?.origin ?? null, ...(authoredAt !== undefined ? { authoredAt } : {}) };
+    return { ...entry, turnOrigin: boundary?.origin ?? null, ...(opening ? { openingQuestion: true as const } : {}),
+      ...(authoredAt !== undefined ? { authoredAt } : {}) };
   });
 }
 
@@ -516,7 +545,8 @@ export function chronological<T extends Chronological>(entries: readonly T[]): T
   // on those two events are the moment the page noticed, not the moment the turn moved. The
   // message that ended the turn sits between the two for the same reason — see `closing()`.
   const rank = (entry: T, ends: T | null): number =>
-    entry.kind === 'turn_start' ? -1 : entry.kind === 'turn_end' ? 1 : entry === ends ? 0.5 : 0;
+    entry.kind === 'turn_start' ? -1 : entry.kind === 'user_message' && entry.openingQuestion ? -0.5 :
+      entry.kind === 'turn_end' ? 1 : entry === ends ? 0.5 : 0;
 
   /*
    * A native ChatGPT step (a web search, a round's recap) carries only the moment it was read,

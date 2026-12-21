@@ -1248,7 +1248,7 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
       btn.setAttribute('aria-pressed', 'true');
     });
     expect(loaded.CLF_DOM.temporaryChatReady()).toBe(false);
-    loaded.CLF_DOM.confirmTemporaryChatIntroduction();
+    loaded.CLF_DOM.confirmTemporaryChatIntroduction({ownedHelper: true});
     expect(clicks).toBe(1);
     expect(loaded.CLF_DOM.temporaryChatReady()).toBe(true);
     dom.window.close();
@@ -1268,9 +1268,9 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
     dom = loaded.dom;
     let okClicked = false;
     let cancelClicked = false;
-    dom.window.document.getElementById('okBtn')!.addEventListener('click', () => { okClicked = true; });
+    dom.window.document.getElementById('okBtn')!.addEventListener('click', () => { okClicked = true; dom?.window.document.querySelector('[role=dialog]')?.remove(); });
     dom.window.document.getElementById('cancelBtn')!.addEventListener('click', () => { cancelClicked = true; });
-    loaded.CLF_DOM.confirmTemporaryChatIntroduction();
+    loaded.CLF_DOM.confirmTemporaryChatIntroduction({ownedHelper: true});
     expect(okClicked).toBe(true);
     expect(cancelClicked).toBe(false);
     expect(loaded.CLF_DOM.temporaryChatReady()).toBe(true);
@@ -1280,7 +1280,7 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
     const INPUT_ID = '22222222-3333-4444-8555-666666666666';
     const OWNER = '12:doc-temp-1:0';
 
-    const createTempPage = (activateOnClick: boolean) => {
+    const createTempPage = (activateOnClick: boolean, loseModeAtAuthorization = false) => {
       const pageDom = new JSDOM(
         `<!doctype html><html><head><title>Gemini</title></head><body>
           <nav>
@@ -1377,6 +1377,9 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
                 }
               };
             }
+            if (message.type === 'desktop_input' && message.authorize && loseModeAtAuthorization) {
+              tempBtn.setAttribute('aria-pressed', 'false');
+            }
             if (message.type === 'desktop_input' && (message.authorize || message.ack || message.response || message.fail)) {
               return { ok: true, data: { ok: true } };
             }
@@ -1399,7 +1402,8 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
       id: INPUT_ID,
       conversationId: null,
       provider: 'gemini',
-      lifetime: 'temporary-planner'
+      lifetime: 'temporary-planner',
+      temporaryHelperOwned: true
     });
     await vi.waitFor(() => {
       expect(okRun.sent.some(m => m.type === 'desktop_input' && typeof m.response === 'string')).toBe(true);
@@ -1409,7 +1413,7 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
     expect(okRun.sent.some(m => m.type === 'mcp_bridge_tools')).toBe(false);
     const userText = okRun.win.document.querySelector('user-query')?.textContent || '';
     expect(userText).toBe('Decide next step for Goal');
-    expect(userText).not.toContain('Local CoS MCP tools');
+    expect(userText).not.toMatch(/Local (?:CoS|GemForge) MCP tools/);
 
     const answerMsg = okRun.sent.find(m => m.type === 'desktop_input' && typeof m.response === 'string');
     expect(answerMsg.lifetime).toBe('temporary-planner');
@@ -1426,6 +1430,32 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
     dom.window.close();
     dom = null;
 
+    // A temporary address without a background-owned helper must not claim or send.
+    const unowned = createTempPage(true);
+    dom = unowned.pageDom;
+    await new Promise(r => setTimeout(r, 30));
+    await unowned.sendRuntime({
+      type: 'clf-desktop-input', id: INPUT_ID, conversationId: null,
+      provider: 'gemini', lifetime: 'temporary-planner'
+    });
+    expect(unowned.sent.some(m => m.type === 'desktop_input')).toBe(false);
+    expect(unowned.win.document.querySelector('[data-test-id="temp-chat-button"]')?.getAttribute('aria-pressed')).toBe('false');
+    dom.window.close();
+    dom = null;
+
+    const changedMode = createTempPage(true, true);
+    dom = changedMode.pageDom;
+    await new Promise(r => setTimeout(r, 30));
+    await changedMode.sendRuntime({
+      type: 'clf-desktop-input', id: INPUT_ID, conversationId: null,
+      provider: 'gemini', lifetime: 'temporary-planner', temporaryHelperOwned: true
+    });
+    expect(changedMode.sent.some(m => m.type === 'desktop_input' && m.authorize === true)).toBe(true);
+    expect(changedMode.win.document.querySelector('user-query')).toBeNull();
+    expect(changedMode.sent.some(m => m.type === 'desktop_input' && m.ack === true)).toBe(false);
+    dom.window.close();
+    dom = null;
+
     // Case B: Native temporary chat fails to confirm -> fails closed with error, never sends!
     const failRun = createTempPage(false);
     dom = failRun.pageDom;
@@ -1435,7 +1465,8 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
       id: INPUT_ID,
       conversationId: null,
       provider: 'gemini',
-      lifetime: 'temporary-planner'
+      lifetime: 'temporary-planner',
+      temporaryHelperOwned: true
     });
     const failMsg = failRun.sent.find(m => m.type === 'desktop_input' && m.fail === true);
     expect(failMsg).toBeTruthy();
@@ -1535,9 +1566,10 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
       'function isChatGptUrl(value) {',
       '\n/** A provider\'s empty chat route'
     );
+    const temporaryTabHelpers = sliceSource(backgroundSource, 'function geminiTemporaryTab(', 'async function createDesktopInputTab(');
     const removedTabs: number[] = [];
     const inputOpenings: Record<string, any> = {
-      [row.id]: { tab: 401, stage: 'ready', conversationId: null, provider: 'gemini' }
+      [row.id]: { tab: 401, stage: 'ready', conversationId: null, provider: 'gemini', temporaryWindowId: 88, documentId: 'doc-temp-401', navigationEpoch: 0 }
     };
     const helperTab = {
       id: 401,
@@ -1554,6 +1586,7 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
       extensionReloadPending: false,
       inputOpenings,
       desktopInputOfferRetries: new Map(),
+      geminiOwnedWindowId: 88,
       geminiOwnedTabIds: [401],
       geminiModelCatalogFlight: null,
       modelCatalogTarget: null,
@@ -1580,7 +1613,7 @@ describe('Wave 6 Domain 5 — Prime-Matched Temporary Chat & Gemini Prime Goal L
         }
       }
     });
-    vm.runInContext(`${urlHelpers}\n${deliverCode}`, ctx);
+    vm.runInContext(`${urlHelpers}\n${temporaryTabHelpers}\n${deliverCode}`, ctx);
     await ctx.deliverDesktopInputs([closeDirective], false, [], status.body.inputOpeningIds, async () => undefined);
     expect(removedTabs).toEqual([401]);
     expect(inputOpenings[row.id]).toBeUndefined();
@@ -1977,8 +2010,8 @@ describe('Wave 6 Domain 6 — Brand Sweep Regression Gate', () => {
     const manifest = JSON.parse(readFileSync(path.join(REPO_ROOT, 'extension', 'manifest.json'), 'utf8'));
     expect(manifest.name).toBe('__MSG_extension_name__');
     expect(manifest.short_name).toBe('GemForge');
-    expect(manifest.version).toBe('1.0.1');
-    expect(manifest.version_name).toBe('1.0.1 (GemForge)');
+    expect(manifest.version).toBe('1.0.2');
+    expect(manifest.version_name).toBe('1.0.2 (GemForge)');
     expect(manifest.version).toBe(APP_VERSION);
     expect(manifest.version).toBe(JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).version);
     expect(JSON.stringify(manifest)).not.toMatch(/Chat On Steroids/i);

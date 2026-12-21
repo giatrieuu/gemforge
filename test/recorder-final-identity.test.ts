@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import { defaultConfig, initConfigPath, saveConfig } from '../src/main/config.js';
 import { closeConversation, liveConversations, recordChatObservations, recordToolCall, resetRecorderForTests } from '../src/main/session/recorder.js';
 import { emptyEvidence, trackInFlight } from '../src/main/mcp/call-context.js';
-import { appendEvent, flushSessions, getSession, initSessionStore, readEvents, readCompletedFinal, turnEndedDurably, upsertMessageEvent, rebindSession, resetSessionStoreForTests } from '../src/main/session/store.js';
+import { appendEvent, flushSessions, getSession, initSessionStore, readEvents, readCompletedFinal, setSessionTailCacheEnabledForTest, turnEndedDurably, upsertMessageEvent, rebindSession, resetSessionStoreForTests } from '../src/main/session/store.js';
 import { sessionInputPolicy } from '../src/main/session/input.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
 
@@ -60,6 +60,29 @@ beforeAll(async () => {
 });
 beforeEach(() => { resetRecorderForTests(); resetSessionStoreForTests(); });
 afterAll(async () => { resetRecorderForTests(); resetSessionStoreForTests(); await removeTempDir(directory); });
+
+it('M10b RED: a canonical Gemini final in its start batch closes the exact turn once', async () => {
+  const conversationId = 'aabbccddee102010';
+  const turnId = 'm10b-native-final';
+  const final = { kind: 'assistant_message' as const, time: 12, turnId,
+    messageId: 'native-final-message', providerMessageId: 'native-final-message',
+    text: 'The exact completed answer.', state: 'final' as const, final: true, activeNow: true };
+  const opened = await recordChatObservations(conversationId, [
+    { kind: 'user_message', messageId: 'native-question', text: 'Complete the task', time: 10 },
+    { kind: 'turn_start', time: 11, turnId }, final
+  ], null, 'gemini');
+  expect(await readEvents(opened.sessionId!, { kinds: ['assistant_message'] })).toHaveLength(1);
+  expect((await getSession(opened.sessionId!))?.activeTurnId).toBeNull();
+  expect(liveConversations().find(row => row.conversationId === conversationId)?.activeTurnId).toBeNull();
+  await flushSessions();
+  resetRecorderForTests(); resetSessionStoreForTests();
+  await recordChatObservations(conversationId, [
+    final, { kind: 'turn_end', time: 13, turnId, outcome: 'completed' }
+  ], null, 'gemini');
+  expect(await readEvents(opened.sessionId!, { kinds: ['assistant_message'] })).toHaveLength(1);
+  expect(await readEvents(opened.sessionId!, { kinds: ['turn_end'] })).toHaveLength(1);
+  expect((await getSession(opened.sessionId!))?.activeTurnId).toBeNull();
+});
 
 it.each([false, true])('records stopped partial-answer revisions without restoring activity (restart=%s)', async restart => {
   const conversationId = `stopped-partial-${restart}`;
@@ -397,9 +420,14 @@ it.each(['question', 'rebind'] as const)('rejects a final snapshot when %s chang
     return originalOpen(...args);
   });
   try {
+    // This fixture injects a concurrent change on disk I/O, not on a warm cache hit.
+    setSessionTailCacheEnabledForTest(false);
     expect(await readCompletedFinal(opened.sessionId!, conversationId)).toBeNull();
     expect(intercepted).toBe(true);
-  } finally { spy.mockRestore(); }
+  } finally {
+    setSessionTailCacheEnabledForTest(true);
+    spy.mockRestore();
+  }
 });
 
 it('records conversationId on both active and superseded extension user messages', async () => {

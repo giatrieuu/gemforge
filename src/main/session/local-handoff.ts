@@ -16,10 +16,18 @@
  */
 
 import type { AgentPlan } from '../../shared/agent-plan.js';
+import { normalizeChatProvider, type ChatProvider } from '../../shared/chat-provider.js';
 import { continuationMarkerOf, normalizedToolOutcome, type Handoff, type SessionEvent, type SessionSummary, type StoredText } from '../../shared/session.js';
-import { GEMINI_RESUME_PREFIX_CHARS, isInternalMcpResultMessage, MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-prompt.js';
+import { GEMINI_RESUME_PREFIX_CHARS, isGeminiToolRequest, isInternalMcpResultMessage, MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-prompt.js';
+import {
+  extractSessionMemorySnapshot,
+  formatSessionMemoryVerificationLines,
+  resolveHandoffAdapterPolicy,
+  unifiedContextEngineEnabled
+} from '../context-engine.js';
 import { geminiLocalBriefBudget, prepareHandoff } from './handoff.js';
-import { getSession, readEvents, readOverflowText, readRecentEvents, readSessionPlan } from './store.js';
+import { getSession, hasGeminiBranchArchive, readEvents, readOverflowText, readRecentEvents, readSessionPlan } from './store.js';
+import { historicalEditPending } from './input.js';
 import { listValidToolDocumentReferences, recordedLongTextFromEvents } from './input-history.js';
 import { effectiveCapabilities, getConfig } from '../config.js';
 import { swarmStateForCaller } from '../agents.js';
@@ -36,6 +44,8 @@ export interface LocalHandoffOptions {
   maxChars?: number;
   /** Include a bounded live `git status --short` snapshot when the session has a readable local Git project. Defaults to `true`. */
   includeGitStatus?: boolean;
+  /** Explicit destination provider when rotating Prime (`gemini` | `chatgpt` | `agy`); defaults to `session.provider`. */
+  targetProvider?: ChatProvider;
   /** Explicit destination Gemini slot id when synthesizing a cross-account resume brief (preferred). */
   targetSlotId?: string | null;
   /** Legacy alias for `targetSlotId`. */
@@ -497,10 +507,11 @@ function resolveTargetGeminiSlotId(options: {
 
 function resolveGeminiPrefixCeiling(
   session: SessionSummary | null,
-  options: { targetSlotId?: string | null; targetGeminiSlotId?: string | null } = {}
+  options: { targetProvider?: ChatProvider; targetSlotId?: string | null; targetGeminiSlotId?: string | null } = {}
 ): number {
   const targetSlot = resolveTargetGeminiSlotId(options);
-  if (session && session.provider === 'gemini' && isVerifiedPaidGeminiSlot(session, targetSlot)) {
+  const destination = options.targetProvider ?? (session ? normalizeChatProvider(session.provider) : 'chatgpt');
+  if (session && destination === 'gemini' && isVerifiedPaidGeminiSlot(session, targetSlot)) {
     return GEMINI_PAID_LOCAL_HANDOFF_CHARS;
   }
   return GEMINI_RESUME_PREFIX_CHARS;
@@ -513,7 +524,7 @@ function resolveGeminiPrefixCeiling(
  */
 export async function resolveGeminiLocalBriefBudget(
   sessionId: string,
-  options: { continuationToken?: string; targetSlotId?: string | null; targetGeminiSlotId?: string | null } = {}
+  options: { continuationToken?: string; targetProvider?: ChatProvider; targetSlotId?: string | null; targetGeminiSlotId?: string | null } = {}
 ): Promise<number> {
   const [session, baseAvailable] = await Promise.all([
     getSession(sessionId),
@@ -535,14 +546,28 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
 }> {
   const session = await getSession(sessionId);
   if (!session) throw new Error(`Session ${sessionId} does not exist`);
+  // The audit log deliberately retains displaced turns and their old tool
+  // effects. Until the brief has an explicit active-branch context projection,
+  // it cannot safely become another model's executable instructions.
+  if (session.provider === 'gemini' && ((session.conversationId && await historicalEditPending(session.conversationId)) || await hasGeminiBranchArchive(sessionId)))
+    throw new Error('Native Gemini branch history is not admitted for local-history resume');
   const reason = options.reason ?? 'manual';
-  const available = session.provider === 'gemini'
+  const sourceProvider = normalizeChatProvider(session.provider);
+  const destinationProvider = options.targetProvider ? normalizeChatProvider(options.targetProvider) : sourceProvider;
+  const rotatingProvider = destinationProvider !== sourceProvider;
+  const unifiedOn = unifiedContextEngineEnabled(getConfig());
+  const handoffPolicy = resolveHandoffAdapterPolicy(destinationProvider, {
+    paidGeminiSlot: destinationProvider === 'gemini' && isVerifiedPaidGeminiSlot(session, resolveTargetGeminiSlotId(options)),
+    paidGeminiCeilingChars: GEMINI_PAID_LOCAL_HANDOFF_CHARS
+  });
+  const available = destinationProvider === 'gemini'
     ? await resolveGeminiLocalBriefBudget(sessionId, {
       continuationToken: options.continuation?.token,
+      targetProvider: destinationProvider,
       targetSlotId: options.targetSlotId,
       targetGeminiSlotId: options.targetGeminiSlotId
     })
-    : MAX_LOCAL_HANDOFF_CHARS;
+    : handoffPolicy.prefixCeilingChars;
   if (available < MIN_LOCAL_HANDOFF_CHARS)
     throw new Error('Gemini resume has insufficient room for the complete plan, user steps and MCP bootstrap');
   const maxChars = Math.min(available, MAX_LOCAL_HANDOFF_CHARS,
@@ -579,7 +604,7 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
       ...references].join('\n');
   }
   const assistants = canonical(assistantRows as AssistantMessage[], event => event.messageId)
-    .filter(event => !event.retracted && event.message.text.trim());
+    .filter(event => !event.retracted && event.message.text.trim() && !(session.provider === 'gemini' && isGeminiToolRequest(event.message.text)));
   const finals = assistants.filter(event => event.final || event.state === 'final');
   const conclusions = finals.length ? finals : assistants.slice(-1);
   const tools = canonical(toolRows as ToolCall[], event => event.call.callId).filter(event => !event.call.nested);
@@ -600,16 +625,17 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
     `Session: ${oneLine(session.title)} (${session.id}) · ${users.length} user turns · ${session.events} events · ~${session.estimatedTokens} tokens`
   ];
   if (projectLine) headerLines.push(projectLine);
-  if (session.provider === 'gemini') {
-    headerLines.push(
-      '# cos-mcp protocol: emit one fenced ```json {"cos_mcp":true,"surface":"core|desktop|plugins","name":"...","arguments":{...}}``` block and end the turn; tool output returns as a ```cos-mcp-result``` user turn.'
-    );
+  if (destinationProvider === 'gemini') {
+    headerLines.push(handoffPolicy.protocolBootstrapLine!);
+  } else if (rotatingProvider || unifiedOn) {
+    if (handoffPolicy.protocolBootstrapLine) headerLines.push(handoffPolicy.protocolBootstrapLine);
   }
   const header = headerLines.join('\n');
   const tail = [
     'NEXT / DO NOT',
     '- Continue the same task from the latest state above; do not restart it or repeat finished work.',
     '- Re-read files before editing them: the recorded edits describe what changed, not current contents.',
+    ...(rotatingProvider || unifiedOn ? [handoffPolicy.receiptInvalidationRule] : []),
     '- Do not repeat commands that already succeeded unless you need fresh evidence.',
     '- Keep the saved plan current with update_plan and report what you verify.'
   ].join('\n');
@@ -635,7 +661,14 @@ export async function buildLocalHistoryBrief(sessionId: string, options: LocalHa
   const rawPlan = planProgress(plan).trim();
   const { lines: fileLines, paths: changedPathSet } = changedFilesInfo(tools);
   const readFileLines = keyReadFiles(tools, changedPathSet);
-  const verificationLines = extractVerificationReceipts(tools);
+  const verificationLines = unifiedOn || rotatingProvider
+    ? formatSessionMemoryVerificationLines(extractSessionMemorySnapshot({
+        sessionId,
+        projectId: session.projectId ?? null,
+        events: [...tools, ...agentMessages],
+        plan
+      }))
+    : extractVerificationReceipts(tools);
   const riskLines = extractUnresolvedFailures(tools, chatErrors);
   const decisionLines = extractDecisionsAndRejections(conclusions);
   const ordinaryTools = tools.filter(event => event.call.tool !== 'agents');
@@ -834,15 +867,17 @@ export async function synthesizeLocalHistoryBrief(
   const reason = options.reason ?? 'manual';
   const session = await getSession(sessionId);
   if (!session) throw new Error(`Session ${sessionId} does not exist`);
-  const geminiPrefixChars = session.provider === 'gemini'
-    ? resolveGeminiPrefixCeiling(session, options)
+  const destinationProvider = options.targetProvider ? normalizeChatProvider(options.targetProvider) : normalizeChatProvider(session.provider);
+  const geminiPrefixChars = destinationProvider === 'gemini'
+    ? resolveGeminiPrefixCeiling(session, { ...options, targetProvider: destinationProvider })
     : undefined;
-  const brief = await buildLocalHistoryBrief(sessionId, { ...options, reason });
+  const brief = await buildLocalHistoryBrief(sessionId, { ...options, reason, targetProvider: destinationProvider });
   const handoff = await prepareHandoff({
     sessionId,
     text: brief.text,
     preserveBody: brief.preservesDocuments,
     notes: [`local-history synthesis (${reason})`, ...brief.omitted],
+    targetProvider: destinationProvider,
     ...(geminiPrefixChars !== undefined ? { geminiPrefixChars } : {}),
     ...(options.continuation ? {
       continuationToken: options.continuation.token,

@@ -45,7 +45,7 @@ import {
 } from '../sandbox.js';
 import { currentWorkspace, forgetMissingWorkspace, learnWorkspace, setCurrentWorkspace } from '../workspace.js';
 import { lookupWorkerWorkspace, validateWorkerWorkspaceLease } from '../worktrees/index.js';
-import { ensureWorkerSessionProject, getSessionProject, sessionSecretsShieldOff } from '../projects.js';
+import { ensureWorkerSessionProject, getSessionProject, sessionSecretsShieldOff, assertExactLocalProjectBinding, assertExactProjectBindingFence, type ExactProjectBinding } from '../projects.js';
 import { shieldToolResult } from '../secrets-shield.js';
 import { firstTaskRoot, resolveLinkedSkillAlias } from '../skill-access.js';
 import { isUserSkillVirtualPath, resolveUserSkillPath } from '../user-skills.js';
@@ -138,7 +138,7 @@ import {
   offerBackgroundExecOutput
 } from '../codex/ownership.js';
 import { DEFAULT_MAX_OUTPUT_TOKENS } from '../codex/unified-exec-constants.js';
-import { isLocalBridgeInboxSuppressed, noteGeminiContextResult, unattributedRepairEta } from '../bridge.js';
+import { isLocalBridgeInboxSuppressed, noteGeminiContextResult, noteProjectEvidenceValidation, unattributedRepairEta } from '../bridge.js';
 import {
   conversationAttachment,
   replacementOf,
@@ -770,10 +770,25 @@ export async function dispatch(
   // recorded, and while its result is on the way back — and a handoff written in any of
   // those gaps describes a machine that has not finished changing. The counter therefore
   // opens with the request and closes with it.
-  const transportSignal = parent?.signal ?? signal ?? inboundSignal();
-  const interruptController = parent?.interruptController ?? new AbortController();
+  const baseTransportSignal = parent?.signal ?? inboundSignal();
+  const transportSignal = baseTransportSignal && signal && baseTransportSignal !== signal
+    ? AbortSignal.any([baseTransportSignal, signal])
+    : (signal ?? baseTransportSignal);
+  // Nested child calls get an isolated interruptController chained one-way from the parent:
+  // parent Stop/abort cancels children immediately, while a child abort/error never mutates parent.
+  const interruptController = new AbortController();
+  const onParentInterrupt = () => interruptController.abort();
+  if (parent?.interruptController) {
+    if (parent.interruptController.signal.aborted) interruptController.abort();
+    else parent.interruptController.signal.addEventListener('abort', onParentInterrupt, { once: true });
+  }
+  const onTransportAbort = () => interruptController.abort();
+  if (parent && signal) {
+    if (signal.aborted) interruptController.abort();
+    else signal.addEventListener('abort', onTransportAbort, { once: true });
+  }
   const context: CallContext = {
-    recordingContext: parent?.recordingContext ?? (inboundProviderRequest() && requestId ? captureRecordingContext(Date.now()) : null),
+    recordingContext: parent?.recordingContext ?? (inboundProviderRequest() && !inboundIsLocalBridge() && requestId ? captureRecordingContext(Date.now(), { provider: 'chatgpt' }) : null),
     publication: parent?.publication ?? inboundPublication() ?? { completedAt: null, failed: false },
     startedAt: Date.now(),
     activity: summarizeRunningCall(name, args, emptyEvidence()),
@@ -787,7 +802,8 @@ export async function dispatch(
     evidence: emptyEvidence(),
     signal: transportSignal,
     waitSignal: interruptController.signal,
-    interruptController
+    interruptController,
+    ...(parent ? { isNestedChild: true as const, ...(parent.caller.requestId ? { nestedParentRequestId: parent.caller.requestId } : {}) } : {})
   };
   // Every call runs through here, so the proof is installed before any call can be running.
   setRequestOwner(requestOwner);
@@ -809,7 +825,14 @@ export async function dispatch(
     }
     throw error;
   } finally {
-    if (parent && context.contextShieldBypassed) {
+    if (parent?.interruptController) {
+      parent.interruptController.signal.removeEventListener('abort', onParentInterrupt);
+    }
+    if (parent && signal) {
+      signal.removeEventListener('abort', onTransportAbort);
+    }
+    // Never allow a late child completing after parent settlement to mutate parent shield flags.
+    if (parent && context.contextShieldBypassed && parent.publication?.completedAt == null) {
       parent.contextShieldBypassed = true;
       parent.contextReadShielded = false;
     }
@@ -1219,7 +1242,7 @@ async function dispatchTracked(
               'CALLER_IDENTITY_REQUIRED: this operation needs this chat’s exact workspace, but the connector could not prove which ChatGPT conversation made the call. Retry after the extension reconnects; no file or command was changed.'
             )
           )
-        : nested && (name === 'exec' || name === 'session_finish' || isFinish)
+        : nested && (name === 'exec' || name === 'session_finish' || name === 'project_evidence' || isFinish)
         ? Promise.resolve(fail('DIRECT_CALL_REQUIRED: call this lifecycle tool directly, outside exec. No action was taken.'))
         : invokeHandler()
   );
@@ -1335,7 +1358,19 @@ async function dispatchTracked(
         baseResult.content[0].text !== context.scopedContextResult)) {
     baseResult = fail('The current Secrets Shield policy prevents an exact excerpt of this archived result. The original remains unchanged; review the recorded result in GemForge. Do not rerun the tool.');
   }
-  if (!nested && !deliveryFenced && inboundIsLocalBridge() && handlerRan &&
+  if (context.projectEvidence) {
+    const proof=context.projectEvidence;
+    try {
+      if(deliveryFenced || baseResult.isError || baseResult.content.length!==1 ||
+        baseResult.content[0]?.type!=='text' || baseResult.content[0].text!==proof.wire)throw new Error('delivery fence');
+      await runInCallContext(context,proof.validate);
+    } catch {
+      baseResult=fail('EVIDENCE_DELIVERY_REFUSED: current source, identity, authority or Shield changed.');
+      context.projectEvidence=undefined;
+      context.outcome='tool_rejected';
+    }
+  }
+  if (!nested && !deliveryFenced && inboundIsLocalBridge() && handlerRan && name !== 'project_evidence' &&
       name !== 'read_session_document' && name !== 'inspect_session_document')
     noteGeminiContextResult(context.caller.requestId, context.caller.conversationId, context.caller.sessionId,
       surface, name, context.contextReadShielded === true && !context.contextShieldBypassed,
@@ -1456,11 +1491,23 @@ async function dispatchTracked(
     await persistCriticalSwarmNow().catch(() => undefined);
   }
   markTiming('recorder', true);
+  if(context.projectEvidence) {
+    const proof=context.projectEvidence;
+    try {
+      await runInCallContext(context,proof.validate);
+      if(inboundIsLocalBridge()) {
+        if(!noteProjectEvidenceValidation(context.caller.requestId,context.caller.conversationId,context.caller.sessionId,
+          ()=>runInCallContext(context,proof.validate),proof.commit))throw new Error('missing delivery owner');
+      } else proof.commit();
+    } catch {
+      return fail('EVIDENCE_DELIVERY_REFUSED: current source, identity or authority changed before delivery.');
+    }
+  }
   return delivered;
 }
 
 // An absolute path still consumes the chat's scope under Project Lock.
-const PROJECT_LOCK_TOOLS = new Set(['read', 'find', 'view_image', 'save_image', 'apply_patch', 'exec_command', 'write_stdin']);
+const PROJECT_LOCK_TOOLS = new Set(['read', 'find', 'project_evidence', 'view_image', 'save_image', 'apply_patch', 'exec_command', 'write_stdin']);
 
 /** Whether this handler must know which chat it is before resolving its paths. */
 function needsWorkspaceIdentity(name: string, args: unknown): boolean {
@@ -1472,6 +1519,7 @@ function needsWorkspaceIdentity(name: string, args: unknown): boolean {
     return paths.some(relative);
   }
   if (name === 'find') return relative(input['path']);
+  if (name === 'project_evidence') return true;
   if (name === 'apply_patch') {
     // Codex's apply_patch surface has no cwd argument. Relative paths consume connector
     // workspace state; absolute paths are self-contained. This flag matters only when the
@@ -1584,7 +1632,8 @@ async function liveWorkspace(): Promise<{ workspace: { virtual: string; real: st
 export async function resolveIn(
   roots: Parameters<typeof resolvePath>[0],
   requested: string,
-  options: { allowMissing?: boolean; base?: string | null; access?: 'read'; remote?: boolean; learn?: boolean } = {}
+  options: { allowMissing?: boolean; base?: string | null; access?: 'read'; remote?: boolean; learn?: boolean;
+    exactProjectRead?: { sessionId: string; binding: ExactProjectBinding; project: { virtual: string; real: string } } } = {}
 ): Promise<Resolved> {
   // The user's own Skill folders are served only to read tools, and never become a workspace.
   if (isUserSkillVirtualPath(requested)) {
@@ -1607,6 +1656,29 @@ export async function resolveIn(
   // away first. Doing that join here is how a relative patch path could climb out of the
   // workspace: `posix.normalize('/root/a/../../elsewhere')` is a perfectly clean-looking
   // `/elsewhere`, and nothing downstream can tell it apart from a path that was always that.
+  // Grouped evidence only reads absolute descendants of the current exact
+  // project, never a related folder. Resolve that binding once, rather than
+  // discovering the same project through workspace AND Project Lock. Do not
+  // reuse a path/canonicalization result across calls or bypass managed leases.
+  const exact = options.exactProjectRead;
+  const caller = currentCall();
+  if (exact && caller && options.access === 'read' && options.learn === false &&
+      !options.allowMissing && !options.remote && isAbsoluteVirtualPath(requested) &&
+      (requested === exact.project.virtual || requested.startsWith(exact.project.virtual + '/'))) {
+    await ensureWorkerProjectForCall(caller);
+    if (!managedWorkerIsolationRequired(caller.caller)) {
+      if (caller.caller.sessionId !== exact.sessionId || caller.caller.conversationId !== exact.binding.conversationId)
+        throw new SandboxError('EVIDENCE_SCOPE_CHANGED: caller changed.');
+      const project = exact.project;
+      const fence = await assertExactLocalProjectBinding(exact.sessionId, exact.binding, project.real);
+      const alias = await resolveLinkedSkillAlias(roots, requested, { base: project.virtual });
+      const resolved = alias ?? await resolvePath(roots, requested, { base: project.virtual });
+      await assertExactProjectBindingFence(exact.sessionId, exact.binding, fence);
+      if (managedWorkerIsolationRequired(caller.caller) || resolved.root.remote || !isPathInsideDir(resolved.real, project.real))
+        throw new SandboxError('EVIDENCE_SCOPE_CHANGED: path outside bound project.');
+      return resolved;
+    }
+  }
   const workspace = await validatedWorkspace();
   // Project Lock narrows the approved folders to this chat's project: writes inside it (or the
   // worker's own checkout), reads there and in its related folders. Decided before resolving so a
@@ -1779,7 +1851,7 @@ export interface SurfaceRegistrar {
   /** Names actually registered on this server, in registration order. */
   registered(): string[];
   /** Same registered handler/schema, with a fresh child recording context and inherited proof. */
-  invokeNested(name: string, args: unknown, parent: CallContext): Promise<ToolResult>;
+  invokeNested(name: string, args: unknown, parent: CallContext, signal?: AbortSignal): Promise<ToolResult>;
   descriptions(): Array<{ name: string; description: string }>;
 }
 
@@ -1809,11 +1881,11 @@ export function createRegistrar(server: McpServer | null, ctx: ToolContext, surf
     findExposed,
     registered: () => [...names],
     descriptions: () => [...handlers].map(([name, entry]) => ({ name, description: entry.description })),
-    invokeNested(name, args, parent) {
+    invokeNested(name, args, parent, signal) {
       return dispatch(name, args, parent.caller.transportKey, parent.caller.requestId, surface, async () => {
         const entry = handlers.get(name);
         return entry ? entry.run(args) : fail('UNKNOWN_TOOL: this tool is not available on this connector.');
-      }, parent);
+      }, parent, null, signal);
     },
     register(name, config, unchecked) {
       names.push(name);

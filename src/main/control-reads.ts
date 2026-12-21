@@ -25,7 +25,7 @@ import { getChatModels } from './chat-models.js';
 import { probeAgyStatus } from './agy.js';
 import { getLog, logWarn } from './logger.js';
 import { redactSecretText } from './redaction.js';
-import { deliveryProof, listInputs } from './session/input.js';
+import { deliveryProof, inputLifecycleStage, listInputs } from './session/input.js';
 import type { InputEntry } from './session/input.js';
 import { readSession, readSessionEvents, readSessionList, sessionListCursorSchema } from './session/read-model.js';
 
@@ -137,7 +137,7 @@ const EVENT_KINDS: Record<SessionEventKind, true> = {
 };
 /** `decision` rows are the planner's internal work and are never listed. */
 const INPUT_STATES: Record<Exclude<InputEntry['state'], 'decision'>, true> = {
-  queued: true, browser: true, tool: true, sent: true, cancelled: true, failed: true
+  queued: true, browser: true, tool: true, sent: true, unconfirmed: true, cancelled: true, failed: true
 };
 const LOG_LEVELS: Record<LogEntry['level'], true> = { info: true, warn: true, error: true };
 
@@ -433,6 +433,7 @@ export function projectInput(entry: InputEntry): ControlApiInput {
     state: entry.state,
     // What the row proves about delivery, from the one owner of that rule.
     delivery: deliveryProof(entry),
+    lifecycle: inputLifecycleStage(entry),
     mode: entry.mode,
     transportIntent: entry.transportIntent ?? null,
     // Filed by the app itself (a recovery pickup or an automatic follow-up), not typed by anyone.
@@ -446,6 +447,8 @@ export function projectInput(entry: InputEntry): ControlApiInput {
     sendAuthorizedAt: entry.sendAuthorizedAt ?? null,
     requiresAuthorization: entry.requiresAuthorization === true,
     cancelledByUser: entry.cancelledByUser === true,
+    cancelledAt: entry.cancelledAt ?? null,
+    cancellationReason: entry.cancellationReason ?? null,
     queueOrder: entry.queueOrder ?? null,
     model: entry.model,
     reasoningEffort: entry.reasoningEffort,

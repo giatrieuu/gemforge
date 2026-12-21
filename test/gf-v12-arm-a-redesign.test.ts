@@ -414,7 +414,7 @@ describe('GemForge candidate-v12 (Arm A Minimal Single-Owner Redesign)', () => {
     expect(emptyMemory).toContain('Add File: /memory/MEMORY.md');
     const primeDedup = await fixture.hook().withGeminiMcpBootstrapForTest(opening, 'canary-b-prime', () => true, { scope: 'prime' }, 64_000);
     expect(primeDedup).not.toBeNull();
-    expect(primeDedup).toContain('## Local CoS MCP tools (cos-mcp v1)\nAvailable tools (JSON):\n');
+    expect(primeDedup).toContain('## Local GemForge MCP tools (cos-mcp v1)\nAvailable tools (JSON):\n');
     expect(primeDedup.length).toBeLessThan(12279);
     const catalog = JSON.parse(primeDedup.split('Available tools (JSON):\n')[1]);
     expect(catalog.map((row: any) => [row.surface, row.name])).toEqual(rows.map(row => [row.surface, row.tool.name]));
@@ -676,7 +676,7 @@ describe('GemForge candidate-v12 (Arm A Minimal Single-Owner Redesign)', () => {
     const primeFull = await bootFixture.hook().withGeminiMcpBootstrapForTest(withoutProtocol, 'k-prime', () => true, { scope: 'prime' }, 64_000);
     const workerFull = await bootFixture.hook().withGeminiMcpBootstrapForTest(withProtocol, 'k-worker', () => true, null, 64_000);
 
-    expect(primeDedup).toContain('## Local CoS MCP tools (cos-mcp v1)\nAvailable tools (JSON):\n');
+    expect(primeDedup).toContain('## Local GemForge MCP tools (cos-mcp v1)\nAvailable tools (JSON):\n');
     expect(primeDedup).not.toContain('Preferred request format');
     expect(workerFull).toContain('Preferred request format');
     expect(primeFull).toContain('Preferred request format');

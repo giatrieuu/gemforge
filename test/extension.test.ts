@@ -12,6 +12,8 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { FakeStorageArea, response, loadWorker, type WorkerHarness } from './extension-worker-fixture.js';
+
 const { APP_VERSION, BRIDGE_PROTOCOL } = await import('../src/main/version.js');
 
 let domSource = '';
@@ -474,412 +476,6 @@ describe('background provider route parsing', () => {
 });
 
 // --------------------------------------------------------------- service worker
-
-class FakeStorageArea {
-  data: Record<string, unknown>;
-  /** Optional quota used to make writes fail the way Chrome does. */
-  maxBytes: number | null = null;
-  /** Deterministic transient write failure seam for durability/restart regressions. */
-  failNextSets = 0;
-  /**
-   * Optional read latency, in milliseconds.
-   *
-   * Chrome answers a read from another process, so a read is not instant and two readers
-   * do not advance in lockstep. The snapshot is still taken when the read is *issued* —
-   * that is the whole point of modelling it: a read issued before someone else's write
-   * can be answered after it, and then it carries stale data into live state.
-   */
-  lagMs = 0;
-  /** Per-write completion delay; the snapshot is taken before waiting, like an async IPC write. */
-  setDelays: number[] = [];
-  private setCount = 0;
-
-  constructor(initial: Record<string, unknown> = {}) {
-    this.data = structuredClone(initial);
-  }
-
-  async get(keys: string[] | string): Promise<Record<string, unknown>> {
-    const wanted = Array.isArray(keys) ? keys : [keys];
-    const snapshot = Object.fromEntries(
-      wanted.filter((key) => key in this.data).map((key) => [key, structuredClone(this.data[key])])
-    );
-    if (this.lagMs > 0) await new Promise((resolve) => setTimeout(resolve, this.lagMs));
-    return snapshot;
-  }
-
-  async set(values: Record<string, unknown>): Promise<void> {
-    if (this.failNextSets > 0) {
-      this.failNextSets--;
-      throw new Error('synthetic storage write failure');
-    }
-    const next = { ...this.data, ...structuredClone(values) };
-    if (this.maxBytes !== null && Buffer.byteLength(JSON.stringify(next), 'utf8') > this.maxBytes) {
-      throw new Error('QUOTA_BYTES exceeded');
-    }
-    const delay = this.setDelays[this.setCount++] ?? 0;
-    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-    this.data = next;
-  }
-
-  async remove(keys: string[] | string): Promise<void> {
-    const next = { ...this.data };
-    for (const key of Array.isArray(keys) ? keys : [keys]) delete next[key];
-    this.data = next;
-  }
-}
-
-interface WorkerHarness {
-  sendPopup(message: Record<string, unknown>): Promise<any>;
-  /** Fires tabs.onUpdated with the tab Chrome passes alongside. */
-  updateTab(tabId: number, changeInfo: { url?: string; status?: string }, tab: Record<string, unknown>): void;
-  send(message: Record<string, unknown>, tabId?: number, documentId?: string, senderUrl?: string): Promise<any>;
-  /** Fires Chrome's real tab-close lifecycle event. */
-  closeTab(tabId: number): Promise<void>;
-  /** Fires only Chrome's navigation-start signal, without inventing a replacement document. */
-  startTabNavigation(tabId: number, url?: string): Promise<void>;
-  /** Completes navigation with no URL, as Chrome does outside granted hosts. */
-  completeTabNavigation(tabId: number): Promise<void>;
-  /** Fires Chrome's tab URL-change lifecycle event. */
-  navigateTab(tabId: number, url: string): Promise<void>;
-  /** Fires the extension install/update lifecycle event. */
-  installed(reason?: string): Promise<void>;
-  startup(): Promise<void>;
-  /** Fires the periodic maintenance alarm this worker schedules for itself. */
-  fireAlarm(name?: string): Promise<void>;
-  focusWindow(windowId: number): Promise<void>;
-  /** Registers the browser document that owns subsequent tab-scoped messages. */
-  registerTab(tabId: number, documentId?: string, senderUrl?: string): Promise<any>;
-  /** Fires Chrome's tab-created lifecycle event, the way opening a link in a new tab does. */
-  createTab(tab: { id: number; url?: string; pendingUrl?: string; autoDiscardable?: boolean }): Promise<void>;
-  tabsCreate: ReturnType<typeof vi.fn>;
-  tabsQuery: ReturnType<typeof vi.fn>;
-  tabsUpdate: ReturnType<typeof vi.fn>;
-  tabsSendMessage: ReturnType<typeof vi.fn>;
-  tabsRemove: ReturnType<typeof vi.fn>;
-  tabsReload: ReturnType<typeof vi.fn>;
-  windowsUpdate: ReturnType<typeof vi.fn>;
-  tabGroupsUpdate: ReturnType<typeof vi.fn>;
-  tabsGroup: ReturnType<typeof vi.fn> | undefined;
-  scriptingExecuteScript: ReturnType<typeof vi.fn>;
-  scriptingInsertCSS: ReturnType<typeof vi.fn>;
-  alarmCreate: ReturnType<typeof vi.fn>;
-  alarmClear: ReturnType<typeof vi.fn>;
-}
-
-function response(status: number, data: unknown) {
-  const body =
-    data && typeof data === 'object' && (data as Record<string, unknown>).app === 'gemforge'
-      ? { bridge: BRIDGE_PROTOCOL, compatible: true, ...structuredClone(data as Record<string, unknown>) }
-      : structuredClone(data);
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    async json() {
-      return structuredClone(body);
-    }
-  };
-}
-
-function loadWorker(options: {
-  local: FakeStorageArea;
-  session: FakeStorageArea;
-  cookies?: { getAllCookieStores(): Promise<any[]>; getAll(filter: unknown): Promise<any[]> };
-  permissions?: { contains(filter: unknown): Promise<boolean> };
-  action?: Record<string, (...args: any[]) => Promise<unknown>>;
-  fetch?: (input: string, init?: Record<string, unknown>) => Promise<ReturnType<typeof response>>;
-  tabsGet?: (tabId: number) => Promise<{ id?: number; url?: string; pendingUrl?: string; status?: string; autoDiscardable?: boolean }>;
-  tabsQuery?: () => Promise<
-    Array<{ id?: number; windowId?: number; url?: string; pendingUrl?: string; status?: string; autoDiscardable?: boolean; active?: boolean; discarded?: boolean; frozen?: boolean }>
-  >;
-  tabsSendMessage?: (tabId: number, message: Record<string, unknown>) => Promise<unknown>;
-  windowsGet?: (windowId: number) => Promise<{ focused?: boolean }>;
-  /** A Chrome debugger API: the worker then keeps background tabs rendering with the real active-tabs.js. */
-  debuggerApi?: Record<string, unknown>;
-  /** Optional real-shape fake for an authenticated, already-paired MV3 socket. */
-  webSocketClass?: unknown;
-  /** Chrome's tab-group API with these groups; omitted, the browser has none. */
-  tabGroups?: Array<{ id: number; windowId: number; title?: string; collapsed?: boolean }>;
-  clock?: { Date?: DateConstructor; setTimeout?: typeof setTimeout; clearTimeout?: typeof clearTimeout };
-  WebSocket?: unknown;
-}): WorkerHarness {
-  let listener: ((message: any, sender: any, sendResponse: (value: any) => void) => boolean) | null = null;
-  const tabRemovedListeners: Array<(tabId: number) => void> = [];
-  const tabCreatedListeners: Array<(tab: { id?: number; url?: string; pendingUrl?: string }) => void> = [];
-  const tabUpdatedListeners: Array<(tabId: number, changeInfo: { url?: string; status?: string }, tab?: Record<string, unknown>) => void> = [];
-  const installedListeners: Array<(details: { reason: string }) => void> = [];
-  const startupListeners: Array<() => void> = [];
-  const alarmListeners: Array<(alarm: { name: string }) => void> = [];
-  const focusListeners: Array<(windowId: number) => void> = [];
-  const knownTabs = new Map<
-    number,
-    { id: number; windowId: number; url?: string; pendingUrl?: string; autoDiscardable?: boolean }
-  >();
-  const tabsCreate = vi.fn(async ({ url, windowId = 7 }: { url?: string; windowId?: number } = {}) => {
-    knownTabs.set(99, { id: 99, windowId, ...(url ? { url } : {}) });
-    return { id: 99, windowId };
-  });
-  const tabsQuery = vi.fn(options.tabsQuery ?? (async () => [...knownTabs.values()]));
-  const tabsUpdate = vi.fn(async (id: number, properties: { autoDiscardable?: boolean } = {}) => {
-    const tab = knownTabs.get(id);
-    if (tab && typeof properties.autoDiscardable === 'boolean') tab.autoDiscardable = properties.autoDiscardable;
-    return { id, windowId: 7, ...properties };
-  });
-  const tabsSendMessage = vi.fn(options.tabsSendMessage ?? (async () => ({ ok: true })));
-  const tabsRemove = vi.fn(async () => undefined);
-  const tabsReload = vi.fn(async () => undefined);
-  const scriptingExecuteScript = vi.fn(async () => []);
-  const scriptingInsertCSS = vi.fn(async () => undefined);
-  const alarmCreate = vi.fn(() => undefined);
-  const alarmClear = vi.fn(async () => true);
-  const windowsUpdate = vi.fn(async () => ({ id: 7 }));
-  const groups = new Map((options.tabGroups ?? []).map(group => [group.id, { title: '', collapsed: false, ...group }]));
-  const tabGroupsUpdate = vi.fn(async (id: number, properties: Record<string, unknown>) => {
-    const group = groups.get(id);
-    if (!group) throw new Error(`No group with id: ${id}.`);
-    Object.assign(group, properties);
-    return { ...group };
-  });
-  const groupApi = options.tabGroups ? {
-    tabGroups: {
-      get: async (id: number) => { const group = groups.get(id); if (!group) throw new Error(`No group with id: ${id}.`); return { ...group }; },
-      update: tabGroupsUpdate,
-      query: async () => [...groups.values()].map(group => ({ ...group }))
-    },
-    group: vi.fn(async (properties: { groupId?: number }) => properties.groupId ?? 999),
-    getLastFocused: async () => ({ id: 7, type: 'normal' }),
-    getAll: async () => [{ id: 7, type: 'normal' }]
-  } : null;
-  const documentNumbers = new Map<number, number>();
-  const currentDocuments = new Map<number, string>();
-  const documentFor = (tabId: number): string => {
-    const current = currentDocuments.get(tabId);
-    if (current) return current;
-    const created = `document-${tabId}-0`;
-    currentDocuments.set(tabId, created);
-    documentNumbers.set(tabId, 0);
-    return created;
-  };
-  const chrome = {
-    cookies: options.cookies,
-    permissions: options.permissions,
-    action: options.action,
-    storage: { local: options.local, session: options.session },
-    runtime: {
-      id: 'abcdefghijklmnopabcdefghijklmnop',
-      getURL: (file: string) => {
-        if (file === 'build-stamp.txt') throw new Error('No packaged stamp in this fixture');
-        return `chrome-extension://abcdefghijklmnopabcdefghijklmnop/${file}`;
-      },
-      getManifest: () => ({ version: '1.6.0' }),
-      onMessage: {
-        addListener(fn: typeof listener) {
-          listener = fn;
-        }
-      },
-      onInstalled: {
-        addListener(fn: (details: { reason: string }) => void) {
-          installedListeners.push(fn);
-        }
-      },
-      onStartup: { addListener(fn: () => void) { startupListeners.push(fn); } }
-    },
-    windows: { update: windowsUpdate, get: options.windowsGet ?? (async () => ({ focused: true })),
-      onFocusChanged: { addListener(fn: (windowId: number) => void) { focusListeners.push(fn); } },
-      ...(groupApi ? { getLastFocused: groupApi.getLastFocused, getAll: groupApi.getAll } : {}) },
-    ...(groupApi ? { tabGroups: groupApi.tabGroups } : {}),
-    scripting: {
-      executeScript: scriptingExecuteScript,
-      insertCSS: scriptingInsertCSS
-    },
-    alarms: {
-      create: alarmCreate,
-      clear: alarmClear,
-      onAlarm: {
-        addListener(fn: (alarm: { name: string }) => void) {
-          alarmListeners.push(fn);
-        }
-      }
-    },
-    tabs: {
-      create: tabsCreate,
-      query: tabsQuery,
-      update: tabsUpdate,
-      get: options.tabsGet ?? vi.fn(async () => {
-        throw new Error('tab state unavailable in this harness');
-      }),
-      sendMessage: tabsSendMessage,
-      ...(groupApi ? { group: groupApi.group } : {}),
-      remove: tabsRemove,
-      reload: tabsReload,
-      onCreated: {
-        addListener(fn: (tab: { id?: number; url?: string; pendingUrl?: string }) => void) {
-          tabCreatedListeners.push(fn);
-        }
-      },
-      onRemoved: {
-        addListener(fn: (tabId: number) => void) {
-          tabRemovedListeners.push(fn);
-        }
-      },
-      onUpdated: {
-        addListener(fn: (tabId: number, changeInfo: { url?: string; status?: string }, tab?: Record<string, unknown>) => void) {
-          tabUpdatedListeners.push(fn);
-        }
-      }
-    }
-  };
-  const fetch = options.fetch ?? (async () => response(503, {}));
-  // This legacy VM harness exercises non-debugger hosts. The real MV3 entry fixture
-  // separately loads the unchanged module graph and verifies browser registration.
-  if (options.debuggerApi) (chrome as Record<string, unknown>).debugger = options.debuggerApi;
-  const activeTabsSource = options.debuggerApi ? readFileSync('extension/active-tabs.js', 'utf8').replace('export function', 'function') : '';
-  vm.runInNewContext(activeTabsSource + backgroundSource.replace(/^import .*$/gm, ''), {
-    // The browser-control module is imported in the real worker; with a debugger it is asked for one.
-    ...(options.debuggerApi ? { createBrowserControl: () => ({ pump: async () => undefined, event: async () => undefined }) } : {}),
-    ...(options.WebSocket ? { WebSocket: options.WebSocket } : {}),
-    ...(options.clock?.Date ? { Date: options.clock.Date } : {}),
-    chrome,
-    fetch,
-    ...(options.webSocketClass ? { WebSocket: options.webSocketClass } : {}),
-    AbortController,
-    setTimeout: options.clock?.setTimeout ?? setTimeout,
-    clearTimeout: options.clock?.clearTimeout ?? clearTimeout,
-    URL,
-    URLSearchParams,
-    TextEncoder,
-    crypto: globalThis.crypto,
-    console
-  }, { filename: 'background.js' });
-  if (!listener) throw new Error('background.js did not register a message listener');
-
-  return {
-    updateTab: (tabId, changeInfo, tab) => { for (const fn of tabUpdatedListeners) fn(tabId, changeInfo, tab); },
-    sendPopup: message => new Promise(resolve => {
-      listener!(message, { id: chrome.runtime.id, url: chrome.runtime.getURL('popup.html') }, resolve);
-    }),
-    tabsCreate,
-    tabsQuery,
-    tabsUpdate,
-    tabsSendMessage,
-    tabsRemove,
-    tabsReload,
-    windowsUpdate,
-    tabGroupsUpdate,
-    tabsGroup: groupApi?.group,
-    scriptingExecuteScript,
-    scriptingInsertCSS,
-    alarmCreate,
-    alarmClear,
-    async fireAlarm(name = 'clf-bridge-drain') {
-      for (const fn of alarmListeners) fn({ name });
-      for (let turn = 0; turn < 12; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0));
-    },
-    async focusWindow(windowId: number) {
-      for (const fn of focusListeners) fn(windowId);
-      await new Promise(resolve => setTimeout(resolve, 0));
-    },
-    async startup() {
-      for (const fn of startupListeners) fn();
-      for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0));
-    },
-    async installed(reason = 'update') {
-      for (const fn of installedListeners) fn({ reason });
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    },
-    async createTab(tab: { id: number; url?: string; pendingUrl?: string; autoDiscardable?: boolean }) {
-      knownTabs.set(tab.id, {
-        id: tab.id,
-        windowId: 7,
-        ...(tab.url ? { url: tab.url } : {}),
-        ...(tab.pendingUrl ? { pendingUrl: tab.pendingUrl } : {}),
-        autoDiscardable: tab.autoDiscardable ?? true
-      });
-      for (const fn of tabCreatedListeners) fn(tab);
-      for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0));
-    },
-    async closeTab(tabId: number) {
-      knownTabs.delete(tabId);
-      for (const fn of tabRemovedListeners) fn(tabId);
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    },
-    async startTabNavigation(tabId: number, url?: string) {
-      for (const fn of tabUpdatedListeners) fn(tabId, { ...(url ? { url } : {}), status: 'loading' });
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    },
-    async completeTabNavigation(tabId: number) {
-      for (const fn of tabUpdatedListeners) fn(tabId, { status: 'complete' });
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    },
-    registerTab(tabId, documentId = documentFor(tabId)) {
-      return new Promise((resolve, reject) => {
-        try {
-          const keep = listener!(
-            { type: 'register_document' },
-            { tab: { id: tabId }, documentId, frameId: 0 },
-            resolve
-          );
-          if (keep !== true) reject(new Error('listener did not keep the response channel open'));
-        } catch (err) {
-          reject(err);
-        }
-      });
-    },
-    async navigateTab(tabId: number, url: string) {
-      knownTabs.set(tabId, { id: tabId, windowId: 7, url });
-      const chatGpt = /^https:\/\/(?:chatgpt\.com|chat\.openai\.com)(?:\/|$)/i.test(url);
-      for (const fn of tabUpdatedListeners) fn(tabId, { url, ...(chatGpt ? { status: 'loading' } : {}) });
-      let newDocument: string | null = null;
-      if (chatGpt) {
-        const next = (documentNumbers.get(tabId) ?? 0) + 1;
-        documentNumbers.set(tabId, next);
-        newDocument = `document-${tabId}-${next}`;
-        currentDocuments.set(tabId, newDocument);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      // Static content injection registers the new ChatGPT document before its normal page
-      // traffic. Model that handshake here rather than letting a later bind implicitly clear
-      // a terminal lease.
-      if (newDocument) {
-        await new Promise((resolve, reject) => {
-          try {
-            const keep = listener!(
-              { type: 'register_document' },
-              { tab: { id: tabId }, documentId: newDocument, frameId: 0 },
-              resolve
-            );
-            if (keep !== true) reject(new Error('listener did not keep the response channel open'));
-          } catch (err) {
-            reject(err);
-          }
-        });
-      }
-    },
-    send(message, tabId = 1, documentId = documentFor(tabId), senderUrl) {
-      if (message.type === 'bind' && typeof message.conversationId === 'string') {
-        knownTabs.set(tabId, {
-          ...knownTabs.get(tabId),
-          id: tabId,
-          windowId: 7,
-          url: `https://chatgpt.com/c/${message.conversationId}`,
-          autoDiscardable: knownTabs.get(tabId)?.autoDiscardable ?? true
-        });
-      }
-      return new Promise((resolve, reject) => {
-        try {
-          const keep = listener!(message, { tab: { id: tabId }, documentId, frameId: 0, url: senderUrl }, resolve);
-          if (keep !== true) reject(new Error('listener did not keep the response channel open'));
-        } catch (err) {
-          reject(err);
-        }
-      });
-    }
-  };
-}
 
 describe('popup-only ChatGPT session transfer', () => {
   const id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
@@ -4800,6 +4396,54 @@ describe('extension revival delivery', () => {
     } finally { releaseTabs(); }
   });
 
+  it.each(['accepted', 'accepted Medium', 'accepted Low', 'lost reply', 'wrong identity', 'window changed'])(
+    'claims an exact MAIN Gemini worker before creating a tab (%s)', async scenario => {
+      const shouldOpen = scenario.startsWith('accepted');
+      const offer = { id: 'fd84d1a9267dd11f', provider: 'gemini', model: scenario === 'accepted Medium' ? 'hydrogen' : 'neon',
+        reasoningEffort: scenario === 'accepted Medium' ? 'medium' : scenario === 'accepted Low' ? 'low' : 'high', active: true, claimRequired: true };
+      let spent = false;
+      let changed = false;
+      let claimCount = 0;
+      const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
+        const path = new URL(input).pathname;
+        if (path === '/hello') return response(200, { app: 'gemforge', paired: true });
+        if (path === '/placement/poll') {
+          const body = JSON.parse(String(init.body || '{}'));
+          if (body.claimPlacement === true) return response(200, { placement: spent ? null : offer });
+          if (body.claimId === offer.id && !spent) {
+            expect(body.windowReady).toBe(true);
+            claimCount++;
+            spent = true;
+            changed = scenario === 'window changed';
+            if (scenario === 'lost reply') return response(503, {});
+            const { claimRequired: _claimRequired, ...accepted } = offer;
+            return response(200, { placement: { ...accepted,
+              id: scenario === 'wrong identity' ? 'wrong-worker' : accepted.id } });
+          }
+          return response(200, { placement: null });
+        }
+        return response(200, {});
+      });
+      const session = geminiSession(73);
+      const worker = loadWorker({ local: new FakeStorageArea(geminiPaired), session, fetch,
+        windowsGet: async () => ({ id: 7, focused: false, type: 'normal',
+          state: changed ? 'minimized' : 'normal',
+          tabs: [{ id: 73, windowId: 7, url: 'https://gemini.google.com/app' }] }),
+        tabsQuery: async () => [] });
+      await worker.fireAlarm();
+      await vi.waitFor(() => expect(claimCount).toBe(1));
+      if (shouldOpen) await vi.waitFor(() => expect(worker.tabsCreate).toHaveBeenCalledOnce());
+      await worker.fireAlarm();
+      expect(claimCount).toBe(1);
+      expect(worker.tabsCreate).toHaveBeenCalledTimes(shouldOpen ? 1 : 0);
+      if (shouldOpen) {
+        expect(worker.tabsCreate).toHaveBeenCalledWith(expect.objectContaining({ windowId: 7, active: true,
+          url: expect.stringContaining(`clf=${offer.id}&model=${offer.model}&reasoning_effort=${offer.reasoningEffort}`) }));
+        expect(session.data.geminiOwnedTabIds).toEqual([73, 99]);
+      }
+      expect(worker.windowsUpdate).not.toHaveBeenCalled();
+    });
+
   it.each(['minimized', 'minimized during reservation'])(
     'does not spend a MAIN Gemini revival opening while its owned window is %s', async pendingState => {
     const marker = { id: 'fd84d1a9267dd11f', conversationId: '4ed8ea873d4856aa' };
@@ -5756,6 +5400,33 @@ describe('extension observation journal', () => {
     expect(journalOf(session)[0]).toMatchObject({ provisional: null, conversationId });
   });
 
+  it('does not block final observations behind a settle wake and rejects a stale wake', async () => {
+    const session = new FakeStorageArea();
+    let releaseWake: (() => void) | undefined;
+    const worker = loadWorker({ local: new FakeStorageArea(), session, clock: {
+      setTimeout: ((fn: (...args: any[]) => void, ms?: number, ...args: any[]) => {
+        if (ms === 17200) { releaseWake = () => fn(...args); return 0; }
+        return setTimeout(fn, ms, ...args);
+      }) as typeof setTimeout
+    } });
+    const tab = 63, doc = 'document-63-0';
+    const conversationId = '497fac43518428b7';
+    expect(await worker.registerTab(tab, doc)).toMatchObject({ ok: true });
+    const waking = worker.send({ type: 'settle_wake', ms: 17200 }, tab, doc);
+    try {
+      await vi.waitFor(() => expect(releaseWake).toBeTypeOf('function'));
+      let result: any;
+      void worker.send({ type: 'events', conversationId, entries: [
+        { conversationId, provider: 'gemini', event: { kind: 'assistant_message', time: 1, turnId: 'fixture-turn', messageId: 'fixture-answer', text: 'Hello', final: true } },
+        { conversationId, provider: 'gemini', event: { kind: 'turn_end', time: 2, turnId: 'fixture-turn', outcome: 'completed' } }
+      ] }, tab, doc).then(value => { result = value; });
+      await vi.waitFor(() => expect(result).toMatchObject({ ok: true, durable: true }), { timeout: 1000 });
+      expect(journalOf(session).map(row => row.event.kind)).toEqual(['assistant_message', 'turn_end']);
+      expect(await worker.registerTab(tab, 'document-63-1')).toMatchObject({ ok: true });
+    } finally { releaseWake?.(); }
+    expect(await waking).toMatchObject({ ok: false });
+  });
+
   it('does not lose an observation when two tabs wake a cold service worker at once', async () => {
     // Chrome shuts the worker down after seconds of idling, so two tabs reporting at the
     // same moment after that is ordinary, not exotic. Both handlers used to walk the cold
@@ -5946,6 +5617,33 @@ describe('extension observation journal', () => {
     expect(drafted).toMatchObject({ ok: true });
     expect(order).toEqual(['/events', '/goal/draft']);
     expect(journalOf(session)).toEqual([]);
+  });
+
+  it('GF102 requests Gemini activity with native Origin on reload and leaves ChatGPT on GET', async () => {
+    const browserId = 'enrolledgeminibrowser01', proof = 'e'.repeat(64);
+    const seen: string[] = [];
+    const worker = loadWorker({
+      local: new FakeStorageArea({ port: 28765, token: 'paired-token', browserId }),
+      session: new FakeStorageArea({ geminiMainGrant: { tier: 'pro', proof, port: 28765, browserId } }),
+      fetch: async (input, init) => {
+        const url = new URL(input);
+        if (url.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
+        if (url.pathname !== '/activity') return response(200, {});
+        const headers = new Headers(init?.headers as HeadersInit);
+        const method = String(init?.method ?? 'GET');
+        seen.push(method);
+        if (headers.has('origin')) return response(403, {});
+        if (url.searchParams.get('goalClient') === '73' &&
+            (method !== 'POST' || headers.get('x-extension-gemini-proof') !== proof))
+          return response(403, { error: 'gemini_main_browser_not_enrolled' });
+        return response(200, { recordedTurnId: 'original', entries: [], stream: [] });
+      }
+    });
+    const id = '3952f0d0b2214b9d';
+    const res = await worker.send({ type: 'activity', conversationId: id, since: 0 }, 73, 'reload', 'https://gemini.google.com/app/' + id);
+    expect(res).toMatchObject({ ok: true, data: { recordedTurnId: 'original' } });
+    await worker.send({ type: 'activity', conversationId: '22222222-3333-4444-5555-666666666666', since: 0 }, 74, 'chat', 'https://chatgpt.com/');
+    expect(seen).toEqual(['POST', 'GET']);
   });
 
   it('carries the browser tab identity through Goal activity, draft and acknowledgement', async () => {
@@ -6788,6 +6486,34 @@ describe('Gemini MCP document custody', () => {
     expect(seen.filter(route => route === '/mcp-bridge/context-delivery')).toEqual(['/mcp-bridge/context-delivery']);
   });
 
+  it('M10b RED: a non-context MCP result cannot acquire Send authority after Main retires its command', async () => {
+    const seen: string[] = [];
+    const fetch = vi.fn(async (input: string) => {
+      const route = new URL(input).pathname;
+      if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
+      seen.push(route);
+      if (route === '/mcp-bridge/result-authority') return response(409, { error: 'invalid_gemini_document_lease' });
+      return response(200, { ok: true });
+    });
+    const local = new FakeStorageArea({ port: 28765, token: 'paired-token' });
+    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch,
+      tabsGet: async id => ({ id, url: 'https://gemini.google.com/app/' + conversationId }) });
+    await worker.registerTab(1, 'm10b-stop-document');
+    const intent = { type: 'gemini_mcp_result_intent', conversationId, agentCommandId: workerCommand, resultTurn: 0 };
+    expect(await worker.send(intent, 1, 'm10b-stop-document')).toMatchObject({ ok: false, error: 'gemini_result_authority_revoked' });
+    expect(seen).toContain('/mcp-bridge/result-authority');
+    expect(await worker.send(intent, 1, 'm10b-stop-document')).toMatchObject({ ok: false, error: 'gemini_result_already_armed' });
+  });
+
+  it('M10b RED: re-registering an older epoch cannot roll back an existing document fence', async () => {
+    const worker = loadWorker({ local: new FakeStorageArea({ port: 28765, token: 'paired-token' }),
+      session: new FakeStorageArea(), tabsGet: async id => ({ id, url: 'https://gemini.google.com/app/' + conversationId }) });
+    const doc = 'm10b-same-document';
+    await worker.registerTab(1, doc);
+    expect(await worker.send({ type: 'register_document', navigationEpoch: 2 }, 1, doc)).toMatchObject({ ok: true });
+    expect(await worker.send({ type: 'register_document', navigationEpoch: 1 }, 1, doc)).toMatchObject({ ok: false, error: 'stale_navigation' });
+  });
+
   it('G2.2 persists final result intent before a revoked scoped grant and prevents retry after reconnect', async () => {
     let scopeAuthorized = false;
     const seen: string[] = [];
@@ -6822,7 +6548,12 @@ describe('Gemini MCP document custody', () => {
     const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
     const session = new FakeStorageArea();
     const tabsGet = async (id: number) => ({ id, url: `https://gemini.google.com/app/${conversationId}` });
-    const original = loadWorker({ local, session, tabsGet });
+    const fetch = async (input: string) => {
+      const route = new URL(input).pathname;
+      if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
+      return route === '/mcp-bridge/result-authority' ? response(200, { ok: true }) : response(404, {});
+    };
+    const original = loadWorker({ local, session, tabsGet, fetch });
     const intent = { type: 'gemini_mcp_result_intent', conversationId, agentCommandId: workerCommand, resultTurn: 0 };
     const originalDocument = 'gemini-original-result-document';
     await original.registerTab(1, originalDocument);
@@ -6835,9 +6566,9 @@ describe('Gemini MCP document custody', () => {
     expect(session.data.geminiMcpResultIntents).toBeUndefined();
 
     // Discard the old grant and all worker memory. storage.session survives only MV3.
-    const mv3 = loadWorker({ local, session, tabsGet });
+    const mv3 = loadWorker({ local, session, tabsGet, fetch });
     expect(await mv3.send(intent, 1, originalDocument)).toMatchObject({ ok: false, error: 'gemini_result_already_armed' });
-    const browser = loadWorker({ local, session: new FakeStorageArea(), tabsGet });
+    const browser = loadWorker({ local, session: new FakeStorageArea(), tabsGet, fetch });
     const replacementDocument = 'gemini-restarted-result-document';
     await browser.registerTab(2, replacementDocument);
     expect(await browser.send({ ...intent, navigationEpoch: 1 }, 2, replacementDocument))
@@ -6883,6 +6614,11 @@ describe('Gemini MCP document custody', () => {
     };
     const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
     const worker = loadWorker({ local, session: new FakeStorageArea(),
+      fetch: async (input: string) => {
+        const route = new URL(input).pathname;
+        if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
+        return route === '/mcp-bridge/result-authority' ? response(200, { ok: true }) : response(404, {});
+      },
       tabsGet: async id => ({ id, url: `https://gemini.google.com/app/${conversationId}` }) });
     await worker.registerTab(1);
     await worker.registerTab(2);
@@ -7032,6 +6768,41 @@ describe('Gemini MCP document custody', () => {
     expect(await receipt).toMatchObject({ ok: true, queued: false, data: { ok: true, geminiPrime: true } });
     expect(bodies).toEqual([{ id: inputId, owner: `1:${documentId}:0`, conversationId, messageId: 'exact-user', provider: 'gemini', source: { tab: 1, documentId, navigationEpoch: 0 } }]);
     expect(local.data.commandAckOutbox).toEqual([]);
+  });
+
+  it('RC12 preserves the complete historical edit receipt across a background restart without granting a tool lease', async () => {
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const documentId = 'gemini-rc12-edit-document';
+    const id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const owner = `1:${documentId}:0`;
+    const old = (n: number) => `gemini-turn-rc12old-${n}:message`;
+    const messageId = 'gemini-turn-rc12new-1:message';
+    const geminiEditReceipt = { replaces: old(9), previousAssistantId: old(2), assistantMessageId: 'gemini-turn-rc12new-2:message',
+      turnId: 'gemini-turn-rc12new-1', branchPath: [old(1), old(2), old(3), old(4)], nativeMessageId: old(1) };
+    const exact = { id, owner, conversationId, messageId, provider: 'gemini', source: { tab: 1, documentId, navigationEpoch: 0 }, geminiEditReceipt };
+    const bodies: unknown[] = [];
+    let ready = false;
+    const fetch = vi.fn(async (url: string, init: Record<string, unknown> = {}) => {
+      const route = new URL(url).pathname;
+      if (route === '/hello') return response(200, { app: 'gemforge', paired: true });
+      if (route === '/input/ack') { bodies.push(JSON.parse(String(init.body))); return ready
+        ? response(200, { ok: true }) : response(503, { error: 'bridge_recovering', retryable: true }); }
+      return response(200, {});
+    });
+    const tabsGet = async (tab: number) => ({ id: tab, url: `https://gemini.google.com/app/${conversationId}` });
+    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch, tabsGet });
+    await worker.registerTab(1, documentId);
+    const receipt = { type: 'desktop_input', id, owner, conversationId, messageId, geminiEditReceipt, ack: true };
+    expect(await worker.send(receipt, 1, documentId)).toMatchObject({ ok: true, queued: true });
+    expect(local.data.commandAckOutbox).toMatchObject([exact]);
+    expect(await worker.send({ ...receipt, geminiEditReceipt: { ...geminiEditReceipt, branchPath: [old(1),old(2)] } }, 1, documentId)).toMatchObject({ ok: false });
+    expect(local.data.commandAckOutbox).toMatchObject([exact]);
+    ready = true;
+    const resumed = loadWorker({ local, session: new FakeStorageArea(), fetch, tabsGet });
+    await resumed.send({ type: 'status' });
+    await expect.poll(() => local.data.commandAckOutbox).toEqual([]);
+    expect(bodies).toEqual([exact, exact]);
+    expect(resumed.tabsCreate).not.toHaveBeenCalled();
   });
 
   it('persists an exact long-text ACK across transient canonical publication failure without granting Prime early', async () => {
@@ -8094,7 +7865,7 @@ describe('provider-aware silent recorder maintenance', () => {
     });
     await maintenance(tabs, 2);
     expect(restore).toHaveBeenCalledTimes(1);
-    expect(restore).toHaveBeenCalledWith(201, expect.any(Function), null, 'gemini');
+    expect(restore).toHaveBeenCalledWith(201, expect.any(Function), null, 'gemini', good);
   });
 
   it('stops on a changed authenticated connection epoch before injecting any recorder', async () => {
@@ -8191,7 +7962,7 @@ describe('provider-aware silent recorder maintenance', () => {
     await run;
     expect(get).toHaveBeenCalledTimes(2);
     expect(restore).toHaveBeenCalledTimes(1);
-    expect(restore).toHaveBeenCalledWith(612, expect.any(Function), null, 'gemini');
+    expect(restore).toHaveBeenCalledWith(612, expect.any(Function), null, 'gemini', tabs[1]);
   });
 
   it('does not reinject a healthy Gemini recorder or perform a historical tool action', async () => {
@@ -8205,7 +7976,7 @@ describe('provider-aware silent recorder maintenance', () => {
       ...timerApis,
       Date: { now: () => 120_000 }, connectionEpoch: 1, token: 'staging-pair', disconnected: false,
       chrome: { tabs: { get: async () => tab }, scripting: { executeScript, insertCSS } },
-      isProviderChatUrl: providerUrl, tabReply, PAGE_RECORDER_VERSION: 23,
+      isProviderChatUrl: providerUrl, tabReply, PAGE_RECORDER_VERSION: 23, errorPageTickets: new Map(),
       forgetErrorPage: async () => undefined
     });
     await maintenance([tab], 1);
@@ -9545,8 +9316,10 @@ it('starts a prioritized authenticated placement poll on every browser wake', ()
   expect(poll).toContain('let ownedWindow = mainGemini ? await verifiedGeminiOwnedWindow() : null;');
   expect(poll).toContain('autoAdoptCleanMainGeminiWindow()');
   expect(poll).toContain('const windowReady = mainGemini && geminiWindowReady(ownedWindow)');
-  expect(poll).toContain('JSON.stringify({ windowReady })');
-  expect(poll).toContain('placeSuccessorChat(reply.data.placement, null)');
+  expect(poll).toContain('JSON.stringify({ windowReady, claimPlacement: true })');
+  expect(poll).toContain('placeSuccessorChat(placement, null)');
+  expect(poll).toContain('JSON.stringify({ windowReady: true, claimId: placement.id })');
+  expect(poll).toContain('serializeMainGeminiPlacement(() => placeMainGeminiWorker(placement, placement.id, null');
   const wake = source.slice(source.indexOf('connection.onmessage ='), source.indexOf('connection.onerror ='));
   expect(wake.indexOf('collectWakePlacement()')).toBeLessThan(wake.indexOf('maintain(true)'));
 });
@@ -9613,6 +9386,119 @@ it('reconnects a closed wake socket with backoff without opening a different Chr
 describe('activity push wakes over /wake', () => {
   const convA = '11111111-1111-4111-8111-111111111111';
   const convB = '22222222-2222-4222-8222-222222222222';
+
+  it('forwards only exact Gemini document visibility to the proof-gated activity route', async () => {
+    const conversationId = '4f8a9b2c1d3e5f60';
+    const browserId = 'bdabbbcccdddeeefff00011122233344';
+    const proof = 'c'.repeat(64);
+    const url = `https://gemini.google.com/app/${conversationId}`;
+    const requests: Array<{ visible: string | null; proof: unknown }> = [];
+    let liveTab: { url: string; status: string; pendingUrl?: string; frozen?: boolean; discarded?: boolean } | null = { url, status: 'complete' };
+    const worker = loadWorker({
+      local: new FakeStorageArea({ port: 28765, token: 'paired-token', browserId }),
+      session: new FakeStorageArea({ geminiMainGrant: { tier: 'pro', proof, port: 28765, browserId } }),
+      tabsGet: async (id) => {
+        if (!liveTab) throw new Error('tab gone');
+        return { id, ...liveTab };
+      },
+      fetch: async (input, init) => {
+        const requested = new URL(input);
+        if (requested.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
+        if (requested.pathname === '/activity') {
+          requests.push({ visible: requested.searchParams.get('visible'), proof: (init?.headers as Record<string, unknown>)?.['x-extension-gemini-proof'] });
+        }
+        return response(200, { inputs: [], commands: [] });
+      }
+    });
+    await worker.registerTab(10, 'gemini-doc');
+    const activity = { type: 'activity', conversationId, since: 0 };
+    for (const visible of [false, true, '1', undefined]) {
+      expect(await worker.send({ ...activity, visible }, 10, 'gemini-doc', url)).toMatchObject({ ok: true });
+    }
+    expect(await worker.send({ ...activity, visible: true }, 10, 'gemini-doc', 'https://gemini.google.com/app/1111111111111111')).toMatchObject({ ok: true });
+    expect(requests).toEqual(['0', '1', null, null, null].map(visible => ({ visible, proof })));
+    // Chrome may already have changed the tab while its onUpdated event is queued
+    // behind this activity. The still-owned sender URL alone cannot prove visibility.
+    for (const stale of [
+      { url, status: 'loading' },
+      { url, status: 'complete', frozen: true },
+      { url, status: 'complete', discarded: true },
+      { url, status: 'complete', pendingUrl: url },
+      { url: `https://chatgpt.com/c/${conversationId}`, status: 'complete' },
+      { url: 'https://gemini.google.com/app/1111111111111111', status: 'complete' },
+      null
+    ]) {
+      liveTab = stale;
+      const before = requests.length;
+      expect(await worker.send({ ...activity, visible: true }, 10, 'gemini-doc', url)).toMatchObject({ ok: true });
+      expect(requests.slice(before)).toEqual([{ visible: null, proof }]);
+    }
+    liveTab = { url, status: 'complete' };
+    expect(await worker.send({ ...activity, visible: true }, 10, 'gemini-doc', url)).toMatchObject({ ok: true });
+    expect(requests.at(-1)).toEqual({ visible: '1', proof });
+  });
+
+  it('routes a native Gemini barrier wake to the exact tab and forwards its activity and claim with the enrolled proof', async () => {
+    const conversationId = '4f8a9b2c1d3e5f60';
+    const browserId = 'bdabbbcccdddeeefff00011122233344';
+    const proof = 'c'.repeat(64);
+    const url = `https://gemini.google.com/app/${conversationId}`;
+    const tabs = [{ id: 10, url, status: 'complete' }, { id: 20, url: 'https://gemini.google.com/app/1111111111111111', status: 'complete' }];
+    const pendingMcpBarrier = { barrierId: 'wait-proof', phase: 'result_ready', agentCommandId: 'input-id' };
+    const sockets: any[] = [];
+    class FakeSocket {
+      readyState = 1;
+      onopen?: () => void;
+      onmessage?: (event: { data: string }) => void;
+      onclose?: () => void;
+      send = vi.fn();
+      constructor(public url: string) {
+        sockets.push(this);
+        void Promise.resolve().then(() => this.onopen?.());
+      }
+      close() { this.readyState = 3; this.onclose?.(); }
+    }
+    const requests: Array<{ path: string; query: string; proof: unknown; body: unknown }> = [];
+    let ready = false;
+    const worker = loadWorker({
+      local: new FakeStorageArea({ port: 28765, token: 'paired-token', browserId }),
+      session: new FakeStorageArea({ geminiMainGrant: { tier: 'pro', proof, port: 28765, browserId } }),
+      tabsQuery: async () => tabs,
+      tabsGet: async (id) => tabs.find(tab => tab.id === id)!,
+      WebSocket: FakeSocket,
+      fetch: async (input, init) => {
+        const requested = new URL(input);
+        const headers = (init?.headers ?? {}) as Record<string, unknown>;
+        requests.push({ path: requested.pathname, query: requested.search, proof: headers['x-extension-gemini-proof'],
+          body: init?.body ? JSON.parse(String(init.body)) : undefined });
+        if (requested.pathname === '/hello') return response(200, { app: 'gemforge', paired: true });
+        if (requested.pathname === '/activity') return response(200, ready ? { pendingMcpBarrier } : {});
+        if (requested.pathname === '/mcp-bridge/barrier/claim') return response(200, { ok: true, barrierId: pendingMcpBarrier.barrierId });
+        return response(200, { inputs: [], commands: [] });
+      }
+    });
+    await worker.registerTab(10, 'gemini-doc');
+    const before = await worker.send({ type: 'activity', conversationId, since: 0 }, 10, 'gemini-doc', url);
+    expect(before.data.pendingMcpBarrier).toBeUndefined();
+    await vi.waitFor(() => expect(sockets.at(-1)?.send).toHaveBeenCalledWith('paired-token'));
+    worker.tabsSendMessage.mockClear();
+    ready = true;
+    sockets.at(-1).onmessage({ data: `activity:${conversationId}` });
+    await vi.waitFor(() => expect(worker.tabsSendMessage).toHaveBeenCalledWith(10, { type: 'clf-activity-wake', conversationId }));
+    expect(worker.tabsSendMessage).not.toHaveBeenCalledWith(20, expect.anything());
+    const activity = await worker.send({ type: 'activity', conversationId, since: 0 }, 10, 'gemini-doc', url);
+    expect(activity).toMatchObject({ ok: true, data: { pendingMcpBarrier } });
+    const latest = requests.filter(request => request.path === '/activity').at(-1)!;
+    expect(new URLSearchParams(latest.query).get('conversationId')).toBe(conversationId);
+    expect(new URLSearchParams(latest.query).get('goalClient')).toBe('10');
+    expect(latest.proof).toBe(proof);
+    const claim = await worker.send({ type: 'mcp_barrier_claim', conversationId, barrierId: pendingMcpBarrier.barrierId }, 10, 'gemini-doc', url);
+    expect(claim).toMatchObject({ ok: true, data: { ok: true, barrierId: pendingMcpBarrier.barrierId } });
+    expect(requests.filter(request => request.path === '/mcp-bridge/barrier/claim')).toEqual([
+      { path: '/mcp-bridge/barrier/claim', query: '', proof, body: { conversationId, barrierId: pendingMcpBarrier.barrierId,
+        source: { tab: 10, documentId: 'gemini-doc', navigationEpoch: 0 } } }
+    ]);
+  });
 
   it('forwards targeted activity wakes only to matching bound tabs and global wakes to all known tabs', async () => {
     const sockets: any[] = [];

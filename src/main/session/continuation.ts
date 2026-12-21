@@ -1485,6 +1485,7 @@ export async function openLocalHistoryResumeNow(
   const handoff = await capture(entry.token, '', async (current) => (await synthesizeLocalHistoryBrief(sessionId, {
     reason,
     maxChars: options.maxChars,
+    ...(current.provider ?? options.targetProvider ? { targetProvider: current.provider ?? options.targetProvider } : {}),
     ...(current.targetSlotId ? { targetSlotId: current.targetSlotId } : {}),
     continuation: { token: current.token, sourceConversationId: current.from, sourceTurnId: current.sourceTurnId }
   })).handoff);

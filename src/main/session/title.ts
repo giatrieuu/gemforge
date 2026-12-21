@@ -1,7 +1,7 @@
 import type { SessionEvent, SessionSummary } from '../../shared/session.js';
 import { userPromptText } from '../../shared/user-prompt.js';
 
-const contextPrefix = /^\s*(?:\[\[CLF-(?:HANDOFF|RESUME):[A-Za-z0-9_-]{16,64}\]\]\s*)?\[\[COS_CONTEXT:\d{1,6}\]\]/;
+const contextPrefix = /^\s*(?:\[\[CLF-(?:HANDOFF|RESUME):[A-Za-z0-9_-]{16,64}\]\]\s*)?\[\[(?:GF|COS)_CONTEXT:\d{1,6}\]\]/;
 
 const TITLE_MAX = 80;
 
@@ -25,7 +25,8 @@ export function userTitle(text: string, authoredText?: string): string {
 }
 
 export function legacyContextTitle(summary: SessionSummary): boolean {
-  return !summary.titleSource && contextPrefix.test(summary.title) && (!summary.origin || summary.origin.kind === 'desktop');
+  return summary.titleSource !== 'manual' && contextPrefix.test(summary.title) &&
+    (!summary.origin || summary.origin.kind === 'desktop');
 }
 
 /**
@@ -106,10 +107,19 @@ export function refreshUserTitle(summary: SessionSummary, events: Iterable<Sessi
   // A project page title never was the chat's name, whatever build stored it; only a title the
   // user typed is kept.
   if ((summary.titleSource === 'provider' && !replaceable) || (!automaticTitle(summary, first) && !(projectPage && summary.titleSource !== 'manual'))) return false;
-  const authored = first ? userTitle(first.message.text, first.authoredText ?? (!first.inputId ? first.message.text : undefined)) : '';
+  // Desktop openings may be observed before the exact outbox receipt arrives.
+  // Gemini collapses the transport frame in its DOM, making that temporary row
+  // unreadable as authored text. Do not replace the already known local title
+  // with internal instructions; this is presentation only, never Send proof.
+  const observedDesktopFrame = summary.origin?.kind === 'desktop' && first?.authoredText === undefined &&
+    first !== undefined && contextPrefix.test(first.message.text) &&
+    (!first.inputId || userPromptText(first.message.text) === null);
+  const authored = first && !observedDesktopFrame
+    ? userTitle(first.message.text, first.authoredText ?? (!first.inputId ? first.message.text : undefined)) : '';
+  if (observedDesktopFrame && !legacyContextTitle(summary)) return false;
   // Without a readable request, a provider title is still better than a placeholder.
-  if (!authored && summary.titleSource === 'provider') return false;
-  const title = authored || 'ChatGPT session';
+  if (!authored && summary.titleSource === 'provider' && !legacyContextTitle(summary)) return false;
+  const title = authored || (summary.provider === 'gemini' ? 'Gemini session' : 'ChatGPT session');
   const changed = summary.title !== title || summary.titleSource !== 'fallback';
   summary.title = title;
   summary.titleSource = 'fallback';

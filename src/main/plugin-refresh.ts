@@ -252,6 +252,10 @@ export async function enrolledPluginSurfaces(): Promise<PluginSurface[]> {
   catch { return []; }
 }
 export function pluginRefreshPublications(): PluginPublication[] { return structuredClone([...publications.values()].filter(publication => currentPublication(publication.surface) === publication)); }
+/** Scoped Core publication only: never a claim of a live grant or per-chat visibility. */
+export function coreAgentsPublished(): boolean | undefined {
+  return currentPublication('core')?.tools.some(tool => tool.name === 'agents');
+}
 export function pluginRefreshSchemaIds(): Partial<Record<PluginSurface, string>> {
   const out: Partial<Record<PluginSurface, string>> = {};
   for (const publication of publications.values()) {

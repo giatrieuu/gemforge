@@ -2847,6 +2847,32 @@ describe('branch in new chat (#482)', () => {
   const branch = (overrides: Record<string, unknown> = {}) => ({ sessionId, conversationId: source, messageId: reply, ...overrides });
   beforeEach(() => { binding.conversationId = source; });
 
+  it.each(['gemini', 'agy'] as const)('GF-08B: an omitted provider on a ChatGPT branch never inherits the %s default', async other => {
+    binding.newChatProvider = other;
+    const entry = await enqueueInput(input({ sessionId: null, branch: branch() }));
+    expect(entry.provider).toBe('chatgpt');
+    expect((await pendingBrowserInputs()).find(row => row.id === entry.id)).toMatchObject({
+      provider: 'chatgpt', branch: { conversationId: source, messageId: reply }
+    });
+    await expect(enqueueInput(input({ id: entry.id, sessionId: null, branch: branch(), provider: other }))).rejects.toThrow(/branch|different input/i);
+    expect((await listInputs()).map(row => row.provider)).toEqual(['chatgpt']);
+  });
+
+  it.each(['gemini', 'agy'] as const)('GF-08B: rejects a %s destination or source before creating a branch', async other => {
+    await expect(enqueueInput(input({ sessionId: null, provider: other, branch: branch() }))).rejects.toThrow(/branch/i);
+    binding.sessionProvider = other;
+    await expect(enqueueInput(input({ sessionId: null, provider: 'chatgpt', branch: branch() }))).rejects.toThrow(/branch/i);
+    expect(await listInputs()).toEqual([]);
+    expect(openings.size).toBe(0);
+  });
+
+  it('GF-08B: a legacy mismatched branch cannot be claimed as a new ChatGPT retry or rewritten', async () => {
+    const request = input({ sessionId: null, provider: 'gemini', branch: branch() });
+    await seedLegacyInput(request);
+    await expect(enqueueInput({ ...request, provider: 'chatgpt' })).rejects.toThrow(/branch|different input/i);
+    expect((await listInputs()).map(row => [row.id, row.provider])).toEqual([[request.id, 'gemini']]);
+  });
+
   it('opens a new chat whose session remembers the exact reply it branched from', async () => {
     const entry = await enqueueInput(input({ sessionId: null, branch: branch() }));
     expect(entry).toMatchObject({ opening: true, sessionId: entry.id, conversationId: null, branch: branch() });

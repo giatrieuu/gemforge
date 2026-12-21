@@ -30,7 +30,8 @@ export function noticeText(answer: string | null): string {
 
 export interface TurnNotifierDeps {
   getSession(id: string): Promise<SessionSummary | null>;
-  lastAnswer(sessionId: string): Promise<string | null>;
+  /** Null means the exact ended turn has no durable final, not an empty final. */
+  lastAnswer(sessionId: string, conversationId: string, endAt: number): Promise<string | null>;
   enabled(): boolean;
   focused(): boolean;
   automated(conversationId: string): boolean;
@@ -56,26 +57,37 @@ export function createTurnNotifier(deps: TurnNotifierDeps) {
         if (!session) continue;
         const end = session.lastTurnEndAt ?? 0;
         const previous = seen.get(id);
-        seen.set(id, Math.max(end, previous ?? 0));
         // A chat first seen now was created after startup; its first end is still news.
         if (end <= (previous ?? 0) || !end) continue;
-        if (session.lastTurnOutcome !== 'completed' || session.activeTurnId) continue;
-        if (session.origin?.kind === 'worker' || session.origin?.kind === 'helper') continue;
-        if (session.conversationId && deps.automated(session.conversationId)) continue;
-        const desktop = deps.enabled() && !deps.focused() && !deps.recentlyNotified(id);
-        if (!desktop && !deps.phone) continue;
-        const answer = await deps.lastAnswer(id).catch(() => null);
+        const consume = () => seen.set(id, Math.max(end, seen.get(id) ?? 0));
+        if (session.lastTurnOutcome !== 'completed' || session.activeTurnId || !session.conversationId ||
+            session.origin?.kind === 'worker' || session.origin?.kind === 'helper' || deps.automated(session.conversationId)) {
+          consume(); continue;
+        }
+        const canNotifyDesktop = () => deps.enabled() && !deps.focused() && !deps.recentlyNotified(id);
+        if (!canNotifyDesktop() && !deps.phone) { consume(); continue; }
+        const answer = await deps.lastAnswer(id, session.conversationId, end).catch(() => null);
+        // Leave a completed end pending so a later committed final can notify once.
+        if (answer === null) continue;
         // A native message containing a tool request is an intermediate turn,
         // not the Prime's completed answer. Do not emit a sound, phone or OS
         // completion notice while the actual tool/result chain is outstanding.
-        if (session.provider === 'gemini' && answer !== null && isGeminiToolRequest(answer)) continue;
+        if (session.provider === 'gemini' && isGeminiToolRequest(answer)) continue;
+        const started = deps.phone ? await deps.turnStartedAt?.(id).catch(() => null) ?? null : null;
+        const current = await deps.getSession(id).catch(() => null);
+        if (!current || current.conversationId !== session.conversationId || current.activeTurnId ||
+            current.lastTurnOutcome !== 'completed' || current.lastTurnEndAt !== end ||
+            current.nativeQuestion?.messageId !== session.nativeQuestion?.messageId ||
+            current.userMessages !== session.userMessages || current.events !== session.events ||
+            current.updatedAt !== session.updatedAt || (seen.get(id) ?? 0) >= end) continue;
+        consume();
+        if (deps.automated(session.conversationId)) continue;
         const body = noticeText(answer);
         if (deps.phone) {
-          const started = await deps.turnStartedAt?.(id).catch(() => null) ?? null;
           deps.phone({ sessionId: id, chatTitle: session.title || 'GemForge', conversationId: session.conversationId ?? null,
             ...(started !== null && started <= end ? { workedMs: end - started } : {}), detail: body });
         }
-        if (desktop) deps.show(session.title || 'GemForge', body, id);
+        if (canNotifyDesktop()) deps.show(session.title || 'GemForge', body, id);
       }
     }
   };

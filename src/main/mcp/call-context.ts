@@ -78,6 +78,8 @@ export interface CallCaller {
 }
 
 export interface CallContext {
+  /** Request-local grouped evidence; never serialized or accepted from model arguments. */
+  projectEvidence?: { wire: string; validate: () => Promise<void>; commit: () => void };
   /** Actual local file resolved by one complete successful log read. */
   contextReadPath?: string;
   /** Set only if the tool's complete output actually passed the live shield. */
@@ -126,6 +128,10 @@ export interface CallContext {
   interruptController?: AbortController;
   /** Monotonic abort generation at call admission for late-attribution races. */
   abortEpoch?: number;
+  /** True only for nested child tool calls spawned inside a parent `exec` call. */
+  isNestedChild?: true;
+  /** Parent `exec` requestId preserved for attribution while isolating child lifecycle state. */
+  nestedParentRequestId?: string;
   /**
    * An agent whose chat this call would identify, if the recorder can place the call.
    *
@@ -144,6 +150,8 @@ export interface CallContext {
   durableBarrierDirective?: DurableWaitBarrierDirective | null;
   /** Proactive error slices attached to an exec_command result; ReadLedger updates ONLY after delivery_confirmed. */
   proactiveErrorSlices?: ProactiveErrorSliceDelivery[];
+  /** Turn metadata recorded when a hidden-workflow ChatGPT worker finish resolves via proven turn context. */
+  provenWorkerTurnFinish?: { conversationId: string; turnId: string };
 }
 
 export type DurableWaitBarrierMode = 'any' | 'all_targets' | 'all_terminal';
@@ -154,6 +162,8 @@ export interface DurableWaitBarrierDirective {
   mode: DurableWaitBarrierMode;
   targets: string[];
   timeoutMs: number;
+  /** Absolute wait deadline, measured before the synchronous fast path. */
+  deadlineAt: number;
   coalesceMs: number;
   urgentPreempt: boolean;
   /** Summary text of the already-committed spawn/message prefix before waiting. */

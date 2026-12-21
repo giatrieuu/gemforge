@@ -41,6 +41,10 @@ export type CodeModeOptions = {
   surface?: import('./surfaces.js').SurfaceId;
   allowedTools?: ReadonlySet<string> | readonly string[];
   signal?: AbortSignal;
+  /** Optional bounded wait (ms) for already-dispatched child calls to drain before exec returns. */
+  drainPendingMs?: number;
+  /** Propagate abort to cancelable in-flight child calls when exec stops early (e.g. read-only Gemini Prime exec). */
+  abortChildrenOnStop?: boolean;
   onStepStart?: (step: CodeModeStepRecord) => Promise<void> | void;
   onStepEnd?: (step: CodeModeStepRecord) => Promise<void> | void;
   stepJournal?: CodeModeStepJournal;
@@ -246,7 +250,7 @@ function isAbortError(err: unknown): boolean {
  * Accepted child operations retain their dispatcher lifetime after interpreter termination;
  * this owner never pretends a filesystem/process action rolled back. */
 export async function runCodeMode(
-  code: string, tools: CodeModeTool[], invoke: (name: string, args: unknown) => Promise<ToolResult>,
+  code: string, tools: CodeModeTool[], invoke: (name: string, args: unknown, childSignal?: AbortSignal) => Promise<ToolResult>,
   limits: { [Key in keyof typeof CODE_MODE_LIMITS]: number } = CODE_MODE_LIMITS,
   options: CodeModeOptions = {}
 ): Promise<ToolResult> {
@@ -277,6 +281,10 @@ export async function runCodeMode(
   const effectiveTools = allowedTools ? tools.filter(tool => allowedTools.has(tool.name)) : tools;
   const allowed = new Set(effectiveTools.map(tool => tool.name));
   const invokeBound = AsyncResource.bind(invoke);
+  const childAbort = new AbortController();
+  const drainPendingMs = typeof options.drainPendingMs === 'number' && Number.isFinite(options.drainPendingMs) && options.drainPendingMs > 0
+    ? Math.min(5_000, Math.floor(options.drainPendingMs))
+    : 0;
 
   const noteJournalFailure = (phase: 'start' | 'end', step: CodeModeStepRecord, err: unknown): void => {
     const msg = err instanceof Error ? err.message : String(err ?? 'journal_write_failed');
@@ -333,10 +341,16 @@ export async function runCodeMode(
           mustTerminate = true;
           void worker?.terminate();
         }
+        if ((reason === 'ABORTED' || (reason !== null && options.abortChildrenOnStop === true)) && !childAbort.signal.aborted) {
+          childAbort.abort();
+        }
         resolve(reason);
       };
       const timer = setTimeout(() => finish('TIME_LIMIT', false), limits.wallMs);
-      const onAbort = () => finish('ABORTED', false);
+      const onAbort = () => {
+        if (!childAbort.signal.aborted) childAbort.abort();
+        finish('ABORTED', false);
+      };
       if (options.signal) {
         if (options.signal.aborted) { finish('ABORTED', false); return; }
         options.signal.addEventListener('abort', onAbort, { once: true });
@@ -419,11 +433,11 @@ export async function runCodeMode(
           dispatchedSeqs.add(step.seq);
           let result: ToolResult;
           try {
-            result = await invokeBound(request.name, request.args);
+            result = await invokeBound(request.name, request.args, childAbort.signal);
           } catch (err) {
             const errMsg = err instanceof Error ? err.message : String(err ?? 'tool_error');
             const unknown = isUnknownOutcomeError(err);
-            const aborted = !unknown && (isAbortError(err) || options.signal?.aborted || finalStatus === 'ABORTED');
+            const aborted = !unknown && (isAbortError(err) || options.signal?.aborted || childAbort.signal.aborted || finalStatus === 'ABORTED');
             if (!settledSteps.has(step.seq)) {
               // Tool was already dispatched: aborting cannot prove side effects were rolled back.
               step.status = (unknown || aborted) ? 'unknown_outcome' : 'failed';
@@ -434,36 +448,41 @@ export async function runCodeMode(
             finish(unknown ? 'UNKNOWN_OUTCOME' : aborted ? 'ABORTED' : 'TOOL_ERROR', false);
             return;
           }
-          if (ended) return;
           if (isUnknownOutcomeResult(result)) {
-            step.status = 'unknown_outcome';
-            step.endedAt = Date.now();
-            step.error = extractResultErrorText(result) || 'unknown_outcome';
-            await recordStepEnd(step).catch(() => {});
-            finish('UNKNOWN_OUTCOME', false);
+            if (!settledSteps.has(step.seq)) {
+              step.status = 'unknown_outcome';
+              step.endedAt = Date.now();
+              step.error = extractResultErrorText(result) || 'unknown_outcome';
+              await recordStepEnd(step).catch(() => {});
+            }
+            if (!ended) finish('UNKNOWN_OUTCOME', false);
             return;
           }
           let json: string;
           try {
             json = JSON.stringify(result);
           } catch {
-            step.status = 'unknown_outcome';
+            if (!settledSteps.has(step.seq)) {
+              step.status = 'unknown_outcome';
+              step.endedAt = Date.now();
+              step.error = 'RESULT_INVALID';
+              await recordStepEnd(step).catch(() => {});
+            }
+            if (!ended) finish('RESULT_INVALID', false);
+            return;
+          }
+          if (!settledSteps.has(step.seq)) {
+            step.status = result.isError ? 'failed' : 'completed';
             step.endedAt = Date.now();
-            step.error = 'RESULT_INVALID';
-            await recordStepEnd(step).catch(() => {});
-            finish('RESULT_INVALID', false);
-            return;
-          }
-          step.status = result.isError ? 'failed' : 'completed';
-          step.endedAt = Date.now();
-          if (result.isError) {
-            step.error = extractResultErrorText(result) || 'tool_error';
-          }
-          try {
-            await recordStepEnd(step);
-          } catch {
-            finish('JOURNAL_ERROR', false);
-            return;
+            if (result.isError) {
+              step.error = extractResultErrorText(result) || 'tool_error';
+            }
+            try {
+              await recordStepEnd(step);
+            } catch {
+              if (!ended) finish('JOURNAL_ERROR', false);
+              return;
+            }
           }
           if (ended) return;
           const resultByteLen = Buffer.byteLength(json);
@@ -494,6 +513,20 @@ export async function runCodeMode(
         finish('RUNTIME_ERROR', false);
       }
     });
+
+    // Bounded drain for in-flight child calls before finalizing steps or returning so fast
+    // read-only children (e.g. find/read) settle cleanly and do not leave pendingTools > 0.
+    if (pending.size > 0 && drainPendingMs > 0) {
+      let drainTimer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        Promise.allSettled([...pending]),
+        new Promise<void>(resolve => {
+          drainTimer = setTimeout(resolve, drainPendingMs);
+          drainTimer.unref?.();
+        })
+      ]);
+      if (drainTimer) clearTimeout(drainTimer);
+    }
 
     // Finalize any steps still admitted when execution halted (timeout, abort, or unawaited call).
     const finalizedAt = Date.now();

@@ -17,12 +17,16 @@
  * fence, mixed-batch pre-validation, and proactive error slice assertion exercises real code.
  */
 import { createHash, randomUUID, webcrypto } from 'node:crypto';
+import { once } from 'node:events';
 import { promises as fs, readFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import vm from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { WebSocket } from 'ws';
 import { makeTempDir, removeTempDir } from './helpers.js';
+import { startContentPage } from './gemini-content-fixture.js';
+import { FakeStorageArea, loadWorker } from './extension-worker-fixture.js';
 
 const electronMocks = vi.hoisted(() => ({
   getPath: vi.fn((_name: string) => ''),
@@ -138,10 +142,13 @@ import {
   onSwarmPersistNow,
   peekOfferableAgentMessages,
   persistCriticalSwarmNow,
+  releaseQuiescentRun,
   resetAgentsForTests,
   sendMessage as sendAgentMessage,
+  snapshotSwarm,
   spawn as spawnAgents,
   stageFinishAgent,
+  swarmRunning,
   swarmState,
   type Caller
 } from '../src/main/agents.js';
@@ -158,6 +165,7 @@ import { APP_VERSION, BRIDGE_PROTOCOL } from '../src/main/version.js';
 import {
   DEFAULT_PORTS,
   bridgePort,
+  browserWakeConnected,
   pendingCommands,
   resetBridgeForTests,
   restoreCommands,
@@ -181,8 +189,8 @@ import {
   isDurableWaitBarriersEnabled,
   isMcpBridgeKeyPinnedByBarrier,
   markBarrierDeliveryUnknownNow,
-  noteBarrierTabLifecycle,
   persistSuspendedBarrier,
+  readyBarrierActivityTargets,
   reconcileBarriersWithParentLedger,
   resolveUnknownBarrierByUserNow,
   resetBarriersForTests,
@@ -458,9 +466,10 @@ async function mintGeminiPrime(
   headers: Record<string, string>,
   sessionId: string,
   conversationId: string,
-  tab = 31
+  tab = 31,
+  exact?: { documentId: string; navigationEpoch: number; messageId: string }
 ) {
-  const source = { tab, documentId: `doc-prime-${tab}-${randomUUID().slice(0, 6)}`, navigationEpoch: 1 };
+  const source = { tab, documentId: exact?.documentId ?? `doc-prime-${tab}-${randomUUID().slice(0, 6)}`, navigationEpoch: exact?.navigationEpoch ?? 1 };
   const inputId = randomUUID();
   const owner = `${source.tab}:${source.documentId}:0`;
   await enqueueInput({
@@ -501,7 +510,7 @@ async function mintGeminiPrime(
       id: inputId,
       owner,
       conversationId,
-      messageId: `u-prime-${randomUUID().slice(0, 8)}`,
+      messageId: exact?.messageId ?? `u-prime-${randomUUID().slice(0, 8)}`,
       provider: 'gemini',
       source
     },
@@ -665,7 +674,268 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
     dir = null;
   });
 
-  it.each([false, true])('1. End-to-End HTTP 202 Suspend -> Wake -> Claim -> Delivery Intent -> Delivery Confirmed -> Report Consumption & 120s Pin Protection (reload=%s)', async reload => {
+  it.each(['same-document', 'reload-native-id', 'same-document-remount', 'remount-changed-transcript', 'unknown'] as const)('Daily v1.0.2 composed native barrier continuation (%s)', async scenario => {
+    dir = await initTempRuntime('gf-daily-v102-composed-');
+    const workspaceDir = path.join(dir, 'ws');
+    await fs.mkdir(workspaceDir, { recursive: true });
+    const priorText = 'DAILY_COMPOSED_PRIOR_42';
+    const workerText = 'DAILY_COMPOSED_WORKER_FINISHED_73';
+    await fs.writeFile(path.join(workspaceDir, 'prior.txt'), priorText, 'utf8');
+    const successorText = 'DAILY_COMPOSED_SUCCESSOR_84';
+    await fs.writeFile(path.join(workspaceDir, 'successor.txt'), successorText, 'utf8');
+    await saveConfig({ ...getConfig(), roots: [{ name: 'workspace', path: workspaceDir }] });
+    const boot = await startPairedBridgeWithMcp(dir, workspaceDir);
+    endpoint = boot.endpoint;
+    const primeConv = 'a502000000000001', tab = 31;
+    const pageUrl = `https://gemini.google.com/app/${primeConv}`;
+    const primeSession = await createSession({ conversationId: primeConv, provider: 'gemini', title: 'Daily composed Prime' });
+    const initialDoc = 'composed-prime-before-f5';
+    const prime = await mintGeminiPrime(boot.base, boot.headers, primeSession.id, primeConv, tab,
+      { documentId: initialDoc, navigationEpoch: 0, messageId: 'user:composed-user-a' });
+    const primeCaller = { requestId: null, conversationId: primeConv, sessionId: primeSession.id };
+    const spawned = spawnAgents({ caller: primeCaller, workers: [{ label: 'Composed GPT worker', task: 'Return a harmless report', provider: 'chatgpt' }] });
+    const workerConv = 'a502000000000002';
+    expect(bindConversation('worker-1', workerConv, spawned.runId)).toBe(true);
+    await createSession({ conversationId: workerConv, provider: 'chatgpt', title: 'Composed GPT worker' });
+
+    // The existing MV3 test harness executes the actual worker JS. Only the
+    // discovery port, browser API/storage, and browser-generated Origin are inert
+    // adapters. Every request and socket is confined to this case's real bridge.
+    type Receipt = { path: string; input: any; status: number; output: any };
+    const receipts: Receipt[] = [], frames: string[] = [], sockets = new Set<WebSocket>();
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    let alive = true;
+    let currentPage: ReturnType<typeof startContentPage> | null = null;
+    let sends = 0, clickedText = '', phaseAtClick: string | undefined;
+    const sentTexts: string[] = [];
+    let barrierId = '', reportId = '', retainedAtClaim = false, retainedAtAck = false;
+    const reportUnacked = () => Boolean(snapshotSwarm()?.dormantRuns?.flatMap(run => run.agents)
+      .flatMap(agent => agent.queue).some(message => message.id === reportId && !message.ackedAt));
+    class CaseSocket extends WebSocket {
+      constructor(url: string) {
+        expect(alive).toBe(true);
+        expect(url).toBe(boot.base.replace('http:', 'ws:') + '/wake?host=browser');
+        super(url, { origin: EXTENSION_ORIGIN });
+        sockets.add(this);
+        this.on('message', frame => frames.push(String(frame)));
+        this.on('error', () => undefined);
+        this.on('close', () => sockets.delete(this));
+      }
+    }
+    const clock = {
+      setTimeout: ((fn: (...args: any[]) => void, ms?: number, ...args: any[]) => {
+        const timer = setTimeout(() => { timers.delete(timer); if (alive) fn(...args); }, ms);
+        timers.add(timer); timer.unref(); return timer;
+      }) as typeof setTimeout,
+      clearTimeout: ((timer: ReturnType<typeof setTimeout>) => { timers.delete(timer); clearTimeout(timer); }) as typeof clearTimeout
+    };
+    const tabState = { id: tab, url: pageUrl, status: 'complete', active: true, windowId: 7 };
+    const worker = loadWorker({
+      loopbackPort: boot.listeningPort,
+      local: new FakeStorageArea({ port: boot.listeningPort, token: boot.bridgeToken, browserId: boot.slot.browserId, cosGeminiDedicatedProfile: true }),
+      session: new FakeStorageArea({ geminiMainGrant: { port: boot.listeningPort, proof: boot.slot.proof, browserId: boot.slot.browserId, tier: boot.slot.tier, slotId: boot.slot.slotId } }),
+      tabsGet: async id => { if (id !== tab) throw Error('foreign tab'); return tabState; },
+      tabsQuery: async () => [tabState],
+      tabsSendMessage: async (id, message) => id === tab && currentPage ? currentPage.runtime(message) : { ok: false },
+      WebSocket: CaseSocket,
+      clock,
+      fetch: async (url, init) => {
+        if (!alive || new URL(url).origin !== boot.base) throw Error('outside case-local bridge');
+        const route = new URL(url).pathname;
+        const input = init?.body ? JSON.parse(String(init.body)) : null;
+        if (route === '/mcp-bridge/barrier/claim') retainedAtClaim ||= reportUnacked();
+        if (route === '/mcp-bridge/barrier/delivery-ack') retainedAtAck ||= reportUnacked();
+        const response = await fetch(url, { ...(init as RequestInit), headers: { ...(init?.headers as Record<string, string>), origin: EXTENSION_ORIGIN } });
+        receipts.push({ path: route, input, status: response.status, output: await response.clone().json().catch(() => null) });
+        return response;
+      }
+    });
+    const calls = () => receipts.filter(receipt => receipt.path === '/mcp-bridge/call');
+    const body = (suffix: string) => `<user-query id="composed-user-${suffix}"><div class="query-text">Orchestrate workers and wait cleanly</div></user-query>`;
+    const editor = '<input-area-v2><rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea><button class="send-button" aria-label="Send"></button></input-area-v2>';
+    const waitMarkup = (suffix: string) => `<model-response id="composed-response-${suffix}"><message-content>${[
+      { cos_mcp: true, surface: 'core', name: 'read', arguments: { paths: ['/workspace/prior.txt'] } },
+      { cos_mcp: true, surface: 'core', name: 'agents', arguments: { action: 'wait', mode: 'all_terminal', timeout_ms: 60_000 } }
+    ].map(value => `<pre><code class="language-json">${JSON.stringify(value)}</code></pre>`).join('')}</message-content></model-response>`;
+    const openPage = (documentId: string, suffix: string, history: boolean) => {
+      const fixture = startContentPage(`/app/${primeConv}`, body(suffix) + (history ? waitMarkup(suffix) : '') + editor, {
+        runtimeTransport: message => worker.send(message, tab, documentId, pageUrl)
+      });
+      currentPage = fixture;
+      const doc = fixture.win.document, box = doc.querySelector('.ql-editor')!;
+      doc.querySelector('.send-button')!.addEventListener('click', () => {
+        sends++;
+        phaseAtClick = getBarrierById(barrierId)?.phase;
+        clickedText = box.textContent || '';
+        sentTexts.push(clickedText);
+        const acceptedText = clickedText;
+        const sendNumber = sends;
+        fixture.win.setTimeout(() => {
+          for (let n = 0; n < (scenario === 'unknown' ? 2 : 1); n++) {
+            const user = doc.createElement('user-query');
+            user.id = `composed-delivery-${sendNumber}-${n}`;
+            const text = doc.createElement('div'); text.className = 'query-text'; text.textContent = acceptedText;
+            user.append(text); doc.querySelector('main')!.append(user);
+          }
+          box.textContent = ''; box.innerText = ''; box.dispatchEvent(new fixture.win.InputEvent('input', { bubbles: true }));
+        }, 0);
+      });
+      return fixture;
+    };
+    try {
+      let fixture = openPage(initialDoc, 'a', false);
+      await vi.waitFor(() => {
+        expect(fixture.hook()).toBeTruthy();
+        expect(receipts.some(r => r.path === '/activity' && r.status === 200)).toBe(true);
+        expect(browserWakeConnected()).toBe(true);
+      }, { timeout: 5_000 });
+      fixture.hook().setActivityWakeForTest(true);
+      fixture.hook().observe();
+      const user = fixture.win.CLF_DOM.messages().find((row: any) => row.role === 'user');
+      expect(user.id).toBe('user:composed-user-a');
+      // Initial app input was claimed and ACKed via real HTTP above. The fixture
+      // seeds the content-local receipt for that already accepted native row.
+      expect(fixture.hook().armGeminiPrimeMcpTurnForTest(primeConv, prime.inputId, user.id)).toBe(true);
+      fixture.win.document.querySelector('main')!.insertAdjacentHTML('beforeend', waitMarkup('a'));
+      fixture.hook().observe();
+      await vi.waitFor(() => expect(calls().some(r => r.status === 202)).toBe(true), { timeout: 12_000 });
+      expect(calls().map(r => [r.input.name, r.status])).toEqual([['read', 200], ['agents', 202]]);
+      const wait = calls()[1]!;
+      barrierId = wait.output.barrierId;
+      expect(wait.input.priorBatchCallIds).toEqual([calls()[0]!.input.callId]);
+      const witness = JSON.stringify(fixture.win.CLF_DOM.messages().map((row: any) => [row.role, row.text]));
+      expect(wait.input.transcriptSha256).toBe(createHash('sha256').update(witness).digest('hex'));
+      expect(getBarrierById(barrierId)?.phase).toBe('suspended');
+      expect(sends).toBe(0);
+
+      if (scenario === 'reload-native-id') {
+        fixture.close(); currentPage = null;
+        fixture = openPage('composed-prime-after-f5', 'b', true);
+        await vi.waitFor(() => expect(fixture.hook()).toBeTruthy());
+        fixture.hook().setActivityWakeForTest(true);
+        expect(JSON.stringify(fixture.win.CLF_DOM.messages().map((row: any) => [row.role, row.text]))).toBe(witness);
+        expect(fixture.win.CLF_DOM.messages().at(-1)).toMatchObject({ id: 'assistant:composed-response-b', turnId: 'gemini-turn:composed-response-b' });
+      } else if (scenario === 'same-document-remount' || scenario === 'remount-changed-transcript') {
+        // Angular may recreate a native response node without navigation. Preserve
+        // every transcript byte, but deliberately change the native DOM identity.
+        fixture.win.document.querySelector('model-response')!.outerHTML = waitMarkup('b');
+        await vi.waitFor(() => expect(fixture.win.CLF_DOM.messages().at(-1)).toMatchObject({ id: 'assistant:composed-response-b', turnId: 'gemini-turn:composed-response-b' }));
+        expect(JSON.stringify(fixture.win.CLF_DOM.messages().map((row: any) => [row.role, row.text]))).toBe(witness);
+        if (scenario === 'remount-changed-transcript') {
+          fixture.win.document.querySelector('model-response message-content')!.insertAdjacentHTML('beforeend', '<p>Changed transcript</p>');
+          await vi.waitFor(() => expect(JSON.stringify(fixture.win.CLF_DOM.messages().map((row: any) => [row.role, row.text]))).not.toBe(witness));
+        }
+      }
+
+      const finished = await finishWorkerCleanly(workerConv, spawned.runId, workerText);
+      reportId = finished.reportId;
+      if (swarmRunning(spawned.runId)) expect(releaseQuiescentRun({}, spawned.runId)).toBe(true);
+      expect(swarmRunning(spawned.runId)).toBe(false);
+      await persistCriticalSwarmNow();
+      expect(reportUnacked()).toBe(true);
+      await vi.waitFor(() => expect(frames).toContain(`activity:${primeConv}`), { timeout: 5_000 });
+
+      if (scenario === 'reload-native-id' || scenario === 'same-document-remount' || scenario === 'remount-changed-transcript') {
+        await vi.waitFor(() => expect(receipts.some(r => r.path === '/gemini/reprove-turn')).toBe(true), { timeout: 6_000 });
+        const proof = receipts.find(r => r.path === '/gemini/reprove-turn')!;
+        expect(proof.input).toMatchObject({
+          sourceAssistantId: 'assistant:composed-response-b', sourceTurnId: 'gemini-turn:composed-response-b',
+          expectedSourceAssistantId: 'assistant:composed-response-a', expectedSourceTurnId: 'gemini-turn:composed-response-a'
+        });
+        if (scenario === 'remount-changed-transcript') {
+          expect(proof.input.transcriptSha256).not.toBe(wait.input.transcriptSha256);
+          expect(proof.status).toBe(409);
+          expect(proof.output).toMatchObject({ ok: false, error: 'barrier_reproof_mismatch' });
+          const before = receipts.filter(r => r.path === '/gemini/reprove-turn').length;
+          expect(await fixture.runtime({ type: 'clf-activity-wake', conversationId: primeConv })).toEqual({ ok: true });
+          await vi.waitFor(() => expect(receipts.filter(r => r.path === '/gemini/reprove-turn').length).toBeGreaterThan(before), { timeout: 6_000 });
+          expect(receipts.filter(r => r.path === '/gemini/reprove-turn').every(r => r.status === 409)).toBe(true);
+          expect(getBarrierById(barrierId)?.phase).toBe('result_ready');
+          expect(reportUnacked()).toBe(true);
+          expect(sends).toBe(0);
+          expect(receipts.filter(r => ['/mcp-bridge/barrier/delivery-intent', '/mcp-bridge/barrier/delivery-ack'].includes(r.path))).toHaveLength(0);
+          expect(calls()).toHaveLength(2);
+          return;
+        }
+        expect(proof.input.transcriptSha256).toBe(wait.input.transcriptSha256);
+        expect(proof.status, JSON.stringify(proof.output)).toBe(200);
+      }
+      if (scenario === 'same-document-remount') {
+        await vi.waitFor(() => expect(receipts.some(r => r.path === '/mcp-bridge/barrier/claim' && r.status === 200)).toBe(true), { timeout: 6_000 });
+      }
+      await vi.waitFor(() => expect(receipts.some(r => r.path === '/mcp-bridge/barrier/delivery-ack'), JSON.stringify({
+        barrier: getBarrierById(barrierId)?.phase,
+        claims: receipts.filter(r => r.path === '/mcp-bridge/barrier/claim').map(r => ({ status: r.status, source: r.output?.sourceAssistantTurn })),
+        native: fixture.win.CLF_DOM.messages().at(-1)?.id,
+        diagnostics: fixture.sent.filter(m => m.type === 'gemini_mcp_diag').slice(-5)
+      })).toBe(true), { timeout: scenario === 'unknown' ? 20_000 : 6_000 });
+      const ack = receipts.find(r => r.path === '/mcp-bridge/barrier/delivery-ack')!;
+      expect(ack.status, JSON.stringify(ack.output)).toBe(200);
+      expect(retainedAtClaim).toBe(true);
+      expect(retainedAtAck).toBe(true);
+      expect(phaseAtClick).toBe('delivery_intent');
+      expect(sends).toBe(1);
+      expect(clickedText).toContain(priorText);
+      expect(clickedText).toContain(workerText);
+      if (scenario === 'unknown') {
+        expect(ack.input).toMatchObject({ clicked: true, sent: false });
+        expect(ack.output).toMatchObject({ outcome: 'delivery_unknown' });
+        expect(getBarrierById(barrierId)?.phase).toBe('delivery_unknown');
+        expect(reportUnacked()).toBe(true);
+        const before = receipts.filter(r => r.path === '/activity').length;
+        expect(await fixture.runtime({ type: 'clf-activity-wake', conversationId: primeConv })).toEqual({ ok: true });
+        await vi.waitFor(() => expect(receipts.filter(r => r.path === '/activity').length).toBeGreaterThan(before));
+        expect(sends).toBe(1);
+        expect(receipts.filter(r => r.path === '/mcp-bridge/barrier/delivery-intent')).toHaveLength(1);
+        expect(calls()).toHaveLength(2);
+      } else {
+        expect(ack.input).toMatchObject({ clicked: true, sent: true, observedPayloadSha256: canonicalBarrierPayloadSha256(clickedText) });
+        expect(ack.output).toMatchObject({ phase: 'completed', consumedMessages: 1 });
+        expect(reportUnacked()).toBe(false);
+        expect(getBarrierById(barrierId)).toBeNull();
+        const parent = await readDurable<{ calls: any[] }>('mcp-bridge-calls');
+        expect(parent?.calls.find(c => c.key === mcpCallKey(primeConv, wait.input.callId))?.state).toBe('completed');
+        await vi.waitFor(() => expect(fixture.hook().geminiMcpOwnerForTest().armed).toMatchObject({
+          commandId: prime.inputId, userMessageId: ack.input.acceptedUserMessageId
+        }));
+        // A distinct native assistant fence follows the ACK-owned receipt. The
+        // ordinary observer/settlement path must dispatch it through Main with
+        // the same lease (rebound after F5), not replay the read+wait batch.
+        fixture.win.document.querySelector('main')!.insertAdjacentHTML('beforeend',
+          `<model-response id="composed-successor"><message-content><pre><code class="language-json">${JSON.stringify({ cos_mcp: true, surface: 'core', name: 'read', arguments: { paths: ['/workspace/successor.txt'] } })}</code></pre></message-content></model-response>`);
+        fixture.hook().observe();
+        await vi.waitFor(() => expect(calls(), JSON.stringify({
+          diagnostic: fixture.win.__CLF_CONTENT_RECORDER__.geminiMcpDiagnostic(),
+          rows: fixture.win.CLF_DOM.messages().map((row: any) => ({ role: row.role, id: row.id, turnId: row.turnId })),
+          messages: fixture.sent.slice(-12).map(message => ({ type: message.type, ms: message.ms })),
+          activity: receipts.filter(r => r.path === '/activity').slice(-3).map(r => ({ pendingTools: r.output?.pendingTools, status: r.status })),
+          catalog: receipts.filter(r => r.path.includes('tool-catalog')).slice(-3).map(r => ({ status: r.status, output: r.output }))
+        })).toHaveLength(3), { timeout: 24_000 });
+        const successor = calls()[2]!;
+        expect(successor.input).toMatchObject({ name: 'read', agentCommandId: prime.inputId, arguments: { paths: ['/workspace/successor.txt'] } });
+        expect(successor.status, JSON.stringify(successor.output)).toBe(200);
+        expect(JSON.stringify(successor.output)).toContain(successorText);
+        expect(successor.input.callId).not.toBe(wait.input.callId);
+        // The successor is distinct; only its own result may cause a second Send.
+        await vi.waitFor(() => expect(sentTexts.some(text => text.includes(successorText))).toBe(true), { timeout: 5_000 });
+        expect(sentTexts.filter(text => text.includes(workerText))).toHaveLength(1);
+        expect(sentTexts).toHaveLength(2);
+        expect(calls()).toHaveLength(3);
+      }
+    } finally {
+      (currentPage as ReturnType<typeof startContentPage> | null)?.close(); currentPage = null;
+      alive = false;
+      for (const timer of timers) clearTimeout(timer);
+      for (const socket of sockets) socket.terminate();
+    }
+  }, 45_000);
+
+  it.each([
+    { reload: false, park: false },
+    { reload: true, park: false },
+    { reload: false, park: true },
+    { reload: true, park: true }
+  ])('1. End-to-End HTTP 202 Suspend -> Wake -> Claim -> Delivery Intent -> Delivery Confirmed -> Report Consumption & 120s Pin Protection (reload=$reload, park=$park)', async ({ reload, park }) => {
     dir = await initTempRuntime('gf-p1-at05-e2e-');
     const workspaceDir = path.join(dir, 'ws');
     await fs.mkdir(workspaceDir, { recursive: true });
@@ -741,6 +1011,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
     const sidecarSnap = await readDurable<DurableWaitBarrierSnapshot>(MCP_BRIDGE_BARRIERS_STATE);
     const sidecarRow = sidecarSnap?.barriers.find((b) => b.barrierId === barrierId);
     expect(sidecarRow?.phase).toBe('suspended');
+    expect(readyBarrierActivityTargets()).not.toContain(primeConv);
     expect(sidecarRow?.pinnedPriorBatchKeys).toContain(priorKey);
 
     // Verify priorBatchCallIds is pinned against 120s compaction!
@@ -758,8 +1029,19 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
     await writeDurableNow('mcp-bridge-calls', parentLedger, { sync: true });
 
     // Finish BOTH workers cleanly via stageFinishAgent + completeWorkerGenerationClosure.
-    await finishWorkerCleanly(w1Conv, runId, 'Worker 1 verified deliverable A');
-    await finishWorkerCleanly(w2Conv, runId, 'Worker 2 verified deliverable B');
+    const finished1 = await finishWorkerCleanly(w1Conv, runId, 'Worker 1 verified deliverable A');
+    const finished2 = await finishWorkerCleanly(w2Conv, runId, 'Worker 2 verified deliverable B');
+    const expectedReportIds = [finished1.reportId, finished2.reportId].sort();
+    if (park) {
+      // Daily-use incident: the final worker can finish and the active incarnation
+      // can park before the Prime receives its durable wait result. Prove the
+      // remaining HTTP delivery path against a genuinely dormant family, not an
+      // active worker artificially held awake for this test.
+      if (swarmRunning(runId)) expect(releaseQuiescentRun({}, runId)).toBe(true);
+      expect(swarmRunning(runId)).toBe(false);
+      expect(snapshotSwarm()?.dormantRuns?.some(run => run.primeConversationId === primeConv)).toBe(true);
+      await persistCriticalSwarmNow();
+    }
 
     // Wait for watcher coalescing (~750ms) to transition barrier to `result_ready`.
     await vi.waitFor(
@@ -771,6 +1053,32 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
 
     // Reports MUST NOT be consumed in agents.ts before delivery_confirmed!
     expect(peekOfferableAgentMessages(primeCaller)).toHaveLength(2);
+    expect(peekOfferableAgentMessages(primeCaller).map(report => report.id).sort()).toEqual(expectedReportIds);
+    expect(getBarrierById(barrierId)?.resultPayload?.canonicalReportIds?.slice().sort()).toEqual(expectedReportIds);
+    if (park) {
+      expect(swarmRunning(runId)).toBe(false);
+      // The ready transition happened without an authenticated wake socket.
+      // A reconnect must discover this durable work via a targeted activity hint,
+      // independently of another worker report or another native Send.
+      expect(browserWakeConnected()).toBe(false);
+      const socket = new WebSocket(base.replace('http:', 'ws:') + '/wake?host=browser', { origin: EXTENSION_ORIGIN });
+      const frames: string[] = [];
+      socket.on('message', frame => frames.push(String(frame)));
+      try {
+        await once(socket, 'open');
+        socket.send(boot.bridgeToken);
+        await vi.waitFor(() => {
+          expect(frames).toContain('wake');
+          expect(frames).toContain(`activity:${primeConv}`);
+        }, { timeout: 1_000, interval: 20 });
+        expect(peekOfferableAgentMessages(primeCaller).map(report => report.id).sort()).toEqual(expectedReportIds);
+        expect(getBarrierById(barrierId)?.phase).toBe('result_ready');
+      } finally {
+        const closed = once(socket, 'close');
+        socket.close();
+        await closed;
+      }
+    }
 
     // `/activity` surfaces `pendingMcpBarrier` with `phase: 'result_ready'`.
     const activityRes = await httpJson(
@@ -855,6 +1163,7 @@ describe('AT-05: Cross-File Ledger Crash Consistency (Addendum 1) & Protocol Com
     });
     const intentDisk = await readDurable<DurableWaitBarrierSnapshot>(MCP_BRIDGE_BARRIERS_STATE);
     expect(intentDisk?.barriers.find((b) => b.barrierId === barrierId)?.phase).toBe('delivery_intent');
+    expect(readyBarrierActivityTargets()).not.toContain(primeConv);
     // Gate FP-A (LC-01): Armed `delivery_intent` suppresses re-offer from ordinary inbox without consuming reports yet
     // (`ackRes.body.consumedMessages === 2` below proves they remain unconsumed until delivery_confirmed!).
     expect(peekOfferableAgentMessages(primeCaller)).toHaveLength(0);
@@ -2629,6 +2938,7 @@ describe('AT-06: Atomic Generation Closure (Addendum 3), Pre-Emption & Lifecycle
     );
     expect(closedManual.status).toBe(200);
     expect(getBarrierById(delibBarrierId)?.tabDeliberatelyClosed).toBe(true);
+    expect(readyBarrierActivityTargets()).not.toContain(convDeliberate);
     const actSuppressed = await httpJson(
       `${boot.base}/activity?conversationId=${convDeliberate}&since=0`,
       'GET',
@@ -2637,16 +2947,30 @@ describe('AT-06: Atomic Generation Closure (Addendum 3), Pre-Emption & Lifecycle
     );
     expect(actSuppressed.body.pendingMcpBarrier).toBeUndefined();
 
-    // Explicit reopen restores visibility!
-    await noteBarrierTabLifecycle(convDeliberate, 'reopened');
-    expect(getBarrierById(delibBarrierId)?.tabDeliberatelyClosed).toBe(false);
+    // A hidden poll cannot reopen a manually closed document. A visible poll of
+    // the exact authenticated Gemini conversation can restore eligibility even
+    // if there are no new transcript events to send.
+    const actHidden = await httpJson(
+      `${boot.base}/activity?conversationId=${convDeliberate}&since=0&visible=0`,
+      'GET', undefined, boot.headers
+    );
+    expect(actHidden.body.pendingMcpBarrier).toBeUndefined();
+    expect(getBarrierById(delibBarrierId)?.tabDeliberatelyClosed).toBe(true);
+    const wrongProof = await httpJson(
+      `${boot.base}/activity?conversationId=${convDeliberate}&since=0&visible=1`,
+      'GET', undefined, { ...boot.headers, 'x-extension-gemini-proof': 'wrong-proof' }
+    );
+    expect(wrongProof.status).toBe(403);
+    expect(getBarrierById(delibBarrierId)?.tabDeliberatelyClosed).toBe(true);
     const actReopened = await httpJson(
-      `${boot.base}/activity?conversationId=${convDeliberate}&since=0`,
+      `${boot.base}/activity?conversationId=${convDeliberate}&since=0&visible=1`,
       'GET',
       undefined,
       boot.headers
     );
+    expect(getBarrierById(delibBarrierId)?.tabDeliberatelyClosed).toBe(false);
     expect(actReopened.body.pendingMcpBarrier?.barrierId).toBe(delibBarrierId);
+    expect(readyBarrierActivityTargets()).toContain(convDeliberate);
 
     // `manual: false` (Chrome Memory Saver discard) preserves recovery eligibility!
     const convDiscard = 'a603000000000011';

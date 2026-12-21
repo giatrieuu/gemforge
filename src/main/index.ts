@@ -57,7 +57,7 @@ import { disposeAgyWorkerBroker, setAgyWorkerReadinessHook, sweepStaleAgyWorkerT
 import { earliestActiveGrantExpiry, ensureMcpBridgeLedger, handleAgyQuotaExhausted, notifyBridgeChanged, onSessionAutomationChange, recoverGhostBrowserOnStartup, repositionGhostBrowser, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setAgyResumeDispatcher, setBrowserOpener, setBrowserWorkArea, setGeminiLocalMcpEnsurer, setSessionAutomation, shutdownBridge, shutdownGhostBrowser, startBridge, stopSessionTurn } from './bridge.js';
 import { isChatBlocked } from './session/blocked-chats.js';
 import { setStuckNotifier } from './stuck-notice.js';
-import { flushSessions, getSession, getSessionOrNullIfMissing, hasActiveSessionWork, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
+import { flushSessions, getSession, getSessionOrNullIfMissing, hasActiveSessionWork, initSessionStore, listSessions, readCompletedFinal, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
 import { nextScheduleWakeDelayMs, onSchedulesChanged, runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
 import { deliveryProof, enqueueInput, listInputs } from './session/input.js';
 import { createTurnNotifier } from './turn-notifications.js';
@@ -704,9 +704,11 @@ void app.whenReady().then(async () => {
   // Codex's turn-completion notifications: a finished answer in a background window.
   const turnNotifier = createTurnNotifier({
     getSession,
-    lastAnswer: async id => {
-      const [answer] = await readRecentEvents(id, 1, { kinds: ['assistant_message'] });
-      return answer?.kind === 'assistant_message' ? answer.message.text : null;
+    lastAnswer: async (id, conversationId, endAt) => {
+      const [end] = await readRecentEvents(id, 1, { kinds: ['turn_end'], orderByOrigin: true });
+      if (end?.kind !== 'turn_end' || !end.turnId || end.time !== endAt ||
+          end.outcome !== 'completed' || end.continued === true) return null;
+      return (await readCompletedFinal(id, conversationId, end.turnId))?.text ?? null;
     },
     enabled: () => getConfig().ui.turnNotifications !== false && Notification.isSupported(),
     focused: () => window?.isFocused() === true,

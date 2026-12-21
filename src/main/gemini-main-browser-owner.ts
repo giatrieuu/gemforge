@@ -62,12 +62,16 @@ export class GeminiMainBrowserOwner {
     codeDigest: Buffer;
     expiresAt: number;
     attempts: number;
+    // A native replacement pins the existing grant until the exact profile
+    // proves the new extension. Never turn a stale approval into a new slot.
+    repairPrevious?: Grant;
   } | null = null;
   private profileChallenges = new Map<GeminiSlotId, {
     value: string;
     grant: PendingGrant;
     previous: Grant | undefined;
     renewal: boolean;
+    repair: boolean;
     expiresAt: number;
   }>();
 
@@ -195,6 +199,17 @@ export class GeminiMainBrowserOwner {
 
   pendingPairingSlotId(): GeminiSlotId | null { return this.pending?.slotId ?? null; }
 
+  pendingPairingIsRepair(): boolean { return this.pending?.repairPrevious !== undefined; }
+
+  challengeIsRepair(value: string): boolean {
+    return [...this.profileChallenges.values()].some(request => request.value === value && request.repair);
+  }
+
+  hasActiveRepair(now = Date.now()): boolean {
+    return Boolean(this.pending?.repairPrevious && now <= this.pending.expiresAt && this.pending.attempts < 3) ||
+      [...this.profileChallenges.values()].some(request => request.repair && now <= request.expiresAt);
+  }
+
   challengeSlotId(value: string): GeminiSlotId | null {
     return [...this.profileChallenges.values()].find(request => request.value === value)?.grant.slotId ?? null;
   }
@@ -279,6 +294,22 @@ export class GeminiMainBrowserOwner {
     return { tier, slotId, code };
   }
 
+  /** Trusted native approval only. The original account/profile is not selectable by
+   * the caller: retain its slot, tier, label and exact registered account identity. */
+  beginNativeRePairing(slotId: GeminiSlotId, expectedGeneration: number, now = Date.now()):
+    { tier: GeminiAccountTier; slotId: string; code: string } | null {
+    const grant = this.grants.get(slotId);
+    if (!grant?.profile.chromeProfile || !this.isSlotGenerationCurrent(slotId, expectedGeneration, now)) return null;
+    const pairing = this.beginNativePairing(grant.tier, grant.profile.path, now, slotId, grant.label);
+    if (!pairing || !this.pending) return null;
+    if (!timingSafeEqual(this.pending.profile.markerDigest, grant.profile.markerDigest)) {
+      this.pending = null;
+      return null;
+    }
+    this.pending.repairPrevious = grant;
+    return pairing;
+  }
+
   /**
    * The browser may claim only a pending, human-confirmed pair. Never return
    * the code or any existing profile's proof; each successful pairing rotates
@@ -304,6 +335,8 @@ export class GeminiMainBrowserOwner {
     }
     // Burn the one-time code before any I/O or profile verification.
     this.pending = null;
+    if (pending.repairPrevious && (this.grants.get(pending.slotId) !== pending.repairPrevious ||
+        !this.validSlot(pending.slotId, now))) return null;
     const profile = verifiedGeminiProfile(pending.profile.path, pending.tier);
     if (!profile || !timingSafeEqual(profile.markerDigest, pending.profile.markerDigest)) return null;
     if (profile.chromeProfile) {
@@ -315,7 +348,7 @@ export class GeminiMainBrowserOwner {
       if ([...this.grants.values()].some(other => other.slotId !== pending.slotId &&
           (other.profile.path.toLowerCase() === profile.path.toLowerCase() ||
             (other.browserId === input.browserId && other.extensionOrigin === input.extensionOrigin)))) return null;
-      return { tier: pending.tier, slotId: pending.slotId, challenge: this.newProfileChallenge(grant, false, now) };
+      return { tier: pending.tier, slotId: pending.slotId, challenge: this.newProfileChallenge(grant, false, now, !!pending.repairPrevious) };
     }
     const proof = this.enrollAfterNativeApproval({
       approved: true, profilePath: profile.path, tier: pending.tier,
@@ -325,7 +358,7 @@ export class GeminiMainBrowserOwner {
     return proof ? { tier: pending.tier, slotId: pending.slotId, proof } : null;
   }
 
-  private newProfileChallenge(grant: PendingGrant, renewal: boolean, now: number): string {
+  private newProfileChallenge(grant: PendingGrant, renewal: boolean, now: number, repair = false): string {
     const cleanGrant: PendingGrant = {
       profile: grant.profile,
       slotId: grant.slotId,
@@ -337,7 +370,7 @@ export class GeminiMainBrowserOwner {
       createdAt: grant.createdAt
     };
     const value = randomBytes(32).toString('hex');
-    this.profileChallenges.set(grant.slotId, { value, grant: cleanGrant, previous: this.grants.get(grant.slotId), renewal,
+    this.profileChallenges.set(grant.slotId, { value, grant: cleanGrant, previous: this.grants.get(grant.slotId), renewal, repair,
       expiresAt: now + PROFILE_CHALLENGE_MS });
     return value;
   }
@@ -411,7 +444,7 @@ export class GeminiMainBrowserOwner {
     if (!request || !PROOF.test(value) || value !== request.value || now > request.expiresAt ||
         this.grants.get(request.grant.slotId) !== request.previous || !matchesBrowser(request.grant, evidence) ||
         process.env.COS_GEMINI_STAGING === '1' ||
-        (request.renewal && !this.validSlot(request.grant.slotId, now))) return null;
+        ((request.renewal || request.repair) && !this.validSlot(request.grant.slotId, now))) return null;
     const profile = verifiedGeminiProfile(request.grant.profile.path, request.grant.tier);
     if (!profile || !timingSafeEqual(profile.markerDigest, request.grant.profile.markerDigest) ||
         !sawGeminiProfileChallenge(profile.path, request.grant.extensionOrigin, value)) return null;
@@ -423,9 +456,9 @@ export class GeminiMainBrowserOwner {
     const slotGeneration = this.nextSlotGeneration(request.grant.slotId);
     this.grants.set(request.grant.slotId, { ...request.grant, profile,
       secretDigest: createHash('sha256').update(proof, 'utf8').digest(), slotGeneration });
-    if (request.grant.slotId === request.grant.tier && !this.activeSlots[request.grant.tier])
+    if (!request.repair && request.grant.slotId === request.grant.tier && !this.activeSlots[request.grant.tier])
       this.activeSlots[request.grant.tier] = request.grant.tier;
-    if (request.grant.slotId === request.grant.tier && !this.displayedSlot)
+    if (!request.repair && request.grant.slotId === request.grant.tier && !this.displayedSlot)
       this.displayedSlot = request.grant.slotId;
     return { tier: request.grant.tier, slotId: request.grant.slotId, proof };
   }

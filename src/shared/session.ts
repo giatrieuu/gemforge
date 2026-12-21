@@ -407,6 +407,10 @@ export type SessionEvent =
       mcpResult?: true;
       /** Original app-authored text, excluding transport-only control instructions. */
       authoredText?: string;
+      /** The page witnessed this exact user row being authored, rather than merely replaying history. Not an input receipt. */
+      observedAuthored?: true;
+      /** Display-only identity of an earlier native row witnessed by this same authorized Gemini opening Send. Stored only on its confirmed app receipt. */
+      geminiObservedAlias?: string;
       /** Estimated token weight of the complete native payload actually sent to ChatGPT. */
       wireTokenEstimate?: number;
       /** Native badge on this exact user message. Missing means unobserved; null means absent. */
@@ -417,6 +421,8 @@ export type SessionEvent =
       replaces?: string;
       /** The app acknowledged this exact edit; read-time inference cannot revoke its replacement link. */
       replacesConfirmed?: true;
+      /** Exact native Gemini pair replacement from an authorized browser Update receipt. */
+      geminiEditReceipt?: import('./gemini-native-edit.js').GeminiEditReceipt;
       /** A Goal or Loop follow-up its page typed: the app's message, not the person's (#1655). */
       automatic?: true;
       attachments?: import('./input.js').InputAttachment[];

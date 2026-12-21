@@ -79,10 +79,11 @@ it('slow result preparation keeps its session order while another session record
   const id = await sessionForConversation('conv-prepare');
   await sessionForConversation('conv-independent');
   const reached = gate(); const release = gate();
-  const writeFile = fs.writeFile.bind(fs);
-  const spy = vi.spyOn(fs, 'writeFile').mockImplementation(async (target, ...args) => {
-    if (String(target).includes(`${path.sep}assets${path.sep}`)) { reached.resolve(); await release.promise; }
-    return writeFile(target, ...args);
+  // writeAssetWithMeta now writes through a FileHandle, not fs.writeFile.
+  const open = fs.open.bind(fs);
+  const spy = vi.spyOn(fs, 'open').mockImplementation(async (target, flags, mode) => {
+    if (flags === 'wx' && String(target).includes(`${path.sep}assets${path.sep}`)) { reached.resolve(); await release.promise; }
+    return open(target, flags, mode);
   });
   const first = recordToolCall({ ...call('prepare-first', 'conv-prepare'), args: { order: 1 }, content: [{ type: 'text', text: 'result '.repeat(3_000) }] });
   let second: ReturnType<typeof recordToolCall> | undefined;
@@ -202,6 +203,24 @@ it('projects reload anchors during an active Gemini turn and normalizes only att
     { role: 'user', digest: createHash('sha256').update(result).digest('hex') }
   ]);
   expect((await readEvents(session.id, { kinds: ['user_message'] }))).toHaveLength(2);
+});
+
+it('GF102 identifies only the outstanding native result for the recorded question across restart', async () => {
+  const session = await createSession({ conversationId: '851636cc82cca567', provider: 'gemini' });
+  const add = (id: string, time: number, mcpResult = false) => upsertMessageEvent(session.id, {
+    kind: 'user_message', source: 'extension', time, messageId: id, ...(mcpResult ? { mcpResult: true as const } : {}),
+    message: { text: id, chars: id.length, truncated: false }
+  });
+  await add('question', 1);
+  await appendEvent(session.id, { kind: 'turn_start', source: 'extension', time: 2, turnId: 'open' });
+  await add('spawn', 3, true);
+  await add('barrier', 4, true);
+  await flushSessions(); resetSessionStoreForTests();
+  const active = async () => (await readActivityEvents(session.id, 0)).geminiTranscriptAnchors!.map(a => a.resultForTurn);
+  expect(await active()).toEqual([undefined, undefined, 'open']);
+  await add('manual follow-up', 5);
+  await add('unrelated result', 6, true);
+  expect((await active()).filter(Boolean)).toEqual([]);
 });
 
 it('keeps a confirmed Gemini native body across cold outbox replay and gives only attributed app inputs a render digest', async () => {

@@ -950,8 +950,14 @@ describe('branch in new chat (#482)', () => {
     expect(notice.hidden).toBe(false);
     expect(notice.textContent).toContain('Loop under test');
     await submit(w as any, 'Try the other approach.');
-    expect(live.sent.at(-1)).toMatchObject({ sessionId: null, text: 'Try the other approach.',
+    expect(live.sent.at(-1)).toMatchObject({ sessionId: null, provider: 'chatgpt', text: 'Try the other approach.',
       branch: { sessionId: summary([]).id, conversationId: chat, messageId: replyId } });
+  });
+
+  it.each(['gemini', 'agy'] as const)('GF-08B: hides native ChatGPT branching for a %s owner even with UUID-shaped ids', async provider => {
+    const { w } = await boot([ask, reply(), end], true, [], [], { summary: { conversationId: chat, provider } });
+    expect(w.document.querySelector('.answer-actions')).not.toBeNull();
+    expect(branchButton(w)).toBeNull();
   });
 
   it('goes back to the reply it came from when the person cancels the branch', async () => {
@@ -1072,7 +1078,7 @@ describe('branch in new chat (#482)', () => {
     }
     await settle();
     await submit(w as any, 'Again, please.');
-    expect(live.sent.at(-1)).toMatchObject({ sessionId: pending.id, branch: { sessionId: source.id, conversationId: chat, messageId: replyId } });
+    expect(live.sent.at(-1)).toMatchObject({ sessionId: pending.id, provider: 'chatgpt', branch: { sessionId: source.id, conversationId: chat, messageId: replyId } });
   });
 });
 
@@ -1130,6 +1136,46 @@ describe('edit and resubmit (#365)', () => {
   };
   const editButton = (w: { document: Document }, text: string) => [...w.document.querySelectorAll('#timeline > .ev-user_message')]
     .find(row => row.textContent!.includes(text))?.querySelector<HTMLButtonElement>('.question-edit') ?? null;
+
+  it('RC9: edits a confirmed Gemini prompt copy without replacing history or sending before confirmation', async () => {
+    const conversationId = '51e48eac894e0ecb';
+    const wire = '[[GF_CONTEXT:5]]\nrules\n[[/GF_CONTEXT]]\n\nFirst question';
+    const original = q(1, 'user:query-1', wire, 'gemini-turn:query-1', {
+      conversationId, inputId: 'input-1', inputDelivery: 'confirmed', authoredText: 'First question', source: 'app'
+    });
+    const events = [original, a(2, 'answer-1', 'First answer', 'gemini-turn:query-1'), end(3, 'gemini-turn:query-1'),
+      q(4, 'user:query-reload', wire.replace(/\n/g, '') + '## Local GemForge MCP tools (cos-mcp v1)Available tools (JSON):[{"surface":"core","name":"read"}]', 'gemini-turn:query-reload', { conversationId }),
+      q(5, 'user:query-2', 'Unverified internal prompt', 'gemini-turn:query-2', { conversationId })];
+    const { w, live } = await boot(events, true, [], [], { summary: { provider: 'gemini', conversationId, chatIds: [conversationId],
+      selectedModel: { conversationId, model: 'gemini-flagship', reasoningEffort: 'high', observedAt: T0 } } });
+    const input = w.document.getElementById('chatInput') as HTMLTextAreaElement;
+    expect(w.document.querySelector('#timeline')!.textContent).not.toContain('Local GemForge MCP tools');
+    expect(w.document.querySelectorAll('#timeline > .ev-user_message')).toHaveLength(2);
+    input.value = 'Unfinished draft';
+    const resendButton = () => [...w.document.querySelectorAll('#timeline > .ev-user_message')]
+      .find(row => row.textContent!.includes('First question'))?.querySelector<HTMLButtonElement>('.question-resend') ?? null;
+    const button = resendButton();
+    expect(button?.title).toBe('Send a copy');
+    expect(editButton(w, 'First question')).toBeNull();
+    expect(editButton(w, 'Unverified internal prompt')).toBeNull();
+    button!.click(); await settle();
+    expect(input.value).toBe('First question');
+    expect(w.document.getElementById('editDraft')!.textContent).toContain('Preparing a copy · sends a new message; keeps history');
+    expect(live.sent).toHaveLength(0);
+    w.document.querySelector<HTMLButtonElement>('#editDraft .edit-draft-cancel')!.click(); await settle();
+    expect(input.value).toBe('Unfinished draft');
+    resendButton()!.click(); await settle();
+    input.value = 'First question revised';
+    input.dispatchEvent(new w.Event('input', { bubbles: true }));
+    await submit(w as any);
+    expect(live.sent).toHaveLength(1);
+    expect(live.sent[0]).toMatchObject({ sessionId: summary([]).id, provider: 'gemini', text: 'First question revised', mode: 'auto',
+      geminiEditCopy: { conversationId, messageId: 'user:query-1' } });
+    expect(live.sent[0]).not.toHaveProperty('edit');
+    expect(live.sent[0]).not.toHaveProperty('delivery');
+    expect(input.value).toBe('Unfinished draft');
+    expect(live.events).toEqual(events);
+  });
 
   it('edits one of your questions from the composer and sends it as ChatGPT\'s edit of that question', async () => {
     const { w, live } = await boot(exchange(), true, [], [], { summary: { conversationId: chat } });

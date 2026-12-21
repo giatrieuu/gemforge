@@ -157,6 +157,7 @@ import {
   goalViewFor,
   resetGoalStateForTests,
   resolveTemporaryPlannerProvider,
+  restoreGoalSendIntentsNow,
   setGoalObjectiveNow,
   setGoalSwitchNow,
   startGoalDraft
@@ -912,7 +913,7 @@ describe('Wave 7 Domain 3: Gemini Native Temporary Chat controls & anti-spoofing
     return { win, CLF_DOM: win.CLF_DOM };
   }
 
-  it('clicks VI "Cuộc trò chuyện tạm thời", "Trò chuyện tạm thời" mat-list-item, and sidebar navToggle cleanly without visible ReferenceError', () => {
+  it('clicks VI "Cuộc trò chuyện tạm thời", "Trò chuyện tạm thời" mat-list-item, and does not toggle an unrelated sidebar', () => {
     // 1. "Cuộc trò chuyện tạm thời" button
     const case1 = loadGeminiTempDom(
       `<nav><button id="vi-btn" aria-label="Cuộc trò chuyện tạm thời" aria-pressed="false">Cuộc trò chuyện tạm thời</button></nav>
@@ -925,7 +926,7 @@ describe('Wave 7 Domain 3: Gemini Native Temporary Chat controls & anti-spoofing
       btn1.setAttribute('aria-pressed', 'true');
     });
     expect(case1.CLF_DOM.temporaryChatReady()).toBe(false);
-    expect(() => case1.CLF_DOM.confirmTemporaryChatIntroduction()).not.toThrow();
+    expect(() => case1.CLF_DOM.confirmTemporaryChatIntroduction({ownedHelper: true})).not.toThrow();
     expect(c1Clicks).toBe(1);
     expect(case1.CLF_DOM.temporaryChatReady()).toBe(true);
 
@@ -941,11 +942,11 @@ describe('Wave 7 Domain 3: Gemini Native Temporary Chat controls & anti-spoofing
       item2.setAttribute('aria-selected', 'true');
     });
     expect(case2.CLF_DOM.temporaryChatReady()).toBe(false);
-    expect(() => case2.CLF_DOM.confirmTemporaryChatIntroduction()).not.toThrow();
+    expect(() => case2.CLF_DOM.confirmTemporaryChatIntroduction({ownedHelper: true})).not.toThrow();
     expect(c2Clicks).toBe(1);
     expect(case2.CLF_DOM.temporaryChatReady()).toBe(true);
 
-    // 3. Collapsed sidebar: clicks side-nav toggle without throwing ReferenceError
+    // 3. Missing native control: do not toggle a sidebar
     const case3 = loadGeminiTempDom(
       `<header><button id="nav-toggle" data-test-id="side-nav-menu-button" aria-label="Main menu"></button></header>
        <main><rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea></main>`
@@ -954,8 +955,8 @@ describe('Wave 7 Domain 3: Gemini Native Temporary Chat controls & anti-spoofing
     case3.win.document.getElementById('nav-toggle')!.addEventListener('click', () => {
       navClicks += 1;
     });
-    expect(() => case3.CLF_DOM.confirmTemporaryChatIntroduction()).not.toThrow();
-    expect(navClicks).toBe(1);
+    expect(() => case3.CLF_DOM.confirmTemporaryChatIntroduction({ownedHelper: true})).not.toThrow();
+    expect(navClicks).toBe(0);
 
     // 4. Anti-spoofing: text/buttons inside <user-query>, <model-response>, .markdown are NEVER trusted or clicked
     const spoofed = loadGeminiTempDom(
@@ -976,7 +977,7 @@ describe('Wave 7 Domain 3: Gemini Native Temporary Chat controls & anti-spoofing
     spoofed.win.document.getElementById('spoof-u')!.addEventListener('click', () => { spoofClicks += 1; });
     spoofed.win.document.getElementById('spoof-m')!.addEventListener('click', () => { spoofClicks += 1; });
     expect(spoofed.CLF_DOM.temporaryChatReady()).toBe(false);
-    spoofed.CLF_DOM.confirmTemporaryChatIntroduction();
+    spoofed.CLF_DOM.confirmTemporaryChatIntroduction({ownedHelper: true});
     expect(spoofClicks).toBe(0);
     expect(spoofed.CLF_DOM.temporaryChatReady()).toBe(false);
   });
@@ -1242,6 +1243,8 @@ describe('Wave 7 Domain 5: Zero-burn AGY local Plan & low-cost Gemini Goal Judge
 
   beforeEach(async () => {
     dir = await initTempRuntime('gf-w7-d5-');
+    // This fixture skips bridge startup. Restore the real intent store in the empty test directory.
+    expect(await restoreGoalSendIntentsNow()).toMatchObject({ status: 'absent_empty', healthy: true });
     mainGeminiBrowserOwner.revoke();
     const workspaceDir = path.join(dir, 'workspace');
     await fs.mkdir(workspaceDir, { recursive: true });

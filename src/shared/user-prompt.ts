@@ -32,17 +32,18 @@ function asTyped(text: string): string {
 
 function readFrame(text: string): string | null {
   const identity = continuation(text);
-  const header = /^\[\[COS_CONTEXT:(\d{1,6})\]\]\n/.exec(text.slice(identity.length));
+  const header = /^\[\[(GF|COS)_CONTEXT:(\d{1,6})\]\]\n/.exec(text.slice(identity.length));
   if (!header) return null;
-  const end = identity.length + header[0].length + Number(header[1]);
-  const boundary = '\n[[/COS_CONTEXT]]\n\n';
+  const end = identity.length + header[0].length + Number(header[2]);
+  const boundary = '\n[[/' + header[1] + '_CONTEXT]]\n\n';
   return text.startsWith(boundary, end) ? identity + text.slice(end + boundary.length) : null;
 }
 
 /** Recognize a complete Gemini tool catalog only as a candidate suffix. The
  * caller must independently verify the entire preceding outbox frame. */
 export function geminiCatalogStart(text: string): number {
-  const header = '## Local CoS MCP tools (cos-mcp v1)';
+  const headers = ['## Local GemForge MCP tools (cos-mcp v1)', '## Local CoS MCP tools (cos-mcp v1)'];
+  const header = headers.reduce((latest, value) => text.lastIndexOf(value) > text.lastIndexOf(latest) ? value : latest);
   const start = text.lastIndexOf(header);
   if (start < 0 || !text.endsWith(']')) return -1;
   const suffix = text.slice(start + header.length);
@@ -93,7 +94,7 @@ export function prependUserPrompt(text: string, instructions: string): string {
   // Input is raw authored text, never evidence that the app issued a prior frame.
   const authored = text;
   const identity = continuation(authored);
-  return `${identity}[[COS_CONTEXT:${instructions.length}]]\n${instructions}\n[[/COS_CONTEXT]]\n\n${authored.slice(identity.length)}`;
+  return `${identity}[[GF_CONTEXT:${instructions.length}]]\n${instructions}\n[[/GF_CONTEXT]]\n\n${authored.slice(identity.length)}`;
 }
 
 /** Native text alone cannot establish that a person typed an app frame. */

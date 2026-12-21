@@ -505,6 +505,88 @@ describe('main Gemini browser owner cannot be inferred from ordinary extension p
     expect(isolated.slotGeneration(slotId)).toBeNull();
   });
 
+  it('M10 re-pair preserves the selected existing slot and requires fresh proof from the exact profile and new extension', () => {
+    if (process.platform !== 'win32') return;
+    temp = mkdtempSync(path.join(os.tmpdir(), 'gemforge-repair-fixture-'));
+    const localAppData = path.join(temp, 'LocalAppData');
+    const userData = path.join(localAppData, 'Google', 'Chrome', 'User Data');
+    const profile8 = path.join(userData, 'Profile 8');
+    const profile9 = path.join(userData, 'Profile 9');
+    mkdirSync(profile8, { recursive: true });
+    mkdirSync(profile9, { recursive: true });
+    writeFileSync(path.join(userData, 'Local State'), JSON.stringify({
+      profile: { info_cache: { 'Profile 8': { user_name: 'primary@example.test' }, 'Profile 9': { user_name: 'backup@example.test' } } }
+    }));
+    const prior = process.env.LOCALAPPDATA;
+    process.env.LOCALAPPDATA = localAppData;
+    const publish = (folder: string, origin: string, challenge: string) => {
+      const store = path.join(folder, 'Local Extension Settings', origin.slice('chrome-extension://'.length));
+      mkdirSync(store, { recursive: true });
+      writeFileSync(path.join(store, '000003.log'), profileChallengeLog(challenge));
+    };
+    try {
+      const isolated = new GeminiMainBrowserOwner();
+      const slotA = `slot-${'a'.repeat(16)}`, slotB = `slot-${'b'.repeat(16)}`;
+      const oldIdentity = { browserId, extensionOrigin, host: 'browser', bridgePort };
+      const backup = { ...oldIdentity, browserId: 'backupfixturebrowser0001' };
+      const enroll = (id: string, folder: string, label: string, identity: typeof oldIdentity) => {
+        const code = isolated.beginNativePairing('pro', folder, Date.now(), id, label)!.code;
+        const claim = isolated.claimNativePairing({ ...identity, code })!;
+        publish(folder, identity.extensionOrigin, claim.challenge!);
+        return isolated.completeProfileChallenge(identity, claim.challenge!)!;
+      };
+      const first = enroll(slotA, profile8, 'Pro 1', oldIdentity);
+      const second = enroll(slotB, profile9, 'Pro 2', backup);
+      expect(isolated.selectSlot(slotB)).toBe(true);
+      const activeBefore = isolated.activeSlotsSnapshot();
+      const before = isolated.protectedSnapshot(slotA);
+      const generation = isolated.slotGeneration(slotA)!;
+      expect(isolated.beginNativeRePairing(slotA, generation + 1)).toBeNull();
+      expect(isolated.beginNativePairing('pro', profile8, Date.now(), `slot-${'c'.repeat(16)}`, 'Duplicate')).toBeNull();
+      const newIdentity = { ...oldIdentity, browserId: 'managedfixturebrowser001', extensionOrigin: `chrome-extension://${'b'.repeat(32)}` };
+      expect(isolated.beginProfileRenewal(newIdentity)).toBeNull();
+      const repair = isolated.beginNativeRePairing(slotA, generation)!;
+      expect(repair.slotId).toBe(slotA);
+      expect(isolated.hasActiveRepair()).toBe(true);
+      expect(isolated.pendingPairingIsRepair()).toBe(true);
+      const claim = isolated.claimNativePairing({ ...newIdentity, code: repair.code })!;
+      expect(claim).toMatchObject({ slotId: slotA, tier: 'pro', challenge: expect.any(String) });
+      expect(claim.proof).toBeUndefined();
+      expect(isolated.challengeIsRepair(claim.challenge!)).toBe(true);
+      expect(isolated.protectedSnapshot(slotA)).toBe(before);
+      expect(isolated.claimNativePairing({ ...newIdentity, code: repair.code })).toBeNull();
+      publish(profile9, newIdentity.extensionOrigin, claim.challenge!);
+      publish(profile8, oldIdentity.extensionOrigin, claim.challenge!);
+      expect(isolated.completeProfileChallenge(newIdentity, claim.challenge!)).toBeNull();
+      expect(isolated.completeProfileChallenge(oldIdentity, claim.challenge!)).toBeNull();
+      expect(isolated.verify({ ...oldIdentity, proof: first.proof })).toBe(true);
+      publish(profile8, newIdentity.extensionOrigin, claim.challenge!);
+      const replaced = isolated.completeProfileChallenge(newIdentity, claim.challenge!)!;
+      expect(replaced.slotId).toBe(slotA);
+      expect(replaced.proof).not.toBe(first.proof);
+      expect(isolated.isSlotGenerationCurrent(slotA, generation)).toBe(false);
+      expect(isolated.isSlotGenerationCurrent(slotA, generation + 1)).toBe(true);
+      expect(isolated.verify({ ...oldIdentity, proof: first.proof })).toBe(false);
+      expect(isolated.verify({ ...newIdentity, proof: replaced.proof })).toBe(true);
+      expect(isolated.verify({ ...backup, proof: second.proof })).toBe(true);
+      expect(isolated.activeSlotsSnapshot()).toBe(activeBefore);
+      expect(isolated.listSlots()).toHaveLength(2);
+      expect(isolated.listSlots().find(slot => slot.id === slotA)?.label).toBe('Pro 1');
+      expect(isolated.hasActiveRepair()).toBe(false);
+      expect(isolated.completeProfileChallenge(newIdentity, claim.challenge!)).toBeNull();
+      const restarted = new GeminiMainBrowserOwner();
+      expect(restarted.restoreProtectedSnapshot(slotA, isolated.protectedSnapshot(slotA))).toBe(true);
+      expect(restarted.restoreProtectedSnapshot(slotB, isolated.protectedSnapshot(slotB))).toBe(true);
+      expect(restarted.restoreActiveSlots(activeBefore)).toBe(true);
+      expect(restarted.selectedSlot()).toBe(slotB);
+      expect(restarted.verify({ ...newIdentity, proof: replaced.proof })).toBe(true);
+      expect(restarted.verify({ ...oldIdentity, proof: first.proof })).toBe(false);
+    } finally {
+      if (prior === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = prior;
+    }
+  });
+
   it('bumps slotGeneration on Chrome profile challenge enrollment and renewal', () => {
     if (process.platform !== 'win32') return;
     temp = mkdtempSync(path.join(os.tmpdir(), 'gemforge-gen-renewal-'));

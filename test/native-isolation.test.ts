@@ -24,6 +24,7 @@ const electron = vi.hoisted(() => ({
 }));
 vi.mock('electron', () => electron);
 let dir: string, resources: string, executable: string, parent: string, root: string, run: IsolationRun;
+const packageVersion = (JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version;
 const id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const read = (args: Partial<Parameters<typeof readIsolationRun>[0]> = {}) => readIsolationRun({
   argv: ['--gf-isolated-root', root, '--gf-disconnected'], env: {},
@@ -463,7 +464,7 @@ describe('real disconnected diagnostic and renderer request guard', () => {
       expect(isolationPortAllowed(port)).toBe(true);
       const answer=await request(port,ISOLATION_STATUS_PATH);
       expect(answer.status).toBe(200);
-      expect(JSON.parse(answer.body)).toEqual({app:'gemforge',version:'2.1.54',bridge:15,build:ISOLATION_BUILD,mode:'disconnected',runId:id,paired:false,diagnosticOnly:true});
+      expect(JSON.parse(answer.body)).toEqual({app:'gemforge',version:packageVersion,bridge:15,build:ISOLATION_BUILD,mode:'disconnected',runId:id,paired:false,diagnosticOnly:true});
       expect(answer.headers['access-control-allow-origin']).toBeUndefined();
       for(const route of ['/hello','/pair','/commands','/activity','/gemini/enroll','/upload','/wake','/status',ISOLATION_STATUS_PATH+'?x=1'])
         expect((await request(port,route)).status).toBe(403);

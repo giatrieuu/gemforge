@@ -358,7 +358,7 @@ describe('Dual-Brain Verify prompt injection across openings and mid-session fol
     const authored = 'Refactor src/main/bridge.ts and verify no race conditions';
 
     const geminiChat = await prepareSessionPrompt(authored, { projectId: project.id, provider: 'gemini' });
-    expect(geminiChat).toMatch(/^\[\[COS_CONTEXT:\d+\]\]\n/);
+    expect(geminiChat).toMatch(/^\[\[GF_CONTEXT:\d+\]\]\n/);
     expect(geminiChat).toContain('# Gemini Prime in GemForge');
     expect(geminiChat).toContain('# Dual-Brain Adversarial Verification');
     expect(geminiChat).toContain('configured gpt-6-thinking/high applies unless user overrides');
@@ -424,7 +424,7 @@ describe('Dual-Brain Verify prompt injection across openings and mid-session fol
       provider: 'gemini',
       geminiChatMode: 'chat'
     });
-    expect(followup).toMatch(/^\[\[COS_CONTEXT:\d+\]\]\n/);
+    expect(followup).toMatch(/^\[\[GF_CONTEXT:\d+\]\]\n/);
     expect(followup).toContain('# Dual-Brain Adversarial Verification');
     expect(followup).toContain('configured gpt-6-thinking/high applies unless user overrides');
     expect(followup).not.toContain('# Gemini Prime in GemForge');
@@ -463,7 +463,7 @@ describe('Dual-Brain Verify prompt injection across openings and mid-session fol
       geminiChatMode: 'task'
     });
     expect(taskFollowup).toBe('Cloud task\nline two');
-    expect(taskFollowup).not.toContain('COS_CONTEXT');
+    expect(taskFollowup).not.toMatch(/(?:COS|GF)_CONTEXT/);
 
     // Included symmetrically for top-level ChatGPT human follow-ups (targets Gemini reviewer), excluded for ChatGPT workers and AGY.
     const chatgptFollowup = await prepareSkillFollowup(authored, authored, undefined, { provider: 'chatgpt' });

@@ -114,7 +114,14 @@ it('re-notifies only the same pending approved Gemini placement without opening 
   expect(wake).toHaveBeenCalledTimes(1);
   expect(cleared).toHaveBeenCalledOnce();
   timeouts[0]!();
-  expect(drop).toHaveBeenCalledOnce(); // Without native redemption, even a handed-out offer expires.
+  expect(drop).not.toHaveBeenCalled(); // The command deadline now owns the claimed worker.
+  expect(open).not.toHaveBeenCalled();
+  // An offer which has never been collected must still expire, without an OS fallback.
+  command.placement = { provider: 'gemini' };
+  schedule(command);
+  timeouts[1]!();
+  expect(drop).toHaveBeenCalledOnce();
+  expect(drop).toHaveBeenCalledWith(command, expect.stringContaining('before the deadline'));
   expect(open).not.toHaveBeenCalled();
 });
 const { mainGeminiBrowserOwner } = await import('../src/main/gemini-main-browser-owner.js');
@@ -2665,6 +2672,16 @@ describe('MCP-over-DOM bridge gateway', () => {
       expect(result).toMatchObject({ status: 200, body: { ok: true } });
       expect(JSON.stringify(result.body)).toContain('The worker finish call completed.');
       expect(JSON.stringify(result.body)).not.toContain('upstream private completion text');
+      const token = result.body.finishDeliveryToken;
+      expect(token).toMatch(/^[a-f0-9-]{36}$/i);
+      const grant = (finishDeliveryToken?: string, source = worker.source) =>
+        request('POST', '/mcp-bridge/result-authority', { browser: geminiBrowser, body: {
+          conversationId: worker.conversationId, agentCommandId: worker.commandId, source, finishDeliveryToken
+        } });
+      expect((await grant()).status).toBe(409);
+      expect((await grant(token, { ...worker.source, navigationEpoch: worker.source.navigationEpoch + 1 })).status).toBe(409);
+      expect(await grant(token)).toMatchObject({ status: 200, body: { ok: true } });
+      expect((await grant(token)).status).toBe(409);
       const replay = await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: finish });
       expect(replay.status).toBe(409);
       const later = await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: {
@@ -2673,6 +2690,50 @@ describe('MCP-over-DOM bridge gateway', () => {
       expect(later.status).toBe(409);
       expect(calls).toBe(1);
     } finally { await stub.close(); }
+  });
+
+  it('M10: accepted Gemini worker Stop suppresses an in-flight result and its later Send authority', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    const prime = randomUUID().replaceAll('-', '').slice(0, 16);
+    await createSession({ conversationId: prime });
+    spawn({ workers: [{ task: 'Read a local fixture', provider: 'gemini', model: 'neon', reasoning_effort: 'high' }],
+      caller: { conversationId: prime } });
+    await waitForOpened(1);
+    const worker = await openGeminiWorker(0, prime);
+    const session = await findSessionByConversation(worker.conversationId, { requireUnique: true });
+    const turnId = 'm10-worker-stop';
+    await recordChatObservations(worker.conversationId, [
+      { kind: 'user_message', messageId: 'm10-worker-question', text: 'Read a local fixture', time: Date.now() },
+      { kind: 'turn_start', turnId, time: Date.now() }
+    ], null, 'gemini');
+    const held: { release?: () => void } = {};
+    const stub = await startMcpBridgeStub(async ({ body }) => {
+      if (body['method'] === 'tools/call') await new Promise<void>(resolve => { held.release = resolve; });
+      return { jsonrpc: '2.0', id: body['id'], result: { content: [{ type: 'text', text: 'private stopped-worker result' }] } };
+    });
+    const scope = { conversationId: worker.conversationId, agentCommandId: worker.commandId, source: worker.source };
+    const call = { ...scope, callId: 'm10-worker-stop-read', provider: 'gemini', surface: 'core', name: 'read', arguments: {} };
+    const grant = () => request('POST', '/mcp-bridge/result-authority', { browser: geminiBrowser, body: scope });
+    try {
+      const pending = request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: call });
+      try {
+        await vi.waitFor(() => expect(held.release).toBeTypeOf('function'));
+        expect(await grant()).toMatchObject({ status: 200, body: { ok: true } });
+        const { stopSessionTurn } = await import('../src/main/bridge.js');
+        expect(await stopSessionTurn(session!.id, turnId)).toMatchObject({ stopPending: true });
+        expect((await grant()).status).toBe(409);
+      } finally { held.release?.(); }
+      const result = await pending;
+      // An already-running call can have an unknown terminal outcome when Stop
+      // retires its authority during ledger publication. Neither response is a grant.
+      expect([['409', 'invalid_gemini_document_lease'], ['503', 'call_outcome_unknown']])
+        .toContainEqual([String(result.status), result.body.error]);
+      expect(result.body.ok).not.toBe(true);
+      expect(JSON.stringify(result.body)).not.toContain('private stopped-worker result');
+      expect((await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: call })).status).toBe(409);
+      expect(stub.seen.filter(row => row.body['method'] === 'tools/call')).toHaveLength(1);
+    } finally { held.release?.(); await stub.close(); }
   });
 
   it('keeps the exact Hydrogen/Cao document lease across read, agents.message and self-finish', async () => {
@@ -2897,6 +2958,258 @@ describe('MCP-over-DOM bridge gateway', () => {
     }
   }
 
+  it.each(['confirmed', 'unknown', 'retired', 'reproof-confirmed'] as const)('v1.0.2 protects an open authorized durable wait across expired renderer activity until %s', async (terminal) => {
+    // Real HTTP + real local MCP, with a case-local synthetic enrolled slot. No
+    // provider, actual Chrome, or staged authority bypass participates.
+    isolatedGeminiOpeningFixture();
+    delete process.env.COS_GEMINI_STAGING;
+    await pair();
+    await primeConfig();
+    const config = getConfig();
+    await saveConfig({ ...config, multiAgent: { ...config.multiAgent, recoverAgentTabs: false } });
+    const profile = path.join(dir, `v102-liveness-${terminal}`, 'gemini-staging-chrome-profile');
+    await fs.mkdir(profile, { recursive: true });
+    await fs.writeFile(path.join(profile, '.cos-staging-profile.json'), JSON.stringify({ owner: 'cos-gemini-smoke-v1', profile }));
+    const proof = mainGeminiBrowserOwner.enrollAfterNativeApproval({ approved: true, profilePath: profile,
+      extensionOrigin: EXTENSION_ORIGIN, browserId: geminiBrowser, bridgePort: Number(new URL(base).port), tier: 'pro' });
+    expect(proof).toBeTruthy();
+    const approved = { browser: geminiBrowser, host: 'browser', geminiProof: proof! };
+    const post = (route: string, body: unknown) => request('POST', route, { ...approved, body });
+    const conv = randomUUID().replaceAll('-', '').slice(0, 16);
+    const session = await createSession({ conversationId: conv, provider: 'gemini', title: 'v102 liveness fixture' });
+    const input = await import('../src/main/session/input.js');
+    const barrierModule = await import('../src/main/mcp-bridge-barriers.js');
+    const broker = await import('../src/main/agents.js');
+    // This suite resets its parent ledger per test; its synthetic sidecar must
+    // share that lifetime (in particular the intentionally unknown outcome).
+    await writeDurableNow(barrierModule.MCP_BRIDGE_BARRIERS_STATE, null);
+    const endpoint = await startMcpServer(() => ({ roots: [{ name: 'workspace', path: dir }], caps: { ...ALL_CAPABILITIES },
+      readOnly: false, sessionTools: true, agentTools: true }));
+    publishBridgeMcpEndpoint(endpoint.urls, endpoint.publication);
+    try {
+      await withCleanInputs(async () => {
+        const id = randomUUID();
+        const source = { tab: 91, documentId: `v102-${terminal}`, navigationEpoch: 1 };
+        const owner = `${source.tab}:${source.documentId}:0`;
+        await input.enqueueInput({ id, sessionId: session.id, provider: 'gemini', text: 'Read harmless fixture',
+          mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
+        expect((await post('/input/claim', { id, owner, conversationId: conv, requiresAuthorization: true,
+          provider: 'gemini', source })).status).toBe(200);
+        expect((await post('/input/claim', { id, owner, conversationId: conv, authorize: true })).body).toEqual({ ok: true });
+        expect((await post('/input/ack', { id, owner, conversationId: conv, provider: 'gemini', source,
+          messageId: 'v102-native-user' })).body).toEqual({ ok: true, geminiPrime: true });
+        const caller = { requestId: null, conversationId: conv, sessionId: session.id };
+        const spawned = spawn({ caller, workers: [{ task: 'Read fixture only', provider: 'chatgpt' }] });
+        const workerConv = randomUUID().replaceAll('-', '').slice(0, 16);
+        expect(bindConversation('worker-1', workerConv, spawned.runId)).toBe(true);
+        await createSession({ conversationId: workerConv, provider: 'chatgpt' });
+        const turnId = 'gemini-turn-fixture-1';
+        const assistantId = `${turnId}:message`;
+        const assistantText = 'JSON\n{"cos_mcp":true,"surface":"core","name":"agents","arguments":{"action":"wait","mode":"all_terminal","timeout_ms":1800000}}';
+        const transcriptSha256 = createHash('sha256').update(JSON.stringify([
+          ['user', 'Read harmless fixture'], ['assistant', assistantText]
+        ])).digest('hex');
+        const observedAt = Date.now();
+        // The native response to a wait call can already be terminal at the
+        // provider before the durable local barrier becomes ready.
+        expect((await post('/events', { conversationId: conv, provider: 'gemini', events: [
+          { kind: 'user_message', time: observedAt, messageId: 'v102-native-user', text: 'Read harmless fixture' },
+          { kind: 'turn_start', time: observedAt, turnId },
+          { kind: 'assistant_message', time: observedAt, turnId, messageId: assistantId, state: 'final', final: true,
+            text: assistantText },
+          { kind: 'turn_end', time: observedAt, turnId, outcome: 'completed' }
+        ] })).status).toBe(200);
+        expect((await getSession(session.id))?.lastTurnEndAt).toBeGreaterThan(0);
+        const wait = await post('/mcp-bridge/call', { conversationId: conv, provider: 'gemini', agentCommandId: id,
+          source, callId: 'v102-liveness-wait', surface: 'core', name: 'agents',
+          arguments: { action: 'wait', mode: 'all_terminal', timeout_ms: 30 * 60_000 },
+          capabilities: { durableWaitBarrier: 1 }, fastPathMs: 20,
+          sourceAssistantTurn: { messageId: assistantId, turnId, blocksSignature: 'fixture-blocks' },
+          ...(terminal === 'reproof-confirmed' ? { transcriptSha256 } : {}) });
+        expect(wait, JSON.stringify(wait.body)).toMatchObject({ status: 202, body: { suspended: true } });
+        const barrierId = wait.body.barrierId as string;
+        expect(barrierModule.getBarrierById(barrierId)?.phase).toBe('suspended');
+        const started = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => started + 21 * 60_000);
+        const status = () => post('/status', { openConversations: [conv] });
+        const claim = () => post('/mcp-bridge/barrier/claim', { barrierId, conversationId: conv, source });
+        try {
+          // All ordinary activity grants, including 20-minute deliberate Gemini
+          // silence, are expired; the 30-minute wait itself remains owed.
+          expect(barrierModule.getBarrierById(barrierId)?.phase).toBe('suspended');
+          const suspended = await status();
+          expect(suspended.status).toBe(200);
+          expect.soft(suspended.body.nonDiscardableConversations, 'suspended wait must retain renderer custody').toContain(conv);
+
+          expect(broker.fenceWorkerGenerationAdmission(workerConv, 1)?.fenced).toBe(true);
+          const finish = broker.stageFinishAgent({ requestId: null, conversationId: workerConv, runId: spawned.runId }, '391 fixture');
+          expect(finish.report).not.toBeNull();
+          expect(await persistCriticalSwarmNow()).toBe(true);
+          finish.commit();
+          expect(broker.completeWorkerGenerationClosure({ conversationId: workerConv, assignmentSeq: 1,
+            inFlightAdmittedCount: 0, unknownOutcomeCount: 0, finishReceiptId: finish.info.finishReceiptId!,
+            reportId: finish.report!.id })).toMatchObject({ verifiedTerminal: true });
+          if (swarmRunning(spawned.runId)) expect(releaseQuiescentRun({}, spawned.runId)).toBe(true);
+          expect(swarmRunning(spawned.runId)).toBe(false);
+          expect(snapshotSwarm()?.dormantRuns?.some(run => run.primeConversationId === conv)).toBe(true);
+          expect(await persistCriticalSwarmNow()).toBe(true);
+          await vi.waitFor(() => expect(barrierModule.getBarrierById(barrierId)?.phase).toBe('result_ready'));
+          expect(barrierModule.getBarrierById(barrierId)?.resultPayload?.canonicalReportIds).toEqual([finish.report!.id]);
+          const ready = await status();
+          expect(ready.status).toBe(200);
+          expect.soft(ready.body.nonDiscardableConversations, 'ready dormant wait must retain renderer custody').toContain(conv);
+          expect(ready.body.closableConversations).not.toContain(conv);
+          const activity = await request('GET', `/activity?conversationId=${conv}&since=0`, approved);
+          expect(activity.body.pendingMcpBarrier).toMatchObject({ barrierId, phase: 'result_ready' });
+          expect((await claim()).status).toBe(200);
+          expect((await post('/status', { openConversations: [] })).body.nonDiscardableConversations).not.toContain(conv);
+          const wrongSlot = await request('POST', '/status', { ...approved, geminiProof: 'wrong-proof', body: { openConversations: [conv] } });
+          expect(wrongSlot.body.nonDiscardableConversations).not.toContain(conv);
+          const otherProfile = path.join(dir, `v102-other-${terminal}`, 'gemini-staging-chrome-profile');
+          await fs.mkdir(otherProfile, { recursive: true });
+          await fs.writeFile(path.join(otherProfile, '.cos-staging-profile.json'), JSON.stringify({ owner: 'cos-gemini-smoke-v1', profile: otherProfile }));
+          const otherBrowser = 'v102otherbrowser00001';
+          const otherProof = mainGeminiBrowserOwner.enrollAfterNativeApproval({ approved: true, profilePath: otherProfile,
+            extensionOrigin: EXTENSION_ORIGIN, browserId: otherBrowser, bridgePort: Number(new URL(base).port),
+            tier: 'pro', slotId: 'slot-v102other0001' });
+          expect(otherProof).toBeTruthy();
+          const foreign = { browser: otherBrowser, host: 'browser', geminiProof: otherProof! };
+          const foreignStatus = await request('POST', '/status', { ...foreign, body: { openConversations: [conv] } });
+          expect(foreignStatus.status).toBe(200);
+          expect(foreignStatus.body.nonDiscardableConversations).not.toContain(conv);
+          expect((await request('POST', '/mcp-bridge/barrier/claim', { ...foreign, body: { barrierId, conversationId: conv, source } })).status).toBe(403);
+          setChatBlocked(conv, true);
+          expect((await status()).body.nonDiscardableConversations).not.toContain(conv);
+          expect((await claim()).status).toBe(409);
+          setChatBlocked(conv, false);
+
+          if (terminal !== 'reproof-confirmed') {
+            expect((await post('/closed', { conversationId: conv, provider: 'gemini', manual: true })).status).toBe(200);
+            expect(barrierModule.getBarrierById(barrierId)?.tabDeliberatelyClosed).toBe(true);
+            expect((await status()).body.nonDiscardableConversations).not.toContain(conv);
+            expect((await request('GET', `/activity?conversationId=${conv}&visible=0`, approved)).body.pendingMcpBarrier).toBeUndefined();
+            expect((await request('GET', `/activity?conversationId=${conv}&visible=1`, approved)).body.pendingMcpBarrier).toMatchObject({ barrierId });
+            expect.soft((await status()).body.nonDiscardableConversations, 'explicitly reopened ready tab').toContain(conv);
+          } else {
+            // Same-document remount is not a deliberate tab close. Reproof still
+            // requires a live session, not just the activity visibility flag.
+            expect((await getSession(session.id))?.endedAt).toBeNull();
+          }
+
+          let claimed = await claim();
+          expect(claimed.status).toBe(200);
+          if (terminal === 'retired') {
+            const bridge = await import('../src/main/bridge.js');
+            await bridge.retireGeminiAuthorityGenerationNow(session.id, conv, 'prime', 2, id);
+            expect((await claim()).status).toBe(409);
+            expect((await status()).body.nonDiscardableConversations).not.toContain(conv);
+            return;
+          }
+          let deliveredAssistantId = assistantId;
+          let deliveredTurnId = turnId;
+          if (terminal === 'reproof-confirmed') {
+            const original = structuredClone(barrierModule.getBarrierById(barrierId)!);
+            const proofBody = { barrierId, conversationId: conv, commandId: id, geminiChatMode: 'chat',
+              transcriptSha256, source, sourceAssistantId: 'assistant:native-b', sourceTurnId: 'gemini-turn:native-b',
+              expectedSourceAssistantId: assistantId, expectedSourceTurnId: turnId };
+            const reprove = (patch: Record<string, unknown> = {}) => post('/gemini/reprove-turn', { ...proofBody, ...patch });
+            const invalid: Record<string, unknown>[] = [
+              { expectedSourceAssistantId: 'assistant:stale' }, { expectedSourceTurnId: 'gemini-turn:stale' },
+              { expectedSourceAssistantId: undefined }, { expectedSourceTurnId: undefined },
+              { transcriptSha256: 'b'.repeat(64) },
+              { source: { ...source, navigationEpoch: source.navigationEpoch + 1 } },
+              { source: { ...source, tab: source.tab + 1, documentId: 'foreign-document' } },
+              { sourceAssistantId: assistantId, sourceTurnId: turnId },
+              { sourceAssistantId: 'assistant:other' }, { sourceAssistantId: 'user:native-b' },
+              { sourceAssistantId: 'assistant:native-b\n', sourceTurnId: 'gemini-turn:native-b\n' },
+              { sourceAssistantId: `assistant:${'x'.repeat(161)}`, sourceTurnId: `gemini-turn:${'x'.repeat(161)}` }
+            ];
+            for (const patch of invalid) {
+              expect(await reprove(patch), JSON.stringify(patch)).toMatchObject({ status: 409, body: { error: 'barrier_reproof_mismatch' } });
+              expect(barrierModule.getBarrierById(barrierId)).toEqual(original);
+            }
+            expect((await request('POST', '/gemini/reprove-turn', { ...foreign, body: proofBody })).status).toBe(403);
+            expect(barrierModule.getBarrierById(barrierId)).toEqual(original);
+
+            // Force both real HTTP requests to capture the same old source pair before
+            // the operation fence is released. A call-through spy observes entry only;
+            // no reproof, transaction, authority, or persistence implementation is mocked.
+            let releaseFence: (() => void) | undefined;
+            const held = barrierModule.withBarrierOpFence(original.key, () => new Promise<void>(resolve => { releaseFence = resolve; }));
+            const reproofSpy = vi.spyOn(barrierModule, 'reproveBarrierDocumentNow');
+            const contenders: Promise<Reply>[] = [];
+            try {
+              await vi.waitFor(() => expect(releaseFence).toBeTypeOf('function'));
+              contenders.push(reprove(), reprove({ sourceAssistantId: 'assistant:native-c', sourceTurnId: 'gemini-turn:native-c' }));
+              await vi.waitFor(() => expect(reproofSpy).toHaveBeenCalledTimes(2));
+              expect(barrierModule.getBarrierById(barrierId)).toEqual(original);
+            } finally {
+              releaseFence?.();
+              await held;
+              await Promise.allSettled(contenders);
+              reproofSpy.mockRestore();
+            }
+            const outcomes = await Promise.all(contenders);
+            expect(outcomes.map(reply => reply.status).sort()).toEqual([200, 409]);
+            expect(outcomes.find(reply => reply.status === 409)?.body.error).toBe('barrier_reproof_stale');
+            const winner = outcomes[0]!.status === 200 ? 'native-b' : 'native-c';
+            deliveredAssistantId = `assistant:${winner}`;
+            deliveredTurnId = `gemini-turn:${winner}`;
+            expect(barrierModule.getBarrierById(barrierId)).toMatchObject({ phase: 'result_ready', document: original.document,
+              sourceAssistantTurn: { ...original.sourceAssistantTurn, messageId: deliveredAssistantId, turnId: deliveredTurnId },
+              resultPayload: original.resultPayload });
+            expect((await readDurable<any>(barrierModule.MCP_BRIDGE_BARRIERS_STATE)).barriers.find((row: any) => row.barrierId === barrierId))
+              .toEqual(barrierModule.getBarrierById(barrierId));
+            expect(await reprove({ sourceAssistantId: 'assistant:native-d', sourceTurnId: 'gemini-turn:native-d' }))
+              .toMatchObject({ status: 409, body: { error: 'barrier_reproof_mismatch' } });
+            claimed = await claim();
+            expect(claimed).toMatchObject({ status: 200, body: { sourceAssistantTurn: { messageId: deliveredAssistantId, turnId: deliveredTurnId } } });
+            expect(snapshotSwarm()?.dormantRuns?.flatMap(run => run.agents).flatMap(agent => agent.queue)
+              .find(message => message.id === finish.report!.id)?.ackedAt).toBeFalsy();
+          }
+          const deliveryAttemptId = 'v102-inert-attempt';
+          const resultRevision = claimed.body.resultRevision;
+          const payloadText = claimed.body.canonicalDeliveryText;
+          expect((await post('/mcp-bridge/barrier/delivery-intent', { barrierId, conversationId: conv,
+            deliveryAttemptId, resultRevision, payloadText, priorRowAnchorId: deliveredAssistantId,
+            observedPriorAssistantId: deliveredAssistantId, source })).body).toMatchObject({ authorized: true });
+          expect(barrierModule.getBarrierById(barrierId)?.phase).toBe('delivery_intent');
+          expect((await status()).body.nonDiscardableConversations).toContain(conv);
+          if (terminal === 'reproof-confirmed') {
+            const intent = structuredClone(barrierModule.getBarrierById(barrierId)!);
+            expect(await post('/gemini/reprove-turn', { barrierId, conversationId: conv, commandId: id, geminiChatMode: 'chat',
+              transcriptSha256, source, sourceAssistantId: 'assistant:native-d', sourceTurnId: 'gemini-turn:native-d',
+              expectedSourceAssistantId: deliveredAssistantId, expectedSourceTurnId: deliveredTurnId }))
+              .toMatchObject({ status: 409, body: { error: 'barrier_reproof_mismatch' } });
+            expect(barrierModule.getBarrierById(barrierId)).toEqual(intent);
+          }
+          // Synthetic receipt only; no browser adapter and no native Send.
+          const receipt = terminal === 'unknown' ? { clicked: true, sent: false } : { clicked: true, sent: true,
+            acceptedUserMessageId: 'v102-inert-receipt', observedPayloadSha256: barrierModule.canonicalBarrierPayloadSha256(payloadText),
+            observedPriorAssistantId: deliveredAssistantId, observedPriorUserRowId: deliveredAssistantId };
+          const ack = await post('/mcp-bridge/barrier/delivery-ack', { barrierId, conversationId: conv, deliveryAttemptId,
+            resultRevision, source, ...receipt });
+          expect(ack.status).toBe(200);
+          if (terminal === 'unknown') expect(ack.body.outcome).toBe('delivery_unknown');
+          else expect(ack.body).toMatchObject({ phase: 'completed', consumedMessages: 1 });
+          if (terminal === 'reproof-confirmed') {
+            expect(await post('/mcp-bridge/barrier/delivery-intent', { barrierId, conversationId: conv,
+              deliveryAttemptId: 'v102-replay-refused', resultRevision, payloadText, priorRowAnchorId: deliveredAssistantId,
+              observedPriorAssistantId: deliveredAssistantId, source })).toMatchObject({ status: 404 });
+            expect(barrierModule.getBarrierById(barrierId)).toBeNull();
+          }
+          expect((await status()).body.nonDiscardableConversations).not.toContain(conv);
+        } finally { clock.mockRestore(); setChatBlocked(conv, false); }
+      });
+    } finally {
+      publishBridgeMcpEndpoint(null);
+      await endpoint.stop();
+      mainGeminiBrowserOwner.revoke();
+      barrierModule.resetBarriersForTests();
+      await writeDurableNow(barrierModule.MCP_BRIDGE_BARRIERS_STATE, null);
+    }
+  });
+
   it('unlocks Gemini Prime apply_patch, exec_command, agents.spawn and desktop with timeline correlation and idempotency', async () => {
     isolatedGeminiOpeningFixture();
     await pair();
@@ -2981,6 +3294,47 @@ describe('MCP-over-DOM bridge gateway', () => {
         expect(stub.seen.filter(row => row.body['method'] === 'tools/call')).toHaveLength(4);
       } finally { await stub.close(); }
     });
+  });
+
+  it('M10b RED: accepted Gemini Prime Stop retires the old command before native cancellation', async () => {
+    isolatedGeminiOpeningFixture();
+    await pair();
+    await primeConfig();
+    const stub = await primeStub();
+    try {
+      await withCleanInputs(async () => {
+        const first = await deliverGeminiPrimeInput();
+        expect(first.ack.body).toEqual({ ok: true, geminiPrime: true });
+        const session = await findSessionByConversation(first.conversationId, { requireUnique: true });
+        const turnId = 'm10b-prime-stop';
+        await recordChatObservations(first.conversationId, [
+          { kind: 'user_message', messageId: `prime-native-user-${first.id.slice(0, 8)}`, text: 'Prime the local smoke project', time: Date.now() },
+          { kind: 'turn_start', turnId, time: Date.now() }
+        ], null, 'gemini');
+        const scope = { scope: 'prime', conversationId: first.conversationId, agentCommandId: first.id, source: first.source };
+        const catalog = () => request('POST', '/mcp-bridge/tools', { browser: geminiBrowser, body: scope });
+        expect((await catalog()).status).toBe(200);
+        const resultAuthority = (source = first.source) => request('POST', '/mcp-bridge/result-authority',
+          { browser: geminiBrowser, body: { conversationId: first.conversationId, agentCommandId: first.id, source } });
+        expect(await resultAuthority()).toMatchObject({ status: 200, body: { ok: true } });
+        expect((await resultAuthority({ ...first.source, navigationEpoch: first.source.navigationEpoch - 1 })).status).toBe(409);
+        const call = { conversationId: first.conversationId, provider: 'gemini', agentCommandId: first.id, source: first.source,
+          callId: 'm10b-before-stop', surface: 'core', name: 'read', arguments: { paths: ['README.md'] } };
+        expect((await request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: call })).status).toBe(200);
+        const { stopSessionTurn } = await import('../src/main/bridge.js');
+        const stopped = await stopSessionTurn(session!.id, turnId);
+        expect(stopped.stopPending).toBe(true);
+        expect((await resultAuthority()).status).toBe(409);
+        expect((await catalog()).status).toBe(403);
+        expect(await request('POST', '/mcp-bridge/call', { browser: geminiBrowser,
+          body: { ...call, callId: 'm10b-late-call' } })).toMatchObject({ status: 409, body: { error: 'invalid_gemini_document_lease' } });
+        const replay = await request('POST', '/input/ack', { browser: geminiBrowser, body: {
+          id: first.id, owner: first.owner, conversationId: first.conversationId,
+          messageId: `prime-native-user-${first.id.slice(0, 8)}`, provider: 'gemini', source: first.source } });
+        expect(replay.body.geminiPrime).not.toBe(true);
+        expect(stub.seen.filter(row => row.body['method'] === 'tools/call')).toHaveLength(1);
+      });
+    } finally { await stub.close(); }
   });
 
   it('fences a superseded Gemini Prime document, disabled capabilities and an unenrolled production browser', async () => {
@@ -4107,7 +4461,8 @@ describe('MCP-over-DOM bridge gateway', () => {
           }
         };
       }
-      return { jsonrpc: '2.0', id: body['id'], result: { content: [{ type: 'text', text: hugeText }] } };
+      const text = args.mode === 'no-archive' ? 'x'.repeat(8 * 1024 * 1024 + 1) : hugeText;
+      return { jsonrpc: '2.0', id: body['id'], result: { content: [{ type: 'text', text }] } };
     });
     await withCleanInputs(async () => {
       try {
@@ -4137,9 +4492,21 @@ describe('MCP-over-DOM bridge gateway', () => {
         expect(textReply.body.ok).toBe(true);
         expect(textReply.body.content[0].text.startsWith('HEADER_LINE\n')).toBe(true);
         expect(textReply.body.content[0].text.length).toBeLessThanOrEqual(200_000);
+        expect(textReply.body.resultIncomplete).toBe(true);
         expect(textReply.body.overflowDocument).toMatchObject({ totalChars: hugeText.length });
         const tailChunk = await recordedLongTextChunk(session!.id, textReply.body.overflowDocument.attachmentId, hugeText.length - 100);
         expect(tailChunk?.text).toContain('TAIL_MARKER_999');
+
+        // Over the archive limit, the inline prefix still must not look complete.
+        const noArchive = { ...base, callId: 'prime-huge-no-archive', surface: 'core', name: 'read', arguments: { mode: 'no-archive' } };
+        const send = () => request('POST', '/mcp-bridge/call', { browser: geminiBrowser, body: noArchive });
+        const clipped = await send();
+        expect(clipped).toMatchObject({ status: 200, body: { ok: true, resultIncomplete: true } });
+        expect(clipped.body.overflowDocument).toBeUndefined();
+        expect(clipped.body.content[0].text).toHaveLength(200_000);
+        const beforeReplay = stub.seen.length;
+        expect(await send()).toMatchObject({ status: 200, body: clipped.body });
+        expect(stub.seen).toHaveLength(beforeReplay);
       } finally {
         await stub.close();
       }
@@ -8829,7 +9196,7 @@ describe('delivering a bootstrap', () => {
       expect(userPromptText(command.text)).toContain('PROJECT_TASK_PRESERVED');
       expect(userPromptText(command.text)).not.toMatch(/SCOPED_AGENTS|Cut off/);
     } else {
-      expect(command.text).not.toContain('[[COS_CONTEXT:');
+      expect(command.text).not.toMatch(/\[\[(?:COS|GF)_CONTEXT:/);
       expect(command.text).not.toContain('SCOPED_AGENTS_HEAD');
       expect(command.text).toContain('PROJECT_TASK_PRESERVED');
     }
@@ -9812,7 +10179,7 @@ describe('delivering a bootstrap', () => {
     });
     expect(claimed.status).toBe(200);
     expect(claimed.body.command.text).toContain('browser has the arbitration cut');
-    expect(claimed.body.command.text).not.toContain('[[COS_CONTEXT:');
+    expect(claimed.body.command.text).not.toMatch(/\[\[(?:COS|GF)_CONTEXT:/);
     expect(swarmStateForCaller({ conversationId: PRIME_CHAT }).agents.find((agent) => agent.id === 'worker-1')).toMatchObject({
       state: 'waking',
       revivable: false
@@ -12599,6 +12966,84 @@ describe('a worker chat that never opens', () => {
     }
   });
 
+  it.skipIf(process.platform !== 'win32')('M10 re-pair requires current build, durable quiescence, input custody and new profile proof before rotating the original slot', async () => {
+    const oldLocal = process.env.LOCALAPPDATA;
+    const local = path.join(dir, 'repair-fixture-local');
+    const chrome = path.join(local, 'Google', 'Chrome', 'User Data');
+    const profile = path.join(chrome, 'Profile 8');
+    const stamp = 'ab'.repeat(6);
+    const slot = `slot-${'a'.repeat(16)}`;
+    const oldIdentity = { browser: 'repairfixtureoldbrowser001', host: 'browser', extensionBuild: stamp };
+    const nextIdentity = { browser: 'repairfixturemanagedbrowser001', host: 'browser', extensionBuild: stamp, origin: `chrome-extension://${'b'.repeat(32)}` };
+    const { assertGeminiRePairReady, setGeminiWorkersPaused, setOperatorAdmissionsPausedNow, getSystemQuiescenceStatus } = await import('../src/main/bridge.js');
+    const { getSecret } = await import('../src/main/secrets.js');
+    const { resetInputForTests } = await import('../src/main/session/input.js');
+    const challengeStore = await import('../src/main/gemini-profile-challenge.js');
+    let witness: { origin: string; challenge: string } | null = null;
+    const scan = vi.spyOn(challengeStore, 'sawGeminiProfileChallenge').mockImplementation((folder, origin, nonce) =>
+      folder === profile && witness?.origin === origin && witness.challenge === nonce);
+    try {
+      process.env.LOCALAPPDATA = local;
+      await fs.mkdir(profile, { recursive: true });
+      await fs.writeFile(path.join(chrome, 'Local State'), JSON.stringify({ profile: { info_cache: { 'Profile 8': { user_name: 'repair@example.test' } } } }));
+      setShippedExtensionBuildForTest(stamp);
+      await pair();
+      const code = mainGeminiBrowserOwner.beginNativePairing('pro', profile, Date.now(), slot, 'Pro 1')!.code;
+      const firstClaim = await request('POST', '/gemini/enroll/claim', { ...oldIdentity, body: { code } });
+      witness = { origin: EXTENSION_ORIGIN, challenge: firstClaim.body.challenge };
+      const first = await request('POST', '/gemini/enroll/verify-profile', { ...oldIdentity, body: { challenge: witness.challenge } });
+      expect(first.status).toBe(200);
+      const saved = await getSecret(`geminiOwner:${slot}`);
+      const generation = mainGeminiBrowserOwner.slotGeneration(slot)!;
+      const activeBefore = mainGeminiBrowserOwner.activeSlotsSnapshot();
+      const repairCode = mainGeminiBrowserOwner.beginNativeRePairing(slot, generation)!.code;
+      const claim = (headers = nextIdentity) => request('POST', '/gemini/enroll/claim', { ...headers, body: { code: repairCode } });
+      await expect(assertGeminiRePairReady()).rejects.toThrow('quiescence');
+      expect((await claim()).body.error).toBe('gemini_repair_not_quiescent');
+      expect(await getSecret(`geminiOwner:${slot}`)).toBe(saved);
+      await setGeminiWorkersPaused(true);
+      await setOperatorAdmissionsPausedNow(true, 'fixture_repair');
+      expect(getSystemQuiescenceStatus().quiescent).toBe(true);
+      await expect(assertGeminiRePairReady()).resolves.toBeUndefined();
+      await expect(setOperatorAdmissionsPausedNow(false)).rejects.toThrow('pending Gemini re-pair');
+      expect((await claim({ ...nextIdentity, extensionBuild: '0'.repeat(12) })).body.error).toBe('gemini_enrollment_stale_build');
+      const invitation = await claim();
+      expect(invitation.status).toBe(200);
+      expect(invitation.body).toMatchObject({ slotId: slot, challenge: expect.any(String) });
+      expect(invitation.body.proof).toBeUndefined();
+      witness = { origin: nextIdentity.origin, challenge: invitation.body.challenge };
+      const verify = () => request('POST', '/gemini/enroll/verify-profile', { ...nextIdentity, body: { challenge: invitation.body.challenge } });
+      const at = Date.now();
+      const uncertain = { id: randomUUID(), provider: 'gemini', sessionId: 'fixture-session', conversationId: 'fixture-conversation', text: 'fixture input', mode: 'auto', dueAt: at, model: null, reasoningEffort: null, createdAt: at, owner: null, state: 'failed', sendAuthorizedAt: at,
+        edit: { provider: 'gemini', conversationId: 'fixture-conversation', messageId: 'fixture-question', previousAssistantId: 'fixture-answer' } };
+      await writeDurableNow('session-input', [uncertain]);
+      expect((await verify()).body.error).toBe('gemini_repair_not_quiescent');
+      expect(await readDurable('session-input', { strict: true })).toEqual([uncertain]);
+      expect(await getSecret(`geminiOwner:${slot}`)).toBe(saved);
+      // Clear only this synthetic fixture after exercising the refusal; no product recovery.
+      await writeDurableNow('session-input', []);
+      expect((await verify()).status).toBe(200);
+      expect(mainGeminiBrowserOwner.slotGeneration(slot)).toBe(generation + 1);
+      expect(mainGeminiBrowserOwner.activeSlotsSnapshot()).toBe(activeBefore);
+      expect(mainGeminiBrowserOwner.listSlots()).toHaveLength(1);
+      expect(await getSecret(`geminiOwner:${slot}`)).not.toBe(saved);
+      expect((await verify()).status).toBe(409);
+      expect(getSystemQuiescenceStatus().admissionsPausedDurable).toBe(true);
+    } finally {
+      mainGeminiBrowserOwner.cancelPairing();
+      mainGeminiBrowserOwner.revoke();
+      await setSecret(`geminiOwner:${slot}`, '');
+      await writeDurableNow('session-input', []);
+      resetInputForTests();
+      await setOperatorAdmissionsPausedNow(false).catch(() => undefined);
+      await setGeminiWorkersPaused(false);
+      setShippedExtensionBuildForTest();
+      scan.mockRestore();
+      if (oldLocal === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = oldLocal;
+    }
+  });
+
   it.skipIf(process.platform !== 'win32')('rotates a restored GemForge Profile 8 proof only after exact storage evidence, and revokes on Disconnect', async () => {
     const oldLocal = process.env.LOCALAPPDATA;
     const local = path.join(dir, 'profile-renewal-local');
@@ -12934,7 +13379,14 @@ describe('a worker chat that never opens', () => {
           .toMatchObject({ lastVerifiedPollOutcome: 'window-not-ready', lastPollWhileOfferedAgeSeconds: null,
             lastHandoutAgeSeconds: null });
         expect(pendingCommands().map(command => command.id)).toContain(id);
-        const poll = await request('POST', '/placement/poll', { ...owner, body: { windowReady: true } });
+        const offer = await request('POST', '/placement/poll', { ...owner, body: { windowReady: true, claimPlacement: true } });
+        expect(offer.body.placement).toMatchObject({ id, claimRequired: true, provider: 'gemini' });
+        // A lost offer response must not consume the opening. A second poll can
+        // recover it, but neither another id nor an unready window can claim it.
+        expect((await request('POST', '/placement/poll', { ...owner, body: { windowReady: true, claimPlacement: true } })).body.placement).toEqual(offer.body.placement);
+        expect((await request('POST', '/placement/poll', { ...owner, body: { windowReady: false, claimId: id } })).body.placement).toBeNull();
+        expect((await request('POST', '/placement/poll', { ...owner, body: { windowReady: true, claimId: 'wrong-command' } })).body.placement).toBeNull();
+        const poll = await request('POST', '/placement/poll', { ...owner, body: { windowReady: true, claimId: id } });
         expect(poll.body.placement).toMatchObject({ provider: 'gemini', model: 'argon', reasoningEffort: 'high', active: true });
         expect(poll.body.placement.id).toBe(id);
         const after = await request('POST', '/gemini/placement/readiness', {
@@ -12946,6 +13398,11 @@ describe('a worker chat that never opens', () => {
           lastHandoutAgeSeconds: expect.any(Number) });
         expect(JSON.stringify(after.body)).not.toContain(proof!);
         expect((await request('POST', '/placement/poll', { ...owner, body: { windowReady: true } })).body.placement).toBeNull();
+        expect((await request('POST', '/placement/poll', { ...owner, body: { windowReady: true, claimId: id } })).body.placement).toBeNull();
+        // At 76 seconds the offer timer used to kill a worker whose tab had
+        // already been handed out. The existing 100-second redeem lease owns it.
+        await vi.advanceTimersByTimeAsync(41_000);
+        expect(pendingCommands().map(command => command.id)).toContain(id);
         expect(opened).toEqual([]);
       } finally { vi.useRealTimers(); }
     } finally {
@@ -22491,6 +22948,29 @@ describe('independent prime browser transports', () => {
 });
 
 describe('app requests to stop one exact active turn', () => {
+  it('M10b RED: controls cannot publish a stale working turn after a final and end commit during projection', async () => {
+    const conversationId = 'e5555555-aaaa-4bbb-8ccc-222222222222';
+    const turnId = 'm10b-controls-race';
+    const sessionId = await active(conversationId, turnId);
+    expect((await sessionControlsFor(sessionId)).activeTurnId).toBe(turnId);
+    let release: (() => void) | undefined;
+    const original = sessionStoreModule.readSessionPlan;
+    const probe = vi.spyOn(sessionStoreModule, 'readSessionPlan').mockImplementationOnce(async id => {
+      await new Promise<void>(resolve => { release = resolve; });
+      return original(id);
+    });
+    const pending = sessionControlsFor(sessionId);
+    try {
+      await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+      await recordChatObservations(conversationId, [
+        { kind: 'assistant_message', time: Date.now(), turnId, messageId: 'm10b-final', text: 'Complete.', state: 'final', final: true },
+        { kind: 'turn_end', time: Date.now(), turnId, outcome: 'completed' }
+      ]);
+      expect((await getSession(sessionId))?.activeTurnId).toBeNull();
+      release!();
+      expect((await pending).activeTurnId).toBeNull();
+    } finally { release?.(); probe.mockRestore(); await pending.catch(() => undefined); }
+  });
   it('does not present a persisted unfinished turn as live after recorder restart', async () => {
     const { sessionControlsFor } = await import('../src/main/bridge.js');
     const sessionId = await active('e5555555-aaaa-4bbb-8ccc-111111111111');
@@ -22825,7 +23305,12 @@ describe('app requests to stop one exact active turn', () => {
 
       // Simulate cold recorder reload: /activity must carry question digests + partial transcript anchor.
       resetRecorderForTests();
-      const activity = await request('GET', `/activity?conversationId=${geminiConv}&since=0`, approved);
+      const feed = `/activity?conversationId=${geminiConv}&since=0`;
+      const noOrigin = await request('GET', feed, { ...approved, origin: null });
+      expect(noOrigin.status).toBe(403);
+      expect(noOrigin.body.error).toBe('gemini_main_browser_not_enrolled');
+      expect((await request('POST', feed, { ...ordinary, body: {} })).status).toBe(403);
+      const activity = await request('POST', feed, { ...approved, body: {} });
       expect(activity.status).toBe(200);
       expect(activity.body).toMatchObject({
         activeTurnId: 'g-px5sm217r0g7e-0-2',
@@ -22900,6 +23385,145 @@ describe('app requests to stop one exact active turn', () => {
         ] }
       });
       expect(await sessionControlsFor(geminiSessionId)).toMatchObject({ activeTurnId: null, heldTurnId: null, stopPending: false });
+    } finally {
+      if (priorStaging === undefined) delete process.env.COS_GEMINI_STAGING;
+      else process.env.COS_GEMINI_STAGING = priorStaging;
+      mainGeminiBrowserOwner.revoke();
+    }
+  });
+
+  it('RC7-13/14: authenticated Gemini POST /activity returns missingFinalTurn metadata (200) while unauthenticated and wrong-slot profiles are rejected (403)', async () => {
+    const geminiConv = '3952f0d0b2214b9e';
+    const ordinaryBrowser = 'ordinarychatgptbrowser02';
+    const slot1Browser = 'dedicatedgeminibrowser11';
+    const slot2Browser = 'dedicatedgeminibrowser22';
+    const priorStaging = process.env.COS_GEMINI_STAGING;
+    delete process.env.COS_GEMINI_STAGING;
+    const profile1 = path.join(dir, 'gemini-rc7-slot1', 'gemini-staging-chrome-profile');
+    const profile2 = path.join(dir, 'gemini-rc7-slot2', 'gemini-staging-chrome-profile');
+    await fs.mkdir(profile1, { recursive: true });
+    await fs.mkdir(profile2, { recursive: true });
+    await fs.writeFile(path.join(profile1, '.cos-staging-profile.json'), JSON.stringify({ owner: 'cos-gemini-smoke-v1', profile: profile1 }));
+    await fs.writeFile(path.join(profile2, '.cos-staging-profile.json'), JSON.stringify({ owner: 'cos-gemini-smoke-v1', profile: profile2 }));
+    await pair();
+    const proof1 = mainGeminiBrowserOwner.enrollAfterNativeApproval({
+      approved: true, profilePath: profile1, extensionOrigin: EXTENSION_ORIGIN,
+      browserId: slot1Browser, bridgePort: Number(new URL(base).port), tier: 'pro', slotId: 'pro'
+    });
+    const proof2 = mainGeminiBrowserOwner.enrollAfterNativeApproval({
+      approved: true, profilePath: profile2, extensionOrigin: EXTENSION_ORIGIN,
+      browserId: slot2Browser, bridgePort: Number(new URL(base).port), tier: 'pro', slotId: 'slot-rc7wrongslot02', label: 'Pro 2'
+    });
+    expect(proof1).toMatch(/^[a-f0-9]{64}$/);
+    expect(proof2).toMatch(/^[a-f0-9]{64}$/);
+    const approvedSlot1 = { browser: slot1Browser, host: 'browser' as const, geminiProof: proof1! };
+    const wrongSlot2 = { browser: slot2Browser, host: 'browser' as const, geminiProof: proof2! };
+    const ordinary = { browser: ordinaryBrowser, host: 'browser' as const };
+    const question = 'Compute 17 x 23 via worker and verify.';
+    const mcpResult = '```cos-mcp-result\n{"surface":"core","name":"agents","ok":true,"result":"worker-1 sleeping: 391"}\n```';
+    const turnId = 'g-rc7-http-0-1';
+    try {
+      const ev = await request('POST', '/events', {
+        ...approvedSlot1,
+        body: {
+          provider: 'gemini',
+          conversationId: geminiConv,
+          events: [
+            { kind: 'user_message', time: 1001, messageId: 'gemini-rc7-q1', text: question },
+            { kind: 'turn_start', time: 1002, turnId },
+            { kind: 'user_message', time: 1003, messageId: 'gemini-rc7-res1', text: mcpResult, authoredNow: true, mcpResult: true },
+            { kind: 'turn_end', time: 1004, turnId, outcome: 'completed' }
+          ]
+        }
+      });
+      expect(ev.status).toBe(200);
+      const sessionId = ev.body.sessionId as string;
+
+      resetRecorderForTests();
+      const feed = `/activity?conversationId=${geminiConv}&since=0`;
+
+      // Unauthenticated (no origin), ordinary ChatGPT profile, and wrong Gemini slot MUST be rejected with 403.
+      expect((await request('GET', feed, { ...approvedSlot1, origin: null })).status).toBe(403);
+      expect((await request('POST', feed, { ...ordinary, body: {} })).status).toBe(403);
+      expect((await request('POST', feed, { ...approvedSlot1, geminiProof: '0'.repeat(64), body: {} })).status).toBe(403);
+      expect((await request('POST', feed, { ...wrongSlot2, body: {} })).status).toBe(403);
+
+      // Authenticated owner slot MUST receive 200 with missingFinalTurn metadata & completedMissingFinal anchor.
+      const act = await request('POST', feed, { ...approvedSlot1, body: {} });
+      expect(act.status).toBe(200);
+      expect(act.body).toMatchObject({
+        sessionId,
+        activeTurnId: null,
+        recordedTurnId: null,
+        missingFinalTurnId: turnId,
+        missingFinalQuestionId: 'gemini-rc7-q1',
+        missingFinalQuestionDigest: createHash('sha256').update(question, 'utf8').digest('hex')
+      });
+      expect(act.body.geminiTranscriptAnchors?.at(-1)).toMatchObject({
+        role: 'user',
+        resultForTurn: turnId,
+        completedMissingFinal: true
+      });
+
+      // DOM hydration may finish after the first incremental poll. Current
+      // recovery coordinates must survive normal deltas without replaying anchors.
+      const deltaFeed = `/activity?conversationId=${geminiConv}&since=${act.body.nextSince}`;
+      const delta = await request('POST', deltaFeed, { ...approvedSlot1, body: {} });
+      expect(delta.status).toBe(200);
+      expect(delta.body).toMatchObject({ missingFinalTurnId: turnId,
+        missingFinalQuestionId: 'gemini-rc7-q1',
+        missingFinalQuestionDigest: act.body.missingFinalQuestionDigest });
+      expect(delta.body.geminiTranscriptAnchors).toBeUndefined();
+
+      const recovery = {
+        questionId: 'gemini-rc7-q1',
+        questionDigest: act.body.missingFinalQuestionDigest,
+        resultDigest: act.body.geminiTranscriptAnchors.at(-1).digest
+      };
+      const recoveredEvent = {
+        kind: 'assistant_message', time: 1005, turnId,
+        messageId: 'gemini-rc7-final-1', providerMessageId: 'gemini-rc7-final-1',
+        state: 'final', final: true, text: 'WORKER_RESULT: 391\nPRIME_VERIFIED: YES\nGF_102_OK',
+        missingFinalRecovery: recovery
+      };
+      const postRecovery = (event: Record<string, unknown>) => request('POST', '/events', {
+        ...approvedSlot1, body: { provider: 'gemini', conversationId: geminiConv, events: [event] }
+      });
+      const wrongProof = await postRecovery({ ...recoveredEvent, messageId: 'foreign-final',
+        missingFinalRecovery: { ...recovery, resultDigest: '0'.repeat(64) } });
+      expect(wrongProof.status).toBe(200);
+      expect((await readEvents(sessionId)).filter(e => e.kind === 'assistant_message')).toHaveLength(0);
+
+      // Persisting the recovered final once clears missingFinalTurnId cleanly on subsequent /activity pulls.
+      const finalPost = await request('POST', '/events', {
+        ...approvedSlot1,
+        body: {
+          provider: 'gemini',
+          conversationId: geminiConv,
+          events: [
+            {
+              ...recoveredEvent
+            }
+          ]
+        }
+      });
+      expect(finalPost.status).toBe(200);
+      const actAfter = await request('POST', feed, { ...approvedSlot1, body: {} });
+      expect(actAfter.status).toBe(200);
+      expect(actAfter.body.missingFinalTurnId).toBeUndefined();
+      expect(actAfter.body.geminiTranscriptAnchors?.some((a: any) => a.completedMissingFinal)).toBe(false);
+      const deltaAfter = await request('POST', deltaFeed, { ...approvedSlot1, body: {} });
+      expect(deltaAfter.status).toBe(200);
+      expect(deltaAfter.body.missingFinalTurnId).toBeUndefined();
+      // A second document may still hold the boot proof while the first writes
+      // its final. Different native DOM ids are not permission for a second row.
+      expect((await postRecovery({ ...recoveredEvent, messageId: 'gemini-rc7-remount-final-2',
+        providerMessageId: 'gemini-rc7-remount-final-2' })).status).toBe(200);
+      const finalRows = await readEvents(sessionId);
+      expect(finalRows.filter(e => e.kind === 'assistant_message')).toMatchObject([
+        { turnId, messageId: 'gemini-rc7-final-1', final: true, message: { text: recoveredEvent.text } }
+      ]);
+      expect(finalRows.filter(e => e.kind === 'turn_end')).toMatchObject([{ turnId, outcome: 'completed' }]);
     } finally {
       if (priorStaging === undefined) delete process.env.COS_GEMINI_STAGING;
       else process.env.COS_GEMINI_STAGING = priorStaging;
@@ -23308,6 +23932,7 @@ describe('worker brief on a computer with its own connector names', () => {
     const previous = getConfig();
     await saveConfig({ ...previous, connectorSuffix: '' });
     expect(workerBriefForTests('worker-1', 'Check the tests')).toContain('Report to prime through the agents tool — ');
+    expect(workerBriefForTests('worker-1', 'Check the tests')).toContain('write your actual answer for the user as a normal final assistant message');
     await saveConfig({ ...previous, connectorSuffix: 'Windows VM' });
     try {
       expect(workerBriefForTests('worker-1', 'Check the tests'))
